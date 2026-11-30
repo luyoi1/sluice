@@ -1,0 +1,221 @@
+cmake_minimum_required(VERSION 3.20)
+project(sluice VERSION 0.1.0 LANGUAGES C CXX)
+
+option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
+option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
+option(SLUICE_BUILD_ASIO_TESTS "Build Standalone Asio integration smoke tests" OFF)
+option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
+option(SLUICE_ENABLE_ASSERTS "Keep runtime assert() enabled (-UNDEBUG) in optimized/sanitizer builds" OFF)
+
+if(SLUICE_ENABLE_ASSERTS OR CMAKE_CXX_FLAGS MATCHES "fsanitize=address" OR CMAKE_C_FLAGS MATCHES "fsanitize=address")
+    add_compile_options(-UNDEBUG)
+endif()
+
+find_package(Threads REQUIRED)
+
+set(SLUICE_CORE_SOURCES
+    src/core/platform_thread.cc
+    src/core/cgroup_topology.cc
+    src/core/fork_guard.cc
+    src/core/worker_slot.cc
+    src/core/priority_pool.cc
+    src/core/group_core.cc
+    src/capi/sluice_c_api.cc
+)
+
+if(SLUICE_BUILD_SHARED)
+    add_library(sluice SHARED ${SLUICE_CORE_SOURCES})
+    target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1)
+    set_target_properties(sluice PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 0
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_options(sluice PRIVATE
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
+            "-Wl,-z,nodelete"
+        )
+        if(NOT (CMAKE_CXX_FLAGS MATCHES "fsanitize=thread" OR CMAKE_C_FLAGS MATCHES "fsanitize=thread"))
+            target_link_options(sluice PRIVATE "-Wl,--no-undefined")
+        endif()
+        set_target_properties(sluice PROPERTIES
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
+        )
+    endif()
+else()
+    add_library(sluice STATIC ${SLUICE_CORE_SOURCES})
+    target_compile_definitions(sluice PUBLIC SLC_STATIC=1)
+endif()
+
+add_library(Sluice::sluice ALIAS sluice)
+
+target_include_directories(sluice
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_features(sluice PRIVATE cxx_std_17)
+set_target_properties(sluice PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+)
+
+target_compile_options(sluice PRIVATE
+    -Wall -Wextra -Wpedantic -Werror
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti -fno-exceptions>
+)
+if(SLUICE_ENABLE_TEST_HOOKS)
+    target_compile_definitions(sluice PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+endif()
+
+target_link_libraries(sluice PRIVATE Threads::Threads)
+
+include(CMakePackageConfigHelpers)
+include(GNUInstallDirs)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SluiceConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/SluiceConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Sluice
+)
+
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/SluiceConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(TARGETS sluice
+    EXPORT SluiceTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT SluiceTargets
+    FILE SluiceTargets.cmake
+    NAMESPACE Sluice::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Sluice
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/SluiceConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/SluiceConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Sluice
+)
+export(EXPORT SluiceTargets
+    FILE "${CMAKE_CURRENT_BINARY_DIR}/SluiceTargets.cmake"
+    NAMESPACE Sluice::
+)
+
+if(SLUICE_BUILD_TESTS)
+    enable_testing()
+
+    # L0 pure C99 strict ABI compatibility test (no C++ headers, -std=c99 -Werror)
+    add_executable(test_c_abi_compat tests/test_c_abi_compat.c)
+    target_link_libraries(test_c_abi_compat PRIVATE sluice)
+    set_target_properties(test_c_abi_compat PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_c_abi_compat PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_c_abi_compat COMMAND test_c_abi_compat)
+
+    # L1 header isolation under C++17 and C++20 without Asio include path
+    add_executable(test_header_isolation_cxx17 tests/test_header_isolation.cc)
+    target_link_libraries(test_header_isolation_cxx17 PRIVATE sluice)
+    set_target_properties(test_header_isolation_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_header_isolation_cxx17 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_header_isolation_cxx17 COMMAND test_header_isolation_cxx17)
+
+    add_executable(test_header_isolation_cxx20 tests/test_header_isolation.cc)
+    target_link_libraries(test_header_isolation_cxx20 PRIVATE sluice)
+    set_target_properties(test_header_isolation_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_header_isolation_cxx20 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_header_isolation_cxx20 COMMAND test_header_isolation_cxx20)
+
+    # Week 1 core tests (also compiles cgroup_topology.cc directly to test internal parser without exporting it)
+    add_executable(test_week1_core
+        tests/test_week1_core.cc
+        src/core/cgroup_topology.cc
+    )
+    target_link_libraries(test_week1_core PRIVATE sluice Threads::Threads)
+    target_include_directories(test_week1_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_week1_core PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_week1_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_week1_core PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_week1_core COMMAND test_week1_core)
+
+    if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
+        add_test(
+            NAME audit_symbols
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/audit_symbols.sh"
+                    "$<TARGET_FILE:sluice>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/exports_whitelist.txt"
+        )
+    endif()
+
+    if(SLUICE_BUILD_ASIO_TESTS)
+        find_package(asio CONFIG REQUIRED)
+        add_executable(test_asio_executor_smoke tests/test_asio_executor_smoke.cc)
+        target_link_libraries(test_asio_executor_smoke PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(test_asio_executor_smoke PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_asio_executor_smoke PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME test_asio_executor_smoke COMMAND test_asio_executor_smoke)
+
+        add_executable(test_asio_l2_contract tests/test_asio_l2_contract.cc)
+        target_link_libraries(test_asio_l2_contract PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(test_asio_l2_contract PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_asio_l2_contract PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_asio_l2_contract COMMAND test_asio_l2_contract)
+
+        add_executable(test_asio_l2_contract_cxx17 tests/test_asio_l2_contract.cc)
+        target_link_libraries(test_asio_l2_contract_cxx17 PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(test_asio_l2_contract_cxx17 PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_asio_l2_contract_cxx17 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_asio_l2_contract_cxx17 COMMAND test_asio_l2_contract_cxx17)
+    endif()
+endif()

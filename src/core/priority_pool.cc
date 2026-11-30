@@ -1,0 +1,584 @@
+#include "core/priority_pool.h"
+
+#include "core/cgroup_topology.h"
+#include "core/fork_guard.h"
+#include "core/group_core.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+extern "C" __attribute__((weak)) int sluice_test_should_fail_thread_start(uint32_t slot_id);
+extern "C" __attribute__((weak)) void sluice_test_on_quiesce_wait_enter(void);
+#endif
+
+namespace sluice {
+namespace core {
+
+namespace {
+
+constexpr uint32_t kDefaultFastSlowRatio = 3;
+constexpr uint32_t kDefaultAgingSeq = 64;
+constexpr size_t   kMaxCachedNodes = 1024;
+constexpr size_t   kPrewarmNodesPerWorker = 16;
+
+} // namespace
+
+EngineCore::~EngineCore() noexcept {
+    while (TaskNode* n = free_nodes_.pop()) {
+        delete n;
+    }
+    if (slots_ != nullptr) {
+        for (uint32_t i = num_threads_; i > 0; --i) {
+            slots_[i - 1].~WorkerSlot();
+        }
+        ::operator delete(slots_, std::align_val_t(128));
+        slots_ = nullptr;
+    }
+    delete[] threads_;
+    threads_ = nullptr;
+    delete[] start_args_;
+    start_args_ = nullptr;
+    delete[] pin_cpus_;
+    pin_cpus_ = nullptr;
+}
+
+slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out) noexcept {
+    if (out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+
+    if (opts.pin_cpu_count > 0 && opts.pin_cpu_ids == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0; i < opts.pin_cpu_count; ++i) {
+        if (opts.pin_cpu_ids[i] < 0) {
+            return SLC_ERR_INVALID_ARG;
+        }
+    }
+
+    fork_guard_ensure_registered();
+
+    uint32_t n_threads = opts.compute_threads;
+    if (n_threads == 0) {
+        CgroupTopologyResult topo = detect_concurrency();
+        n_threads = topo.effective_cpus;
+    }
+    if (n_threads == 0) {
+        n_threads = 1;
+    }
+
+    auto* eng = new (std::nothrow) EngineCore();
+    if (eng == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+
+    eng->create_fork_gen_ = fork_guard_generation();
+    eng->num_threads_ = n_threads;
+    eng->fast_slow_weight_ratio_ = (opts.fast_slow_weight_ratio == 0)
+        ? kDefaultFastSlowRatio
+        : opts.fast_slow_weight_ratio;
+    eng->aging_threshold_seq_ = (opts.aging_threshold_seq == 0)
+        ? kDefaultAgingSeq
+        : opts.aging_threshold_seq;
+
+    if (opts.pin_cpu_count > 0) {
+        eng->pin_cpus_ = new (std::nothrow) int32_t[opts.pin_cpu_count];
+        if (eng->pin_cpus_ == nullptr) {
+            delete eng;
+            return SLC_ERR_NO_MEM;
+        }
+        std::memcpy(eng->pin_cpus_, opts.pin_cpu_ids,
+                    static_cast<size_t>(opts.pin_cpu_count) * sizeof(int32_t));
+        eng->pin_cpu_count_ = opts.pin_cpu_count;
+    }
+
+    if constexpr (SIZE_MAX / sizeof(WorkerSlot) < UINT32_MAX) {
+        if (static_cast<size_t>(n_threads) > SIZE_MAX / sizeof(WorkerSlot)) {
+            delete eng;
+            return SLC_ERR_NO_MEM;
+        }
+    }
+
+    void* raw_slots = ::operator new(sizeof(WorkerSlot) * n_threads,
+                                     std::align_val_t(128), std::nothrow);
+    if (raw_slots == nullptr) {
+        delete eng;
+        return SLC_ERR_NO_MEM;
+    }
+    eng->slots_ = static_cast<WorkerSlot*>(raw_slots);
+    for (uint32_t i = 0; i < n_threads; ++i) {
+        new (&eng->slots_[i]) WorkerSlot();
+    }
+
+    eng->threads_ = new (std::nothrow) PlatformThread[n_threads];
+    eng->start_args_ = new (std::nothrow) WorkerStartArg[n_threads];
+    if (eng->threads_ == nullptr || eng->start_args_ == nullptr) {
+        delete eng;
+        return SLC_ERR_NO_MEM;
+    }
+
+    for (uint32_t i = 0; i < n_threads; ++i) {
+        slc_err_t rc = eng->slots_[i].init(i, opts.workspace_ops);
+        if (rc != SLC_OK) {
+            for (uint32_t j = i; j > 0; --j) {
+                eng->slots_[j - 1].destroy();
+            }
+            delete eng;
+            return rc;
+        }
+    }
+
+    const size_t prewarm_count = std::min<size_t>(
+        static_cast<size_t>(n_threads) * kPrewarmNodesPerWorker, kMaxCachedNodes);
+    for (size_t i = 0; i < prewarm_count; ++i) {
+        auto* n = new (std::nothrow) TaskNode();
+        if (n == nullptr) {
+            for (uint32_t j = n_threads; j > 0; --j) {
+                eng->slots_[j - 1].destroy();
+            }
+            delete eng;
+            return SLC_ERR_NO_MEM;
+        }
+        eng->free_nodes_.push(n);
+    }
+
+    uint32_t started = 0;
+    slc_err_t start_err = SLC_OK;
+    for (uint32_t i = 0; i < n_threads; ++i) {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        if (sluice_test_should_fail_thread_start != nullptr &&
+            sluice_test_should_fail_thread_start(i) != 0) {
+            start_err = SLC_ERR_THREAD_CREATE;
+            break;
+        }
+#endif
+        eng->start_args_[i].engine = eng;
+        eng->start_args_[i].slot_id = i;
+
+        char name_buf[16];
+        std::snprintf(name_buf, sizeof(name_buf), "slc-w%u", i);
+
+        ThreadConfig cfg;
+        cfg.stack_bytes = opts.worker_stack_bytes;
+        cfg.guard_bytes = 65536;
+        cfg.cpu_pin_id = (eng->pin_cpu_count_ > 0)
+            ? eng->pin_cpus_[i % eng->pin_cpu_count_]
+            : -1;
+        cfg.name = name_buf;
+
+        start_err = eng->threads_[i].start(&EngineCore::worker_entry, &eng->start_args_[i], cfg);
+        if (start_err != SLC_OK) {
+            break;
+        }
+        ++started;
+    }
+
+    if (start_err != SLC_OK) {
+        {
+            LockGuard lk(eng->mu_);
+            eng->closing_ = true;
+            eng->stop_workers_ = true;
+            eng->work_cv_.notify_all();
+        }
+        for (uint32_t j = 0; j < started; ++j) {
+            (void)eng->threads_[j].join();
+        }
+        for (uint32_t j = n_threads; j > 0; --j) {
+            eng->slots_[j - 1].destroy();
+        }
+        delete eng;
+        return start_err;
+    }
+
+    *out = eng;
+    return SLC_OK;
+}
+
+bool EngineCore::is_fork_poisoned() const noexcept {
+    return fork_guard_generation() != create_fork_gen_;
+}
+
+bool EngineCore::is_closing() const noexcept {
+    return atomic_closing_.load(std::memory_order_seq_cst);
+}
+
+bool EngineCore::in_worker_thread() const noexcept {
+    return g_tls_slot.engine == static_cast<const void*>(this);
+}
+
+slc_err_t EngineCore::request_close() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    atomic_closing_.store(true, std::memory_order_seq_cst);
+    LockGuard lk(mu_);
+    closing_ = true;
+    quiesce_cv_.notify_all();
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (in_worker_thread()) {
+        return SLC_ERR_SELF_DESTROY;
+    }
+    if (live_children_.load(std::memory_order_seq_cst) > 0) {
+        return SLC_ERR_BUSY;
+    }
+
+    atomic_closing_.store(true, std::memory_order_seq_cst);
+    {
+        LockGuard lk(mu_);
+        closing_ = true;
+
+        if (active_tasks_ > 0 || tracked_ops_ > 0) {
+            if (quiesce_timeout_ms == 0) {
+                return SLC_ERR_BUSY;
+            }
+            const uint64_t now0 = monotonic_now_ms();
+            const uint64_t deadline = (quiesce_timeout_ms > UINT64_MAX - now0)
+                ? UINT64_MAX
+                : (now0 + quiesce_timeout_ms);
+            while (active_tasks_ > 0 || tracked_ops_ > 0) {
+                const uint64_t now = monotonic_now_ms();
+                if (now >= deadline) {
+                    return SLC_ERR_BUSY;
+                }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (sluice_test_on_quiesce_wait_enter != nullptr) {
+                    sluice_test_on_quiesce_wait_enter();
+                }
+#endif
+                (void)quiesce_cv_.wait_until_ms(mu_, deadline);
+            }
+        }
+
+        if (live_children_.load(std::memory_order_seq_cst) > 0) {
+            return SLC_ERR_BUSY;
+        }
+
+        stop_workers_ = true;
+        work_cv_.notify_all();
+    }
+
+    bool all_joined = true;
+    for (uint32_t i = 0; i < num_threads_; ++i) {
+        if (!threads_[i].join()) {
+            all_joined = false;
+        }
+    }
+    if (!all_joined) {
+        return SLC_ERR_INTERNAL;
+    }
+    for (uint32_t i = num_threads_; i > 0; --i) {
+        slots_[i - 1].destroy();
+    }
+
+    delete this;
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::track_op_begin() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    LockGuard lk(mu_);
+    if (closing_ || stop_workers_) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    ++tracked_ops_;
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::track_op_clone() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    LockGuard lk(mu_);
+    if (stop_workers_ || (closing_ && tracked_ops_ == 0)) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    if (tracked_ops_ == 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    ++tracked_ops_;
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::track_op_end() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    LockGuard lk(mu_);
+    if (tracked_ops_ == 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    --tracked_ops_;
+    if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+        quiesce_cv_.notify_all();
+    }
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
+                           slc_work_fn_t fn, void* task_ctx,
+                           void (*destroy_ctx)(void*),
+                           GroupCore* group, uint32_t ordinal,
+                           bool pass_raw_slot_ws,
+                           bool allow_during_drain) noexcept {
+    if (fn == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (prio > SLC_PRIO_P2_INGRESS || lane_cls > SLC_LANE_SLOW) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+
+    TaskNode* node = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        node = free_nodes_.pop();
+    }
+
+    if (node == nullptr) {
+        node = new (std::nothrow) TaskNode();
+        if (node == nullptr) {
+            return SLC_ERR_NO_MEM;
+        }
+    }
+
+    node->next = nullptr;
+    node->prio = prio;
+    node->lane_cls = lane_cls;
+    node->pass_raw_slot_ws = pass_raw_slot_ws;
+    node->fn = fn;
+    node->task_ctx = task_ctx;
+    node->destroy_ctx = destroy_ctx;
+    node->group = group;
+    node->ordinal = ordinal;
+
+    {
+        LockGuard lk(mu_);
+        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+            if (free_nodes_.count < kMaxCachedNodes) {
+                free_nodes_.push(node);
+            } else {
+                delete node;
+            }
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        node->enqueue_seq = ++enqueue_seq_;
+        ++active_tasks_;
+        if (prio == SLC_PRIO_P0_EGRESS) {
+            q_p0_.push(node);
+        } else if (prio == SLC_PRIO_P1_COMPUTE) {
+            if (lane_cls == SLC_LANE_FAST) {
+                q_p1_fast_.push(node);
+            } else {
+                q_p1_slow_.push(node);
+            }
+        } else {
+            if (lane_cls == SLC_LANE_FAST) {
+                q_p2_fast_.push(node);
+            } else {
+                q_p2_slow_.push(node);
+            }
+        }
+        work_cv_.notify_one();
+    }
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::slot_borrow(uint64_t expected_type_tag,
+                                  uint32_t* out_slot_id,
+                                  void** out_ws) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (!in_worker_thread() || g_tls_slot.slot_id >= num_threads_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return slots_[g_tls_slot.slot_id].borrow(expected_type_tag, out_slot_id, out_ws);
+}
+
+slc_err_t EngineCore::slot_unborrow() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (!in_worker_thread() || g_tls_slot.slot_id >= num_threads_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return slots_[g_tls_slot.slot_id].unborrow();
+}
+
+TaskNode* EngineCore::pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
+                                           IntrusiveTaskQueue& q_slow,
+                                           uint32_t& fast_burst) noexcept {
+    if (!q_fast.empty() && !q_slow.empty()) {
+        if (fast_burst >= fast_slow_weight_ratio_) {
+            fast_burst = 0;
+            return q_slow.pop();
+        }
+        ++fast_burst;
+        return q_fast.pop();
+    }
+    if (!q_fast.empty()) {
+        /* q_slow is empty here; reset deficit counter */
+        fast_burst = 0;
+        return q_fast.pop();
+    }
+    if (!q_slow.empty()) {
+        fast_burst = 0;
+        return q_slow.pop();
+    }
+    return nullptr;
+}
+
+TaskNode* EngineCore::pop_next_locked() noexcept {
+    if (!q_p0_.empty()) {
+        return q_p0_.pop();
+    }
+
+    const bool has_p2 = !q_p2_fast_.empty() || !q_p2_slow_.empty();
+    const bool has_p1 = !q_p1_fast_.empty() || !q_p1_slow_.empty();
+
+    /* Bounded service-count aging: promote at most 1 oldest P2 after aging_threshold_seq_
+     * consecutive P1 dispatches while P2 is waiting, then reset streak immediately. */
+    if (!has_p2) {
+        p1_dispatch_streak_ = 0;
+    } else if (has_p1 && p1_dispatch_streak_ >= aging_threshold_seq_) {
+        p1_dispatch_streak_ = 0;
+        if (!q_p2_fast_.empty() && !q_p2_slow_.empty()) {
+            if (q_p2_fast_.head->enqueue_seq <= q_p2_slow_.head->enqueue_seq) {
+                return q_p2_fast_.pop();
+            }
+            p2_fast_burst_ = 0;
+            return q_p2_slow_.pop();
+        }
+        if (!q_p2_fast_.empty()) {
+            p2_fast_burst_ = 0;
+            return q_p2_fast_.pop();
+        }
+        p2_fast_burst_ = 0;
+        return q_p2_slow_.pop();
+    }
+
+    if (has_p1) {
+        if (has_p2) {
+            ++p1_dispatch_streak_;
+        }
+        return pop_fast_slow_locked(q_p1_fast_, q_p1_slow_, p1_fast_burst_);
+    }
+
+    if (has_p2) {
+        p1_dispatch_streak_ = 0;
+        return pop_fast_slow_locked(q_p2_fast_, q_p2_slow_, p2_fast_burst_);
+    }
+
+    return nullptr;
+}
+
+void EngineCore::worker_entry(void* raw) noexcept {
+    auto* arg = static_cast<WorkerStartArg*>(raw);
+    arg->engine->worker_loop(arg->slot_id);
+}
+
+void EngineCore::worker_loop(uint32_t slot_id) noexcept {
+    g_tls_slot.engine = static_cast<void*>(this);
+    g_tls_slot.slot_id = slot_id;
+    g_tls_slot.borrowed = 0u;
+    g_tls_slot.pass_raw_ws = 0u;
+
+    for (;;) {
+        TaskNode* node = nullptr;
+        {
+            LockGuard lk(mu_);
+            for (;;) {
+                node = pop_next_locked();
+                if (node != nullptr) {
+                    break;
+                }
+                if (stop_workers_) {
+                    break;
+                }
+                work_cv_.wait(mu_);
+            }
+        }
+
+        if (node == nullptr) {
+            break;
+        }
+
+        GroupCore* grp = node->group;
+        const bool pass_raw = node->pass_raw_slot_ws;
+        const bool should_run = (grp == nullptr) || grp->try_begin_task(node->ordinal);
+
+        if (should_run) {
+            g_tls_slot.pass_raw_ws = pass_raw ? 1u : 0u;
+            if (!slots_[slot_id].on_task_enter(pass_raw, create_fork_gen_) || is_fork_poisoned()) {
+                break;
+            }
+            void* ws_arg = pass_raw ? slots_[slot_id].workspace : nullptr;
+            node->fn(slot_id, ws_arg, node->task_ctx);
+            if (is_fork_poisoned()) {
+                /* Child process after fork() inside worker callback: exit loop immediately without
+                 * touching inherited mutexes, queues, or shared Engine/Group state. */
+                break;
+            }
+            if (g_tls_slot.borrowed != 0) {
+                (void)slots_[slot_id].unborrow();
+            }
+            if (!slots_[slot_id].on_task_leave(create_fork_gen_) || is_fork_poisoned()) {
+                break;
+            }
+            g_tls_slot.pass_raw_ws = 0u;
+        }
+
+        if (node->destroy_ctx != nullptr) {
+            node->destroy_ctx(node->task_ctx);
+            if (is_fork_poisoned()) {
+                break;
+            }
+        }
+
+        {
+            LockGuard lk(mu_);
+            if (free_nodes_.count < kMaxCachedNodes) {
+                node->fn = nullptr;
+                node->task_ctx = nullptr;
+                node->destroy_ctx = nullptr;
+                node->group = nullptr;
+                free_nodes_.push(node);
+            } else {
+                delete node;
+            }
+            --active_tasks_;
+            if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+                quiesce_cv_.notify_all();
+            }
+        }
+
+        if (grp != nullptr) {
+            grp->finish_task();
+        }
+    }
+
+    g_tls_slot.engine = nullptr;
+    g_tls_slot.slot_id = 0u;
+    g_tls_slot.borrowed = 0u;
+    g_tls_slot.pass_raw_ws = 0u;
+}
+
+} // namespace core
+} // namespace sluice

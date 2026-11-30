@@ -1,0 +1,489 @@
+#include <sluice/sluice_c.h>
+
+#include "core/abi_utils.h"
+#include "core/group_core.h"
+#include "core/priority_pool.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+static_assert(sizeof(slc_op_storage_t) == 256, "slc_op_storage_t must be 256 bytes");
+static_assert(alignof(slc_op_storage_t) >= 8, "slc_op_storage_t must be at least 8-byte aligned");
+
+namespace {
+
+inline sluice::core::EngineCore* as_engine(slc_engine_t h) noexcept {
+    return reinterpret_cast<sluice::core::EngineCore*>(h);
+}
+
+inline slc_engine_t to_engine_handle(sluice::core::EngineCore* p) noexcept {
+    return reinterpret_cast<slc_engine_t>(p);
+}
+
+inline sluice::core::GroupCore* as_group(slc_group_t h) noexcept {
+    return reinterpret_cast<sluice::core::GroupCore*>(h);
+}
+
+inline slc_group_t to_group_handle(sluice::core::GroupCore* p) noexcept {
+    return reinterpret_cast<slc_group_t>(p);
+}
+
+constexpr size_t kEngineOptsBoundaries[] = {
+    offsetof(slc_engine_options_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_engine_options_t, compute_threads) + sizeof(uint32_t),
+    offsetof(slc_engine_options_t, worker_stack_bytes) + sizeof(size_t),
+    offsetof(slc_engine_options_t, fast_slow_weight_ratio) + sizeof(uint32_t),
+    offsetof(slc_engine_options_t, aging_threshold_seq) + sizeof(uint32_t),
+    offsetof(slc_engine_options_t, reserved_flags) + sizeof(uint32_t),
+    offsetof(slc_engine_options_t, pin_cpu_ids) + sizeof(const int32_t*),
+    offsetof(slc_engine_options_t, pin_cpu_count) + sizeof(uint32_t),
+    sizeof(slc_engine_options_t),
+};
+
+} // namespace
+
+extern "C" {
+
+SLC_API uint32_t slc_abi_version(void) {
+    return SLC_ABI_VERSION_1;
+}
+
+SLC_API const char* slc_err_str(slc_err_t code) {
+    switch (code) {
+    case SLC_OK:                 return "SLC_OK";
+    case SLC_PENDING:            return "SLC_PENDING";
+    case SLC_ERR_INVALID_ARG:    return "SLC_ERR_INVALID_ARG";
+    case SLC_ERR_NO_MEM:         return "SLC_ERR_NO_MEM";
+    case SLC_ERR_BUSY:           return "SLC_ERR_BUSY";
+    case SLC_ERR_CANCELLED:      return "SLC_ERR_CANCELLED";
+    case SLC_ERR_TIMEOUT:        return "SLC_ERR_TIMEOUT";
+    case SLC_ERR_OVER_BUDGET:    return "SLC_ERR_OVER_BUDGET";
+    case SLC_ERR_ENGINE_CLOSING: return "SLC_ERR_ENGINE_CLOSING";
+    case SLC_ERR_SELF_DESTROY:   return "SLC_ERR_SELF_DESTROY";
+    case SLC_ERR_FORK_POISONED:  return "SLC_ERR_FORK_POISONED";
+    case SLC_ERR_WOULD_DEADLOCK: return "SLC_ERR_WOULD_DEADLOCK";
+    case SLC_ERR_THREAD_CREATE:  return "SLC_ERR_THREAD_CREATE";
+    case SLC_ERR_ABI_MISMATCH:   return "SLC_ERR_ABI_MISMATCH";
+    case SLC_ERR_TYPE_MISMATCH:  return "SLC_ERR_TYPE_MISMATCH";
+    case SLC_ERR_INTERNAL:       return "SLC_ERR_INTERNAL";
+    default:                     return "SLC_ERR_UNKNOWN";
+    }
+}
+
+SLC_API slc_err_t slc_engine_options_init(slc_engine_options_t* opts, size_t opts_size) {
+    if (opts == nullptr || opts_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (opts_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+
+    slc_engine_options_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(opts_size);
+    defaults.abi_version = SLC_ABI_VERSION_1;
+    defaults.compute_threads = 0;
+    defaults.worker_stack_bytes = 0;
+    defaults.fast_slow_weight_ratio = 3;
+    defaults.aging_threshold_seq = 64;
+    defaults.reserved_flags = 0;
+    defaults.pin_cpu_ids = nullptr;
+    defaults.pin_cpu_count = 0;
+    defaults.workspace_ops = nullptr;
+
+    std::memset(opts, 0, opts_size);
+    std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_slot_workspace_ops_init(slc_slot_workspace_ops_t* ops, size_t ops_size) {
+    if (ops == nullptr || ops_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (ops_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_slot_workspace_ops_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(ops_size);
+    defaults.abi_version = SLC_ABI_VERSION_1;
+    std::memset(ops, 0, ops_size);
+    std::memcpy(ops, &defaults, std::min(ops_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_lane_ops_init(slc_lane_ops_t* ops, size_t ops_size) {
+    if (ops == nullptr || ops_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (ops_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_lane_ops_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(ops_size);
+    defaults.abi_version = SLC_ABI_VERSION_1;
+    std::memset(ops, 0, ops_size);
+    std::memcpy(ops, &defaults, std::min(ops_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine_t* out_engine) {
+    if (out_engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_engine = nullptr;
+
+    slc_engine_options_t local_opts{};
+    (void)slc_engine_options_init(&local_opts, sizeof(local_opts));
+
+    if (opts != nullptr) {
+        if (opts->struct_size < sluice::core::kMinStructHeaderBytes ||
+            !sluice::core::is_major_abi_compatible(opts->abi_version)) {
+            return SLC_ERR_ABI_MISMATCH;
+        }
+        const size_t copy_bytes = sluice::core::floor_struct_size(
+            static_cast<size_t>(opts->struct_size), sizeof(local_opts), kEngineOptsBoundaries);
+        std::memcpy(&local_opts, opts, copy_bytes);
+    }
+
+    if (local_opts.reserved_flags != 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    sluice::core::EngineCore* core = nullptr;
+    slc_err_t rc = sluice::core::EngineCore::create(local_opts, &core);
+    if (rc == SLC_OK) {
+        *out_engine = to_engine_handle(core);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_engine_request_close(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->request_close();
+}
+
+SLC_API slc_err_t slc_engine_destroy(slc_engine_t engine, uint64_t quiesce_timeout_ms) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->destroy(quiesce_timeout_ms);
+}
+
+SLC_API uint32_t slc_engine_worker_count(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return 0;
+    }
+    return as_engine(engine)->worker_count();
+}
+
+SLC_API bool slc_engine_in_worker_thread(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return false;
+    }
+    return as_engine(engine)->in_worker_thread();
+}
+
+SLC_API slc_err_t slc_engine_track_op_begin(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->track_op_begin();
+}
+
+SLC_API slc_err_t slc_engine_track_op_clone(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->track_op_clone();
+}
+
+SLC_API slc_err_t slc_engine_track_op_end(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->track_op_end();
+}
+
+SLC_API slc_err_t slc_engine_post(slc_engine_t engine, slc_priority_t prio, slc_lane_class_t lane_cls,
+                                  slc_work_fn_t fn, void* task_ctx, void (*destroy_ctx)(void*)) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    const bool pass_raw = (prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0;
+    const bool allow_during_drain = (prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0;
+    const slc_priority_t base_prio = static_cast<slc_priority_t>(
+        prio & ~(SLC_PRIO_FLAG_SCOPED_SLOT | SLC_PRIO_FLAG_COMPLETION_DRAIN));
+    return as_engine(engine)->post(base_prio, lane_cls, fn, task_ctx, destroy_ctx,
+                                   nullptr, 0, pass_raw, allow_during_drain);
+}
+
+SLC_API slc_err_t slc_slot_borrow(slc_engine_t engine, uint64_t expected_type_tag,
+                                  uint32_t* out_slot_id, void** out_workspace) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->slot_borrow(expected_type_tag, out_slot_id, out_workspace);
+}
+
+SLC_API slc_err_t slc_slot_unborrow(slc_engine_t engine) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->slot_unborrow();
+}
+
+/* --- Week 2 placeholder implementations (strict argument validation + SLC_ERR_INTERNAL) --- */
+
+SLC_API slc_err_t slc_gate_create(slc_engine_t eng, int64_t total_bytes, int64_t fast_reserve_bytes,
+                                  bool clamp_oversized, slc_gate_t* out_gate) {
+    (void)clamp_oversized;
+    if (out_gate != nullptr) {
+        *out_gate = nullptr;
+    }
+    if (eng == nullptr || out_gate == nullptr || total_bytes <= 0 ||
+        fast_reserve_bytes < 0 || fast_reserve_bytes > total_bytes) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (as_engine(eng)->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_gate_acquire_sync(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                        slc_lane_class_t cls, int64_t est_bytes,
+                                        slc_lease_token_t* out_lease) {
+    (void)grp_or_null;
+    (void)ordinal;
+    if (out_lease != nullptr) {
+        *out_lease = 0;
+    }
+    if (gate == nullptr || out_lease == nullptr || cls > SLC_LANE_SLOW || est_bytes < 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_gate_acquire_async(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                         slc_lane_class_t cls, int64_t est_bytes,
+                                         slc_op_storage_t* storage, slc_gate_complete_fn_t cb, void* cb_ctx,
+                                         slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) {
+    (void)grp_or_null;
+    (void)ordinal;
+    (void)cb_ctx;
+    if (out_lease_if_ok != nullptr) {
+        *out_lease_if_ok = 0;
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (gate == nullptr || cls > SLC_LANE_SLOW || est_bytes < 0 ||
+        storage == nullptr || cb == nullptr || out_lease_if_ok == nullptr || out_op == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_gate_release(slc_gate_t gate, slc_lease_token_t lease) {
+    if (gate == nullptr || lease == 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_gate_destroy(slc_gate_t gate) {
+    if (gate == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_lane_create(slc_engine_t eng, uint32_t capacity_k, uint32_t fast_reserve_k,
+                                  const slc_lane_ops_t* ops, slc_lane_t* out_lane) {
+    if (out_lane != nullptr) {
+        *out_lane = nullptr;
+    }
+    if (eng == nullptr || out_lane == nullptr || capacity_k == 0 || fast_reserve_k > capacity_k) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (ops != nullptr && (ops->struct_size < sluice::core::kMinStructHeaderBytes ||
+                           !sluice::core::is_major_abi_compatible(ops->abi_version))) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    if (as_engine(eng)->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                    slc_lane_class_t cls, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                    slc_err_t* out_leaf_rc) {
+    (void)grp_or_null;
+    (void)ordinal;
+    (void)leaf_ctx;
+    if (out_leaf_rc != nullptr) {
+        *out_leaf_rc = SLC_OK;
+    }
+    if (lane == nullptr || cls > SLC_LANE_SLOW || leaf_fn == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                     slc_lane_class_t cls, slc_op_storage_t* storage,
+                                     slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                     slc_lane_done_fn_t done_cb, void* done_ctx,
+                                     slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) {
+    (void)grp_or_null;
+    (void)ordinal;
+    (void)leaf_ctx;
+    (void)done_ctx;
+    if (out_leaf_rc_if_ok != nullptr) {
+        *out_leaf_rc_if_ok = SLC_OK;
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (lane == nullptr || cls > SLC_LANE_SLOW || storage == nullptr ||
+        leaf_fn == nullptr || done_cb == nullptr || out_leaf_rc_if_ok == nullptr || out_op == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane) {
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API bool slc_op_cancel(slc_op_t op) {
+    (void)op;
+    return false;
+}
+
+SLC_API slc_err_t slc_committer_create(slc_engine_t eng, uint32_t total_items, uint32_t max_reorder_window,
+                                       slc_commit_sink_fn_t sink_fn, void (*destroy_artifact)(void*),
+                                       void* sink_ctx, slc_committer_t* out_committer) {
+    (void)destroy_artifact;
+    (void)sink_ctx;
+    if (out_committer != nullptr) {
+        *out_committer = nullptr;
+    }
+    if (eng == nullptr || out_committer == nullptr || total_items == 0 ||
+        max_reorder_window == 0 || sink_fn == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (as_engine(eng)->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_committer_submit(slc_committer_t committer, uint32_t ordinal, void* artifact) {
+    (void)ordinal;
+    (void)artifact;
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_committer_wait_all(slc_committer_t committer, uint32_t* out_err_ord, slc_err_t* out_err) {
+    if (out_err_ord != nullptr) {
+        *out_err_ord = 0;
+    }
+    if (out_err != nullptr) {
+        *out_err = SLC_OK;
+    }
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+SLC_API slc_err_t slc_committer_destroy(slc_committer_t committer) {
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return SLC_ERR_INTERNAL;
+}
+
+/* --- Week 1 Structured TaskGroup --- */
+
+SLC_API slc_err_t slc_group_create(slc_engine_t eng, slc_lane_class_t cls, uint64_t soft_deadline_ms,
+                                   slc_group_t* out_group) {
+    if (out_group == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_group = nullptr;
+    if (eng == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::core::GroupCore* grp = nullptr;
+    slc_err_t rc = sluice::core::GroupCore::create(as_engine(eng), cls, soft_deadline_ms, &grp);
+    if (rc == SLC_OK) {
+        *out_group = to_group_handle(grp);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_group_submit(slc_group_t grp, uint32_t ordinal, slc_priority_t prio,
+                                   slc_gate_t release_gate_or_null, slc_lease_token_t lease_to_release,
+                                   slc_work_fn_t fn, void* task_ctx, void (*destroy_ctx)(void*)) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->submit(ordinal, prio, release_gate_or_null, lease_to_release,
+                                 fn, task_ctx, destroy_ctx);
+}
+
+SLC_API slc_err_t slc_group_seal(slc_group_t grp) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->seal();
+}
+
+SLC_API slc_err_t slc_group_wait_sync(slc_group_t grp, slc_caller_poll_fn_t poll_or_null, void* poll_ctx) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->wait_sync(poll_or_null, poll_ctx);
+}
+
+SLC_API slc_err_t slc_group_request_cancel(slc_group_t grp, uint32_t from_ordinal, slc_err_t reason) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->request_cancel(from_ordinal, reason);
+}
+
+SLC_API slc_err_t slc_group_report_error(slc_group_t grp, uint32_t failing_ordinal, slc_err_t err) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->report_error(failing_ordinal, err);
+}
+
+SLC_API slc_err_t slc_group_min_error(slc_group_t grp, uint32_t* out_ord, slc_err_t* out_err) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->min_error(out_ord, out_err);
+}
+
+SLC_API slc_err_t slc_group_destroy(slc_group_t grp) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->destroy();
+}
+
+} // extern "C"

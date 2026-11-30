@@ -1,0 +1,27 @@
+# Build directories
+build/
+build_*/
+cmake-build-*/
+out/
+vcpkg_installed/
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+
+# IDE & OS
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+.DS_Store
+*.swp
+*~
+Testing/

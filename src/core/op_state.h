@@ -51,6 +51,7 @@ struct OpState {
     bool                  grp_linked = false;
     bool                  grp_cancel_sent = false;
     bool                  grp_drain_check = false;
+    bool                  sync_permit_handoff = false;
 
     /* ByteGate fields */
     int64_t                eff_bytes = 0;
@@ -77,6 +78,7 @@ static_assert(alignof(OpState) <= alignof(slc_op_storage_t),
 struct IntrusiveOpQueue {
     OpState* head = nullptr;
     OpState* tail = nullptr;
+    size_t   count = 0;
 
     void push_back(OpState* op) noexcept {
         op->prev = tail;
@@ -87,6 +89,7 @@ struct IntrusiveOpQueue {
             head = op;
         }
         tail = op;
+        ++count;
     }
 
     OpState* pop_front() noexcept {
@@ -102,10 +105,14 @@ struct IntrusiveOpQueue {
         }
         op->prev = nullptr;
         op->next = nullptr;
+        if (count > 0u) {
+            --count;
+        }
         return op;
     }
 
     void remove(OpState* op) noexcept {
+        const bool was_linked = (op->prev != nullptr || op->next != nullptr || head == op);
         if (op->prev != nullptr) {
             op->prev->next = op->next;
         } else if (head == op) {
@@ -118,6 +125,9 @@ struct IntrusiveOpQueue {
         }
         op->prev = nullptr;
         op->next = nullptr;
+        if (was_linked && count > 0u) {
+            --count;
+        }
     }
 
     bool empty() const noexcept { return head == nullptr; }

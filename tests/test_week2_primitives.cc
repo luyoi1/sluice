@@ -114,12 +114,17 @@ struct GateOpBox {
     slc_op_storage_t storage{};
     slc_gate_t gate = nullptr;
     std::atomic<int> cb_count{0};
+    std::atomic<int>* order_seq = nullptr;
+    int seq_num = -1;
     slc_err_t ec = SLC_ERR_INTERNAL;
     slc_lease_token_t lease = 0;
 };
 
 void record_gate_cb(void* ctx, slc_err_t ec, slc_lease_token_t lease) noexcept {
     auto* box = static_cast<GateOpBox*>(ctx);
+    if (box->order_seq != nullptr) {
+        box->seq_num = box->order_seq->fetch_add(1, std::memory_order_acq_rel);
+    }
     box->ec = ec;
     box->lease = lease;
     box->cb_count.fetch_add(1, std::memory_order_release);
@@ -1589,6 +1594,647 @@ void test_group_cancel_concurrent_release_linearization() {
     std::printf("  [ok] test_group_cancel_concurrent_release_linearization\n");
 }
 
+void test_fast_skip_slow_saturated_does_not_block_fast_reserve() {
+    sluice::EngineOptions opts;
+    opts.compute_threads(5);
+    sluice::Engine eng;
+    SLC_CHECK(sluice::Engine::create(opts, eng) == SLC_OK);
+
+    /* (a) ResourceLane(K=4, R=1): 3 active SLOW permits saturate K-R=3; FAST still uses R=1 */
+    {
+        sluice::ResourceLane lane;
+        SLC_CHECK(sluice::ResourceLane::create(eng, 4, 1, nullptr, lane) == SLC_OK);
+
+        std::atomic<bool> release_slow{false};
+        std::atomic<int> slow_entered{0};
+        struct SlowHoldCtx {
+            std::atomic<bool>* rel;
+            std::atomic<int>* ent;
+        } slow_hold_ctx{&release_slow, &slow_entered};
+
+        std::vector<std::thread> slow_holder_threads;
+        slow_holder_threads.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            slow_holder_threads.emplace_back([&lane, &slow_hold_ctx, i]() {
+                slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+                slc_err_t rc = slc_lane_run_sync(
+                    lane.native_handle(), nullptr, static_cast<uint32_t>(i), SLC_LANE_SLOW,
+                    [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                        auto* c = static_cast<SlowHoldCtx*>(raw);
+                        c->ent->fetch_add(1, std::memory_order_acq_rel);
+                        while (!c->rel->load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        return SLC_OK;
+                    },
+                    &slow_hold_ctx, &leaf_rc);
+                SLC_CHECK(rc == SLC_OK && leaf_rc == SLC_OK);
+            });
+        }
+        while (slow_entered.load(std::memory_order_acquire) < 3) {
+            std::this_thread::yield();
+        }
+
+        /* 4th SLOW queues (active_permits == 3 == K - R) */
+        LaneOpBox slow_queued;
+        slc_err_t sq_leaf = SLC_OK;
+        slc_op_t sq_op = nullptr;
+        SLC_CHECK(slc_lane_run_async(
+                      lane.native_handle(), nullptr, 10, SLC_LANE_SLOW,
+                      &slow_queued.storage, &record_lane_leaf, &slow_queued,
+                      &record_lane_done, &slow_queued, &sq_leaf, &sq_op) == SLC_PENDING);
+        SLC_CHECK(slow_queued.cb_count.load(std::memory_order_acquire) == 0);
+
+        /* Burn kMaxFastSkips (4) + run additional FAST tasks on R=1 without blocking */
+        for (int i = 0; i < 8; ++i) {
+            LaneOpBox fast_box;
+            slc_err_t out_rc = SLC_ERR_INTERNAL;
+            SLC_CHECK(slc_lane_run_sync(
+                          lane.native_handle(), nullptr, static_cast<uint32_t>(20 + i),
+                          SLC_LANE_FAST, &record_lane_leaf, &fast_box, &out_rc) == SLC_OK);
+            SLC_CHECK(out_rc == SLC_OK);
+            SLC_CHECK(fast_box.leaf_count.load(std::memory_order_acquire) == 1);
+        }
+        SLC_CHECK(slow_queued.cb_count.load(std::memory_order_acquire) == 0);
+
+        /* Also verify drain_fifo_locked() path when R=1 is occupied by FAST-1, FAST-2 queues,
+         * and releasing ONLY FAST-1 starts FAST-2 BEFORE any of the 3 SLOW holders exit. */
+        std::atomic<bool> rel_fast_hold{false};
+        std::atomic<bool> fast_hold_entered{false};
+        struct FastHoldCtx {
+            std::atomic<bool>* rel;
+            std::atomic<bool>* ent;
+        } fh_ctx{&rel_fast_hold, &fast_hold_entered};
+        std::thread fast_holder_thread([&lane, &fh_ctx]() {
+            slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+            slc_err_t rc = slc_lane_run_sync(
+                lane.native_handle(), nullptr, 30, SLC_LANE_FAST,
+                [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                    auto* c = static_cast<FastHoldCtx*>(raw);
+                    c->ent->store(true, std::memory_order_release);
+                    while (!c->rel->load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    return SLC_OK;
+                },
+                &fh_ctx, &leaf_rc);
+            SLC_CHECK(rc == SLC_OK && leaf_rc == SLC_OK);
+        });
+        while (!fast_hold_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        LaneOpBox fast_queued;
+        slc_err_t fq_leaf = SLC_OK;
+        slc_op_t fq_op = nullptr;
+        SLC_CHECK(slc_lane_run_async(
+                      lane.native_handle(), nullptr, 31, SLC_LANE_FAST,
+                      &fast_queued.storage, &record_lane_leaf, &fast_queued,
+                      &record_lane_done, &fast_queued, &fq_leaf, &fq_op) == SLC_PENDING);
+        {
+            slc_lane_stats_t ls{};
+            SLC_CHECK(lane.stats(ls) == SLC_OK);
+            SLC_CHECK(ls.active_permits == 4u);
+            SLC_CHECK(ls.queued_fast == 1u);
+            SLC_CHECK(ls.queued_slow >= 1u);
+        }
+
+        /* Release ONLY FAST-1 while all 3 SLOW holders are STILL active */
+        rel_fast_hold.store(true, std::memory_order_release);
+        fast_holder_thread.join();
+        while (fast_queued.cb_count.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        SLC_CHECK(fast_queued.op_ec == SLC_OK && fast_queued.leaf_count.load() == 1);
+        SLC_CHECK(slow_queued.cb_count.load(std::memory_order_acquire) == 0);
+
+        /* Release slow holders -> slow_queued completes cleanly */
+        release_slow.store(true, std::memory_order_release);
+        for (auto& t : slow_holder_threads) {
+            t.join();
+        }
+        while (slow_queued.cb_count.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        SLC_CHECK(slow_queued.op_ec == SLC_OK && slow_queued.leaf_count.load() == 1);
+
+        /* Control: NOT slow-saturated (3 active FAST permits) -> 5th FAST IS throttled */
+        std::atomic<bool> rel_ctrl_fast{false};
+        std::atomic<int> ctrl_fast_entered{0};
+        struct CtrlFastCtx {
+            std::atomic<bool>* rel;
+            std::atomic<int>* ent;
+        } cfc{&rel_ctrl_fast, &ctrl_fast_entered};
+        std::vector<std::thread> ctrl_fast_threads;
+        ctrl_fast_threads.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            ctrl_fast_threads.emplace_back([&lane, &cfc, i]() {
+                slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+                slc_err_t rc = slc_lane_run_sync(
+                    lane.native_handle(), nullptr, static_cast<uint32_t>(40 + i), SLC_LANE_FAST,
+                    [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                        auto* c = static_cast<CtrlFastCtx*>(raw);
+                        c->ent->fetch_add(1, std::memory_order_acq_rel);
+                        while (!c->rel->load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        return SLC_OK;
+                    },
+                    &cfc, &leaf_rc);
+                SLC_CHECK(rc == SLC_OK && leaf_rc == SLC_OK);
+            });
+        }
+        while (ctrl_fast_entered.load(std::memory_order_acquire) < 3) {
+            std::this_thread::yield();
+        }
+
+        LaneOpBox ctrl_slow;
+        slc_err_t cs_leaf = SLC_OK;
+        slc_op_t cs_op = nullptr;
+        SLC_CHECK(slc_lane_run_async(
+                      lane.native_handle(), nullptr, 50, SLC_LANE_SLOW,
+                      &ctrl_slow.storage, &record_lane_leaf, &ctrl_slow,
+                      &record_lane_done, &ctrl_slow, &cs_leaf, &cs_op) == SLC_PENDING);
+
+        /* Burn 4 FAST skips on R=1 while 3 FAST permits occupy K-R (active_slow_permits_ == 0) */
+        for (int i = 0; i < 4; ++i) {
+            LaneOpBox fb;
+            slc_err_t out_rc = SLC_ERR_INTERNAL;
+            SLC_CHECK(slc_lane_run_sync(
+                          lane.native_handle(), nullptr, static_cast<uint32_t>(60 + i),
+                          SLC_LANE_FAST, &record_lane_leaf, &fb, &out_rc) == SLC_OK);
+        }
+
+        /* 5th FAST MUST queue behind ctrl_slow because slow quota is NOT saturated by slow tasks */
+        LaneOpBox ctrl_fast_blocked;
+        slc_err_t cfb_leaf = SLC_OK;
+        slc_op_t cfb_op = nullptr;
+        SLC_CHECK(slc_lane_run_async(
+                      lane.native_handle(), nullptr, 70, SLC_LANE_FAST,
+                      &ctrl_fast_blocked.storage, &record_lane_leaf, &ctrl_fast_blocked,
+                      &record_lane_done, &ctrl_fast_blocked, &cfb_leaf, &cfb_op) == SLC_PENDING);
+        SLC_CHECK(ctrl_slow.cb_count.load(std::memory_order_acquire) == 0);
+        SLC_CHECK(ctrl_fast_blocked.cb_count.load(std::memory_order_acquire) == 0);
+
+        rel_ctrl_fast.store(true, std::memory_order_release);
+        for (auto& t : ctrl_fast_threads) {
+            t.join();
+        }
+        while (ctrl_slow.cb_count.load(std::memory_order_acquire) == 0 ||
+               ctrl_fast_blocked.cb_count.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        SLC_CHECK(ctrl_slow.op_ec == SLC_OK && ctrl_fast_blocked.op_ec == SLC_OK);
+        SLC_CHECK(lane.close() == SLC_OK);
+    }
+
+    /* (b) ByteGate(1000, 200): SLOW lease saturates slow headroom -> FAST reserve stays usable;
+     *     when SLOW lease releases, preserved fast_skip_count still prioritizes waiting SLOW first. */
+    {
+        sluice::ByteGate gate;
+        SLC_CHECK(sluice::ByteGate::create(eng, 1000, 200, false, gate) == SLC_OK);
+
+        slc_lease_token_t slow_hold = 0;
+        SLC_CHECK(slc_gate_acquire_sync(
+                      gate.native_handle(), nullptr, 0, SLC_LANE_SLOW, 700, &slow_hold) == SLC_OK);
+
+        /* Slow request for 550 bytes cannot fit even if all FAST leases release (800 - 700 = 100 < 550) */
+        GateOpBox slow_wait;
+        slc_lease_token_t sw_tok = 0;
+        slc_op_t sw_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 1, SLC_LANE_SLOW, 550,
+                      &slow_wait.storage, &record_gate_cb, &slow_wait, &sw_tok, &sw_op) == SLC_PENDING);
+
+        /* Burn 4 FAST skips + verify 5th FAST acquire_sync (fast-path) succeeds immediately */
+        for (int i = 0; i < 5; ++i) {
+            slc_lease_token_t ft = 0;
+            SLC_CHECK(slc_gate_acquire_sync(
+                          gate.native_handle(), nullptr, static_cast<uint32_t>(2 + i),
+                          SLC_LANE_FAST, 150, &ft) == SLC_OK);
+            SLC_CHECK(slc_gate_release(gate.native_handle(), ft) == SLC_OK);
+        }
+        SLC_CHECK(slow_wait.cb_count.load(std::memory_order_acquire) == 0);
+
+        /* Hold 200 FAST (occupies full R=200 -> used=900); queue 300 FAST (blocked by total & R).
+         * Release 700 SLOW -> used=200, 550 SLOW grants FIRST (used=750), 300 FAST stays queued! */
+        slc_lease_token_t fast_hold = 0;
+        SLC_CHECK(slc_gate_acquire_sync(
+                      gate.native_handle(), nullptr, 10, SLC_LANE_FAST, 200, &fast_hold) == SLC_OK);
+        GateOpBox fast_wait;
+        slc_lease_token_t fw_tok = 0;
+        slc_op_t fw_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 11, SLC_LANE_FAST, 300,
+                      &fast_wait.storage, &record_gate_cb, &fast_wait, &fw_tok, &fw_op) == SLC_PENDING);
+
+        SLC_CHECK(slc_gate_release(gate.native_handle(), slow_hold) == SLC_OK);
+        SLC_CHECK(slow_wait.cb_count.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(slow_wait.ec == SLC_OK && slow_wait.lease != 0);
+        SLC_CHECK(fast_wait.cb_count.load(std::memory_order_acquire) == 0);
+
+        SLC_CHECK(slc_gate_release(gate.native_handle(), fast_hold) == SLC_OK);
+        SLC_CHECK(fast_wait.cb_count.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(fast_wait.ec == SLC_OK && fast_wait.lease != 0);
+
+        SLC_CHECK(slc_gate_release(gate.native_handle(), slow_wait.lease) == SLC_OK);
+        SLC_CHECK(slc_gate_release(gate.native_handle(), fast_wait.lease) == SLC_OK);
+        SLC_CHECK(gate.close() == SLC_OK);
+    }
+
+    /* (c) Astra P2 B1 exact counterexample: T=5, R=1, S0(2) held, S1(3) queued, MaxFastSkips reached:
+     *     A(1) grants occupying R=1; B(1) queues (MUST NOT borrow slow headroom);
+     *     releasing S0(2) immediately grants S1(3) strictly BEFORE B(1). */
+    {
+        sluice::ByteGate gate;
+        SLC_CHECK(sluice::ByteGate::create(eng, 5, 1, false, gate) == SLC_OK);
+
+        slc_lease_token_t s0 = 0;
+        SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, 0, SLC_LANE_SLOW, 2, &s0) == SLC_OK);
+
+        std::atomic<int> cb_order{0};
+        GateOpBox s1_box;
+        s1_box.order_seq = &cb_order;
+        slc_lease_token_t s1_tok = 0;
+        slc_op_t s1_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 1, SLC_LANE_SLOW, 3,
+                      &s1_box.storage, &record_gate_cb, &s1_box, &s1_tok, &s1_op) == SLC_PENDING);
+
+        /* Burn 4 FAST(1) skips */
+        for (int i = 0; i < 4; ++i) {
+            slc_lease_token_t ft = 0;
+            SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, static_cast<uint32_t>(2 + i),
+                                            SLC_LANE_FAST, 1, &ft) == SLC_OK);
+            SLC_CHECK(slc_gate_release(gate.native_handle(), ft) == SLC_OK);
+        }
+
+        /* A(1) occupies full R=1 */
+        slc_lease_token_t a_tok = 0;
+        SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, 10, SLC_LANE_FAST, 1, &a_tok) == SLC_OK);
+
+        /* B(1) MUST queue (SLC_PENDING) rather than borrowing slow headroom */
+        GateOpBox b_box;
+        b_box.order_seq = &cb_order;
+        slc_lease_token_t b_tok = 0;
+        slc_op_t b_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 11, SLC_LANE_FAST, 1,
+                      &b_box.storage, &record_gate_cb, &b_box, &b_tok, &b_op) == SLC_PENDING);
+        SLC_CHECK(s1_box.cb_count.load(std::memory_order_acquire) == 0);
+        SLC_CHECK(b_box.cb_count.load(std::memory_order_acquire) == 0);
+
+        /* Release S0(2): S1(3) MUST grant strictly before B(1) */
+        SLC_CHECK(slc_gate_release(gate.native_handle(), s0) == SLC_OK);
+        SLC_CHECK(s1_box.cb_count.load(std::memory_order_acquire) == 1 && s1_box.ec == SLC_OK);
+        SLC_CHECK(b_box.cb_count.load(std::memory_order_acquire) == 1 && b_box.ec == SLC_OK);
+        SLC_CHECK(s1_box.seq_num == 0);
+        SLC_CHECK(b_box.seq_num == 1);
+
+        SLC_CHECK(slc_gate_release(gate.native_handle(), a_tok) == SLC_OK);
+        SLC_CHECK(slc_gate_release(gate.native_handle(), s1_box.lease) == SLC_OK);
+        SLC_CHECK(slc_gate_release(gate.native_handle(), b_box.lease) == SLC_OK);
+        SLC_CHECK(gate.close() == SLC_OK);
+    }
+
+    /* (d) Astra R2 M1 exact 4-step drain_fifo_locked negative control:
+     *     T=5, R=1; hold S0(2) + X(1), queue S1(3); burn 4 FAST(1) skips;
+     *     A=FAST(1) fills R=1; B=FAST(1) queues (PENDING);
+     *     release X(1) -> physical free=2 >= 1, but fast headroom=0 -> B MUST stay queued;
+     *     release S0(2) -> S1(3) grants strictly before B(1). */
+    {
+        sluice::ByteGate gate;
+        SLC_CHECK(sluice::ByteGate::create(eng, 5, 1, false, gate) == SLC_OK);
+
+        slc_lease_token_t s0 = 0;
+        slc_lease_token_t x_tok = 0;
+        SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, 0, SLC_LANE_SLOW, 2, &s0) == SLC_OK);
+        SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, 1, SLC_LANE_SLOW, 1, &x_tok) == SLC_OK);
+
+        std::atomic<int> cb_order{0};
+        GateOpBox s1_box;
+        s1_box.order_seq = &cb_order;
+        slc_lease_token_t s1_tok = 0;
+        slc_op_t s1_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 2, SLC_LANE_SLOW, 3,
+                      &s1_box.storage, &record_gate_cb, &s1_box, &s1_tok, &s1_op) == SLC_PENDING);
+
+        for (int i = 0; i < 4; ++i) {
+            slc_lease_token_t ft = 0;
+            SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, static_cast<uint32_t>(3 + i),
+                                            SLC_LANE_FAST, 1, &ft) == SLC_OK);
+            SLC_CHECK(slc_gate_release(gate.native_handle(), ft) == SLC_OK);
+        }
+
+        slc_lease_token_t a_tok = 0;
+        SLC_CHECK(slc_gate_acquire_sync(gate.native_handle(), nullptr, 10, SLC_LANE_FAST, 1, &a_tok) == SLC_OK);
+
+        GateOpBox b_box;
+        b_box.order_seq = &cb_order;
+        slc_lease_token_t b_tok = 0;
+        slc_op_t b_op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async(
+                      gate.native_handle(), nullptr, 11, SLC_LANE_FAST, 1,
+                      &b_box.storage, &record_gate_cb, &b_box, &b_tok, &b_op) == SLC_PENDING);
+
+        /* Step 3: Release X(1) only; physical free=2 >= 1, yet B must remain queued in drain_fifo_locked */
+        SLC_CHECK(slc_gate_release(gate.native_handle(), x_tok) == SLC_OK);
+        SLC_CHECK(b_box.cb_count.load(std::memory_order_acquire) == 0);
+        SLC_CHECK(s1_box.cb_count.load(std::memory_order_acquire) == 0);
+        slc_gate_stats_t gs{};
+        SLC_CHECK(gate.stats(gs) == SLC_OK);
+        SLC_CHECK(gs.queued_fast == 1u);
+        SLC_CHECK(gs.queued_slow == 1u);
+
+        /* Step 4: Release S0(2); S1(3) MUST grant strictly before B(1) */
+        SLC_CHECK(slc_gate_release(gate.native_handle(), s0) == SLC_OK);
+        SLC_CHECK(s1_box.cb_count.load(std::memory_order_acquire) == 1 && s1_box.ec == SLC_OK);
+        SLC_CHECK(b_box.cb_count.load(std::memory_order_acquire) == 1 && b_box.ec == SLC_OK);
+        SLC_CHECK(s1_box.seq_num == 0);
+        SLC_CHECK(b_box.seq_num == 1);
+
+        SLC_CHECK(slc_gate_release(gate.native_handle(), a_tok) == SLC_OK);
+        SLC_CHECK(slc_gate_release(gate.native_handle(), s1_box.lease) == SLC_OK);
+        SLC_CHECK(slc_gate_release(gate.native_handle(), b_box.lease) == SLC_OK);
+        SLC_CHECK(gate.close() == SLC_OK);
+    }
+
+    SLC_CHECK(eng.close(5000) == SLC_OK);
+    std::printf("  [ok] test_fast_skip_slow_saturated_does_not_block_fast_reserve\n");
+}
+
+void test_resource_lane_run_sync_no_thread_hijack() {
+    sluice::EngineOptions opts;
+    opts.compute_threads(2);
+    sluice::Engine eng;
+    SLC_CHECK(sluice::Engine::create(opts, eng) == SLC_OK);
+
+    sluice::ResourceLane lane;
+    SLC_CHECK(sluice::ResourceLane::create(eng, 1, 0, nullptr, lane) == SLC_OK);
+
+    struct SharedState {
+        std::atomic<bool> a_entered{false};
+        std::atomic<bool> b_queued_ready{false};
+        std::thread::id tid_a{};
+        std::thread::id tid_b{};
+        std::thread::id leaf_b_tid{};
+    } st;
+
+    std::thread thread_a([&]() {
+        st.tid_a = std::this_thread::get_id();
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+        slc_err_t rc = slc_lane_run_sync(
+            lane.native_handle(), nullptr, 0, SLC_LANE_FAST,
+            [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                auto* s = static_cast<SharedState*>(raw);
+                s->a_entered.store(true, std::memory_order_release);
+                while (!s->b_queued_ready.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return SLC_OK;
+            },
+            &st, &leaf_rc);
+        SLC_CHECK(rc == SLC_OK && leaf_rc == SLC_OK);
+    });
+
+    while (!st.a_entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::thread thread_b([&]() {
+        st.tid_b = std::this_thread::get_id();
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+        slc_err_t rc = slc_lane_run_sync(
+            lane.native_handle(), nullptr, 1, SLC_LANE_FAST,
+            [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                auto* s = static_cast<SharedState*>(raw);
+                s->leaf_b_tid = std::this_thread::get_id();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                return SLC_OK;
+            },
+            &st, &leaf_rc);
+        SLC_CHECK(rc == SLC_OK && leaf_rc == SLC_OK);
+    });
+
+    /* Wait until Thread B is definitely inside run_sync queue wait, then let Thread A finish */
+    for (;;) {
+        slc_lane_stats_t ls{};
+        SLC_CHECK(lane.stats(ls) == SLC_OK);
+        if (ls.queued_fast >= 1u) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    st.b_queued_ready.store(true, std::memory_order_release);
+
+    thread_a.join();
+    thread_b.join();
+    SLC_CHECK(st.leaf_b_tid == st.tid_b);
+    SLC_CHECK(st.leaf_b_tid != st.tid_a);
+
+    /* Multi-hop A -> B -> C -> D run_sync chain (K=1, R=0): strict FIFO + per-thread tid ownership */
+    {
+        struct ChainState {
+            std::atomic<bool> a_entered{false};
+            std::atomic<bool> chain_queued{false};
+            std::atomic<int> exec_seq{0};
+            std::thread::id owner_tid[4]{};
+            std::thread::id leaf_tid[4]{};
+            int order[4]{-1, -1, -1, -1};
+        } chain;
+
+        std::thread ta([&]() {
+            chain.owner_tid[0] = std::this_thread::get_id();
+            slc_err_t lrc = SLC_OK;
+            SLC_CHECK(slc_lane_run_sync(
+                          lane.native_handle(), nullptr, 0, SLC_LANE_FAST,
+                          [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                              auto* c = static_cast<ChainState*>(raw);
+                              c->leaf_tid[0] = std::this_thread::get_id();
+                              c->order[0] = c->exec_seq.fetch_add(1, std::memory_order_acq_rel);
+                              c->a_entered.store(true, std::memory_order_release);
+                              while (!c->chain_queued.load(std::memory_order_acquire)) {
+                                  std::this_thread::yield();
+                              }
+                              return SLC_OK;
+                          },
+                          &chain, &lrc) == SLC_OK);
+        });
+        while (!chain.a_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        std::vector<std::thread> chain_waiters;
+        for (int idx = 1; idx <= 3; ++idx) {
+            chain_waiters.emplace_back([&lane, &chain, idx]() {
+                struct HopArg { ChainState* cs; int i; } harg{&chain, idx};
+                chain.owner_tid[idx] = std::this_thread::get_id();
+                slc_err_t lrc = SLC_OK;
+                SLC_CHECK(slc_lane_run_sync(
+                              lane.native_handle(), nullptr, static_cast<uint32_t>(idx), SLC_LANE_FAST,
+                              [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                                  auto* h = static_cast<HopArg*>(raw);
+                                  h->cs->leaf_tid[h->i] = std::this_thread::get_id();
+                                  h->cs->order[h->i] = h->cs->exec_seq.fetch_add(1, std::memory_order_acq_rel);
+                                  return SLC_OK;
+                              },
+                              &harg, &lrc) == SLC_OK);
+            });
+            for (;;) {
+                slc_lane_stats_t ls{};
+                SLC_CHECK(lane.stats(ls) == SLC_OK);
+                if (ls.queued_fast >= static_cast<uint64_t>(idx)) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        }
+        chain.chain_queued.store(true, std::memory_order_release);
+        ta.join();
+        for (auto& w : chain_waiters) {
+            w.join();
+        }
+        for (int i = 0; i < 4; ++i) {
+            SLC_CHECK(chain.leaf_tid[i] == chain.owner_tid[i]);
+            SLC_CHECK(chain.order[i] == i);
+        }
+    }
+
+    /* Destroy lifecycle while queued run_sync holder B is inside leaf_fn: BUSY -> OK after B returns */
+    {
+        sluice::ResourceLane life_lane;
+        SLC_CHECK(sluice::ResourceLane::create(eng, 1, 0, nullptr, life_lane) == SLC_OK);
+
+        std::atomic<bool> hold_ent{false};
+        std::atomic<bool> hold_rel{false};
+        struct HoldArg { std::atomic<bool>* e; std::atomic<bool>* r; } ha{&hold_ent, &hold_rel};
+        std::thread holder([&]() {
+            slc_err_t lrc = SLC_OK;
+            SLC_CHECK(slc_lane_run_sync(
+                          life_lane.native_handle(), nullptr, 0, SLC_LANE_FAST,
+                          [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                              auto* h = static_cast<HoldArg*>(raw);
+                              h->e->store(true, std::memory_order_release);
+                              while (!h->r->load(std::memory_order_acquire)) {
+                                  std::this_thread::yield();
+                              }
+                              return SLC_OK;
+                          },
+                          &ha, &lrc) == SLC_OK);
+        });
+        while (!hold_ent.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        std::atomic<bool> b_in_leaf{false};
+        std::atomic<bool> b_release{false};
+        struct BArg { std::atomic<bool>* in; std::atomic<bool>* rel; } ba{&b_in_leaf, &b_release};
+        std::thread waiter_b([&]() {
+            slc_err_t lrc = SLC_OK;
+            SLC_CHECK(slc_lane_run_sync(
+                          life_lane.native_handle(), nullptr, 1, SLC_LANE_FAST,
+                          [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                              auto* b = static_cast<BArg*>(raw);
+                              b->in->store(true, std::memory_order_release);
+                              while (!b->rel->load(std::memory_order_acquire)) {
+                                  std::this_thread::yield();
+                              }
+                              return SLC_OK;
+                          },
+                          &ba, &lrc) == SLC_OK);
+        });
+        for (;;) {
+            slc_lane_stats_t ls{};
+            SLC_CHECK(life_lane.stats(ls) == SLC_OK);
+            if (ls.queued_fast >= 1u) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        hold_rel.store(true, std::memory_order_release);
+        holder.join();
+
+        while (!b_in_leaf.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        SLC_CHECK(slc_lane_destroy(life_lane.native_handle()) == SLC_ERR_BUSY);
+
+        b_release.store(true, std::memory_order_release);
+        waiter_b.join();
+        SLC_CHECK(life_lane.close() == SLC_OK);
+    }
+
+    /* Also check group-cancel during run_sync queue wait leaks 0 permits */
+    {
+        sluice::TaskGroup grp;
+        SLC_CHECK(sluice::TaskGroup::create(eng, SLC_LANE_FAST, 0, grp) == SLC_OK);
+
+        std::atomic<bool> h_entered{false};
+        std::atomic<bool> h_release{false};
+        struct HCtx {
+            std::atomic<bool>* ent;
+            std::atomic<bool>* rel;
+        } hctx{&h_entered, &h_release};
+        std::thread holder([&]() {
+            slc_err_t lrc = SLC_OK;
+            SLC_CHECK(slc_lane_run_sync(
+                          lane.native_handle(), nullptr, 0, SLC_LANE_FAST,
+                          [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+                              auto* c = static_cast<HCtx*>(raw);
+                              c->ent->store(true, std::memory_order_release);
+                              while (!c->rel->load(std::memory_order_acquire)) {
+                                  std::this_thread::yield();
+                              }
+                              return SLC_OK;
+                          },
+                          &hctx, &lrc) == SLC_OK);
+        });
+        while (!h_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        std::atomic<slc_err_t> cancelled_rc{SLC_OK};
+        std::thread waiter([&]() {
+            slc_err_t lrc = SLC_OK;
+            cancelled_rc.store(
+                slc_lane_run_sync(
+                    lane.native_handle(), grp.native_handle(), 5, SLC_LANE_FAST,
+                    [](uint32_t, void*, void*) noexcept -> slc_err_t {
+                        SLC_CHECK(false && "Cancelled run_sync leaf must not run");
+                        return SLC_OK;
+                    },
+                    nullptr, &lrc),
+                std::memory_order_release);
+        });
+        for (;;) {
+            slc_lane_stats_t ls{};
+            SLC_CHECK(lane.stats(ls) == SLC_OK);
+            if (ls.queued_fast >= 1u) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        SLC_CHECK(grp.request_cancel(5, SLC_ERR_CANCELLED) == SLC_OK);
+        waiter.join();
+        SLC_CHECK(cancelled_rc.load(std::memory_order_acquire) == SLC_ERR_CANCELLED);
+
+        h_release.store(true, std::memory_order_release);
+        holder.join();
+
+        slc_lane_stats_t ls_after{};
+        SLC_CHECK(lane.stats(ls_after) == SLC_OK);
+        SLC_CHECK(ls_after.active_permits == 0u);
+        SLC_CHECK(grp.seal() == SLC_OK);
+        SLC_CHECK(grp.close() == SLC_OK);
+    }
+
+    SLC_CHECK(lane.close() == SLC_OK);
+    SLC_CHECK(eng.close(5000) == SLC_OK);
+    std::printf("  [ok] test_resource_lane_run_sync_no_thread_hijack\n");
+}
+
 } // namespace
 
 int main() {
@@ -1600,6 +2246,8 @@ int main() {
     test_ordered_committer();
     test_soft_timeout_and_group_lease_and_quiesce();
     test_group_cancel_concurrent_release_linearization();
+    test_fast_skip_slow_saturated_does_not_block_fast_reserve();
+    test_resource_lane_run_sync_no_thread_hijack();
     std::printf("test_week2_primitives passed\n");
     return 0;
 }

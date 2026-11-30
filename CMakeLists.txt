@@ -4,6 +4,7 @@ project(sluice VERSION 0.1.0 LANGUAGES C CXX)
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
 option(SLUICE_BUILD_ASIO_TESTS "Build Standalone Asio integration smoke tests" OFF)
+option(SLUICE_BUILD_EXAMPLES "Build Sluice example programs" OFF)
 option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
 option(SLUICE_ENABLE_ASSERTS "Keep runtime assert() enabled (-UNDEBUG) in optimized/sanitizer builds" OFF)
 
@@ -188,6 +189,16 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_week2_primitives COMMAND test_week2_primitives)
 
+    add_executable(test_week3_chaos tests/test_week3_chaos.cc)
+    target_link_libraries(test_week3_chaos PRIVATE sluice Threads::Threads)
+    set_target_properties(test_week3_chaos PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_week3_chaos PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_week3_chaos COMMAND test_week3_chaos)
+
     if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
         add_test(
             NAME audit_symbols
@@ -246,5 +257,54 @@ if(SLUICE_BUILD_TESTS)
         )
         target_compile_options(test_asio_real_l0 PRIVATE -Wall -Wextra -Wpedantic -Werror)
         add_test(NAME test_asio_real_l0 COMMAND test_asio_real_l0)
+
+        add_executable(test_asio_chaos tests/test_asio_chaos.cc)
+        target_link_libraries(test_asio_chaos PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(test_asio_chaos PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_asio_chaos PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME test_asio_chaos COMMAND test_asio_chaos)
+    endif()
+endif()
+
+if(SLUICE_BUILD_EXAMPLES)
+    enable_testing()
+
+    add_executable(example_c99_gate_lane_committer examples/c99_gate_lane_committer.c)
+    target_link_libraries(example_c99_gate_lane_committer PRIVATE sluice)
+    set_target_properties(example_c99_gate_lane_committer PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(example_c99_gate_lane_committer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME example_c99_gate_lane_committer COMMAND example_c99_gate_lane_committer)
+
+    add_executable(example_cpp_raii_pipeline examples/cpp_raii_pipeline.cc)
+    target_link_libraries(example_cpp_raii_pipeline PRIVATE sluice Threads::Threads)
+    set_target_properties(example_cpp_raii_pipeline PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cpp_raii_pipeline PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME example_cpp_raii_pipeline COMMAND example_cpp_raii_pipeline)
+
+    if(SLUICE_BUILD_ASIO_TESTS)
+        if(NOT TARGET asio::asio)
+            find_package(asio CONFIG REQUIRED)
+        endif()
+        add_executable(example_asio_coro_pipeline examples/asio_coro_pipeline.cc)
+        target_link_libraries(example_asio_coro_pipeline PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(example_asio_coro_pipeline PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(example_asio_coro_pipeline PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME example_asio_coro_pipeline COMMAND example_asio_coro_pipeline)
     endif()
 endif()

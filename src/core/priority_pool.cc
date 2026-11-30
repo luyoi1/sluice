@@ -381,6 +381,7 @@ slc_err_t EngineCore::track_op_begin() noexcept {
         return SLC_ERR_ENGINE_CLOSING;
     }
     ++tracked_ops_;
+    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
     return SLC_OK;
 }
 
@@ -396,6 +397,7 @@ slc_err_t EngineCore::track_op_clone() noexcept {
         return SLC_ERR_INVALID_ARG;
     }
     ++tracked_ops_;
+    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
     return SLC_OK;
 }
 
@@ -408,6 +410,7 @@ slc_err_t EngineCore::track_op_end() noexcept {
         return SLC_ERR_INVALID_ARG;
     }
     --tracked_ops_;
+    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
     if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
         quiesce_cv_.notify_all();
     }
@@ -474,19 +477,25 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
         }
         node->enqueue_seq = ++enqueue_seq_;
         ++active_tasks_;
+        stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
         if (prio == SLC_PRIO_P0_EGRESS) {
             q_p0_.push(node);
+            stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
         } else if (prio == SLC_PRIO_P1_COMPUTE) {
             if (lane_cls == SLC_LANE_FAST) {
                 q_p1_fast_.push(node);
+                stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
             } else {
                 q_p1_slow_.push(node);
+                stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
             }
         } else {
             if (lane_cls == SLC_LANE_FAST) {
                 q_p2_fast_.push(node);
+                stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
             } else {
                 q_p2_slow_.push(node);
+                stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
             }
         }
         work_cv_.notify_one();
@@ -601,6 +610,11 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             for (;;) {
                 node = pop_next_locked();
                 if (node != nullptr) {
+                    stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
+                    stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
+                    stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
+                    stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
+                    stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
                     break;
                 }
                 if (stop_workers_) {
@@ -669,6 +683,8 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 delete node;
             }
             --active_tasks_;
+            stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
+            stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
             if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
                 quiesce_cv_.notify_all();
             }
@@ -688,6 +704,23 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
 uint32_t EngineCore::next_gate_salt() noexcept {
     static std::atomic<uint32_t> g_gate_salt_seq{1};
     return g_gate_salt_seq.fetch_add(0x9E3779B9u, std::memory_order_relaxed);
+}
+
+slc_err_t EngineCore::get_stats(slc_engine_stats_t& out) const noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    out.worker_count = num_threads_;
+    out.closing = atomic_closing_.load(std::memory_order_relaxed) ? 1u : 0u;
+    out.active_tasks = stat_active_tasks_.load(std::memory_order_relaxed);
+    out.tracked_ops = stat_tracked_ops_.load(std::memory_order_relaxed);
+    out.queued_p0 = stat_queued_p0_.load(std::memory_order_relaxed);
+    out.queued_p1_fast = stat_queued_p1_fast_.load(std::memory_order_relaxed);
+    out.queued_p1_slow = stat_queued_p1_slow_.load(std::memory_order_relaxed);
+    out.queued_p2_fast = stat_queued_p2_fast_.load(std::memory_order_relaxed);
+    out.queued_p2_slow = stat_queued_p2_slow_.load(std::memory_order_relaxed);
+    out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
+    return SLC_OK;
 }
 
 } // namespace core

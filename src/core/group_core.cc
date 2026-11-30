@@ -105,6 +105,8 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
 void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) noexcept {
     cancel_active_ = true;
     cancel_from_ordinal_ = std::min(cancel_from_ordinal_, from_ordinal);
+    stat_cancel_active_.store(1u, std::memory_order_relaxed);
+    stat_cancel_from_ordinal_.store(cancel_from_ordinal_, std::memory_order_relaxed);
     if (!has_term_reason_) {
         has_term_reason_ = true;
         term_ord_ = cancel_from_ordinal_;
@@ -157,6 +159,7 @@ void GroupCore::link_pending_op_locked(OpState* op) noexcept {
     op->grp_linked = true;
     op->grp_cancel_sent = false;
     ++in_flight_group_ops_;
+    stat_pending_ops_.store(in_flight_group_ops_, std::memory_order_relaxed);
 }
 
 void GroupCore::unlink_pending_op(OpState* op) noexcept {
@@ -179,6 +182,7 @@ void GroupCore::unlink_pending_op(OpState* op) noexcept {
     op->grp_linked = false;
     if (in_flight_group_ops_ > 0u) {
         --in_flight_group_ops_;
+        stat_pending_ops_.store(in_flight_group_ops_, std::memory_order_relaxed);
     }
     if (in_flight_group_ops_ == 0u && state_ == State::Drained) {
         drained_cv_.notify_all();
@@ -293,6 +297,7 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
                 : SLC_ERR_CANCELLED;
         }
         ++active_tickets_;
+        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
     }
 
     slc_err_t post_rc = engine_->post(base_prio, lane_cls_, fn, task_ctx, destroy_ctx,
@@ -301,12 +306,15 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
     if (post_rc != SLC_OK) {
         LockGuard lk(mu_);
         --active_tickets_;
+        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
         if (state_ == State::Sealed && active_tickets_ == 0) {
             state_ = State::Drained;
+            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
             drained_cv_.notify_all();
         }
         return post_rc;
     }
+    stat_submitted_tasks_.fetch_add(1u, std::memory_order_relaxed);
     return SLC_OK;
 }
 
@@ -317,8 +325,10 @@ slc_err_t GroupCore::seal() noexcept {
     LockGuard lk(mu_);
     if (state_ == State::Open) {
         state_ = State::Sealed;
+        stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
         if (active_tickets_ == 0) {
             state_ = State::Drained;
+            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
             drained_cv_.notify_all();
         }
     }
@@ -338,9 +348,12 @@ void GroupCore::finish_task() noexcept {
     LockGuard lk(mu_);
     if (active_tickets_ > 0) {
         --active_tickets_;
+        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
     }
+    stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
     if (state_ == State::Sealed && active_tickets_ == 0) {
         state_ = State::Drained;
+        stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
         drained_cv_.notify_all();
     }
 }
@@ -362,8 +375,10 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
         }
         if (state_ == State::Open) {
             state_ = State::Sealed;
+            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
             if (active_tickets_ == 0) {
                 state_ = State::Drained;
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
                 drained_cv_.notify_all();
                 return SLC_OK;
             }
@@ -445,12 +460,15 @@ slc_err_t GroupCore::report_error(uint32_t failing_ordinal, slc_err_t err) noexc
         LockGuard lk(mu_);
         if (!has_task_err_ || failing_ordinal < min_err_ord_) {
             has_task_err_ = true;
+            stat_has_task_err_.store(1u, std::memory_order_relaxed);
             min_err_ord_ = failing_ordinal;
             min_err_ = err;
         }
         if (failing_ordinal < UINT32_MAX) {
             cancel_active_ = true;
             cancel_from_ordinal_ = std::min(cancel_from_ordinal_, failing_ordinal + 1u);
+            stat_cancel_active_.store(1u, std::memory_order_relaxed);
+            stat_cancel_from_ordinal_.store(cancel_from_ordinal_, std::memory_order_relaxed);
             cancel_matching_ops_locked(failing_ordinal + 1u, SLC_ERR_CANCELLED,
                                        batch_head, batch_tail);
         }
@@ -523,6 +541,32 @@ slc_err_t GroupCore::destroy() noexcept {
     engine_->unregister_group(this);
     engine_->release_child_handle();
     delete this;
+    return SLC_OK;
+}
+
+slc_err_t GroupCore::get_stats(slc_group_stats_t& out) const noexcept {
+    static_assert(static_cast<uint32_t>(State::Open) == SLC_GROUP_STATE_OPEN,
+                  "SLC_GROUP_STATE_OPEN mismatch");
+    static_assert(static_cast<uint32_t>(State::Sealed) == SLC_GROUP_STATE_SEALED,
+                  "SLC_GROUP_STATE_SEALED mismatch");
+    static_assert(static_cast<uint32_t>(State::Drained) == SLC_GROUP_STATE_DRAINED,
+                  "SLC_GROUP_STATE_DRAINED mismatch");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "uint32_t stats atomic must be lock-free");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "uint64_t stats atomic must be lock-free");
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    out.state = stat_state_.load(std::memory_order_relaxed);
+    out.cancel_active = stat_cancel_active_.load(std::memory_order_relaxed);
+    out.cancel_from_ordinal = stat_cancel_from_ordinal_.load(std::memory_order_relaxed);
+    out.has_task_err = stat_has_task_err_.load(std::memory_order_relaxed);
+    out.active_tickets = stat_active_tickets_.load(std::memory_order_relaxed);
+    out.pending_ops = stat_pending_ops_.load(std::memory_order_relaxed);
+    /* Read completed_tasks before submitted_tasks to minimize inverted transient diffs */
+    out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
+    out.submitted_tasks = stat_submitted_tasks_.load(std::memory_order_relaxed);
     return SLC_OK;
 }
 

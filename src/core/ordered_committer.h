@@ -5,6 +5,7 @@
 
 #include <sluice/sluice_c.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace sluice {
@@ -27,6 +28,7 @@ public:
     slc_err_t destroy() noexcept;
 
     void on_engine_closing() noexcept;
+    slc_err_t get_stats(slc_committer_stats_t& out) const noexcept;
 
 private:
     struct Slot {
@@ -65,7 +67,15 @@ private:
     bool     done_ = false;
     bool     drain_cb_active_ = false;
     pthread_t drain_tid_{};
+    uint32_t buffered_items_ = 0;
     uint32_t waiters_ = 0;
+
+    std::atomic<uint32_t> stat_next_commit_ord_{0};
+    std::atomic<uint32_t> stat_buffered_items_{0};
+    std::atomic<uint32_t> stat_failed_{0};
+    std::atomic<uint32_t> stat_done_{0};
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "OrderedCommitterCore stats atomics must be lock-free");
 };
 
 } // namespace core

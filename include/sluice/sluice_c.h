@@ -25,7 +25,13 @@ extern "C" {
 #  endif
 #endif
 
-#define SLC_ABI_VERSION_1 0x00010000u
+#define SLC_ABI_VERSION_1   0x00010000u
+#define SLC_ABI_VERSION_1_1 0x00010100u
+#define SLC_ABI_MAJOR(ver)  (((uint32_t)(ver)) >> 16)
+
+#define SLC_GROUP_STATE_OPEN    ((uint32_t)0u)
+#define SLC_GROUP_STATE_SEALED  ((uint32_t)1u)
+#define SLC_GROUP_STATE_DRAINED ((uint32_t)2u)
 
 typedef int32_t  slc_err_t;
 typedef uint8_t  slc_priority_t;
@@ -218,6 +224,10 @@ SLC_API slc_err_t slc_lane_create(slc_engine_t eng, uint32_t capacity_k, uint32_
  *   in which case leaf_fn was NOT executed).
  * - If out_leaf_rc != NULL, *out_leaf_rc is initialized to SLC_OK and receives leaf_fn's return value
  *   when op_ec == SLC_OK.
+ * - Thread ownership contract: queued slc_lane_run_sync() waiters always execute leaf_fn on their
+ *   own initiating thread via permit handoff (never hijacking the permit-releasing thread). Note that
+ *   if slc_lane_run_async() operations are mixed on the same lane, async completions still execute
+ *   their leaf_fn inline on the permit-releasing thread.
  */
 SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
                                     slc_lane_class_t cls, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
@@ -278,6 +288,92 @@ SLC_API slc_err_t slc_group_report_error(slc_group_t grp, uint32_t failing_ordin
 SLC_API slc_err_t slc_group_min_error(slc_group_t grp, uint32_t* out_ord, slc_err_t* out_err);
 /* Single-owner destroy: all other API calls on grp must happen-before slc_group_destroy */
 SLC_API slc_err_t slc_group_destroy(slc_group_t grp);
+
+/*
+ * SLUICE_1.1 Lock-Free Read-Only Observation Snapshots:
+ * - When out_stats is non-NULL, it MUST point to at least 4 readable bytes for struct_size
+ *   (and when struct_size >= 8, readable abi_version at offset [4, 8)). Callers SHOULD
+ *   zero-initialize the struct and set struct_size = sizeof(*out_stats) and abi_version =
+ *   SLC_ABI_VERSION_1_1 (any major-1 version is accepted; SLC_ABI_MAJOR(ver) == 1).
+ * - abi_version is an in/out field (library writes back SLC_ABI_VERSION_1_1 into the returned
+ *   prefix), while struct_size is preserved unchanged and bytes beyond struct_size are untouched.
+ * - All slc_*_get_stats() functions are lock-free and allocation-free (safe to call from
+ *   worker/sink/leaf callbacks or concurrent observer threads) and return best-effort
+ *   point-in-time instantaneous snapshots (NOT cross-field linearization primitives; callers
+ *   computing derived differences such as submitted_tasks - completed_tasks should use
+ *   saturating subtraction).
+ */
+typedef struct slc_engine_stats_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t worker_count;
+    uint32_t closing;
+    uint64_t active_tasks;
+    uint64_t tracked_ops;
+    uint64_t queued_p0;
+    uint64_t queued_p1_fast;
+    uint64_t queued_p1_slow;
+    uint64_t queued_p2_fast;
+    uint64_t queued_p2_slow;
+    uint64_t completed_tasks;
+} slc_engine_stats_t;
+
+typedef struct slc_gate_stats_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int64_t  total_bytes;
+    int64_t  fast_reserve_bytes;
+    int64_t  used_bytes;
+    uint64_t active_leases;
+    uint64_t queued_fast;
+    uint64_t queued_slow;
+    uint64_t total_grants;
+    uint64_t total_cancellations;
+    uint64_t fast_skips_observed;
+} slc_gate_stats_t;
+
+typedef struct slc_lane_stats_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t capacity_k;
+    uint32_t fast_reserve_k;
+    uint32_t active_permits;
+    uint32_t reserved0;
+    uint64_t queued_fast;
+    uint64_t queued_slow;
+    uint64_t total_runs;
+    uint64_t total_cancellations;
+} slc_lane_stats_t;
+
+typedef struct slc_committer_stats_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t total_items;
+    uint32_t window_size;
+    uint32_t next_commit_ord;
+    uint32_t buffered_items;
+    uint32_t failed;
+    uint32_t done;
+} slc_committer_stats_t;
+
+typedef struct slc_group_stats_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t state;
+    uint32_t cancel_active;
+    uint32_t cancel_from_ordinal;
+    uint32_t has_task_err;
+    uint64_t active_tickets;
+    uint64_t pending_ops;
+    uint64_t submitted_tasks;
+    uint64_t completed_tasks;
+} slc_group_stats_t;
+
+SLC_API slc_err_t slc_engine_get_stats(slc_engine_t engine, slc_engine_stats_t* out_stats);
+SLC_API slc_err_t slc_gate_get_stats(slc_gate_t gate, slc_gate_stats_t* out_stats);
+SLC_API slc_err_t slc_lane_get_stats(slc_lane_t lane, slc_lane_stats_t* out_stats);
+SLC_API slc_err_t slc_committer_get_stats(slc_committer_t committer, slc_committer_stats_t* out_stats);
+SLC_API slc_err_t slc_group_get_stats(slc_group_t grp, slc_group_stats_t* out_stats);
 
 #ifdef __cplusplus
 }

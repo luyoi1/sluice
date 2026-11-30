@@ -1,38 +1,43 @@
-slc_abi_version
-slc_committer_create
-slc_committer_destroy
-slc_committer_submit
-slc_committer_wait_all
-slc_engine_create
-slc_engine_destroy
-slc_engine_in_worker_thread
-slc_engine_options_init
-slc_engine_post
-slc_engine_request_close
-slc_engine_track_op_begin
-slc_engine_track_op_clone
-slc_engine_track_op_end
-slc_engine_worker_count
-slc_err_str
-slc_gate_acquire_async
-slc_gate_acquire_sync
-slc_gate_create
-slc_gate_destroy
-slc_gate_release
-slc_group_create
-slc_group_destroy
-slc_group_min_error
-slc_group_report_error
-slc_group_request_cancel
-slc_group_seal
-slc_group_submit
-slc_group_wait_sync
-slc_lane_create
-slc_lane_destroy
-slc_lane_ops_init
-slc_lane_run_async
-slc_lane_run_sync
-slc_op_cancel
-slc_slot_borrow
-slc_slot_unborrow
-slc_slot_workspace_ops_init
+slc_abi_version @@SLUICE_1.0
+slc_committer_create @@SLUICE_1.0
+slc_committer_destroy @@SLUICE_1.0
+slc_committer_get_stats @@SLUICE_1.1
+slc_committer_submit @@SLUICE_1.0
+slc_committer_wait_all @@SLUICE_1.0
+slc_engine_create @@SLUICE_1.0
+slc_engine_destroy @@SLUICE_1.0
+slc_engine_get_stats @@SLUICE_1.1
+slc_engine_in_worker_thread @@SLUICE_1.0
+slc_engine_options_init @@SLUICE_1.0
+slc_engine_post @@SLUICE_1.0
+slc_engine_request_close @@SLUICE_1.0
+slc_engine_track_op_begin @@SLUICE_1.0
+slc_engine_track_op_clone @@SLUICE_1.0
+slc_engine_track_op_end @@SLUICE_1.0
+slc_engine_worker_count @@SLUICE_1.0
+slc_err_str @@SLUICE_1.0
+slc_gate_acquire_async @@SLUICE_1.0
+slc_gate_acquire_sync @@SLUICE_1.0
+slc_gate_create @@SLUICE_1.0
+slc_gate_destroy @@SLUICE_1.0
+slc_gate_get_stats @@SLUICE_1.1
+slc_gate_release @@SLUICE_1.0
+slc_group_create @@SLUICE_1.0
+slc_group_destroy @@SLUICE_1.0
+slc_group_get_stats @@SLUICE_1.1
+slc_group_min_error @@SLUICE_1.0
+slc_group_report_error @@SLUICE_1.0
+slc_group_request_cancel @@SLUICE_1.0
+slc_group_seal @@SLUICE_1.0
+slc_group_submit @@SLUICE_1.0
+slc_group_wait_sync @@SLUICE_1.0
+slc_lane_create @@SLUICE_1.0
+slc_lane_destroy @@SLUICE_1.0
+slc_lane_get_stats @@SLUICE_1.1
+slc_lane_ops_init @@SLUICE_1.0
+slc_lane_run_async @@SLUICE_1.0
+slc_lane_run_sync @@SLUICE_1.0
+slc_op_cancel @@SLUICE_1.0
+slc_slot_borrow @@SLUICE_1.0
+slc_slot_unborrow @@SLUICE_1.0
+slc_slot_workspace_ops_init @@SLUICE_1.0

@@ -148,6 +148,7 @@ public:
     bool is_closing() const noexcept;
     uint32_t worker_count() const noexcept { return num_threads_; }
     bool in_worker_thread() const noexcept;
+    slc_err_t get_stats(slc_engine_stats_t& out) const noexcept;
 
     bool try_enter_worker_block() noexcept {
         if (!in_worker_thread()) {
@@ -234,6 +235,17 @@ private:
     std::atomic<bool>     atomic_closing_{false};
     std::atomic<uint64_t> live_children_{0};
     std::atomic<uint32_t> blocked_workers_{0};
+
+    std::atomic<uint64_t> stat_active_tasks_{0};
+    std::atomic<uint64_t> stat_tracked_ops_{0};
+    std::atomic<uint64_t> stat_queued_p0_{0};
+    std::atomic<uint64_t> stat_queued_p1_fast_{0};
+    std::atomic<uint64_t> stat_queued_p1_slow_{0};
+    std::atomic<uint64_t> stat_queued_p2_fast_{0};
+    std::atomic<uint64_t> stat_queued_p2_slow_{0};
+    std::atomic<uint64_t> stat_completed_tasks_{0};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "EngineCore stats atomics must be lock-free");
 
     Mutex                         registry_mu_;
     RawPtrList<GroupCore>         groups_;

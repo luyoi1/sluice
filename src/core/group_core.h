@@ -36,6 +36,7 @@ public:
     slc_err_t request_cancel(uint32_t from_ordinal, slc_err_t reason) noexcept;
     slc_err_t report_error(uint32_t failing_ordinal, slc_err_t err) noexcept;
     slc_err_t min_error(uint32_t* out_ord, slc_err_t* out_err) const noexcept;
+    slc_err_t get_stats(slc_group_stats_t& out) const noexcept;
     slc_err_t destroy() noexcept;
 
     bool try_begin_task(uint32_t ordinal) noexcept;
@@ -106,6 +107,16 @@ private:
      * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_. */
     std::atomic<uint64_t> cancel_watermark_{UINT64_MAX};
     std::atomic<int32_t>  cancel_reason_{SLC_ERR_CANCELLED};
+
+    /* Lock-free observation mirrors updated under mu_ */
+    std::atomic<uint32_t> stat_state_{static_cast<uint32_t>(State::Open)};
+    std::atomic<uint32_t> stat_cancel_active_{0};
+    std::atomic<uint32_t> stat_cancel_from_ordinal_{UINT32_MAX};
+    std::atomic<uint32_t> stat_has_task_err_{0};
+    std::atomic<uint64_t> stat_active_tickets_{0};
+    std::atomic<uint64_t> stat_pending_ops_{0};
+    std::atomic<uint64_t> stat_submitted_tasks_{0};
+    std::atomic<uint64_t> stat_completed_tasks_{0};
 };
 
 /*

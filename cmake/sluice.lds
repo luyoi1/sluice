@@ -41,3 +41,12 @@ SLUICE_1.0 {
   local:
     *;
 };
+
+SLUICE_1.1 {
+  global:
+    slc_committer_get_stats;
+    slc_engine_get_stats;
+    slc_gate_get_stats;
+    slc_group_get_stats;
+    slc_lane_get_stats;
+} SLUICE_1.0;

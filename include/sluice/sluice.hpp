@@ -178,6 +178,13 @@ public:
         return slc_engine_in_worker_thread(handle_);
     }
 
+    [[nodiscard]] slc_err_t stats(slc_engine_stats_t& out) const noexcept {
+        out = {};
+        out.struct_size = static_cast<uint32_t>(sizeof(out));
+        out.abi_version = SLC_ABI_VERSION_1_1;
+        return slc_engine_get_stats(handle_, &out);
+    }
+
     bool valid() const noexcept { return handle_ != nullptr; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
     slc_engine_t native_handle() const noexcept { return handle_; }
@@ -313,6 +320,13 @@ public:
     slc_gate_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
 
+    [[nodiscard]] slc_err_t stats(slc_gate_stats_t& out) const noexcept {
+        out = {};
+        out.struct_size = static_cast<uint32_t>(sizeof(out));
+        out.abi_version = SLC_ABI_VERSION_1_1;
+        return slc_gate_get_stats(handle_, &out);
+    }
+
 private:
     slc_gate_t handle_ = nullptr;
 };
@@ -382,6 +396,13 @@ public:
 
     slc_lane_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] slc_err_t stats(slc_lane_stats_t& out) const noexcept {
+        out = {};
+        out.struct_size = static_cast<uint32_t>(sizeof(out));
+        out.abi_version = SLC_ABI_VERSION_1_1;
+        return slc_lane_get_stats(handle_, &out);
+    }
 
 private:
     slc_lane_t handle_ = nullptr;
@@ -462,6 +483,13 @@ public:
 
     slc_committer_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] slc_err_t stats(slc_committer_stats_t& out) const noexcept {
+        out = {};
+        out.struct_size = static_cast<uint32_t>(sizeof(out));
+        out.abi_version = SLC_ABI_VERSION_1_1;
+        return slc_committer_get_stats(handle_, &out);
+    }
 
 private:
     slc_committer_t handle_ = nullptr;
@@ -598,6 +626,13 @@ public:
 
     slc_group_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] slc_err_t stats(slc_group_stats_t& out) const noexcept {
+        out = {};
+        out.struct_size = static_cast<uint32_t>(sizeof(out));
+        out.abi_version = SLC_ABI_VERSION_1_1;
+        return slc_group_get_stats(handle_, &out);
+    }
 
 private:
     slc_group_t handle_ = nullptr;

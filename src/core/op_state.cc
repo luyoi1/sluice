@@ -60,6 +60,7 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             const slc_err_t op_ec = static_cast<slc_err_t>(cur->result_code);
             const uint32_t permit_id = cur->permit_id;
             void* const permit_ctx = cur->permit_ctx;
+            const bool sync_handoff = cur->sync_permit_handoff;
             const slc_lane_leaf_fn_t leaf_fn = cur->lane_leaf_fn;
             void* const leaf_ctx = cur->lane_leaf_ctx;
             const slc_lane_done_fn_t done_cb = cur->lane_done_cb;
@@ -68,14 +69,25 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             retire_op_to_done(cur);
             /* L0 storage contract: NEVER access `cur` (slc_op_storage_t) after this point! */
 
-            slc_err_t leaf_rc = SLC_OK;
-            if (op_ec == SLC_OK && leaf_fn != nullptr) {
-                leaf_rc = leaf_fn(permit_id, permit_ctx, leaf_ctx);
-                lane->release_permit_and_append_batch(permit_id, next_node, tail);
+            if (sync_handoff) {
+                /* Do not run leaf_fn on the releasing thread; hand off permit to run_sync waiter. */
+                lane->on_op_retired();
+                /* Note: if op_ec == SLC_OK, permit stays active until run_sync releases it. */
+                if (op_ec == SLC_OK) {
+                    ResourceLaneCore::complete_sync_handoff(done_ctx, permit_id, permit_ctx);
+                } else {
+                    done_cb(done_ctx, op_ec, SLC_OK);
+                }
+            } else {
+                slc_err_t leaf_rc = SLC_OK;
+                if (op_ec == SLC_OK && leaf_fn != nullptr) {
+                    leaf_rc = leaf_fn(permit_id, permit_ctx, leaf_ctx);
+                    lane->release_permit_and_append_batch(permit_id, next_node, tail);
+                }
+                lane->on_op_retired();
+                /* NEVER access `lane` after on_op_retired()! */
+                done_cb(done_ctx, op_ec, leaf_rc);
             }
-            lane->on_op_retired();
-            /* NEVER access `lane` after on_op_retired()! */
-            done_cb(done_ctx, op_ec, leaf_rc);
         }
 
         cur = next_node;

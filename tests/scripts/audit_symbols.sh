@@ -78,7 +78,19 @@ audit_one_so() {
     }
   ' | sort -u > "$tmp_dir/actual_exports.txt"
 
-  awk -v suf="$ver_suffix" 'NF > 0 { print $0 suf }' "$wl" | sort -u > "$tmp_dir/expected_exports.txt"
+  if ! awk -v suf="$ver_suffix" '
+    NF == 0 { next }
+    NF == 1 { print $1 suf; next }
+    NF == 2 { print $1 $2; next }
+    {
+      printf("  [FAIL] Malformed whitelist line %d (expected 1 or 2 columns, got %d): %s\n", NR, NF, $0) > "/dev/stderr"
+      bad = 1
+    }
+    END { if (bad) exit 1 }
+  ' "$wl" > "$tmp_dir/expected_raw.txt"; then
+    failed=1
+  fi
+  sort -u "$tmp_dir/expected_raw.txt" > "$tmp_dir/expected_exports.txt"
   if ! diff -u "$tmp_dir/expected_exports.txt" "$tmp_dir/actual_exports.txt" > "$tmp_dir/exports.diff"; then
     echo "  [FAIL] Exported dynamic symbols mismatch whitelist:"
     cat "$tmp_dir/exports.diff"
@@ -261,7 +273,7 @@ run_negative_case() {
 
 echo "[1/2] Auditing target shared library: $SO_PATH"
 audit_one_so "$SO_PATH" "$WHITELIST" "pass" "@@SLUICE_1.0"
-echo "  [PASS] Primary symbol (@@SLUICE_1.0), DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
+echo "  [PASS] Primary symbol (@@SLUICE_1.0 & @@SLUICE_1.1), DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
 
 echo "[2/2] Running 10 named negative-control libraries (9 strict single-FAIL + 1 TLS-diagnostic)..."
 NEG_DIR="$(mktemp -d)"

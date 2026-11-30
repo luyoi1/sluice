@@ -94,6 +94,38 @@ SCENARIOS = (
             (4, "Fast", 4, 4),
         ),
     ),
+    # Scenario 5: Slow-saturated fast-reserve non-blocking witness (S0=2 holds, S1=2 queues,
+    # F2/F3 burn fast_skip=2, F4 MUST still grant using fast_reserve=1 instead of stalling behind S0).
+    Config(
+        name="5op_slow_saturated_fast_reserve_no_block",
+        total_bytes=4,
+        fast_reserve=1,
+        max_fast_skips=2,
+        max_slow_skips=2,
+        ops=(
+            (0, "Slow", 2, 0),
+            (1, "Slow", 2, 1),
+            (2, "Fast", 1, 2),
+            (3, "Fast", 1, 3),
+            (4, "Fast", 1, 4),
+        ),
+    ),
+    # Scenario 6: Astra P2 B1 exact counterexample (T=5, R=1, S0=2, S1=3, MaxFastSkips=1):
+    # Bypass FAST grants are strictly capped to FastReserve so releasing S0 lets S1 grant immediately.
+    Config(
+        name="5op_astra_p2_b1_t5_r1_counterexample",
+        total_bytes=5,
+        fast_reserve=1,
+        max_fast_skips=1,
+        max_slow_skips=1,
+        ops=(
+            (0, "Slow", 2, 0),
+            (1, "Slow", 3, 1),
+            (2, "Fast", 1, 2),
+            (3, "Fast", 1, 3),
+            (4, "Fast", 1, 4),
+        ),
+    ),
 )
 
 
@@ -110,6 +142,7 @@ class State:
     engine_closing: bool
     cancel_from: int
     used_bytes: int
+    used_slow_bytes: int
     fast_skip: int
     slow_skip: int
     fast_q: Tuple[int, ...]
@@ -126,6 +159,11 @@ def can_grant_fast(cfg: Config, need: int, used: int) -> bool:
     return used + need <= cfg.total_bytes
 
 
+def can_grant_fast_during_slow_bypass(cfg: Config, need: int, used: int, used_slow: int) -> bool:
+    used_fast = used - used_slow
+    return can_grant_fast(cfg, need, used) and (used_fast + need <= cfg.fast_reserve)
+
+
 def can_grant_slow(cfg: Config, need: int, used: int, fq: Tuple[int, ...], f_skips: int) -> bool:
     if used + need <= cfg.total_bytes - cfg.fast_reserve:
         return True
@@ -138,26 +176,41 @@ def is_slow_throttled(cfg: Config, fq: Tuple[int, ...], used: int, s_skips: int)
     return bool(fq) and used > 0 and s_skips >= cfg.max_slow_skips
 
 
+def is_slow_head_blocked_by_slow(cfg: Config, sq: Tuple[int, ...], used_slow: int) -> bool:
+    if not sq or used_slow <= 0:
+        return False
+    sop = sq[0]
+    need = cfg.ops[sop][2]
+    return (cfg.total_bytes - used_slow - cfg.fast_reserve) < need
+
+
 def drain_fifo(
     cfg: Config,
     engine_closing: bool,
     fq: Tuple[int, ...],
     sq: Tuple[int, ...],
     used: int,
+    used_slow: int,
     f_skips: int,
     s_skips: int,
     phases: list,
     results: list,
     lease_states: list,
     lease_bytes: list,
+    stats: dict | None = None,
 ):
     if engine_closing:
-        return fq, sq, used, f_skips, s_skips
+        return fq, sq, used, used_slow, f_skips, s_skips
 
     fq_list = list(fq)
     sq_list = list(sq)
     while True:
         throttled_slow = is_slow_throttled(cfg, tuple(fq_list), used, s_skips)
+        slow_saturated_bypass = (
+            bool(sq_list)
+            and f_skips >= cfg.max_fast_skips
+            and is_slow_head_blocked_by_slow(cfg, tuple(sq_list), used_slow)
+        )
 
         if sq_list and f_skips >= cfg.max_fast_skips:
             sop = sq_list[0]
@@ -169,14 +222,36 @@ def drain_fifo(
                 lease_states[sop] = "Held"
                 lease_bytes[sop] = need
                 used += need
+                used_slow += need
                 f_skips = 0
                 s_skips = (s_skips + 1) if fq_list else 0
                 continue
-            break
+            if not slow_saturated_bypass:
+                break
 
-        if fq_list and can_grant_fast(cfg, cfg.ops[fq_list[0]][2], used):
+        if (
+            stats is not None
+            and cfg.name == "5op_astra_p2_b1_t5_r1_counterexample"
+            and slow_saturated_bypass
+            and fq_list
+            and can_grant_fast(cfg, cfg.ops[fq_list[0]][2], used)
+            and not can_grant_fast_during_slow_bypass(cfg, cfg.ops[fq_list[0]][2], used, used_slow)
+        ):
+            stats["p2_b1_drain_blocked_over_reserve"] += 1
+
+        if fq_list and (
+            can_grant_fast_during_slow_bypass(cfg, cfg.ops[fq_list[0]][2], used, used_slow)
+            if slow_saturated_bypass
+            else can_grant_fast(cfg, cfg.ops[fq_list[0]][2], used)
+        ):
             fop = fq_list.pop(0)
             need = cfg.ops[fop][2]
+            if (
+                stats is not None
+                and cfg.name == "5op_astra_p2_b1_t5_r1_counterexample"
+                and slow_saturated_bypass
+            ):
+                stats["p2_b1_bypass_grants"] += 1
             phases[fop] = "Completing"
             results[fop] = "OK"
             lease_states[fop] = "Held"
@@ -196,13 +271,14 @@ def drain_fifo(
             lease_states[sop] = "Held"
             lease_bytes[sop] = need
             used += need
+            used_slow += need
             f_skips = 0
             s_skips = (s_skips + 1) if fq_list else 0
             continue
 
         break
 
-    return tuple(fq_list), tuple(sq_list), used, f_skips, s_skips
+    return tuple(fq_list), tuple(sq_list), used, used_slow, f_skips, s_skips
 
 
 def can_release_op(s: State, op_id: int) -> bool:
@@ -211,18 +287,24 @@ def can_release_op(s: State, op_id: int) -> bool:
 
 def check_invariants(cfg: Config, s: State, stats: dict):
     active_sum = 0
-    for op_id, _, need, _ in cfg.ops:
+    active_slow_sum = 0
+    for op_id, cls, need, _ in cfg.ops:
         st = s.lease_states[op_id]
         lb = s.lease_bytes[op_id]
         if st == "Held":
             assert lb == need, f"[{cfg.name}] Active lease bytes mismatch on op {op_id}: {lb} != {need}"
             active_sum += lb
+            if cls == "Slow":
+                active_slow_sum += lb
         else:
             assert lb == 0, f"[{cfg.name}] Non-held op {op_id} has non-zero lease_bytes={lb}"
             # StaleRelease / invalid-token guard: non-held lease cannot be released or alter budget.
             assert not can_release_op(s, op_id), f"[{cfg.name}] Stale/unheld op {op_id} allowed release"
 
     assert s.used_bytes == active_sum, f"[{cfg.name}] Ledger mismatch: used={s.used_bytes}, active={active_sum}"
+    assert s.used_slow_bytes == active_slow_sum, (
+        f"[{cfg.name}] Slow ledger mismatch: used_slow={s.used_slow_bytes}, active_slow={active_slow_sum}"
+    )
     assert 0 <= s.used_bytes <= cfg.total_bytes, f"[{cfg.name}] Budget out of bounds: {s.used_bytes}"
     stats["budget_checks"] += 1
 
@@ -259,6 +341,17 @@ def check_invariants(cfg: Config, s: State, stats: dict):
             )
 
     if (
+        not s.engine_closing
+        and s.fast_q
+        and s.slow_q
+        and s.fast_skip >= cfg.max_fast_skips
+        and is_slow_head_blocked_by_slow(cfg, s.slow_q, s.used_slow_bytes)
+    ):
+        assert not can_grant_fast_during_slow_bypass(
+            cfg, cfg.ops[s.fast_q[0]][2], s.used_bytes, s.used_slow_bytes
+        ), f"[{cfg.name}] Idle fast-reserve blocked behind slow-saturated slow_q: {s}"
+
+    if (
         cfg.name == "5op_symmetric_slow_throttled_control"
         and not s.engine_closing
         and s.cancel_from == len(cfg.ops)
@@ -293,23 +386,54 @@ def transitions(cfg: Config, s: State, stats: dict = None):
                 phases[op_id] = "Rejected"
                 results[op_id] = "Closing" if s.engine_closing else "Cancelled"
                 next_states.append(State(
-                    s.engine_closing, s.cancel_from, s.used_bytes, s.fast_skip, s.slow_skip,
+                    s.engine_closing, s.cancel_from, s.used_bytes, s.used_slow_bytes,
+                    s.fast_skip, s.slow_skip,
                     s.fast_q, s.slow_q, tuple(phases), tuple(accepted_q), tuple(results),
                     tuple(lease_states), tuple(lease_bytes), s.cb_counts
                 ))
             elif (
                 cls == "Fast"
                 and not s.fast_q
-                and not (s.slow_q and s.fast_skip >= cfg.max_fast_skips)
-                and can_grant_fast(cfg, need, s.used_bytes)
+                and (
+                    (
+                        s.slow_q
+                        and s.fast_skip >= cfg.max_fast_skips
+                        and is_slow_head_blocked_by_slow(cfg, s.slow_q, s.used_slow_bytes)
+                        and can_grant_fast_during_slow_bypass(cfg, need, s.used_bytes, s.used_slow_bytes)
+                    )
+                    or (
+                        not (s.slow_q and s.fast_skip >= cfg.max_fast_skips)
+                        and can_grant_fast(cfg, need, s.used_bytes)
+                    )
+                )
             ):
+                if (
+                    stats is not None
+                    and cfg.name == "5op_slow_saturated_fast_reserve_no_block"
+                    and s.slow_q
+                    and s.fast_skip >= cfg.max_fast_skips
+                    and is_slow_head_blocked_by_slow(cfg, s.slow_q, s.used_slow_bytes)
+                ):
+                    stats["slow_saturated_fast_bypass"] += 1
+                if (
+                    cfg.name == "5op_astra_p2_b1_t5_r1_counterexample"
+                    and s.slow_q
+                    and s.fast_skip >= cfg.max_fast_skips
+                    and is_slow_head_blocked_by_slow(cfg, s.slow_q, s.used_slow_bytes)
+                ):
+                    assert (s.used_bytes - s.used_slow_bytes) + need <= cfg.fast_reserve, (
+                        f"[{cfg.name}] Bypass fast-path exceeded FastReserve: {s}"
+                    )
+                    if stats is not None:
+                        stats["p2_b1_bypass_grants"] += 1
                 phases[op_id] = "Done"
                 results[op_id] = "OK"
                 lease_states[op_id] = "Held"
                 lease_bytes[op_id] = need
                 next_f_skips = (s.fast_skip + 1) if s.slow_q else 0
                 next_states.append(State(
-                    s.engine_closing, s.cancel_from, s.used_bytes + need, next_f_skips, 0,
+                    s.engine_closing, s.cancel_from, s.used_bytes + need, s.used_slow_bytes,
+                    next_f_skips, 0,
                     s.fast_q, s.slow_q, tuple(phases), tuple(accepted_q), tuple(results),
                     tuple(lease_states), tuple(lease_bytes), s.cb_counts
                 ))
@@ -325,7 +449,8 @@ def transitions(cfg: Config, s: State, stats: dict = None):
                 lease_bytes[op_id] = need
                 next_s_skips = (s.slow_skip + 1) if s.fast_q else 0
                 next_states.append(State(
-                    s.engine_closing, s.cancel_from, s.used_bytes + need, 0, next_s_skips,
+                    s.engine_closing, s.cancel_from, s.used_bytes + need, s.used_slow_bytes + need,
+                    0, next_s_skips,
                     s.fast_q, s.slow_q, tuple(phases), tuple(accepted_q), tuple(results),
                     tuple(lease_states), tuple(lease_bytes), s.cb_counts
                 ))
@@ -335,11 +460,24 @@ def transitions(cfg: Config, s: State, stats: dict = None):
                 fq = s.fast_q + (op_id,) if cls == "Fast" else s.fast_q
                 sq = s.slow_q + (op_id,) if cls == "Slow" else s.slow_q
                 post = State(
-                    s.engine_closing, s.cancel_from, s.used_bytes, s.fast_skip, s.slow_skip,
+                    s.engine_closing, s.cancel_from, s.used_bytes, s.used_slow_bytes,
+                    s.fast_skip, s.slow_skip,
                     fq, sq, tuple(phases), tuple(accepted_q), tuple(results),
                     tuple(lease_states), tuple(lease_bytes), s.cb_counts
                 )
                 next_states.append(post)
+                if (
+                    stats is not None
+                    and cfg.name == "5op_astra_p2_b1_t5_r1_counterexample"
+                    and cls == "Fast"
+                    and not s.fast_q
+                    and s.slow_q
+                    and s.fast_skip >= cfg.max_fast_skips
+                    and is_slow_head_blocked_by_slow(cfg, s.slow_q, s.used_slow_bytes)
+                    and can_grant_fast(cfg, need, s.used_bytes)
+                    and not can_grant_fast_during_slow_bypass(cfg, need, s.used_bytes, s.used_slow_bytes)
+                ):
+                    stats["p2_b1_acq_blocked_over_reserve"] += 1
             if (
                 check_ctrl
                 and op_id == 3
@@ -367,12 +505,12 @@ def transitions(cfg: Config, s: State, stats: dict = None):
             lb2 = list(s.lease_bytes)
             phases2[op_id] = "Completing"
             results2[op_id] = "Cancelled"
-            fq2, sq2, u2, fs2, ss2 = drain_fifo(
-                cfg, s.engine_closing, fq1, sq1, s.used_bytes, fs1, ss1,
+            fq2, sq2, u2, us2, fs2, ss2 = drain_fifo(
+                cfg, s.engine_closing, fq1, sq1, s.used_bytes, s.used_slow_bytes, fs1, ss1,
                 phases2, results2, ls2, lb2
             )
             next_states.append(State(
-                s.engine_closing, s.cancel_from, u2, fs2, ss2,
+                s.engine_closing, s.cancel_from, u2, us2, fs2, ss2,
                 fq2, sq2, tuple(phases2), s.accepted_q, tuple(results2),
                 tuple(ls2), tuple(lb2), s.cb_counts
             ))
@@ -384,7 +522,7 @@ def transitions(cfg: Config, s: State, stats: dict = None):
             ph2[op_id] = "Done"
             cb2[op_id] += 1
             next_states.append(State(
-                s.engine_closing, s.cancel_from, s.used_bytes, s.fast_skip, s.slow_skip,
+                s.engine_closing, s.cancel_from, s.used_bytes, s.used_slow_bytes, s.fast_skip, s.slow_skip,
                 s.fast_q, s.slow_q, tuple(ph2), s.accepted_q, s.results,
                 s.lease_states, s.lease_bytes, tuple(cb2)
             ))
@@ -392,21 +530,38 @@ def transitions(cfg: Config, s: State, stats: dict = None):
         # 4. ReleaseLease (one-shot; subsequent StaleRelease is instantaneously rejected)
         if can_release_op(s, op_id):
             b = s.lease_bytes[op_id]
+            us_rel = s.used_slow_bytes - (b if cls == "Slow" else 0)
             ph2 = list(s.phases)
             rs2 = list(s.results)
             ls2 = list(s.lease_states)
             lb2 = list(s.lease_bytes)
             ls2[op_id] = "Released"
             lb2[op_id] = 0
-            fq2, sq2, u2, fs2, ss2 = drain_fifo(
-                cfg, s.engine_closing, s.fast_q, s.slow_q, s.used_bytes - b,
-                s.fast_skip, s.slow_skip, ph2, rs2, ls2, lb2
+            fq2, sq2, u2, us2, fs2, ss2 = drain_fifo(
+                cfg, s.engine_closing, s.fast_q, s.slow_q, s.used_bytes - b, us_rel,
+                s.fast_skip, s.slow_skip, ph2, rs2, ls2, lb2, stats
             )
             post_rel = State(
-                s.engine_closing, s.cancel_from, u2, fs2, ss2,
+                s.engine_closing, s.cancel_from, u2, us2, fs2, ss2,
                 fq2, sq2, tuple(ph2), s.accepted_q, tuple(rs2),
                 tuple(ls2), tuple(lb2), s.cb_counts
             )
+            if (
+                stats is not None
+                and cfg.name == "5op_astra_p2_b1_t5_r1_counterexample"
+                and op_id == 0
+                and not s.engine_closing
+                and s.cancel_from == n_ops
+                and s.lease_states[0] == "Held"
+                and s.phases[1] == "Queued"
+                and s.fast_q
+                and s.fast_skip >= cfg.max_fast_skips
+                and (s.used_bytes - s.used_slow_bytes) == cfg.fast_reserve
+            ):
+                assert post_rel.lease_states[1] == "Held", (
+                    f"[{cfg.name}] S1 did not acquire immediately upon S0 release: {post_rel}"
+                )
+                stats["p2_b1_s1_on_s0_release"] += 1
             if (
                 check_ctrl
                 and op_id == 1
@@ -448,12 +603,12 @@ def transitions(cfg: Config, s: State, stats: dict = None):
                     sq1.append(x)
             fs1 = 0 if not sq1 else s.fast_skip
             ss1 = 0 if not fq1 else s.slow_skip
-            fq2, sq2, u2, fs2, ss2 = drain_fifo(
-                cfg, s.engine_closing, tuple(fq1), tuple(sq1), s.used_bytes, fs1, ss1,
-                ph2, rs2, ls2, lb2
+            fq2, sq2, u2, us2, fs2, ss2 = drain_fifo(
+                cfg, s.engine_closing, tuple(fq1), tuple(sq1), s.used_bytes, s.used_slow_bytes,
+                fs1, ss1, ph2, rs2, ls2, lb2, stats
             )
             next_states.append(State(
-                s.engine_closing, k, u2, fs2, ss2,
+                s.engine_closing, k, u2, us2, fs2, ss2,
                 fq2, sq2, tuple(ph2), s.accepted_q, tuple(rs2),
                 tuple(ls2), tuple(lb2), s.cb_counts
             ))
@@ -469,7 +624,7 @@ def transitions(cfg: Config, s: State, stats: dict = None):
             ph2[x] = "Completing"
             rs2[x] = "Closing"
         next_states.append(State(
-            True, s.cancel_from, s.used_bytes, s.fast_skip, s.slow_skip,
+            True, s.cancel_from, s.used_bytes, s.used_slow_bytes, s.fast_skip, s.slow_skip,
             (), (), tuple(ph2), s.accepted_q, tuple(rs2),
             s.lease_states, s.lease_bytes, s.cb_counts
         ))
@@ -484,6 +639,7 @@ def run_scenario(cfg: Config):
         engine_closing=False,
         cancel_from=n,
         used_bytes=0,
+        used_slow_bytes=0,
         fast_skip=0,
         slow_skip=0,
         fast_q=(),
@@ -508,6 +664,11 @@ def run_scenario(cfg: Config):
         "slow_throttle_control_states": 0,
         "slow_throttle_drain_transitions": 0,
         "slow_throttle_acquire_transitions": 0,
+        "slow_saturated_fast_bypass": 0,
+        "p2_b1_bypass_grants": 0,
+        "p2_b1_acq_blocked_over_reserve": 0,
+        "p2_b1_drain_blocked_over_reserve": 0,
+        "p2_b1_s1_on_s0_release": 0,
     }
 
     while q:
@@ -545,6 +706,20 @@ def run_scenario(cfg: Config):
             f"[{cfg.name}] SlowThrottled AcquireOp witness transition was never reached!"
         )
 
+    if cfg.name == "5op_slow_saturated_fast_reserve_no_block":
+        assert stats["slow_saturated_fast_bypass"] > 0, (
+            f"[{cfg.name}] Slow-saturated fast-reserve bypass witness was never reached!"
+        )
+
+    if cfg.name == "5op_astra_p2_b1_t5_r1_counterexample":
+        for key in (
+            "p2_b1_bypass_grants",
+            "p2_b1_acq_blocked_over_reserve",
+            "p2_b1_drain_blocked_over_reserve",
+            "p2_b1_s1_on_s0_release",
+        ):
+            assert stats[key] > 0, f"[{cfg.name}] Scenario 6 witness {key} was never reached!"
+
     dt = time.monotonic() - t0
     ctrl_info = ""
     if cfg.name == "5op_symmetric_slow_throttled_control":
@@ -552,6 +727,15 @@ def run_scenario(cfg: Config):
             f", slow_throttle_witness=(states={stats['slow_throttle_control_states']}, "
             f"drain={stats['slow_throttle_drain_transitions']}, "
             f"acquire={stats['slow_throttle_acquire_transitions']})"
+        )
+    elif cfg.name == "5op_slow_saturated_fast_reserve_no_block":
+        ctrl_info = f", slow_saturated_fast_bypass={stats['slow_saturated_fast_bypass']}"
+    elif cfg.name == "5op_astra_p2_b1_t5_r1_counterexample":
+        ctrl_info = (
+            f", p2_b1_witness=(cfg=T5/R1/MaxFastSkips=1, bypass_grants={stats['p2_b1_bypass_grants']}, "
+            f"acq_blocked_over_R={stats['p2_b1_acq_blocked_over_reserve']}, "
+            f"drain_blocked_over_R={stats['p2_b1_drain_blocked_over_reserve']}, "
+            f"s1_on_s0_release={stats['p2_b1_s1_on_s0_release']})"
         )
     print(
         f"check_op_lifecycle.py [{cfg.name}] PASSED: "

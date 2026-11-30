@@ -91,6 +91,26 @@ static slc_err_t dummy_commit_sink(uint32_t ordinal, void* artifact, void* sink_
     return SLC_OK;
 }
 
+static slc_err_t fail_commit_sink(uint32_t ordinal, void* artifact, void* sink_ctx) {
+    (void)ordinal;
+    (void)artifact;
+    (void)sink_ctx;
+    return SLC_ERR_INTERNAL;
+}
+
+static slc_err_t active_lane_leaf(uint32_t permit_id, void* permit_ctx, void* leaf_ctx) {
+    (void)permit_id;
+    (void)permit_ctx;
+    slc_lane_t lane = (slc_lane_t)leaf_ctx;
+    slc_lane_stats_t ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.struct_size = sizeof(ls);
+    ls.abi_version = SLC_ABI_VERSION_1_1;
+    SLC_CHECK(slc_lane_get_stats(lane, &ls) == SLC_OK);
+    SLC_CHECK(ls.active_permits == 1);
+    return SLC_OK;
+}
+
 static slc_err_t dummy_lane_leaf(uint32_t permit_id, void* permit_ctx, void* leaf_ctx) {
     (void)permit_id;
     (void)permit_ctx;
@@ -112,7 +132,7 @@ typedef struct slc_op_align_probe_s {
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) >= 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_1);
     SLC_CHECK(strcmp(slc_err_str(SLC_OK), "SLC_OK") == 0);
     SLC_CHECK(strcmp(slc_err_str(SLC_ERR_SELF_DESTROY), "SLC_ERR_SELF_DESTROY") == 0);
 
@@ -288,6 +308,297 @@ int main(void) {
         SLC_CHECK(rctx.ok == 1);
         SLC_CHECK(slc_group_destroy(ws_grp) == SLC_OK);
         SLC_CHECK(slc_engine_destroy(ws_eng, 5000) == SLC_OK);
+    }
+
+    /* 7. SLUICE_1.1 lock-free read-only stats snapshots + forward/backward ABI checks */
+    {
+        slc_engine_stats_t es;
+        slc_gate_stats_t gs;
+        slc_lane_stats_t ls;
+        slc_committer_stats_t cs;
+        slc_group_stats_t grs;
+
+        SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
+
+        memset(&es, 0, sizeof(es));
+        es.struct_size = sizeof(es);
+        es.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_engine_get_stats(NULL, &es) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_gate_get_stats(NULL, &gs) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_lane_get_stats(NULL, &ls) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_committer_get_stats(NULL, &cs) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_group_get_stats(NULL, &grs) == SLC_ERR_INVALID_ARG);
+
+        slc_engine_options_t s_opts;
+        SLC_CHECK(slc_engine_options_init(&s_opts, sizeof(s_opts)) == SLC_OK);
+        s_opts.compute_threads = 2;
+        slc_engine_t s_eng = NULL;
+        SLC_CHECK(slc_engine_create(&s_opts, &s_eng) == SLC_OK);
+
+        slc_gate_t s_gate = NULL;
+        SLC_CHECK(slc_gate_create(s_eng, 1024, 256, true, &s_gate) == SLC_OK);
+        slc_lane_ops_t s_lops;
+        SLC_CHECK(slc_lane_ops_init(&s_lops, sizeof(s_lops)) == SLC_OK);
+        slc_lane_t s_lane = NULL;
+        SLC_CHECK(slc_lane_create(s_eng, 3, 1, &s_lops, &s_lane) == SLC_OK);
+        slc_committer_t s_comm = NULL;
+        SLC_CHECK(slc_committer_create(s_eng, 2, 2, dummy_commit_sink, NULL, NULL, &s_comm) == SLC_OK);
+        slc_group_t s_grp = NULL;
+        SLC_CHECK(slc_group_create(s_eng, SLC_LANE_FAST, 0, &s_grp) == SLC_OK);
+
+        SLC_CHECK(slc_engine_get_stats(s_eng, NULL) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_gate_get_stats(s_gate, NULL) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_lane_get_stats(s_lane, NULL) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_committer_get_stats(s_comm, NULL) == SLC_ERR_INVALID_ARG);
+        SLC_CHECK(slc_group_get_stats(s_grp, NULL) == SLC_ERR_INVALID_ARG);
+
+        /* Exact 4-byte-only heap buffer (bytes [4, 8) poisoned under ASan): MUST NOT read abi_version */
+        {
+            uint32_t* exact_4b = (uint32_t*)malloc(sizeof(uint32_t));
+            SLC_CHECK(exact_4b != NULL);
+            *exact_4b = 4u;
+            SLC_CHECK(slc_engine_get_stats(s_eng, (slc_engine_stats_t*)exact_4b) == SLC_ERR_ABI_MISMATCH);
+            SLC_CHECK(*exact_4b == 4u);
+            SLC_CHECK(slc_gate_get_stats(s_gate, (slc_gate_stats_t*)exact_4b) == SLC_ERR_ABI_MISMATCH);
+            SLC_CHECK(*exact_4b == 4u);
+            SLC_CHECK(slc_lane_get_stats(s_lane, (slc_lane_stats_t*)exact_4b) == SLC_ERR_ABI_MISMATCH);
+            SLC_CHECK(*exact_4b == 4u);
+            SLC_CHECK(slc_committer_get_stats(s_comm, (slc_committer_stats_t*)exact_4b) == SLC_ERR_ABI_MISMATCH);
+            SLC_CHECK(*exact_4b == 4u);
+            SLC_CHECK(slc_group_get_stats(s_grp, (slc_group_stats_t*)exact_4b) == SLC_ERR_ABI_MISMATCH);
+            SLC_CHECK(*exact_4b == 4u);
+            free(exact_4b);
+        }
+
+        /* Major mismatch -> SLC_ERR_ABI_MISMATCH */
+        es.struct_size = sizeof(es);
+        es.abi_version = 0x00020000u;
+        SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_ERR_ABI_MISMATCH);
+
+        /* Minor 0 (SLC_ABI_VERSION_1) within major 1 is accepted */
+        es.struct_size = sizeof(es);
+        es.abi_version = SLC_ABI_VERSION_1;
+        SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_OK);
+        SLC_CHECK(es.worker_count == 2);
+        SLC_CHECK(es.abi_version == SLC_ABI_VERSION_1_1);
+
+        /* Mid-field truncation (+1 byte) & oversized (+8 bytes) 0x55 sentinel scan across all 5 structs */
+        {
+            union {
+                slc_engine_stats_t hdr;
+                uint8_t raw[sizeof(slc_engine_stats_t) + 8];
+            } u_eng;
+            size_t cut = offsetof(slc_engine_stats_t, active_tasks) + 1u;
+            size_t i = 0;
+            memset(u_eng.raw, 0x55, sizeof(u_eng.raw));
+            u_eng.hdr.struct_size = (uint32_t)cut;
+            u_eng.hdr.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_engine_get_stats(s_eng, &u_eng.hdr) == SLC_OK);
+            SLC_CHECK(u_eng.hdr.struct_size == (uint32_t)cut);
+            SLC_CHECK(u_eng.hdr.abi_version == SLC_ABI_VERSION_1_1);
+            SLC_CHECK(u_eng.hdr.worker_count == 2);
+            SLC_CHECK(u_eng.hdr.closing == 0);
+            for (i = offsetof(slc_engine_stats_t, active_tasks); i < sizeof(u_eng.raw); ++i) {
+                SLC_CHECK(u_eng.raw[i] == 0x55u);
+            }
+
+            /* Oversized buffer (sizeof + 8): tail 8 bytes stay 0x55 */
+            memset(u_eng.raw, 0x55, sizeof(u_eng.raw));
+            u_eng.hdr.struct_size = (uint32_t)sizeof(u_eng.raw);
+            u_eng.hdr.abi_version = SLC_ABI_VERSION_1;
+            SLC_CHECK(slc_engine_get_stats(s_eng, &u_eng.hdr) == SLC_OK);
+            SLC_CHECK(u_eng.hdr.struct_size == (uint32_t)sizeof(u_eng.raw));
+            SLC_CHECK(u_eng.hdr.abi_version == SLC_ABI_VERSION_1_1);
+            for (i = sizeof(slc_engine_stats_t); i < sizeof(u_eng.raw); ++i) {
+                SLC_CHECK(u_eng.raw[i] == 0x55u);
+            }
+        }
+        {
+            union {
+                slc_gate_stats_t hdr;
+                uint8_t raw[sizeof(slc_gate_stats_t) + 8];
+            } u_gate;
+            size_t cut = offsetof(slc_gate_stats_t, used_bytes) + 1u;
+            size_t i = 0;
+            memset(u_gate.raw, 0x55, sizeof(u_gate.raw));
+            u_gate.hdr.struct_size = (uint32_t)cut;
+            u_gate.hdr.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_gate_get_stats(s_gate, &u_gate.hdr) == SLC_OK);
+            SLC_CHECK(u_gate.hdr.total_bytes == 1024);
+            SLC_CHECK(u_gate.hdr.fast_reserve_bytes == 256);
+            for (i = offsetof(slc_gate_stats_t, used_bytes); i < sizeof(u_gate.raw); ++i) {
+                SLC_CHECK(u_gate.raw[i] == 0x55u);
+            }
+        }
+        {
+            union {
+                slc_lane_stats_t hdr;
+                uint8_t raw[sizeof(slc_lane_stats_t) + 8];
+            } u_lane;
+            size_t cut = offsetof(slc_lane_stats_t, active_permits) + 1u;
+            size_t i = 0;
+            memset(u_lane.raw, 0x55, sizeof(u_lane.raw));
+            u_lane.hdr.struct_size = (uint32_t)cut;
+            u_lane.hdr.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_lane_get_stats(s_lane, &u_lane.hdr) == SLC_OK);
+            SLC_CHECK(u_lane.hdr.capacity_k == 3);
+            SLC_CHECK(u_lane.hdr.fast_reserve_k == 1);
+            for (i = offsetof(slc_lane_stats_t, active_permits); i < sizeof(u_lane.raw); ++i) {
+                SLC_CHECK(u_lane.raw[i] == 0x55u);
+            }
+        }
+        {
+            union {
+                slc_committer_stats_t hdr;
+                uint8_t raw[sizeof(slc_committer_stats_t) + 8];
+            } u_comm;
+            size_t cut = offsetof(slc_committer_stats_t, buffered_items) + 1u;
+            size_t i = 0;
+            memset(u_comm.raw, 0x55, sizeof(u_comm.raw));
+            u_comm.hdr.struct_size = (uint32_t)cut;
+            u_comm.hdr.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_committer_get_stats(s_comm, &u_comm.hdr) == SLC_OK);
+            SLC_CHECK(u_comm.hdr.total_items == 2);
+            SLC_CHECK(u_comm.hdr.window_size == 2);
+            for (i = offsetof(slc_committer_stats_t, buffered_items); i < sizeof(u_comm.raw); ++i) {
+                SLC_CHECK(u_comm.raw[i] == 0x55u);
+            }
+        }
+        {
+            union {
+                slc_group_stats_t hdr;
+                uint8_t raw[sizeof(slc_group_stats_t) + 8];
+            } u_grp;
+            size_t cut = offsetof(slc_group_stats_t, active_tickets) + 1u;
+            size_t i = 0;
+            memset(u_grp.raw, 0x55, sizeof(u_grp.raw));
+            u_grp.hdr.struct_size = (uint32_t)cut;
+            u_grp.hdr.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_group_get_stats(s_grp, &u_grp.hdr) == SLC_OK);
+            SLC_CHECK(u_grp.hdr.state == SLC_GROUP_STATE_OPEN);
+            for (i = offsetof(slc_group_stats_t, active_tickets); i < sizeof(u_grp.raw); ++i) {
+                SLC_CHECK(u_grp.raw[i] == 0x55u);
+            }
+        }
+
+        /* Live non-zero gauges/counters across Gate (incl. queued_fast/queued_slow), Lane, Committer, Group, Engine */
+        {
+            slc_lease_token_t s_lease = 0;
+            slc_op_storage_t qf_store;
+            slc_op_storage_t qs_store;
+            slc_lease_token_t dummy_tok = 0;
+            slc_op_t qf_op = NULL;
+            slc_op_t qs_op = NULL;
+            SLC_CHECK(slc_gate_acquire_sync(s_gate, NULL, 0, SLC_LANE_FAST, 1024, &s_lease) == SLC_OK);
+            SLC_CHECK(slc_gate_acquire_async(s_gate, NULL, 1, SLC_LANE_FAST, 128, &qf_store, dummy_gate_cb, NULL, &dummy_tok, &qf_op) == SLC_PENDING);
+            SLC_CHECK(slc_gate_acquire_async(s_gate, NULL, 2, SLC_LANE_SLOW, 128, &qs_store, dummy_gate_cb, NULL, &dummy_tok, &qs_op) == SLC_PENDING);
+
+            memset(&gs, 0, sizeof(gs));
+            gs.struct_size = sizeof(gs);
+            gs.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_gate_get_stats(s_gate, &gs) == SLC_OK);
+            SLC_CHECK(gs.total_bytes == 1024);
+            SLC_CHECK(gs.fast_reserve_bytes == 256);
+            SLC_CHECK(gs.used_bytes == 1024);
+            SLC_CHECK(gs.active_leases == 1);
+            SLC_CHECK(gs.queued_fast == 1);
+            SLC_CHECK(gs.queued_slow == 1);
+            SLC_CHECK(gs.total_grants == 1);
+
+            SLC_CHECK(slc_op_cancel(qf_op));
+            SLC_CHECK(slc_op_cancel(qs_op));
+            SLC_CHECK(slc_gate_release(s_gate, s_lease) == SLC_OK);
+
+            memset(&gs, 0, sizeof(gs));
+            gs.struct_size = sizeof(gs);
+            gs.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_gate_get_stats(s_gate, &gs) == SLC_OK);
+            SLC_CHECK(gs.total_cancellations == 2);
+            SLC_CHECK(gs.used_bytes == 0);
+            SLC_CHECK(gs.active_leases == 0);
+        }
+
+        {
+            slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+            SLC_CHECK(slc_lane_run_sync(s_lane, NULL, 0, SLC_LANE_SLOW, active_lane_leaf, s_lane, &leaf_rc) == SLC_OK);
+            SLC_CHECK(leaf_rc == SLC_OK);
+            memset(&ls, 0, sizeof(ls));
+            ls.struct_size = sizeof(ls);
+            ls.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_lane_get_stats(s_lane, &ls) == SLC_OK);
+            SLC_CHECK(ls.capacity_k == 3);
+            SLC_CHECK(ls.fast_reserve_k == 1);
+            SLC_CHECK(ls.active_permits == 0);
+            SLC_CHECK(ls.total_runs == 1);
+        }
+
+        /* Committer live buffered_items == 1 before ordinal 0, then done == 1 */
+        SLC_CHECK(slc_committer_submit(s_comm, 1, NULL) == SLC_OK);
+        memset(&cs, 0, sizeof(cs));
+        cs.struct_size = sizeof(cs);
+        cs.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_committer_get_stats(s_comm, &cs) == SLC_OK);
+        SLC_CHECK(cs.buffered_items == 1);
+        SLC_CHECK(cs.done == 0);
+
+        SLC_CHECK(slc_committer_submit(s_comm, 0, NULL) == SLC_OK);
+        SLC_CHECK(slc_committer_wait_all(s_comm, NULL, NULL) == SLC_OK);
+        memset(&cs, 0, sizeof(cs));
+        cs.struct_size = sizeof(cs);
+        cs.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_committer_get_stats(s_comm, &cs) == SLC_OK);
+        SLC_CHECK(cs.total_items == 2);
+        SLC_CHECK(cs.window_size == 2);
+        SLC_CHECK(cs.next_commit_ord == 2);
+        SLC_CHECK(cs.buffered_items == 0);
+        SLC_CHECK(cs.failed == 0);
+        SLC_CHECK(cs.done == 1);
+
+        {
+            slc_committer_t fail_comm = NULL;
+            uint32_t ferr_ord = 99u;
+            slc_err_t ferr = SLC_OK;
+            SLC_CHECK(slc_committer_create(s_eng, 1, 1, fail_commit_sink, NULL, NULL, &fail_comm) == SLC_OK);
+            SLC_CHECK(slc_committer_submit(fail_comm, 0, NULL) == SLC_OK);
+            SLC_CHECK(slc_committer_wait_all(fail_comm, &ferr_ord, &ferr) == SLC_ERR_INTERNAL);
+            memset(&cs, 0, sizeof(cs));
+            cs.struct_size = sizeof(cs);
+            cs.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_committer_get_stats(fail_comm, &cs) == SLC_OK);
+            SLC_CHECK(cs.failed == 1);
+            SLC_CHECK(cs.done == 1);
+            SLC_CHECK(slc_committer_destroy(fail_comm) == SLC_OK);
+        }
+
+        /* Group live state/submitted/completed + cancel_active/cancel_from_ordinal */
+        post_ctx_t grp_task_ctx = {0, 0};
+        SLC_CHECK(slc_group_submit(s_grp, 0, SLC_PRIO_P1_COMPUTE, NULL, 0, work_inc, &grp_task_ctx, destroy_inc) == SLC_OK);
+        SLC_CHECK(slc_group_request_cancel(s_grp, 1u, SLC_ERR_CANCELLED) == SLC_OK);
+        SLC_CHECK(slc_group_submit(s_grp, 1u, SLC_PRIO_P1_COMPUTE, NULL, 0, work_inc, &grp_task_ctx, NULL) == SLC_ERR_CANCELLED);
+        SLC_CHECK(slc_group_seal(s_grp) == SLC_OK);
+        SLC_CHECK(slc_group_wait_sync(s_grp, NULL, NULL) == SLC_OK);
+        memset(&grs, 0, sizeof(grs));
+        grs.struct_size = sizeof(grs);
+        grs.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_group_get_stats(s_grp, &grs) == SLC_OK);
+        SLC_CHECK(grs.state == SLC_GROUP_STATE_DRAINED);
+        SLC_CHECK(grs.cancel_active == 1);
+        SLC_CHECK(grs.cancel_from_ordinal == 1u);
+        SLC_CHECK(grs.submitted_tasks == 1);
+        SLC_CHECK(grs.completed_tasks == 1);
+        SLC_CHECK(grs.pending_ops == 0);
+
+        memset(&es, 0, sizeof(es));
+        es.struct_size = sizeof(es);
+        es.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_OK);
+        SLC_CHECK(es.completed_tasks >= 1);
+
+        SLC_CHECK(slc_group_destroy(s_grp) == SLC_OK);
+        SLC_CHECK(slc_committer_destroy(s_comm) == SLC_OK);
+        SLC_CHECK(slc_lane_destroy(s_lane) == SLC_OK);
+        SLC_CHECK(slc_gate_destroy(s_gate) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(s_eng, 5000) == SLC_OK);
     }
 
     printf("test_c_abi_compat passed\n");

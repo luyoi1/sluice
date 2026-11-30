@@ -6,28 +6,117 @@
 
 - **Cgroup-aware fixed-stack worker pool**: Auto-detects concurrency via `min(sched_getaffinity, cgroup cpu.max ancestor chain)` and runs workers with configurable large stacks (default 8 MiB, page-aligned with >=64 KiB guard pages) and fork generation protection.
 - **Intrusive priority & fast/slow scheduling**: `P0_Egress > P1_Compute > P2_Ingress` with Fast/Slow weighted deficit scheduling and epoch aging.
-- **Aligned reusable worker slots (`WorkerSlot`)**: `alignas(128)` per-worker scratch workspaces with runtime `type_tag` checks, engine-isolated POD TLS, and ASan region poisoning outside borrow scopes.
-- **Structured `TaskGroup`**: Monotonic `Open -> Sealed -> Drained` lifecycle, suffix pruning cancellation, and `MinOrdinalError` tracking.
+- **ByteGate admission control**: Unified Fast/Slow memory-budget gating with dedicated `fast_reserve_bytes`, slow-saturation fast-reserve isolation, symmetric anti-starvation skip limits, and generational one-shot lease tokens.
+- **ResourceLane(0..K-1) bounded concurrency**: Enforces bounded leaf-only critical sections with reserved fast permits (`fast_reserve_k`), zero-hijack `slc_lane_run_sync` permit handoff, and lock-step cancellation.
+- **OrderedCommitter & TaskGroup**: Bounded-window `P0_Egress` sequential commit buffer (`SLC_ERR_WOULD_DEADLOCK` self-reentry guard) plus `Open -> Sealed -> Drained` structured task groups with suffix pruning cancellation and `MinOrdinalError` tracking.
+- **Lock-free `SLUICE_1.1` snapshots**: Allocation-free, lock-free `slc_*_get_stats` / `.stats()` inspection across Engine, ByteGate, ResourceLane, OrderedCommitter, and TaskGroup with forward/backward `struct_size` ABI negotiation.
 - **Three-layer public headers**:
-  - `sluice/sluice_c.h`: Pure C99 ABI (`-std=c99 -Werror` clean, zero STL/Asio).
+  - `sluice/sluice_c.h`: Pure C99 ABI (`-std=c99 -Werror` clean, zero STL/Asio, versioned `SLUICE_1.0` & `SLUICE_1.1` ELF symbols).
   - `sluice/sluice.hpp`: Zero-dependency C++17/20 RAII wrappers.
-  - `sluice/asio.hpp`: Optional header-only Standalone Asio adapter.
+  - `sluice/asio.hpp`: Optional header-only Standalone Asio executor and C++20 `co_await` adapter (`async_acquire`, `async_with_permit`, `asio::cancel_after` + `asio::strand`).
 
-## Build & Test
+## Build, Examples & Install
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 6
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_EXAMPLES=ON
+cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
 
-To enable Standalone Asio executor tests:
+To enable Standalone Asio integration & chaos tests (C++17/20):
 
 ```bash
-cmake -S . -B build -G Ninja -DSLUICE_BUILD_ASIO_TESTS=ON -DCMAKE_PREFIX_PATH=/path/to/asio_prefix
-cmake --build build -j 6
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSLUICE_BUILD_ASIO_TESTS=ON \
+  -DSLUICE_BUILD_EXAMPLES=ON \
+  -DCMAKE_PREFIX_PATH=/path/to/asio_prefix
+cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
+
+To install and consume via CMake `find_package(Sluice CONFIG REQUIRED)` (verified for both Shared and Static builds by `tests/scripts/test_install_package.sh`):
+
+```cmake
+find_package(Sluice CONFIG REQUIRED)
+target_link_libraries(my_target PRIVATE Sluice::sluice)
+```
+
+Runnable examples under `examples/`:
+- `examples/c99_gate_lane_committer.c` — Pure C99 `ByteGate -> ResourceLane -> OrderedCommitter` pipeline with `SLUICE_1.1` stats.
+- `examples/cpp_raii_pipeline.cc` — C++17 RAII wrappers, `LeaseGuard`, and `with_current_slot` scoped worker scratch.
+- `examples/asio_coro_pipeline.cc` — C++20 `co_spawn`, `asio::strand`, `async_acquire`, `async_with_permit`, and `OrderedCommitter`.
+
+---
+
+## Real-World End-to-End Benchmark (48 Tasks / 610 Pages)
+
+To evaluate Sluice under realistic mixed-latency CPU contention—rather than synthetic sleep loops—we integrated Sluice purely as an external C99 black-box scheduler (`include/sluice/sluice_c.h`) driving a **48-task / 610-page mixed document conversion workload (short 1–4p & long 5–50p)** comprising page rasterization, ONNX Runtime CPU layout/table/OCR inference, OpenCV preprocessing, and DOCX/PPTX export. Zero model parameters, weights, precision, or underlying engine algorithms were altered.
+
+> **Scope note:** Sluice itself has zero third-party dependencies. External conversion SDKs are not bundled in this repository; see [Reproducing Scheduling Behavior](#reproducing-scheduling-behavior) below for self-contained open-source tests.
+
+### 1. Test Environment & Topology
+
+- **Hardware:** AMD EPYC 9B45 (8 physical cores / 16 logical threads, single NUMA node), 62 GiB RAM, 0 swap, Linux x86_64.
+- **CPU Isolation & Same-Window Anchor:** Each run executed sequentially in an isolated process under exclusive CPU allocation, anchored against an un-gated baseline (`Anchor`) run back-to-back in the same session.
+- **Sluice Topology:**
+  1. **Admission (`ByteGate`):** `slc_gate_acquire_async` enforces a hard byte budget (`budget_mb`) with dedicated `fast_reserve_mb`.
+  2. **Execution (`Engine` + `TaskGroup`):** `PriorityPool` schedules `SLC_LANE_FAST` (`pages <= 4`) and `SLC_LANE_SLOW` (`pages > 4`) with `3:1` weighted deficit + epoch aging (`64`).
+  3. **Bounded AI Slots (`ResourceLane`):** `ResourceLane(K)` caps concurrent heavy engine slots at `K`, reserving `R` permits (`fast_reserve_k`) for short documents (`ByteGate -> ResourceLane` acyclic order).
+  4. **Ordered Egress (`OrderedCommitter`):** Out-of-order worker outputs commit in strict `0..47` sequence via `slc_committer_submit` on `P0_Egress`.
+
+### 2. Mixed Workload & Configuration Matrix
+
+- **Workload:** 24 stratified documents (305 unique pages) exported to both DOCX and PPTX (**48 tasks / 610 pages total**: 16 `SLC_LANE_FAST` short tasks 1–4p, 32 `SLC_LANE_SLOW` long tasks up to 50p, `est = min(512 + 128 * pages, 4096)` MiB).
+
+| Profile | Workers (`W`) / Lanes (`K`) / Fast Reserve (`R`) | `ByteGate` (`budget / fast_reserve` MiB) | `reorder_win` | Inference Tuning | Goal |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| `B0` (Serial Baseline) | `T=1 / M=1` | — | — | Default (`I=8`) | Single-thread reference |
+| `B1` (Naïve Pool, Pre-Tuning) | `T=4,M=4` / `T=8,M=1` | — | — | Default (`I=8`) | Un-gated contention & RSS baseline |
+| `Step 2A (T8/M8)` | `T=8 / M=8` | — | — | `I=1, spin=0` | Peak un-gated throughput / high RSS reference |
+| `Anchor` (Same-Window Un-Gated) | `T=4 / M=4` | — | — | `I=2, spin=0` | Same-window un-gated baseline |
+| **`S1`** / **`S1_v2`** (Strict RSS Cap) | `4 / 4 / 1` | `12,288 / 3,072` | `16` | `I=2, spin=0` | Before (`S1`) & after (`S1_v2`) `fast_skip` & `run_sync` fixes |
+| **`S5`** (Matched Slow + Fast Preempt) | `5 / 5 / 1` | `18,432 / 2,048` | `16` | `I=2, spin=0` | Match Anchor's 4 slow slots + 1 dedicated fast slot |
+| **`S6`** (High-Tput Bounded RSS) | `7 / 6 / 1` | `22,528 / 2,048` | `32` | `I=2, spin=0` | Surpass Anchor throughput while cutting RSS vs `2A-T8` |
+
+### 3. Four-Dimensional Results
+
+| Configuration | Convert Wall (s) | Throughput (`docs/min`) | Speedup vs `B0` | Short Convert `P50 / P95 / P99` (s) | Short E2E `P50 / P95 / P99` (s) | Long Convert `P50 / P99` (s) | Peak RSS `VmHWM` (GiB) | Mean RSS (GiB) |
+| :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: |
+| `B0 (T=1, M=1)` *(ref)* | 826.86 | 3.48 | 1.00× | 0.88 / 2.19 / 2.30 | 0.88 / 2.19 / 2.30 | 9.80 / 114.29 | 7.15 | — |
+| `B1 (T=4, M=4)` *(ref)* | 495.35 | 5.81 | 1.67× | 2.28 / 4.72 / 5.02 | 2.28 / 4.72 / 5.02 | 22.18 / 249.64 | 18.70 | — |
+| `Step 2A (T8/M8)` *(ref)* | 419.35 | 6.87 | 1.97× | 2.44 / 4.43 / 4.60 | 2.44 / 4.43 / 4.60 | 29.94 / 352.48 | 31.52 | — |
+| `Anchor (T4/M4, I=2)` | 492.91 | 5.84 | 1.68× | 1.64 / 3.33 / 3.62 | 1.64 / 3.33 / 3.62 | 18.01 / 231.32 | 19.17 | — |
+| `S1` *(pre-fix)* | 651.13 | 4.42 | 1.27× | 1.47 / 3.17 / 3.54 | 8.41 / 73.11 / 170.51 | 15.31 / 192.09 | 16.28 | 9.29 |
+| **`S1_v2`** *(post-fix)* | **634.47** | **4.54** | **1.30×** | 1.70 / 3.61 / 4.03 | **5.65 / 10.31 / 10.89** | 15.48 / 203.11 | **15.94** | 9.68 |
+| **`S5`** *(W5/K5/R1)* | **491.29** | **5.86** | **1.68×** | **1.50 / 3.46 / 3.72** | **5.40 / 12.71 / 13.59** | 19.04 / 236.02 | **19.66** | 13.31 |
+| **`S6`** *(W7/K6/R1)* | **456.54** | **6.31** | **1.81×** | 1.81 / 4.02 / 4.24 | **4.11 / 10.46 / 11.21** | 21.26 / 268.12 | **22.35** | 15.65 |
+
+*(All Sluice profiles `S1`–`S6` recorded `48/48` succeeded (`0` failures), `610/610` pages, `ordered_commit_verified=True (48/48)`, `artifact_destroy_count=48/48`, and `sluice_teardown_ok=True`. `1 GiB = 1,048,576 KiB`.)*
+
+### 4. Key Takeaways
+
+- **Combined Tail-Latency Impact Under Tight Memory Cap (`S1` → `S1_v2`, `W4/K4/R1`):** Applying the slow-saturation fast-reserve fix (`fast_skip_count_` bypass bounded within `fast_reserve_bytes_`) together with zero-hijack `ResourceLane::run_sync` permit handoff under the identical `48-task / 610-page` `S1` profile cut **Short E2E `P99` by 93.6%** (`170.51s` → **`10.89s`**) and **`pool+dispatch` `P99` by 97.1%** (`132.78s` → **`3.81s`**), while holding Peak RSS at **`15.94 GiB`** (`-16.9%` vs Anchor, `-49.4%` vs `Step 2A T8/M8`); pure `Short Convert P99` shifted from `3.54s` to `4.03s` (combined fix observation; individual fix attribution was not isolated in separate runs).
+- **Throughput + Memory Co-Optimization (`S5` & `S6`):** Matching Anchor's 4 slow lanes plus 1 reserved fast lane (`S5`) matches/edges Anchor wall time (`491.29s` vs `492.91s`) while cutting Peak RSS by `37.6%` vs `Step 2A T8/M8`. Scaling to `S6` (`W7/K6/R1, 22,528 MiB`) speeds up conversion **+8.0%** over `Anchor` (`456.54s`, `1.81×` vs serial `B0`) while saving **9.17 GiB (`-29.1%`)** Peak RSS compared to `Step 2A T8/M8` (`22.35 GiB` vs `31.52 GiB`).
+- **Deterministic Commit & Clean Teardown:** Across all 48-task runs, `OrderedCommitter` committed every stream in strict `0..47` order with 100% artifact reclamation and zero leaked leases or permits.
+
+### 5. Reproducing Scheduling Behavior
+
+Self-contained verification (zero external SDK dependencies):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_ASIO_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON
+cmake --build build -j 8
+ctest --test-dir build --output-on-failure
+bash tests/scripts/test_install_package.sh --asio-prefix /path/to/asio_prefix
+python3 formal/check_op_lifecycle.py
+```
+
+Key suites:
+- `test_week2_primitives`: `ByteGate` fast reserve & slow-saturation bypass, `ResourceLane(0..K-1)` zero-hijack `run_sync` handoff, `OrderedCommitter`, `TaskGroup` suffix cancellation, and two-phase quiesce.
+- `test_week3_chaos` & `test_asio_chaos`: Multi-round chaos stress, concurrent close races, lock-free `SLUICE_1.1` `get_stats` invariant polling, and C++20 `co_spawn` + `asio::cancel_after` + `asio::strand`.
+- `audit_symbols`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, and 10/10 negative controls.
+- `formal/check_op_lifecycle.py`: Exhaustive BFS model checker verifying 6 scenarios (**1,008,221** reachable states, `7,851` terminal states, 0 invariant violations).
 
 ## License
 

@@ -142,6 +142,8 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
 
         slots_[slot_idx].present = true;
         slots_[slot_idx].artifact = artifact;
+        ++buffered_items_;
+        stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
 
         if (ordinal == next_commit_ord_ && !drain_scheduled_) {
             drain_scheduled_ = true;
@@ -157,9 +159,14 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
             LockGuard lk(mu_);
             slots_[slot_idx].present = false;
             slots_[slot_idx].artifact = nullptr;
+            if (buffered_items_ > 0u) {
+                --buffered_items_;
+            }
+            stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
             if (closing_ && next_commit_ord_ < total_items_) {
                 destroy_remaining_slots_locked();
                 done_ = true;
+                stat_done_.store(1u, std::memory_order_relaxed);
             }
             drain_scheduled_ = false;
             cv_.notify_all();
@@ -179,6 +186,10 @@ void OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
             void* const art = slots_[i].artifact;
             slots_[i].present = false;
             slots_[i].artifact = nullptr;
+            if (buffered_items_ > 0u) {
+                --buffered_items_;
+            }
+            stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
             if (destroy_artifact_ != nullptr) {
                 mu_.unlock();
                 destroy_artifact_(art);
@@ -207,6 +218,10 @@ void OrderedCommitterCore::drain_loop() noexcept {
         void* const art = slots_[idx].artifact;
         slots_[idx].present = false;
         slots_[idx].artifact = nullptr;
+        if (buffered_items_ > 0u) {
+            --buffered_items_;
+        }
+        stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
         in_flight_ = true;
         in_flight_ord_ = ord;
         drain_tid_ = ::pthread_self();
@@ -223,12 +238,14 @@ void OrderedCommitterCore::drain_loop() noexcept {
 
         if (sink_rc != SLC_OK) {
             failed_ = true;
+            stat_failed_.store(1u, std::memory_order_relaxed);
             err_ord_ = ord;
             err_ = sink_rc;
             break;
         }
 
         ++next_commit_ord_;
+        stat_next_commit_ord_.store(next_commit_ord_, std::memory_order_relaxed);
         cv_.notify_all();
     }
 
@@ -238,6 +255,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
     drain_scheduled_ = false;
     if (next_commit_ord_ >= total_items_ || failed_ || closing_) {
         done_ = true;
+        stat_done_.store(1u, std::memory_order_relaxed);
     }
     cv_.notify_all();
 }
@@ -293,6 +311,7 @@ void OrderedCommitterCore::on_engine_closing() noexcept {
     if (!drain_scheduled_) {
         destroy_remaining_slots_locked();
         done_ = true;
+        stat_done_.store(1u, std::memory_order_relaxed);
     }
     cv_.notify_all();
 }
@@ -316,6 +335,7 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
         }
         closing_ = true;
         done_ = true;
+        stat_done_.store(1u, std::memory_order_relaxed);
         cv_.notify_all();
         while (waiters_ > 0u) {
             cv_.wait(mu_);
@@ -326,6 +346,19 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
     engine_->unregister_committer(this);
     engine_->release_child_handle();
     delete this;
+    return SLC_OK;
+}
+
+slc_err_t OrderedCommitterCore::get_stats(slc_committer_stats_t& out) const noexcept {
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    out.total_items = total_items_;
+    out.window_size = window_size_;
+    out.next_commit_ord = stat_next_commit_ord_.load(std::memory_order_relaxed);
+    out.buffered_items = stat_buffered_items_.load(std::memory_order_relaxed);
+    out.failed = stat_failed_.load(std::memory_order_relaxed);
+    out.done = stat_done_.load(std::memory_order_relaxed);
     return SLC_OK;
 }
 

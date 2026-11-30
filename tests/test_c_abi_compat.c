@@ -84,6 +84,13 @@ static void dummy_gate_cb(void* ctx, slc_err_t ec, slc_lease_token_t lease) {
     (void)lease;
 }
 
+static slc_err_t dummy_commit_sink(uint32_t ordinal, void* artifact, void* sink_ctx) {
+    (void)ordinal;
+    (void)artifact;
+    (void)sink_ctx;
+    return SLC_OK;
+}
+
 static slc_err_t dummy_lane_leaf(uint32_t permit_id, void* permit_ctx, void* leaf_ctx) {
     (void)permit_id;
     (void)permit_ctx;
@@ -180,10 +187,11 @@ int main(void) {
     SLC_CHECK(rejected_ctx.destroyed == 0);
     SLC_CHECK(slc_group_destroy(grp) == SLC_OK);
 
-    /* 4. Week 2 placeholder argument validation & updated async signatures */
+    /* 4. Week 2 C99 ABI validation & fast-path lifecycle for ByteGate / ResourceLane / OrderedCommitter */
     slc_gate_t gate = NULL;
     SLC_CHECK(slc_gate_create(eng, 0, 0, false, &gate) == SLC_ERR_INVALID_ARG);
-    SLC_CHECK(slc_gate_create(eng, 1024, 128, false, &gate) == SLC_ERR_INTERNAL);
+    SLC_CHECK(slc_gate_create(eng, 1024, 128, false, &gate) == SLC_OK);
+    SLC_CHECK(gate != NULL);
     SLC_CHECK(slc_gate_destroy(NULL) == SLC_ERR_INVALID_ARG);
     SLC_CHECK(slc_op_cancel(NULL) == false);
 
@@ -191,34 +199,44 @@ int main(void) {
     memset(&op_storage, 0, sizeof(op_storage));
     slc_lease_token_t lease_if_ok = 77;
     slc_op_t op_out = (slc_op_t)(uintptr_t)0x1;
-    SLC_CHECK(slc_gate_acquire_async((slc_gate_t)(uintptr_t)0x1, NULL, 0, SLC_LANE_FAST, 64,
+    SLC_CHECK(slc_gate_acquire_async(gate, NULL, 0, SLC_LANE_FAST, 64,
                                      &op_storage, dummy_gate_cb, NULL, NULL, &op_out) == SLC_ERR_INVALID_ARG);
-    SLC_CHECK(slc_gate_acquire_async((slc_gate_t)(uintptr_t)0x1, NULL, 0, SLC_LANE_FAST, 64,
-                                     &op_storage, dummy_gate_cb, NULL, &lease_if_ok, &op_out) == SLC_ERR_INTERNAL);
-    SLC_CHECK(lease_if_ok == 0 && op_out == NULL);
+    SLC_CHECK(slc_gate_acquire_async(gate, NULL, 0, SLC_LANE_FAST, 64,
+                                     &op_storage, dummy_gate_cb, NULL, &lease_if_ok, &op_out) == SLC_OK);
+    SLC_CHECK(lease_if_ok != 0 && op_out == NULL);
+    SLC_CHECK(slc_gate_release(gate, lease_if_ok) == SLC_OK);
+    SLC_CHECK(slc_gate_release(gate, lease_if_ok) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
 
     slc_lane_ops_t lane_ops;
     SLC_CHECK(slc_lane_ops_init(&lane_ops, sizeof(lane_ops)) == SLC_OK);
     slc_lane_t lane = NULL;
     SLC_CHECK(slc_lane_create(eng, 0, 0, &lane_ops, &lane) == SLC_ERR_INVALID_ARG);
-    SLC_CHECK(slc_lane_create(eng, 2, 1, &lane_ops, &lane) == SLC_ERR_INTERNAL);
+    SLC_CHECK(slc_lane_create(eng, 2, 1, &lane_ops, &lane) == SLC_OK);
+    SLC_CHECK(lane != NULL);
 
     slc_err_t sync_leaf_rc = SLC_ERR_INTERNAL;
     SLC_CHECK(slc_lane_run_sync(NULL, NULL, 0, SLC_LANE_FAST, dummy_lane_leaf, NULL, &sync_leaf_rc) == SLC_ERR_INVALID_ARG);
     SLC_CHECK(sync_leaf_rc == SLC_OK);
-    SLC_CHECK(slc_lane_run_sync((slc_lane_t)(uintptr_t)0x1, NULL, 0, SLC_LANE_FAST, dummy_lane_leaf, NULL, NULL) == SLC_ERR_INTERNAL);
+    SLC_CHECK(slc_lane_run_sync(lane, NULL, 0, SLC_LANE_FAST, dummy_lane_leaf, NULL, &sync_leaf_rc) == SLC_OK);
+    SLC_CHECK(sync_leaf_rc == SLC_OK);
 
     slc_err_t leaf_rc_if_ok = SLC_ERR_INTERNAL;
-    SLC_CHECK(slc_lane_run_async((slc_lane_t)(uintptr_t)0x1, NULL, 0, SLC_LANE_FAST,
+    SLC_CHECK(slc_lane_run_async(lane, NULL, 0, SLC_LANE_FAST,
                                  &op_storage, dummy_lane_leaf, NULL, dummy_lane_done, NULL,
                                  NULL, &op_out) == SLC_ERR_INVALID_ARG);
-    SLC_CHECK(slc_lane_run_async((slc_lane_t)(uintptr_t)0x1, NULL, 0, SLC_LANE_FAST,
+    SLC_CHECK(slc_lane_run_async(lane, NULL, 0, SLC_LANE_FAST,
                                  &op_storage, dummy_lane_leaf, NULL, dummy_lane_done, NULL,
-                                 &leaf_rc_if_ok, &op_out) == SLC_ERR_INTERNAL);
+                                 &leaf_rc_if_ok, &op_out) == SLC_OK);
     SLC_CHECK(leaf_rc_if_ok == SLC_OK && op_out == NULL);
+    SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
 
     slc_committer_t comm = NULL;
     SLC_CHECK(slc_committer_create(eng, 0, 4, NULL, NULL, NULL, &comm) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_committer_create(eng, 1, 1, dummy_commit_sink, NULL, NULL, &comm) == SLC_OK);
+    SLC_CHECK(slc_committer_submit(comm, 0, NULL) == SLC_OK);
+    SLC_CHECK(slc_committer_wait_all(comm, NULL, NULL) == SLC_OK);
+    SLC_CHECK(slc_committer_destroy(comm) == SLC_OK);
 
     /* 5. Tracked op drain + clean engine close */
     SLC_CHECK(slc_engine_track_op_begin(NULL) == SLC_ERR_INVALID_ARG);

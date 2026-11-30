@@ -19,6 +19,11 @@ set(SLUICE_CORE_SOURCES
     src/core/fork_guard.cc
     src/core/worker_slot.cc
     src/core/priority_pool.cc
+    src/core/op_state.cc
+    src/core/timer_heap.cc
+    src/core/byte_gate.cc
+    src/core/resource_lane.cc
+    src/core/ordered_committer.cc
     src/core/group_core.cc
     src/capi/sluice_c_api.cc
 )
@@ -169,6 +174,20 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_week1_core COMMAND test_week1_core)
 
+    add_executable(test_week2_primitives tests/test_week2_primitives.cc)
+    target_link_libraries(test_week2_primitives PRIVATE sluice Threads::Threads)
+    set_target_properties(test_week2_primitives PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_week2_primitives PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_week2_primitives PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_week2_primitives COMMAND test_week2_primitives)
+
     if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
         add_test(
             NAME audit_symbols
@@ -217,5 +236,15 @@ if(SLUICE_BUILD_TESTS)
             target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
         endif()
         add_test(NAME test_asio_l2_contract_cxx17 COMMAND test_asio_l2_contract_cxx17)
+
+        add_executable(test_asio_real_l0 tests/test_asio_real_l0.cc)
+        target_link_libraries(test_asio_real_l0 PRIVATE sluice asio::asio Threads::Threads)
+        set_target_properties(test_asio_real_l0 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_asio_real_l0 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        add_test(NAME test_asio_real_l0 COMMAND test_asio_real_l0)
     endif()
 endif()

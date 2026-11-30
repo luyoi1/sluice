@@ -1,8 +1,12 @@
 #include <sluice/sluice_c.h>
 
 #include "core/abi_utils.h"
+#include "core/byte_gate.h"
 #include "core/group_core.h"
+#include "core/op_state.h"
+#include "core/ordered_committer.h"
 #include "core/priority_pool.h"
+#include "core/resource_lane.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,6 +32,30 @@ inline sluice::core::GroupCore* as_group(slc_group_t h) noexcept {
 
 inline slc_group_t to_group_handle(sluice::core::GroupCore* p) noexcept {
     return reinterpret_cast<slc_group_t>(p);
+}
+
+inline sluice::core::ByteGateCore* as_gate(slc_gate_t h) noexcept {
+    return reinterpret_cast<sluice::core::ByteGateCore*>(h);
+}
+
+inline slc_gate_t to_gate_handle(sluice::core::ByteGateCore* p) noexcept {
+    return reinterpret_cast<slc_gate_t>(p);
+}
+
+inline sluice::core::ResourceLaneCore* as_lane(slc_lane_t h) noexcept {
+    return reinterpret_cast<sluice::core::ResourceLaneCore*>(h);
+}
+
+inline slc_lane_t to_lane_handle(sluice::core::ResourceLaneCore* p) noexcept {
+    return reinterpret_cast<slc_lane_t>(p);
+}
+
+inline sluice::core::OrderedCommitterCore* as_committer(slc_committer_t h) noexcept {
+    return reinterpret_cast<sluice::core::OrderedCommitterCore*>(h);
+}
+
+inline slc_committer_t to_committer_handle(sluice::core::OrderedCommitterCore* p) noexcept {
+    return reinterpret_cast<slc_committer_t>(p);
 }
 
 constexpr size_t kEngineOptsBoundaries[] = {
@@ -235,103 +263,98 @@ SLC_API slc_err_t slc_slot_unborrow(slc_engine_t engine) {
     return as_engine(engine)->slot_unborrow();
 }
 
-/* --- Week 2 placeholder implementations (strict argument validation + SLC_ERR_INTERNAL) --- */
+/* --- Week 2 Classified ByteGate --- */
 
 SLC_API slc_err_t slc_gate_create(slc_engine_t eng, int64_t total_bytes, int64_t fast_reserve_bytes,
                                   bool clamp_oversized, slc_gate_t* out_gate) {
-    (void)clamp_oversized;
     if (out_gate != nullptr) {
         *out_gate = nullptr;
     }
-    if (eng == nullptr || out_gate == nullptr || total_bytes <= 0 ||
-        fast_reserve_bytes < 0 || fast_reserve_bytes > total_bytes) {
+    if (eng == nullptr || out_gate == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (as_engine(eng)->is_fork_poisoned()) {
-        return SLC_ERR_FORK_POISONED;
+    sluice::core::ByteGateCore* gate = nullptr;
+    slc_err_t rc = sluice::core::ByteGateCore::create(
+        as_engine(eng), total_bytes, fast_reserve_bytes, clamp_oversized, &gate);
+    if (rc == SLC_OK) {
+        *out_gate = to_gate_handle(gate);
     }
-    return SLC_ERR_INTERNAL;
+    return rc;
 }
 
 SLC_API slc_err_t slc_gate_acquire_sync(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
                                         slc_lane_class_t cls, int64_t est_bytes,
                                         slc_lease_token_t* out_lease) {
-    (void)grp_or_null;
-    (void)ordinal;
     if (out_lease != nullptr) {
         *out_lease = 0;
     }
-    if (gate == nullptr || out_lease == nullptr || cls > SLC_LANE_SLOW || est_bytes < 0) {
+    if (gate == nullptr || out_lease == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_gate(gate)->acquire_sync(as_group(grp_or_null), ordinal, cls, est_bytes, out_lease);
 }
 
 SLC_API slc_err_t slc_gate_acquire_async(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
                                          slc_lane_class_t cls, int64_t est_bytes,
                                          slc_op_storage_t* storage, slc_gate_complete_fn_t cb, void* cb_ctx,
                                          slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) {
-    (void)grp_or_null;
-    (void)ordinal;
-    (void)cb_ctx;
     if (out_lease_if_ok != nullptr) {
         *out_lease_if_ok = 0;
     }
     if (out_op != nullptr) {
         *out_op = nullptr;
     }
-    if (gate == nullptr || cls > SLC_LANE_SLOW || est_bytes < 0 ||
-        storage == nullptr || cb == nullptr || out_lease_if_ok == nullptr || out_op == nullptr) {
+    if (gate == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_gate(gate)->acquire_async(
+        as_group(grp_or_null), ordinal, cls, est_bytes, storage, cb, cb_ctx,
+        out_lease_if_ok, out_op);
 }
 
 SLC_API slc_err_t slc_gate_release(slc_gate_t gate, slc_lease_token_t lease) {
     if (gate == nullptr || lease == 0) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_gate(gate)->release(lease);
 }
 
 SLC_API slc_err_t slc_gate_destroy(slc_gate_t gate) {
     if (gate == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_gate(gate)->destroy();
 }
+
+/* --- Week 2 ResourceLane(0..K-1) --- */
 
 SLC_API slc_err_t slc_lane_create(slc_engine_t eng, uint32_t capacity_k, uint32_t fast_reserve_k,
                                   const slc_lane_ops_t* ops, slc_lane_t* out_lane) {
     if (out_lane != nullptr) {
         *out_lane = nullptr;
     }
-    if (eng == nullptr || out_lane == nullptr || capacity_k == 0 || fast_reserve_k > capacity_k) {
+    if (eng == nullptr || out_lane == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (ops != nullptr && (ops->struct_size < sluice::core::kMinStructHeaderBytes ||
-                           !sluice::core::is_major_abi_compatible(ops->abi_version))) {
-        return SLC_ERR_ABI_MISMATCH;
+    sluice::core::ResourceLaneCore* lane = nullptr;
+    slc_err_t rc = sluice::core::ResourceLaneCore::create(
+        as_engine(eng), capacity_k, fast_reserve_k, ops, &lane);
+    if (rc == SLC_OK) {
+        *out_lane = to_lane_handle(lane);
     }
-    if (as_engine(eng)->is_fork_poisoned()) {
-        return SLC_ERR_FORK_POISONED;
-    }
-    return SLC_ERR_INTERNAL;
+    return rc;
 }
 
 SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
                                     slc_lane_class_t cls, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                                     slc_err_t* out_leaf_rc) {
-    (void)grp_or_null;
-    (void)ordinal;
-    (void)leaf_ctx;
     if (out_leaf_rc != nullptr) {
         *out_leaf_rc = SLC_OK;
     }
-    if (lane == nullptr || cls > SLC_LANE_SLOW || leaf_fn == nullptr) {
+    if (lane == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_lane(lane)->run_sync(as_group(grp_or_null), ordinal, cls, leaf_fn, leaf_ctx, out_leaf_rc);
 }
 
 SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
@@ -339,60 +362,84 @@ SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, u
                                      slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                                      slc_lane_done_fn_t done_cb, void* done_ctx,
                                      slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) {
-    (void)grp_or_null;
-    (void)ordinal;
-    (void)leaf_ctx;
-    (void)done_ctx;
     if (out_leaf_rc_if_ok != nullptr) {
         *out_leaf_rc_if_ok = SLC_OK;
     }
     if (out_op != nullptr) {
         *out_op = nullptr;
     }
-    if (lane == nullptr || cls > SLC_LANE_SLOW || storage == nullptr ||
-        leaf_fn == nullptr || done_cb == nullptr || out_leaf_rc_if_ok == nullptr || out_op == nullptr) {
+    if (lane == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_lane(lane)->run_async(
+        as_group(grp_or_null), ordinal, cls, storage, leaf_fn, leaf_ctx,
+        done_cb, done_ctx, out_leaf_rc_if_ok, out_op);
 }
 
 SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane) {
     if (lane == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_lane(lane)->destroy();
 }
 
+/* --- Week 2 Universal Single-Op Cancellation --- */
+
 SLC_API bool slc_op_cancel(slc_op_t op) {
-    (void)op;
+    if (op == nullptr) {
+        return false;
+    }
+    auto* state = reinterpret_cast<sluice::core::OpState*>(op);
+    uint32_t w = state->sync_word.load(std::memory_order_acquire);
+    for (;;) {
+        if ((w & sluice::core::OpState::kPhaseMask) != sluice::core::OpState::kPhaseQueued) {
+            return false;
+        }
+        if (state->sync_word.compare_exchange_weak(
+                w, w + sluice::core::OpState::kCancelStep,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+
+    void* const owner = state->owner;
+    const auto kind = state->owner_kind;
+    if (kind == sluice::core::OpOwnerKind::ByteGate && owner != nullptr) {
+        return static_cast<sluice::core::ByteGateCore*>(owner)->cancel_op_from_api(state);
+    }
+    if (kind == sluice::core::OpOwnerKind::ResourceLane && owner != nullptr) {
+        return static_cast<sluice::core::ResourceLaneCore*>(owner)->cancel_op_from_api(state);
+    }
+
+    state->sync_word.fetch_sub(sluice::core::OpState::kCancelStep, std::memory_order_acq_rel);
     return false;
 }
+
+/* --- Week 2 OrderedCommitter --- */
 
 SLC_API slc_err_t slc_committer_create(slc_engine_t eng, uint32_t total_items, uint32_t max_reorder_window,
                                        slc_commit_sink_fn_t sink_fn, void (*destroy_artifact)(void*),
                                        void* sink_ctx, slc_committer_t* out_committer) {
-    (void)destroy_artifact;
-    (void)sink_ctx;
     if (out_committer != nullptr) {
         *out_committer = nullptr;
     }
-    if (eng == nullptr || out_committer == nullptr || total_items == 0 ||
-        max_reorder_window == 0 || sink_fn == nullptr) {
+    if (eng == nullptr || out_committer == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (as_engine(eng)->is_fork_poisoned()) {
-        return SLC_ERR_FORK_POISONED;
+    sluice::core::OrderedCommitterCore* comm = nullptr;
+    slc_err_t rc = sluice::core::OrderedCommitterCore::create(
+        as_engine(eng), total_items, max_reorder_window, sink_fn, destroy_artifact, sink_ctx, &comm);
+    if (rc == SLC_OK) {
+        *out_committer = to_committer_handle(comm);
     }
-    return SLC_ERR_INTERNAL;
+    return rc;
 }
 
 SLC_API slc_err_t slc_committer_submit(slc_committer_t committer, uint32_t ordinal, void* artifact) {
-    (void)ordinal;
-    (void)artifact;
     if (committer == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_committer(committer)->submit(ordinal, artifact);
 }
 
 SLC_API slc_err_t slc_committer_wait_all(slc_committer_t committer, uint32_t* out_err_ord, slc_err_t* out_err) {
@@ -405,17 +452,17 @@ SLC_API slc_err_t slc_committer_wait_all(slc_committer_t committer, uint32_t* ou
     if (committer == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_committer(committer)->wait_all(out_err_ord, out_err);
 }
 
 SLC_API slc_err_t slc_committer_destroy(slc_committer_t committer) {
     if (committer == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return SLC_ERR_INTERNAL;
+    return as_committer(committer)->destroy();
 }
 
-/* --- Week 1 Structured TaskGroup --- */
+/* --- Structured TaskGroup --- */
 
 SLC_API slc_err_t slc_group_create(slc_engine_t eng, slc_lane_class_t cls, uint64_t soft_deadline_ms,
                                    slc_group_t* out_group) {

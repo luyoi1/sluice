@@ -2,17 +2,23 @@
 #define SLUICE_CORE_PRIORITY_POOL_H
 
 #include "core/platform_thread.h"
+#include "core/timer_heap.h"
 #include "core/worker_slot.h"
 
 #include <sluice/sluice_c.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <new>
 
 namespace sluice {
 namespace core {
 
+class ByteGateCore;
 class GroupCore;
+class OrderedCommitterCore;
+class ResourceLaneCore;
 
 struct TaskNode {
     TaskNode*         next = nullptr;
@@ -25,6 +31,8 @@ struct TaskNode {
     void            (*destroy_ctx)(void*) = nullptr;
     GroupCore*        group = nullptr;
     uint32_t          ordinal = 0;
+    ByteGateCore*     release_gate = nullptr;
+    slc_lease_token_t release_lease = 0;
 };
 
 struct IntrusiveTaskQueue {
@@ -61,6 +69,52 @@ struct IntrusiveTaskQueue {
     bool empty() const noexcept { return head == nullptr; }
 };
 
+template <typename T>
+struct RawPtrList {
+    T**    items = nullptr;
+    size_t count = 0;
+    size_t cap = 0;
+
+    RawPtrList() noexcept = default;
+    RawPtrList(const RawPtrList&) = delete;
+    RawPtrList& operator=(const RawPtrList&) = delete;
+
+    ~RawPtrList() noexcept {
+        delete[] items;
+        items = nullptr;
+        count = 0;
+        cap = 0;
+    }
+
+    bool add(T* ptr) noexcept {
+        if (count == cap) {
+            const size_t new_cap = (cap == 0u) ? 8u : (cap * 2u);
+            T** next = new (std::nothrow) T*[new_cap];
+            if (next == nullptr) {
+                return false;
+            }
+            for (size_t i = 0u; i < count; ++i) {
+                next[i] = items[i];
+            }
+            delete[] items;
+            items = next;
+            cap = new_cap;
+        }
+        items[count++] = ptr;
+        return true;
+    }
+
+    void remove(T* ptr) noexcept {
+        for (size_t i = 0u; i < count; ++i) {
+            if (items[i] == ptr) {
+                items[i] = items[count - 1u];
+                --count;
+                return;
+            }
+        }
+    }
+};
+
 class EngineCore {
 public:
     EngineCore() noexcept = default;
@@ -83,7 +137,9 @@ public:
                    void (*destroy_ctx)(void*),
                    GroupCore* group, uint32_t ordinal,
                    bool pass_raw_slot_ws = true,
-                   bool allow_during_drain = false) noexcept;
+                   bool allow_during_drain = false,
+                   ByteGateCore* release_gate = nullptr,
+                   slc_lease_token_t release_lease = 0) noexcept;
 
     slc_err_t slot_borrow(uint64_t expected_type_tag, uint32_t* out_slot_id, void** out_ws) noexcept;
     slc_err_t slot_unborrow() noexcept;
@@ -93,12 +149,47 @@ public:
     uint32_t worker_count() const noexcept { return num_threads_; }
     bool in_worker_thread() const noexcept;
 
+    bool try_enter_worker_block() noexcept {
+        if (!in_worker_thread()) {
+            return true;
+        }
+        uint32_t cur = blocked_workers_.load(std::memory_order_acquire);
+        for (;;) {
+            if (cur + 1u >= num_threads_) {
+                return false;
+            }
+            if (blocked_workers_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    }
+
+    void leave_worker_block() noexcept {
+        if (in_worker_thread()) {
+            blocked_workers_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    TimerHeap& timer_heap() noexcept { return timer_heap_; }
+
+    static uint32_t next_gate_salt() noexcept;
+
     void add_child_handle() noexcept {
         live_children_.fetch_add(1, std::memory_order_seq_cst);
     }
     void release_child_handle() noexcept {
         live_children_.fetch_sub(1, std::memory_order_seq_cst);
     }
+
+    bool register_group(GroupCore* g) noexcept;
+    void unregister_group(GroupCore* g) noexcept;
+    bool register_gate(ByteGateCore* g) noexcept;
+    void unregister_gate(ByteGateCore* g) noexcept;
+    bool register_lane(ResourceLaneCore* l) noexcept;
+    void unregister_lane(ResourceLaneCore* l) noexcept;
+    bool register_committer(OrderedCommitterCore* c) noexcept;
+    void unregister_committer(OrderedCommitterCore* c) noexcept;
 
 private:
     struct WorkerStartArg {
@@ -112,6 +203,7 @@ private:
     TaskNode* pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
                                    IntrusiveTaskQueue& q_slow,
                                    uint32_t& fast_burst) noexcept;
+    void broadcast_closing_to_children() noexcept;
 
     uint64_t create_fork_gen_ = 0;
     uint32_t num_threads_ = 0;
@@ -141,6 +233,15 @@ private:
 
     std::atomic<bool>     atomic_closing_{false};
     std::atomic<uint64_t> live_children_{0};
+    std::atomic<uint32_t> blocked_workers_{0};
+
+    Mutex                         registry_mu_;
+    RawPtrList<GroupCore>         groups_;
+    RawPtrList<ByteGateCore>      gates_;
+    RawPtrList<ResourceLaneCore>  lanes_;
+    RawPtrList<OrderedCommitterCore> committers_;
+
+    TimerHeap timer_heap_;
 
     WorkerSlot*     slots_ = nullptr;
     PlatformThread* threads_ = nullptr;

@@ -8,6 +8,7 @@
 #include <asio/associated_executor.hpp>
 #include <asio/async_result.hpp>
 #include <asio/cancellation_signal.hpp>
+#include <asio/deferred.hpp>
 #include <asio/execution.hpp>
 #include <asio/execution_context.hpp>
 #include <asio/executor_work_guard.hpp>
@@ -19,14 +20,20 @@
 #include <asio/system_error.hpp>
 #include <asio/system_executor.hpp>
 #include <asio/version.hpp>
+#if defined(ASIO_HAS_CO_AWAIT)
+#include <asio/awaitable.hpp>
+#include <asio/this_coro.hpp>
+#endif
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -65,6 +72,62 @@ struct engine_handle_t {
 
 inline constexpr engine_handle_t engine_handle{};
 
+namespace detail {
+
+struct clone_tracked_t {
+    template <typename T>
+    static constexpr bool is_applicable_property_v = true;
+
+    static constexpr bool is_requirable = true;
+    static constexpr bool is_preferable = true;
+};
+
+inline constexpr clone_tracked_t clone_tracked{};
+
+/*
+ * Zero-destructor POD thread_local scope used while upgrading an associated executor to
+ * outstanding_work.tracked inside AcquireInitiation / LaneInitiation. Penetrates arbitrary
+ * type-erased or forwarding executor layers (e.g. any_io_executor{make_strand(any_io_executor{ex})})
+ * without altering strand identity or polluting libsluice.so.
+ */
+struct ActiveCloneScopeState {
+    slc_engine_t engine;
+    bool*        cloned_flag;
+};
+
+inline ActiveCloneScopeState& active_clone_scope_tls() noexcept {
+    thread_local ActiveCloneScopeState tls{nullptr, nullptr};
+    return tls;
+}
+
+struct ScopedActiveClone {
+    ActiveCloneScopeState prev;
+    bool cloned = false;
+
+    explicit ScopedActiveClone(slc_engine_t eng) noexcept
+        : prev(active_clone_scope_tls()) {
+        auto& cur = active_clone_scope_tls();
+        cur.engine = eng;
+        cur.cloned_flag = &cloned;
+    }
+
+    ~ScopedActiveClone() noexcept {
+        active_clone_scope_tls() = prev;
+    }
+
+    ScopedActiveClone(const ScopedActiveClone&) = delete;
+    ScopedActiveClone& operator=(const ScopedActiveClone&) = delete;
+};
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+inline std::atomic<void (*)()>& test_before_clone_hook() noexcept {
+    static std::atomic<void (*)()> hook{nullptr};
+    return hook;
+}
+#endif
+
+} // namespace detail
+
 template <typename Allocator = std::allocator<void>>
 class basic_executor {
 public:
@@ -87,10 +150,22 @@ public:
           flags_(flags),
           alloc_(alloc) {
         if ((flags_ & flag_tracked) != 0 && engine_ != nullptr) {
-            if (slc_engine_track_op_begin(engine_) == SLC_OK) {
-                tracked_held_ = true;
+            auto& clone_scope = detail::active_clone_scope_tls();
+            if (clone_scope.engine == engine_) {
+                if (slc_engine_track_op_clone(engine_) == SLC_OK) {
+                    tracked_held_ = true;
+                    if (clone_scope.cloned_flag != nullptr) {
+                        *(clone_scope.cloned_flag) = true;
+                    }
+                } else {
+                    flags_ &= ~flag_tracked;
+                }
             } else {
-                flags_ &= ~flag_tracked;
+                if (slc_engine_track_op_begin(engine_) == SLC_OK) {
+                    tracked_held_ = true;
+                } else {
+                    flags_ &= ~flag_tracked;
+                }
             }
         }
     }
@@ -113,6 +188,10 @@ public:
         if (other.tracked_held_ && engine_ != nullptr) {
             if (slc_engine_track_op_clone(engine_) == SLC_OK) {
                 tracked_held_ = true;
+                auto& clone_scope = detail::active_clone_scope_tls();
+                if (clone_scope.engine == engine_ && clone_scope.cloned_flag != nullptr) {
+                    *(clone_scope.cloned_flag) = true;
+                }
             } else {
                 flags_ &= ~flag_tracked;
             }
@@ -145,6 +224,10 @@ public:
             if (other.tracked_held_ && engine_ != nullptr) {
                 if (slc_engine_track_op_clone(engine_) == SLC_OK) {
                     tracked_held_ = true;
+                    auto& clone_scope = detail::active_clone_scope_tls();
+                    if (clone_scope.engine == engine_ && clone_scope.cloned_flag != nullptr) {
+                        *(clone_scope.cloned_flag) = true;
+                    }
                 } else {
                     flags_ &= ~flag_tracked;
                 }
@@ -283,6 +366,14 @@ public:
         return require(::asio::execution::outstanding_work.untracked);
     }
 
+    basic_executor require(detail::clone_tracked_t) const noexcept {
+        return basic_executor(CloneTag{}, engine_, prio_, lane_, ctx_, flags_ | flag_tracked, alloc_);
+    }
+
+    basic_executor prefer(detail::clone_tracked_t p) const noexcept {
+        return require(p);
+    }
+
     template <typename ProtoAllocator>
     basic_executor<ProtoAllocator> require(
         const ::asio::execution::allocator_t<ProtoAllocator>& a) const noexcept {
@@ -405,6 +496,10 @@ private:
         if ((flags_ & flag_tracked) != 0 && engine_ != nullptr) {
             if (slc_engine_track_op_clone(engine_) == SLC_OK) {
                 tracked_held_ = true;
+                auto& clone_scope = detail::active_clone_scope_tls();
+                if (clone_scope.engine == engine_ && clone_scope.cloned_flag != nullptr) {
+                    *(clone_scope.cloned_flag) = true;
+                }
             } else {
                 flags_ &= ~flag_tracked;
             }
@@ -777,8 +872,154 @@ void dispatch_on_done(void* ctx, DispatchFn&& dispatch_fn) noexcept {
     post_completion(std::move(cb_ref), std::forward<DispatchFn>(dispatch_fn));
 }
 
+template <typename Ex>
+inline bool is_tracked_sluice_executor(const Ex& ex) noexcept {
+    if constexpr (is_sluice_executor<Ex>::value) {
+        return ex.is_tracked();
+    } else if constexpr (is_asio_strand<Ex>::value) {
+        return is_tracked_sluice_executor(ex.get_inner_executor());
+    } else if constexpr (is_erased_asio_executor<Ex>::value) {
+        if (!ex) {
+            return false;
+        }
+        if (const auto* s = safe_erased_target<::sluice::asio::executor>(ex)) {
+            return s->is_tracked();
+        }
+        if (const auto* st = safe_erased_target<::asio::strand<::sluice::asio::executor>>(ex)) {
+            return is_tracked_sluice_executor(st->get_inner_executor());
+        }
+        if (const auto* st_any = safe_erased_target<::asio::strand<::asio::any_io_executor>>(ex)) {
+            return is_tracked_sluice_executor(st_any->get_inner_executor());
+        }
+        if constexpr (!std::is_same<Ex, ::asio::any_io_executor>::value) {
+            if (const auto* any_io = safe_erased_target<::asio::any_io_executor>(ex)) {
+                return is_tracked_sluice_executor(*any_io);
+            }
+            if (const auto* st_ex = safe_erased_target<::asio::strand<Ex>>(ex)) {
+                return is_tracked_sluice_executor(st_ex->get_inner_executor());
+            }
+        }
+        return false;
+    } else if constexpr (::asio::can_query_v<const Ex&, ::asio::execution::outstanding_work_t>) {
+        return ::asio::query(ex, ::asio::execution::outstanding_work) ==
+               ::asio::execution::outstanding_work.tracked;
+    } else {
+        return false;
+    }
+}
+
+template <typename AssocEx>
+auto make_tracked_ex(AssocEx&& assoc_ex, slc_engine_t target_eng, bool* out_cloned = nullptr) {
+    using ExT = typename std::decay<AssocEx>::type;
+    if (out_cloned != nullptr) {
+        *out_cloned = false;
+    }
+    if (target_eng != nullptr) {
+        ScopedActiveClone clone_scope(target_eng);
+        if constexpr (::asio::can_require_v<const ExT&, clone_tracked_t>) {
+            auto res = ::asio::require(std::forward<AssocEx>(assoc_ex), clone_tracked);
+            if (out_cloned != nullptr) {
+                *out_cloned = clone_scope.cloned;
+            }
+            return res;
+        } else if constexpr (is_erased_asio_executor<ExT>::value) {
+            if (assoc_ex) {
+                if (const auto* s = safe_erased_target<::sluice::asio::executor>(assoc_ex)) {
+                    auto res = ExT(::asio::require(*s, clone_tracked));
+                    if (out_cloned != nullptr) {
+                        *out_cloned = clone_scope.cloned;
+                    }
+                    return res;
+                }
+                if (const auto* st = safe_erased_target<::asio::strand<::sluice::asio::executor>>(assoc_ex)) {
+                    auto res = ExT(::asio::require(*st, clone_tracked));
+                    if (out_cloned != nullptr) {
+                        *out_cloned = clone_scope.cloned;
+                    }
+                    return res;
+                }
+            }
+            auto res = ::asio::prefer(
+                std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+            if (out_cloned != nullptr) {
+                *out_cloned = clone_scope.cloned;
+            }
+            return res;
+        } else {
+            auto res = ::asio::prefer(
+                std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+            if (out_cloned != nullptr) {
+                *out_cloned = clone_scope.cloned;
+            }
+            return res;
+        }
+    }
+    return ::asio::prefer(std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+}
+
+template <typename TrackedEx>
+inline bool verify_tracked_sluice_work(const TrackedEx& tracked_ex,
+                                       slc_engine_t target_eng,
+                                       bool cloned = true) noexcept {
+    if (target_eng == nullptr) {
+        return true;
+    }
+    if (!cloned) {
+        return false;
+    }
+    if constexpr (::asio::can_query_v<const TrackedEx&, ::asio::execution::outstanding_work_t>) {
+        return ::asio::query(tracked_ex, ::asio::execution::outstanding_work) ==
+               ::asio::execution::outstanding_work.tracked;
+    } else if constexpr (is_sluice_executor<TrackedEx>::value ||
+                         is_asio_strand<TrackedEx>::value ||
+                         is_erased_asio_executor<TrackedEx>::value) {
+        return is_tracked_sluice_executor(tracked_ex);
+    } else {
+        (void)tracked_ex;
+        return true;
+    }
+}
+
+template <typename T, typename = void>
+struct has_get_executor_member : std::false_type {};
+template <typename T>
+struct has_get_executor_member<T, std::void_t<decltype(std::declval<const T&>().get_executor())>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct has_token_member : std::false_type {};
+template <typename T>
+struct has_token_member<T, std::void_t<decltype(std::declval<const T&>().token_)>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct has_get_member : std::false_type {};
+template <typename T>
+struct has_get_member<T, std::void_t<decltype(std::declval<const T&>().get())>>
+    : std::true_type {};
+
+template <typename Token>
+inline std::pair<bool, slc_engine_t> extract_token_sluice_engine(const Token& tok) noexcept {
+    if constexpr (has_get_executor_member<Token>::value) {
+        return {true, query_sluice_engine(tok.get_executor())};
+    } else if constexpr (has_token_member<Token>::value) {
+        return extract_token_sluice_engine(tok.token_);
+    } else if constexpr (has_get_member<Token>::value) {
+        return extract_token_sluice_engine(tok.get());
+    } else {
+        using AssocEx = ::asio::associated_executor_t<Token, ::asio::system_executor>;
+        if constexpr (std::is_same<AssocEx, ::asio::system_executor>::value) {
+            return {false, nullptr};
+        } else {
+            return {true, query_sluice_engine(::asio::get_associated_executor(tok, ::asio::system_executor{}))};
+        }
+    }
+}
+
 struct AcquireInitiation {
     using executor_type = ::asio::system_executor;
+
+    std::shared_ptr<TrackedOpGuard> pre_guard;
 
     executor_type get_executor() const noexcept {
         return ::asio::system_executor{};
@@ -790,13 +1031,14 @@ struct AcquireInitiation {
         using HandlerT = typename std::decay<Handler>::type;
         using AssocEx = ::asio::associated_executor_t<HandlerT, ::asio::system_executor>;
         using TrackedEx = typename std::decay<decltype(
-            ::asio::prefer(std::declval<const AssocEx&>(),
-                           ::asio::execution::outstanding_work.tracked))>::type;
+            make_tracked_ex(std::declval<AssocEx>(), std::declval<slc_engine_t>()))>::type;
 
         auto assoc_ex = ::asio::get_associated_executor(handler, ::asio::system_executor{});
         slc_engine_t target_eng = query_sluice_engine(assoc_ex);
         TrackedOpGuard op_guard;
-        if (target_eng != nullptr) {
+        if (pre_guard && pre_guard->engine != nullptr) {
+            op_guard = std::move(*pre_guard);
+        } else if (target_eng != nullptr) {
             const slc_err_t track_rc = slc_engine_track_op_begin(target_eng);
             if (track_rc != SLC_OK) {
                 throw ::asio::system_error(
@@ -805,7 +1047,21 @@ struct AcquireInitiation {
             }
             op_guard = TrackedOpGuard(target_eng);
         }
-        auto tracked_ex = ::asio::prefer(std::move(assoc_ex), ::asio::execution::outstanding_work.tracked);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        if (target_eng != nullptr) {
+            if (auto hook = test_before_clone_hook().load(std::memory_order_acquire)) {
+                hook();
+            }
+        }
+#endif
+        bool cloned = false;
+        auto tracked_ex = make_tracked_ex(std::move(assoc_ex), target_eng, &cloned);
+        if (!verify_tracked_sluice_work(tracked_ex, target_eng, cloned)) {
+            op_guard.reset();
+            throw ::asio::system_error(
+                ::sluice::asio::make_error_code(SLC_ERR_ENGINE_CLOSING),
+                "sluice::asio target engine rejected tracked work clone");
+        }
 
         struct AsyncAcquireOp : AsyncOpBase<AsyncAcquireOp, HandlerT, TrackedEx> {
             slc_gate_t gate = nullptr;
@@ -855,6 +1111,8 @@ template <typename DecayFn>
 struct LaneInitiation {
     using executor_type = ::asio::system_executor;
 
+    std::shared_ptr<TrackedOpGuard> pre_guard;
+
     executor_type get_executor() const noexcept {
         return ::asio::system_executor{};
     }
@@ -865,13 +1123,14 @@ struct LaneInitiation {
         using HandlerT = typename std::decay<Handler>::type;
         using AssocEx = ::asio::associated_executor_t<HandlerT, ::asio::system_executor>;
         using TrackedEx = typename std::decay<decltype(
-            ::asio::prefer(std::declval<const AssocEx&>(),
-                           ::asio::execution::outstanding_work.tracked))>::type;
+            make_tracked_ex(std::declval<AssocEx>(), std::declval<slc_engine_t>()))>::type;
 
         auto assoc_ex = ::asio::get_associated_executor(handler, ::asio::system_executor{});
         slc_engine_t target_eng = query_sluice_engine(assoc_ex);
         TrackedOpGuard op_guard;
-        if (target_eng != nullptr) {
+        if (pre_guard && pre_guard->engine != nullptr) {
+            op_guard = std::move(*pre_guard);
+        } else if (target_eng != nullptr) {
             const slc_err_t track_rc = slc_engine_track_op_begin(target_eng);
             if (track_rc != SLC_OK) {
                 throw ::asio::system_error(
@@ -880,7 +1139,21 @@ struct LaneInitiation {
             }
             op_guard = TrackedOpGuard(target_eng);
         }
-        auto tracked_ex = ::asio::prefer(std::move(assoc_ex), ::asio::execution::outstanding_work.tracked);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        if (target_eng != nullptr) {
+            if (auto hook = test_before_clone_hook().load(std::memory_order_acquire)) {
+                hook();
+            }
+        }
+#endif
+        bool cloned = false;
+        auto tracked_ex = make_tracked_ex(std::move(assoc_ex), target_eng, &cloned);
+        if (!verify_tracked_sluice_work(tracked_ex, target_eng, cloned)) {
+            op_guard.reset();
+            throw ::asio::system_error(
+                ::sluice::asio::make_error_code(SLC_ERR_ENGINE_CLOSING),
+                "sluice::asio target engine rejected tracked work clone");
+        }
 
         struct AsyncLaneOp : AsyncOpBase<AsyncLaneOp, HandlerT, TrackedEx> {
             std::optional<DecayFn> leaf;
@@ -933,21 +1206,273 @@ struct LaneInitiation {
     }
 };
 
+#if defined(ASIO_HAS_CO_AWAIT)
+template <typename T>
+struct is_asio_awaitable : std::false_type {};
+
+template <typename T, typename Ex>
+struct is_asio_awaitable<::asio::awaitable<T, Ex>> : std::true_type {};
+
+template <typename T>
+struct awaitable_traits;
+
+template <typename T, typename Ex>
+struct awaitable_traits<::asio::awaitable<T, Ex>> {
+    using value_type = T;
+    using executor_type = Ex;
+};
+
+template <typename T, typename ExpectedSig, typename = void>
+struct is_deferred_with_sig : std::false_type {};
+
+template <typename T, typename ExpectedSig>
+struct is_deferred_with_sig<
+    T, ExpectedSig,
+    typename std::enable_if<::asio::is_deferred<T>::value>::type>
+    : std::is_same<::asio::completion_signature_of_t<T>, ExpectedSig> {};
+
+template <typename T>
+struct is_awaitable_handler : std::false_type {};
+
+template <typename Sig, typename Ex, typename Enable>
+struct is_awaitable_handler<::asio::detail::awaitable_async_op_handler<Sig, Ex, Enable>>
+    : std::true_type {};
+
+template <typename Handler3>
+struct DeferredExceptAdapter {
+    std::shared_ptr<std::optional<Handler3>> shared_h;
+
+    using executor_type = ::asio::associated_executor_t<Handler3, ::asio::system_executor>;
+    using cancellation_slot_type = ::asio::associated_cancellation_slot_t<Handler3>;
+
+    executor_type get_executor() const noexcept {
+        return ::asio::get_associated_executor(**shared_h, ::asio::system_executor{});
+    }
+
+    cancellation_slot_type get_cancellation_slot() const noexcept {
+        return ::asio::get_associated_cancellation_slot(**shared_h);
+    }
+
+    template <typename... Args>
+    void operator()(Args&&... args) {
+        auto h = std::move(**shared_h);
+        shared_h->reset();
+        std::move(h)(std::exception_ptr{}, std::forward<Args>(args)...);
+    }
+};
+
+/*
+ * Wraps an asio::deferred initiation with exception_ptr completion signature support
+ * (void(std::exception_ptr, Arg0, Arg1)) while keeping zero shared mutable state across
+ * copied deferred ops: each invocation creates its own stack-local TrackedOpGuard inside
+ * AcquireInitiation / LaneInitiation.
+ *
+ * Initiation rejection contract:
+ * - For coroutine awaiters (awaitable_async_op_handler), initiation errors are caught and
+ *   delivered as (current_exception(), Arg0{}, Arg1{}) so `co_await` rethrows inside the
+ *   coroutine on its own executor instead of escaping awaitable_thread::pump().
+ * - For all other handlers (including strand-bound callbacks), initiation rejection throws
+ *   asio::system_error synchronously to the caller and NEVER invokes the handler off-strand.
+ */
+template <typename InnerDeferred, typename Arg0, typename Arg1>
+class DeferredSluiceOp {
+public:
+    explicit DeferredSluiceOp(InnerDeferred inner)
+        : inner_(std::move(inner)) {}
+
+    ::asio::detail::async_operation_probe_result
+    operator()(::asio::detail::async_operation_probe) const noexcept {
+        return {};
+    }
+
+    ::asio::detail::completion_signature_probe_result<void(std::exception_ptr, Arg0, Arg1)>
+    operator()(::asio::detail::completion_signature_probe) const noexcept {
+        return {};
+    }
+
+    template <typename CompletionToken,
+              typename TokT = typename std::decay<CompletionToken>::type,
+              typename = typename std::enable_if<
+                  !std::is_same<TokT, ::asio::detail::async_operation_probe>::value &&
+                  !std::is_same<TokT, ::asio::detail::completion_signature_probe>::value &&
+                  !::asio::is_deferred<TokT>::value &&
+                  std::is_invocable<TokT&&, std::exception_ptr, Arg0, Arg1>::value>::type>
+    void operator()(CompletionToken&& tok) && {
+        invoke_with_except_adapter(
+            [this](auto adapter) {
+                std::move(inner_)(std::move(adapter));
+            },
+            std::forward<CompletionToken>(tok));
+    }
+
+    template <typename CompletionToken,
+              typename TokT = typename std::decay<CompletionToken>::type,
+              typename = typename std::enable_if<
+                  !std::is_same<TokT, ::asio::detail::async_operation_probe>::value &&
+                  !std::is_same<TokT, ::asio::detail::completion_signature_probe>::value &&
+                  (::asio::is_deferred<TokT>::value ||
+                   !std::is_invocable<TokT&&, std::exception_ptr, Arg0, Arg1>::value)>::type>
+    auto operator()(CompletionToken&& tok) &&
+        -> decltype(std::declval<InnerDeferred&&>()(std::forward<CompletionToken>(tok))) {
+        return std::move(inner_)(std::forward<CompletionToken>(tok));
+    }
+
+    template <typename CompletionToken,
+              typename Dummy = InnerDeferred,
+              typename TokT = typename std::decay<CompletionToken>::type,
+              typename = typename std::enable_if<
+                  std::is_copy_constructible<Dummy>::value &&
+                  !std::is_same<TokT, ::asio::detail::async_operation_probe>::value &&
+                  !std::is_same<TokT, ::asio::detail::completion_signature_probe>::value &&
+                  !::asio::is_deferred<TokT>::value &&
+                  std::is_invocable<TokT&&, std::exception_ptr, Arg0, Arg1>::value>::type>
+    void operator()(CompletionToken&& tok) const & {
+        invoke_with_except_adapter(
+            [this](auto adapter) {
+                inner_(std::move(adapter));
+            },
+            std::forward<CompletionToken>(tok));
+    }
+
+    template <typename CompletionToken,
+              typename Dummy = InnerDeferred,
+              typename TokT = typename std::decay<CompletionToken>::type,
+              typename = typename std::enable_if<
+                  std::is_copy_constructible<Dummy>::value &&
+                  !std::is_same<TokT, ::asio::detail::async_operation_probe>::value &&
+                  !std::is_same<TokT, ::asio::detail::completion_signature_probe>::value &&
+                  (::asio::is_deferred<TokT>::value ||
+                   !std::is_invocable<TokT&&, std::exception_ptr, Arg0, Arg1>::value)>::type>
+    auto operator()(CompletionToken&& tok) const &
+        -> decltype(std::declval<const Dummy&>()(std::forward<CompletionToken>(tok))) {
+        return inner_(std::forward<CompletionToken>(tok));
+    }
+
+private:
+    template <typename CallInnerFn, typename CompletionToken>
+    static void invoke_with_except_adapter(CallInnerFn&& call_inner,
+                                           CompletionToken&& tok) {
+        using TokT = typename std::decay<CompletionToken>::type;
+        auto shared_h = std::make_shared<std::optional<TokT>>();
+        shared_h->emplace(std::forward<CompletionToken>(tok));
+        if constexpr (is_awaitable_handler<TokT>::value) {
+            try {
+                std::forward<CallInnerFn>(call_inner)(
+                    DeferredExceptAdapter<TokT>{shared_h});
+            } catch (...) {
+                if (*shared_h) {
+                    auto h = std::move(**shared_h);
+                    shared_h->reset();
+                    std::move(h)(std::current_exception(), Arg0{}, Arg1{});
+                }
+            }
+        } else {
+            std::forward<CallInnerFn>(call_inner)(
+                DeferredExceptAdapter<TokT>{shared_h});
+        }
+    }
+
+    InnerDeferred inner_;
+};
+
+template <typename InitRet, typename Token>
+InitRet awaitable_acquire_coro(slc_gate_t g, slc_group_t grp, uint32_t ord,
+                               slc_lane_class_t c, int64_t bytes, Token tok) {
+    auto [has_bound, target_eng] = extract_token_sluice_engine(tok);
+    if (!has_bound) {
+        auto cur_ex = co_await ::asio::this_coro::executor;
+        target_eng = query_sluice_engine(cur_ex);
+    }
+    std::shared_ptr<TrackedOpGuard> pre_guard;
+    if (target_eng != nullptr) {
+        /* Allocate guard BEFORE track_op_begin so bad_alloc never leaks tracked_ops_ (W2-BLK-09). */
+        pre_guard = std::make_shared<TrackedOpGuard>();
+        const slc_err_t track_rc = slc_engine_track_op_begin(target_eng);
+        if (track_rc != SLC_OK) {
+            throw ::asio::system_error(
+                ::sluice::asio::make_error_code(track_rc),
+                "sluice::asio target engine rejected initiation");
+        }
+        pre_guard->engine = target_eng;
+    }
+    if constexpr (std::is_void<typename awaitable_traits<InitRet>::value_type>::value) {
+        co_await ::asio::async_initiate<Token, void(slc_err_t, LeaseGuard)>(
+            AcquireInitiation{std::move(pre_guard)}, tok, g, grp, ord, c, bytes);
+        co_return;
+    } else {
+        co_return co_await ::asio::async_initiate<Token, void(slc_err_t, LeaseGuard)>(
+            AcquireInitiation{std::move(pre_guard)}, tok, g, grp, ord, c, bytes);
+    }
+}
+
+template <typename InitRet, typename DecayFn, typename Token>
+InitRet awaitable_lane_coro(slc_lane_t l, slc_group_t grp, uint32_t ord,
+                            slc_lane_class_t c, DecayFn fn, Token tok) {
+    auto [has_bound, target_eng] = extract_token_sluice_engine(tok);
+    if (!has_bound) {
+        auto cur_ex = co_await ::asio::this_coro::executor;
+        target_eng = query_sluice_engine(cur_ex);
+    }
+    std::shared_ptr<TrackedOpGuard> pre_guard;
+    if (target_eng != nullptr) {
+        /* Allocate guard BEFORE track_op_begin so bad_alloc never leaks tracked_ops_ (W2-BLK-09). */
+        pre_guard = std::make_shared<TrackedOpGuard>();
+        const slc_err_t track_rc = slc_engine_track_op_begin(target_eng);
+        if (track_rc != SLC_OK) {
+            throw ::asio::system_error(
+                ::sluice::asio::make_error_code(track_rc),
+                "sluice::asio target engine rejected initiation");
+        }
+        pre_guard->engine = target_eng;
+    }
+    if constexpr (std::is_void<typename awaitable_traits<InitRet>::value_type>::value) {
+        co_await ::asio::async_initiate<Token, void(slc_err_t, slc_err_t)>(
+            LaneInitiation<DecayFn>{std::move(pre_guard)}, tok, l, grp, ord, c, std::move(fn));
+        co_return;
+    } else {
+        co_return co_await ::asio::async_initiate<Token, void(slc_err_t, slc_err_t)>(
+            LaneInitiation<DecayFn>{std::move(pre_guard)}, tok, l, grp, ord, c, std::move(fn));
+    }
+}
+#endif
+
 } // namespace detail
 
 /*
- * Reserved L2 async initiation hooks aligned with L0 signatures (completed in Week 2/3
- * when ByteGate, ResourceLane, and OrderedCommitter implementations land).
+ * L2 async initiation hooks aligned with L0 ByteGate and ResourceLane contracts.
  */
 template <typename CompletionToken>
 auto async_acquire(ByteGate& gate, TaskGroup* grp_or_null, uint32_t ordinal,
                    slc_lane_class_t cls, int64_t est_bytes, CompletionToken&& token) {
+    slc_group_t grp_h = grp_or_null != nullptr ? grp_or_null->native_handle() : nullptr;
+#if defined(ASIO_HAS_CO_AWAIT)
+    using TokenT = typename std::decay<CompletionToken>::type;
+    using InitRet = decltype(::asio::async_initiate<CompletionToken, void(slc_err_t, LeaseGuard)>(
+        std::declval<detail::AcquireInitiation>(), token,
+        gate.native_handle(), grp_h, ordinal, cls, est_bytes));
+    if constexpr (detail::is_asio_awaitable<InitRet>::value) {
+        return detail::awaitable_acquire_coro<InitRet, TokenT>(
+            gate.native_handle(), grp_h, ordinal, cls, est_bytes,
+            std::forward<CompletionToken>(token));
+    } else if constexpr (detail::is_deferred_with_sig<InitRet, void(slc_err_t, LeaseGuard)>::value) {
+        auto inner = ::asio::async_initiate<CompletionToken, void(slc_err_t, LeaseGuard)>(
+            detail::AcquireInitiation{},
+            token,
+            gate.native_handle(), grp_h, ordinal, cls, est_bytes);
+        return detail::DeferredSluiceOp<decltype(inner), slc_err_t, LeaseGuard>(
+            std::move(inner));
+    } else {
+        return ::asio::async_initiate<CompletionToken, void(slc_err_t, LeaseGuard)>(
+            detail::AcquireInitiation{},
+            token,
+            gate.native_handle(), grp_h, ordinal, cls, est_bytes);
+    }
+#else
     return ::asio::async_initiate<CompletionToken, void(slc_err_t, LeaseGuard)>(
         detail::AcquireInitiation{},
         token,
-        gate.native_handle(),
-        grp_or_null != nullptr ? grp_or_null->native_handle() : nullptr,
-        ordinal, cls, est_bytes);
+        gate.native_handle(), grp_h, ordinal, cls, est_bytes);
+#endif
 }
 
 template <typename SyncLeafFn, typename CompletionToken>
@@ -959,12 +1484,35 @@ auto async_with_permit(ResourceLane& lane, TaskGroup* grp_or_null, uint32_t ordi
     using LeafRet = typename std::invoke_result<DecayFn&, uint32_t, void*>::type;
     static_assert(std::is_void<LeafRet>::value || std::is_same<LeafRet, slc_err_t>::value,
                   "SyncLeafFn must return void or slc_err_t (sync leaf closure only)");
+    slc_group_t grp_h = grp_or_null != nullptr ? grp_or_null->native_handle() : nullptr;
+#if defined(ASIO_HAS_CO_AWAIT)
+    using TokenT = typename std::decay<CompletionToken>::type;
+    using InitRet = decltype(::asio::async_initiate<CompletionToken, void(slc_err_t, slc_err_t)>(
+        std::declval<detail::LaneInitiation<DecayFn>>(), token,
+        lane.native_handle(), grp_h, ordinal, cls, std::forward<SyncLeafFn>(leaf_fn)));
+    if constexpr (detail::is_asio_awaitable<InitRet>::value) {
+        return detail::awaitable_lane_coro<InitRet, DecayFn, TokenT>(
+            lane.native_handle(), grp_h, ordinal, cls,
+            std::forward<SyncLeafFn>(leaf_fn), std::forward<CompletionToken>(token));
+    } else if constexpr (detail::is_deferred_with_sig<InitRet, void(slc_err_t, slc_err_t)>::value) {
+        auto inner = ::asio::async_initiate<CompletionToken, void(slc_err_t, slc_err_t)>(
+            detail::LaneInitiation<DecayFn>{},
+            token,
+            lane.native_handle(), grp_h, ordinal, cls, std::forward<SyncLeafFn>(leaf_fn));
+        return detail::DeferredSluiceOp<decltype(inner), slc_err_t, slc_err_t>(
+            std::move(inner));
+    } else {
+        return ::asio::async_initiate<CompletionToken, void(slc_err_t, slc_err_t)>(
+            detail::LaneInitiation<DecayFn>{},
+            token,
+            lane.native_handle(), grp_h, ordinal, cls, std::forward<SyncLeafFn>(leaf_fn));
+    }
+#else
     return ::asio::async_initiate<CompletionToken, void(slc_err_t, slc_err_t)>(
         detail::LaneInitiation<DecayFn>{},
         token,
-        lane.native_handle(),
-        grp_or_null != nullptr ? grp_or_null->native_handle() : nullptr,
-        ordinal, cls, std::forward<SyncLeafFn>(leaf_fn));
+        lane.native_handle(), grp_h, ordinal, cls, std::forward<SyncLeafFn>(leaf_fn));
+#endif
 }
 
 } // namespace asio

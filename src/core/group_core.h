@@ -1,11 +1,15 @@
 #ifndef SLUICE_CORE_GROUP_CORE_H
 #define SLUICE_CORE_GROUP_CORE_H
 
+#include "core/op_state.h"
 #include "core/platform_thread.h"
 
 #include <sluice/sluice_c.h>
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <new>
 
 namespace sluice {
 namespace core {
@@ -37,6 +41,23 @@ public:
     bool try_begin_task(uint32_t ordinal) noexcept;
     void finish_task() noexcept;
 
+    /* Hooks for Gate/Lane/TimerHeap/EngineCore respecting GroupCore::mu_ -> Gate::mu_/Lane::mu_ */
+    void lock_mutex() noexcept { mu_.lock(); }
+    void unlock_mutex() noexcept { mu_.unlock(); }
+    bool is_cancelled_at_locked(uint32_t ordinal, slc_err_t* out_err) noexcept;
+    void link_pending_op_locked(OpState* op) noexcept;
+    void unlink_pending_op(OpState* op) noexcept;
+    void on_soft_timeout() noexcept;
+    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
+
+    uint64_t cancel_watermark(std::memory_order order = std::memory_order_acquire) const noexcept {
+        return cancel_watermark_.load(order);
+    }
+    slc_err_t cancel_reason_hint() const noexcept {
+        const int32_t r = cancel_reason_.load(std::memory_order_acquire);
+        return (r < 0) ? static_cast<slc_err_t>(r) : SLC_ERR_CANCELLED;
+    }
+
     EngineCore* engine() const noexcept { return engine_; }
 
 private:
@@ -45,12 +66,16 @@ private:
 
     void check_deadline_at_locked(uint64_t now_ms) noexcept;
     void check_deadline_locked() noexcept;
+    void publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t reason) noexcept;
     void record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) noexcept;
+    void cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
+                                    OpState*& batch_head, OpState*& batch_tail) noexcept;
 
-    EngineCore* const engine_;
+    EngineCore* const      engine_;
     const slc_lane_class_t lane_cls_;
-    const uint64_t soft_deadline_ms_;
-    const uint64_t deadline_abs_ms_;
+    const uint64_t         soft_deadline_ms_;
+    const uint64_t         deadline_abs_ms_;
+    uint64_t               timer_id_ = 0;
 
     mutable Mutex mu_;
     CondVar       drained_cv_;
@@ -58,7 +83,12 @@ private:
     State    state_ = State::Open;
     uint64_t active_tickets_ = 0;
 
-    /* Suffix pruning watermark: tasks with ordinal >= cancel_from_ordinal_ are skipped */
+    /* Intrusive list of pending Gate/Lane OpState waiters linked to this GroupCore */
+    OpState* pending_ops_head_ = nullptr;
+    OpState* pending_ops_tail_ = nullptr;
+    uint64_t in_flight_group_ops_ = 0;
+
+    /* Suffix pruning watermark: tasks/ops with ordinal >= cancel_from_ordinal_ are cancelled */
     bool     cancel_active_ = false;
     uint32_t cancel_from_ordinal_ = UINT32_MAX;
 
@@ -67,10 +97,127 @@ private:
     uint32_t  min_err_ord_ = UINT32_MAX;
     slc_err_t min_err_ = SLC_OK;
 
-    /* Independent external termination reason (TIMEOUT > CANCELLED) */
+    /* Independent external termination reason (TIMEOUT > CANCELLED / ENGINE_CLOSING) */
     bool      has_term_reason_ = false;
     uint32_t  term_ord_ = UINT32_MAX;
     slc_err_t term_reason_ = SLC_OK;
+
+    /* Lock-free suffix cancellation watermark published before Pass 1 scan so Gate/Lane
+     * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_. */
+    std::atomic<uint64_t> cancel_watermark_{UINT64_MAX};
+    std::atomic<int32_t>  cancel_reason_{SLC_ERR_CANCELLED};
+};
+
+/*
+ * Per-Gate/Lane generation-stamped open-addressing hash table for GroupCore cancellation
+ * snapshots during drain_fifo_locked().
+ * - Capacity is pre-reserved under mu_ during enqueue (never allocates inside drain_fifo_locked()
+ *   or release()), ensuring cap >= 2 * distinct_groups (load factor <= 0.5).
+ * - begin_drain_locked() advances drain_gen in O(1) so every drain_fifo_locked() takes at most
+ *   one acquire snapshot per distinct GroupCore* regardless of group count (unbounded).
+ */
+struct GroupCancelSnapshotTable {
+    struct Slot {
+        uint64_t         gen = 0;
+        const GroupCore* group = nullptr;
+        uint64_t         watermark = UINT64_MAX;
+        slc_err_t        reason = SLC_ERR_CANCELLED;
+    };
+
+    Slot*    slots = nullptr;
+    size_t   cap = 0;
+    uint64_t drain_gen = 0;
+
+    GroupCancelSnapshotTable() noexcept = default;
+    ~GroupCancelSnapshotTable() noexcept {
+        delete[] slots;
+        slots = nullptr;
+        cap = 0;
+    }
+
+    GroupCancelSnapshotTable(const GroupCancelSnapshotTable&) = delete;
+    GroupCancelSnapshotTable& operator=(const GroupCancelSnapshotTable&) = delete;
+
+    bool ensure_capacity_for_locked(size_t min_distinct_groups) noexcept {
+        if (min_distinct_groups <= (cap / 2u)) {
+            return true;
+        }
+        size_t new_cap = (cap == 0u) ? 64u : cap;
+        while ((new_cap / 2u) < min_distinct_groups) {
+            if (new_cap > (SIZE_MAX / 2u)) {
+                return false;
+            }
+            new_cap *= 2u;
+        }
+        Slot* next = new (std::nothrow) Slot[new_cap];
+        if (next == nullptr) {
+            return false;
+        }
+        delete[] slots;
+        slots = next;
+        cap = new_cap;
+        drain_gen = 0u;
+        return true;
+    }
+
+    uint64_t begin_drain_locked() noexcept {
+        if (++drain_gen == 0u) {
+            for (size_t i = 0; i < cap; ++i) {
+                slots[i].gen = 0u;
+            }
+            drain_gen = 1u;
+        }
+        return drain_gen;
+    }
+
+    bool is_op_cancelled_locked(uint64_t cur_gen, const OpState* op,
+                                slc_err_t* out_reason) noexcept {
+        if (op->group == nullptr) {
+            return false;
+        }
+        uint64_t wm = UINT64_MAX;
+        slc_err_t reason = SLC_ERR_CANCELLED;
+        if (cap == 0u) {
+            wm = op->group->cancel_watermark();
+            reason = op->group->cancel_reason_hint();
+        } else {
+            const size_t mask = cap - 1u;
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(op->group);
+            size_t idx = static_cast<size_t>(((addr >> 4) * 11400714819323198485ULL)) & mask;
+            bool resolved = false;
+            for (size_t probe = 0; probe < cap; ++probe) {
+                Slot& s = slots[idx];
+                if (s.gen != cur_gen) {
+                    wm = op->group->cancel_watermark();
+                    reason = op->group->cancel_reason_hint();
+                    s.gen = cur_gen;
+                    s.group = op->group;
+                    s.watermark = wm;
+                    s.reason = reason;
+                    resolved = true;
+                    break;
+                }
+                if (s.group == op->group) {
+                    wm = s.watermark;
+                    reason = s.reason;
+                    resolved = true;
+                    break;
+                }
+                idx = (idx + 1u) & mask;
+            }
+            if (!resolved) {
+                wm = op->group->cancel_watermark();
+                reason = op->group->cancel_reason_hint();
+            }
+        }
+        if (static_cast<uint64_t>(op->ordinal) >= wm) {
+            if (out_reason != nullptr) {
+                *out_reason = reason;
+            }
+            return true;
+        }
+        return false;
+    }
 };
 
 } // namespace core

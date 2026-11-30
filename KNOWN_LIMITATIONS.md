@@ -11,3 +11,10 @@
 2. **Week 2 Primitives Pending (`ByteGate` / `ResourceLane` / `OrderedCommitter` / `slc_op_cancel`)**
    - Week 1 freezes the L0 C99 ABI (`38` versioned `slc_*@@SLUICE_1.0` exports), L1 RAII layer, L2 Asio executor/contract layer, and Week 1 core (`PlatformThread`, `CgroupTopology`, `ForkGuard`, `WorkerSlot`, `PriorityPool`, `GroupCore`).
    - `ByteGate`, `ResourceLane`, `OrderedCommitter`, `TimerHeap`, and `slc_op_cancel` currently return `SLC_ERR_INTERNAL` after strict argument validation and will be implemented in Week 2.
+
+3. **Lease Token Finite Uniqueness (`ByteGate`)**
+   - `ByteGate` 64-bit lease tokens have a per-slot non-zero generation cycle of `2^24 - 1`, and cross-gate `gate_salt` uniqueness covers the process-wide low 23 bits (`2^23` consecutive gate creations via odd step `0x9E3779B9u`), providing finite uniqueness without permanent wraparound immunity.
+
+4. **L2 Asio `asio::deferred` Initiation Rejection Semantics (`DeferredSluiceOp`)**
+   - Direct `co_await` on a deferred `async_acquire` / `async_with_permit` operation catches synchronous initiation rejections (e.g. `SLC_ERR_ENGINE_CLOSING`) inside `DeferredSluiceOp` and delivers them via `exception_ptr` to Asio's `awaitable_async_op_handler`, so `try { co_await d; } catch (const asio::system_error&)` works cleanly.
+   - For non-coroutine handlers (including `asio::bind_executor(strand, handler)` and `parallel_group`), synchronous initiation rejection by a closing/poisoned target Sluice engine propagates `asio::system_error` synchronously to the caller and never invokes the user handler off-strand on the calling thread. If the handler is bound to a non-Sluice external executor (such as an alive `asio::io_context` strand), initiation proceeds and `SLC_ERR_ENGINE_CLOSING` from the closed `ByteGate` / `ResourceLane` is posted onto that external executor.

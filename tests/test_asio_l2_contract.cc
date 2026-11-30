@@ -1234,6 +1234,174 @@ void test_b3_m7_shutdown_drain() {
         SLC_CHECK(g_mock.release_counts[100].load(std::memory_order_acquire) == 1);
     }
 
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    /* 3b-3. R6-03: request_close() injected deterministically between track_op_begin and
+     *       clone_tracked on an UNTRACKED asio::strand<sluice::asio::executor> MUST clone
+     *       tracked work from TrackedOpGuard so handler AND tail strand post execute once. */
+    {
+        g_mock.reset();
+        sluice::EngineOptions opts;
+        opts.compute_threads(2);
+        sluice::Engine eng;
+        SLC_CHECK(sluice::Engine::create(opts, eng) == SLC_OK);
+
+        auto ex = sluice::asio::make_executor(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST);
+        auto st = asio::make_strand(ex);
+        static sluice::Engine* s_hook_eng = nullptr;
+        s_hook_eng = &eng;
+        sluice::asio::detail::test_before_clone_hook().store(
+            []() {
+                if (s_hook_eng != nullptr) {
+                    (void)s_hook_eng->request_close();
+                    s_hook_eng = nullptr;
+                }
+            },
+            std::memory_order_release);
+
+        std::atomic<int> hits{0};
+        std::atomic<int> tail_post_hits{0};
+        sluice::asio::async_acquire(
+            gate, nullptr, 0, SLC_LANE_FAST, 64,
+            asio::bind_executor(st, [&](slc_err_t ec, sluice::LeaseGuard lg) {
+                SLC_CHECK(st.running_in_this_thread());
+                SLC_CHECK(ec == SLC_OK);
+                SLC_CHECK(static_cast<bool>(lg));
+                hits.fetch_add(1, std::memory_order_release);
+                asio::post(st, [&tail_post_hits]() {
+                    SLC_CHECK(tail_post_hits.fetch_add(1, std::memory_order_release) == 0);
+                });
+            }));
+        sluice::asio::detail::test_before_clone_hook().store(nullptr, std::memory_order_release);
+
+        MockOpRecord* op = g_mock.last_op();
+        SLC_CHECK(op != nullptr);
+        complete_gate_op(op, SLC_OK, 100);
+
+        SLC_CHECK(eng.close(2000) == SLC_OK);
+        SLC_CHECK(hits.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(tail_post_hits.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(g_mock.release_counts[100].load(std::memory_order_acquire) == 1);
+    }
+
+    /* 3b-4. W2-BLK-08: any_io_executor{make_strand(any_io_executor{untracked_sluice_ex})}
+     *       across request_close() injected between track_op_begin and clone MUST still
+     *       clone tracked work, preserve strand identity, and run handler + tail post once. */
+    {
+        g_mock.reset();
+        sluice::EngineOptions opts;
+        opts.compute_threads(2);
+        sluice::Engine eng;
+        SLC_CHECK(sluice::Engine::create(opts, eng) == SLC_OK);
+
+        auto untracked_ex = sluice::asio::make_executor(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST);
+        asio::any_io_executor inner_any(untracked_ex);
+        auto nested_strand = asio::make_strand(inner_any);
+        asio::any_io_executor outer_any(nested_strand);
+
+        static sluice::Engine* s_hook_eng2 = nullptr;
+        static std::atomic<bool> s_hook_fired{false};
+        s_hook_eng2 = &eng;
+        s_hook_fired.store(false, std::memory_order_release);
+        sluice::asio::detail::test_before_clone_hook().store(
+            []() {
+                if (s_hook_eng2 != nullptr) {
+                    (void)s_hook_eng2->request_close();
+                    s_hook_eng2 = nullptr;
+                    s_hook_fired.store(true, std::memory_order_release);
+                }
+            },
+            std::memory_order_release);
+
+        std::atomic<int> acq_hits{0};
+        std::atomic<int> acq_tail_hits{0};
+        sluice::asio::async_acquire(
+            gate, nullptr, 0, SLC_LANE_FAST, 64,
+            asio::bind_executor(outer_any, [&](slc_err_t ec, sluice::LeaseGuard lg) {
+                SLC_CHECK(nested_strand.running_in_this_thread());
+                SLC_CHECK(ec == SLC_OK);
+                SLC_CHECK(static_cast<bool>(lg));
+                acq_hits.fetch_add(1, std::memory_order_release);
+                asio::post(outer_any, [&acq_tail_hits, &nested_strand]() {
+                    SLC_CHECK(nested_strand.running_in_this_thread());
+                    SLC_CHECK(acq_tail_hits.fetch_add(1, std::memory_order_release) == 0);
+                });
+            }));
+        sluice::asio::detail::test_before_clone_hook().store(nullptr, std::memory_order_release);
+        SLC_CHECK(s_hook_fired.load(std::memory_order_acquire));
+
+        MockOpRecord* op_acq = g_mock.last_op();
+        SLC_CHECK(op_acq != nullptr);
+        complete_gate_op(op_acq, SLC_OK, 100);
+
+        /* verify_tracked_sluice_work MUST detect untracked erased Sluice executors (while eng is live) */
+        SLC_CHECK(eng.native_handle() != nullptr);
+        SLC_CHECK(!sluice::asio::detail::verify_tracked_sluice_work(outer_any, eng.native_handle()));
+        SLC_CHECK(!sluice::asio::detail::verify_tracked_sluice_work(inner_any, eng.native_handle()));
+
+        SLC_CHECK(eng.close(2000) == SLC_OK);
+        SLC_CHECK(acq_hits.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(acq_tail_hits.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(g_mock.release_counts[100].load(std::memory_order_acquire) == 1);
+    }
+    {
+        /* Also verify async_with_permit on the nested erased strand across request_close() */
+        g_mock.reset();
+        sluice::EngineOptions opts;
+        opts.compute_threads(2);
+        sluice::Engine eng2;
+        SLC_CHECK(sluice::Engine::create(opts, eng2) == SLC_OK);
+
+        auto untracked_ex2 = sluice::asio::make_executor(eng2, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST);
+        asio::any_io_executor inner_any2(untracked_ex2);
+        auto nested_strand2 = asio::make_strand(inner_any2);
+        asio::any_io_executor outer_any2(nested_strand2);
+
+        static sluice::Engine* s_hook_eng3 = nullptr;
+        static std::atomic<bool> s_hook_fired3{false};
+        s_hook_eng3 = &eng2;
+        s_hook_fired3.store(false, std::memory_order_release);
+        sluice::asio::detail::test_before_clone_hook().store(
+            []() {
+                if (s_hook_eng3 != nullptr) {
+                    (void)s_hook_eng3->request_close();
+                    s_hook_eng3 = nullptr;
+                    s_hook_fired3.store(true, std::memory_order_release);
+                }
+            },
+            std::memory_order_release);
+
+        std::atomic<int> lane_hits{0};
+        std::atomic<int> lane_tail_hits{0};
+        sluice::asio::async_with_permit(
+            lane, nullptr, 1, SLC_LANE_FAST,
+            [](uint32_t, void*) noexcept -> slc_err_t { return SLC_OK; },
+            asio::bind_executor(outer_any2, [&](slc_err_t op_ec, slc_err_t leaf_rc) {
+                SLC_CHECK(nested_strand2.running_in_this_thread());
+                SLC_CHECK(op_ec == SLC_OK);
+                SLC_CHECK(leaf_rc == SLC_OK);
+                lane_hits.fetch_add(1, std::memory_order_release);
+                asio::post(outer_any2, [&lane_tail_hits, &nested_strand2]() {
+                    SLC_CHECK(nested_strand2.running_in_this_thread());
+                    SLC_CHECK(lane_tail_hits.fetch_add(1, std::memory_order_release) == 0);
+                });
+            }));
+        sluice::asio::detail::test_before_clone_hook().store(nullptr, std::memory_order_release);
+        SLC_CHECK(s_hook_fired3.load(std::memory_order_acquire));
+
+        MockOpRecord* op_lane = g_mock.last_op();
+        SLC_CHECK(op_lane != nullptr);
+        complete_lane_op(op_lane, SLC_OK, 0u, nullptr);
+
+        SLC_CHECK(eng2.native_handle() != nullptr);
+        SLC_CHECK(!sluice::asio::detail::verify_tracked_sluice_work(outer_any2, eng2.native_handle()));
+        SLC_CHECK(!sluice::asio::detail::verify_tracked_sluice_work(inner_any2, eng2.native_handle()));
+
+        SLC_CHECK(eng2.close(2000) == SLC_OK);
+        SLC_CHECK(lane_hits.load(std::memory_order_acquire) == 1);
+        SLC_CHECK(lane_tail_hits.load(std::memory_order_acquire) == 1);
+    }
+#endif
+
     /* 3c. Concurrent destroy() waiting in Phase 1 Quiesce while direct, strand, and any_io_executor drain */
     {
         g_mock.reset();

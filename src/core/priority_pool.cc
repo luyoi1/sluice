@@ -1,8 +1,12 @@
 #include "core/priority_pool.h"
 
+#include "core/byte_gate.h"
 #include "core/cgroup_topology.h"
 #include "core/fork_guard.h"
 #include "core/group_core.h"
+#include "core/op_state.h"
+#include "core/ordered_committer.h"
+#include "core/resource_lane.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -210,14 +214,94 @@ bool EngineCore::in_worker_thread() const noexcept {
     return g_tls_slot.engine == static_cast<const void*>(this);
 }
 
+bool EngineCore::register_group(GroupCore* g) noexcept {
+    LockGuard lk(registry_mu_);
+    if (is_closing()) {
+        return false;
+    }
+    return groups_.add(g);
+}
+
+void EngineCore::unregister_group(GroupCore* g) noexcept {
+    LockGuard lk(registry_mu_);
+    groups_.remove(g);
+}
+
+bool EngineCore::register_gate(ByteGateCore* g) noexcept {
+    LockGuard lk(registry_mu_);
+    if (is_closing()) {
+        return false;
+    }
+    return gates_.add(g);
+}
+
+void EngineCore::unregister_gate(ByteGateCore* g) noexcept {
+    LockGuard lk(registry_mu_);
+    gates_.remove(g);
+}
+
+bool EngineCore::register_lane(ResourceLaneCore* l) noexcept {
+    LockGuard lk(registry_mu_);
+    if (is_closing()) {
+        return false;
+    }
+    return lanes_.add(l);
+}
+
+void EngineCore::unregister_lane(ResourceLaneCore* l) noexcept {
+    LockGuard lk(registry_mu_);
+    lanes_.remove(l);
+}
+
+bool EngineCore::register_committer(OrderedCommitterCore* c) noexcept {
+    LockGuard lk(registry_mu_);
+    if (is_closing()) {
+        return false;
+    }
+    return committers_.add(c);
+}
+
+void EngineCore::unregister_committer(OrderedCommitterCore* c) noexcept {
+    LockGuard lk(registry_mu_);
+    committers_.remove(c);
+}
+
+void EngineCore::broadcast_closing_to_children() noexcept {
+    timer_heap_.cancel_all();
+
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(registry_mu_);
+        for (size_t i = 0u; i < groups_.count; ++i) {
+            groups_.items[i]->on_engine_closing(batch_head, batch_tail);
+        }
+        for (size_t i = 0u; i < gates_.count; ++i) {
+            gates_.items[i]->on_engine_closing(batch_head, batch_tail);
+        }
+        for (size_t i = 0u; i < lanes_.count; ++i) {
+            lanes_.items[i]->on_engine_closing(batch_head, batch_tail);
+        }
+        for (size_t i = 0u; i < committers_.count; ++i) {
+            committers_.items[i]->on_engine_closing();
+        }
+    }
+    if (batch_head != nullptr) {
+        dispatch_op_batch(batch_head, batch_tail);
+    }
+}
+
 slc_err_t EngineCore::request_close() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
     atomic_closing_.store(true, std::memory_order_seq_cst);
-    LockGuard lk(mu_);
-    closing_ = true;
-    quiesce_cv_.notify_all();
+    {
+        LockGuard lk(mu_);
+        closing_ = true;
+        quiesce_cv_.notify_all();
+    }
+    broadcast_closing_to_children();
     return SLC_OK;
 }
 
@@ -233,6 +317,8 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
     }
 
     atomic_closing_.store(true, std::memory_order_seq_cst);
+    broadcast_closing_to_children();
+
     {
         LockGuard lk(mu_);
         closing_ = true;
@@ -266,6 +352,8 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
         stop_workers_ = true;
         work_cv_.notify_all();
     }
+
+    timer_heap_.shutdown();
 
     bool all_joined = true;
     for (uint32_t i = 0; i < num_threads_; ++i) {
@@ -331,7 +419,9 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
                            void (*destroy_ctx)(void*),
                            GroupCore* group, uint32_t ordinal,
                            bool pass_raw_slot_ws,
-                           bool allow_during_drain) noexcept {
+                           bool allow_during_drain,
+                           ByteGateCore* release_gate,
+                           slc_lease_token_t release_lease) noexcept {
     if (fn == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -367,11 +457,15 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
     node->destroy_ctx = destroy_ctx;
     node->group = group;
     node->ordinal = ordinal;
+    node->release_gate = release_gate;
+    node->release_lease = release_lease;
 
     {
         LockGuard lk(mu_);
         if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
             if (free_nodes_.count < kMaxCachedNodes) {
+                node->release_gate = nullptr;
+                node->release_lease = 0;
                 free_nodes_.push(node);
             } else {
                 delete node;
@@ -552,6 +646,15 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             }
         }
 
+        ByteGateCore* const release_gate = node->release_gate;
+        const slc_lease_token_t release_lease = node->release_lease;
+        if (release_gate != nullptr && release_lease != 0u) {
+            (void)release_gate->release(release_lease);
+            if (is_fork_poisoned()) {
+                break;
+            }
+        }
+
         {
             LockGuard lk(mu_);
             if (free_nodes_.count < kMaxCachedNodes) {
@@ -559,6 +662,8 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 node->task_ctx = nullptr;
                 node->destroy_ctx = nullptr;
                 node->group = nullptr;
+                node->release_gate = nullptr;
+                node->release_lease = 0u;
                 free_nodes_.push(node);
             } else {
                 delete node;
@@ -578,6 +683,11 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
     g_tls_slot.slot_id = 0u;
     g_tls_slot.borrowed = 0u;
     g_tls_slot.pass_raw_ws = 0u;
+}
+
+uint32_t EngineCore::next_gate_salt() noexcept {
+    static std::atomic<uint32_t> g_gate_salt_seq{1};
+    return g_gate_salt_seq.fetch_add(0x9E3779B9u, std::memory_order_relaxed);
 }
 
 } // namespace core

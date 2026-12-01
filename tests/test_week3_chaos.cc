@@ -146,7 +146,8 @@ void poll_invariants(sluice::Engine& eng,
         slc_group_stats_t grs{};
         SLC_CHECK(grp->stats(grs) == SLC_OK);
         SLC_CHECK(grs.state <= 2u);
-        SLC_CHECK(grs.completed_tasks <= grs.submitted_tasks);
+        /* Per sluice_c.h:301-304, get_stats() is a best-effort instantaneous snapshot,
+         * NOT a cross-field linearization primitive; exact completed==submitted is checked post-wait. */
     }
 }
 

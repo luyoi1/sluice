@@ -1,0 +1,154 @@
+name: Sluice CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gcc-release:
+    name: GCC Release + Examples + Benchmarks + Packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build binutils python3
+
+      - name: Configure (Release)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_EXAMPLES=ON \
+            -DSLUICE_BUILD_BENCHMARKS=ON
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Verify CTest count floor & run CTest
+        run: |
+          count="$(ctest --test-dir build -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 10
+          ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Audit ELF ABI & Symbol Whitelist
+        run: bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
+
+      - name: Packaging & SLUICE_1.0 -> SLUICE_1.1 Compat Test
+        run: bash tests/scripts/test_install_package.sh
+
+      - name: Synthetic Benchmark Smoke
+        run: ./build/synthetic_doc_bench --scale-ms 1
+
+  clang-tsan:
+    name: Clang ThreadSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build binutils
+
+      - name: Configure (Clang TSan)
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g" \
+            -DSLUICE_BUILD_BENCHMARKS=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+
+      - name: Build
+        run: cmake --build build-tsan -j "$(nproc)"
+
+      - name: Run CTest under TSan (5 rounds)
+        env:
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+        run: |
+          count="$(ctest --test-dir build-tsan -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 7
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
+
+      - name: Synthetic Benchmark TSan Smoke
+        env:
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+        run: setarch "$(uname -m)" -R ./build-tsan/synthetic_doc_bench --scale-ms 1
+
+  gcc-asan-ubsan:
+    name: GCC ASan + UBSan (-UNDEBUG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build binutils
+
+      - name: Configure (GCC ASan + UBSan + -UNDEBUG)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g -UNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g -UNDEBUG" \
+            -DSLUICE_BUILD_BENCHMARKS=ON \
+            -DSLUICE_ENABLE_ASSERTS=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+
+      - name: Build
+        run: cmake --build build-asan -j "$(nproc)"
+
+      - name: Run CTest under ASan + UBSan (5 rounds)
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          count="$(ctest --test-dir build-asan -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 7
+          setarch "$(uname -m)" -R ctest --test-dir build-asan -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
+
+      - name: Synthetic Benchmark ASan + UBSan Smoke
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: setarch "$(uname -m)" -R ./build-asan/synthetic_doc_bench --scale-ms 1
+
+  formal-and-hygiene:
+    name: Formal BFS Model Checker & Repo Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run BFS Lifecycle Model Checker
+        run: python3 formal/check_op_lifecycle.py
+
+      - name: Sensitive Term Hygiene Scan
+        run: python3 tests/scripts/hygiene_scan.py

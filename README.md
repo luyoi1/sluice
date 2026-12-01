@@ -81,7 +81,7 @@ To evaluate Sluice under realistic mixed-latency CPU contention—rather than sy
 
 ### 3. Four-Dimensional Results
 
-| Configuration | Convert Wall (s) | Throughput (`docs/min`) | Speedup vs `B0` | Short Convert `P50 / P95 / P99` (s) | Short E2E `P50 / P95 / P99` (s) | Long Convert `P50 / P99` (s) | Peak RSS `VmHWM` (GiB) | Mean RSS (GiB) |
+| Configuration | Convert Wall (s) | Throughput (`conversion tasks/min`) | Speedup vs `B0` | Short Convert `P50 / P95 / P99` (s) | Short E2E `P50 / P95 / P99` (s) | Long Convert `P50 / P99` (s) | Peak RSS `VmHWM` (GiB) | Mean RSS (GiB) |
 | :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: |
 | `B0 (T=1, M=1)` *(ref)* | 826.86 | 3.48 | 1.00× | 0.88 / 2.19 / 2.30 | 0.88 / 2.19 / 2.30 | 9.80 / 114.29 | 7.15 | — |
 | `B1 (T=4, M=4)` *(ref)* | 495.35 | 5.81 | 1.67× | 2.28 / 4.72 / 5.02 | 2.28 / 4.72 / 5.02 | 22.18 / 249.64 | 18.70 | — |
@@ -92,30 +92,48 @@ To evaluate Sluice under realistic mixed-latency CPU contention—rather than sy
 | **`S5`** *(W5/K5/R1)* | **491.29** | **5.86** | **1.68×** | **1.50 / 3.46 / 3.72** | **5.40 / 12.71 / 13.59** | 19.04 / 236.02 | **19.66** | 13.31 |
 | **`S6`** *(W7/K6/R1)* | **456.54** | **6.31** | **1.81×** | 1.81 / 4.02 / 4.24 | **4.11 / 10.46 / 11.21** | 21.26 / 268.12 | **22.35** | 15.65 |
 
-*(All Sluice profiles `S1`–`S6` recorded `48/48` succeeded (`0` failures), `610/610` pages, `ordered_commit_verified=True (48/48)`, `artifact_destroy_count=48/48`, and `sluice_teardown_ok=True`. `1 GiB = 1,048,576 KiB`.)*
+*(Listed Sluice profiles `S1`, `S1_v2`, `S5`, and `S6` recorded `48/48` succeeded (`0` failures), `610/610` pages, `ordered_commit_verified=True (48/48)`, `artifact_destroy_count=48/48`, and `sluice_teardown_ok=True`. `1 GiB = 1,048,576 KiB`.)*
 
 ### 4. Key Takeaways
 
 - **Combined Tail-Latency Impact Under Tight Memory Cap (`S1` → `S1_v2`, `W4/K4/R1`):** Applying the slow-saturation fast-reserve fix (`fast_skip_count_` bypass bounded within `fast_reserve_bytes_`) together with zero-hijack `ResourceLane::run_sync` permit handoff under the identical `48-task / 610-page` `S1` profile cut **Short E2E `P99` by 93.6%** (`170.51s` → **`10.89s`**) and **`pool+dispatch` `P99` by 97.1%** (`132.78s` → **`3.81s`**), while holding Peak RSS at **`15.94 GiB`** (`-16.9%` vs Anchor, `-49.4%` vs `Step 2A T8/M8`); pure `Short Convert P99` shifted from `3.54s` to `4.03s` (combined fix observation; individual fix attribution was not isolated in separate runs).
-- **Throughput + Memory Co-Optimization (`S5` & `S6`):** Matching Anchor's 4 slow lanes plus 1 reserved fast lane (`S5`) matches/edges Anchor wall time (`491.29s` vs `492.91s`) while cutting Peak RSS by `37.6%` vs `Step 2A T8/M8`. Scaling to `S6` (`W7/K6/R1, 22,528 MiB`) speeds up conversion **+8.0%** over `Anchor` (`456.54s`, `1.81×` vs serial `B0`) while saving **9.17 GiB (`-29.1%`)** Peak RSS compared to `Step 2A T8/M8` (`22.35 GiB` vs `31.52 GiB`).
-- **Deterministic Commit & Clean Teardown:** Across all 48-task runs, `OrderedCommitter` committed every stream in strict `0..47` order with 100% artifact reclamation and zero leaked leases or permits.
+- **Throughput + Memory Co-Optimization (`S5` & `S6`):** Matching Anchor's 4 slow lanes plus 1 reserved fast lane (`S5`) matches/edges Anchor wall time (`491.29s` vs `492.91s`) while cutting Peak RSS by `37.6%` vs `Step 2A T8/M8`. Scaling to `S6` (`W7/K6/R1, 22,528 MiB`) improves conversion throughput by **+8.0%** over `Anchor` (`6.31` vs `5.84` conversion tasks/min, corresponding to **-7.38%** wall-clock time: `456.54s` vs `492.91s`, `1.81×` vs serial `B0`) while saving **9.17 GiB (`-29.1%`)** Peak RSS compared to `Step 2A T8/M8` (`22.35 GiB` vs `31.52 GiB`).
+- **Deterministic Commit & Clean Teardown:** Across the listed 48-task Sluice runs (`S1`, `S1_v2`, `S5`, `S6`), `OrderedCommitter` committed every stream in strict `0..47` order with 100% artifact reclamation and zero leaked leases or permits.
 
 ### 5. Reproducing Scheduling Behavior
 
-Self-contained verification (zero external SDK dependencies):
+#### Self-Contained Synthetic Microbenchmark (`synthetic_doc_bench`)
+
+Compare `serial` vs un-gated `fifo` vs `sluice` on a deterministic synthetic workload (not directly comparable to §3 real-document numbers) in three commands with no third-party libraries:
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_ASIO_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_BENCHMARKS=ON
+cmake --build build -j 8
+./build/synthetic_doc_bench
+```
+
+Quick smoke run / custom sizing (`Short Ready` and `Short Commit` P50/P95/P99 latencies plus JSON output via `--out-json`):
+
+```bash
+./build/synthetic_doc_bench --tasks 48 --workers 5 --lanes 5 --fast-reserve-lanes 1 \
+  --budget-mb 256 --fast-reserve-mb 64 --seed 42 --scale-ms 1 --out-json bench_results.json
+```
+
+#### Verification Suites & Model Checker
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_ASIO_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON -DSLUICE_BUILD_BENCHMARKS=ON
 cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 bash tests/scripts/test_install_package.sh --asio-prefix /path/to/asio_prefix
+bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.0   # Linux shared build only (uses frozen tests/abi/v1_0 header)
 python3 formal/check_op_lifecycle.py
 ```
 
 Key suites:
-- `test_week2_primitives`: `ByteGate` fast reserve & slow-saturation bypass, `ResourceLane(0..K-1)` zero-hijack `run_sync` handoff, `OrderedCommitter`, `TaskGroup` suffix cancellation, and two-phase quiesce.
+- `test_week2_primitives`: `ByteGate` fast reserve & slow-saturation bypass, `ResourceLane(0..K-1)` zero-hijack `run_sync` handoff, `OrderedCommitter`, `TaskGroup` suffix cancellation, task/leaf/sink callback-reentrant `get_stats`, and two-phase quiesce.
 - `test_week3_chaos` & `test_asio_chaos`: Multi-round chaos stress, concurrent close races, lock-free `SLUICE_1.1` `get_stats` invariant polling, and C++20 `co_spawn` + `asio::cancel_after` + `asio::strand`.
-- `audit_symbols`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, and 10/10 negative controls.
+- `audit_symbols` & `test_abi_1_0_compat.sh`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, 10/10 negative controls, and drop-in `SLUICE_1.0` binary compatibility against `SLUICE_1.1` without relinking.
 - `formal/check_op_lifecycle.py`: Exhaustive BFS model checker verifying 6 scenarios (**1,008,221** reachable states, `7,851` terminal states, 0 invariant violations).
 
 ## License

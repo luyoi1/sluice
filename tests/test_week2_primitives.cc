@@ -2235,6 +2235,219 @@ void test_resource_lane_run_sync_no_thread_hijack() {
     std::printf("  [ok] test_resource_lane_run_sync_no_thread_hijack\n");
 }
 
+void test_callback_reentrant_get_stats() {
+    sluice::EngineOptions opts;
+    opts.compute_threads(4);
+    sluice::Engine eng;
+    SLC_CHECK(sluice::Engine::create(opts, eng) == SLC_OK);
+
+    sluice::ByteGate gate;
+    SLC_CHECK(sluice::ByteGate::create(eng, 1024, 256, true, gate) == SLC_OK);
+
+    sluice::ResourceLane lane;
+    SLC_CHECK(sluice::ResourceLane::create(eng, 2, 1, nullptr, lane) == SLC_OK);
+
+    constexpr uint32_t kItems = 12;
+
+    struct ReentArtifact {
+        uint32_t ord = 0;
+        std::atomic<uint32_t>* destroy_hits = nullptr;
+    };
+    struct SinkState {
+        slc_engine_t eng = nullptr;
+        slc_committer_t comm = nullptr;
+        std::atomic<uint32_t> sink_hits{0};
+        std::vector<uint32_t> committed_order;
+    };
+
+    SinkState sink_state;
+    sink_state.eng = eng.native_handle();
+    sink_state.committed_order.reserve(kItems);
+    std::atomic<uint32_t> destroy_hits{0};
+
+    auto destroy_art = [](void* art) noexcept {
+        auto* a = static_cast<ReentArtifact*>(art);
+        a->destroy_hits->fetch_add(1u, std::memory_order_acq_rel);
+        delete a;
+    };
+    auto sink_fn = [](uint32_t ord, void* art, void* ctx) noexcept -> slc_err_t {
+        auto* st = static_cast<SinkState*>(ctx);
+        auto* a = static_cast<ReentArtifact*>(art);
+        SLC_CHECK(a != nullptr && a->ord == ord);
+
+        slc_committer_stats_t cs{};
+        cs.struct_size = static_cast<uint32_t>(sizeof(cs));
+        cs.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_committer_get_stats(st->comm, &cs) == SLC_OK);
+        SLC_CHECK(cs.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(cs.total_items == kItems);
+        SLC_CHECK(cs.window_size == kItems);
+        SLC_CHECK(cs.next_commit_ord == ord);
+        SLC_CHECK(cs.done == 0u);
+        SLC_CHECK(cs.failed == 0u);
+
+        slc_engine_stats_t es{};
+        es.struct_size = static_cast<uint32_t>(sizeof(es));
+        es.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_engine_get_stats(st->eng, &es) == SLC_OK);
+        SLC_CHECK(es.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(es.worker_count == 4u);
+        SLC_CHECK(es.active_tasks >= 1u);
+
+        st->committed_order.push_back(ord);
+        st->sink_hits.fetch_add(1u, std::memory_order_acq_rel);
+        return SLC_OK;
+    };
+
+    sluice::OrderedCommitter comm;
+    SLC_CHECK(sluice::OrderedCommitter::create(
+        eng, kItems, kItems, sink_fn, destroy_art, &sink_state, comm) == SLC_OK);
+    sink_state.comm = comm.native_handle();
+
+    sluice::TaskGroup grp;
+    SLC_CHECK(sluice::TaskGroup::create(eng, SLC_LANE_FAST, 0, grp) == SLC_OK);
+
+    struct LeafCtx {
+        slc_engine_t eng = nullptr;
+        slc_lane_t lane = nullptr;
+        std::atomic<uint32_t>* leaf_hits = nullptr;
+    };
+    struct AsyncLaneDone {
+        std::atomic<bool> done{false};
+        slc_err_t op_ec = SLC_ERR_INTERNAL;
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+    };
+
+    std::atomic<uint32_t> task_hits{0};
+    std::atomic<uint32_t> leaf_hits{0};
+
+    auto leaf_fn = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+        auto* lctx = static_cast<LeafCtx*>(raw);
+        slc_lane_stats_t ls{};
+        ls.struct_size = static_cast<uint32_t>(sizeof(ls));
+        ls.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_lane_get_stats(lctx->lane, &ls) == SLC_OK);
+        SLC_CHECK(ls.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(ls.capacity_k == 2u);
+        SLC_CHECK(ls.fast_reserve_k == 1u);
+        SLC_CHECK(ls.active_permits >= 1u && ls.active_permits <= 2u);
+
+        slc_engine_stats_t es{};
+        es.struct_size = static_cast<uint32_t>(sizeof(es));
+        es.abi_version = SLC_ABI_VERSION_1_1;
+        SLC_CHECK(slc_engine_get_stats(lctx->eng, &es) == SLC_OK);
+        SLC_CHECK(es.worker_count == 4u);
+        SLC_CHECK(es.active_tasks >= 1u);
+
+        lctx->leaf_hits->fetch_add(1u, std::memory_order_acq_rel);
+        return SLC_OK;
+    };
+    auto async_done_cb = [](void* raw, slc_err_t op_ec, slc_err_t leaf_rc) noexcept {
+        auto* st = static_cast<AsyncLaneDone*>(raw);
+        st->op_ec = op_ec;
+        st->leaf_rc = leaf_rc;
+        st->done.store(true, std::memory_order_release);
+    };
+
+    for (uint32_t ord = 0; ord < kItems; ++ord) {
+        const slc_lane_class_t cls = ((ord % 3u) == 0u) ? SLC_LANE_SLOW : SLC_LANE_FAST;
+        slc_err_t sub_rc = grp.submit(ord, SLC_PRIO_P1_COMPUTE, [&, ord, cls]() noexcept {
+            slc_group_stats_t grs{};
+            grs.struct_size = static_cast<uint32_t>(sizeof(grs));
+            grs.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_group_get_stats(grp.native_handle(), &grs) == SLC_OK);
+            SLC_CHECK(grs.abi_version == SLC_ABI_VERSION_1_1);
+            SLC_CHECK(grs.active_tickets >= 1u);
+
+            slc_engine_stats_t es{};
+            es.struct_size = static_cast<uint32_t>(sizeof(es));
+            es.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_engine_get_stats(eng.native_handle(), &es) == SLC_OK);
+            SLC_CHECK(es.abi_version == SLC_ABI_VERSION_1_1);
+            SLC_CHECK(es.worker_count == 4u);
+            SLC_CHECK(es.active_tasks >= 1u);
+
+            slc_lease_token_t tok = 0;
+            SLC_CHECK(slc_gate_acquire_sync(
+                gate.native_handle(), grp.native_handle(), ord, cls, 128, &tok) == SLC_OK);
+            sluice::LeaseGuard lg(gate.native_handle(), tok);
+
+            slc_gate_stats_t gs{};
+            gs.struct_size = static_cast<uint32_t>(sizeof(gs));
+            gs.abi_version = SLC_ABI_VERSION_1_1;
+            SLC_CHECK(slc_gate_get_stats(gate.native_handle(), &gs) == SLC_OK);
+            SLC_CHECK(gs.active_leases >= 1u);
+            SLC_CHECK(gs.used_bytes >= 128);
+
+            LeafCtx lctx{eng.native_handle(), lane.native_handle(), &leaf_hits};
+            if ((ord % 2u) == 0u) {
+                slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+                SLC_CHECK(slc_lane_run_sync(
+                    lane.native_handle(), grp.native_handle(), ord, cls,
+                    leaf_fn, &lctx, &leaf_rc) == SLC_OK);
+                SLC_CHECK(leaf_rc == SLC_OK);
+            } else {
+                slc_op_storage_t op_storage{};
+                AsyncLaneDone adone;
+                slc_err_t leaf_rc_if_ok = SLC_ERR_INTERNAL;
+                slc_op_t op = nullptr;
+                slc_err_t lrc = slc_lane_run_async(
+                    lane.native_handle(), grp.native_handle(), ord, cls,
+                    &op_storage, leaf_fn, &lctx, async_done_cb, &adone,
+                    &leaf_rc_if_ok, &op);
+                if (lrc == SLC_PENDING) {
+                    while (!adone.done.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    SLC_CHECK(adone.op_ec == SLC_OK);
+                    SLC_CHECK(adone.leaf_rc == SLC_OK);
+                } else {
+                    SLC_CHECK(lrc == SLC_OK);
+                    SLC_CHECK(leaf_rc_if_ok == SLC_OK);
+                }
+            }
+
+            lg.reset();
+            task_hits.fetch_add(1u, std::memory_order_acq_rel);
+
+            auto* art = new ReentArtifact{ord, &destroy_hits};
+            SLC_CHECK(comm.submit(ord, art) == SLC_OK);
+        });
+        SLC_CHECK(sub_rc == SLC_OK || sub_rc == SLC_PENDING);
+    }
+
+    SLC_CHECK(grp.seal() == SLC_OK);
+    SLC_CHECK(grp.wait_sync() == SLC_OK);
+    SLC_CHECK(comm.wait_all() == SLC_OK);
+
+    SLC_CHECK(task_hits.load(std::memory_order_acquire) == kItems);
+    SLC_CHECK(leaf_hits.load(std::memory_order_acquire) == kItems);
+    SLC_CHECK(sink_state.sink_hits.load(std::memory_order_acquire) == kItems);
+    SLC_CHECK(destroy_hits.load(std::memory_order_acquire) == kItems);
+    SLC_CHECK(sink_state.committed_order.size() == kItems);
+    for (uint32_t i = 0; i < kItems; ++i) {
+        SLC_CHECK(sink_state.committed_order[i] == i);
+    }
+
+    slc_committer_stats_t cs_end{};
+    SLC_CHECK(comm.stats(cs_end) == SLC_OK);
+    SLC_CHECK(cs_end.done == 1u);
+    SLC_CHECK(cs_end.next_commit_ord == kItems);
+
+    slc_group_stats_t grs_end{};
+    SLC_CHECK(grp.stats(grs_end) == SLC_OK);
+    SLC_CHECK(grs_end.state == SLC_GROUP_STATE_DRAINED);
+    SLC_CHECK(grs_end.submitted_tasks == kItems);
+    SLC_CHECK(grs_end.completed_tasks == kItems);
+
+    SLC_CHECK(grp.close() == SLC_OK);
+    SLC_CHECK(comm.close() == SLC_OK);
+    SLC_CHECK(lane.close() == SLC_OK);
+    SLC_CHECK(gate.close() == SLC_OK);
+    SLC_CHECK(eng.close(5000) == SLC_OK);
+    std::printf("  [ok] test_callback_reentrant_get_stats\n");
+}
+
 } // namespace
 
 int main() {
@@ -2248,6 +2461,7 @@ int main() {
     test_group_cancel_concurrent_release_linearization();
     test_fast_skip_slow_saturated_does_not_block_fast_reserve();
     test_resource_lane_run_sync_no_thread_hijack();
+    test_callback_reentrant_get_stats();
     std::printf("test_week2_primitives passed\n");
     return 0;
 }

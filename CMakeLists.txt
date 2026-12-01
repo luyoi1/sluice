@@ -5,6 +5,7 @@ option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
 option(SLUICE_BUILD_ASIO_TESTS "Build Standalone Asio integration smoke tests" OFF)
 option(SLUICE_BUILD_EXAMPLES "Build Sluice example programs" OFF)
+option(SLUICE_BUILD_BENCHMARKS "Build Sluice synthetic benchmarks" OFF)
 option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
 option(SLUICE_ENABLE_ASSERTS "Keep runtime assert() enabled (-UNDEBUG) in optimized/sanitizer builds" OFF)
 
@@ -188,6 +189,7 @@ if(SLUICE_BUILD_TESTS)
         target_compile_definitions(test_week2_primitives PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
     endif()
     add_test(NAME test_week2_primitives COMMAND test_week2_primitives)
+    set_tests_properties(test_week2_primitives PROPERTIES TIMEOUT 60)
 
     add_executable(test_week3_chaos tests/test_week3_chaos.cc)
     target_link_libraries(test_week3_chaos PRIVATE sluice Threads::Threads)
@@ -306,5 +308,26 @@ if(SLUICE_BUILD_EXAMPLES)
         )
         target_compile_options(example_asio_coro_pipeline PRIVATE -Wall -Wextra -Wpedantic -Werror)
         add_test(NAME example_asio_coro_pipeline COMMAND example_asio_coro_pipeline)
+    endif()
+endif()
+
+if(SLUICE_BUILD_BENCHMARKS)
+    add_executable(synthetic_doc_bench benchmarks/synthetic_doc_bench.cc)
+    target_link_libraries(synthetic_doc_bench PRIVATE sluice Threads::Threads)
+    set_target_properties(synthetic_doc_bench PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(synthetic_doc_bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(SLUICE_BUILD_TESTS)
+        add_test(
+            NAME synthetic_doc_bench_smoke
+            COMMAND synthetic_doc_bench --scale-ms 1
+        )
+        set_tests_properties(synthetic_doc_bench_smoke PROPERTIES
+            LABELS "bench"
+            TIMEOUT 120
+        )
     endif()
 endif()

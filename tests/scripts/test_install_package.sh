@@ -88,6 +88,23 @@ run_mode() {
     DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
       "$cons_bld/consumer_asio"
   fi
+
+  if [[ "$shared_flag" == "ON" ]] && [[ "$(uname -s)" == "Linux" ]]; then
+    local installed_so=""
+    if [[ -f "$prefix_dir/lib/libsluice.so.0" ]]; then
+      installed_so="$prefix_dir/lib/libsluice.so.0"
+    elif [[ -f "$prefix_dir/lib64/libsluice.so.0" ]]; then
+      installed_so="$prefix_dir/lib64/libsluice.so.0"
+    fi
+    if [[ -z "$installed_so" ]]; then
+      echo "Installed libsluice.so.0 not found under $prefix_dir" >&2
+      return 1
+    fi
+    echo "Running SLUICE_1.0 -> SLUICE_1.1 compat check against $installed_so (frozen v1.0 header)"
+    bash "$SCRIPT_DIR/test_abi_1_0_compat.sh" "$installed_so"
+  elif [[ "$shared_flag" == "ON" ]]; then
+    echo "SKIP: test_abi_1_0_compat (non-Linux host)"
+  fi
 }
 
 run_mode "shared" "ON"

@@ -1,3 +1,7 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include "core/platform_thread.h"
 
 #include <algorithm>
@@ -11,7 +15,12 @@
 #include <unistd.h>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" __attribute__((weak)) uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms);
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms);
 #endif
 
 namespace sluice {
@@ -54,6 +63,9 @@ void Mutex::unlock() noexcept {
 }
 
 CondVar::CondVar() noexcept {
+#if defined(__APPLE__)
+    (void)::pthread_cond_init(&cv_, nullptr);
+#else
     pthread_condattr_t attr;
     if (::pthread_condattr_init(&attr) == 0) {
         (void)::pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -62,6 +74,7 @@ CondVar::CondVar() noexcept {
     } else {
         (void)::pthread_cond_init(&cv_, nullptr);
     }
+#endif
 }
 
 CondVar::~CondVar() noexcept {
@@ -80,27 +93,71 @@ void CondVar::wait(Mutex& m) noexcept {
     (void)::pthread_cond_wait(&cv_, m.native_handle());
 }
 
-bool CondVar::wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept {
-    /* Clamp absurdly large deadlines (e.g., UINT64_MAX) to ~126 years to keep kernel ktime_t valid. */
+bool CondVar::wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
+                                 uint64_t max_rel_ms, uint32_t* out_chunks) noexcept {
+    const uint64_t effective_max_rel = (max_rel_ms == 0u) ? 1u : max_rel_ms;
+    const uint64_t raw_now = raw_monotonic_now_ms();
+    if (abs_monotonic_ms <= raw_now) {
+        if (out_chunks != nullptr) {
+            *out_chunks = 0u;
+        }
+        return false;
+    }
+    const uint64_t diff = abs_monotonic_ms - raw_now;
+    const uint64_t chunk = (diff < effective_max_rel) ? diff : effective_max_rel;
+    if (out_chunks != nullptr) {
+        *out_chunks = 1u;
+    }
+#if defined(__APPLE__)
+    struct timespec rel{};
+    rel.tv_sec = static_cast<time_t>(chunk / 1000u);
+    rel.tv_nsec = static_cast<long>((chunk % 1000u) * 1000000u);
+    const int rc = ::pthread_cond_timedwait_relative_np(&cv_, m.native_handle(), &rel);
+#else
+    /* Clamp absurdly large deadlines to ~126 years to keep kernel ktime_t valid. */
     constexpr uint64_t kMaxAbsSec = 4000000000ULL;
-    const uint64_t raw_sec = abs_monotonic_ms / 1000u;
+    const uint64_t chunk_abs =
+        (raw_now <= UINT64_MAX - chunk) ? (raw_now + chunk) : UINT64_MAX;
+    const uint64_t raw_sec = chunk_abs / 1000u;
     struct timespec ts{};
     if (raw_sec > kMaxAbsSec) {
         ts.tv_sec = static_cast<time_t>(kMaxAbsSec);
         ts.tv_nsec = 0;
     } else {
         ts.tv_sec = static_cast<time_t>(raw_sec);
-        ts.tv_nsec = static_cast<long>((abs_monotonic_ms % 1000u) * 1000000u);
+        ts.tv_nsec = static_cast<long>((chunk_abs % 1000u) * 1000000u);
     }
-    int rc = ::pthread_cond_timedwait(&cv_, m.native_handle(), &ts);
-    return rc != ETIMEDOUT;
+    const int rc = ::pthread_cond_timedwait(&cv_, m.native_handle(), &ts);
+#endif
+    if (rc != ETIMEDOUT) {
+        return true;
+    }
+    /*
+     * Intermediate chunk ETIMEDOUT before abs_monotonic_ms returns true (spurious
+     * wakeup) so the caller's predicate loop re-checks its predicate under m
+     * before sleeping again, preventing lost wakeups across chunk boundaries.
+     */
+    return raw_monotonic_now_ms() < abs_monotonic_ms;
+}
+
+bool CondVar::wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept {
+    constexpr uint64_t kMaxRelMs = UINT64_C(86400000); /* 24h chunk cap */
+    return wait_until_ms_impl(m, abs_monotonic_ms, kMaxRelMs, nullptr);
+}
+
+uint64_t raw_monotonic_now_ms() noexcept {
+    struct timespec ts{};
+#if defined(__APPLE__)
+    (void)::clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
+    (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
 }
 
 uint64_t monotonic_now_ms() noexcept {
-    struct timespec ts{};
-    (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
-    const uint64_t real_now = static_cast<uint64_t>(ts.tv_sec) * 1000u +
-                              static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+    const uint64_t real_now = raw_monotonic_now_ms();
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (sluice_test_monotonic_now_ms != nullptr) {
         return sluice_test_monotonic_now_ms(real_now);
@@ -114,6 +171,8 @@ void* PlatformThread::trampoline(void* raw) noexcept {
     if (self->name_[0] != '\0') {
 #if defined(__linux__)
         (void)::pthread_setname_np(::pthread_self(), self->name_);
+#elif defined(__APPLE__)
+        (void)::pthread_setname_np(self->name_);
 #endif
     }
     if (self->cpu_pin_id_ >= 0) {

@@ -1,4 +1,4 @@
-# Known Limitations (v0.1)
+# Known Limitations (v0.2)
 
 1. **Custom third-party forwarding executors erased inside `asio::any_io_executor` (`R6-01`)**
    - `sluice::asio::async_acquire` and `sluice::asio::async_with_permit` detect Sluice target engines across:
@@ -19,3 +19,7 @@
 4. **Mixed Sync/Async `ResourceLane` Dispatch (`slc_lane_run_sync` vs `slc_lane_run_async`)**
    - Queued `slc_lane_run_sync()` callers execute `leaf_fn` strictly on their own initiating thread via permit handoff (`OpState::sync_permit_handoff`), so releasing a permit never runs another synchronous waiter's `leaf_fn` on the releaser's stack.
    - However, `slc_lane_run_async()` callbacks have no dedicated caller thread and continue executing `leaf_fn` inline on the permit-releasing thread. If `slc_lane_run_sync()` and `slc_lane_run_async()` are mixed on the same `ResourceLane`, releasing a permit may execute a queued async item's `leaf_fn` before `slc_lane_run_sync()` returns.
+
+5. **`ResourceLane` Priority Queue Enqueue Sequence Non-Wraparound (`lane_enq_seq`)**
+   - `ResourceLaneCore` assigns a strictly monotonic 64-bit `next_enq_seq_` (starting at `1`) under `ResourceLaneCore::mu_` to break ties among equal `priority_key` waiters in strict FIFO order via lexicographic `(lane_prio_key, lane_enq_seq)` comparison.
+   - Strict total-order and FIFO tie-breaking proofs assume `uint64_t next_enq_seq_` does not wrap around within a single `ResourceLane` instance lifetime (at 1 op/ns this spans ~584 years).

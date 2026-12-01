@@ -6,10 +6,15 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" __attribute__((weak)) void sluice_test_on_gate_release_drained(void);
-extern "C" __attribute__((weak)) void sluice_test_on_drain_before_op_check(
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_gate_release_drained(void);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_before_op_check(
     void* grp, uint32_t ordinal);
-extern "C" __attribute__((weak)) void sluice_test_on_drain_op_granted(
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_op_granted(
     void* grp, uint32_t ordinal);
 #endif
 
@@ -520,6 +525,15 @@ slc_err_t ByteGateCore::acquire_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
     return waiter.ec;
 }
 
+void ByteGateCore::debit_lease_bytes_locked(LeaseSlot& slot, int64_t delta) noexcept {
+    slot.bytes -= delta;
+    used_bytes_ -= delta;
+    if (slot.is_slow) {
+        used_slow_bytes_ -= delta;
+    }
+    stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
+}
+
 slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
     if (lease == 0) {
         return SLC_ERR_INVALID_ARG;
@@ -548,20 +562,14 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         if (!slot.active || slot.gen != gen) {
             return SLC_ERR_INVALID_ARG;
         }
-        const int64_t released_bytes = slot.bytes;
-        if (slot.is_slow) {
-            used_slow_bytes_ -= released_bytes;
-            slot.is_slow = false;
-        }
+        debit_lease_bytes_locked(slot, slot.bytes);
+        slot.is_slow = false;
         slot.active = false;
-        slot.bytes = 0;
         slot.gen = next_nonzero_gen(slot.gen);
         slot.next_free = free_head_;
         free_head_ = static_cast<uint32_t>(idx);
 
-        used_bytes_ -= released_bytes;
         --active_leases_;
-        stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
         stat_active_leases_.store(active_leases_, std::memory_order_relaxed);
         drain_fifo_locked(batch_head, batch_tail);
     }
@@ -570,6 +578,50 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         sluice_test_on_gate_release_drained();
     }
 #endif
+
+    if (batch_head != nullptr) {
+        dispatch_op_batch(batch_head, batch_tail);
+    }
+    return SLC_OK;
+}
+
+slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept {
+    if (lease == 0 || new_bytes < 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+
+    const uint32_t token_gate_tag =
+        static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
+    const uint32_t gen =
+        static_cast<uint32_t>((lease >> kTokenGenShift) & kTokenGenMask);
+    const size_t idx = static_cast<size_t>(lease & kTokenIdxMask);
+    if (token_gate_tag != gate_tag_ || gen == 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (idx >= slots_cap_) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        LeaseSlot& slot = slots_[idx];
+        if (!slot.active || slot.gen != gen || new_bytes > slot.bytes) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        if (new_bytes == slot.bytes) {
+            return SLC_OK;
+        }
+        /* Debit keeps slot.active == true, slot.gen and slot.is_slow unchanged, and does not
+         * directly alter active_leases_; subsequent drain_fifo_locked may grant queued waiters
+         * (incrementing active_leases_ and total_grants as usual). */
+        debit_lease_bytes_locked(slot, slot.bytes - new_bytes);
+        drain_fifo_locked(batch_head, batch_tail);
+    }
 
     if (batch_head != nullptr) {
         dispatch_op_batch(batch_head, batch_tail);

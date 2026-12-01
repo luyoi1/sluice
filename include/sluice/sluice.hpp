@@ -181,7 +181,7 @@ public:
     [[nodiscard]] slc_err_t stats(slc_engine_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_ABI_VERSION_1_1;
+        out.abi_version = SLC_STATS_ABI_VERSION;
         return slc_engine_get_stats(handle_, &out);
     }
 
@@ -235,6 +235,13 @@ public:
             token_ = 0;
             gate_ = nullptr;
         }
+    }
+
+    [[nodiscard]] slc_err_t shrink(int64_t new_bytes) noexcept {
+        if (gate_ == nullptr || token_ == 0) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        return slc_gate_shrink_lease(gate_, token_, new_bytes);
     }
 
     slc_lease_token_t release() noexcept {
@@ -323,7 +330,7 @@ public:
     [[nodiscard]] slc_err_t stats(slc_gate_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_ABI_VERSION_1_1;
+        out.abi_version = SLC_STATS_ABI_VERSION;
         return slc_gate_get_stats(handle_, &out);
     }
 
@@ -397,10 +404,44 @@ public:
     slc_lane_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
 
+    [[nodiscard]] slc_err_t run_sync(slc_group_t grp_or_null, uint32_t ordinal,
+                                     slc_lane_class_t cls, slc_lane_leaf_fn_t leaf_fn,
+                                     void* leaf_ctx, slc_err_t* out_leaf_rc) noexcept {
+        return slc_lane_run_sync(handle_, grp_or_null, ordinal, cls, leaf_fn, leaf_ctx, out_leaf_rc);
+    }
+
+    [[nodiscard]] slc_err_t run_async(slc_group_t grp_or_null, uint32_t ordinal,
+                                      slc_lane_class_t cls, slc_op_storage_t* storage,
+                                      slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                      slc_lane_done_fn_t done_cb, void* done_ctx,
+                                      slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept {
+        return slc_lane_run_async(handle_, grp_or_null, ordinal, cls, storage, leaf_fn, leaf_ctx,
+                                  done_cb, done_ctx, out_leaf_rc_if_ok, out_op);
+    }
+
+    [[nodiscard]] slc_err_t run_sync_prio(slc_group_t grp_or_null, uint32_t ordinal,
+                                          slc_lane_class_t cls, uint64_t priority_key,
+                                          slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                          slc_err_t* out_leaf_rc) noexcept {
+        return slc_lane_run_sync_prio(handle_, grp_or_null, ordinal, cls, priority_key,
+                                      leaf_fn, leaf_ctx, out_leaf_rc);
+    }
+
+    [[nodiscard]] slc_err_t run_async_prio(slc_group_t grp_or_null, uint32_t ordinal,
+                                           slc_lane_class_t cls, uint64_t priority_key,
+                                           slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                           void* leaf_ctx, slc_lane_done_fn_t done_cb,
+                                           void* done_ctx, slc_err_t* out_leaf_rc_if_ok,
+                                           slc_op_t* out_op) noexcept {
+        return slc_lane_run_async_prio(handle_, grp_or_null, ordinal, cls, priority_key, storage,
+                                       leaf_fn, leaf_ctx, done_cb, done_ctx, out_leaf_rc_if_ok,
+                                       out_op);
+    }
+
     [[nodiscard]] slc_err_t stats(slc_lane_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_ABI_VERSION_1_1;
+        out.abi_version = SLC_STATS_ABI_VERSION;
         return slc_lane_get_stats(handle_, &out);
     }
 
@@ -487,7 +528,7 @@ public:
     [[nodiscard]] slc_err_t stats(slc_committer_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_ABI_VERSION_1_1;
+        out.abi_version = SLC_STATS_ABI_VERSION;
         return slc_committer_get_stats(handle_, &out);
     }
 
@@ -630,7 +671,7 @@ public:
     [[nodiscard]] slc_err_t stats(slc_group_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_ABI_VERSION_1_1;
+        out.abi_version = SLC_STATS_ABI_VERSION;
         return slc_group_get_stats(handle_, &out);
     }
 

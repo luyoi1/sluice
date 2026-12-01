@@ -23,11 +23,12 @@ public:
                             const slc_lane_ops_t* ops, ResourceLaneCore** out) noexcept;
 
     slc_err_t run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                       slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                       uint64_t priority_key, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                        slc_err_t* out_leaf_rc) noexcept;
 
     slc_err_t run_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                        slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                        uint64_t priority_key, slc_op_storage_t* storage,
+                        slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                         slc_lane_done_fn_t done_cb, void* done_ctx,
                         slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
 
@@ -64,7 +65,8 @@ private:
     ~ResourceLaneCore() noexcept;
 
     slc_err_t run_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                             slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                             uint64_t priority_key, slc_op_storage_t* storage,
+                             slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                              slc_lane_done_fn_t done_cb, void* done_ctx, bool sync_handoff,
                              slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
 
@@ -95,12 +97,13 @@ private:
     size_t        queued_ops_ = 0;
     uint32_t      fast_skip_count_ = 0;
     uint32_t      slow_skip_count_ = 0;
+    uint64_t      next_enq_seq_ = 1u;
 
     PermitSlot* permits_ = nullptr;
     uint32_t    free_head_ = UINT32_MAX;
 
-    IntrusiveOpQueue fast_q_;
-    IntrusiveOpQueue slow_q_;
+    PriorityOpQueue fast_q_;
+    PriorityOpQueue slow_q_;
     GroupCancelSnapshotTable cancel_table_;
 
     std::atomic<uint32_t> pending_ops_{0};

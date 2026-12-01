@@ -129,10 +129,17 @@ typedef struct slc_op_align_probe_s {
     slc_op_storage_t s;
 } slc_op_align_probe_t;
 
+/* Compile-time pin of public slc_op_storage_t size & alignment (must never change across 1.x) */
+typedef char slc_pin_op_storage_size[(sizeof(slc_op_storage_t) == 256u) ? 1 : -1];
+typedef char slc_pin_op_storage_align[(offsetof(slc_op_align_probe_t, s) == 8u) ? 1 : -1];
+
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
-    SLC_CHECK(offsetof(slc_op_align_probe_t, s) >= 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_1);
+    SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_2);
+    SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
+    SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
+    SLC_CHECK(SLC_LANE_PRIO_DEFAULT == UINT64_C(0x7FFFFFFFFFFFFFFF));
     SLC_CHECK(strcmp(slc_err_str(SLC_OK), "SLC_OK") == 0);
     SLC_CHECK(strcmp(slc_err_str(SLC_ERR_SELF_DESTROY), "SLC_ERR_SELF_DESTROY") == 0);
 
@@ -224,7 +231,17 @@ int main(void) {
     SLC_CHECK(slc_gate_acquire_async(gate, NULL, 0, SLC_LANE_FAST, 64,
                                      &op_storage, dummy_gate_cb, NULL, &lease_if_ok, &op_out) == SLC_OK);
     SLC_CHECK(lease_if_ok != 0 && op_out == NULL);
+    /* SLUICE_1.2 slc_gate_shrink_lease C99 ABI check */
+    SLC_CHECK(slc_gate_shrink_lease(NULL, lease_if_ok, 32) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_gate_shrink_lease(gate, 0, 32) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, -1) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 65) == SLC_ERR_INVALID_ARG);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 64) == SLC_OK);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 32) == SLC_OK);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 0) == SLC_OK);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 0) == SLC_OK);
     SLC_CHECK(slc_gate_release(gate, lease_if_ok) == SLC_OK);
+    SLC_CHECK(slc_gate_shrink_lease(gate, lease_if_ok, 0) == SLC_ERR_INVALID_ARG);
     SLC_CHECK(slc_gate_release(gate, lease_if_ok) == SLC_ERR_INVALID_ARG);
     SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
 
@@ -248,6 +265,18 @@ int main(void) {
     SLC_CHECK(slc_lane_run_async(lane, NULL, 0, SLC_LANE_FAST,
                                  &op_storage, dummy_lane_leaf, NULL, dummy_lane_done, NULL,
                                  &leaf_rc_if_ok, &op_out) == SLC_OK);
+    SLC_CHECK(leaf_rc_if_ok == SLC_OK && op_out == NULL);
+    /* SLUICE_1.2 slc_lane_run_sync_prio / slc_lane_run_async_prio C99 ABI check */
+    sync_leaf_rc = SLC_ERR_INTERNAL;
+    SLC_CHECK(slc_lane_run_sync_prio(lane, NULL, 0, SLC_LANE_FAST, 0u, dummy_lane_leaf, NULL, &sync_leaf_rc) == SLC_OK);
+    SLC_CHECK(sync_leaf_rc == SLC_OK);
+    sync_leaf_rc = SLC_ERR_INTERNAL;
+    SLC_CHECK(slc_lane_run_sync_prio(lane, NULL, 0, SLC_LANE_FAST, UINT64_MAX, dummy_lane_leaf, NULL, &sync_leaf_rc) == SLC_OK);
+    SLC_CHECK(sync_leaf_rc == SLC_OK);
+    leaf_rc_if_ok = SLC_ERR_INTERNAL;
+    SLC_CHECK(slc_lane_run_async_prio(lane, NULL, 0, SLC_LANE_FAST, SLC_LANE_PRIO_DEFAULT,
+                                      &op_storage, dummy_lane_leaf, NULL, dummy_lane_done, NULL,
+                                      &leaf_rc_if_ok, &op_out) == SLC_OK);
     SLC_CHECK(leaf_rc_if_ok == SLC_OK && op_out == NULL);
     SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
 
@@ -375,12 +404,19 @@ int main(void) {
         es.abi_version = 0x00020000u;
         SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_ERR_ABI_MISMATCH);
 
-        /* Minor 0 (SLC_ABI_VERSION_1) within major 1 is accepted */
+        /* Minor 0 (SLC_ABI_VERSION_1) and Minor 2 (SLC_ABI_VERSION_1_2) within major 1 are accepted;
+         * library writes back SLC_STATS_ABI_VERSION (1.1) because stats layouts are unchanged in 1.2. */
         es.struct_size = sizeof(es);
         es.abi_version = SLC_ABI_VERSION_1;
         SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_OK);
         SLC_CHECK(es.worker_count == 2);
-        SLC_CHECK(es.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(es.abi_version == SLC_STATS_ABI_VERSION);
+
+        es.struct_size = sizeof(es);
+        es.abi_version = SLC_ABI_VERSION_1_2;
+        SLC_CHECK(slc_engine_get_stats(s_eng, &es) == SLC_OK);
+        SLC_CHECK(es.worker_count == 2);
+        SLC_CHECK(es.abi_version == SLC_STATS_ABI_VERSION);
 
         /* Mid-field truncation (+1 byte) & oversized (+8 bytes) 0x55 sentinel scan across all 5 structs */
         {

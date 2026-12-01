@@ -31,6 +31,7 @@ public:
                             slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) noexcept;
 
     slc_err_t release(slc_lease_token_t lease) noexcept;
+    slc_err_t shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept;
     slc_err_t destroy() noexcept;
 
     bool cancel_op_from_api(OpState* op) noexcept;
@@ -61,6 +62,7 @@ private:
 
     bool ensure_lease_slots_locked(size_t min_slots) noexcept;
     slc_lease_token_t alloc_lease_locked(int64_t bytes, slc_lane_class_t cls) noexcept;
+    void debit_lease_bytes_locked(LeaseSlot& slot, int64_t delta) noexcept;
     bool can_grant_fast_locked(int64_t eff_bytes) const noexcept;
     bool can_grant_fast_during_slow_bypass_locked(int64_t eff_bytes) const noexcept;
     bool can_grant_slow_locked(int64_t eff_bytes) const noexcept;

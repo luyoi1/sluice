@@ -987,7 +987,11 @@ void test_soft_deadline_and_quiesce_race() {
      *       blocks in wait(mu_) with NO timeout recorded -> watchdog releases task0 and test FAILS. */
     {
         struct timespec ts{};
+#if defined(__APPLE__)
+        ::clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
         ::clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
         const uint64_t real_now = static_cast<uint64_t>(ts.tv_sec) * 1000u +
                                   static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
         const uint64_t deadline = real_now + 50u;

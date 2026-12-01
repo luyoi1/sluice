@@ -50,13 +50,28 @@ public:
     void notify_all() noexcept;
     void wait(Mutex& m) noexcept;
 
-    /* Returns true if notified/spurious wakeup, false if timed out */
+    /*
+     * Waits at most one bounded chunk (up to 24h) towards abs_monotonic_ms.
+     * Returns true on notification, spurious wakeup, or intermediate chunk timeout
+     * (so the caller's predicate loop re-checks its predicate under m before re-waiting).
+     * Returns false only when raw_monotonic_now_ms() >= abs_monotonic_ms.
+     */
     bool wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept;
+
+    /*
+     * Internal single-chunk wait helper (max_rel_ms caps this call's wait duration;
+     * out_chunks is set to 0 if already expired or 1 if a timed wait was issued).
+     * Intermediate chunk ETIMEDOUT returns true so the caller re-checks its predicate.
+     */
+    bool wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
+                            uint64_t max_rel_ms, uint32_t* out_chunks = nullptr) noexcept;
 
 private:
     pthread_cond_t cv_{};
 };
 
+/* Unhooked monotonic clock in ms (CLOCK_UPTIME_RAW on Darwin, CLOCK_MONOTONIC on Linux). */
+uint64_t raw_monotonic_now_ms() noexcept;
 uint64_t monotonic_now_ms() noexcept;
 
 struct ThreadConfig {

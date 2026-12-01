@@ -155,7 +155,7 @@ inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
         return rc;
     }
     local.struct_size = caller_size;
-    local.abi_version = SLC_ABI_VERSION_1_1;
+    local.abi_version = SLC_STATS_ABI_VERSION;
     const size_t copy_bytes = sluice::core::floor_struct_size(
         static_cast<size_t>(caller_size), sizeof(local), boundaries);
     std::memcpy(out_stats, &local, copy_bytes);
@@ -167,7 +167,7 @@ inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_1;
+    return SLC_ABI_VERSION_1_2;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -411,6 +411,13 @@ SLC_API slc_err_t slc_gate_release(slc_gate_t gate, slc_lease_token_t lease) {
     return as_gate(gate)->release(lease);
 }
 
+SLC_API slc_err_t slc_gate_shrink_lease(slc_gate_t gate, slc_lease_token_t lease, int64_t new_bytes) {
+    if (gate == nullptr || lease == 0 || new_bytes < 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_gate(gate)->shrink_lease(lease, new_bytes);
+}
+
 SLC_API slc_err_t slc_gate_destroy(slc_gate_t gate) {
     if (gate == nullptr) {
         return SLC_ERR_INVALID_ARG;
@@ -446,7 +453,8 @@ SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, ui
     if (lane == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    return as_lane(lane)->run_sync(as_group(grp_or_null), ordinal, cls, leaf_fn, leaf_ctx, out_leaf_rc);
+    return as_lane(lane)->run_sync(as_group(grp_or_null), ordinal, cls, SLC_LANE_PRIO_DEFAULT,
+                                   leaf_fn, leaf_ctx, out_leaf_rc);
 }
 
 SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
@@ -464,7 +472,40 @@ SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, u
         return SLC_ERR_INVALID_ARG;
     }
     return as_lane(lane)->run_async(
-        as_group(grp_or_null), ordinal, cls, storage, leaf_fn, leaf_ctx,
+        as_group(grp_or_null), ordinal, cls, SLC_LANE_PRIO_DEFAULT, storage, leaf_fn, leaf_ctx,
+        done_cb, done_ctx, out_leaf_rc_if_ok, out_op);
+}
+
+SLC_API slc_err_t slc_lane_run_sync_prio(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                         slc_lane_class_t cls, uint64_t priority_key,
+                                         slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                         slc_err_t* out_leaf_rc) {
+    if (out_leaf_rc != nullptr) {
+        *out_leaf_rc = SLC_OK;
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->run_sync(as_group(grp_or_null), ordinal, cls, priority_key,
+                                   leaf_fn, leaf_ctx, out_leaf_rc);
+}
+
+SLC_API slc_err_t slc_lane_run_async_prio(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                          slc_lane_class_t cls, uint64_t priority_key,
+                                          slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                          void* leaf_ctx, slc_lane_done_fn_t done_cb, void* done_ctx,
+                                          slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) {
+    if (out_leaf_rc_if_ok != nullptr) {
+        *out_leaf_rc_if_ok = SLC_OK;
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->run_async(
+        as_group(grp_or_null), ordinal, cls, priority_key, storage, leaf_fn, leaf_ctx,
         done_cb, done_ctx, out_leaf_rc_if_ok, out_op);
 }
 

@@ -1,0 +1,178 @@
+#if !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_INTERPOSE_MALLOC 1
+#    endif
+#  else
+#    define SLUICE_TEST_INTERPOSE_MALLOC 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_INTERPOSE_MALLOC) && defined(__linux__)
+
+#include <dlfcn.h>
+#include <pthread.h>
+
+namespace {
+
+using MallocFn = void* (*)(std::size_t);
+using CallocFn = void* (*)(std::size_t, std::size_t);
+using ReallocFn = void* (*)(void*, std::size_t);
+using FreeFn = void (*)(void*);
+
+std::atomic<uint64_t> g_malloc_calls{0};
+std::atomic<uint64_t> g_free_calls{0};
+
+MallocFn g_real_malloc = nullptr;
+CallocFn g_real_calloc = nullptr;
+ReallocFn g_real_realloc = nullptr;
+FreeFn g_real_free = nullptr;
+
+std::atomic<int> g_init_state{0}; /* 0=uninit, 1=in_progress, 2=ready */
+std::atomic_flag g_init_lock = ATOMIC_FLAG_INIT;
+pthread_t g_init_owner{};
+
+alignas(16) unsigned char g_bootstrap_buf[8192];
+std::atomic<std::size_t> g_bootstrap_used{0};
+
+bool is_bootstrap_ptr(const void* p) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_bootstrap_buf);
+    return addr >= base && addr < (base + sizeof(g_bootstrap_buf));
+}
+
+void* bootstrap_alloc(std::size_t sz) noexcept {
+    const std::size_t req = (sz == 0u) ? 1u : sz;
+    if (req > sizeof(g_bootstrap_buf)) {
+        return nullptr;
+    }
+    const std::size_t aligned = (req + 15u) & ~static_cast<std::size_t>(15u);
+    const std::size_t off = g_bootstrap_used.fetch_add(aligned, std::memory_order_relaxed);
+    if (off + aligned > sizeof(g_bootstrap_buf)) {
+        return nullptr;
+    }
+    std::memset(&g_bootstrap_buf[off], 0, aligned);
+    return &g_bootstrap_buf[off];
+}
+
+template <typename Fn>
+Fn load_next_sym(const char* name) noexcept {
+    void* sym = ::dlsym(RTLD_NEXT, name);
+    if (sym == nullptr) {
+        std::abort();
+    }
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(sym), "pointer size mismatch");
+    std::memcpy(&fn, &sym, sizeof(fn));
+    return fn;
+}
+
+bool ensure_real_allocators() noexcept {
+    if (g_init_state.load(std::memory_order_acquire) == 2) {
+        return true;
+    }
+    if (g_init_state.load(std::memory_order_acquire) == 1 &&
+        ::pthread_equal(g_init_owner, ::pthread_self())) {
+        return false; /* Re-entrant call from inside dlsym() on the init thread */
+    }
+    while (g_init_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    if (g_init_state.load(std::memory_order_relaxed) != 2) {
+        g_init_owner = ::pthread_self();
+        g_init_state.store(1, std::memory_order_release);
+        g_real_malloc = load_next_sym<MallocFn>("malloc");
+        g_real_calloc = load_next_sym<CallocFn>("calloc");
+        g_real_realloc = load_next_sym<ReallocFn>("realloc");
+        g_real_free = load_next_sym<FreeFn>("free");
+        g_init_state.store(2, std::memory_order_release);
+    }
+    g_init_lock.clear(std::memory_order_release);
+    return true;
+}
+
+} // namespace
+
+extern "C" void* malloc(std::size_t sz) noexcept {
+    g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ensure_real_allocators()) {
+        return bootstrap_alloc(sz);
+    }
+    return g_real_malloc(sz);
+}
+
+extern "C" void* calloc(std::size_t nmemb, std::size_t sz) noexcept {
+    g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ensure_real_allocators()) {
+        if (nmemb != 0u && sz > SIZE_MAX / nmemb) {
+            return nullptr;
+        }
+        return bootstrap_alloc(nmemb * sz);
+    }
+    return g_real_calloc(nmemb, sz);
+}
+
+extern "C" void* realloc(void* ptr, std::size_t sz) noexcept {
+    g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ensure_real_allocators()) {
+        if (ptr == nullptr) {
+            return bootstrap_alloc(sz);
+        }
+        return nullptr;
+    }
+    if (is_bootstrap_ptr(ptr)) {
+        void* next = g_real_malloc(sz == 0u ? 1u : sz);
+        if (next != nullptr && sz > 0u) {
+            const uintptr_t off = reinterpret_cast<uintptr_t>(ptr) -
+                                  reinterpret_cast<uintptr_t>(g_bootstrap_buf);
+            const std::size_t avail = sizeof(g_bootstrap_buf) - static_cast<std::size_t>(off);
+            const std::size_t copy_sz = (sz < avail) ? sz : avail;
+            std::memcpy(next, ptr, copy_sz);
+        }
+        return next;
+    }
+    return g_real_realloc(ptr, sz);
+}
+
+extern "C" void free(void* ptr) noexcept {
+    if (ptr == nullptr) {
+        return;
+    }
+    g_free_calls.fetch_add(1, std::memory_order_relaxed);
+    if (is_bootstrap_ptr(ptr)) {
+        return;
+    }
+    if (!ensure_real_allocators()) {
+        return;
+    }
+    g_real_free(ptr);
+}
+
+extern "C" uint64_t sluice_test_malloc_calls() noexcept {
+    return g_malloc_calls.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t sluice_test_free_calls() noexcept {
+    return g_free_calls.load(std::memory_order_relaxed);
+}
+
+#else
+
+extern "C" uint64_t sluice_test_malloc_calls() noexcept {
+    return 0u;
+}
+
+extern "C" uint64_t sluice_test_free_calls() noexcept {
+    return 0u;
+}
+
+#endif

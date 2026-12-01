@@ -29,7 +29,7 @@ if [[ ! -f "$INCLUDE_DIR/sluice/sluice_c.h" ]]; then
 fi
 
 CC_BIN="${CC:-cc}"
-for tool in readelf python3 awk realpath "$CC_BIN"; do
+for tool in readelf python3 awk realpath sha256sum git "$CC_BIN"; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Required tool not found: $tool" >&2
     exit 2
@@ -41,11 +41,17 @@ if [[ ! -f "$TARGET_REAL" ]]; then
   echo "Resolved shared library does not exist: $TARGET_REAL" >&2
   exit 2
 fi
+TARGET_SHA="$(sha256sum "$TARGET_REAL" | awk '{print $1}')"
+echo "Target shared library: $TARGET_REAL (sha256=$TARGET_SHA)"
 
-# Verify target shared library actually provides SLUICE_1.1 symbols alongside SLUICE_1.0
+# Verify target shared library actually provides SLUICE_1.1 and SLUICE_1.2 symbols alongside SLUICE_1.0
 LIB_DYNSYMS="$(readelf --dyn-syms -W "$TARGET_REAL")"
 if ! grep -q '@@SLUICE_1\.1' <<<"$LIB_DYNSYMS"; then
   echo "[FAIL] Target library does not export @@SLUICE_1.1 symbols: $TARGET_REAL" >&2
+  exit 1
+fi
+if ! grep -q '@@SLUICE_1\.2' <<<"$LIB_DYNSYMS"; then
+  echo "[FAIL] Target library does not export @@SLUICE_1.2 symbols: $TARGET_REAL" >&2
   exit 1
 fi
 
@@ -463,8 +469,12 @@ if grep -q 'SLUICE_1\.1' <<<"$VER_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.1 version requirement found in consumer_1_0" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.2' <<<"$VER_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.2 version requirement found in consumer_1_0" >&2
+  exit 1
+fi
 
-# Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.1 shared library symlink
+# Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.2 shared library symlink
 if command -v timeout >/dev/null 2>&1; then
   env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" SLUICE_EXPECT_SO="$TARGET_REAL" \
     timeout 60 "$WORK_DIR/consumer_1_0"
@@ -472,5 +482,380 @@ else
   env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" SLUICE_EXPECT_SO="$TARGET_REAL" \
     "$WORK_DIR/consumer_1_0"
 fi
+echo "SLUICE_1.0 -> SLUICE_1.2 binary compatibility check passed ($SLC_10_COUNT @SLUICE_1.0 symbols verified)"
 
-echo "SLUICE_1.0 -> SLUICE_1.1 binary compatibility check passed ($SLC_10_COUNT @SLUICE_1.0 symbols verified)"
+# ==============================================================================
+# Part 2: Compatibility probe built against frozen v0.1.0 header
+#         (tests/abi/v1_1/sluice/sluice_c.h from v0.1.0 tag b286803)
+#         Verifies all 5/5 SLUICE_1.1 get_stats exports drop-in on SLUICE_1.2.
+# ==============================================================================
+INCLUDE_1_1_DIR="$REPO_ROOT/tests/abi/v1_1"
+if [[ ! -f "$INCLUDE_1_1_DIR/sluice/sluice_c.h" ]]; then
+  echo "[FAIL] Frozen 1.1 header not found: $INCLUDE_1_1_DIR/sluice/sluice_c.h" >&2
+  exit 1
+fi
+EXPECTED_FROZEN_1_1_SHA="583e3fdb45a3c790fb7e5bd9b54f62acb0b90a3bad64977c468e6e093a1a13e6"
+FROZEN_1_1_SHA="$(sha256sum "$INCLUDE_1_1_DIR/sluice/sluice_c.h" | awk '{print $1}')"
+if [[ "$FROZEN_1_1_SHA" != "$EXPECTED_FROZEN_1_1_SHA" ]]; then
+  echo "[FAIL] Frozen 1.1 header SHA-256 mismatch: expected $EXPECTED_FROZEN_1_1_SHA, got $FROZEN_1_1_SHA" >&2
+  exit 1
+fi
+echo "Frozen 1.1 header verified: $INCLUDE_1_1_DIR/sluice/sluice_c.h (sha256=$FROZEN_1_1_SHA)"
+
+STUB_1_1_DIR="$WORK_DIR/stub_1_1"
+mkdir -p "$STUB_1_1_DIR"
+cat > "$STUB_1_1_DIR/sluice_1_1.lds" <<'EOF'
+SLUICE_1.0 {
+  global:
+    slc_abi_version;
+    slc_committer_create;
+    slc_committer_destroy;
+    slc_engine_create;
+    slc_engine_destroy;
+    slc_engine_options_init;
+    slc_gate_acquire_sync;
+    slc_gate_create;
+    slc_gate_destroy;
+    slc_gate_release;
+    slc_group_create;
+    slc_group_destroy;
+    slc_group_seal;
+    slc_group_submit;
+    slc_group_wait_sync;
+    slc_lane_create;
+    slc_lane_destroy;
+    slc_lane_ops_init;
+    slc_lane_run_sync;
+    slc_lane_run_async;
+  local:
+    *;
+};
+SLUICE_1.1 {
+  global:
+    slc_engine_get_stats;
+    slc_gate_get_stats;
+    slc_lane_get_stats;
+    slc_group_get_stats;
+    slc_committer_get_stats;
+} SLUICE_1.0;
+EOF
+cat > "$STUB_1_1_DIR/stub_1_1.c" <<'EOF'
+void slc_abi_version(void) {}
+void slc_committer_create(void) {}
+void slc_committer_destroy(void) {}
+void slc_engine_create(void) {}
+void slc_engine_destroy(void) {}
+void slc_engine_options_init(void) {}
+void slc_gate_acquire_sync(void) {}
+void slc_gate_create(void) {}
+void slc_gate_destroy(void) {}
+void slc_gate_release(void) {}
+void slc_group_create(void) {}
+void slc_group_destroy(void) {}
+void slc_group_seal(void) {}
+void slc_group_submit(void) {}
+void slc_group_wait_sync(void) {}
+void slc_lane_create(void) {}
+void slc_lane_destroy(void) {}
+void slc_lane_ops_init(void) {}
+void slc_lane_run_sync(void) {}
+void slc_lane_run_async(void) {}
+void slc_engine_get_stats(void) {}
+void slc_gate_get_stats(void) {}
+void slc_lane_get_stats(void) {}
+void slc_group_get_stats(void) {}
+void slc_committer_get_stats(void) {}
+EOF
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+  -Wl,--version-script="$STUB_1_1_DIR/sluice_1_1.lds" \
+  "$STUB_1_1_DIR/stub_1_1.c" -o "$STUB_1_1_DIR/libsluice.so.0"
+ln -sf "libsluice.so.0" "$STUB_1_1_DIR/libsluice.so"
+
+cat > "$WORK_DIR/consumer_1_1.c" <<'EOF'
+#include <sluice/sluice_c.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK11(cond) do { if (!(cond)) { fprintf(stderr, "1.1 CHECK FAILED %d: %s\n", __LINE__, #cond); abort(); } } while (0)
+
+static slc_err_t probe_sink_fn(uint32_t ordinal, void* artifact, void* sink_ctx) {
+    (void)ordinal;
+    (void)artifact;
+    (void)sink_ctx;
+    return SLC_OK;
+}
+
+static void probe_destroy_artifact(void* artifact) {
+    (void)artifact;
+}
+
+int main(void) {
+    uint32_t ver = slc_abi_version();
+    CHECK11(SLC_ABI_MAJOR(ver) == 1u && ver >= SLC_ABI_VERSION_1_1);
+
+    slc_engine_options_t opts;
+    CHECK11(slc_engine_options_init(&opts, sizeof(opts)) == SLC_OK);
+    opts.compute_threads = 1u;
+    slc_engine_t eng = NULL;
+    CHECK11(slc_engine_create(&opts, &eng) == SLC_OK);
+
+    slc_engine_stats_t es;
+    memset(&es, 0, sizeof(es));
+    es.struct_size = sizeof(es);
+    es.abi_version = SLC_ABI_VERSION_1_1;
+    CHECK11(slc_engine_get_stats(eng, &es) == SLC_OK);
+    CHECK11(es.abi_version == SLC_ABI_VERSION_1_1);
+    CHECK11(es.worker_count == 1u);
+
+    slc_gate_t gate = NULL;
+    CHECK11(slc_gate_create(eng, 512, 128, true, &gate) == SLC_OK);
+    slc_gate_stats_t gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.struct_size = sizeof(gs);
+    gs.abi_version = SLC_ABI_VERSION_1_1;
+    CHECK11(slc_gate_get_stats(gate, &gs) == SLC_OK);
+    CHECK11(gs.abi_version == SLC_ABI_VERSION_1_1 && gs.total_bytes == 512);
+
+    slc_lane_ops_t lops;
+    CHECK11(slc_lane_ops_init(&lops, sizeof(lops)) == SLC_OK);
+    slc_lane_t lane = NULL;
+    CHECK11(slc_lane_create(eng, 2, 1, &lops, &lane) == SLC_OK);
+    slc_lane_stats_t ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.struct_size = sizeof(ls);
+    ls.abi_version = SLC_ABI_VERSION_1_1;
+    CHECK11(slc_lane_get_stats(lane, &ls) == SLC_OK);
+    CHECK11(ls.abi_version == SLC_ABI_VERSION_1_1 && ls.capacity_k == 2u);
+
+    slc_group_t grp = NULL;
+    CHECK11(slc_group_create(eng, SLC_LANE_FAST, 0u, &grp) == SLC_OK);
+    slc_group_stats_t grps;
+    memset(&grps, 0, sizeof(grps));
+    grps.struct_size = sizeof(grps);
+    grps.abi_version = SLC_ABI_VERSION_1_1;
+    CHECK11(slc_group_get_stats(grp, &grps) == SLC_OK);
+    CHECK11(grps.abi_version == SLC_ABI_VERSION_1_1);
+
+    slc_committer_t comm = NULL;
+    CHECK11(slc_committer_create(eng, 4u, 2u, probe_sink_fn, probe_destroy_artifact, NULL, &comm) == SLC_OK);
+    slc_committer_stats_t cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.struct_size = sizeof(cs);
+    cs.abi_version = SLC_ABI_VERSION_1_1;
+    CHECK11(slc_committer_get_stats(comm, &cs) == SLC_OK);
+    CHECK11(cs.abi_version == SLC_ABI_VERSION_1_1 && cs.total_items == 4u);
+
+    CHECK11(slc_committer_destroy(comm) == SLC_OK);
+    CHECK11(slc_group_destroy(grp) == SLC_OK);
+    CHECK11(slc_lane_destroy(lane) == SLC_OK);
+    CHECK11(slc_gate_destroy(gate) == SLC_OK);
+    CHECK11(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    printf("frozen-v0.1.0-header 1.1 probe passed (5/5 get_stats, abi=0x%08x)\n", ver);
+    return 0;
+}
+EOF
+"$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$INCLUDE_1_1_DIR" "$WORK_DIR/consumer_1_1.c" \
+  -L"$STUB_1_1_DIR" -lsluice -o "$WORK_DIR/consumer_1_1"
+
+# Also compile the unmodified historical v0.1.0 (tag b286803) consumer_c99.c against the 1.1 stub
+ORIG_C99_COMMIT="b286803"
+ORIG_C99_PATH="tests/packaging/consumer_test/consumer_c99.c"
+EXPECTED_ORIG_C99_SHA="35736990637aacea96670e476ddad57f7ece1929f6a2879ca031bc9f3d05de25"
+git -C "$REPO_ROOT" show "${ORIG_C99_COMMIT}:${ORIG_C99_PATH}" > "$WORK_DIR/orig_v010_consumer_c99.c"
+ORIG_C99_SRC_SHA="$(sha256sum "$WORK_DIR/orig_v010_consumer_c99.c" | awk '{print $1}')"
+if [[ "$ORIG_C99_SRC_SHA" != "$EXPECTED_ORIG_C99_SHA" ]]; then
+  echo "[FAIL] Unmodified v0.1.0 consumer_c99.c SHA-256 mismatch: expected $EXPECTED_ORIG_C99_SHA, got $ORIG_C99_SRC_SHA" >&2
+  exit 1
+fi
+"$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$INCLUDE_1_1_DIR" "$WORK_DIR/orig_v010_consumer_c99.c" \
+  -L"$STUB_1_1_DIR" -lsluice -o "$WORK_DIR/orig_v010_consumer_c99"
+ORIG_C99_ELF_SHA="$(sha256sum "$WORK_DIR/orig_v010_consumer_c99" | awk '{print $1}')"
+cleanup_dir "$STUB_1_1_DIR"
+
+SYMS_1_1_OUT="$(readelf --dyn-syms -W "$WORK_DIR/consumer_1_1")"
+for sym11 in slc_engine_get_stats slc_gate_get_stats slc_lane_get_stats slc_group_get_stats slc_committer_get_stats; do
+  if ! grep -q "${sym11}@SLUICE_1\.1" <<<"$SYMS_1_1_OUT"; then
+    echo "[FAIL] consumer_1_1 missing ${sym11}@SLUICE_1.1 import" >&2
+    exit 1
+  fi
+done
+VER_1_1_OUT="$(readelf -W --version-info "$WORK_DIR/consumer_1_1")"
+if ! grep -q 'Name: SLUICE_1\.1' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] SLUICE_1.1 version requirement missing from consumer_1_1" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.2' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.2 version requirement found in consumer_1_1" >&2
+  exit 1
+fi
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1"
+echo "Frozen v0.1.0 header SLUICE_1.1 -> SLUICE_1.2 compatibility probe passed (5/5 get_stats verified, LD_BIND_NOW=1)"
+
+# Verify unmodified historical v0.1.0 consumer_c99 ELF imports @SLUICE_1.0/@SLUICE_1.1 (zero SLUICE_1.2)
+# and runs with LD_BIND_NOW=1 on SLUICE_1.2: dynamic load + symbol binding succeed; app exits non-zero at its
+# deliberate strict equality check slc_abi_version() == SLC_ABI_VERSION_1_1 (0x00010100 vs observed 0x00010200).
+ORIG_SYMS_OUT="$(readelf --dyn-syms -W "$WORK_DIR/orig_v010_consumer_c99")"
+for sym_orig in slc_engine_get_stats@SLUICE_1.1 slc_group_get_stats@SLUICE_1.1 slc_abi_version@SLUICE_1.0; do
+  if ! grep -q "$sym_orig" <<<"$ORIG_SYMS_OUT"; then
+    echo "[FAIL] orig_v010_consumer_c99 missing $sym_orig import" >&2
+    exit 1
+  fi
+done
+ORIG_VER_OUT="$(readelf -W --version-info "$WORK_DIR/orig_v010_consumer_c99")"
+if grep -q 'SLUICE_1\.2' <<<"$ORIG_VER_OUT"; then
+  echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.2" >&2
+  exit 1
+fi
+set +e
+(
+  ulimit -c 0
+  env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/orig_v010_consumer_c99"
+) > "$WORK_DIR/orig_v010.log" 2>&1
+ORIG_RC=$?
+set -e
+if [[ "$ORIG_RC" -eq 0 ]]; then
+  echo "[FAIL] Unmodified v0.1.0 consumer_c99 unexpectedly returned 0 despite == SLC_ABI_VERSION_1_1 check" >&2
+  exit 1
+fi
+if grep -qiE 'symbol lookup error|undefined symbol|version .* not found|error while loading shared libraries' "$WORK_DIR/orig_v010.log"; then
+  echo "[FAIL] Dynamic linker/symbol binding failed for unmodified v0.1.0 consumer_c99:" >&2
+  cat "$WORK_DIR/orig_v010.log" >&2
+  exit 1
+fi
+if ! grep -qF 'slc_abi_version() == SLC_ABI_VERSION_1_1' "$WORK_DIR/orig_v010.log"; then
+  echo "[FAIL] Unmodified v0.1.0 consumer_c99 failed at unexpected location (expected strict == SLC_ABI_VERSION_1_1 check):" >&2
+  cat "$WORK_DIR/orig_v010.log" >&2
+  exit 1
+fi
+echo "Historical v0.1.0 (${ORIG_C99_COMMIT}:${ORIG_C99_PATH}, src_sha256=${ORIG_C99_SRC_SHA}, elf_sha256=${ORIG_C99_ELF_SHA}): LD_BIND_NOW=1 dynamic load & symbol binding succeeded on ${TARGET_REAL} (sha256=${TARGET_SHA}); unmodified app exited non-zero (rc=${ORIG_RC}) at strict 'slc_abi_version() == SLC_ABI_VERSION_1_1' check (observed 0x00010200 != 0x00010100): $(tr '\n' ' ' < "$WORK_DIR/orig_v010.log")"
+
+# ==============================================================================
+# Part 3: Independent v0.2 C++17 legacy-names-only consumer (Astra R2-M2)
+#         Calls ONLY ResourceLane::run_sync and ResourceLane::run_async using
+#         v0.2 include/sluice/sluice.hpp; MUST bind 100% @SLUICE_1.0 with ZERO
+#         SLUICE_1.1 and ZERO SLUICE_1.2 requirements (plus negative control).
+# ==============================================================================
+verify_cxx_legacy_1_0_only() {
+  local bin="$1"
+  local syms_out ver_out bad_slc
+  syms_out="$(readelf --dyn-syms -W "$bin")"
+  if ! grep -q 'slc_lane_run_sync@SLUICE_1\.0' <<<"$syms_out"; then
+    echo "[FAIL] $bin missing slc_lane_run_sync@SLUICE_1.0" >&2
+    return 1
+  fi
+  if ! grep -q 'slc_lane_run_async@SLUICE_1\.0' <<<"$syms_out"; then
+    echo "[FAIL] $bin missing slc_lane_run_async@SLUICE_1.0" >&2
+    return 1
+  fi
+  bad_slc="$(printf '%s\n' "$syms_out" | awk '
+    NR > 3 && NF >= 8 && $7 == "UND" {
+      sym = $8
+      if (sym ~ /^slc_/ && sym !~ /^slc_[a-z0-9_]+@SLUICE_1\.0$/) {
+        print sym
+      }
+    }
+  ')"
+  if [[ -n "$bad_slc" ]]; then
+    echo "[FAIL] $bin has non-SLUICE_1.0 UND slc_* symbol(s): $bad_slc" >&2
+    return 1
+  fi
+  ver_out="$(readelf -W --version-info "$bin")"
+  if ! grep -q 'Name: SLUICE_1\.0' <<<"$ver_out"; then
+    echo "[FAIL] $bin missing SLUICE_1.0 version requirement" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.1' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.1!" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.2' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.2!" >&2
+    return 1
+  fi
+  return 0
+}
+
+CXX_BIN="${CXX:-c++}"
+cat > "$WORK_DIR/consumer_cxx_legacy_names.cc" <<'EOF'
+#include <sluice/sluice.hpp>
+#include <cstdio>
+#include <cstdlib>
+
+static slc_err_t leaf_fn(uint32_t, void*, void* ctx) noexcept {
+    *static_cast<int*>(ctx) += 1;
+    return SLC_OK;
+}
+static void done_fn(void*, slc_err_t, slc_err_t) noexcept {}
+
+int main() {
+    sluice::EngineOptions opts;
+    opts.compute_threads(1);
+    sluice::Engine eng;
+    if (sluice::Engine::create(opts, eng) != SLC_OK) std::abort();
+    sluice::ResourceLane lane;
+    if (sluice::ResourceLane::create(eng, 2, 1, nullptr, lane) != SLC_OK) std::abort();
+    int ran = 0;
+    slc_err_t lrc = SLC_ERR_INTERNAL;
+    if (lane.run_sync(nullptr, 0, SLC_LANE_FAST, &leaf_fn, &ran, &lrc) != SLC_OK || ran != 1) std::abort();
+    slc_op_storage_t st{};
+    slc_op_t op = nullptr;
+    if (lane.run_async(nullptr, 1, SLC_LANE_FAST, &st, &leaf_fn, &ran, &done_fn, nullptr, &lrc, &op) != SLC_OK || ran != 2) std::abort();
+    if (lane.close() != SLC_OK) std::abort();
+    if (eng.close(5000) != SLC_OK) std::abort();
+    std::printf("consumer_cxx_legacy_names passed\n");
+    return 0;
+}
+EOF
+"$CXX_BIN" -std=c++17 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$REPO_ROOT/include" "$WORK_DIR/consumer_cxx_legacy_names.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$WORK_DIR/consumer_cxx_legacy_names"
+
+verify_cxx_legacy_1_0_only "$WORK_DIR/consumer_cxx_legacy_names"
+env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_cxx_legacy_names"
+
+# Negative control for Part 3: importing a single @SLUICE_1.1 symbol MUST be rejected
+cat > "$WORK_DIR/consumer_cxx_neg_1_1.cc" <<'EOF'
+#include <sluice/sluice.hpp>
+#include <cstdlib>
+#include <cstring>
+
+static slc_err_t leaf_fn(uint32_t, void*, void*) noexcept { return SLC_OK; }
+static void done_fn(void*, slc_err_t, slc_err_t) noexcept {}
+
+int main() {
+    sluice::EngineOptions opts;
+    opts.compute_threads(1);
+    sluice::Engine eng;
+    if (sluice::Engine::create(opts, eng) != SLC_OK) std::abort();
+    sluice::ResourceLane lane;
+    if (sluice::ResourceLane::create(eng, 2, 1, nullptr, lane) != SLC_OK) std::abort();
+    slc_err_t lrc = SLC_ERR_INTERNAL;
+    (void)lane.run_sync(nullptr, 0, SLC_LANE_FAST, &leaf_fn, nullptr, &lrc);
+    slc_op_storage_t st{};
+    slc_op_t op = nullptr;
+    (void)lane.run_async(nullptr, 1, SLC_LANE_FAST, &st, &leaf_fn, nullptr, &done_fn, nullptr, &lrc, &op);
+    slc_lane_stats_t ls{};
+    ls.struct_size = sizeof(ls);
+    ls.abi_version = SLC_STATS_ABI_VERSION;
+    (void)slc_lane_get_stats(lane.native_handle(), &ls);
+    (void)lane.close();
+    (void)eng.close(5000);
+    return 0;
+}
+EOF
+"$CXX_BIN" -std=c++17 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$REPO_ROOT/include" "$WORK_DIR/consumer_cxx_neg_1_1.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$WORK_DIR/consumer_cxx_neg_1_1"
+if verify_cxx_legacy_1_0_only "$WORK_DIR/consumer_cxx_neg_1_1" > "$WORK_DIR/neg_1_1.log" 2>&1; then
+  echo "[FAIL] Part 3 negative control (importing @SLUICE_1.1) unexpectedly passed!" >&2
+  exit 1
+fi
+if ! grep -q 'slc_lane_get_stats@SLUICE_1\.1' "$WORK_DIR/neg_1_1.log"; then
+  echo "[FAIL] Part 3 negative control failed for unexpected reason:" >&2
+  cat "$WORK_DIR/neg_1_1.log" >&2
+  exit 1
+fi
+echo "v0.2 C++17 legacy-names-only consumer verified: 100% @SLUICE_1.0 only (ZERO SLUICE_1.1/1.2, negative control caught @SLUICE_1.1)"

@@ -50,3 +50,10 @@ SLUICE_1.1 {
     slc_group_get_stats;
     slc_lane_get_stats;
 } SLUICE_1.0;
+
+SLUICE_1.2 {
+  global:
+    slc_gate_shrink_lease;
+    slc_lane_run_async_prio;
+    slc_lane_run_sync_prio;
+} SLUICE_1.1;

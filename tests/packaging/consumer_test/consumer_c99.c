@@ -24,7 +24,8 @@ static void c99_work(uint32_t slot_id, void* slot_ws, void* task_ctx) {
 }
 
 int main(void) {
-    CONS_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_1);
+    uint32_t abi_ver = slc_abi_version();
+    CONS_CHECK(SLC_ABI_MAJOR(abi_ver) == 1u && abi_ver >= SLC_ABI_VERSION_1_2);
 
     slc_engine_options_t opts;
     CONS_CHECK(slc_engine_options_init(&opts, sizeof(opts)) == SLC_OK);
@@ -52,16 +53,18 @@ int main(void) {
     slc_engine_stats_t es;
     memset(&es, 0, sizeof(es));
     es.struct_size = sizeof(es);
-    es.abi_version = SLC_ABI_VERSION_1_1;
+    es.abi_version = SLC_STATS_ABI_VERSION;
     CONS_CHECK(slc_engine_get_stats(eng, &es) == SLC_OK);
+    CONS_CHECK(es.abi_version == SLC_STATS_ABI_VERSION);
     CONS_CHECK(es.worker_count == 2);
     CONS_CHECK(es.completed_tasks >= 1);
 
     slc_group_stats_t grs;
     memset(&grs, 0, sizeof(grs));
     grs.struct_size = sizeof(grs);
-    grs.abi_version = SLC_ABI_VERSION_1_1;
+    grs.abi_version = SLC_STATS_ABI_VERSION;
     CONS_CHECK(slc_group_get_stats(grp, &grs) == SLC_OK);
+    CONS_CHECK(grs.abi_version == SLC_STATS_ABI_VERSION);
     CONS_CHECK(grs.state == 2);
     CONS_CHECK(grs.completed_tasks == 1);
 

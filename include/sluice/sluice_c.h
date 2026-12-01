@@ -25,9 +25,12 @@ extern "C" {
 #  endif
 #endif
 
-#define SLC_ABI_VERSION_1   0x00010000u
-#define SLC_ABI_VERSION_1_1 0x00010100u
-#define SLC_ABI_MAJOR(ver)  (((uint32_t)(ver)) >> 16)
+#define SLC_ABI_VERSION_1     0x00010000u
+#define SLC_ABI_VERSION_1_1   0x00010100u
+#define SLC_ABI_VERSION_1_2   0x00010200u
+#define SLC_STATS_ABI_VERSION SLC_ABI_VERSION_1_1 /* Stats struct layout version; bumped only on layout change */
+#define SLC_ABI_MAJOR(ver)    (((uint32_t)(ver)) >> 16)
+#define SLC_LANE_PRIO_DEFAULT UINT64_C(0x7FFFFFFFFFFFFFFF) /* UINT64_MAX / 2 */
 
 #define SLC_GROUP_STATE_OPEN    ((uint32_t)0u)
 #define SLC_GROUP_STATE_SEALED  ((uint32_t)1u)
@@ -211,6 +214,23 @@ SLC_API slc_err_t slc_gate_acquire_async(slc_gate_t gate, slc_group_t grp_or_nul
                                          slc_op_storage_t* storage, slc_gate_complete_fn_t cb, void* cb_ctx,
                                          slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op);
 SLC_API slc_err_t slc_gate_release(slc_gate_t gate, slc_lease_token_t lease);
+/*
+ * Shrink an active ByteGate lease in place (SLUICE_1.2):
+ * - Upper bound: new_bytes is compared against the lease's current accounted byte count
+ *   (eff_bytes = min(est_bytes, total_bytes) when clamp_oversized is true), NOT the raw
+ *   requested est_bytes. Passing new_bytes > current accounted bytes (expansion), new_bytes < 0,
+ *   or an invalid/stale/foreign lease token returns SLC_ERR_INVALID_ARG with zero state change.
+ * - Idempotency: new_bytes == current accounted bytes (including 0 -> 0) returns SLC_OK without
+ *   draining queued waiters.
+ * - Zero-byte shrink: new_bytes == 0 keeps the lease slot active (active_leases stays held and
+ *   slc_gate_destroy returns SLC_ERR_BUSY) until slc_gate_release() is called. For SLC_LANE_SLOW
+ *   leases, shrinking to 0 zeroes this lease's byte contribution to used_bytes/used_slow_bytes
+ *   (Slow isolation is a byte-quota constraint, not a concurrency-count constraint).
+ * - Synchronous wakeup & re-entrancy: woken waiters' slc_gate_complete_fn_t callbacks execute
+ *   synchronously on the calling thread after releasing the gate mutex. Callers MUST NOT hold
+ *   user locks required by gate_cb. Re-entrant shrink/release/cancel inside gate_cb is lock-safe.
+ */
+SLC_API slc_err_t slc_gate_shrink_lease(slc_gate_t gate, slc_lease_token_t lease, int64_t new_bytes);
 SLC_API slc_err_t slc_gate_destroy(slc_gate_t gate);
 
 /* ResourceLane(0..K-1): Enforces leaf-only critical section via callback closure */
@@ -245,6 +265,24 @@ SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, u
                                      slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
                                      slc_lane_done_fn_t done_cb, void* done_ctx,
                                      slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op);
+/*
+ * Priority-ordered ResourceLane execution (SLUICE_1.2):
+ * - priority_key ordering: smaller numeric value = higher priority (min-key first). The entire
+ *   uint64_t range [0, UINT64_MAX] is valid. Equal keys are dequeued strictly in FIFO enqueue order.
+ * - Legacy slc_lane_run_sync() and slc_lane_run_async() use SLC_LANE_PRIO_DEFAULT.
+ * - Priority governs queued permit grants only (never preempts an in-flight leaf_fn) and is
+ *   bounded by intra-class anti-starvation (at most 8 consecutive higher-priority grants while
+ *   an older same-class waiter remains continuously queued before serving the FIFO head).
+ */
+SLC_API slc_err_t slc_lane_run_sync_prio(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                         slc_lane_class_t cls, uint64_t priority_key,
+                                         slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                         slc_err_t* out_leaf_rc);
+SLC_API slc_err_t slc_lane_run_async_prio(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                          slc_lane_class_t cls, uint64_t priority_key,
+                                          slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                          void* leaf_ctx, slc_lane_done_fn_t done_cb, void* done_ctx,
+                                          slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op);
 SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane);
 
 /*
@@ -294,9 +332,12 @@ SLC_API slc_err_t slc_group_destroy(slc_group_t grp);
  * - When out_stats is non-NULL, it MUST point to at least 4 readable bytes for struct_size
  *   (and when struct_size >= 8, readable abi_version at offset [4, 8)). Callers SHOULD
  *   zero-initialize the struct and set struct_size = sizeof(*out_stats) and abi_version =
- *   SLC_ABI_VERSION_1_1 (any major-1 version is accepted; SLC_ABI_MAJOR(ver) == 1).
- * - abi_version is an in/out field (library writes back SLC_ABI_VERSION_1_1 into the returned
- *   prefix), while struct_size is preserved unchanged and bytes beyond struct_size are untouched.
+ *   SLC_STATS_ABI_VERSION (any major-1 version including 1.0, 1.1, and 1.2 is accepted:
+ *   SLC_ABI_MAJOR(ver) == 1).
+ * - abi_version is an in/out layout version field: the library writes back SLC_STATS_ABI_VERSION
+ *   (SLC_ABI_VERSION_1_1, unchanged in 1.2) into the returned prefix, while struct_size is
+ *   preserved unchanged and bytes beyond struct_size are untouched. Callers MUST NOT assert
+ *   stats.abi_version == slc_abi_version().
  * - All slc_*_get_stats() functions are lock-free and allocation-free (safe to call from
  *   worker/sink/leaf callbacks or concurrent observer threads) and return best-effort
  *   point-in-time instantaneous snapshots (NOT cross-field linearization primitives; callers

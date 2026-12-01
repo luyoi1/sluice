@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.1.0 LANGUAGES C CXX)
+project(sluice VERSION 0.2.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
@@ -47,6 +47,43 @@ if(SLUICE_BUILD_SHARED)
         endif()
         set_target_properties(sluice PROPERTIES
             LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
+        )
+    elseif(APPLE)
+        set(SLUICE_WHITELIST_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/exports_whitelist.txt")
+        set(SLUICE_MACOS_EXP "${CMAKE_CURRENT_BINARY_DIR}/sluice_macos.exp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SLUICE_WHITELIST_FILE}")
+        file(STRINGS "${SLUICE_WHITELIST_FILE}" SLUICE_WL_LINES)
+        set(SLUICE_EXP_CONTENT "")
+        foreach(_line IN LISTS SLUICE_WL_LINES)
+            string(STRIP "${_line}" _trimmed)
+            if(NOT _trimmed STREQUAL "")
+                string(REGEX REPLACE "[ \t]+.*$" "" _sym "${_trimmed}")
+                string(APPEND SLUICE_EXP_CONTENT "_${_sym}\n")
+            endif()
+        endforeach()
+        file(WRITE "${SLUICE_MACOS_EXP}" "${SLUICE_EXP_CONTENT}")
+
+        target_link_options(sluice PRIVATE
+            "-Wl,-exported_symbols_list,${SLUICE_MACOS_EXP}"
+            "-Wl,-undefined,error"
+        )
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_link_options(sluice PRIVATE
+                "-Wl,-U,_sluice_test_monotonic_now_ms"
+                "-Wl,-U,_sluice_test_should_fail_thread_start"
+                "-Wl,-U,_sluice_test_on_quiesce_wait_enter"
+                "-Wl,-U,_sluice_test_on_gate_release_drained"
+                "-Wl,-U,_sluice_test_on_drain_before_op_check"
+                "-Wl,-U,_sluice_test_on_drain_op_granted"
+                "-Wl,-U,_sluice_test_on_group_cancel_pass1_step"
+                "-Wl,-U,_sluice_test_on_group_cancel_watermark_published"
+            )
+        endif()
+        set_target_properties(sluice PROPERTIES
+            MACHO_COMPATIBILITY_VERSION 1.0.0
+            MACHO_CURRENT_VERSION 1.2.0
+            INSTALL_NAME_DIR "@rpath"
+            LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
     endif()
 else()
@@ -200,6 +237,26 @@ if(SLUICE_BUILD_TESTS)
     )
     target_compile_options(test_week3_chaos PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME test_week3_chaos COMMAND test_week3_chaos)
+
+    add_executable(test_v02_features
+        tests/test_v02_features.cc
+        tests/test_v02_alloc_interpose.cc
+        src/core/platform_thread.cc
+    )
+    target_link_libraries(test_v02_features PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v02_features PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v02_features PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v02_features PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_v02_features PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_v02_features COMMAND test_v02_features)
+    set_tests_properties(test_v02_features PROPERTIES TIMEOUT 60)
 
     if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
         add_test(

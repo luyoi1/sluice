@@ -8,9 +8,14 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" __attribute__((weak)) void sluice_test_on_drain_before_op_check(
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_before_op_check(
     void* grp, uint32_t ordinal);
-extern "C" __attribute__((weak)) void sluice_test_on_drain_op_granted(
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_op_granted(
     void* grp, uint32_t ordinal);
 #endif
 
@@ -223,25 +228,25 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
     const uint64_t drain_gen = cancel_table_.begin_drain_locked();
     for (;;) {
         slc_err_t cancel_reason = SLC_OK;
-        if (!fast_q_.empty()) {
+        if (OpState* fast_cand = fast_q_.peek_next()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
             if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(fast_q_.head->group, fast_q_.head->ordinal);
+                sluice_test_on_drain_before_op_check(fast_cand->group, fast_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_q_.head, &cancel_reason)) {
-                cancel_queued_op_locked(fast_q_.head, cancel_reason, batch_head, batch_tail);
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason)) {
+                cancel_queued_op_locked(fast_cand, cancel_reason, batch_head, batch_tail);
                 continue;
             }
         }
-        if (!slow_q_.empty()) {
+        if (OpState* slow_cand = slow_q_.peek_next()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
             if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(slow_q_.head->group, slow_q_.head->ordinal);
+                sluice_test_on_drain_before_op_check(slow_cand->group, slow_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_q_.head, &cancel_reason)) {
-                cancel_queued_op_locked(slow_q_.head, cancel_reason, batch_head, batch_tail);
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason)) {
+                cancel_queued_op_locked(slow_cand, cancel_reason, batch_head, batch_tail);
                 continue;
             }
         }
@@ -251,8 +256,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
 
         if (!slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips) {
             if (!slow_throttled && can_grant_slow_locked()) {
-                OpState* op = slow_q_.pop_front();
-                stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
+                OpState* op = slow_q_.pop_next();
+                stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
                 grant_queued_op_locked(op, batch_head, batch_tail);
                 fast_skip_count_ = 0;
                 if (!fast_q_.empty()) {
@@ -268,8 +273,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
         }
 
         if (!fast_q_.empty() && can_grant_fast_locked()) {
-            OpState* op = fast_q_.pop_front();
-            stat_queued_fast_.store(fast_q_.count, std::memory_order_relaxed);
+            OpState* op = fast_q_.pop_next();
+            stat_queued_fast_.store(fast_q_.count(), std::memory_order_relaxed);
             grant_queued_op_locked(op, batch_head, batch_tail);
             slow_skip_count_ = 0;
             if (!slow_q_.empty()) {
@@ -283,8 +288,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
         }
 
         if (!slow_q_.empty() && !slow_throttled && can_grant_slow_locked()) {
-            OpState* op = slow_q_.pop_front();
-            stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
+            OpState* op = slow_q_.pop_next();
+            stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
             grant_queued_op_locked(op, batch_head, batch_tail);
             fast_skip_count_ = 0;
             if (!fast_q_.empty()) {
@@ -304,13 +309,13 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                                OpState*& batch_tail) noexcept {
     if (op->lane_cls == SLC_LANE_FAST) {
         fast_q_.remove(op);
-        stat_queued_fast_.store(fast_q_.count, std::memory_order_relaxed);
+        stat_queued_fast_.store(fast_q_.count(), std::memory_order_relaxed);
         if (fast_q_.empty()) {
             slow_skip_count_ = 0;
         }
     } else {
         slow_q_.remove(op);
-        stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
+        stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
         if (slow_q_.empty()) {
             fast_skip_count_ = 0;
         }
@@ -357,16 +362,18 @@ void ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept 
 }
 
 slc_err_t ResourceLaneCore::run_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                                      slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
-                                      void* leaf_ctx, slc_lane_done_fn_t done_cb, void* done_ctx,
+                                      uint64_t priority_key, slc_op_storage_t* storage,
+                                      slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                      slc_lane_done_fn_t done_cb, void* done_ctx,
                                       slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept {
-    return run_async_impl(grp, ordinal, cls, storage, leaf_fn, leaf_ctx,
+    return run_async_impl(grp, ordinal, cls, priority_key, storage, leaf_fn, leaf_ctx,
                           done_cb, done_ctx, false, out_leaf_rc_if_ok, out_op);
 }
 
 slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                                           slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
-                                           void* leaf_ctx, slc_lane_done_fn_t done_cb, void* done_ctx,
+                                           uint64_t priority_key, slc_op_storage_t* storage,
+                                           slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                           slc_lane_done_fn_t done_cb, void* done_ctx,
                                            bool sync_handoff, slc_err_t* out_leaf_rc_if_ok,
                                            slc_op_t* out_op) noexcept {
     if (out_leaf_rc_if_ok != nullptr) {
@@ -488,12 +495,13 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
         grp->link_pending_op_locked(op);
     }
 
+    const uint64_t seq = next_enq_seq_++;
     if (cls == SLC_LANE_FAST) {
-        fast_q_.push_back(op);
-        stat_queued_fast_.store(fast_q_.count, std::memory_order_relaxed);
+        fast_q_.push(op, priority_key, seq);
+        stat_queued_fast_.store(fast_q_.count(), std::memory_order_relaxed);
     } else {
-        slow_q_.push_back(op);
-        stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
+        slow_q_.push(op, priority_key, seq);
+        stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
     }
     ++queued_ops_;
     pending_ops_.fetch_add(1, std::memory_order_acq_rel);
@@ -507,8 +515,8 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
 }
 
 slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                                     slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
-                                     slc_err_t* out_leaf_rc) noexcept {
+                                     uint64_t priority_key, slc_lane_leaf_fn_t leaf_fn,
+                                     void* leaf_ctx, slc_err_t* out_leaf_rc) noexcept {
     if (out_leaf_rc != nullptr) {
         *out_leaf_rc = SLC_OK;
     }
@@ -521,7 +529,7 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
     slc_err_t fast_leaf_rc = SLC_OK;
     slc_op_t op = nullptr;
 
-    slc_err_t rc = run_async_impl(grp, ordinal, cls, &storage, leaf_fn, leaf_ctx,
+    slc_err_t rc = run_async_impl(grp, ordinal, cls, priority_key, &storage, leaf_fn, leaf_ctx,
                                   &sync_lane_done_cb, &waiter, true, &fast_leaf_rc, &op);
     if (rc == SLC_OK) {
         if (out_leaf_rc != nullptr) {
@@ -598,10 +606,10 @@ void ResourceLaneCore::on_engine_closing(OpState*& batch_head, OpState*& batch_t
     LockGuard lk(mu_);
     closing_ = true;
     while (!fast_q_.empty()) {
-        cancel_queued_op_locked(fast_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
+        cancel_queued_op_locked(fast_q_.head_fifo(), SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
     }
     while (!slow_q_.empty()) {
-        cancel_queued_op_locked(slow_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
+        cancel_queued_op_locked(slow_q_.head_fifo(), SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
     }
 }
 

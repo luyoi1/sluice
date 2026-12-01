@@ -8,8 +8,13 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" __attribute__((weak)) void sluice_test_on_group_cancel_pass1_step(void);
-extern "C" __attribute__((weak)) void sluice_test_on_group_cancel_watermark_published(
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_pass1_step(void);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_watermark_published(
     void* grp, uint64_t watermark);
 #endif
 

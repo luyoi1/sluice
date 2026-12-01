@@ -22,6 +22,7 @@ slc_gate_create @@SLUICE_1.0
 slc_gate_destroy @@SLUICE_1.0
 slc_gate_get_stats @@SLUICE_1.1
 slc_gate_release @@SLUICE_1.0
+slc_gate_shrink_lease @@SLUICE_1.2
 slc_group_create @@SLUICE_1.0
 slc_group_destroy @@SLUICE_1.0
 slc_group_get_stats @@SLUICE_1.1
@@ -36,7 +37,9 @@ slc_lane_destroy @@SLUICE_1.0
 slc_lane_get_stats @@SLUICE_1.1
 slc_lane_ops_init @@SLUICE_1.0
 slc_lane_run_async @@SLUICE_1.0
+slc_lane_run_async_prio @@SLUICE_1.2
 slc_lane_run_sync @@SLUICE_1.0
+slc_lane_run_sync_prio @@SLUICE_1.2
 slc_op_cancel @@SLUICE_1.0
 slc_slot_borrow @@SLUICE_1.0
 slc_slot_unborrow @@SLUICE_1.0

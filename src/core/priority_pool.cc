@@ -14,8 +14,13 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" __attribute__((weak)) int sluice_test_should_fail_thread_start(uint32_t slot_id);
-extern "C" __attribute__((weak)) void sluice_test_on_quiesce_wait_enter(void);
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK int sluice_test_should_fail_thread_start(uint32_t slot_id);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_quiesce_wait_enter(void);
 #endif
 
 namespace sluice {

@@ -4,7 +4,7 @@
 
 ## Key Capabilities
 
-- **Cgroup-aware fixed-stack worker pool & cross-platform runtime**: Auto-detects concurrency on Linux via `min(sched_getaffinity, cgroup cpu.max ancestor chain)` and runs workers with configurable large stacks (default 8 MiB, page-aligned with >=64 KiB guard pages) and fork generation protection. Supports both Linux (`x86_64` / `aarch64`) and macOS Apple Silicon (`arm64` Darwin via `CLOCK_UPTIME_RAW` + chunked `pthread_cond_timedwait_relative_np` waits and `@rpath/libsluice.0.dylib`).
+- **Cgroup-aware fixed-stack worker pool & cross-platform runtime**: Auto-detects concurrency on Linux via `min(sched_getaffinity, cgroup cpu.max ancestor chain)`, on macOS via `sysconf`, and on Windows via `GetProcessGroupAffinity` / `GetProcessAffinityMask` / `GetActiveProcessorCount` + Job Object CPU rate control (`QueryInformationJobObject`), running workers with configurable large stacks (default 8 MiB, page-aligned) and POSIX fork generation protection. Supports Linux (`x86_64` / `aarch64`), macOS Apple Silicon (`arm64` Darwin via `CLOCK_UPTIME_RAW` + chunked `pthread_cond_timedwait_relative_np` waits and `@rpath/libsluice.0.dylib`), and native Windows (`x64` MSVC & MinGW-w64 via `SRWLOCK` + `CONDITION_VARIABLE`, `QueryPerformanceCounter`, `_beginthreadex`, `thread_local`, and MSVC `sluice.dll` / MinGW `libsluice.dll` with exact 46-symbol `cmake/sluice.def`).
 - **Intrusive priority & fast/slow scheduling**: `P0_Egress > P1_Compute > P2_Ingress` with Fast/Slow weighted deficit scheduling and epoch aging.
 - **ByteGate admission control & two-stage lease shrinking**: Unified Fast/Slow memory-budget gating with dedicated `fast_reserve_bytes`, slow-saturation fast-reserve isolation, symmetric anti-starvation skip limits, generational one-shot lease tokens, and **`SLUICE_1.2` two-stage in-place lease shrinking (`slc_gate_shrink_lease` / `LeaseGuard::shrink`)** to release excess reserved memory early without dropping concurrency ownership.
 - **ResourceLane(0..K-1) bounded concurrency & zero-alloc priority queue**: Enforces bounded leaf-only critical sections with reserved fast permits (`fast_reserve_k`), zero-hijack `slc_lane_run_sync` permit handoff, lock-step cancellation, and **`SLUICE_1.2` zero-allocation intrusive Red-Black Tree + FIFO dual-view numeric priority queue** (`slc_lane_run_sync_prio` / `slc_lane_run_async_prio`, full `uint64_t priority_key`, deterministic FIFO tie-breaking, and `kMaxIntraClassSkips=8` bounded intra-class anti-starvation).
@@ -41,6 +41,17 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
+
+To build and verify on Windows (x64 MSVC):
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+  -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON -DSLUICE_BUILD_BENCHMARKS=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --no-tests=error --output-on-failure
+```
+
+Under MSVC, the Windows shared build produces `sluice.dll` and import library `sluice.lib` (under MinGW-w64, CMake's defaults are `libsluice.dll` and `libsluice.dll.a`), exporting strictly the 46 C99 `slc_*` symbols defined in `cmake/sluice.def` (zero C++ or test-hook exports), suitable for both link-time import and runtime `LoadLibraryW` + `GetProcAddress` loading. For static linking on Windows (`-DSLUICE_BUILD_SHARED=OFF`), CMake propagates `SLC_STATIC=1` / `SLUICE_STATIC=1` automatically via `Sluice::sluice`.
 
 To install and consume via CMake `find_package(Sluice CONFIG REQUIRED)` (verified for both Shared and Static builds by `tests/scripts/test_install_package.sh`):
 

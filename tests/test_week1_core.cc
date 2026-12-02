@@ -10,13 +10,25 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
-#include <vector>
+#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 #  define SLC_TEST_HAS_ASAN 1
@@ -72,12 +84,18 @@ constexpr uint64_t kScratchTag = 0x534C435F50414431ULL;
 } // namespace
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-extern "C" int sluice_test_should_fail_thread_start(uint32_t slot_id) {
+#if defined(_WIN32)
+#define SLUICE_TEST_HOOK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define SLUICE_TEST_HOOK_EXPORT extern "C"
+#endif
+
+SLUICE_TEST_HOOK_EXPORT int sluice_test_should_fail_thread_start(uint32_t slot_id) {
     const int fail_slot = g_inject_fail_thread_slot.load(std::memory_order_acquire);
     return (fail_slot >= 0 && static_cast<int>(slot_id) == fail_slot) ? 1 : 0;
 }
 
-extern "C" uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
+SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
     if (!g_mock_clock.active.load(std::memory_order_acquire)) {
         return real_now_ms;
     }
@@ -311,7 +329,7 @@ struct SlotTracker {
     std::atomic<int> enter_count{0};
     std::atomic<int> leave_count{0};
     std::vector<uint32_t> destroy_order;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::mutex mu;
     int fail_on_slot = -1;
 };
 
@@ -330,9 +348,10 @@ slc_err_t ws_init(uint32_t slot_id, void* user_ctx, void** out_ws) {
 
 void ws_destroy(uint32_t slot_id, void* user_ctx, void* ws) {
     auto* tr = static_cast<SlotTracker*>(user_ctx);
-    ::pthread_mutex_lock(&tr->mu);
-    tr->destroy_order.push_back(slot_id);
-    ::pthread_mutex_unlock(&tr->mu);
+    {
+        std::lock_guard<std::mutex> lk(tr->mu);
+        tr->destroy_order.push_back(slot_id);
+    }
     delete static_cast<ScratchPad*>(ws);
 }
 
@@ -574,7 +593,7 @@ void test_worker_slot_borrow_and_rollback() {
 }
 
 void test_priority_and_aging() {
-    pthread_mutex_t ord_mu = PTHREAD_MUTEX_INITIALIZER;
+    std::mutex ord_mu;
 
     /* 1. Bounded service-count aging: ratio=2, aging_threshold_seq=6 */
     {
@@ -595,9 +614,8 @@ void test_priority_and_aging() {
 
         std::vector<int> order;
         auto record = [&](int id) {
-            ::pthread_mutex_lock(&ord_mu);
+            std::lock_guard<std::mutex> lk(ord_mu);
             order.push_back(id);
-            ::pthread_mutex_unlock(&ord_mu);
         };
 
         sluice::TaskGroup work_grp;
@@ -636,9 +654,8 @@ void test_priority_and_aging() {
 
             std::vector<int> fs_order;
             auto rec_fs = [&](int id) {
-                ::pthread_mutex_lock(&ord_mu);
+                std::lock_guard<std::mutex> lk(ord_mu);
                 fs_order.push_back(id);
-                ::pthread_mutex_unlock(&ord_mu);
             };
 
             sluice::TaskGroup fast_grp;
@@ -698,9 +715,8 @@ void test_priority_and_aging() {
         };
         std::vector<ExecEntry> exec_log;
         auto rec = [&](int tag, uint32_t ord) {
-            ::pthread_mutex_lock(&ord_mu);
+            std::lock_guard<std::mutex> lk(ord_mu);
             exec_log.push_back(ExecEntry{tag, ord});
-            ::pthread_mutex_unlock(&ord_mu);
         };
 
         sluice::TaskGroup bg_grp;
@@ -986,6 +1002,16 @@ void test_soft_deadline_and_quiesce_race() {
      *     - Unfixed double-read wait_sync would read D-1 then D in iteration 1 -> skips wait_until_ms ->
      *       blocks in wait(mu_) with NO timeout recorded -> watchdog releases task0 and test FAILS. */
     {
+#if defined(_WIN32)
+        LARGE_INTEGER freq{};
+        LARGE_INTEGER counter{};
+        ::QueryPerformanceFrequency(&freq);
+        ::QueryPerformanceCounter(&counter);
+        const uint64_t f = (freq.QuadPart > 0) ? static_cast<uint64_t>(freq.QuadPart) : UINT64_C(1);
+        const uint64_t qpc = (counter.QuadPart > 0) ? static_cast<uint64_t>(counter.QuadPart) : 0u;
+        const uint64_t real_now =
+            (qpc / f) * UINT64_C(1000) + ((qpc % f) * UINT64_C(1000)) / f;
+#else
         struct timespec ts{};
 #if defined(__APPLE__)
         ::clock_gettime(CLOCK_UPTIME_RAW, &ts);
@@ -994,6 +1020,7 @@ void test_soft_deadline_and_quiesce_race() {
 #endif
         const uint64_t real_now = static_cast<uint64_t>(ts.tv_sec) * 1000u +
                                   static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+#endif
         const uint64_t deadline = real_now + 50u;
 
         g_mock_clock.calls.store(0, std::memory_order_release);
@@ -1072,13 +1099,24 @@ void test_soft_deadline_and_quiesce_race() {
     std::printf("  [ok] test_soft_deadline_and_quiesce_race\n");
 }
 
+#if !defined(_WIN32)
 void write_text(const std::filesystem::path& p, const std::string& content) {
     std::filesystem::create_directories(p.parent_path());
     std::ofstream ofs(p);
     ofs << content;
 }
+#endif
 
 void test_cgroup_mock_topology() {
+#if defined(_WIN32)
+    auto r_default = sluice::core::detect_concurrency(nullptr, nullptr, 0);
+    SLC_CHECK(r_default.affinity_cpus >= 1u);
+    SLC_CHECK(r_default.effective_cpus >= 1u);
+    auto r_override = sluice::core::detect_concurrency(nullptr, nullptr, 4);
+    SLC_CHECK(r_override.affinity_cpus == 4u);
+    SLC_CHECK(r_override.effective_cpus >= 1u && r_override.effective_cpus <= 4u);
+    std::printf("  [ok] win32 default & explicit override topology smoke\n");
+#else
     namespace fs = std::filesystem;
     char tmpl[] = "/tmp/sluice_cg_test_XXXXXX";
     char* tmp_dir = ::mkdtemp(tmpl);
@@ -1144,9 +1182,14 @@ void test_cgroup_mock_topology() {
     std::error_code ec;
     fs::remove_all(root, ec);
     std::printf("  [ok] test_cgroup_mock_topology\n");
+#endif
 }
 
 void test_fork_generation_guard() {
+#if defined(_WIN32)
+    std::printf("  [skip] test_fork_generation_guard (no POSIX fork on Win32)\n");
+    return;
+#else
 #if defined(SLC_TEST_HAS_TSAN)
     constexpr bool skip_live_fork = true;
 #else
@@ -1346,6 +1389,7 @@ void test_fork_generation_guard() {
     }
 
     std::printf("  [ok] test_fork_generation_guard\n");
+#endif
 }
 
 void test_concurrent_stress_chaos() {

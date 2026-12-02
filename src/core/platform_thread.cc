@@ -3,24 +3,33 @@
 #endif
 
 #include "core/platform_thread.h"
+#include "core/test_hooks.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstring>
+
+#if defined(_WIN32)
+#include <atomic>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
 #include <sched.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms);
+SLUICE_DECLARE_TEST_HOOK(uint64_t, sluice_test_monotonic_now_ms, (uint64_t real_now_ms))
 #endif
 
 namespace sluice {
@@ -29,11 +38,21 @@ namespace core {
 namespace {
 
 constexpr size_t kDefaultStackBytes = 8u * 1024u * 1024u;
+#if defined(_WIN32)
+constexpr size_t kMinStackBytes = 64u * 1024u;
+#else
 constexpr size_t kMinGuardBytes = 64u * 1024u;
+#endif
 
 size_t query_page_size() noexcept {
+#if defined(_WIN32)
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    return (si.dwPageSize > 0u) ? static_cast<size_t>(si.dwPageSize) : 4096u;
+#else
     long ps = ::sysconf(_SC_PAGESIZE);
     return (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+#endif
 }
 
 size_t align_up(size_t val, size_t align) noexcept {
@@ -44,7 +63,210 @@ size_t align_up(size_t val, size_t align) noexcept {
     return rem == 0 ? val : (val + (align - rem));
 }
 
+#if defined(_WIN32)
+uint64_t query_qpc_frequency() noexcept {
+    static std::atomic<uint64_t> s_freq{0u};
+    uint64_t f = s_freq.load(std::memory_order_relaxed);
+    if (f == 0u) {
+        LARGE_INTEGER li{};
+        ::QueryPerformanceFrequency(&li);
+        f = (li.QuadPart > 0) ? static_cast<uint64_t>(li.QuadPart) : UINT64_C(1);
+        s_freq.store(f, std::memory_order_relaxed);
+    }
+    return f;
+}
+#endif
+
 } // namespace
+
+#if defined(_WIN32)
+
+static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK size mismatch");
+static_assert(alignof(SRWLOCK) == alignof(void*), "SRWLOCK alignment mismatch");
+static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE size mismatch");
+static_assert(alignof(CONDITION_VARIABLE) == alignof(void*), "CONDITION_VARIABLE alignment mismatch");
+
+PlatformThreadId platform_current_thread_id() noexcept {
+    return static_cast<PlatformThreadId>(::GetCurrentThreadId());
+}
+
+bool platform_thread_id_equal(PlatformThreadId a, PlatformThreadId b) noexcept {
+    return a == b;
+}
+
+void platform_yield() noexcept {
+    (void)::SwitchToThread();
+}
+
+Mutex::Mutex() noexcept {
+    ::InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&mu_));
+}
+
+Mutex::~Mutex() noexcept = default;
+
+void Mutex::lock() noexcept {
+    ::AcquireSRWLockExclusive(reinterpret_cast<SRWLOCK*>(&mu_));
+}
+
+void Mutex::unlock() noexcept {
+    ::ReleaseSRWLockExclusive(reinterpret_cast<SRWLOCK*>(&mu_));
+}
+
+CondVar::CondVar() noexcept {
+    ::InitializeConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&cv_));
+}
+
+CondVar::~CondVar() noexcept = default;
+
+void CondVar::notify_one() noexcept {
+    ::WakeConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&cv_));
+}
+
+void CondVar::notify_all() noexcept {
+    ::WakeAllConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&cv_));
+}
+
+void CondVar::wait(Mutex& m) noexcept {
+    (void)::SleepConditionVariableSRW(
+        reinterpret_cast<CONDITION_VARIABLE*>(&cv_),
+        reinterpret_cast<SRWLOCK*>(m.native_handle()),
+        INFINITE,
+        0);
+}
+
+bool CondVar::wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
+                                 uint64_t max_rel_ms, uint32_t* out_chunks) noexcept {
+    const uint64_t effective_max_rel = (max_rel_ms == 0u) ? 1u : max_rel_ms;
+    const uint64_t raw_now = raw_monotonic_now_ms();
+    if (abs_monotonic_ms <= raw_now) {
+        if (out_chunks != nullptr) {
+            *out_chunks = 0u;
+        }
+        return false;
+    }
+    const uint64_t diff = abs_monotonic_ms - raw_now;
+    uint64_t chunk = (diff < effective_max_rel) ? diff : effective_max_rel;
+    /* Cap single wait below 0x7FFFFFFF ms so DWORD never overflows or aliases INFINITE. */
+    constexpr uint64_t kMaxWin32ChunkMs = UINT64_C(0x7FFFFFFF);
+    if (chunk > kMaxWin32ChunkMs) {
+        chunk = kMaxWin32ChunkMs;
+    }
+    if (out_chunks != nullptr) {
+        *out_chunks = 1u;
+    }
+    const BOOL ok = ::SleepConditionVariableSRW(
+        reinterpret_cast<CONDITION_VARIABLE*>(&cv_),
+        reinterpret_cast<SRWLOCK*>(m.native_handle()),
+        static_cast<DWORD>(chunk),
+        0);
+    if (ok != 0 || ::GetLastError() != ERROR_TIMEOUT) {
+        return true;
+    }
+    return raw_monotonic_now_ms() < abs_monotonic_ms;
+}
+
+uint64_t raw_monotonic_now_ms() noexcept {
+    const uint64_t freq = query_qpc_frequency();
+    LARGE_INTEGER counter{};
+    ::QueryPerformanceCounter(&counter);
+    const uint64_t qpc = (counter.QuadPart > 0) ? static_cast<uint64_t>(counter.QuadPart) : 0u;
+    return (qpc / freq) * UINT64_C(1000) + ((qpc % freq) * UINT64_C(1000)) / freq;
+}
+
+uint64_t raw_monotonic_now_ns() noexcept {
+    const uint64_t freq = query_qpc_frequency();
+    LARGE_INTEGER counter{};
+    ::QueryPerformanceCounter(&counter);
+    const uint64_t qpc = (counter.QuadPart > 0) ? static_cast<uint64_t>(counter.QuadPart) : 0u;
+    return (qpc / freq) * UINT64_C(1000000000) + ((qpc % freq) * UINT64_C(1000000000)) / freq;
+}
+
+unsigned __stdcall PlatformThread::win32_trampoline(void* raw) {
+    auto* self = static_cast<PlatformThread*>(raw);
+    if (self->cpu_pin_id_ >= 0 &&
+        self->cpu_pin_id_ < static_cast<int32_t>(sizeof(DWORD_PTR) * 8u)) {
+        const DWORD_PTR mask = static_cast<DWORD_PTR>(1) << self->cpu_pin_id_;
+        (void)::SetThreadAffinityMask(::GetCurrentThread(), mask);
+    }
+    self->entry_(self->arg_);
+    return 0u;
+}
+
+slc_err_t PlatformThread::start(void (*entry)(void*) noexcept, void* arg,
+                                const ThreadConfig& cfg) noexcept {
+    if (entry == nullptr || started_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    entry_ = entry;
+    arg_ = arg;
+    cpu_pin_id_ = cfg.cpu_pin_id;
+    std::memset(name_, 0, sizeof(name_));
+    if (cfg.name != nullptr) {
+        std::strncpy(name_, cfg.name, sizeof(name_) - 1);
+        name_[sizeof(name_) - 1] = '\0';
+    }
+
+    const size_t page = query_page_size();
+    const size_t raw_stack = (cfg.stack_bytes == 0u) ? kDefaultStackBytes : cfg.stack_bytes;
+    if (raw_stack > SIZE_MAX - page) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    const size_t stack_bytes = align_up(std::max(raw_stack, kMinStackBytes), page);
+    if (stack_bytes > static_cast<size_t>(UINT_MAX)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    /*
+     * On Windows, STACK_SIZE_PARAM_IS_A_RESERVATION reserves total stack address space while
+     * the OS commits pages on demand and maintains its default guard page; cfg.guard_bytes
+     * does not create a custom guard-size mapping on Win32.
+     */
+    unsigned win_tid = 0u;
+    const uintptr_t h = ::_beginthreadex(
+        nullptr,
+        static_cast<unsigned>(stack_bytes),
+        &PlatformThread::win32_trampoline,
+        this,
+        STACK_SIZE_PARAM_IS_A_RESERVATION,
+        &win_tid);
+    if (h == 0u) {
+        return SLC_ERR_THREAD_CREATE;
+    }
+
+    handle_ = reinterpret_cast<void*>(h);
+    started_ = true;
+    joined_ = false;
+    return SLC_OK;
+}
+
+bool PlatformThread::join() noexcept {
+    if (!started_ || joined_) {
+        return true;
+    }
+    const DWORD rc = ::WaitForSingleObject(static_cast<HANDLE>(handle_), INFINITE);
+    if (rc == WAIT_OBJECT_0) {
+        (void)::CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+        joined_ = true;
+        return true;
+    }
+    return false;
+}
+
+#else /* !defined(_WIN32) */
+
+PlatformThreadId platform_current_thread_id() noexcept {
+    return ::pthread_self();
+}
+
+bool platform_thread_id_equal(PlatformThreadId a, PlatformThreadId b) noexcept {
+    return ::pthread_equal(a, b) != 0;
+}
+
+void platform_yield() noexcept {
+    (void)::sched_yield();
+}
 
 Mutex::Mutex() noexcept {
     (void)::pthread_mutex_init(&mu_, nullptr);
@@ -140,11 +362,6 @@ bool CondVar::wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
     return raw_monotonic_now_ms() < abs_monotonic_ms;
 }
 
-bool CondVar::wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept {
-    constexpr uint64_t kMaxRelMs = UINT64_C(86400000); /* 24h chunk cap */
-    return wait_until_ms_impl(m, abs_monotonic_ms, kMaxRelMs, nullptr);
-}
-
 uint64_t raw_monotonic_now_ms() noexcept {
     struct timespec ts{};
 #if defined(__APPLE__)
@@ -156,14 +373,15 @@ uint64_t raw_monotonic_now_ms() noexcept {
            static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
 }
 
-uint64_t monotonic_now_ms() noexcept {
-    const uint64_t real_now = raw_monotonic_now_ms();
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_monotonic_now_ms != nullptr) {
-        return sluice_test_monotonic_now_ms(real_now);
-    }
+uint64_t raw_monotonic_now_ns() noexcept {
+    struct timespec ts{};
+#if defined(__APPLE__)
+    (void)::clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
+    (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
 #endif
-    return real_now;
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) +
+           static_cast<uint64_t>(ts.tv_nsec);
 }
 
 void* PlatformThread::trampoline(void* raw) noexcept {
@@ -269,6 +487,27 @@ bool PlatformThread::join() noexcept {
     const int rc = ::pthread_join(tid_, nullptr);
     joined_ = (rc == 0);
     return rc == 0;
+}
+
+#endif /* defined(_WIN32) */
+
+bool CondVar::wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept {
+    constexpr uint64_t kMaxRelMs = UINT64_C(86400000); /* 24h chunk cap */
+    return wait_until_ms_impl(m, abs_monotonic_ms, kMaxRelMs, nullptr);
+}
+
+uint64_t monotonic_now_ms() noexcept {
+    const uint64_t real_now = raw_monotonic_now_ms();
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ms); fn != nullptr) {
+        return fn(real_now);
+    }
+#endif
+    return real_now;
+}
+
+uint64_t monotonic_now_ns() noexcept {
+    return raw_monotonic_now_ns();
 }
 
 } // namespace core

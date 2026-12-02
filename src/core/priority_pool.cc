@@ -9,18 +9,15 @@
 #include "core/resource_lane.h"
 
 #include <algorithm>
+#include "core/test_hooks.h"
+
 #include <cstdio>
 #include <cstring>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK int sluice_test_should_fail_thread_start(uint32_t slot_id);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_quiesce_wait_enter(void);
+SLUICE_DECLARE_TEST_HOOK(int, sluice_test_should_fail_thread_start, (uint32_t slot_id))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_quiesce_wait_enter, (void))
 #endif
 
 namespace sluice {
@@ -159,8 +156,8 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
     slc_err_t start_err = SLC_OK;
     for (uint32_t i = 0; i < n_threads; ++i) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (sluice_test_should_fail_thread_start != nullptr &&
-            sluice_test_should_fail_thread_start(i) != 0) {
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_should_fail_thread_start);
+            fn != nullptr && fn(i) != 0) {
             start_err = SLC_ERR_THREAD_CREATE;
             break;
         }
@@ -216,7 +213,8 @@ bool EngineCore::is_closing() const noexcept {
 }
 
 bool EngineCore::in_worker_thread() const noexcept {
-    return g_tls_slot.engine == static_cast<const void*>(this);
+    const TlsSlotState* tls = try_current_tls_slot();
+    return tls != nullptr && tls->engine == static_cast<const void*>(this);
 }
 
 bool EngineCore::register_group(GroupCore* g) noexcept {
@@ -342,8 +340,9 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
                     return SLC_ERR_BUSY;
                 }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-                if (sluice_test_on_quiesce_wait_enter != nullptr) {
-                    sluice_test_on_quiesce_wait_enter();
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_quiesce_wait_enter);
+                    fn != nullptr) {
+                    fn();
                 }
 #endif
                 (void)quiesce_cv_.wait_until_ms(mu_, deadline);
@@ -514,20 +513,24 @@ slc_err_t EngineCore::slot_borrow(uint64_t expected_type_tag,
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    if (!in_worker_thread() || g_tls_slot.slot_id >= num_threads_) {
+    const TlsSlotState* tls = try_current_tls_slot();
+    if (tls == nullptr || tls->engine != static_cast<const void*>(this) ||
+        tls->slot_id >= num_threads_) {
         return SLC_ERR_INVALID_ARG;
     }
-    return slots_[g_tls_slot.slot_id].borrow(expected_type_tag, out_slot_id, out_ws);
+    return slots_[tls->slot_id].borrow(expected_type_tag, out_slot_id, out_ws);
 }
 
 slc_err_t EngineCore::slot_unborrow() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    if (!in_worker_thread() || g_tls_slot.slot_id >= num_threads_) {
+    const TlsSlotState* tls = try_current_tls_slot();
+    if (tls == nullptr || tls->engine != static_cast<const void*>(this) ||
+        tls->slot_id >= num_threads_) {
         return SLC_ERR_INVALID_ARG;
     }
-    return slots_[g_tls_slot.slot_id].unborrow();
+    return slots_[tls->slot_id].unborrow();
 }
 
 TaskNode* EngineCore::pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
@@ -603,10 +606,11 @@ void EngineCore::worker_entry(void* raw) noexcept {
 }
 
 void EngineCore::worker_loop(uint32_t slot_id) noexcept {
-    g_tls_slot.engine = static_cast<void*>(this);
-    g_tls_slot.slot_id = slot_id;
-    g_tls_slot.borrowed = 0u;
-    g_tls_slot.pass_raw_ws = 0u;
+    TlsSlotState& tls = current_tls_slot();
+    tls.engine = static_cast<void*>(this);
+    tls.slot_id = slot_id;
+    tls.borrowed = 0u;
+    tls.pass_raw_ws = 0u;
 
     for (;;) {
         TaskNode* node = nullptr;
@@ -638,7 +642,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         const bool should_run = (grp == nullptr) || grp->try_begin_task(node->ordinal);
 
         if (should_run) {
-            g_tls_slot.pass_raw_ws = pass_raw ? 1u : 0u;
+            tls.pass_raw_ws = pass_raw ? 1u : 0u;
             if (!slots_[slot_id].on_task_enter(pass_raw, create_fork_gen_) || is_fork_poisoned()) {
                 break;
             }
@@ -649,13 +653,13 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                  * touching inherited mutexes, queues, or shared Engine/Group state. */
                 break;
             }
-            if (g_tls_slot.borrowed != 0) {
+            if (tls.borrowed != 0) {
                 (void)slots_[slot_id].unborrow();
             }
             if (!slots_[slot_id].on_task_leave(create_fork_gen_) || is_fork_poisoned()) {
                 break;
             }
-            g_tls_slot.pass_raw_ws = 0u;
+            tls.pass_raw_ws = 0u;
         }
 
         if (node->destroy_ctx != nullptr) {
@@ -700,10 +704,10 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         }
     }
 
-    g_tls_slot.engine = nullptr;
-    g_tls_slot.slot_id = 0u;
-    g_tls_slot.borrowed = 0u;
-    g_tls_slot.pass_raw_ws = 0u;
+    tls.engine = nullptr;
+    tls.slot_id = 0u;
+    tls.borrowed = 0u;
+    tls.pass_raw_ws = 0u;
 }
 
 uint32_t EngineCore::next_gate_salt() noexcept {

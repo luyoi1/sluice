@@ -66,7 +66,7 @@ private:
     bool     closing_ = false;
     bool     done_ = false;
     bool     drain_cb_active_ = false;
-    pthread_t drain_tid_{};
+    PlatformThreadId drain_tid_{};
     uint32_t buffered_items_ = 0;
     uint32_t waiters_ = 0;
 

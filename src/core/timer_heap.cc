@@ -135,7 +135,7 @@ void TimerHeap::cancel(uint64_t timer_id) noexcept {
         }
     }
     const bool on_timer_thread =
-        has_timer_tid_ && (::pthread_equal(::pthread_self(), timer_tid_) != 0);
+        has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
         while (firing_id_ == timer_id) {
             cancel_cv_.wait(mu_);
@@ -148,7 +148,7 @@ void TimerHeap::cancel_all() noexcept {
     size_ = 0;
     wake_cv_.notify_all();
     const bool on_timer_thread =
-        has_timer_tid_ && (::pthread_equal(::pthread_self(), timer_tid_) != 0);
+        has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
         while (firing_id_ != 0u) {
             cancel_cv_.wait(mu_);
@@ -176,7 +176,7 @@ void TimerHeap::thread_entry(void* raw) noexcept {
 
 void TimerHeap::run_loop() noexcept {
     LockGuard lk(mu_);
-    timer_tid_ = ::pthread_self();
+    timer_tid_ = platform_current_thread_id();
     has_timer_tid_ = true;
     for (;;) {
         if (stop_) {

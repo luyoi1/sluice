@@ -2,20 +2,14 @@
 
 #include "core/group_core.h"
 #include "core/priority_pool.h"
+#include "core/test_hooks.h"
 
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_gate_release_drained(void);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_before_op_check(
-    void* grp, uint32_t ordinal);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_op_granted(
-    void* grp, uint32_t ordinal);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_release_drained, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_before_op_check, (void* grp, uint32_t ordinal))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_op_granted, (void* grp, uint32_t ordinal))
 #endif
 
 namespace sluice {
@@ -226,8 +220,8 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
     op->result_code = SLC_OK;
     append_batch_node(batch_head, batch_tail, op);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_drain_op_granted != nullptr) {
-        sluice_test_on_drain_op_granted(op->group, op->ordinal);
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_op_granted); fn != nullptr) {
+        fn(op->group, op->ordinal);
     }
 #endif
 }
@@ -241,8 +235,8 @@ void ByteGateCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail)
         slc_err_t cancel_reason = SLC_OK;
         if (!fast_q_.empty()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(fast_q_.head->group, fast_q_.head->ordinal);
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_before_op_check); fn != nullptr) {
+                fn(fast_q_.head->group, fast_q_.head->ordinal);
             }
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_q_.head, &cancel_reason)) {
@@ -252,8 +246,8 @@ void ByteGateCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail)
         }
         if (!slow_q_.empty()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(slow_q_.head->group, slow_q_.head->ordinal);
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_before_op_check); fn != nullptr) {
+                fn(slow_q_.head->group, slow_q_.head->ordinal);
             }
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_q_.head, &cancel_reason)) {
@@ -574,8 +568,8 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         drain_fifo_locked(batch_head, batch_tail);
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_gate_release_drained != nullptr) {
-        sluice_test_on_gate_release_drained();
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_gate_release_drained); fn != nullptr) {
+        fn();
     }
 #endif
 

@@ -1,5 +1,23 @@
 #include "core/fork_guard.h"
 
+#if defined(_WIN32)
+
+namespace sluice {
+namespace core {
+
+void fork_guard_ensure_registered() noexcept {
+    /* No POSIX fork() on Windows. */
+}
+
+uint64_t fork_guard_generation() noexcept {
+    return 1u;
+}
+
+} // namespace core
+} // namespace sluice
+
+#else
+
 #include "core/worker_slot.h"
 
 #include <atomic>
@@ -34,3 +52,5 @@ uint64_t fork_guard_generation() noexcept {
 
 } // namespace core
 } // namespace sluice
+
+#endif

@@ -9,10 +9,10 @@
 extern "C" {
 #endif
 
-#if defined(SLC_STATIC)
+#if defined(SLC_STATIC) || defined(SLUICE_STATIC)
 #  define SLC_API
 #elif defined(_WIN32) || defined(__CYGWIN__)
-#  ifdef SLC_BUILDING_DLL
+#  if defined(SLC_BUILDING_DLL) || defined(SLUICE_BUILDING_DLL)
 #    define SLC_API __declspec(dllexport)
 #  else
 #    define SLC_API __declspec(dllimport)

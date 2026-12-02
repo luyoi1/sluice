@@ -4,18 +4,14 @@
 #include "core/priority_pool.h"
 #include "core/resource_lane.h"
 
+#include "core/test_hooks.h"
+
 #include <algorithm>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_pass1_step(void);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_watermark_published(
-    void* grp, uint64_t watermark);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_pass1_step, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_watermark_published, (void* grp, uint64_t watermark))
 #endif
 
 namespace sluice {
@@ -99,8 +95,11 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
         }
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (updated && sluice_test_on_group_cancel_watermark_published != nullptr) {
-        sluice_test_on_group_cancel_watermark_published(this, new_ord);
+    if (updated) {
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_watermark_published);
+            fn != nullptr) {
+            fn(this, new_ord);
+        }
     }
 #else
     (void)updated;
@@ -219,8 +218,11 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
                         cur, reason, batch_head, batch_tail);
             }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (cur->grp_drain_check && sluice_test_on_group_cancel_pass1_step != nullptr) {
-                sluice_test_on_group_cancel_pass1_step();
+            if (cur->grp_drain_check) {
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_pass1_step);
+                    fn != nullptr) {
+                    fn();
+                }
             }
 #endif
         }

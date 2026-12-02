@@ -10,7 +10,11 @@ option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
 option(SLUICE_ENABLE_ASSERTS "Keep runtime assert() enabled (-UNDEBUG) in optimized/sanitizer builds" OFF)
 
 if(SLUICE_ENABLE_ASSERTS OR CMAKE_CXX_FLAGS MATCHES "fsanitize=address" OR CMAKE_C_FLAGS MATCHES "fsanitize=address")
-    add_compile_options(-UNDEBUG)
+    if(MSVC)
+        add_compile_options(/UNDEBUG)
+    else()
+        add_compile_options(-UNDEBUG)
+    endif()
 endif()
 
 find_package(Threads REQUIRED)
@@ -32,7 +36,7 @@ set(SLUICE_CORE_SOURCES
 
 if(SLUICE_BUILD_SHARED)
     add_library(sluice SHARED ${SLUICE_CORE_SOURCES})
-    target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1)
+    target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1 SLUICE_BUILDING_DLL=1)
     set_target_properties(sluice PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION 0
@@ -85,10 +89,15 @@ if(SLUICE_BUILD_SHARED)
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
+    elseif(WIN32)
+        target_sources(sluice PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.def")
+        set_target_properties(sluice PROPERTIES
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.def"
+        )
     endif()
 else()
     add_library(sluice STATIC ${SLUICE_CORE_SOURCES})
-    target_compile_definitions(sluice PUBLIC SLC_STATIC=1)
+    target_compile_definitions(sluice PUBLIC SLC_STATIC=1 SLUICE_STATIC=1)
 endif()
 
 add_library(Sluice::sluice ALIAS sluice)
@@ -112,10 +121,36 @@ set_target_properties(sluice PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_compile_options(sluice PRIVATE
-    -Wall -Wextra -Wpedantic -Werror
-    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti -fno-exceptions>
-)
+if(MSVC)
+    target_compile_options(sluice PRIVATE
+        /W4 /wd4324
+        $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->
+        $<$<COMPILE_LANGUAGE:CXX>:/GR->
+    )
+    target_compile_definitions(sluice PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        $<$<COMPILE_LANGUAGE:CXX>:_HAS_EXCEPTIONS=0>
+    )
+    set(SLUICE_TEST_COMPILE_OPTIONS
+        /W4 /wd4324
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        /D_CRT_SECURE_NO_WARNINGS
+    )
+else()
+    target_compile_options(sluice PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti -fno-exceptions>
+    )
+    if(WIN32)
+        target_compile_definitions(sluice PRIVATE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+        )
+    endif()
+    set(SLUICE_TEST_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(SLUICE_ENABLE_TEST_HOOKS)
     target_compile_definitions(sluice PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
 endif()
@@ -170,7 +205,7 @@ if(SLUICE_BUILD_TESTS)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    target_compile_options(test_c_abi_compat PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_c_abi_compat PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_c_abi_compat COMMAND test_c_abi_compat)
 
     # L1 header isolation under C++17 and C++20 without Asio include path
@@ -181,7 +216,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(test_header_isolation_cxx17 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_header_isolation_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_header_isolation_cxx17 COMMAND test_header_isolation_cxx17)
 
     add_executable(test_header_isolation_cxx20 tests/test_header_isolation.cc)
@@ -191,7 +226,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(test_header_isolation_cxx20 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_header_isolation_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_header_isolation_cxx20 COMMAND test_header_isolation_cxx20)
 
     # Week 1 core tests (also compiles cgroup_topology.cc directly to test internal parser without exporting it)
@@ -207,7 +242,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_EXTENSIONS OFF
         ENABLE_EXPORTS ON
     )
-    target_compile_options(test_week1_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_week1_core PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     if(SLUICE_ENABLE_TEST_HOOKS)
         target_compile_definitions(test_week1_core PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
     endif()
@@ -221,7 +256,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_EXTENSIONS OFF
         ENABLE_EXPORTS ON
     )
-    target_compile_options(test_week2_primitives PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_week2_primitives PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     if(SLUICE_ENABLE_TEST_HOOKS)
         target_compile_definitions(test_week2_primitives PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
     endif()
@@ -235,7 +270,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(test_week3_chaos PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_week3_chaos PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_week3_chaos COMMAND test_week3_chaos)
 
     add_executable(test_v02_features
@@ -251,7 +286,7 @@ if(SLUICE_BUILD_TESTS)
         CXX_EXTENSIONS OFF
         ENABLE_EXPORTS ON
     )
-    target_compile_options(test_v02_features PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(test_v02_features PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     if(SLUICE_ENABLE_TEST_HOOKS)
         target_compile_definitions(test_v02_features PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
     endif()
@@ -276,7 +311,7 @@ if(SLUICE_BUILD_TESTS)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_compile_options(test_asio_executor_smoke PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(test_asio_executor_smoke PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
         add_test(NAME test_asio_executor_smoke COMMAND test_asio_executor_smoke)
 
         add_executable(test_asio_l2_contract tests/test_asio_l2_contract.cc)
@@ -287,7 +322,12 @@ if(SLUICE_BUILD_TESTS)
             CXX_EXTENSIONS OFF
             ENABLE_EXPORTS ON
         )
-        target_compile_options(test_asio_l2_contract PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(test_asio_l2_contract PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        if(WIN32 AND SLUICE_BUILD_SHARED)
+            # Defines 7 local slc_* C API stubs while linking sluice for slc_engine_*;
+            # suppress dllimport on Windows shared builds so MSVC /WX accepts local definitions.
+            target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+        endif()
         if(SLUICE_ENABLE_TEST_HOOKS)
             target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
         endif()
@@ -301,7 +341,10 @@ if(SLUICE_BUILD_TESTS)
             CXX_EXTENSIONS OFF
             ENABLE_EXPORTS ON
         )
-        target_compile_options(test_asio_l2_contract_cxx17 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(test_asio_l2_contract_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        if(WIN32 AND SLUICE_BUILD_SHARED)
+            target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+        endif()
         if(SLUICE_ENABLE_TEST_HOOKS)
             target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
         endif()
@@ -314,7 +357,7 @@ if(SLUICE_BUILD_TESTS)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_compile_options(test_asio_real_l0 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(test_asio_real_l0 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
         add_test(NAME test_asio_real_l0 COMMAND test_asio_real_l0)
 
         add_executable(test_asio_chaos tests/test_asio_chaos.cc)
@@ -324,7 +367,7 @@ if(SLUICE_BUILD_TESTS)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_compile_options(test_asio_chaos PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(test_asio_chaos PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
         add_test(NAME test_asio_chaos COMMAND test_asio_chaos)
     endif()
 endif()
@@ -339,7 +382,7 @@ if(SLUICE_BUILD_EXAMPLES)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    target_compile_options(example_c99_gate_lane_committer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(example_c99_gate_lane_committer PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME example_c99_gate_lane_committer COMMAND example_c99_gate_lane_committer)
 
     add_executable(example_cpp_raii_pipeline examples/cpp_raii_pipeline.cc)
@@ -349,7 +392,7 @@ if(SLUICE_BUILD_EXAMPLES)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(example_cpp_raii_pipeline PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(example_cpp_raii_pipeline PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME example_cpp_raii_pipeline COMMAND example_cpp_raii_pipeline)
 
     if(SLUICE_BUILD_ASIO_TESTS)
@@ -363,7 +406,7 @@ if(SLUICE_BUILD_EXAMPLES)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_compile_options(example_asio_coro_pipeline PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(example_asio_coro_pipeline PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
         add_test(NAME example_asio_coro_pipeline COMMAND example_asio_coro_pipeline)
     endif()
 endif()
@@ -376,7 +419,7 @@ if(SLUICE_BUILD_BENCHMARKS)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(synthetic_doc_bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(synthetic_doc_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     if(SLUICE_BUILD_TESTS)
         add_test(
             NAME synthetic_doc_bench_smoke

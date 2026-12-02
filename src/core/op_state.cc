@@ -2,9 +2,8 @@
 
 #include "core/byte_gate.h"
 #include "core/group_core.h"
+#include "core/platform_thread.h"
 #include "core/resource_lane.h"
-
-#include <sched.h>
 
 namespace sluice {
 namespace core {
@@ -17,7 +16,7 @@ inline void retire_op_to_done(OpState* op) noexcept {
         expected, OpState::kPhaseDone,
         std::memory_order_acq_rel, std::memory_order_acquire)) {
         if ((expected & ~OpState::kPhaseMask) != 0u) {
-            (void)::sched_yield();
+            platform_yield();
         }
         expected = OpState::kPhaseCompleting;
     }

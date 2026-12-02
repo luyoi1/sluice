@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Audit `dumpbin /EXPORTS` output for Windows sluice.dll against exports_whitelist.txt.
+
+Verifies:
+  - Header reports `number of functions == number of names == len(whitelist)`.
+  - Every non-empty line in the export table is a strict 4-column named export row.
+  - Any `[NONAME]` / ordinal-only export or unrecognized table line fails non-zero.
+  - No duplicate ordinals, no duplicate names, and no `sluice_test_*` leaks.
+  - Exact set equality against `cmake/exports_whitelist.txt`.
+
+Never relies on Python `assert` (safe under `python -O`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import sys
+from typing import List, Optional, Tuple
+
+
+class AuditError(RuntimeError):
+    """Raised when dumpbin export audit fails."""
+
+
+_RE_NUM_FUNCS = re.compile(r"^\s*(\d+)\s+number of functions\s*$")
+_RE_NUM_NAMES = re.compile(r"^\s*(\d+)\s+number of names\s*$")
+_RE_TABLE_HEADER = re.compile(r"^\s*ordinal\s+hint\s+RVA\s+name\s*$")
+_RE_SUMMARY = re.compile(r"^\s*Summary\s*$")
+_RE_EXPORT_ROW = re.compile(
+    r"^\s*(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+(\S+)(?:\s+.*)?$"
+)
+
+
+def load_whitelist(path: pathlib.Path) -> List[str]:
+    if not path.is_file():
+        raise AuditError(f"whitelist not found: {path}")
+    names: List[str] = []
+    seen = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        sym = stripped.split()[0]
+        if sym in seen:
+            raise AuditError(f"duplicate symbol in whitelist: {sym}")
+        seen.add(sym)
+        names.append(sym)
+    if not names:
+        raise AuditError(f"whitelist is empty: {path}")
+    return sorted(names)
+
+
+def audit_dumpbin_text(text: str, whitelist: List[str]) -> Tuple[int, List[str]]:
+    num_functions: Optional[int] = None
+    num_names: Optional[int] = None
+    saw_header = False
+    in_table = False
+
+    ordinals = set()
+    actual_names: List[str] = []
+    seen_names = set()
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not in_table:
+            m_fn = _RE_NUM_FUNCS.match(line)
+            if m_fn:
+                num_functions = int(m_fn.group(1))
+                continue
+            m_nm = _RE_NUM_NAMES.match(line)
+            if m_nm:
+                num_names = int(m_nm.group(1))
+                continue
+            if _RE_TABLE_HEADER.match(line):
+                saw_header = True
+                in_table = True
+                continue
+            continue
+
+        if _RE_SUMMARY.match(line):
+            in_table = False
+            break
+
+        if not line.strip():
+            continue
+
+        if "[NONAME]" in line:
+            raise AuditError(
+                f"line {lineno}: ordinal-only [NONAME] export detected: {line.strip()}"
+            )
+
+        m_row = _RE_EXPORT_ROW.match(line)
+        if not m_row:
+            raise AuditError(
+                f"line {lineno}: unrecognized export table line: {line.strip()}"
+            )
+
+        ordinal = int(m_row.group(1))
+        sym_name = m_row.group(4)
+
+        if ordinal in ordinals:
+            raise AuditError(f"line {lineno}: duplicate ordinal {ordinal}")
+        ordinals.add(ordinal)
+
+        if sym_name in seen_names:
+            raise AuditError(f"line {lineno}: duplicate exported symbol {sym_name}")
+        seen_names.add(sym_name)
+
+        if sym_name.startswith("sluice_test_"):
+            raise AuditError(f"line {lineno}: forbidden test hook exported: {sym_name}")
+
+        actual_names.append(sym_name)
+
+    if not saw_header:
+        raise AuditError("missing 'ordinal hint RVA name' export table header")
+
+    expected_count = len(whitelist)
+    if num_functions is None or num_names is None:
+        raise AuditError(
+            f"missing header counts (number of functions={num_functions}, number of names={num_names})"
+        )
+
+    if num_functions != expected_count or num_names != expected_count:
+        raise AuditError(
+            f"header count mismatch: number of functions={num_functions}, "
+            f"number of names={num_names}, expected={expected_count}"
+        )
+
+    if len(ordinals) != num_functions or len(actual_names) != num_names:
+        raise AuditError(
+            f"parsed row count mismatch: ordinals={len(ordinals)}, "
+            f"names={len(actual_names)}, header=({num_functions}, {num_names})"
+        )
+
+    actual_sorted = sorted(actual_names)
+    if actual_sorted != whitelist:
+        extra = sorted(set(actual_sorted) - set(whitelist))
+        missing = sorted(set(whitelist) - set(actual_sorted))
+        raise AuditError(f"export set mismatch: extra={extra}, missing={missing}")
+
+    return len(actual_sorted), actual_sorted
+
+
+def _build_synthetic_dumpbin(
+    names: List[str],
+    num_functions: Optional[int] = None,
+    num_names: Optional[int] = None,
+    extra_rows: Optional[List[str]] = None,
+) -> str:
+    nf = len(names) if num_functions is None else num_functions
+    nn = len(names) if num_names is None else num_names
+    lines = [
+        "Microsoft (R) COFF/PE Dumper Version 14.40.33811.0",
+        "Dump of file sluice.dll",
+        "File Type: DLL",
+        "  Section contains the following exports for sluice.dll",
+        f"          {nf} number of functions",
+        f"          {nn} number of names",
+        "",
+        "    ordinal hint RVA      name",
+        "",
+    ]
+    for idx, sym in enumerate(names):
+        lines.append(f"        {idx + 1:3d}   {idx:2X} {0x00001000 + idx * 16:08X} {sym}")
+    if extra_rows:
+        lines.extend(extra_rows)
+    lines.extend(["", "  Summary", "", "        1000 .text"])
+    return "\n".join(lines) + "\n"
+
+
+def run_self_test(whitelist_path: pathlib.Path) -> int:
+    whitelist = load_whitelist(whitelist_path)
+
+    # Case 1: valid 46-symbol table must pass.
+    valid_text = _build_synthetic_dumpbin(whitelist)
+    count, _ = audit_dumpbin_text(valid_text, whitelist)
+    if count != len(whitelist):
+        print(f"[FAIL] self-test case 1: expected {len(whitelist)}, got {count}", file=sys.stderr)
+        return 1
+
+    # Case 2: 47th ordinal-only [NONAME] row must fail.
+    noname_text = _build_synthetic_dumpbin(
+        whitelist,
+        num_functions=len(whitelist) + 1,
+        num_names=len(whitelist),
+        extra_rows=[f"        {len(whitelist) + 1:3d}      00001000 [NONAME]"],
+    )
+    try:
+        audit_dumpbin_text(noname_text, whitelist)
+        print("[FAIL] self-test case 2: [NONAME] ordinal-only export was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 3: extra named test hook export must fail.
+    hook_text = _build_synthetic_dumpbin(
+        whitelist + ["sluice_test_monotonic_now_ms"],
+        num_functions=len(whitelist) + 1,
+        num_names=len(whitelist) + 1,
+    )
+    try:
+        audit_dumpbin_text(hook_text, whitelist)
+        print("[FAIL] self-test case 3: sluice_test_* export was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 4: unrecognized 2-column row inside export table must fail.
+    malformed_text = _build_synthetic_dumpbin(
+        whitelist,
+        num_functions=len(whitelist) + 1,
+        num_names=len(whitelist),
+        extra_rows=[f"        {len(whitelist) + 1:3d}      00001000"],
+    )
+    try:
+        audit_dumpbin_text(malformed_text, whitelist)
+        print("[FAIL] self-test case 4: unrecognized export row was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 5: missing symbol must fail.
+    missing_text = _build_synthetic_dumpbin(whitelist[:-1])
+    try:
+        audit_dumpbin_text(missing_text, whitelist)
+        print("[FAIL] self-test case 5: missing symbol was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 6: corrupted 4th-column token ("43 2A 00001000 slc_op_cancel=typo") must fail.
+    if "slc_op_cancel" in whitelist:
+        typo_lines = valid_text.splitlines()
+        replaced = False
+        for i, line in enumerate(typo_lines):
+            if line.strip().endswith(" slc_op_cancel"):
+                typo_lines[i] = "         43   2A 00001000 slc_op_cancel=typo"
+                replaced = True
+                break
+        if not replaced:
+            print("[FAIL] self-test case 6: failed to construct slc_op_cancel=typo row", file=sys.stderr)
+            return 1
+        typo_text = "\n".join(typo_lines) + "\n"
+        expected_bad_token = "slc_op_cancel=typo"
+    else:
+        typo_text = _build_synthetic_dumpbin([f"{whitelist[0]}=typo"] + whitelist[1:])
+        expected_bad_token = f"{whitelist[0]}=typo"
+    try:
+        audit_dumpbin_text(typo_text, whitelist)
+        print("[FAIL] self-test case 6: '=typo' symbol suffix was not rejected", file=sys.stderr)
+        return 1
+    except AuditError as exc:
+        if expected_bad_token not in str(exc):
+            print(
+                f"[FAIL] self-test case 6: unexpected failure reason: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(f"[PASS] audit_win32_exports self-test (6/6 cases, whitelist={len(whitelist)} symbols)")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Audit dumpbin /EXPORTS output against Sluice's exports_whitelist.txt."
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in positive and negative control self-tests (including [NONAME]).",
+    )
+    parser.add_argument(
+        "dumpbin_file",
+        nargs="?",
+        help="Path to dumpbin /EXPORTS text file (or optional whitelist_file with --self-test).",
+    )
+    parser.add_argument(
+        "whitelist_file",
+        nargs="?",
+        help="Path to cmake/exports_whitelist.txt.",
+    )
+    args = parser.parse_args(argv)
+
+    default_wl = pathlib.Path(__file__).resolve().parents[2] / "cmake" / "exports_whitelist.txt"
+
+    if args.self_test:
+        if args.whitelist_file is not None:
+            parser.error("--self-test accepts at most one optional whitelist_file argument")
+        wl_path = pathlib.Path(args.dumpbin_file) if args.dumpbin_file else default_wl
+        try:
+            return run_self_test(wl_path)
+        except AuditError as exc:
+            print(f"[FAIL] self-test error: {exc}", file=sys.stderr)
+            return 1
+
+    if not args.dumpbin_file or not args.whitelist_file:
+        parser.error("dumpbin_file and whitelist_file are required unless --self-test is set")
+
+    dumpbin_path = pathlib.Path(args.dumpbin_file)
+    wl_path = pathlib.Path(args.whitelist_file)
+    if not dumpbin_path.is_file():
+        print(f"[FAIL] dumpbin output file not found: {dumpbin_path}", file=sys.stderr)
+        return 1
+
+    try:
+        whitelist = load_whitelist(wl_path)
+        text = dumpbin_path.read_text(encoding="utf-8", errors="replace")
+        count, _ = audit_dumpbin_text(text, whitelist)
+    except AuditError as exc:
+        print(f"[FAIL] Win32 DLL export audit failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"[PASS] Win32 DLL export audit passed: {count} exact whitelisted symbols (0 [NONAME], 0 extras)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

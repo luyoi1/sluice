@@ -107,7 +107,7 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
     {
         LockGuard lk(mu_);
         const bool on_drain_cb_thread =
-            drain_cb_active_ && (::pthread_equal(::pthread_self(), drain_tid_) != 0);
+            drain_cb_active_ && platform_thread_id_equal(platform_current_thread_id(), drain_tid_);
         BlockedWorkerScope block_scope(engine_);
         while (!failed_ && !closing_ && ordinal >= next_commit_ord_ &&
                (ordinal - next_commit_ord_) >= window_size_) {
@@ -224,7 +224,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
         stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
         in_flight_ = true;
         in_flight_ord_ = ord;
-        drain_tid_ = ::pthread_self();
+        drain_tid_ = platform_current_thread_id();
         drain_cb_active_ = true;
 
         mu_.unlock();

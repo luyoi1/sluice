@@ -2,15 +2,18 @@
 set -euo pipefail
 export LC_ALL=C
 
-# Verifies SLUICE_1.0 -> SLUICE_1.1 drop-in binary compatibility WITHOUT relinking:
+# Verifies SLUICE_1.0 -> SLUICE_1.2, SLUICE_1.1 -> SLUICE_1.2, and frozen SLUICE_1.2
+# drop-in binary compatibility WITHOUT relinking:
 # 1. Builds a link-time stub libsluice.so.0 exporting ONLY SLUICE_1.0 symbols.
 # 2. Compiles a strict C99 consumer executable (-std=c99 -Werror) against the frozen SLUICE_1.0
 #    header snapshot (tests/abi/v1_0) and the 1.0 stub.
 # 3. Deletes the stub .so and verifies via readelf --dyn-syms -W / -V that the consumer references ONLY
-#    @SLUICE_1.0 symbols (zero SLUICE_1.1 references).
+#    @SLUICE_1.0 symbols (zero SLUICE_1.1/1.2 references).
 # 4. Runs the un-relinked binary in an isolated symlink dir (env -u LD_PRELOAD, LD_LIBRARY_PATH=$RUN_LIB_DIR)
-#    loading the target SLUICE_1.1 libsluice.so.0, verifies loaded path via dladdr()+realpath(),
+#    loading the target SLUICE_1.2 libsluice.so.0, verifies loaded path via dladdr()+realpath(),
 #    and executes the full Engine/Gate/Lane/Committer/Group lifecycle.
+# 5. Repeats frozen-header stub-linked probes for SLUICE_1.1 (tests/abi/v1_1 + v0.1.0 consumer_c99.c),
+#    v0.2 C++17 legacy-names-only (@SLUICE_1.0), and SLUICE_1.2 (tests/abi/v1_2).
 # NOTE: Never uses rm -rf; cleanup uses Python shutil.rmtree.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -859,3 +862,139 @@ if ! grep -q 'slc_lane_get_stats@SLUICE_1\.1' "$WORK_DIR/neg_1_1.log"; then
   exit 1
 fi
 echo "v0.2 C++17 legacy-names-only consumer verified: 100% @SLUICE_1.0 only (ZERO SLUICE_1.1/1.2, negative control caught @SLUICE_1.1)"
+
+# ==============================================================================
+# Part 4: Frozen v0.2.0 header probe (tests/abi/v1_2/sluice/sluice_c.h)
+#         Verifies all 3 SLUICE_1.2 exports (slc_gate_shrink_lease,
+#         slc_lane_run_sync_prio, slc_lane_run_async_prio) against stub-linked
+#         C99 consumer with LD_BIND_NOW=1 on target libsluice.so.0.
+# ==============================================================================
+INCLUDE_1_2_DIR="$REPO_ROOT/tests/abi/v1_2"
+if [[ ! -f "$INCLUDE_1_2_DIR/sluice/sluice_c.h" ]]; then
+  echo "[FAIL] Frozen 1.2 header not found: $INCLUDE_1_2_DIR/sluice/sluice_c.h" >&2
+  exit 1
+fi
+EXPECTED_FROZEN_1_2_SHA="3e706d37110bb7e5f7b81f7b127030678e45e92e6edee91e0d7fa7683cbf4b64"
+FROZEN_1_2_SHA="$(sha256sum "$INCLUDE_1_2_DIR/sluice/sluice_c.h" | awk '{print $1}')"
+if [[ "$FROZEN_1_2_SHA" != "$EXPECTED_FROZEN_1_2_SHA" ]]; then
+  echo "[FAIL] Frozen 1.2 header SHA-256 mismatch: expected $EXPECTED_FROZEN_1_2_SHA, got $FROZEN_1_2_SHA" >&2
+  exit 1
+fi
+echo "Frozen 1.2 header verified: $INCLUDE_1_2_DIR/sluice/sluice_c.h (sha256=$FROZEN_1_2_SHA)"
+
+STUB_1_2_DIR="$WORK_DIR/stub_1_2"
+mkdir -p "$STUB_1_2_DIR"
+cp "$REPO_ROOT/cmake/sluice.lds" "$STUB_1_2_DIR/sluice_1_2.lds"
+awk '
+  /slc_[a-z0-9_]+;/ {
+    sym = $1
+    sub(/;/, "", sym)
+    printf "void %s(void) {}\n", sym
+  }
+' "$STUB_1_2_DIR/sluice_1_2.lds" > "$STUB_1_2_DIR/stub_1_2.c"
+
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+  -Wl,--version-script="$STUB_1_2_DIR/sluice_1_2.lds" \
+  "$STUB_1_2_DIR/stub_1_2.c" -o "$STUB_1_2_DIR/libsluice.so.0"
+ln -sf "libsluice.so.0" "$STUB_1_2_DIR/libsluice.so"
+
+cat > "$WORK_DIR/consumer_1_2.c" <<'EOF'
+#include <sluice/sluice_c.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK12(cond) do { if (!(cond)) { fprintf(stderr, "1.2 CHECK FAILED %d: %s\n", __LINE__, #cond); abort(); } } while (0)
+
+typedef struct prio_probe_ctx_s {
+    int ran;
+    int done;
+} prio_probe_ctx_t;
+
+static slc_err_t prio_leaf_fn(uint32_t permit_id, void* permit_ctx, void* leaf_ctx) {
+    (void)permit_id;
+    (void)permit_ctx;
+    ((prio_probe_ctx_t*)leaf_ctx)->ran += 1;
+    return SLC_OK;
+}
+
+static void prio_done_fn(void* user_ctx, slc_err_t op_ec, slc_err_t leaf_rc) {
+    (void)op_ec;
+    (void)leaf_rc;
+    ((prio_probe_ctx_t*)user_ctx)->done += 1;
+}
+
+int main(void) {
+    uint32_t ver = slc_abi_version();
+    CHECK12(SLC_ABI_MAJOR(ver) == 1u && ver >= SLC_ABI_VERSION_1_2);
+
+    slc_engine_options_t opts;
+    CHECK12(slc_engine_options_init(&opts, sizeof(opts)) == SLC_OK);
+    opts.compute_threads = 1u;
+    slc_engine_t eng = NULL;
+    CHECK12(slc_engine_create(&opts, &eng) == SLC_OK);
+
+    slc_gate_t gate = NULL;
+    CHECK12(slc_gate_create(eng, 1024, 256, true, &gate) == SLC_OK);
+    slc_lease_token_t lease = 0;
+    CHECK12(slc_gate_acquire_sync(gate, NULL, 0u, SLC_LANE_FAST, 512, &lease) == SLC_OK);
+    CHECK12(lease != 0u);
+    CHECK12(slc_gate_shrink_lease(gate, lease, 128) == SLC_OK);
+    slc_gate_stats_t gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.struct_size = sizeof(gs);
+    gs.abi_version = SLC_STATS_ABI_VERSION;
+    CHECK12(slc_gate_get_stats(gate, &gs) == SLC_OK);
+    CHECK12(gs.used_bytes == 128 && gs.active_leases == 1u);
+    CHECK12(slc_gate_shrink_lease(gate, lease, 0) == SLC_OK);
+    CHECK12(slc_gate_release(gate, lease) == SLC_OK);
+
+    slc_lane_ops_t lops;
+    CHECK12(slc_lane_ops_init(&lops, sizeof(lops)) == SLC_OK);
+    slc_lane_t lane = NULL;
+    CHECK12(slc_lane_create(eng, 2u, 1u, &lops, &lane) == SLC_OK);
+
+    prio_probe_ctx_t pctx = {0, 0};
+    slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+    CHECK12(slc_lane_run_sync_prio(
+        lane, NULL, 0u, SLC_LANE_FAST, 10u, prio_leaf_fn, &pctx, &leaf_rc) == SLC_OK);
+    CHECK12(leaf_rc == SLC_OK && pctx.ran == 1);
+
+    slc_op_storage_t op_st;
+    memset(&op_st, 0, sizeof(op_st));
+    slc_op_t op = NULL;
+    leaf_rc = SLC_ERR_INTERNAL;
+    slc_err_t arc = slc_lane_run_async_prio(
+        lane, NULL, 1u, SLC_LANE_FAST, 5u, &op_st,
+        prio_leaf_fn, &pctx, prio_done_fn, &pctx, &leaf_rc, &op);
+    CHECK12(arc == SLC_OK && leaf_rc == SLC_OK && op == NULL && pctx.ran == 2);
+
+    CHECK12(slc_lane_destroy(lane) == SLC_OK);
+    CHECK12(slc_gate_destroy(gate) == SLC_OK);
+    CHECK12(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    printf("frozen-v0.2.0-header 1.2 probe passed (3/3 SLUICE_1.2 symbols, abi=0x%08x)\n", ver);
+    return 0;
+}
+EOF
+
+"$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$INCLUDE_1_2_DIR" "$WORK_DIR/consumer_1_2.c" \
+  -L"$STUB_1_2_DIR" -lsluice -o "$WORK_DIR/consumer_1_2"
+cleanup_dir "$STUB_1_2_DIR"
+
+SYMS_1_2_OUT="$(readelf --dyn-syms -W "$WORK_DIR/consumer_1_2")"
+for sym12 in slc_gate_shrink_lease slc_lane_run_sync_prio slc_lane_run_async_prio; do
+  if ! grep -q "${sym12}@SLUICE_1\.2" <<<"$SYMS_1_2_OUT"; then
+    echo "[FAIL] consumer_1_2 missing ${sym12}@SLUICE_1.2 import" >&2
+    exit 1
+  fi
+done
+VER_1_2_OUT="$(readelf -W --version-info "$WORK_DIR/consumer_1_2")"
+for vreq in SLUICE_1.0 SLUICE_1.1 SLUICE_1.2; do
+  if ! grep -q "Name: ${vreq}" <<<"$VER_1_2_OUT"; then
+    echo "[FAIL] ${vreq} version requirement missing from consumer_1_2" >&2
+    exit 1
+  fi
+done
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_2"
+echo "Frozen v0.2.0 header SLUICE_1.2 compatibility probe passed (3/3 SLUICE_1.2 exports verified, LD_BIND_NOW=1)"

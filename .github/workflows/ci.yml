@@ -11,133 +11,256 @@ permissions:
   contents: read
 
 jobs:
-  gcc-release:
-    name: GCC Release + Examples + Benchmarks + Packaging
+  linux-release-hooks:
+    name: Linux ${{ matrix.compiler }} (hooks=${{ matrix.hooks }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        hooks: ['OFF', 'ON']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake ninja-build binutils python3
+
+      - name: Configure
+        env:
+          COMP: ${{ matrix.compiler }}
+          HOOKS: ${{ matrix.hooks }}
+        run: |
+          if [[ "$COMP" == "gcc" ]]; then
+            CC_BIN=gcc
+            CXX_BIN=g++
+          else
+            CC_BIN=clang
+            CXX_BIN=clang++
+          fi
+          if [[ "$HOOKS" == "OFF" ]]; then
+            BUILD_TYPE=Release
+            EXTRA_OPTS="-DSLUICE_BUILD_EXAMPLES=ON -DSLUICE_BUILD_BENCHMARKS=ON"
+          else
+            BUILD_TYPE=RelWithDebInfo
+            EXTRA_OPTS="-DSLUICE_BUILD_EXAMPLES=OFF -DSLUICE_BUILD_BENCHMARKS=OFF"
+          fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS="$HOOKS" \
+            $EXTRA_OPTS
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Verify CTest count floor & run CTest
+        env:
+          HOOKS: ${{ matrix.hooks }}
+        run: |
+          count="$(ctest --test-dir build -N | awk '/Total Tests:/ {print $NF}')"
+          if [[ "$HOOKS" == "OFF" ]]; then
+            test "${count:-0}" -ge 11
+          else
+            test "${count:-0}" -ge 8
+          fi
+          ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Audit ELF ABI & Symbol Whitelist
+        run: bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
+
+      - name: Packaging & ABI Compat Check (GCC Release)
+        if: matrix.compiler == 'gcc' && matrix.hooks == 'OFF'
+        run: bash tests/scripts/test_install_package.sh
+
+      - name: Synthetic Benchmark Smoke
+        if: matrix.hooks == 'OFF'
+        run: ./build/synthetic_doc_bench --scale-ms 1
+
+  linux-sanitizers:
+    name: Linux ${{ matrix.compiler }} ${{ matrix.sanitizer }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        sanitizer: [tsan, asan-ubsan]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install compilers & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake ninja-build binutils
+
+      - name: Configure
+        env:
+          COMP: ${{ matrix.compiler }}
+          SAN: ${{ matrix.sanitizer }}
+        run: |
+          if [[ "$COMP" == "gcc" ]]; then
+            CC_BIN=gcc
+            CXX_BIN=g++
+          else
+            CC_BIN=clang
+            CXX_BIN=clang++
+          fi
+          if [[ "$SAN" == "tsan" ]]; then
+            SAN_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+            RELDEB_FLAGS="-O1 -g"
+            ASSERT_OPT="OFF"
+          else
+            SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+            if [[ "$COMP" == "clang" ]]; then
+              SAN_FLAGS="$SAN_FLAGS -shared-libasan"
+              ASAN_RT_PATH="$(clang -print-file-name="libclang_rt.asan-$(uname -m).so")"
+              ASAN_RT_DIR="$(dirname "$ASAN_RT_PATH")"
+              echo "LD_LIBRARY_PATH=$ASAN_RT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+            fi
+            RELDEB_FLAGS="-O1 -g -UNDEBUG"
+            ASSERT_OPT="ON"
+          fi
+          cmake -S . -B build-san -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DCMAKE_C_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="$RELDEB_FLAGS" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$RELDEB_FLAGS" \
+            -DSLUICE_BUILD_BENCHMARKS=ON \
+            -DSLUICE_ENABLE_ASSERTS="$ASSERT_OPT" \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+
+      - name: Build
+        run: cmake --build build-san -j "$(nproc)"
+
+      - name: Run CTest under Sanitizer (5 rounds)
+        env:
+          SAN: ${{ matrix.sanitizer }}
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          count="$(ctest --test-dir build-san -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 8
+          setarch "$(uname -m)" -R ctest --test-dir build-san -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
+
+      - name: Synthetic Benchmark Sanitizer Smoke
+        env:
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: setarch "$(uname -m)" -R ./build-san/synthetic_doc_bench --scale-ms 1
+
+  linux-asio:
+    name: Linux Standalone Asio (C++17/20 Contract & Chaos)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build binutils git python3
+
+      - name: Install pinned Standalone Asio (asio-1-38-2)
+        run: |
+          ASIO_SRC="${{ runner.temp }}/asio_src"
+          ASIO_PREFIX="${{ runner.temp }}/asio_prefix"
+          git clone --depth 1 --branch asio-1-38-2 https://github.com/chriskohlhoff/asio.git "$ASIO_SRC"
+          ACTUAL_SHA="$(git -C "$ASIO_SRC" rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "8806a6803cde7054c3049d3666d3ec36786568c5"
+          mkdir -p "$ASIO_PREFIX/include" "$ASIO_PREFIX/share/asio"
+          cp -r "$ASIO_SRC/asio/include/." "$ASIO_PREFIX/include/"
+          cat > "$ASIO_PREFIX/share/asio/asio-config.cmake" <<'EOF'
+          find_package(Threads REQUIRED)
+          if(NOT TARGET asio::asio)
+            get_filename_component(_ASIO_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+            add_library(asio::asio INTERFACE IMPORTED)
+            set_target_properties(asio::asio PROPERTIES
+              INTERFACE_INCLUDE_DIRECTORIES "${_ASIO_PREFIX}/include"
+              INTERFACE_LINK_LIBRARIES "Threads::Threads"
+            )
+          endif()
+          if(NOT TARGET asio)
+            add_library(asio ALIAS asio::asio)
+          endif()
+          EOF
+
+      - name: Build & Run Asio Tests + Examples (Release)
+        run: |
+          ASIO_PREFIX="${{ runner.temp }}/asio_prefix"
+          cmake -S . -B build-asio-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_ASIO_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
+          cmake --build build-asio-rel -j "$(nproc)"
+          count="$(ctest --test-dir build-asio-rel -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 16
+          ctest --test-dir build-asio-rel --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Build & Run Asio Tests + Examples (Hooks)
+        run: |
+          ASIO_PREFIX="${{ runner.temp }}/asio_prefix"
+          cmake -S . -B build-asio-hooks -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_ASIO_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON \
+            -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
+          cmake --build build-asio-hooks -j "$(nproc)"
+          count="$(ctest --test-dir build-asio-hooks -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 16
+          ctest --test-dir build-asio-hooks --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Packaging Consumer Test with Standalone Asio
+        run: bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_prefix"
+
+  linux-abi-compat:
+    name: Linux ABI Drop-In Compat (SLUICE_1.0 / 1.1 / 1.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build binutils python3
 
-      - name: Configure (Release)
+      - name: Build shared library
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build-abi -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=gcc \
-            -DCMAKE_CXX_COMPILER=g++ \
             -DSLUICE_BUILD_SHARED=ON \
-            -DSLUICE_BUILD_EXAMPLES=ON \
-            -DSLUICE_BUILD_BENCHMARKS=ON
+            -DSLUICE_BUILD_TESTS=OFF
+          cmake --build build-abi -j "$(nproc)"
 
-      - name: Build
-        run: cmake --build build -j "$(nproc)"
-
-      - name: Verify CTest count floor & run CTest
+      - name: Audit symbols & run frozen-header ABI compatibility checks
         run: |
-          count="$(ctest --test-dir build -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 10
-          ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
-
-      - name: Audit ELF ABI & Symbol Whitelist
-        run: bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
-
-      - name: Packaging & SLUICE_1.0 -> SLUICE_1.1 Compat Test
-        run: bash tests/scripts/test_install_package.sh
-
-      - name: Synthetic Benchmark Smoke
-        run: ./build/synthetic_doc_bench --scale-ms 1
-
-  clang-tsan:
-    name: Clang ThreadSanitizer
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Clang & build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build binutils
-
-      - name: Configure (Clang TSan)
-        run: |
-          cmake -S . -B build-tsan -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
-            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g" \
-            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g" \
-            -DSLUICE_BUILD_BENCHMARKS=ON \
-            -DSLUICE_ENABLE_TEST_HOOKS=ON
-
-      - name: Build
-        run: cmake --build build-tsan -j "$(nproc)"
-
-      - name: Run CTest under TSan (5 rounds)
-        env:
-          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
-        run: |
-          count="$(ctest --test-dir build-tsan -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 7
-          setarch "$(uname -m)" -R ctest --test-dir build-tsan -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
-
-      - name: Synthetic Benchmark TSan Smoke
-        env:
-          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
-        run: setarch "$(uname -m)" -R ./build-tsan/synthetic_doc_bench --scale-ms 1
-
-  gcc-asan-ubsan:
-    name: GCC ASan + UBSan (-UNDEBUG)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build binutils
-
-      - name: Configure (GCC ASan + UBSan + -UNDEBUG)
-        run: |
-          cmake -S . -B build-asan -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_COMPILER=gcc \
-            -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
-            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g -UNDEBUG" \
-            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g -UNDEBUG" \
-            -DSLUICE_BUILD_BENCHMARKS=ON \
-            -DSLUICE_ENABLE_ASSERTS=ON \
-            -DSLUICE_ENABLE_TEST_HOOKS=ON
-
-      - name: Build
-        run: cmake --build build-asan -j "$(nproc)"
-
-      - name: Run CTest under ASan + UBSan (5 rounds)
-        env:
-          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: |
-          count="$(ctest --test-dir build-asan -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 7
-          setarch "$(uname -m)" -R ctest --test-dir build-asan -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
-
-      - name: Synthetic Benchmark ASan + UBSan Smoke
-        env:
-          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: setarch "$(uname -m)" -R ./build-asan/synthetic_doc_bench --scale-ms 1
+          bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.0 cmake/exports_whitelist.txt
+          bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.0
 
   formal-and-hygiene:
     name: Formal BFS Model Checker & Repo Hygiene
@@ -147,8 +270,118 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run BFS Lifecycle Model Checker
+      - name: Run BFS Lifecycle Model Checker (3.23M states)
         run: python3 formal/check_op_lifecycle.py
+
+      - name: Run Formal Mutation Self-Tests (5/5)
+        run: python3 formal/check_op_lifecycle.py --self-test
 
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
+
+  macos-arm64:
+    name: macOS arm64 (Release + Hooks + Mach-O Gate)
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon host & install Ninja
+        run: |
+          arch_name="$(uname -m)"
+          echo "Host architecture: $arch_name"
+          test "$arch_name" = "arm64"
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Build & Test Release (TEST_HOOKS=OFF)
+        run: |
+          cmake -S . -B build-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
+          count="$(ctest --test-dir build-rel -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -eq 7
+          ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Mach-O Gate Audit (Release dylib)
+        run: |
+          DYLIB="$(pwd)/build-rel/libsluice.0.dylib"
+          test -f "$DYLIB"
+
+          # 1. Verify exact 46 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
+          nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
+          exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
+          echo "Exported Mach-O symbols: $exp_count"
+          test "$exp_count" -eq 46
+          diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
+
+          # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
+          if nm -u "$DYLIB" | grep -q '_sluice_test_'; then
+            echo "[FAIL] Unexpected _sluice_test_* undefined symbol in Release dylib" >&2
+            nm -u "$DYLIB" | grep '_sluice_test_' >&2
+            exit 1
+          fi
+
+          # 3. Verify install_name is @rpath/libsluice.0.dylib and no third-party dylib deps
+          install_name="$(otool -D "$DYLIB" | tail -n 1)"
+          echo "otool -D: $install_name"
+          test "$install_name" = "@rpath/libsluice.0.dylib"
+          bad_deps="$(otool -L "$DYLIB" | tail -n +2 | awk '{print $1}' | grep -vE '^(@rpath/libsluice\.0\.dylib|/usr/lib/libSystem\.B\.dylib|/usr/lib/libc\+\+\.1\.dylib|/usr/lib/libc\+\+abi\.dylib)$' || true)"
+          if [[ -n "$bad_deps" ]]; then
+            echo "[FAIL] Unexpected dylib dependency: $bad_deps" >&2
+            exit 1
+          fi
+
+          # 4. dlopen(RTLD_NOW | RTLD_NODELETE) smoke check
+          cat > /tmp/mac_dlopen_smoke.c <<'EOF'
+          #include <dlfcn.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          int main(int argc, char** argv) {
+              if (argc < 2) return 2;
+              void* h = dlopen(argv[1], RTLD_NOW | RTLD_NODELETE);
+              if (!h) {
+                  fprintf(stderr, "dlopen failed: %s\n", dlerror());
+                  return 1;
+              }
+              typedef uint32_t (*abi_fn_t)(void);
+              abi_fn_t fn = (abi_fn_t)dlsym(h, "slc_abi_version");
+              if (!fn) {
+                  fprintf(stderr, "dlsym failed: %s\n", dlerror());
+                  return 1;
+              }
+              uint32_t ver = fn();
+              if ((ver >> 16) != 1u || ver < 0x00010200u) {
+                  fprintf(stderr, "unexpected abi version: 0x%08x\n", ver);
+                  return 1;
+              }
+              if (dlclose(h) != 0) {
+                  fprintf(stderr, "dlclose failed: %s\n", dlerror());
+                  return 1;
+              }
+              printf("macOS dlopen(RTLD_NODELETE) smoke passed: abi=0x%08x\n", ver);
+              return 0;
+          }
+          EOF
+          clang -std=c99 -Wall -Wextra -Werror /tmp/mac_dlopen_smoke.c -o /tmp/mac_dlopen_smoke
+          /tmp/mac_dlopen_smoke "$DYLIB"
+
+      - name: Build & Test Hooks (TEST_HOOKS=ON)
+        run: |
+          cmake -S . -B build-hooks -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+          cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
+          count="$(ctest --test-dir build-hooks -N | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -eq 7
+          ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
+
+          # Export list must remain exact 46 _slc_* symbols even with TEST_HOOKS=ON
+          nm -gU build-hooks/libsluice.0.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
+          diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt

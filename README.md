@@ -4,16 +4,23 @@
 
 ## Key Capabilities
 
-- **Cgroup-aware fixed-stack worker pool**: Auto-detects concurrency via `min(sched_getaffinity, cgroup cpu.max ancestor chain)` and runs workers with configurable large stacks (default 8 MiB, page-aligned with >=64 KiB guard pages) and fork generation protection.
+- **Cgroup-aware fixed-stack worker pool & cross-platform runtime**: Auto-detects concurrency on Linux via `min(sched_getaffinity, cgroup cpu.max ancestor chain)` and runs workers with configurable large stacks (default 8 MiB, page-aligned with >=64 KiB guard pages) and fork generation protection. Supports both Linux (`x86_64` / `aarch64`) and macOS Apple Silicon (`arm64` Darwin via `CLOCK_UPTIME_RAW` + chunked `pthread_cond_timedwait_relative_np` waits and `@rpath/libsluice.0.dylib`).
 - **Intrusive priority & fast/slow scheduling**: `P0_Egress > P1_Compute > P2_Ingress` with Fast/Slow weighted deficit scheduling and epoch aging.
-- **ByteGate admission control**: Unified Fast/Slow memory-budget gating with dedicated `fast_reserve_bytes`, slow-saturation fast-reserve isolation, symmetric anti-starvation skip limits, and generational one-shot lease tokens.
-- **ResourceLane(0..K-1) bounded concurrency**: Enforces bounded leaf-only critical sections with reserved fast permits (`fast_reserve_k`), zero-hijack `slc_lane_run_sync` permit handoff, and lock-step cancellation.
+- **ByteGate admission control & two-stage lease shrinking**: Unified Fast/Slow memory-budget gating with dedicated `fast_reserve_bytes`, slow-saturation fast-reserve isolation, symmetric anti-starvation skip limits, generational one-shot lease tokens, and **`SLUICE_1.2` two-stage in-place lease shrinking (`slc_gate_shrink_lease` / `LeaseGuard::shrink`)** to release excess reserved memory early without dropping concurrency ownership.
+- **ResourceLane(0..K-1) bounded concurrency & zero-alloc priority queue**: Enforces bounded leaf-only critical sections with reserved fast permits (`fast_reserve_k`), zero-hijack `slc_lane_run_sync` permit handoff, lock-step cancellation, and **`SLUICE_1.2` zero-allocation intrusive Red-Black Tree + FIFO dual-view numeric priority queue** (`slc_lane_run_sync_prio` / `slc_lane_run_async_prio`, full `uint64_t priority_key`, deterministic FIFO tie-breaking, and `kMaxIntraClassSkips=8` bounded intra-class anti-starvation).
 - **OrderedCommitter & TaskGroup**: Bounded-window `P0_Egress` sequential commit buffer (`SLC_ERR_WOULD_DEADLOCK` self-reentry guard) plus `Open -> Sealed -> Drained` structured task groups with suffix pruning cancellation and `MinOrdinalError` tracking.
 - **Lock-free `SLUICE_1.1` snapshots**: Allocation-free, lock-free `slc_*_get_stats` / `.stats()` inspection across Engine, ByteGate, ResourceLane, OrderedCommitter, and TaskGroup with forward/backward `struct_size` ABI negotiation.
+- **Zero-allocation & binary hygiene discipline**: Strict 46-symbol export whitelist (`SLUICE_1.0` + `SLUICE_1.1` + `SLUICE_1.2`), Debian Bullseye release profile verification (`--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, optional `--expect-static-cpp`), macOS `arm64` Mach-O export/`@rpath` audit, and cross-DSO zero-allocation verification (`dlsym` `malloc`/`free` interposition on Linux; `malloc_logger` interposition on macOS).
 - **Three-layer public headers**:
-  - `sluice/sluice_c.h`: Pure C99 ABI (`-std=c99 -Werror` clean, zero STL/Asio, versioned `SLUICE_1.0` & `SLUICE_1.1` ELF symbols).
-  - `sluice/sluice.hpp`: Zero-dependency C++17/20 RAII wrappers.
+  - `sluice/sluice_c.h`: Pure C99 ABI (`-std=c99 -Werror` clean, zero STL/Asio, versioned `SLUICE_1.0`, `SLUICE_1.1`, & `SLUICE_1.2` exports — 46 symbols total).
+  - `sluice/sluice.hpp`: Zero-dependency C++17/20 RAII wrappers (`Engine`, `ByteGate`, `LeaseGuard`, `ResourceLane`, `OrderedCommitter`, `TaskGroup`, `with_current_slot`).
   - `sluice/asio.hpp`: Optional header-only Standalone Asio executor and C++20 `co_await` adapter (`async_acquire`, `async_with_permit`, `asio::cancel_after` + `asio::strand`).
+
+## Compatibility & Zero-Regression Guarantee
+
+- **Drop-in forward ABI compatibility without relinking**: Existing binaries compiled and linked against `SLUICE_1.0` (`38` symbols) or `SLUICE_1.1` (`+5` stats symbols) run unmodified (`LD_BIND_NOW=1`) against `SLUICE_1.2` (`libsluice.so.0` / `MACHO_COMPATIBILITY_VERSION 1.0.0`) with zero relinking required.
+- **Zero symbol-version creep for legacy C++ callers**: C++17/20 `ResourceLane::run_sync` / `run_async` remain distinct non-overloaded methods from `run_sync_prio` / `run_async_prio`, ensuring legacy C++ consumers bind exclusively to `@SLUICE_1.0` symbols with zero unintended `SLUICE_1.1` / `SLUICE_1.2` dependencies.
+- **Extensible observation structs**: `slc_*_stats_t` preserves caller-supplied `struct_size` and negotiates `SLC_STATS_ABI_VERSION` (`SLC_ABI_VERSION_1_1`, unchanged in `v0.2`) across major version 1.
 
 ## Build, Examples & Install
 
@@ -125,16 +132,19 @@ Quick smoke run / custom sizing (`Short Ready` and `Short Commit` P50/P95/P99 la
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_ASIO_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON -DSLUICE_BUILD_BENCHMARKS=ON
 cmake --build build -j 8
 ctest --test-dir build --output-on-failure
+bash tests/scripts/audit_symbols.sh --release-profile bullseye build/libsluice.so.0 cmake/exports_whitelist.txt   # On Debian Bullseye / <= GLIBC_2.31 sysroots
 bash tests/scripts/test_install_package.sh --asio-prefix /path/to/asio_prefix
-bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.0   # Linux shared build only (uses frozen tests/abi/v1_0 header)
+bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.0   # Linux shared build only (uses frozen tests/abi/v1_0, v1_1, v1_2 headers)
 python3 formal/check_op_lifecycle.py
+python3 formal/check_op_lifecycle.py --self-test
 ```
 
 Key suites:
 - `test_week2_primitives`: `ByteGate` fast reserve & slow-saturation bypass, `ResourceLane(0..K-1)` zero-hijack `run_sync` handoff, `OrderedCommitter`, `TaskGroup` suffix cancellation, task/leaf/sink callback-reentrant `get_stats`, and two-phase quiesce.
+- `test_v02_features`: `SLUICE_1.2` `slc_gate_shrink_lease` / `LeaseGuard::shrink` two-stage lease shrinking, differential Red-Black Tree + `PriorityOpQueue` invariants & `kMaxIntraClassSkips=8` aging, 4-scenario `TaskGroup` cancellation, `CondVar` chunked relative waits (Darwin/Linux), partial-occupancy `ResourceLane` progress, and cross-DSO zero-allocation verification (`dlsym` `malloc`/`free` interposition on Linux; `malloc_logger` on macOS `arm64`).
 - `test_week3_chaos` & `test_asio_chaos`: Multi-round chaos stress, concurrent close races, lock-free `SLUICE_1.1` `get_stats` invariant polling, and C++20 `co_spawn` + `asio::cancel_after` + `asio::strand`.
-- `audit_symbols` & `test_abi_1_0_compat.sh`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, 10/10 negative controls, and drop-in `SLUICE_1.0` binary compatibility against `SLUICE_1.1` without relinking.
-- `formal/check_op_lifecycle.py`: Exhaustive BFS model checker verifying 6 scenarios (**1,008,221** reachable states, `7,851` terminal states, 0 invariant violations).
+- `audit_symbols` & `test_abi_1_0_compat.sh`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) + `SLUICE_1.2` (3) = **46** ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, negative-control self-tests, optional Debian Bullseye `--release-profile bullseye` (`GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`), and drop-in `SLUICE_1.0` / `SLUICE_1.1` / `SLUICE_1.2` binary compatibility without relinking.
+- `formal/check_op_lifecycle.py`: Exhaustive BFS model checker verifying 15 scenarios (8 ByteGate + 7 ResourceLane: **3,230,963** reachable states, **40,958** terminal states, 0 invariant violations) plus `--self-test` (**5/5** mutation self-tests).
 
 ## License
 

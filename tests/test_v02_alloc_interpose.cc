@@ -165,6 +165,65 @@ extern "C" uint64_t sluice_test_free_calls() noexcept {
     return g_free_calls.load(std::memory_order_relaxed);
 }
 
+#elif defined(SLUICE_TEST_INTERPOSE_MALLOC) && defined(__APPLE__)
+
+namespace {
+
+using MallocLoggerFn = void (*)(uint32_t type,
+                                uintptr_t arg1,
+                                uintptr_t arg2,
+                                uintptr_t arg3,
+                                uintptr_t result,
+                                uint32_t num_hot_frames_to_skip);
+
+extern "C" MallocLoggerFn malloc_logger;
+
+std::atomic<uint64_t> g_malloc_calls{0};
+std::atomic<uint64_t> g_free_calls{0};
+MallocLoggerFn g_prev_logger = nullptr;
+
+constexpr uint32_t kMallocLogTypeAlloc = 2u;
+constexpr uint32_t kMallocLogTypeDealloc = 4u;
+constexpr uint32_t kMallocLogTypeRealloc = kMallocLogTypeAlloc | kMallocLogTypeDealloc;
+
+void darwin_malloc_logger(uint32_t type,
+                          uintptr_t arg1,
+                          uintptr_t arg2,
+                          uintptr_t arg3,
+                          uintptr_t result,
+                          uint32_t num_hot_frames_to_skip) noexcept {
+    const uint32_t op = type & 0x7u;
+    if (op == kMallocLogTypeAlloc || op == kMallocLogTypeRealloc) {
+        g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    } else if (op == kMallocLogTypeDealloc) {
+        if (arg2 != 0u) {
+            g_free_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (g_prev_logger != nullptr) {
+        g_prev_logger(type, arg1, arg2, arg3, result, num_hot_frames_to_skip);
+    }
+}
+
+struct DarwinMallocLoggerInstaller {
+    DarwinMallocLoggerInstaller() noexcept {
+        g_prev_logger = malloc_logger;
+        malloc_logger = &darwin_malloc_logger;
+    }
+};
+
+DarwinMallocLoggerInstaller g_darwin_malloc_logger_installer;
+
+} // namespace
+
+extern "C" uint64_t sluice_test_malloc_calls() noexcept {
+    return g_malloc_calls.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t sluice_test_free_calls() noexcept {
+    return g_free_calls.load(std::memory_order_relaxed);
+}
+
 #else
 
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {

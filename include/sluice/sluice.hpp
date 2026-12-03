@@ -108,7 +108,8 @@ public:
     ~Engine() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = slc_engine_destroy(handle_, 5000);
-            assert(rc == SLC_OK && "Failed to destroy Sluice Engine in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to destroy Sluice Engine in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }
@@ -288,7 +289,8 @@ public:
     ~CompletionQueue() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = slc_cq_destroy(handle_);
-            assert(rc == SLC_OK && "Failed to destroy Sluice CompletionQueue in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to destroy Sluice CompletionQueue in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }
@@ -626,7 +628,8 @@ public:
     ~ByteGate() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
-            assert(rc == SLC_OK && "Failed to close Sluice ByteGate in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to close Sluice ByteGate in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }
@@ -750,7 +753,8 @@ public:
     ~ResourceLane() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
-            assert(rc == SLC_OK && "Failed to close Sluice ResourceLane in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to close Sluice ResourceLane in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }
@@ -914,7 +918,8 @@ public:
     ~OrderedCommitter() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
-            assert(rc == SLC_OK && "Failed to close Sluice OrderedCommitter in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to close Sluice OrderedCommitter in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }
@@ -1024,7 +1029,8 @@ public:
     ~TaskGroup() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
-            assert(rc == SLC_OK && "Failed to close Sluice TaskGroup in destructor");
+            assert((rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) &&
+                   "Failed to close Sluice TaskGroup in destructor");
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 std::abort();
             }

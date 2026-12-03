@@ -55,7 +55,7 @@ public:
     void release_permit_and_append_batch(uint32_t permit_id,
                                          OpState*& batch_head,
                                          OpState*& batch_tail) noexcept;
-    void release_permit_and_dispatch(uint32_t permit_id) noexcept;
+    [[nodiscard]] bool release_permit_and_dispatch(uint32_t permit_id) noexcept;
     static void complete_sync_handoff(void* waiter_ctx, uint32_t permit_id, void* permit_ctx) noexcept;
 
     void record_exec_latency_ns(uint64_t start_ns, uint64_t end_ns) noexcept {

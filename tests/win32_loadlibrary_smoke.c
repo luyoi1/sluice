@@ -3,10 +3,78 @@
 #endif
 #include <windows.h>
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
 #define SLUICE_EXPECTED_ABI_VERSION 0x00010300u
+
+static const char* const kExpectedExports[64] = {
+    "slc_abi_version",
+    "slc_committer_create",
+    "slc_committer_destroy",
+    "slc_committer_get_stats",
+    "slc_committer_notify_on_done",
+    "slc_committer_submit",
+    "slc_committer_wait_all",
+    "slc_cq_close",
+    "slc_cq_create",
+    "slc_cq_destroy",
+    "slc_cq_drain",
+    "slc_cq_node_init",
+    "slc_cq_options_init",
+    "slc_cq_post",
+    "slc_engine_create",
+    "slc_engine_destroy",
+    "slc_engine_get_stats",
+    "slc_engine_in_worker_thread",
+    "slc_engine_options_init",
+    "slc_engine_post",
+    "slc_engine_request_close",
+    "slc_engine_track_op_begin",
+    "slc_engine_track_op_clone",
+    "slc_engine_track_op_end",
+    "slc_engine_worker_count",
+    "slc_err_str",
+    "slc_gate_acquire_async",
+    "slc_gate_acquire_async_ex",
+    "slc_gate_acquire_sync",
+    "slc_gate_create",
+    "slc_gate_create_ex",
+    "slc_gate_destroy",
+    "slc_gate_get_latency",
+    "slc_gate_get_stats",
+    "slc_gate_options_init",
+    "slc_gate_release",
+    "slc_gate_shrink_lease",
+    "slc_group_create",
+    "slc_group_destroy",
+    "slc_group_get_stats",
+    "slc_group_min_error",
+    "slc_group_notify_on_drained",
+    "slc_group_report_error",
+    "slc_group_request_cancel",
+    "slc_group_seal",
+    "slc_group_submit",
+    "slc_group_wait_sync",
+    "slc_lane_create",
+    "slc_lane_create_ex",
+    "slc_lane_destroy",
+    "slc_lane_get_latency",
+    "slc_lane_get_stats",
+    "slc_lane_ops_init",
+    "slc_lane_options_init",
+    "slc_lane_run_async",
+    "slc_lane_run_async_ex",
+    "slc_lane_run_async_prio",
+    "slc_lane_run_sync",
+    "slc_lane_run_sync_prio",
+    "slc_op_attrs_init",
+    "slc_op_cancel",
+    "slc_slot_borrow",
+    "slc_slot_unborrow",
+    "slc_slot_workspace_ops_init",
+};
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {
@@ -20,20 +88,27 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    typedef uint32_t (*abi_fn_t)(void);
-    FARPROC proc = GetProcAddress(mod, "slc_abi_version");
-    if (proc == NULL) {
-        fprintf(stderr, "GetProcAddress(slc_abi_version) failed: %lu\n",
-                (unsigned long)GetLastError());
-        (void)FreeLibrary(mod);
-        return 1;
+    const size_t total = sizeof(kExpectedExports) / sizeof(kExpectedExports[0]);
+    FARPROC abi_proc = NULL;
+    for (size_t i = 0; i < total; ++i) {
+        FARPROC p = GetProcAddress(mod, kExpectedExports[i]);
+        if (p == NULL) {
+            fprintf(stderr, "GetProcAddress(%s) failed: %lu\n",
+                    kExpectedExports[i], (unsigned long)GetLastError());
+            (void)FreeLibrary(mod);
+            return 1;
+        }
+        if (i == 0) {
+            abi_proc = p;
+        }
     }
 
+    typedef uint32_t (*abi_fn_t)(void);
     union {
         FARPROC raw;
         abi_fn_t fn;
     } sym;
-    sym.raw = proc;
+    sym.raw = abi_proc;
 
     uint32_t ver = sym.fn();
     if (ver != SLUICE_EXPECTED_ABI_VERSION) {
@@ -48,6 +123,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: abi=0x%08x\n", (unsigned)ver);
+    printf("Windows LoadLibraryW smoke passed: %zu/64 symbols resolved, abi=0x%08x\n",
+           total, (unsigned)ver);
     return 0;
 }

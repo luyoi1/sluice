@@ -523,6 +523,389 @@ void test_m8_standalone_cq_fork_poison() {
         SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
     }
 }
+
+void test_r10_fork_poison_regressions() {
+    /* 1. BLOCK-2: Fast-path ResourceLane leaf_fn fork() -> child returns SLC_ERR_FORK_POISONED */
+    {
+        struct FastForkCtx {
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_lane_t lane = make_lane_ex(eng, 1u, 0u);
+        auto leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<FastForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+            return SLC_OK;
+        };
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+        slc_err_t rc = slc_lane_run_sync(lane, nullptr, 0u, SLC_LANE_FAST, leaf, &ctx, &leaf_rc);
+        if (ctx.in_child) {
+            _exit(rc == SLC_ERR_FORK_POISONED ? 0 : 31);
+        }
+        SLC_CHECK(rc == SLC_OK);
+        SLC_CHECK(leaf_rc == SLC_OK);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 2. BLOCK-2 + R8-M1: Slow-path run_sync leaf_fn fork() */
+    {
+        struct SlowLeafForkCtx {
+            slc_lane_t lane = nullptr;
+            std::atomic<bool> holder_ready{false};
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_lane_t lane = make_lane_ex(eng, 1u, 0u);
+        ctx.lane = lane;
+
+        auto holder_leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<SlowLeafForkCtx*>(raw);
+            c->holder_ready.store(true, std::memory_order_release);
+            for (;;) {
+                slc_lane_stats_t ls{};
+                ls.struct_size = static_cast<uint32_t>(sizeof(ls));
+                ls.abi_version = SLC_LANE_STATS_ABI_VERSION;
+                SLC_CHECK(slc_lane_get_stats(c->lane, &ls) == SLC_OK);
+                if (ls.queued_fast >= 1u) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            return SLC_OK;
+        };
+        auto waiter_leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<SlowLeafForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+            return SLC_OK;
+        };
+
+        std::thread holder([&]() {
+            slc_err_t hrc = SLC_ERR_INTERNAL;
+            SLC_CHECK(slc_lane_run_sync(lane, nullptr, 0u, SLC_LANE_FAST, holder_leaf, &ctx, &hrc) == SLC_OK);
+            SLC_CHECK(hrc == SLC_OK);
+        });
+        while (!ctx.holder_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        slc_err_t wleaf_rc = SLC_ERR_INTERNAL;
+        slc_err_t rc = slc_lane_run_sync(lane, nullptr, 1u, SLC_LANE_FAST, waiter_leaf, &ctx, &wleaf_rc);
+        if (ctx.in_child) {
+            _exit(rc == SLC_ERR_FORK_POISONED ? 0 : 32);
+        }
+        holder.join();
+        SLC_CHECK(rc == SLC_OK);
+        SLC_CHECK(wleaf_rc == SLC_OK);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 3. BLOCK-2 + R8-M1: Slow-path run_sync release_permit_and_dispatch -> CQ wake_fn fork() */
+    {
+        struct ReleaseWakeForkCtx {
+            slc_lane_t lane = nullptr;
+            slc_cq_t cq = nullptr;
+            slc_op_storage_t async_st{};
+            slc_op_t async_op = nullptr;
+            std::atomic<bool> holder_ready{false};
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_lane_t lane = make_lane_ex(eng, 1u, 0u);
+        ctx.lane = lane;
+
+        slc_cq_options_t cq_opts{};
+        SLC_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+        cq_opts.wake_fn = [](void* raw) noexcept {
+            auto* c = static_cast<ReleaseWakeForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+        };
+        cq_opts.wake_ctx = &ctx;
+        SLC_CHECK(slc_cq_create(&cq_opts, &ctx.cq) == SLC_OK);
+
+        auto holder_leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<ReleaseWakeForkCtx*>(raw);
+            c->holder_ready.store(true, std::memory_order_release);
+            for (;;) {
+                slc_lane_stats_t ls{};
+                ls.struct_size = static_cast<uint32_t>(sizeof(ls));
+                ls.abi_version = SLC_LANE_STATS_ABI_VERSION;
+                SLC_CHECK(slc_lane_get_stats(c->lane, &ls) == SLC_OK);
+                if (ls.queued_fast >= 1u) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            /* Queue an async CQ op behind the sync waiter while still holding permit 0 */
+            slc_op_attrs_t attrs{};
+            SLC_CHECK(slc_op_attrs_init(&attrs, sizeof(attrs)) == SLC_OK);
+            attrs.cq_or_null = c->cq;
+            attrs.user_tag = 8201u;
+            slc_err_t async_leaf_rc = SLC_OK;
+            auto noop_leaf = [](uint32_t, void*, void*) noexcept -> slc_err_t { return SLC_OK; };
+            SLC_CHECK(slc_lane_run_async_ex(c->lane, nullptr, 2u, SLC_LANE_FAST, &attrs,
+                                            &c->async_st, noop_leaf, nullptr, nullptr, nullptr,
+                                            &async_leaf_rc, &c->async_op) == SLC_PENDING);
+            return SLC_OK;
+        };
+        auto sync_leaf = [](uint32_t, void*, void*) noexcept -> slc_err_t { return SLC_OK; };
+
+        std::thread holder([&]() {
+            slc_err_t hrc = SLC_ERR_INTERNAL;
+            SLC_CHECK(slc_lane_run_sync(lane, nullptr, 0u, SLC_LANE_FAST, holder_leaf, &ctx, &hrc) == SLC_OK);
+            SLC_CHECK(hrc == SLC_OK);
+        });
+        while (!ctx.holder_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        slc_err_t sleaf_rc = SLC_ERR_INTERNAL;
+        slc_err_t rc = slc_lane_run_sync(lane, nullptr, 1u, SLC_LANE_FAST, sync_leaf, nullptr, &sleaf_rc);
+        if (ctx.in_child) {
+            _exit(rc == SLC_ERR_FORK_POISONED ? 0 : 33);
+        }
+        holder.join();
+        SLC_CHECK(rc == SLC_OK);
+        SLC_CHECK(sleaf_rc == SLC_OK);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_cq_event_t ev{};
+        uint32_t fl = 0u;
+        SLC_CHECK(slc_cq_drain(ctx.cq, &ev, 1u, &fl) == 1u);
+        SLC_CHECK(ev.kind == SLC_CQ_EVENT_LANE && ev.op_ec == SLC_OK && ev.user_tag == 8201u);
+        SLC_CHECK(slc_cq_close(ctx.cq) == SLC_OK);
+        SLC_CHECK(slc_cq_destroy(ctx.cq) == SLC_OK);
+        SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 4. BLOCK-3: slc_op_cancel(op) in forked child returns false without acquiring mu_ */
+    {
+        struct CancelForkCtx {
+            slc_lane_t lane = nullptr;
+            slc_op_t gate_op = nullptr;
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_gate_t gate = make_gate_ex(eng, 100, 0);
+        slc_lane_t lane = make_lane_ex(eng, 1u, 0u);
+        ctx.lane = lane;
+
+        slc_lease_token_t held_lease = 0u;
+        SLC_CHECK(slc_gate_acquire_sync(gate, nullptr, 0u, SLC_LANE_FAST, 100, &held_lease) == SLC_OK);
+        slc_op_storage_t gate_st{};
+        slc_lease_token_t gate_l2 = 0u;
+        auto noop_gate_cb = [](void*, slc_err_t, slc_lease_token_t) noexcept {};
+        SLC_CHECK(slc_gate_acquire_async(gate, nullptr, 1u, SLC_LANE_FAST, 50,
+                                         &gate_st, noop_gate_cb, nullptr,
+                                         &gate_l2, &ctx.gate_op) == SLC_PENDING);
+
+        auto lane_leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<CancelForkCtx*>(raw);
+            slc_op_storage_t lane_st{};
+            slc_err_t lrc = SLC_OK;
+            slc_op_t lane_op = nullptr;
+            auto noop_leaf = [](uint32_t, void*, void*) noexcept -> slc_err_t { return SLC_OK; };
+            auto noop_done = [](void*, slc_err_t, slc_err_t) noexcept {};
+            SLC_CHECK(slc_lane_run_async(c->lane, nullptr, 1u, SLC_LANE_FAST, &lane_st,
+                                         noop_leaf, nullptr, noop_done, nullptr,
+                                         &lrc, &lane_op) == SLC_PENDING);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+                bool g_cancelled = slc_op_cancel(c->gate_op);
+                bool l_cancelled = slc_op_cancel(lane_op);
+                _exit((!g_cancelled && !l_cancelled) ? 0 : 34);
+            }
+            c->child_pid = p;
+            SLC_CHECK(slc_op_cancel(lane_op));
+            return SLC_OK;
+        };
+
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+        SLC_CHECK(slc_lane_run_sync(lane, nullptr, 0u, SLC_LANE_FAST, lane_leaf, &ctx, &leaf_rc) == SLC_OK);
+        SLC_CHECK(leaf_rc == SLC_OK);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        SLC_CHECK(slc_op_cancel(ctx.gate_op));
+        SLC_CHECK(slc_gate_release(gate, held_lease) == SLC_OK);
+        SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
+        SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 5. BLOCK-4: ResourceLane init_permit & destroy_permit fork() */
+    {
+        struct PermitForkCtx {
+            int init_calls = 0;
+            int destroy_calls = 0;
+            pid_t init_child = -1;
+            pid_t destroy_child = -1;
+            bool in_init_child = false;
+            bool in_destroy_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_lane_ops_t ops{};
+        SLC_CHECK(slc_lane_ops_init(&ops, sizeof(ops)) == SLC_OK);
+        ops.init_permit = [](uint32_t pid, void* raw, void** out_ctx) noexcept -> slc_err_t {
+            auto* c = static_cast<PermitForkCtx*>(raw);
+            c->init_calls += 1;
+            *out_ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(pid + 1u));
+            if (pid == 0u) {
+                pid_t p = ::fork();
+                if (p == 0) {
+                    c->in_init_child = true;
+                } else {
+                    c->init_child = p;
+                }
+            }
+            return SLC_OK;
+        };
+        ops.destroy_permit = [](uint32_t pid, void* raw, void*) noexcept {
+            auto* c = static_cast<PermitForkCtx*>(raw);
+            c->destroy_calls += 1;
+            if (pid == 1u) {
+                pid_t p = ::fork();
+                if (p == 0) {
+                    c->in_destroy_child = true;
+                } else {
+                    c->destroy_child = p;
+                }
+            }
+        };
+        ops.user_ctx = &ctx;
+
+        slc_lane_options_t lopts{};
+        SLC_CHECK(slc_lane_options_init(&lopts, sizeof(lopts)) == SLC_OK);
+        lopts.capacity_k = 2u;
+        lopts.fast_reserve_k = 0u;
+        lopts.ops = &ops;
+        slc_lane_t lane = nullptr;
+        slc_err_t crc = slc_lane_create_ex(eng, &lopts, &lane);
+        if (ctx.in_init_child) {
+            _exit((crc == SLC_ERR_FORK_POISONED && lane == nullptr && ctx.init_calls == 1) ? 0 : 35);
+        }
+        SLC_CHECK(crc == SLC_OK);
+        SLC_CHECK(ctx.init_calls == 2);
+        SLC_CHECK(ctx.init_child > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.init_child, &st, 0) == ctx.init_child);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_err_t drc = slc_lane_destroy(lane);
+        if (ctx.in_destroy_child) {
+            _exit((drc == SLC_ERR_FORK_POISONED && ctx.destroy_calls == 1) ? 0 : 36);
+        }
+        SLC_CHECK(drc == SLC_OK);
+        SLC_CHECK(ctx.destroy_calls == 2);
+        SLC_CHECK(ctx.destroy_child > 0);
+        st = 0;
+        SLC_CHECK(::waitpid(ctx.destroy_child, &st, 0) == ctx.destroy_child);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 6. MAJOR-2: Engine workspace_ops.init & workspace_ops.destroy fork() */
+    {
+        struct WsForkCtx {
+            int init_calls = 0;
+            int destroy_calls = 0;
+            pid_t init_child = -1;
+            pid_t destroy_child = -1;
+            bool in_init_child = false;
+            bool in_destroy_child = false;
+        } ctx;
+        slc_slot_workspace_ops_t ws_ops{};
+        SLC_CHECK(slc_slot_workspace_ops_init(&ws_ops, sizeof(ws_ops)) == SLC_OK);
+        ws_ops.init = [](uint32_t sid, void* raw, void** out_ws) noexcept -> slc_err_t {
+            auto* c = static_cast<WsForkCtx*>(raw);
+            c->init_calls += 1;
+            *out_ws = reinterpret_cast<void*>(static_cast<uintptr_t>(sid + 1u));
+            if (sid == 0u) {
+                pid_t p = ::fork();
+                if (p == 0) {
+                    c->in_init_child = true;
+                } else {
+                    c->init_child = p;
+                }
+            }
+            return SLC_OK;
+        };
+        ws_ops.destroy = [](uint32_t sid, void* raw, void*) noexcept {
+            auto* c = static_cast<WsForkCtx*>(raw);
+            c->destroy_calls += 1;
+            if (sid == 1u) {
+                pid_t p = ::fork();
+                if (p == 0) {
+                    c->in_destroy_child = true;
+                } else {
+                    c->destroy_child = p;
+                }
+            }
+        };
+        ws_ops.user_ctx = &ctx;
+
+        slc_engine_options_t eopts{};
+        SLC_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+        eopts.compute_threads = 2u;
+        eopts.workspace_ops = &ws_ops;
+
+        slc_engine_t eng = nullptr;
+        slc_err_t crc = slc_engine_create(&eopts, &eng);
+        if (ctx.in_init_child) {
+            _exit((crc == SLC_ERR_FORK_POISONED && eng == nullptr && ctx.init_calls == 1) ? 0 : 37);
+        }
+        SLC_CHECK(crc == SLC_OK);
+        SLC_CHECK(ctx.init_calls == 2);
+        SLC_CHECK(ctx.init_child > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.init_child, &st, 0) == ctx.init_child);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_err_t drc = slc_engine_destroy(eng, 5000u);
+        if (ctx.in_destroy_child) {
+            _exit((drc == SLC_ERR_FORK_POISONED && ctx.destroy_calls == 1) ? 0 : 38);
+        }
+        SLC_CHECK(drc == SLC_OK);
+        SLC_CHECK(ctx.destroy_calls == 2);
+        SLC_CHECK(ctx.destroy_child > 0);
+        st = 0;
+        SLC_CHECK(::waitpid(ctx.destroy_child, &st, 0) == ctx.destroy_child);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+}
 #endif /* !defined(_WIN32) */
 
 /* --------------------------------------------------------------------------
@@ -5902,6 +6285,7 @@ void test_r7_blocks_and_majors() {
 int main() {
 #if !defined(_WIN32)
     test_m8_standalone_cq_fork_poison();
+    test_r10_fork_poison_regressions();
 #endif
     test_b1_dual_item_batch_self_destroy();
     test_rb1_dual_dispatcher_cq_causal_order();

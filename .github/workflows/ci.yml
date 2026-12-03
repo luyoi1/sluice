@@ -625,3 +625,68 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           python tests\scripts\audit_win32_exports.py build-hooks\exports_hooks.txt cmake\exports_whitelist.txt
           if errorlevel 1 exit /b %errorlevel%
+
+  windows-mingw:
+    name: Windows x64 MinGW-w64 (Release Shared + CTest + LoadLibraryW Smoke)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+
+      - name: Configure, Build & Test Release (Shared)
+        run: |
+          cmake -S . -B build-mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=ON \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-mingw -j 4
+          ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Audit MinGW DLL Exports (64 symbols) & LoadLibraryW Smoke
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+          wl = sorted(
+              l.strip().split()[0]
+              for l in pathlib.Path("cmake/exports_whitelist.txt").read_text().splitlines()
+              if l.strip() and not l.strip().startswith("#")
+          )
+          out = subprocess.check_output(["objdump", "-p", "build-mingw/libsluice.dll"], text=True, errors="replace")
+          in_tbl = False
+          actual = []
+          for line in out.splitlines():
+              if "[Ordinal/Name Pointer] Table" in line:
+                  in_tbl = True
+                  continue
+              if in_tbl:
+                  if not line.strip():
+                      break
+                  m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)\s*$", line)
+                  if not m:
+                      sys.exit(f"Unrecognized objdump export row: {line}")
+                  actual.append(m.group(1))
+          actual_sorted = sorted(actual)
+          if actual_sorted != wl:
+              sys.exit(f"MinGW export mismatch: actual={len(actual_sorted)} expected={len(wl)}")
+          print(f"[PASS] MinGW libsluice.dll exports exact {len(actual_sorted)} symbols")
+          PY
+          gcc -municode -std=c99 -Wall -Wextra -Werror tests/win32_loadlibrary_smoke.c -o build-mingw/win32_load_smoke.exe
+          ./build-mingw/win32_load_smoke.exe build-mingw/libsluice.dll

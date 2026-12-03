@@ -137,8 +137,10 @@ typedef struct slc_cq_node_s {
     _Alignas(8) unsigned char storage[48];
 #elif defined(__GNUC__) || defined(__clang__)
     unsigned char storage[48] __attribute__((aligned(8)));
+#elif defined(_MSC_VER)
+    __declspec(align(8)) unsigned char storage[48];
 #else
-#error "slc_cq_node_t requires C++11, C11, or GCC/Clang aligned(8) support"
+#error "slc_cq_node_t requires C++11, C11, GCC/Clang, or MSVC aligned(8) support"
 #endif
 } slc_cq_node_t;
 
@@ -468,6 +470,8 @@ SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane);
  *    slc_op_cancel(op) returns.
  * 3. Retirement: Once complete_fn / done_cb has been entered AND every concurrent slc_op_cancel(op)
  *    call has returned, L0 NEVER accesses slc_op_storage_t again and the caller may free it immediately.
+ * 4. POSIX fork() safety: If the owning Engine is fork-poisoned in a child process, slc_op_cancel(op)
+ *    does not acquire internal mutexes and safely returns false.
  */
 SLC_API bool slc_op_cancel(slc_op_t op);
 

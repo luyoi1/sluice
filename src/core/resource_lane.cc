@@ -200,6 +200,9 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
                 TlsCallbackScope cb_scope;
                 irc = local_ops.init_permit(i, local_ops.user_ctx, &lane->permits_[i].ctx);
             }
+            if (engine->is_fork_poisoned()) {
+                return SLC_ERR_FORK_POISONED;
+            }
             if (irc != SLC_OK) {
                 if (reserved_timer_slot) {
                     engine->timer_heap().release_slot();
@@ -209,6 +212,9 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
                     for (uint32_t j = i; j > 0; --j) {
                         local_ops.destroy_permit(j - 1u, local_ops.user_ctx,
                                                  lane->permits_[j - 1u].ctx);
+                        if (engine->is_fork_poisoned()) {
+                            return SLC_ERR_FORK_POISONED;
+                        }
                     }
                 }
                 engine->release_child_handle();
@@ -220,6 +226,9 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
 
     const slc_err_t reg_rc = engine->register_lane(lane);
     if (reg_rc != SLC_OK) {
+        if (reg_rc == SLC_ERR_FORK_POISONED) {
+            return SLC_ERR_FORK_POISONED;
+        }
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();
         }
@@ -227,6 +236,9 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
             TlsCallbackScope cb_scope;
             for (uint32_t j = local_opts.capacity_k; j > 0; --j) {
                 local_ops.destroy_permit(j - 1u, local_ops.user_ctx, lane->permits_[j - 1u].ctx);
+                if (engine->is_fork_poisoned()) {
+                    return SLC_ERR_FORK_POISONED;
+                }
             }
         }
         engine->release_child_handle();
@@ -472,7 +484,10 @@ void ResourceLaneCore::release_permit_and_append_batch(uint32_t permit_id,
     }
 }
 
-void ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept {
+bool ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept {
+    if (engine_->is_fork_poisoned()) {
+        return false;
+    }
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
     {
@@ -481,8 +496,11 @@ void ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept 
         drain_fifo_locked(batch_head, batch_tail);
     }
     if (batch_head != nullptr) {
-        (void)dispatch_op_batch(batch_head, batch_tail);
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return false;
+        }
     }
+    return !engine_->is_fork_poisoned();
 }
 
 slc_err_t ResourceLaneCore::run_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -620,6 +638,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             TlsCallbackScope cb_scope;
             leaf_rc = leaf_fn(pid, pctx, leaf_ctx);
         }
+        if (engine_->is_fork_poisoned()) {
+            return SLC_ERR_FORK_POISONED;
+        }
         if (track_latency_) {
             exec_hist_.record_ns_diff(t0, monotonic_now_ns());
         }
@@ -635,6 +656,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             if (!dispatch_op_batch(batch_head, batch_tail)) {
                 return SLC_ERR_FORK_POISONED;
             }
+        }
+        if (engine_->is_fork_poisoned()) {
+            return SLC_ERR_FORK_POISONED;
         }
 
         *out_leaf_rc_if_ok = leaf_rc;
@@ -803,10 +827,15 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
         TlsCallbackScope cb_scope;
         leaf_rc = leaf_fn(waiter.permit_id, waiter.permit_ctx, leaf_ctx);
     }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     if (track_latency_) {
         exec_hist_.record_ns_diff(t0, monotonic_now_ns());
     }
-    release_permit_and_dispatch(waiter.permit_id);
+    if (!release_permit_and_dispatch(waiter.permit_id)) {
+        return SLC_ERR_FORK_POISONED;
+    }
     if (out_leaf_rc != nullptr) {
         *out_leaf_rc = leaf_rc;
     }
@@ -814,6 +843,11 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
 }
 
 bool ResourceLaneCore::cancel_op_from_api(OpState* op) noexcept {
+    if (engine_->is_fork_poisoned()) {
+        op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
+        return false;
+    }
+
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
     bool cancelled = false;
@@ -970,6 +1004,9 @@ slc_err_t ResourceLaneCore::destroy() noexcept {
         TlsCallbackScope cb_scope;
         for (uint32_t j = capacity_k_; j > 0; --j) {
             ops_.destroy_permit(j - 1u, ops_.user_ctx, permits_[j - 1u].ctx);
+            if (engine_->is_fork_poisoned()) {
+                return SLC_ERR_FORK_POISONED;
+            }
         }
     }
     engine_->release_child_handle();

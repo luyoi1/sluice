@@ -2180,7 +2180,7 @@ def lane_transitions(
             if has_same_batch_unwoken_sync:
                 assert False, (
                     f"[ERR_SYNC_WAKE_AFTER_CB] [{cfg.name}] Async predecessor op {op_id} done_cb fired "
-                    f"before Pass 1b woke same-batch permit-granted sync successor in {s}"
+                    f"before Pass 1b woke same-batch sync successor (permit-granted or batch-cancelled) in {s}"
                 )
             ph2 = list(s.phases)
             cb2 = list(s.cb_counts)
@@ -2641,12 +2641,18 @@ def main():
     assert total_states <= 4_000_000, (
         f"Formal model state budget exceeded: {total_states} > 4,000,000"
     )
-    assert elapsed < 20.0, (
-        f"Formal model time budget exceeded: {elapsed:.2f}s >= 20.00s"
+    env_max_sec = os.environ.get("SLUICE_FORMAL_MAX_SECONDS")
+    if env_max_sec is not None and env_max_sec.strip() != "":
+        max_seconds = float(env_max_sec)
+    else:
+        cpus = max(1, os.cpu_count() or 1)
+        max_seconds = max(20.0, 240.0 / cpus)
+    assert elapsed < max_seconds, (
+        f"Formal model time budget exceeded: {elapsed:.2f}s >= {max_seconds:.2f}s"
     )
     print(
         f"check_op_lifecycle.py TOTAL PASSED: {len(SCENARIOS)} Gate + {len(LANE_SCENARIOS)} Lane scenarios, "
-        f"{total_states} reachable states, {total_terminals} terminal states, 0 violations ({elapsed:.2f}s).",
+        f"{total_states} reachable states, {total_terminals} terminal states, 0 violations ({elapsed:.2f}s, budget<{max_seconds:.2f}s).",
         flush=True,
     )
 

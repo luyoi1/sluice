@@ -129,9 +129,15 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
 
     for (uint32_t i = 0; i < n_threads; ++i) {
         slc_err_t rc = eng->slots_[i].init(i, opts.workspace_ops);
+        if (eng->is_fork_poisoned()) {
+            return SLC_ERR_FORK_POISONED;
+        }
         if (rc != SLC_OK) {
             for (uint32_t j = i; j > 0; --j) {
                 eng->slots_[j - 1].destroy();
+                if (eng->is_fork_poisoned()) {
+                    return SLC_ERR_FORK_POISONED;
+                }
             }
             delete eng;
             return rc;
@@ -145,6 +151,9 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         if (n == nullptr) {
             for (uint32_t j = n_threads; j > 0; --j) {
                 eng->slots_[j - 1].destroy();
+                if (eng->is_fork_poisoned()) {
+                    return SLC_ERR_FORK_POISONED;
+                }
             }
             delete eng;
             return SLC_ERR_NO_MEM;
@@ -195,6 +204,9 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         }
         for (uint32_t j = n_threads; j > 0; --j) {
             eng->slots_[j - 1].destroy();
+            if (eng->is_fork_poisoned()) {
+                return SLC_ERR_FORK_POISONED;
+            }
         }
         delete eng;
         return start_err;
@@ -222,6 +234,9 @@ bool EngineCore::in_any_worker_thread() noexcept {
 }
 
 slc_err_t EngineCore::register_group(GroupCore* g) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     LockGuard lk(registry_mu_);
     if (is_closing()) {
         return SLC_ERR_ENGINE_CLOSING;
@@ -235,6 +250,9 @@ void EngineCore::unregister_group(GroupCore* g) noexcept {
 }
 
 slc_err_t EngineCore::register_gate(ByteGateCore* g) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     LockGuard lk(registry_mu_);
     if (is_closing()) {
         return SLC_ERR_ENGINE_CLOSING;
@@ -248,6 +266,9 @@ void EngineCore::unregister_gate(ByteGateCore* g) noexcept {
 }
 
 slc_err_t EngineCore::register_lane(ResourceLaneCore* l) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     LockGuard lk(registry_mu_);
     if (is_closing()) {
         return SLC_ERR_ENGINE_CLOSING;
@@ -261,6 +282,9 @@ void EngineCore::unregister_lane(ResourceLaneCore* l) noexcept {
 }
 
 slc_err_t EngineCore::register_committer(OrderedCommitterCore* c) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     LockGuard lk(registry_mu_);
     if (is_closing()) {
         return SLC_ERR_ENGINE_CLOSING;
@@ -462,6 +486,9 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
     }
     for (uint32_t i = num_threads_; i > 0; --i) {
         slots_[i - 1].destroy();
+        if (is_fork_poisoned()) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
 
     delete this;

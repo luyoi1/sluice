@@ -29,7 +29,7 @@ _RE_NUM_NAMES = re.compile(r"^\s*(\d+)\s+number of names\s*$")
 _RE_TABLE_HEADER = re.compile(r"^\s*ordinal\s+hint\s+RVA\s+name\s*$")
 _RE_SUMMARY = re.compile(r"^\s*Summary\s*$")
 _RE_EXPORT_ROW = re.compile(
-    r"^\s*(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+(\S+)(?:\s+.*)?$"
+    r"^\s*(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+=\s+\S+)?\s*$"
 )
 
 
@@ -172,14 +172,14 @@ def _build_synthetic_dumpbin(
 def run_self_test(whitelist_path: pathlib.Path) -> int:
     whitelist = load_whitelist(whitelist_path)
 
-    # Case 1: valid 46-symbol table must pass.
+    # Case 1: valid 64-symbol whitelist table must pass.
     valid_text = _build_synthetic_dumpbin(whitelist)
     count, _ = audit_dumpbin_text(valid_text, whitelist)
     if count != len(whitelist):
         print(f"[FAIL] self-test case 1: expected {len(whitelist)}, got {count}", file=sys.stderr)
         return 1
 
-    # Case 2: 47th ordinal-only [NONAME] row must fail.
+    # Case 2: extra ordinal-only [NONAME] row must fail.
     noname_text = _build_synthetic_dumpbin(
         whitelist,
         num_functions=len(whitelist) + 1,
@@ -258,7 +258,26 @@ def run_self_test(whitelist_path: pathlib.Path) -> int:
             )
             return 1
 
-    print(f"[PASS] audit_win32_exports self-test (6/6 cases, whitelist={len(whitelist)} symbols)")
+    # Case 7: unexpected trailing garbage after symbol name must fail.
+    trailing_lines = valid_text.splitlines()
+    replaced_trailing = False
+    for i, line in enumerate(trailing_lines):
+        if line.strip().endswith(f" {whitelist[0]}"):
+            trailing_lines[i] = line + " unexpected_trailing_token"
+            replaced_trailing = True
+            break
+    if not replaced_trailing:
+        print("[FAIL] self-test case 7: failed to construct trailing-token row", file=sys.stderr)
+        return 1
+    trailing_text = "\n".join(trailing_lines) + "\n"
+    try:
+        audit_dumpbin_text(trailing_text, whitelist)
+        print("[FAIL] self-test case 7: trailing garbage after symbol name was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    print(f"[PASS] audit_win32_exports self-test (7/7 cases, whitelist={len(whitelist)} symbols)")
     return 0
 
 

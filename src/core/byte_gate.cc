@@ -886,6 +886,11 @@ slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes)
 }
 
 bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
+    if (engine_->is_fork_poisoned()) {
+        op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
+        return false;
+    }
+
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
     bool cancelled = false;

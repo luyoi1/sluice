@@ -31,6 +31,15 @@ _RE_SUMMARY = re.compile(r"^\s*Summary\s*$")
 _RE_EXPORT_ROW = re.compile(
     r"^\s*(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+=\s+\S+)?\s*$"
 )
+_RE_OBJDUMP_NUM_IN = re.compile(r"^\s*Number in:\s*$")
+_RE_OBJDUMP_EAT_COUNT = re.compile(r"^\s*Export Address Table\s+([0-9A-Fa-f]+)\s*$")
+_RE_OBJDUMP_NAME_COUNT = re.compile(r"^\s*\[Name Pointer/Ordinal\] Table\s+([0-9A-Fa-f]+)\s*$")
+_RE_OBJDUMP_EAT_HEADER = re.compile(r"^\s*Export Address Table\s+--\s+Ordinal Base\s+\d+\s*$")
+_RE_OBJDUMP_EAT_ROW = re.compile(
+    r"^\s*\[\s*(\d+)\]\s+\+base\[\s*(\d+)\]\s+([0-9A-Fa-f]+)\s+(?:Export RVA|Forwarder RVA\b.*|--\s*\(unused\))\s*$"
+)
+_RE_OBJDUMP_NAME_HEADER = re.compile(r"^\s*\[Ordinal/Name Pointer\] Table\s*$")
+_RE_OBJDUMP_NAME_ROW = re.compile(r"^\s*\[\s*(\d+)\]\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
 def load_whitelist(path: pathlib.Path) -> List[str]:
@@ -138,6 +147,131 @@ def audit_dumpbin_text(text: str, whitelist: List[str]) -> Tuple[int, List[str]]
         extra = sorted(set(actual_sorted) - set(whitelist))
         missing = sorted(set(whitelist) - set(actual_sorted))
         raise AuditError(f"export set mismatch: extra={extra}, missing={missing}")
+
+    return len(actual_sorted), actual_sorted
+
+
+def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List[str]]:
+    """Audit GNU binutils `objdump -p <dll>` PE export tables against whitelist.
+
+    Verifies:
+      - `Number in:` reports `Export Address Table == [Name Pointer/Ordinal] Table == len(whitelist)`.
+      - Every non-zero RVA entry in `Export Address Table -- Ordinal Base` maps 1-to-1 to a named
+        export in `[Ordinal/Name Pointer] Table` (rejects extra NONAME ordinal-only EAT exports).
+      - No duplicate EAT indices, no duplicate names, no `sluice_test_*` leaks, exact whitelist match.
+    """
+    num_functions: Optional[int] = None
+    num_names: Optional[int] = None
+    saw_number_in = False
+    saw_eat_header = False
+    saw_name_header = False
+
+    state = "scan"  # scan | number_in | eat | names
+    eat_seen_indices = set()
+    eat_nonzero_indices = set()
+    named_ordinals = set()
+    actual_names: List[str] = []
+    seen_names = set()
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if _RE_OBJDUMP_NUM_IN.match(line):
+            saw_number_in = True
+            state = "number_in"
+            continue
+        if _RE_OBJDUMP_EAT_HEADER.match(line):
+            saw_eat_header = True
+            state = "eat"
+            continue
+        if _RE_OBJDUMP_NAME_HEADER.match(line):
+            saw_name_header = True
+            state = "names"
+            continue
+
+        if state == "number_in":
+            if not line.strip():
+                state = "scan"
+                continue
+            m_eat = _RE_OBJDUMP_EAT_COUNT.match(line)
+            if m_eat:
+                num_functions = int(m_eat.group(1), 16)
+                continue
+            m_nm = _RE_OBJDUMP_NAME_COUNT.match(line)
+            if m_nm:
+                num_names = int(m_nm.group(1), 16)
+                continue
+            state = "scan"
+            continue
+
+        if state == "eat":
+            if not line.strip():
+                state = "scan"
+                continue
+            m_row = _RE_OBJDUMP_EAT_ROW.match(line)
+            if not m_row:
+                raise AuditError(f"line {lineno}: unrecognized objdump EAT row: {line.strip()}")
+            eat_idx = int(m_row.group(1))
+            rva_val = int(m_row.group(3), 16)
+            if eat_idx in eat_seen_indices:
+                raise AuditError(f"line {lineno}: duplicate objdump EAT index {eat_idx}")
+            eat_seen_indices.add(eat_idx)
+            if rva_val != 0:
+                eat_nonzero_indices.add(eat_idx)
+            continue
+
+        if state == "names":
+            if not line.strip():
+                state = "scan"
+                continue
+            m_row = _RE_OBJDUMP_NAME_ROW.match(line)
+            if not m_row:
+                raise AuditError(f"line {lineno}: unrecognized objdump name row: {line.strip()}")
+            ord_idx = int(m_row.group(1))
+            sym_name = m_row.group(2)
+            if ord_idx in named_ordinals:
+                raise AuditError(f"line {lineno}: duplicate objdump ordinal index {ord_idx}")
+            named_ordinals.add(ord_idx)
+            if sym_name in seen_names:
+                raise AuditError(f"line {lineno}: duplicate objdump exported symbol {sym_name}")
+            seen_names.add(sym_name)
+            if sym_name.startswith("sluice_test_"):
+                raise AuditError(f"line {lineno}: forbidden test hook exported: {sym_name}")
+            actual_names.append(sym_name)
+            continue
+
+    if not saw_number_in or not saw_eat_header or not saw_name_header:
+        raise AuditError(
+            f"missing objdump export section(s) (number_in={saw_number_in}, "
+            f"eat={saw_eat_header}, names={saw_name_header})"
+        )
+
+    expected_count = len(whitelist)
+    if num_functions is None or num_names is None:
+        raise AuditError(
+            f"missing objdump header counts (eat={num_functions}, names={num_names})"
+        )
+    if num_functions != expected_count or num_names != expected_count:
+        raise AuditError(
+            f"objdump header count mismatch: eat={num_functions}, names={num_names}, "
+            f"expected={expected_count}"
+        )
+    if len(eat_nonzero_indices) != expected_count:
+        raise AuditError(
+            f"objdump non-zero EAT entry count mismatch: actual={len(eat_nonzero_indices)}, "
+            f"expected={expected_count}"
+        )
+    if named_ordinals != eat_nonzero_indices:
+        unnamed = sorted(eat_nonzero_indices - named_ordinals)
+        dangling = sorted(named_ordinals - eat_nonzero_indices)
+        raise AuditError(
+            f"objdump EAT vs Name table mismatch (ordinal-only NONAME exports?): "
+            f"unnamed_eat_indices={unnamed}, dangling_name_indices={dangling}"
+        )
+
+    actual_sorted = sorted(actual_names)
+    if actual_sorted != whitelist:
+        extra = sorted(set(actual_sorted) - set(whitelist))
+        missing = sorted(set(whitelist) - set(actual_sorted))
+        raise AuditError(f"objdump export set mismatch: extra={extra}, missing={missing}")
 
     return len(actual_sorted), actual_sorted
 
@@ -277,23 +411,97 @@ def run_self_test(whitelist_path: pathlib.Path) -> int:
     except AuditError:
         pass
 
-    print(f"[PASS] audit_win32_exports self-test (7/7 cases, whitelist={len(whitelist)} symbols)")
+    def _build_synthetic_objdump(
+        names: List[str],
+        num_functions: Optional[int] = None,
+        num_names: Optional[int] = None,
+        extra_eat_rows: Optional[List[str]] = None,
+    ) -> str:
+        nf = len(names) if num_functions is None else num_functions
+        nn = len(names) if num_names is None else num_names
+        lines = [
+            "build-mingw/libsluice.dll:     file format pei-x86-64",
+            "",
+            "Number in:",
+            f"\tExport Address Table \t\t{nf:08x}",
+            f"\t[Name Pointer/Ordinal] Table\t{nn:08x}",
+            "",
+            "Table Addresses",
+            "\tExport Address Table \t\t00001000",
+            "\tName Pointer Table \t\t00002000",
+            "\tOrdinal Table \t\t\t00003000",
+            "",
+            "Export Address Table -- Ordinal Base 1",
+        ]
+        for idx in range(len(names)):
+            lines.append(f"\t[{idx:4d}] +base[{idx + 1:4d}] {0x1000 + idx * 16:04x} Export RVA")
+        if extra_eat_rows:
+            lines.extend(extra_eat_rows)
+        lines.extend(["", "[Ordinal/Name Pointer] Table"])
+        for idx, sym in enumerate(names):
+            lines.append(f"\t[{idx:4d}] {sym}")
+        lines.append("")
+        return "\n".join(lines)
+
+    # Case 8: valid 64-symbol MinGW objdump -p output must pass.
+    valid_objdump = _build_synthetic_objdump(whitelist)
+    obj_count, _ = audit_mingw_objdump_text(valid_objdump, whitelist)
+    if obj_count != len(whitelist):
+        print(f"[FAIL] self-test case 8: expected {len(whitelist)}, got {obj_count}", file=sys.stderr)
+        return 1
+
+    # Case 9: extra non-zero EAT entry (ordinal-only NONAME export) in MinGW objdump -p must fail.
+    extra_idx = len(whitelist)
+    noname_objdump = _build_synthetic_objdump(
+        whitelist,
+        num_functions=len(whitelist) + 1,
+        num_names=len(whitelist),
+        extra_eat_rows=[f"\t[{extra_idx:4d}] +base[{extra_idx + 1:4d}] 9000 Export RVA"],
+    )
+    try:
+        audit_mingw_objdump_text(noname_objdump, whitelist)
+        print("[FAIL] self-test case 9: extra non-zero MinGW EAT entry was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 10: spoofed header count matching 64 but extra non-zero EAT row present must also fail.
+    spoof_objdump = _build_synthetic_objdump(
+        whitelist,
+        num_functions=len(whitelist),
+        num_names=len(whitelist),
+        extra_eat_rows=[f"\t[{extra_idx:4d}] +base[{extra_idx + 1:4d}] 9000 Export RVA"],
+    )
+    try:
+        audit_mingw_objdump_text(spoof_objdump, whitelist)
+        print("[FAIL] self-test case 10: extra non-zero EAT row with spoofed header was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    print(f"[PASS] audit_win32_exports self-test (10/10 cases, whitelist={len(whitelist)} symbols)")
     return 0
 
 
 def main(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit dumpbin /EXPORTS output against Sluice's exports_whitelist.txt."
+        description="Audit dumpbin /EXPORTS or MinGW objdump -p output against Sluice's exports_whitelist.txt."
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in positive and negative control self-tests (including [NONAME]).",
+        help="Run built-in positive and negative control self-tests (dumpbin + MinGW objdump).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("dumpbin", "objdump"),
+        default="dumpbin",
+        help="Input dump format: 'dumpbin' (MSVC dumpbin /EXPORTS, default) or 'objdump' (MinGW objdump -p).",
     )
     parser.add_argument(
         "dumpbin_file",
         nargs="?",
-        help="Path to dumpbin /EXPORTS text file (or optional whitelist_file with --self-test).",
+        help="Path to dumpbin /EXPORTS or objdump -p text file (or optional whitelist_file with --self-test).",
     )
     parser.add_argument(
         "whitelist_file",
@@ -320,18 +528,24 @@ def main(argv: List[str]) -> int:
     dumpbin_path = pathlib.Path(args.dumpbin_file)
     wl_path = pathlib.Path(args.whitelist_file)
     if not dumpbin_path.is_file():
-        print(f"[FAIL] dumpbin output file not found: {dumpbin_path}", file=sys.stderr)
+        print(f"[FAIL] export dump file not found: {dumpbin_path}", file=sys.stderr)
         return 1
 
     try:
         whitelist = load_whitelist(wl_path)
         text = dumpbin_path.read_text(encoding="utf-8", errors="replace")
-        count, _ = audit_dumpbin_text(text, whitelist)
+        if args.format == "objdump":
+            count, _ = audit_mingw_objdump_text(text, whitelist)
+        else:
+            count, _ = audit_dumpbin_text(text, whitelist)
     except AuditError as exc:
-        print(f"[FAIL] Win32 DLL export audit failed: {exc}", file=sys.stderr)
+        print(f"[FAIL] Win32 DLL export audit ({args.format}) failed: {exc}", file=sys.stderr)
         return 1
 
-    print(f"[PASS] Win32 DLL export audit passed: {count} exact whitelisted symbols (0 [NONAME], 0 extras)")
+    print(
+        f"[PASS] Win32 DLL export audit ({args.format}) passed: "
+        f"{count} exact whitelisted symbols (0 [NONAME], 0 extras)"
+    )
     return 0
 
 

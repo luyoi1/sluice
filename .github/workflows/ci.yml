@@ -660,33 +660,9 @@ jobs:
           cmake --build build-mingw -j 4
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
 
-      - name: Audit MinGW DLL Exports (64 symbols) & LoadLibraryW Smoke
+      - name: Audit MinGW DLL Exports (64 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
-          python3 - <<'PY'
-          import pathlib, re, subprocess, sys
-          wl = sorted(
-              l.strip().split()[0]
-              for l in pathlib.Path("cmake/exports_whitelist.txt").read_text().splitlines()
-              if l.strip() and not l.strip().startswith("#")
-          )
-          out = subprocess.check_output(["objdump", "-p", "build-mingw/libsluice.dll"], text=True, errors="replace")
-          in_tbl = False
-          actual = []
-          for line in out.splitlines():
-              if "[Ordinal/Name Pointer] Table" in line:
-                  in_tbl = True
-                  continue
-              if in_tbl:
-                  if not line.strip():
-                      break
-                  m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)\s*$", line)
-                  if not m:
-                      sys.exit(f"Unrecognized objdump export row: {line}")
-                  actual.append(m.group(1))
-          actual_sorted = sorted(actual)
-          if actual_sorted != wl:
-              sys.exit(f"MinGW export mismatch: actual={len(actual_sorted)} expected={len(wl)}")
-          print(f"[PASS] MinGW libsluice.dll exports exact {len(actual_sorted)} symbols")
-          PY
+          objdump -p build-mingw/libsluice.dll > build-mingw/exports_mingw.txt
+          python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt
           gcc -municode -std=c99 -Wall -Wextra -Werror tests/win32_loadlibrary_smoke.c -o build-mingw/win32_load_smoke.exe
           ./build-mingw/win32_load_smoke.exe build-mingw/libsluice.dll

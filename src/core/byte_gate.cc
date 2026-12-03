@@ -908,7 +908,9 @@ bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
     op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
 
     if (cancelled && batch_head != nullptr) {
-        (void)dispatch_op_batch(batch_head, batch_tail);
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return false;
+        }
     }
     return cancelled;
 }

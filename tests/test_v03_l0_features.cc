@@ -905,6 +905,128 @@ void test_r10_fork_poison_regressions() {
         SLC_CHECK(::waitpid(ctx.destroy_child, &st, 0) == ctx.destroy_child);
         SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
+
+    /* 7. R10-M1 (ByteGate): slc_op_cancel -> CQ wake_fn fork() returns false in child */
+    {
+        struct GateCancelWakeForkCtx {
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_gate_t gate = make_gate_ex(eng, 100, 0);
+        slc_cq_t cq = nullptr;
+        slc_cq_options_t cq_opts{};
+        SLC_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+        cq_opts.wake_fn = [](void* raw) noexcept {
+            auto* c = static_cast<GateCancelWakeForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+        };
+        cq_opts.wake_ctx = &ctx;
+        SLC_CHECK(slc_cq_create(&cq_opts, &cq) == SLC_OK);
+
+        slc_lease_token_t held = 0u;
+        SLC_CHECK(slc_gate_acquire_sync(gate, nullptr, 0u, SLC_LANE_FAST, 100, &held) == SLC_OK);
+
+        slc_op_attrs_t attrs{};
+        SLC_CHECK(slc_op_attrs_init(&attrs, sizeof(attrs)) == SLC_OK);
+        attrs.cq_or_null = cq;
+        attrs.user_tag = 8301u;
+        slc_op_storage_t op_st{};
+        slc_lease_token_t out_l = 0u;
+        slc_op_t op = nullptr;
+        SLC_CHECK(slc_gate_acquire_async_ex(gate, nullptr, 1u, SLC_LANE_FAST, 50, &attrs,
+                                            &op_st, nullptr, nullptr, &out_l, &op) == SLC_PENDING);
+
+        bool cancelled = slc_op_cancel(op);
+        if (ctx.in_child) {
+            _exit(!cancelled ? 0 : 39);
+        }
+        SLC_CHECK(cancelled);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_cq_event_t ev{};
+        uint32_t fl = 0u;
+        SLC_CHECK(slc_cq_drain(cq, &ev, 1u, &fl) == 1u);
+        SLC_CHECK(ev.kind == SLC_CQ_EVENT_GATE && ev.op_ec == SLC_ERR_CANCELLED && ev.user_tag == 8301u);
+        SLC_CHECK(slc_gate_release(gate, held) == SLC_OK);
+        SLC_CHECK(slc_cq_close(cq) == SLC_OK);
+        SLC_CHECK(slc_cq_destroy(cq) == SLC_OK);
+        SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    /* 8. R10-M1 (ResourceLane): slc_op_cancel -> CQ wake_fn fork() returns false in child */
+    {
+        struct LaneCancelWakeForkCtx {
+            slc_lane_t lane = nullptr;
+            slc_cq_t cq = nullptr;
+            slc_op_storage_t op_st{};
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } ctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_lane_t lane = make_lane_ex(eng, 1u, 0u);
+        ctx.lane = lane;
+
+        slc_cq_options_t cq_opts{};
+        SLC_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+        cq_opts.wake_fn = [](void* raw) noexcept {
+            auto* c = static_cast<LaneCancelWakeForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+        };
+        cq_opts.wake_ctx = &ctx;
+        SLC_CHECK(slc_cq_create(&cq_opts, &ctx.cq) == SLC_OK);
+
+        auto lane_leaf = [](uint32_t, void*, void* raw) noexcept -> slc_err_t {
+            auto* c = static_cast<LaneCancelWakeForkCtx*>(raw);
+            slc_op_attrs_t attrs{};
+            SLC_CHECK(slc_op_attrs_init(&attrs, sizeof(attrs)) == SLC_OK);
+            attrs.cq_or_null = c->cq;
+            attrs.user_tag = 8302u;
+            slc_err_t lrc = SLC_OK;
+            slc_op_t op = nullptr;
+            auto noop_leaf = [](uint32_t, void*, void*) noexcept -> slc_err_t { return SLC_OK; };
+            SLC_CHECK(slc_lane_run_async_ex(c->lane, nullptr, 1u, SLC_LANE_FAST, &attrs,
+                                            &c->op_st, noop_leaf, nullptr, nullptr, nullptr,
+                                            &lrc, &op) == SLC_PENDING);
+            bool cancelled = slc_op_cancel(op);
+            if (c->in_child) {
+                _exit(!cancelled ? 0 : 40);
+            }
+            SLC_CHECK(cancelled);
+            return SLC_OK;
+        };
+
+        slc_err_t leaf_rc = SLC_ERR_INTERNAL;
+        SLC_CHECK(slc_lane_run_sync(lane, nullptr, 0u, SLC_LANE_FAST, lane_leaf, &ctx, &leaf_rc) == SLC_OK);
+        SLC_CHECK(leaf_rc == SLC_OK);
+        SLC_CHECK(ctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(ctx.child_pid, &st, 0) == ctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_cq_event_t ev{};
+        uint32_t fl = 0u;
+        SLC_CHECK(slc_cq_drain(ctx.cq, &ev, 1u, &fl) == 1u);
+        SLC_CHECK(ev.kind == SLC_CQ_EVENT_LANE && ev.op_ec == SLC_ERR_CANCELLED && ev.user_tag == 8302u);
+        SLC_CHECK(slc_cq_close(ctx.cq) == SLC_OK);
+        SLC_CHECK(slc_cq_destroy(ctx.cq) == SLC_OK);
+        SLC_CHECK(slc_lane_destroy(lane) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
 }
 #endif /* !defined(_WIN32) */
 

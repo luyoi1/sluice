@@ -14,6 +14,7 @@
 namespace sluice {
 namespace core {
 
+class CompletionQueueCore;
 class EngineCore;
 
 class GroupCore {
@@ -36,6 +37,8 @@ public:
     slc_err_t request_cancel(uint32_t from_ordinal, slc_err_t reason) noexcept;
     slc_err_t report_error(uint32_t failing_ordinal, slc_err_t err) noexcept;
     slc_err_t min_error(uint32_t* out_ord, slc_err_t* out_err) const noexcept;
+    slc_err_t notify_on_drained(CompletionQueueCore* cq, slc_cq_node_t* raw_node,
+                                void* user_ctx, uint64_t user_tag) noexcept;
     slc_err_t get_stats(slc_group_stats_t& out) const noexcept;
     slc_err_t destroy() noexcept;
 
@@ -45,10 +48,11 @@ public:
     /* Hooks for Gate/Lane/TimerHeap/EngineCore respecting GroupCore::mu_ -> Gate::mu_/Lane::mu_ */
     void lock_mutex() noexcept { mu_.lock(); }
     void unlock_mutex() noexcept { mu_.unlock(); }
-    bool is_cancelled_at_locked(uint32_t ordinal, slc_err_t* out_err) noexcept;
+    bool check_op_admission_locked(uint32_t ordinal, slc_err_t* out_err) noexcept;
     void link_pending_op_locked(OpState* op) noexcept;
-    void unlink_pending_op(OpState* op) noexcept;
-    void on_soft_timeout() noexcept;
+    bool unlink_pending_op(OpState* op) noexcept;
+    void on_op_delivered(CqNode*& pbn_head, CqNode*& pbn_tail) noexcept;
+    void on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noexcept;
     void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
 
     uint64_t cancel_watermark(std::memory_order order = std::memory_order_acquire) const noexcept {
@@ -71,6 +75,8 @@ private:
     void record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) noexcept;
     void cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
                                     OpState*& batch_head, OpState*& batch_tail) noexcept;
+    slc_err_t compute_min_error_locked() const noexcept;
+    CqNode* take_notify_if_ready_locked(CompletionQueueCore** out_cq) noexcept;
 
     EngineCore* const      engine_;
     const slc_lane_class_t lane_cls_;
@@ -87,7 +93,14 @@ private:
     /* Intrusive list of pending Gate/Lane OpState waiters linked to this GroupCore */
     OpState* pending_ops_head_ = nullptr;
     OpState* pending_ops_tail_ = nullptr;
-    uint64_t in_flight_group_ops_ = 0;
+    uint64_t pending_list_ops_ = 0;
+    uint64_t undelivered_group_ops_ = 0;
+
+    /* Single-slot non-blocking GROUP_DRAINED CQ notification */
+    CompletionQueueCore* notify_cq_ = nullptr;
+    CqNode*              notify_node_ = nullptr;
+    void*                notify_ctx_ = nullptr;
+    uint64_t             notify_tag_ = 0;
 
     /* Suffix pruning watermark: tasks/ops with ordinal >= cancel_from_ordinal_ are cancelled */
     bool     cancel_active_ = false;

@@ -1,8 +1,11 @@
 #include "core/group_core.h"
 
 #include "core/byte_gate.h"
+#include "core/completion_queue.h"
 #include "core/priority_pool.h"
 #include "core/resource_lane.h"
+#include "core/timer_heap.h"
+#include "core/worker_slot.h"
 
 #include <algorithm>
 #include <new>
@@ -16,6 +19,7 @@
 extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_pass1_step(void);
 extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_watermark_published(
     void* grp, uint64_t watermark);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_destroy_wait_enter(void);
 #endif
 
 namespace sluice {
@@ -53,10 +57,11 @@ slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
         return SLC_ERR_NO_MEM;
     }
     engine->add_child_handle();
-    if (!engine->register_group(grp)) {
+    const slc_err_t reg_rc = engine->register_group(grp);
+    if (reg_rc != SLC_OK) {
         engine->release_child_handle();
         delete grp;
-        return SLC_ERR_ENGINE_CLOSING;
+        return reg_rc;
     }
 
     if (soft_deadline_ms > 0u) {
@@ -126,7 +131,7 @@ void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) no
 }
 
 void GroupCore::check_deadline_at_locked(uint64_t now_ms) noexcept {
-    if (soft_deadline_ms_ > 0 && state_ != State::Drained) {
+    if (soft_deadline_ms_ > 0 && (state_ != State::Drained || pending_list_ops_ > 0u)) {
         if (now_ms >= deadline_abs_ms_) {
             record_cancel_locked(0u, SLC_ERR_TIMEOUT);
         }
@@ -134,12 +139,44 @@ void GroupCore::check_deadline_at_locked(uint64_t now_ms) noexcept {
 }
 
 void GroupCore::check_deadline_locked() noexcept {
-    if (soft_deadline_ms_ > 0 && state_ != State::Drained) {
+    if (soft_deadline_ms_ > 0 && (state_ != State::Drained || pending_list_ops_ > 0u)) {
         check_deadline_at_locked(monotonic_now_ms());
     }
 }
 
-bool GroupCore::is_cancelled_at_locked(uint32_t ordinal, slc_err_t* out_err) noexcept {
+slc_err_t GroupCore::compute_min_error_locked() const noexcept {
+    if (has_task_err_) {
+        return min_err_;
+    }
+    if (has_term_reason_) {
+        return term_reason_;
+    }
+    return SLC_OK;
+}
+
+CqNode* GroupCore::take_notify_if_ready_locked(CompletionQueueCore** out_cq) noexcept {
+    if (state_ == State::Drained && undelivered_group_ops_ == 0u && notify_node_ != nullptr) {
+        CqNode* n = notify_node_;
+        CompletionQueueCore* cq = notify_cq_;
+        n->link.kind = SLC_CQ_EVENT_GROUP_DRAINED;
+        n->op_ec = static_cast<int32_t>(compute_min_error_locked());
+        n->leaf_rc = static_cast<int32_t>(SLC_OK);
+        n->user_ctx = notify_ctx_;
+        n->user_tag = notify_tag_;
+        n->aux_ptr = cq;
+        notify_node_ = nullptr;
+        notify_cq_ = nullptr;
+        notify_ctx_ = nullptr;
+        notify_tag_ = 0u;
+        if (out_cq != nullptr) {
+            *out_cq = cq;
+        }
+        return n;
+    }
+    return nullptr;
+}
+
+bool GroupCore::check_op_admission_locked(uint32_t ordinal, slc_err_t* out_err) noexcept {
     check_deadline_locked();
     if (cancel_active_ && ordinal >= cancel_from_ordinal_) {
         if (out_err != nullptr) {
@@ -147,9 +184,15 @@ bool GroupCore::is_cancelled_at_locked(uint32_t ordinal, slc_err_t* out_err) noe
                 ? term_reason_
                 : SLC_ERR_CANCELLED;
         }
-        return true;
+        return false;
     }
-    return false;
+    if (state_ == State::Drained) {
+        if (out_err != nullptr) {
+            *out_err = SLC_ERR_BUSY;
+        }
+        return false;
+    }
+    return true;
 }
 
 void GroupCore::link_pending_op_locked(OpState* op) noexcept {
@@ -163,14 +206,15 @@ void GroupCore::link_pending_op_locked(OpState* op) noexcept {
     pending_ops_tail_ = op;
     op->grp_linked = true;
     op->grp_cancel_sent = false;
-    ++in_flight_group_ops_;
-    stat_pending_ops_.store(in_flight_group_ops_, std::memory_order_relaxed);
+    ++pending_list_ops_;
+    ++undelivered_group_ops_;
+    stat_pending_ops_.store(undelivered_group_ops_, std::memory_order_relaxed);
 }
 
-void GroupCore::unlink_pending_op(OpState* op) noexcept {
+bool GroupCore::unlink_pending_op(OpState* op) noexcept {
     LockGuard lk(mu_);
     if (!op->grp_linked) {
-        return;
+        return false;
     }
     if (op->grp_prev != nullptr) {
         op->grp_prev->grp_next = op->grp_next;
@@ -185,26 +229,38 @@ void GroupCore::unlink_pending_op(OpState* op) noexcept {
     op->grp_prev = nullptr;
     op->grp_next = nullptr;
     op->grp_linked = false;
-    if (in_flight_group_ops_ > 0u) {
-        --in_flight_group_ops_;
-        stat_pending_ops_.store(in_flight_group_ops_, std::memory_order_relaxed);
+    if (pending_list_ops_ > 0u) {
+        --pending_list_ops_;
     }
-    if (in_flight_group_ops_ == 0u && state_ == State::Drained) {
+    return true;
+}
+
+void GroupCore::on_op_delivered(CqNode*& pbn_head, CqNode*& pbn_tail) noexcept {
+    LockGuard lk(mu_);
+    if (undelivered_group_ops_ > 0u) {
+        --undelivered_group_ops_;
+        stat_pending_ops_.store(undelivered_group_ops_, std::memory_order_relaxed);
+    }
+    if (undelivered_group_ops_ == 0u && state_ == State::Drained) {
         drained_cv_.notify_all();
+        CompletionQueueCore* cq = nullptr;
+        if (CqNode* n = take_notify_if_ready_locked(&cq)) {
+            n->link.next.store(nullptr, std::memory_order_relaxed);
+            n->aux_ptr = cq;
+            if (pbn_tail != nullptr) {
+                pbn_tail->link.next.store(&n->link, std::memory_order_relaxed);
+            } else {
+                pbn_head = n;
+            }
+            pbn_tail = n;
+        }
     }
 }
 
 void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
                                            OpState*& batch_head, OpState*& batch_tail) noexcept {
-    /* Publish the atomic cancel watermark BEFORE Pass 1 so any concurrent Gate/Lane
-     * release() -> drain_fifo_locked() between Pass 1 steps observes the cancellation
-     * and cancels covered ops instead of granting them. */
     publish_cancel_watermark_locked(from_ordinal, reason);
 
-    /* Holding GroupCore::mu_ while acquiring Gate::mu_ / Lane::mu_ strictly obeys
-     * the global acyclic partial order: GroupCore::mu_ -> Gate::mu_ / Lane::mu_.
-     * Pass 1 removes all matching queued ops from their Gate/Lane FIFOs atomically before
-     * Pass 2 drains each affected Gate/Lane once, preventing mid-loop grants to same-group ops. */
     OpState* cur = pending_ops_head_;
     while (cur != nullptr) {
         OpState* next = cur->grp_next;
@@ -244,26 +300,19 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
     }
 }
 
-void GroupCore::on_soft_timeout() noexcept {
-    OpState* batch_head = nullptr;
-    OpState* batch_tail = nullptr;
-    {
-        LockGuard lk(mu_);
-        if (state_ == State::Drained) {
-            return;
-        }
-        record_cancel_locked(0u, SLC_ERR_TIMEOUT);
-        cancel_matching_ops_locked(0u, SLC_ERR_TIMEOUT, batch_head, batch_tail);
-        drained_cv_.notify_all();
+void GroupCore::on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noexcept {
+    LockGuard lk(mu_);
+    if (state_ == State::Drained && pending_list_ops_ == 0u) {
+        return;
     }
-    if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
-    }
+    record_cancel_locked(0u, SLC_ERR_TIMEOUT);
+    cancel_matching_ops_locked(0u, SLC_ERR_TIMEOUT, batch_head, batch_tail);
+    drained_cv_.notify_all();
 }
 
 void GroupCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept {
     LockGuard lk(mu_);
-    if (state_ != State::Drained) {
+    if (state_ != State::Drained || pending_list_ops_ > 0u) {
         record_cancel_locked(0u, SLC_ERR_ENGINE_CLOSING);
         cancel_matching_ops_locked(0u, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
     }
@@ -309,13 +358,22 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
                                       this, ordinal, pass_raw, false,
                                       release_gate, lease_to_release);
     if (post_rc != SLC_OK) {
-        LockGuard lk(mu_);
-        --active_tickets_;
-        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
-        if (state_ == State::Sealed && active_tickets_ == 0) {
-            state_ = State::Drained;
-            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-            drained_cv_.notify_all();
+        CqNode* fire_node = nullptr;
+        CompletionQueueCore* fire_cq = nullptr;
+        {
+            LockGuard lk(mu_);
+            --active_tickets_;
+            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+            if (state_ == State::Sealed && active_tickets_ == 0u) {
+                state_ = State::Drained;
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                drained_cv_.notify_all();
+                fire_node = take_notify_if_ready_locked(&fire_cq);
+            }
+        }
+        if (fire_node != nullptr) {
+            fire_node->aux_ptr = nullptr;
+            fire_cq->enqueue_link(&fire_node->link);
         }
         return post_rc;
     }
@@ -327,15 +385,24 @@ slc_err_t GroupCore::seal() noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    LockGuard lk(mu_);
-    if (state_ == State::Open) {
-        state_ = State::Sealed;
-        stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-        if (active_tickets_ == 0) {
-            state_ = State::Drained;
+    CqNode* fire_node = nullptr;
+    CompletionQueueCore* fire_cq = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (state_ == State::Open) {
+            state_ = State::Sealed;
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-            drained_cv_.notify_all();
+            if (active_tickets_ == 0u) {
+                state_ = State::Drained;
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                drained_cv_.notify_all();
+                fire_node = take_notify_if_ready_locked(&fire_cq);
+            }
         }
+    }
+    if (fire_node != nullptr) {
+        fire_node->aux_ptr = nullptr;
+        fire_cq->enqueue_link(&fire_node->link);
     }
     return SLC_OK;
 }
@@ -350,85 +417,154 @@ bool GroupCore::try_begin_task(uint32_t ordinal) noexcept {
 }
 
 void GroupCore::finish_task() noexcept {
-    LockGuard lk(mu_);
-    if (active_tickets_ > 0) {
-        --active_tickets_;
-        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+    CqNode* fire_node = nullptr;
+    CompletionQueueCore* fire_cq = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (active_tickets_ > 0u) {
+            --active_tickets_;
+            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+        }
+        stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
+        if (state_ == State::Sealed && active_tickets_ == 0u) {
+            state_ = State::Drained;
+            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+            drained_cv_.notify_all();
+            fire_node = take_notify_if_ready_locked(&fire_cq);
+        }
     }
-    stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
-    if (state_ == State::Sealed && active_tickets_ == 0) {
-        state_ = State::Drained;
-        stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-        drained_cv_.notify_all();
+    if (fire_node != nullptr) {
+        fire_node->aux_ptr = nullptr;
+        fire_cq->enqueue_link(&fire_node->link);
     }
+}
+
+slc_err_t GroupCore::notify_on_drained(CompletionQueueCore* cq, slc_cq_node_t* raw_node,
+                                       void* user_ctx, uint64_t user_tag) noexcept {
+    if (cq == nullptr || raw_node == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned() || cq->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    CqNode* n = nullptr;
+    slc_err_t rc = CompletionQueueCore::arm_cq_node(raw_node, &n);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    if (!cq->try_add_binding()) {
+        n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    bool fire_now = false;
+    mu_.lock();
+    if (notify_node_ != nullptr) {
+        n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
+        mu_.unlock();
+        cq->release_binding();
+        return SLC_ERR_BUSY;
+    }
+    if (state_ == State::Drained && undelivered_group_ops_ == 0u) {
+        n->link.kind = SLC_CQ_EVENT_GROUP_DRAINED;
+        n->op_ec = static_cast<int32_t>(compute_min_error_locked());
+        n->leaf_rc = static_cast<int32_t>(SLC_OK);
+        n->user_ctx = user_ctx;
+        n->user_tag = user_tag;
+        n->aux_ptr = nullptr;
+        fire_now = true;
+    } else {
+        notify_cq_ = cq;
+        notify_node_ = n;
+        notify_ctx_ = user_ctx;
+        notify_tag_ = user_tag;
+    }
+    mu_.unlock();
+
+    if (fire_now) {
+        cq->enqueue_link(&n->link);
+    }
+    return SLC_OK;
 }
 
 slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx) noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    if (EngineCore::in_any_worker_thread() || tls_in_any_sluice_callback()) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
 
+    CqNode* fire_node = nullptr;
+    CompletionQueueCore* fire_cq = nullptr;
     {
         LockGuard lk(mu_);
         if (state_ == State::Drained) {
             return SLC_OK;
         }
-        /* Calling wait_sync from a worker thread of the SAME engine before Drained risks deadlock;
-         * workers of a DIFFERENT engine are allowed to wait without false-positive deadlock error. */
-        if (engine_->in_worker_thread()) {
-            return SLC_ERR_WOULD_DEADLOCK;
-        }
         if (state_ == State::Open) {
             state_ = State::Sealed;
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-            if (active_tickets_ == 0) {
+            if (active_tickets_ == 0u) {
                 state_ = State::Drained;
                 stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
                 drained_cv_.notify_all();
-                return SLC_OK;
+                fire_node = take_notify_if_ready_locked(&fire_cq);
             }
         }
 
-        for (;;) {
-            const uint64_t now = monotonic_now_ms();
-            check_deadline_at_locked(now);
-            if (state_ == State::Drained) {
-                return SLC_OK;
-            }
-            const bool deadline_pending = (soft_deadline_ms_ > 0 && now < deadline_abs_ms_);
-            if (poll_or_null != nullptr || deadline_pending) {
-                uint64_t next_wake = deadline_abs_ms_;
-                if (poll_or_null != nullptr) {
-                    next_wake = saturating_add_ms(now, 10u);
-                    if (deadline_pending && deadline_abs_ms_ < next_wake) {
-                        next_wake = deadline_abs_ms_;
-                    }
-                }
-                (void)drained_cv_.wait_until_ms(mu_, next_wake);
+        if (state_ != State::Drained) {
+            for (;;) {
+                const uint64_t now = monotonic_now_ms();
+                check_deadline_at_locked(now);
                 if (state_ == State::Drained) {
-                    return SLC_OK;
+                    break;
                 }
-                if (poll_or_null != nullptr) {
-                    mu_.unlock();
-                    slc_err_t poll_rc = poll_or_null(poll_ctx);
-                    mu_.lock();
-                    if (poll_rc < 0) {
-                        OpState* batch_head = nullptr;
-                        OpState* batch_tail = nullptr;
-                        record_cancel_locked(0u, poll_rc);
-                        cancel_matching_ops_locked(0u, poll_rc, batch_head, batch_tail);
-                        if (batch_head != nullptr) {
-                            mu_.unlock();
-                            dispatch_op_batch(batch_head, batch_tail);
-                            mu_.lock();
+                const bool deadline_pending = (soft_deadline_ms_ > 0 && now < deadline_abs_ms_);
+                if (poll_or_null != nullptr || deadline_pending) {
+                    uint64_t next_wake = deadline_abs_ms_;
+                    if (poll_or_null != nullptr) {
+                        next_wake = saturating_add_ms(now, 10u);
+                        if (deadline_pending && deadline_abs_ms_ < next_wake) {
+                            next_wake = deadline_abs_ms_;
                         }
                     }
+                    (void)drained_cv_.wait_until_ms(mu_, to_raw_wait_deadline_ms(now, next_wake));
+                    if (state_ == State::Drained) {
+                        break;
+                    }
+                    if (poll_or_null != nullptr) {
+                        mu_.unlock();
+                        slc_err_t poll_rc = SLC_OK;
+                        {
+                            TlsCallbackScope cb_scope;
+                            poll_rc = poll_or_null(poll_ctx);
+                        }
+                        mu_.lock();
+                        if (poll_rc < 0) {
+                            OpState* batch_head = nullptr;
+                            OpState* batch_tail = nullptr;
+                            record_cancel_locked(0u, poll_rc);
+                            cancel_matching_ops_locked(0u, poll_rc, batch_head, batch_tail);
+                            if (batch_head != nullptr) {
+                                mu_.unlock();
+                                dispatch_op_batch(batch_head, batch_tail);
+                                mu_.lock();
+                            }
+                        }
+                    }
+                } else {
+                    drained_cv_.wait(mu_);
                 }
-            } else {
-                drained_cv_.wait(mu_);
             }
         }
     }
+
+    if (fire_node != nullptr) {
+        fire_node->aux_ptr = nullptr;
+        fire_cq->enqueue_link(&fire_node->link);
+    }
+    return SLC_OK;
 }
 
 slc_err_t GroupCore::request_cancel(uint32_t from_ordinal, slc_err_t reason) noexcept {
@@ -515,6 +651,9 @@ slc_err_t GroupCore::destroy() noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    if (EngineCore::in_any_worker_thread() || tls_in_any_sluice_callback()) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
     slc_err_t rc = wait_sync(nullptr, nullptr);
     if (rc != SLC_OK) {
         return rc;
@@ -529,18 +668,31 @@ slc_err_t GroupCore::destroy() noexcept {
     OpState* batch_tail = nullptr;
     {
         LockGuard lk(mu_);
-        if (in_flight_group_ops_ > 0u) {
+        if (pending_list_ops_ > 0u) {
             cancel_matching_ops_locked(0u, SLC_ERR_CANCELLED, batch_head, batch_tail);
         }
     }
     if (batch_head != nullptr) {
         dispatch_op_batch(batch_head, batch_tail);
     }
+
+    CqNode* fire_node = nullptr;
+    CompletionQueueCore* fire_cq = nullptr;
     {
         LockGuard lk(mu_);
-        while (in_flight_group_ops_ > 0u) {
+        while (undelivered_group_ops_ > 0u) {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+            if (sluice_test_on_group_destroy_wait_enter != nullptr) {
+                sluice_test_on_group_destroy_wait_enter();
+            }
+#endif
             drained_cv_.wait(mu_);
         }
+        fire_node = take_notify_if_ready_locked(&fire_cq);
+    }
+    if (fire_node != nullptr) {
+        fire_node->aux_ptr = nullptr;
+        fire_cq->enqueue_link(&fire_node->link);
     }
 
     engine_->unregister_group(this);
@@ -569,7 +721,6 @@ slc_err_t GroupCore::get_stats(slc_group_stats_t& out) const noexcept {
     out.has_task_err = stat_has_task_err_.load(std::memory_order_relaxed);
     out.active_tickets = stat_active_tickets_.load(std::memory_order_relaxed);
     out.pending_ops = stat_pending_ops_.load(std::memory_order_relaxed);
-    /* Read completed_tasks before submitted_tasks to minimize inverted transient diffs */
     out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
     out.submitted_tasks = stat_submitted_tasks_.load(std::memory_order_relaxed);
     return SLC_OK;

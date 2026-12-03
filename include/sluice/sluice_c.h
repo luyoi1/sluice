@@ -25,16 +25,38 @@ extern "C" {
 #  endif
 #endif
 
-#define SLC_ABI_VERSION_1     0x00010000u
-#define SLC_ABI_VERSION_1_1   0x00010100u
-#define SLC_ABI_VERSION_1_2   0x00010200u
-#define SLC_STATS_ABI_VERSION SLC_ABI_VERSION_1_1 /* Stats struct layout version; bumped only on layout change */
-#define SLC_ABI_MAJOR(ver)    (((uint32_t)(ver)) >> 16)
-#define SLC_LANE_PRIO_DEFAULT UINT64_C(0x7FFFFFFFFFFFFFFF) /* UINT64_MAX / 2 */
+#define SLC_ABI_VERSION_1               0x00010000u
+#define SLC_ABI_VERSION_1_1             0x00010100u
+#define SLC_ABI_VERSION_1_2             0x00010200u
+#define SLC_ABI_VERSION_1_3             0x00010300u
+#define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
+#define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
+#define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_1
+#define SLC_GROUP_STATS_ABI_VERSION     SLC_ABI_VERSION_1_1
+#define SLC_GATE_STATS_ABI_VERSION      SLC_ABI_VERSION_1_3
+#define SLC_LANE_STATS_ABI_VERSION      SLC_ABI_VERSION_1_3
+#define SLC_LATENCY_HIST_ABI_VERSION    SLC_ABI_VERSION_1_3
+#define SLC_ABI_MAJOR(ver)              (((uint32_t)(ver)) >> 16)
+#define SLC_LANE_PRIO_DEFAULT           UINT64_C(0x7FFFFFFFFFFFFFFF) /* UINT64_MAX / 2 */
 
 #define SLC_GROUP_STATE_OPEN    ((uint32_t)0u)
 #define SLC_GROUP_STATE_SEALED  ((uint32_t)1u)
 #define SLC_GROUP_STATE_DRAINED ((uint32_t)2u)
+
+#define SLC_CQ_EVENT_GATE           ((uint32_t)1u)
+#define SLC_CQ_EVENT_LANE           ((uint32_t)2u)
+#define SLC_CQ_EVENT_USER_NODE      ((uint32_t)3u)
+#define SLC_CQ_EVENT_GROUP_DRAINED  ((uint32_t)4u)
+#define SLC_CQ_EVENT_COMMITTER_DONE ((uint32_t)5u)
+
+#define SLC_CQ_FLAG_MORE            ((uint32_t)(1u << 0))
+#define SLC_CQ_FLAG_TRANSIENT_EMPTY ((uint32_t)(1u << 1))
+
+#define SLC_DEADLINE_MODE_LAZY      ((uint32_t)0u)
+#define SLC_DEADLINE_MODE_ACTIVE    ((uint32_t)1u)
+
+#define SLC_FLAG_LATENCY_HIST       ((uint32_t)(1u << 0))
+#define SLC_LATENCY_BUCKETS         24u
 
 typedef int32_t  slc_err_t;
 typedef uint8_t  slc_priority_t;
@@ -43,7 +65,7 @@ typedef uint64_t slc_lease_token_t; /* One-shot generational token; 0 = invalid 
 
 /* Fixed-width error & status codes */
 #define SLC_OK                        ((slc_err_t)0)
-#define SLC_PENDING                   ((slc_err_t)1)   /* Async op accepted; complete_fn will fire exactly once */
+#define SLC_PENDING                   ((slc_err_t)1)   /* Async op accepted; delivers completion once via callback or bound CQ */
 #define SLC_ERR_INVALID_ARG           ((slc_err_t)-1)
 #define SLC_ERR_NO_MEM                ((slc_err_t)-2)
 #define SLC_ERR_BUSY                  ((slc_err_t)-3)
@@ -58,6 +80,8 @@ typedef uint64_t slc_lease_token_t; /* One-shot generational token; 0 = invalid 
 #define SLC_ERR_ABI_MISMATCH          ((slc_err_t)-12)
 #define SLC_ERR_TYPE_MISMATCH         ((slc_err_t)-13)
 #define SLC_ERR_INTERNAL              ((slc_err_t)-14)
+#define SLC_ERR_OVERLOADED            ((slc_err_t)-15)
+#define SLC_ERR_DEADLINE_EXCEEDED     ((slc_err_t)-16)
 
 #define SLC_PRIO_P0_EGRESS            ((slc_priority_t)0)
 #define SLC_PRIO_P1_COMPUTE           ((slc_priority_t)1)
@@ -88,11 +112,68 @@ typedef struct slc_lane_s*       slc_lane_t;       /* ResourceLane(0..K-1) */
 typedef struct slc_group_s*      slc_group_t;      /* Open -> Sealed -> Drained structured task group */
 typedef struct slc_committer_s*  slc_committer_t;  /* Library-owned OrderedCommitter */
 typedef struct slc_op_s*         slc_op_t;         /* Cancellable async operation handle */
+typedef struct slc_cq_s*         slc_cq_t;         /* Lock-free MPSC CompletionQueue (SLUICE_1.3) */
+
+typedef void (*slc_cq_wake_fn_t)(void* wake_ctx);
 
 /* Caller-provided inline storage for zero-malloc async op (alignment 8, 256B) */
 typedef struct slc_op_storage_s {
     uint64_t opaque[32];
 } slc_op_storage_t;
+
+typedef struct slc_cq_options_s {
+    uint32_t         struct_size;
+    uint32_t         abi_version;
+    slc_cq_wake_fn_t wake_fn;
+    void*            wake_ctx;
+    uint32_t         flags;
+    uint32_t         reserved0;
+} slc_cq_options_t;
+
+typedef struct slc_cq_node_s {
+#if defined(__cplusplus)
+    alignas(8) unsigned char storage[48];
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    _Alignas(8) unsigned char storage[48];
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned char storage[48] __attribute__((aligned(8)));
+#else
+#error "slc_cq_node_t requires C++11, C11, or GCC/Clang aligned(8) support"
+#endif
+} slc_cq_node_t;
+
+typedef struct slc_cq_event_s {
+    uint32_t          kind;
+    slc_err_t         op_ec;
+    slc_err_t         leaf_rc;
+    uint32_t          reserved;
+    slc_lease_token_t lease;
+    void*             user_ctx;
+    uint64_t          user_tag;
+} slc_cq_event_t;
+
+typedef struct slc_op_attrs_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t priority_key;
+    uint64_t queue_deadline_ms;
+    slc_cq_t cq_or_null;
+    uint64_t user_tag;
+} slc_op_attrs_t;
+
+typedef struct slc_gate_options_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int64_t  total_bytes;
+    int64_t  fast_reserve_bytes;
+    uint32_t clamp_oversized;
+    uint32_t max_waiters_total;
+    uint32_t max_waiters_slow;
+    uint32_t deadline_mode;
+    int64_t  max_queued_bytes;
+    uint32_t flags;
+    uint32_t reserved0;
+} slc_gate_options_t;
 
 typedef struct slc_slot_workspace_ops_s {
     uint32_t struct_size;
@@ -114,6 +195,27 @@ typedef struct slc_lane_ops_s {
     slc_err_t (*init_permit)(uint32_t permit_id, void* user_ctx, void** out_permit_ctx);
     void      (*destroy_permit)(uint32_t permit_id, void* user_ctx, void* permit_ctx);
 } slc_lane_ops_t;
+
+typedef struct slc_lane_options_s {
+    uint32_t              struct_size;
+    uint32_t              abi_version;
+    uint32_t              capacity_k;
+    uint32_t              fast_reserve_k;
+    const slc_lane_ops_t* ops;
+    uint32_t              max_waiters_total;
+    uint32_t              max_waiters_slow;
+    uint32_t              deadline_mode;
+    uint32_t              flags;
+} slc_lane_options_t;
+
+typedef struct slc_latency_hist_s {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t total_samples;
+    uint64_t sum_us;
+    uint64_t max_us;
+    uint64_t buckets[SLC_LATENCY_BUCKETS];
+} slc_latency_hist_t;
 
 typedef struct slc_engine_options_s {
     uint32_t struct_size;
@@ -138,11 +240,53 @@ SLC_API slc_err_t slc_slot_workspace_ops_init(slc_slot_workspace_ops_t* ops, siz
 SLC_API slc_err_t slc_lane_ops_init(slc_lane_ops_t* ops, size_t ops_size);
 
 /*
+ * Universal Non-Blocking Callback & Worker-Wait Law (SLUICE_1.3):
+ * Sluice enforces a uniform deadlock-prevention boundary across all Sluice-dispatched user callbacks
+ * (WorkerSlot ops.init / ops.destroy / ops.on_task_enter / ops.on_task_leave, task destroy_ctx,
+ * ByteGate complete_fn, ResourceLane leaf_fn / done_cb / init_permit / destroy_permit,
+ * OrderedCommitter sink_fn / destroy_artifact, CompletionQueue wake_fn, TaskGroup poll_fn,
+ * Engine broadcast_closing_to_children dispatch, and any TimerHeap thread):
+ * - Class A (Destroy / Drain-Wait APIs): slc_engine_destroy, slc_group_wait_sync, slc_group_destroy,
+ *   slc_committer_wait_all, slc_committer_destroy, slc_gate_destroy, slc_lane_destroy, and
+ *   slc_cq_destroy MUST NOT be called from ANY Sluice worker thread or ANY Sluice callback /
+ *   TimerHeap thread. Calling them from those contexts unconditionally returns SLC_ERR_WOULD_DEADLOCK
+ *   without mutating state or waiting (even if the Group is already Drained or the Committer is
+ *   already done), except same-engine worker/timer calling slc_engine_destroy which returns
+ *   SLC_ERR_SELF_DESTROY.
+ * - Class B (Blocking Acquire / Run / Submit APIs): slc_gate_acquire_sync, slc_lane_run_sync,
+ *   slc_lane_run_sync_prio, and slc_committer_submit MUST NOT be called from ANY Sluice callback /
+ *   TimerHeap thread (unconditionally returning SLC_ERR_WOULD_DEADLOCK; use async *_ex + CQ for
+ *   follow-ups). Normal (non-callback) Engine worker tasks may call Class B APIs subject to the
+ *   pool-starvation guards:
+ *   (1) a foreign-engine worker attempting to block on a full OrderedCommitter window returns
+ *       SLC_ERR_WOULD_DEADLOCK;
+ *   (2) a worker whose slow-path block in slc_gate_acquire_sync, slc_lane_run_sync[_prio], or
+ *       full-window slc_committer_submit would park the LAST unblocked worker of its Engine returns
+ *       SLC_ERR_WOULD_DEADLOCK whenever the call requires P0 progress (full-window submit), another
+ *       worker of that Engine is already blocked waiting on P0 progress, or that Engine already has
+ *       queued P0 work (e.g., an enqueued OrderedCommitter drain task);
+ *   (3) single-worker / all-worker parking in Gate/Lane slow paths is permitted only when no P0
+ *       waiter or queued P0 task exists on that Engine, in which case the caller MUST guarantee
+ *       forward progress (releasing the Gate lease / Lane permit) from outside that Engine's worker
+ *       pool rather than via a P0 task posted after all workers have parked.
+ * - Uniform C Exclusive-Ownership Destroy Contract: for slc_gate_destroy, slc_lane_destroy,
+ *   slc_committer_destroy, slc_group_destroy, and slc_cq_destroy, callers MUST externally ensure
+ *   that all bare-handle accesses have exited before destroy begins (except already-registered
+ *   slc_committer_wait_all waiters and same-thread re-entry returning SLC_ERR_WOULD_DEADLOCK).
+ */
+
+/*
  * Engine lifecycle (request_close concurrent-safe, destroy single-owner; all other calls happen-before destroy).
+ * - slc_engine_request_close(): pure non-blocking shutdown signal with respect to in-flight timer
+ *   callbacks. Atomically transitions the engine to closing, broadcasts closing cancellation to
+ *   registered children, and non-blockingly cancels all pending future timers, then returns SLC_OK
+ *   immediately without waiting for in-flight timer callbacks (preventing cross-engine timer
+ *   deadlocks). slc_engine_destroy() is the sole synchronous barrier joining worker and timer threads.
  * - Immediate precondition failures on slc_engine_destroy (SLC_ERR_SELF_DESTROY when called from a worker
- *   thread of the same engine, or immediate SLC_ERR_BUSY when child handles are still open at entry) do
- *   NOT transition the engine into the closing state (unless slc_engine_request_close was already called);
- *   the handle stays valid and normal posts remain accepted.
+ *   or timer thread of the same engine, SLC_ERR_WOULD_DEADLOCK when called from any foreign engine worker
+ *   or any Sluice callback / timer thread, or immediate SLC_ERR_BUSY when child handles are still open at
+ *   entry) do NOT transition the engine into the closing state (unless slc_engine_request_close was already
+ *   called); the handle stays valid and normal posts remain accepted.
  * - Once preconditions pass and slc_engine_destroy enters Phase 1 Quiesce, the engine is in the closing
  *   state (plain slc_engine_post calls without SLC_PRIO_FLAG_COMPLETION_DRAIN and slc_engine_track_op_begin
  *   are rejected with SLC_ERR_ENGINE_CLOSING). If quiesce times out returning SLC_ERR_BUSY, the engine remains
@@ -157,9 +301,11 @@ SLC_API slc_err_t slc_lane_ops_init(slc_lane_ops_t* ops, size_t ops_size);
  *   No calls may occur once Phase 2 worker shutdown begins or after slc_engine_destroy returns SLC_OK.
  * - POSIX fork() contract: if fork() is called in a multi-threaded process (including inside a worker
  *   callback), the child process MUST call exec*() or _exit() promptly and MUST NOT use inherited
- *   Sluice handles (returns SLC_ERR_FORK_POISONED). If a worker callback returns in a forked child, the
- *   worker loop detects the fork generation mismatch and exits immediately without touching inherited
- *   locks or queues.
+ *   Sluice handles (returns SLC_ERR_FORK_POISONED). If a worker task function, nested P0 drain
+ *   callback (OrderedCommitter sink_fn / destroy_artifact), Engine closing-broadcast cleanup
+ *   (Step 1/2/3), or CompletionQueue wake_fn returns in a forked child, the library detects the
+ *   fork generation mismatch before running subsequent destructors or re-acquiring inherited
+ *   locks/queues/CQ destroy state and unwinds immediately.
  */
 SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine_t* out_engine);
 SLC_API slc_err_t slc_engine_request_close(slc_engine_t engine);
@@ -245,9 +391,9 @@ SLC_API slc_err_t slc_lane_create(slc_engine_t eng, uint32_t capacity_k, uint32_
  * - If out_leaf_rc != NULL, *out_leaf_rc is initialized to SLC_OK and receives leaf_fn's return value
  *   when op_ec == SLC_OK.
  * - Thread ownership contract: queued slc_lane_run_sync() waiters always execute leaf_fn on their
- *   own initiating thread via permit handoff (never hijacking the permit-releasing thread). Note that
- *   if slc_lane_run_async() operations are mixed on the same lane, async completions still execute
- *   their leaf_fn inline on the permit-releasing thread.
+ *   own initiating thread via permit handoff (never hijacking the draining thread). Note that
+ *   if slc_lane_run_async() operations are mixed on the same lane, async completions execute
+ *   their leaf_fn inline on the draining thread that triggered the grant (release, cancel, or timer).
  */
 SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
                                     slc_lane_class_t cls, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
@@ -259,6 +405,28 @@ SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, ui
  * - SLC_PENDING: queued; *out_leaf_rc_if_ok = SLC_OK, *out_op receives handle,
  *   done_cb(done_ctx, op_ec, leaf_rc) fires once (leaf_rc is valid iff op_ec == SLC_OK).
  * - < 0: initiation failed (leaf_fn NOT executed, no ownership transferred); *out_op = NULL, done_cb NOT called.
+ * - Queued leaf_fn contract (thread ownership, work-conserving drain, delivery & stack bounds): for
+ *   a queued async op (slc_lane_run_async, slc_lane_run_async_prio, and slc_lane_run_async_ex),
+ *   leaf_fn runs inline on the draining thread that triggered the grant (permit-releasing thread,
+ *   cancelling thread via slc_op_cancel/slc_group_request_cancel, or ACTIVE deadline timer thread)
+ *   under strict work-conserving iterative drain (zero heap allocation, zero reserved-permit window)
+ *   after group unlink and BEFORE Pass 2 callbacks (complete_fn / done_cb) and Pass 3 GROUP_DRAINED
+ *   CQ notifications.
+ *   * Delivery progression across any dispatch batch containing Lane successors: single-op CQ events
+ *     (SLC_CQ_EVENT_GATE / SLC_CQ_EVENT_LANE) are enqueued immediately during Pass 1 as each op
+ *     completes, whereas Pass 2 callbacks and Pass 3 GROUP_DRAINED notifications are held on thread-
+ *     local lists and delivered once the dispatcher's internal iterative wave (nx_head) empties.
+ *     Under continuous saturated concurrent production on ANY Lane configuration where permit release
+ *     can perpetually feed another queued successor (e.g. capacity_k == 1, or capacity_k == 2 with
+ *     fast_reserve_k == 1 under SLOW-only saturation), single-op CQ events continue to advance while
+ *     deferred Pass 2 callbacks and Pass 3 GROUP_DRAINED notifications wait for a producer lull.
+ *   * Constant-stack scope: the library's internal nx_head wave drain is strictly iterative (O(1)
+ *     stack). Both leaf_fn and done_cb are governed by the Universal Non-Blocking Callback Law (all
+ *     Class A and Class B blocking APIs immediately return SLC_ERR_WOULD_DEADLOCK). However, because
+ *     slc_lane_run_async*() is allowed inside callbacks and may take a synchronous fast path (SLC_OK,
+ *     executing leaf_fn inline and dispatching follow-up completions before returning), unbounded
+ *     user-initiated chains MUST be driven iteratively from a CQ consumer loop (including handling
+ *     fast-path SLC_OK) rather than re-submitting recursively from done_cb.
  */
 SLC_API slc_err_t slc_lane_run_async(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
                                      slc_lane_class_t cls, slc_op_storage_t* storage,
@@ -301,7 +469,28 @@ SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane);
  */
 SLC_API bool slc_op_cancel(slc_op_t op);
 
-/* OrderedCommitter: library-managed happens-before reorder buffer on P0_Egress */
+/*
+ * OrderedCommitter: library-managed happens-before reorder buffer on P0_Egress.
+ * Lifetime & Re-entrancy Contract:
+ * - Exclusive-ownership destroy (standard C handle lifetime, matching slc_cq_destroy /
+ *   slc_group_destroy / slc_gate_destroy / slc_lane_destroy / pthread_mutex_destroy): callers MUST
+ *   externally ensure that all other bare-handle accesses (slc_committer_submit,
+ *   slc_committer_notify_on_done, slc_committer_wait_all, slc_committer_get_stats, or a second
+ *   slc_committer_destroy) have exited before slc_committer_destroy() begins, except:
+ *   (1) slc_committer_wait_all() callers already registered inside the lock before destroy begins,
+ *       which are safely woken after artifact cleanup finishes while destroy waits for waiters == 0;
+ *   (2) same-thread re-entrant destroy/wait_all from destroy_artifact, which returns WOULD_DEADLOCK.
+ * - Universal Non-Blocking Callback & Worker-Wait Law: calling slc_committer_wait_all() or
+ *   slc_committer_destroy() from ANY Sluice worker thread or ANY Sluice callback / TimerHeap thread
+ *   unconditionally returns SLC_ERR_WOULD_DEADLOCK without mutating state or waiting (even if the
+ *   committer is already done). Calling slc_committer_submit() from ANY Sluice callback / TimerHeap
+ *   thread unconditionally returns SLC_ERR_WOULD_DEADLOCK; calling it from a foreign-engine worker
+ *   when the reorder window is full also returns SLC_ERR_WOULD_DEADLOCK.
+ * - Sink return contract: slc_commit_sink_fn_t MUST return SLC_OK (0) on success or a negative
+ *   slc_err_t (< 0) on failure. Any unsupported positive return value (such as SLC_PENDING) is
+ *   treated as a sink failure and normalized to SLC_ERR_INTERNAL so subsequent slc_committer_submit()
+ *   calls always return a negative error code (no artifact ownership transfer).
+ */
 typedef slc_err_t (*slc_commit_sink_fn_t)(uint32_t ordinal, void* artifact, void* sink_ctx);
 SLC_API slc_err_t slc_committer_create(slc_engine_t eng, uint32_t total_items, uint32_t max_reorder_window,
                                        slc_commit_sink_fn_t sink_fn, void (*destroy_artifact)(void*),
@@ -334,10 +523,15 @@ SLC_API slc_err_t slc_group_destroy(slc_group_t grp);
  *   zero-initialize the struct and set struct_size = sizeof(*out_stats) and abi_version =
  *   SLC_STATS_ABI_VERSION (any major-1 version including 1.0, 1.1, and 1.2 is accepted:
  *   SLC_ABI_MAJOR(ver) == 1).
- * - abi_version is an in/out layout version field: the library writes back SLC_STATS_ABI_VERSION
- *   (SLC_ABI_VERSION_1_1, unchanged in 1.2) into the returned prefix, while struct_size is
- *   preserved unchanged and bytes beyond struct_size are untouched. Callers MUST NOT assert
- *   stats.abi_version == slc_abi_version().
+ * - abi_version is an in/out layout version field: the library writes back the version
+ *   matching the copied prefix, while struct_size is preserved unchanged and bytes beyond
+ *   struct_size are untouched:
+ *     - slc_engine_stats_t, slc_committer_stats_t, slc_group_stats_t: SLC_ABI_VERSION_1_1.
+ *     - slc_gate_stats_t: SLC_ABI_VERSION_1_1 when copied prefix <= 80B (1.1 endpoint),
+ *       SLC_ABI_VERSION_1_3 when copied prefix > 80B (1.3 tail extensions).
+ *     - slc_lane_stats_t: SLC_ABI_VERSION_1_1 when copied prefix <= 56B (1.1 endpoint),
+ *       SLC_ABI_VERSION_1_3 when copied prefix > 56B (1.3 tail extensions).
+ *   Callers MUST NOT assert stats.abi_version == slc_abi_version().
  * - All slc_*_get_stats() functions are lock-free and allocation-free (safe to call from
  *   worker/sink/leaf callbacks or concurrent observer threads) and return best-effort
  *   point-in-time instantaneous snapshots (NOT cross-field linearization primitives; callers
@@ -371,6 +565,11 @@ typedef struct slc_gate_stats_s {
     uint64_t total_grants;
     uint64_t total_cancellations;
     uint64_t fast_skips_observed;
+    /* SLUICE_1.3 tail extensions (bytes [80, 112)) */
+    int64_t  used_slow_bytes;
+    int64_t  queued_bytes;
+    uint64_t total_overloaded;
+    uint64_t total_deadline_expired;
 } slc_gate_stats_t;
 
 typedef struct slc_lane_stats_s {
@@ -384,6 +583,9 @@ typedef struct slc_lane_stats_s {
     uint64_t queued_slow;
     uint64_t total_runs;
     uint64_t total_cancellations;
+    /* SLUICE_1.3 tail extensions (bytes [56, 72)) */
+    uint64_t total_overloaded;
+    uint64_t total_deadline_expired;
 } slc_lane_stats_t;
 
 typedef struct slc_committer_stats_s {
@@ -415,6 +617,80 @@ SLC_API slc_err_t slc_gate_get_stats(slc_gate_t gate, slc_gate_stats_t* out_stat
 SLC_API slc_err_t slc_lane_get_stats(slc_lane_t lane, slc_lane_stats_t* out_stats);
 SLC_API slc_err_t slc_committer_get_stats(slc_committer_t committer, slc_committer_stats_t* out_stats);
 SLC_API slc_err_t slc_group_get_stats(slc_group_t grp, slc_group_stats_t* out_stats);
+
+/* --- SLUICE_1.3 CompletionQueue, Overload/Deadline Extensions & Latency Histograms --- */
+/*
+ * CompletionQueue (CQ) Safety Contracts:
+ * 1. slc_cq_node_t (even if zero-initialized via {0}) MUST be initialized with slc_cq_node_init()
+ *    before its first submission; once its event is drained from the CQ, the node is idle and
+ *    may be reused without re-calling slc_cq_node_init().
+ * 2. slc_cq_drain() is strictly single-consumer (never call concurrently from multiple threads).
+ *    When (*out_flags & SLC_CQ_FLAG_MORE) != 0, the consumer MUST re-drain before parking.
+ *    When (*out_flags & SLC_CQ_FLAG_TRANSIENT_EMPTY) != 0 and a wake_fn is registered, the
+ *    consumer may park and rely on the producer's wakeup (or re-drain if no wake_fn is set).
+ * 3. wake_fn MUST be noexcept, strictly non-blocking (never acquire locks that can block on the
+ *    consumer), and MUST NOT re-enter any Sluice API (e.g. slc_cq_drain/post/close/destroy).
+ *    wake_ctx MUST remain valid until slc_cq_destroy() returns SLC_OK.
+ * 4. Before calling slc_cq_destroy(), callers MUST quiesce all external concurrent calls that
+ *    read the raw slc_cq_t handle — including slc_cq_post/drain/close AND indirect admission APIs
+ *    that inspect the CQ before acquiring a binding (slc_gate_acquire_async_ex,
+ *    slc_lane_run_async_ex, slc_group_notify_on_drained, slc_committer_notify_on_done) — and drain
+ *    all bound operations/events (returns SLC_ERR_BUSY if any bound op or queued event remains).
+ * 5. For Gate CQ events with ev.kind == SLC_CQ_EVENT_GATE && ev.op_ec == SLC_OK, ownership of
+ *    ev.lease transfers to the draining consumer, who MUST release it via slc_gate_release().
+ */
+SLC_API slc_err_t slc_cq_options_init(slc_cq_options_t* opts, size_t opts_size);
+SLC_API slc_err_t slc_cq_node_init(slc_cq_node_t* node, size_t node_size);
+SLC_API slc_err_t slc_cq_create(const slc_cq_options_t* opts, slc_cq_t* out_cq);
+SLC_API slc_err_t slc_cq_post(slc_cq_t cq, slc_cq_node_t* node, void* user_ctx,
+                              uint64_t user_tag, slc_err_t op_ec);
+SLC_API size_t    slc_cq_drain(slc_cq_t cq, slc_cq_event_t* out_events,
+                               size_t max_events, uint32_t* out_flags);
+SLC_API slc_err_t slc_cq_close(slc_cq_t cq);
+SLC_API slc_err_t slc_cq_destroy(slc_cq_t cq);
+
+/*
+ * Extended Async Op (_async_ex) Storage & Completion Contracts:
+ * - Exactly one of attrs->cq_or_null or callback (cb_or_null / done_cb_or_null) MUST be non-NULL.
+ * - When returning SLC_PENDING, caller MUST keep `storage` alive until:
+ *     (a) callback mode: the completion callback has been entered, OR
+ *     (b) CQ mode: the corresponding event has been drained by slc_cq_drain(),
+ *   AND all concurrent slc_op_cancel(*out_op) calls for that operation have returned.
+ * - When returning SLC_OK or < 0, no callback/CQ event is emitted and `storage` is unused.
+ * - Queued slc_lane_run_async_ex() leaf_fn obeys the same bounded short-leaf & re-entrancy contract
+ *   as slc_lane_run_async() / slc_lane_run_async_prio(): MUST be bounded (for unbounded async
+ *   chains, dispatch follow-ups from the CQ consumer) and MUST NOT call slc_group_destroy() on ANY
+ *   group (own or cross-group), slc_committer_wait_all()/destroy(), or slc_engine_destroy().
+ */
+SLC_API slc_err_t slc_op_attrs_init(slc_op_attrs_t* attrs, size_t attrs_size);
+SLC_API slc_err_t slc_gate_options_init(slc_gate_options_t* opts, size_t opts_size);
+SLC_API slc_err_t slc_gate_create_ex(slc_engine_t eng, const slc_gate_options_t* opts,
+                                     slc_gate_t* out_gate);
+SLC_API slc_err_t slc_gate_acquire_async_ex(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                            slc_lane_class_t cls, int64_t est_bytes,
+                                            const slc_op_attrs_t* attrs_or_null,
+                                            slc_op_storage_t* storage,
+                                            slc_gate_complete_fn_t cb_or_null, void* cb_or_cq_ctx,
+                                            slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op);
+
+SLC_API slc_err_t slc_lane_options_init(slc_lane_options_t* opts, size_t opts_size);
+SLC_API slc_err_t slc_lane_create_ex(slc_engine_t eng, const slc_lane_options_t* opts,
+                                     slc_lane_t* out_lane);
+SLC_API slc_err_t slc_lane_run_async_ex(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                        slc_lane_class_t cls, const slc_op_attrs_t* attrs_or_null,
+                                        slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                        void* leaf_ctx, slc_lane_done_fn_t done_cb_or_null,
+                                        void* done_or_cq_ctx, slc_err_t* out_leaf_rc_if_ok,
+                                        slc_op_t* out_op);
+
+SLC_API slc_err_t slc_group_notify_on_drained(slc_group_t grp, slc_cq_t cq, slc_cq_node_t* node,
+                                              void* user_ctx, uint64_t user_tag);
+SLC_API slc_err_t slc_committer_notify_on_done(slc_committer_t committer, slc_cq_t cq,
+                                               slc_cq_node_t* node, void* user_ctx, uint64_t user_tag);
+
+SLC_API slc_err_t slc_gate_get_latency(slc_gate_t gate, slc_latency_hist_t* out_wait_hist);
+SLC_API slc_err_t slc_lane_get_latency(slc_lane_t lane, slc_latency_hist_t* out_wait_hist,
+                                       slc_latency_hist_t* out_exec_hist);
 
 #ifdef __cplusplus
 }

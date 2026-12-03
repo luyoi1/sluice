@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.2.0 LANGUAGES C CXX)
+project(sluice VERSION 0.3.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
@@ -21,6 +21,7 @@ set(SLUICE_CORE_SOURCES
     src/core/fork_guard.cc
     src/core/worker_slot.cc
     src/core/priority_pool.cc
+    src/core/completion_queue.cc
     src/core/op_state.cc
     src/core/timer_heap.cc
     src/core/byte_gate.cc
@@ -70,6 +71,7 @@ if(SLUICE_BUILD_SHARED)
         if(SLUICE_ENABLE_TEST_HOOKS)
             target_link_options(sluice PRIVATE
                 "-Wl,-U,_sluice_test_monotonic_now_ms"
+                "-Wl,-U,_sluice_test_monotonic_now_ns"
                 "-Wl,-U,_sluice_test_should_fail_thread_start"
                 "-Wl,-U,_sluice_test_on_quiesce_wait_enter"
                 "-Wl,-U,_sluice_test_on_gate_release_drained"
@@ -77,11 +79,22 @@ if(SLUICE_BUILD_SHARED)
                 "-Wl,-U,_sluice_test_on_drain_op_granted"
                 "-Wl,-U,_sluice_test_on_group_cancel_pass1_step"
                 "-Wl,-U,_sluice_test_on_group_cancel_watermark_published"
+                "-Wl,-U,_sluice_test_on_cq_push_mid"
+                "-Wl,-U,_sluice_test_on_cq_before_push_stub"
+                "-Wl,-U,_sluice_test_on_timer_before_target_fire"
+                "-Wl,-U,_sluice_test_on_timer_cancel_sync_wait"
+                "-Wl,-U,_sluice_test_on_timer_upsert"
+                "-Wl,-U,_sluice_test_on_op_unlinked_before_cq_enqueue"
+                "-Wl,-U,_sluice_test_on_committer_before_post"
+                "-Wl,-U,_sluice_test_on_committer_wait_enter"
+                "-Wl,-U,_sluice_test_on_group_destroy_wait_enter"
+                "-Wl,-U,_sluice_test_should_fail_registry_grow"
+                "-Wl,-U,_sluice_test_on_cancel_after_pin"
             )
         endif()
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.2.0
+            MACHO_CURRENT_VERSION 1.3.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
@@ -257,6 +270,37 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_v02_features COMMAND test_v02_features)
     set_tests_properties(test_v02_features PROPERTIES TIMEOUT 60)
+
+    # SLUICE_1.3 pure C99 CompletionQueue & _ex API test
+    add_executable(test_v03_c99_cq tests/test_v03_c99_cq.c)
+    target_link_libraries(test_v03_c99_cq PRIVATE sluice)
+    set_target_properties(test_v03_c99_cq PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_v03_c99_cq PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME test_v03_c99_cq COMMAND test_v03_c99_cq)
+
+    # SLUICE_1.3 L0 concurrency, ABI, deadline, overload, CQ & zero-malloc test suite
+    add_executable(test_v03_l0_features
+        tests/test_v03_l0_features.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v03_l0_features PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v03_l0_features PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v03_l0_features PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v03_l0_features PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_v03_l0_features PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_v03_l0_features COMMAND test_v03_l0_features)
+    set_tests_properties(test_v03_l0_features PROPERTIES TIMEOUT 90)
 
     if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
         add_test(

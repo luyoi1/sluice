@@ -98,7 +98,7 @@ asio::awaitable<void> run_doc_pipeline(
     sluice::ByteGate& adm_gate,
     sluice::ByteGate& page_gate,
     sluice::ResourceLane& parser_lane,
-    std::vector<uint32_t>* committed_out) {
+    sluice::OrderedCommitter& committer) {
     using asio::as_tuple;
     using asio::use_awaitable;
 
@@ -112,21 +112,6 @@ asio::awaitable<void> run_doc_pipeline(
     SLC_CHECK(static_cast<bool>(adm_lease));
 
     constexpr uint32_t kPages = 12;
-    auto sink = [](uint32_t ord, void* art, void* ctx) noexcept -> slc_err_t {
-        auto* out = static_cast<std::vector<uint32_t>*>(ctx);
-        auto* p = static_cast<PageArtifact*>(art);
-        SLC_CHECK(p->ord == ord);
-        SLC_CHECK(p->val == (ord + 1u) * 10u + 1u);
-        out->push_back(ord);
-        return SLC_OK;
-    };
-    auto destroy_art = [](void* art) noexcept {
-        delete static_cast<PageArtifact*>(art);
-    };
-
-    sluice::OrderedCommitter committer;
-    SLC_CHECK(sluice::OrderedCommitter::create(
-        eng, kPages, 4u, sink, destroy_art, committed_out, committer) == SLC_OK);
 
     /* Spawn pages with backpressure on real ByteGate + real ResourceLane */
     std::atomic<uint32_t> remaining{kPages};
@@ -154,10 +139,6 @@ asio::awaitable<void> run_doc_pipeline(
         co_await asio::post(st, use_awaitable);
     }
 
-    uint32_t err_ord = 0;
-    slc_err_t err = SLC_OK;
-    SLC_CHECK(committer.wait_all(&err_ord, &err) == SLC_OK);
-    SLC_CHECK(committer.close() == SLC_OK);
     adm_lease.reset();
 }
 
@@ -232,11 +213,31 @@ int main() {
     auto p1_ex = sluice::asio::make_executor(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST);
 
     std::vector<uint32_t> committed;
+    constexpr uint32_t kPages = 12;
+    auto sink = [](uint32_t ord, void* art, void* ctx) noexcept -> slc_err_t {
+        auto* out = static_cast<std::vector<uint32_t>*>(ctx);
+        auto* p = static_cast<PageArtifact*>(art);
+        SLC_CHECK(p->ord == ord);
+        SLC_CHECK(p->val == (ord + 1u) * 10u + 1u);
+        out->push_back(ord);
+        return SLC_OK;
+    };
+    auto destroy_art = [](void* art) noexcept {
+        delete static_cast<PageArtifact*>(art);
+    };
+    sluice::OrderedCommitter committer;
+    SLC_CHECK(sluice::OrderedCommitter::create(
+        eng, kPages, 4u, sink, destroy_art, &committed, committer) == SLC_OK);
+
     auto f1 = asio::co_spawn(
         p1_ex,
-        run_doc_pipeline(eng, adm_gate, page_gate, parser_lane, &committed),
+        run_doc_pipeline(eng, adm_gate, page_gate, parser_lane, committer),
         asio::use_future);
     f1.get();
+    uint32_t err_ord = 0;
+    slc_err_t err = SLC_OK;
+    SLC_CHECK(committer.wait_all(&err_ord, &err) == SLC_OK);
+    SLC_CHECK(committer.close() == SLC_OK);
     SLC_CHECK(committed.size() == 12u);
     for (uint32_t i = 0; i < 12u; ++i) {
         SLC_CHECK(committed[i] == i);

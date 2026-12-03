@@ -1,10 +1,13 @@
 #ifndef SLUICE_CORE_OP_STATE_H
 #define SLUICE_CORE_OP_STATE_H
 
+#include "core/completion_queue.h"
+
 #include <sluice/sluice_c.h>
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -37,6 +40,14 @@ struct OpState {
     static constexpr uint32_t kPhaseDone       = 0x3u;
     static constexpr uint32_t kCancelStep      = 0x4u;
 
+    static constexpr uint8_t kFlagHasDeadline  = 1u << 0;
+    static constexpr uint8_t kFlagHasCq        = 1u << 1;
+    static constexpr uint8_t kFlagTrackLatency = 1u << 2;
+    static constexpr uint8_t kFlagSyncWaiter   = 1u << 3;
+
+    /* Placed at offset 0 for strict C++17 standard-layout pointer-interconvertibility with CqLink* */
+    CqLink   cq_link{};
+
     OpState* prev = nullptr;
     OpState* next = nullptr;
     OpState* grp_prev = nullptr;
@@ -55,6 +66,7 @@ struct OpState {
     bool                  grp_drain_check = false;
     bool                  sync_permit_handoff = false;
     uint8_t               lane_rb_color = 0; /* 0 = Black, 1 = Red */
+    uint8_t               op_flags = 0;
 
     /* ByteGate fields */
     int64_t                eff_bytes = 0;
@@ -63,7 +75,7 @@ struct OpState {
 
     /* ResourceLane fields */
     uint32_t           permit_id = 0;
-    uint32_t           reserved_pad = 0;
+    int32_t            lane_leaf_rc = SLC_OK;
     void*              permit_ctx = nullptr;
     slc_lane_leaf_fn_t lane_leaf_fn = nullptr;
     void*              lane_leaf_ctx = nullptr;
@@ -78,12 +90,23 @@ struct OpState {
     OpState* lane_rb_parent = nullptr;
     OpState* lane_rb_left = nullptr;
     OpState* lane_rb_right = nullptr;
+
+    /* SLUICE_1.3 cold fields (latency, deadline, CQ) */
+    uint64_t             enqueue_ts_ns = 0;
+    uint64_t             deadline_abs_ms = 0;
+    CompletionQueueCore* cq = nullptr;
+    uint64_t             cq_user_tag = 0;
 };
+
+static_assert(offsetof(OpState, cq_link) == 0u,
+              "OpState::cq_link must be at offset 0 for C++17 pointer-interconvertibility");
 
 static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),
               "OpState alignment must not exceed slc_op_storage_t alignment");
+static_assert(offsetof(OpState, op_flags) < offsetof(OpState, eff_bytes),
+              "OpState::op_flags must reside in the hot header before eff_bytes");
 static_assert(std::is_standard_layout<OpState>::value,
               "OpState must be standard-layout");
 static_assert(std::is_trivially_destructible<OpState>::value,

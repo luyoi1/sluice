@@ -2,25 +2,67 @@
 #define SLUICE_CORE_BYTE_GATE_H
 
 #include "core/group_core.h"
+#include "core/latency_hist.h"
 #include "core/op_state.h"
 #include "core/platform_thread.h"
 
 #include <sluice/sluice_c.h>
 
 #include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 
 namespace sluice {
 namespace core {
 
+class BlockedWorkerScope;
 class EngineCore;
 class GroupCore;
+
+struct U128 {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    void add(uint64_t v) noexcept {
+        const uint64_t prev = lo;
+        lo += v;
+        if (lo < prev) {
+            ++hi;
+        }
+    }
+
+    void sub(uint64_t v) noexcept {
+        const uint64_t prev = lo;
+        lo -= v;
+        if (lo > prev) {
+            --hi;
+        }
+    }
+
+    int64_t saturate_i64() const noexcept {
+        if (hi > 0u || lo > static_cast<uint64_t>(INT64_MAX)) {
+            return INT64_MAX;
+        }
+        return static_cast<int64_t>(lo);
+    }
+
+    bool exceeds_budget(uint64_t eff_bytes, int64_t max_queued_bytes) const noexcept {
+        const uint64_t lim = static_cast<uint64_t>(max_queued_bytes);
+        if (hi > 0u || lo > lim) {
+            return true;
+        }
+        return eff_bytes > (lim - lo);
+    }
+};
 
 class ByteGateCore {
 public:
     static slc_err_t create(EngineCore* engine, int64_t total_bytes, int64_t fast_reserve_bytes,
                             bool clamp_oversized, ByteGateCore** out) noexcept;
+
+    static slc_err_t create_ex(EngineCore* engine, const slc_gate_options_t* opts,
+                               ByteGateCore** out) noexcept;
 
     slc_err_t acquire_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                            int64_t est_bytes, slc_lease_token_t* out_lease) noexcept;
@@ -30,6 +72,12 @@ public:
                             slc_gate_complete_fn_t cb, void* cb_ctx,
                             slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) noexcept;
 
+    slc_err_t acquire_async_ex(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                               int64_t est_bytes, const slc_op_attrs_t* attrs_or_null,
+                               slc_op_storage_t* storage,
+                               slc_gate_complete_fn_t cb_or_null, void* cb_or_cq_ctx,
+                               slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) noexcept;
+
     slc_err_t release(slc_lease_token_t lease) noexcept;
     slc_err_t shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept;
     slc_err_t destroy() noexcept;
@@ -38,6 +86,7 @@ public:
     bool cancel_op_from_group(OpState* op, slc_err_t reason,
                               OpState*& batch_head, OpState*& batch_tail) noexcept;
     void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept;
     void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
 
     void on_op_retired() noexcept {
@@ -45,6 +94,7 @@ public:
     }
 
     slc_err_t get_stats(slc_gate_stats_t& out) const noexcept;
+    slc_err_t get_latency(slc_latency_hist_t& out_wait) const noexcept;
     EngineCore* engine() const noexcept { return engine_; }
 
 private:
@@ -56,9 +106,16 @@ private:
         bool     is_slow = false;
     };
 
-    ByteGateCore(EngineCore* engine, int64_t total_bytes, int64_t fast_reserve_bytes,
-                 bool clamp_oversized, uint32_t salt) noexcept;
+    ByteGateCore(EngineCore* engine, const slc_gate_options_t& opts, uint32_t salt) noexcept;
     ~ByteGateCore() noexcept;
+
+    slc_err_t acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                                 int64_t est_bytes, const slc_op_attrs_t* attrs_or_null,
+                                 slc_op_storage_t* storage,
+                                 slc_gate_complete_fn_t cb_or_null, void* cb_or_cq_ctx,
+                                 bool is_sync_waiter,
+                                 slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op,
+                                 BlockedWorkerScope* sync_block_scope = nullptr) noexcept;
 
     bool ensure_lease_slots_locked(size_t min_slots) noexcept;
     slc_lease_token_t alloc_lease_locked(int64_t bytes, slc_lane_class_t cls) noexcept;
@@ -68,9 +125,11 @@ private:
     bool can_grant_slow_locked(int64_t eff_bytes) const noexcept;
     bool is_slow_head_blocked_by_slow_locked(int64_t slow_head_bytes) const noexcept;
     void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
+                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
-                                 OpState*& batch_head, OpState*& batch_tail) noexcept;
+                                 OpState*& batch_head, OpState*& batch_tail,
+                                 bool is_deadline_expire = false) noexcept;
 
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
@@ -79,16 +138,26 @@ private:
     const int64_t     total_bytes_;
     const int64_t     fast_reserve_bytes_;
     const bool        clamp_oversized_;
+    const uint32_t    max_waiters_total_;
+    const uint32_t    max_waiters_slow_;
+    const uint32_t    deadline_mode_;
+    const int64_t     max_queued_bytes_;
+    const bool        track_latency_;
     const uint32_t    gate_salt_;
     const uint32_t    gate_tag_;
 
     mutable Mutex mu_;
     bool          closing_ = false;
+    bool          destroying_ = false;
+    pthread_t     destroyer_tid_{};
     bool          group_drain_pending_ = false;
     int64_t       used_bytes_ = 0;
     int64_t       used_slow_bytes_ = 0;
     size_t        active_leases_ = 0;
     size_t        queued_ops_ = 0;
+    U128          queued_bytes_{};
+    size_t        active_deadline_ops_ = 0;
+    uint64_t      armed_timer_deadline_ms_ = 0;
     uint32_t      fast_skip_count_ = 0;
     uint32_t      slow_skip_count_ = 0;
 
@@ -103,12 +172,18 @@ private:
     std::atomic<uint32_t> pending_ops_{0};
 
     std::atomic<int64_t>  stat_used_bytes_{0};
+    std::atomic<int64_t>  stat_used_slow_bytes_{0};
+    std::atomic<int64_t>  stat_queued_bytes_{0};
     std::atomic<uint64_t> stat_active_leases_{0};
     std::atomic<uint64_t> stat_queued_fast_{0};
     std::atomic<uint64_t> stat_queued_slow_{0};
     std::atomic<uint64_t> stat_total_grants_{0};
     std::atomic<uint64_t> stat_total_cancellations_{0};
     std::atomic<uint64_t> stat_fast_skips_observed_{0};
+    std::atomic<uint64_t> stat_total_overloaded_{0};
+    std::atomic<uint64_t> stat_total_deadline_expired_{0};
+    LatencyHistogram      wait_hist_;
+
     static_assert(std::atomic<int64_t>::is_always_lock_free &&
                   std::atomic<uint64_t>::is_always_lock_free,
                   "ByteGateCore stats atomics must be lock-free");

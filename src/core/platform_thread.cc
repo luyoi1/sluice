@@ -21,6 +21,7 @@
 #define SLUICE_WEAK_HOOK __attribute__((weak))
 #endif
 extern "C" SLUICE_WEAK_HOOK uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms);
+extern "C" SLUICE_WEAK_HOOK uint64_t sluice_test_monotonic_now_ns(uint64_t real_now_ns);
 #endif
 
 namespace sluice {
@@ -165,6 +166,33 @@ uint64_t monotonic_now_ms() noexcept {
 #endif
     return real_now;
 }
+
+uint64_t raw_monotonic_now_ns() noexcept {
+    struct timespec ts{};
+#if defined(__APPLE__)
+    (void)::clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
+    (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t monotonic_now_ns() noexcept {
+    const uint64_t real_now = raw_monotonic_now_ns();
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (sluice_test_monotonic_now_ns != nullptr) {
+        return sluice_test_monotonic_now_ns(real_now);
+    }
+#endif
+    return real_now;
+}
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+bool is_monotonic_clock_hooked() noexcept {
+    return sluice_test_monotonic_now_ms != nullptr;
+}
+#endif
 
 void* PlatformThread::trampoline(void* raw) noexcept {
     auto* self = static_cast<PlatformThread*>(raw);

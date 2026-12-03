@@ -12,6 +12,15 @@
 #include <cstdint>
 #include <new>
 
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(__APPLE__)
+#define SLUICE_PP_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_PP_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_PP_WEAK_HOOK bool sluice_test_should_fail_registry_grow(void);
+#endif
+
 namespace sluice {
 namespace core {
 
@@ -88,6 +97,12 @@ struct RawPtrList {
 
     bool add(T* ptr) noexcept {
         if (count == cap) {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+            if (sluice_test_should_fail_registry_grow != nullptr &&
+                sluice_test_should_fail_registry_grow()) {
+                return false;
+            }
+#endif
             const size_t new_cap = (cap == 0u) ? 8u : (cap * 2u);
             T** next = new (std::nothrow) T*[new_cap];
             if (next == nullptr) {
@@ -148,28 +163,52 @@ public:
     bool is_closing() const noexcept;
     uint32_t worker_count() const noexcept { return num_threads_; }
     bool in_worker_thread() const noexcept;
+    static bool in_any_worker_thread() noexcept;
+    static EngineCore* current_worker_engine() noexcept {
+        return static_cast<EngineCore*>(g_tls_slot.engine);
+    }
     slc_err_t get_stats(slc_engine_stats_t& out) const noexcept;
 
-    bool try_enter_worker_block() noexcept {
-        if (!in_worker_thread()) {
-            return true;
-        }
-        uint32_t cur = blocked_workers_.load(std::memory_order_acquire);
+    /*
+     * Unified worker-parking accounting across Committer submit, Gate acquire_sync,
+     * and Lane run_sync/run_sync_prio.
+     * Lower 32 bits: total_blocked workers of this Engine.
+     * Upper 32 bits: p0_blocked workers (waiting on this Engine's P0 drain progress).
+     * Whenever requires_p0 is true, p0_blocked > 0, OR this Engine already has queued P0
+     * work (stat_queued_p0_ > 0), at least one worker must remain unblocked so P0 drain
+     * tasks can always make forward progress.
+     */
+    bool try_enter_worker_block(bool requires_p0) noexcept {
+        uint64_t cur = worker_block_state_.load(std::memory_order_acquire);
         for (;;) {
-            if (cur + 1u >= num_threads_) {
+            const uint32_t total = static_cast<uint32_t>(cur & 0xFFFFFFFFu);
+            const uint32_t p0 = static_cast<uint32_t>(cur >> 32);
+            const bool would_park_last = (total + 1u >= num_threads_);
+            const bool has_pending_p0 =
+                would_park_last && (stat_queued_p0_.load(std::memory_order_seq_cst) > 0u);
+            const bool need_active_worker = requires_p0 || (p0 > 0u) || has_pending_p0;
+            if (need_active_worker && would_park_last) {
                 return false;
             }
-            if (blocked_workers_.compare_exchange_weak(
-                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            const uint32_t next_total = total + 1u;
+            const uint32_t next_p0 = requires_p0 ? (p0 + 1u) : p0;
+            const uint64_t next =
+                (static_cast<uint64_t>(next_p0) << 32) | static_cast<uint64_t>(next_total);
+            if (worker_block_state_.compare_exchange_weak(
+                    cur, next, std::memory_order_seq_cst, std::memory_order_acquire)) {
+                if (would_park_last && !requires_p0 &&
+                    stat_queued_p0_.load(std::memory_order_seq_cst) > 0u) {
+                    leave_worker_block(false);
+                    return false;
+                }
                 return true;
             }
         }
     }
 
-    void leave_worker_block() noexcept {
-        if (in_worker_thread()) {
-            blocked_workers_.fetch_sub(1u, std::memory_order_acq_rel);
-        }
+    void leave_worker_block(bool requires_p0) noexcept {
+        const uint64_t delta = (requires_p0 ? (uint64_t{1} << 32) : 0u) | uint64_t{1};
+        worker_block_state_.fetch_sub(delta, std::memory_order_acq_rel);
     }
 
     TimerHeap& timer_heap() noexcept { return timer_heap_; }
@@ -183,13 +222,13 @@ public:
         live_children_.fetch_sub(1, std::memory_order_seq_cst);
     }
 
-    bool register_group(GroupCore* g) noexcept;
+    slc_err_t register_group(GroupCore* g) noexcept;
     void unregister_group(GroupCore* g) noexcept;
-    bool register_gate(ByteGateCore* g) noexcept;
+    slc_err_t register_gate(ByteGateCore* g) noexcept;
     void unregister_gate(ByteGateCore* g) noexcept;
-    bool register_lane(ResourceLaneCore* l) noexcept;
+    slc_err_t register_lane(ResourceLaneCore* l) noexcept;
     void unregister_lane(ResourceLaneCore* l) noexcept;
-    bool register_committer(OrderedCommitterCore* c) noexcept;
+    slc_err_t register_committer(OrderedCommitterCore* c) noexcept;
     void unregister_committer(OrderedCommitterCore* c) noexcept;
 
 private:
@@ -204,7 +243,7 @@ private:
     TaskNode* pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
                                    IntrusiveTaskQueue& q_slow,
                                    uint32_t& fast_burst) noexcept;
-    void broadcast_closing_to_children() noexcept;
+    [[nodiscard]] bool broadcast_closing_to_children() noexcept;
 
     uint64_t create_fork_gen_ = 0;
     uint32_t num_threads_ = 0;
@@ -234,7 +273,7 @@ private:
 
     std::atomic<bool>     atomic_closing_{false};
     std::atomic<uint64_t> live_children_{0};
-    std::atomic<uint32_t> blocked_workers_{0};
+    std::atomic<uint64_t> worker_block_state_{0};
 
     std::atomic<uint64_t> stat_active_tasks_{0};
     std::atomic<uint64_t> stat_tracked_ops_{0};
@@ -247,7 +286,13 @@ private:
     static_assert(std::atomic<uint64_t>::is_always_lock_free,
                   "EngineCore stats atomics must be lock-free");
 
+    struct BroadcastOwner {
+        pthread_t       tid{};
+        BroadcastOwner* next = nullptr;
+    };
+
     Mutex                         registry_mu_;
+    BroadcastOwner*               active_broadcasters_ = nullptr;
     RawPtrList<GroupCore>         groups_;
     RawPtrList<ByteGateCore>      gates_;
     RawPtrList<ResourceLaneCore>  lanes_;
@@ -260,6 +305,42 @@ private:
     WorkerStartArg* start_args_ = nullptr;
     int32_t*        pin_cpus_ = nullptr;
     uint32_t        pin_cpu_count_ = 0;
+};
+
+class BlockedWorkerScope {
+public:
+    explicit BlockedWorkerScope(EngineCore* caller_eng, bool requires_p0) noexcept
+        : caller_eng_(caller_eng), requires_p0_(requires_p0) {}
+
+    ~BlockedWorkerScope() noexcept {
+        leave_if_entered();
+    }
+
+    BlockedWorkerScope(const BlockedWorkerScope&) = delete;
+    BlockedWorkerScope& operator=(const BlockedWorkerScope&) = delete;
+
+    bool enter_if_needed() noexcept {
+        if (active_ || caller_eng_ == nullptr) {
+            return true;
+        }
+        if (!caller_eng_->try_enter_worker_block(requires_p0_)) {
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+
+    void leave_if_entered() noexcept {
+        if (active_) {
+            caller_eng_->leave_worker_block(requires_p0_);
+            active_ = false;
+        }
+    }
+
+private:
+    EngineCore* caller_eng_ = nullptr;
+    bool        requires_p0_ = false;
+    bool        active_ = false;
 };
 
 } // namespace core

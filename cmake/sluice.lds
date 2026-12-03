@@ -57,3 +57,25 @@ SLUICE_1.2 {
     slc_lane_run_async_prio;
     slc_lane_run_sync_prio;
 } SLUICE_1.1;
+
+SLUICE_1.3 {
+  global:
+    slc_committer_notify_on_done;
+    slc_cq_close;
+    slc_cq_create;
+    slc_cq_destroy;
+    slc_cq_drain;
+    slc_cq_node_init;
+    slc_cq_options_init;
+    slc_cq_post;
+    slc_gate_acquire_async_ex;
+    slc_gate_create_ex;
+    slc_gate_get_latency;
+    slc_gate_options_init;
+    slc_group_notify_on_drained;
+    slc_lane_create_ex;
+    slc_lane_get_latency;
+    slc_lane_options_init;
+    slc_lane_run_async_ex;
+    slc_op_attrs_init;
+} SLUICE_1.2;

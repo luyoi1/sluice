@@ -15,7 +15,7 @@ pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
 
 void on_fork_child() noexcept {
     g_fork_gen.fetch_add(1, std::memory_order_relaxed);
-    g_tls_slot = {nullptr, 0u, 0u, 0u, 0u};
+    g_tls_slot = {nullptr, nullptr, 0u, 0u, 0u, 0u, 0u, 0u};
 }
 
 void register_atfork() noexcept {

@@ -1,0 +1,352 @@
+#include "core/completion_queue.h"
+
+#include "core/abi_utils.h"
+#include "core/op_state.h"
+#include "core/worker_slot.h"
+
+#include <cassert>
+#include <cstring>
+#include <sched.h>
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_cq_push_mid(void);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_cq_before_push_stub(void);
+#endif
+
+namespace sluice {
+namespace core {
+
+namespace {
+
+constexpr size_t kCqOptsBoundaries[] = {
+    offsetof(slc_cq_options_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_cq_options_t, wake_fn) + sizeof(slc_cq_wake_fn_t),
+    offsetof(slc_cq_options_t, wake_ctx) + sizeof(void*),
+    offsetof(slc_cq_options_t, flags) + sizeof(uint32_t),
+    sizeof(slc_cq_options_t),
+};
+
+inline void cpu_relax_or_yield(int iter) noexcept {
+    if (iter < 8) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#endif
+    } else {
+        (void)::sched_yield();
+    }
+}
+
+} // namespace
+
+slc_err_t CompletionQueueCore::node_init(slc_cq_node_t* raw, size_t node_size) noexcept {
+    if (raw == nullptr || (reinterpret_cast<uintptr_t>(raw) % alignof(CqNode)) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (node_size != sizeof(slc_cq_node_t)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    auto* n = ::new (static_cast<void*>(raw->storage)) CqNode();
+    n->link.state.store(kIdle, std::memory_order_release);
+    return SLC_OK;
+}
+
+slc_err_t CompletionQueueCore::arm_cq_node(slc_cq_node_t* raw, CqNode** out) noexcept {
+    auto* n = std::launder(reinterpret_cast<CqNode*>(raw->storage));
+    uint32_t expected = kIdle;
+    if (!n->link.state.compare_exchange_strong(
+            expected, kArmed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return (expected == kArmed) ? SLC_ERR_BUSY : SLC_ERR_INVALID_ARG;
+    }
+    *out = n;
+    return SLC_OK;
+}
+
+slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
+                                      CompletionQueueCore** out) noexcept {
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+    if (out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    slc_cq_options_t local_opts{};
+    local_opts.struct_size = static_cast<uint32_t>(sizeof(local_opts));
+    local_opts.abi_version = SLC_ABI_VERSION_1_3;
+
+    if (opts != nullptr) {
+        if (!copy_versioned_input_struct(opts, local_opts, kCqOptsBoundaries)) {
+            return SLC_ERR_ABI_MISMATCH;
+        }
+    }
+    if (local_opts.flags != 0u || local_opts.reserved0 != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    fork_guard_ensure_registered();
+    const uint64_t gen = fork_guard_generation();
+
+    auto* cq = new (std::nothrow) CompletionQueueCore(gen, local_opts.wake_fn, local_opts.wake_ctx);
+    if (cq == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    *out = cq;
+    return SLC_OK;
+}
+
+void CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
+    ww_.fetch_add(1u, std::memory_order_acq_rel); /* P0 */
+    n->next.store(nullptr, std::memory_order_relaxed);
+    CqLink* prev = head_.exchange(n, std::memory_order_acq_rel); /* P1 */
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (sluice_test_on_cq_push_mid != nullptr) {
+        sluice_test_on_cq_push_mid();
+    }
+#endif
+    prev->next.store(n, std::memory_order_release); /* P2 */
+
+    if (wake_fn_ != nullptr) {
+        std::atomic_thread_fence(std::memory_order_seq_cst); /* F_P */
+        if (!wp_.exchange(true, std::memory_order_acq_rel)) { /* P3 */
+            {
+                TlsCallbackScope cb_scope;
+                wake_fn_(wake_ctx_);
+            }
+            if (is_fork_poisoned()) {
+                /* Child process after fork() inside wake_fn_: unwind immediately without
+                 * touching inherited ww_ / dmu_ / dcv_ state. */
+                return;
+            }
+        }
+    }
+
+    /* P4 */
+    for (uint64_t c = ww_.load(std::memory_order_relaxed);;) {
+        if ((c & kWait) != 0u) {
+            LockGuard lk(dmu_);
+            if ((ww_.fetch_sub(1u, std::memory_order_acq_rel) & ~kWait) == 1u) {
+                dcv_.notify_all();
+            }
+            break;
+        }
+        if (ww_.compare_exchange_weak(
+                c, c - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out_ev) noexcept {
+    out_ev = {};
+    const uint32_t kind = pop->kind;
+    out_ev.kind = kind;
+    if (kind == SLC_CQ_EVENT_GATE || kind == SLC_CQ_EVENT_LANE) {
+        auto* op = reinterpret_cast<OpState*>(pop);
+        out_ev.op_ec = static_cast<slc_err_t>(op->result_code);
+        out_ev.leaf_rc = (kind == SLC_CQ_EVENT_LANE)
+            ? static_cast<slc_err_t>(op->lane_leaf_rc)
+            : SLC_OK;
+        out_ev.reserved = 0u;
+        out_ev.lease = (kind == SLC_CQ_EVENT_GATE) ? op->lease_token : 0u;
+        out_ev.user_ctx = op->cb_ctx;
+        out_ev.user_tag = op->cq_user_tag;
+        /* Zero writes to OpState */
+    } else {
+        auto* node = reinterpret_cast<CqNode*>(pop);
+        out_ev.op_ec = static_cast<slc_err_t>(node->op_ec);
+        out_ev.leaf_rc = static_cast<slc_err_t>(node->leaf_rc);
+        out_ev.reserved = 0u;
+        out_ev.lease = 0u;
+        out_ev.user_ctx = node->user_ctx;
+        out_ev.user_tag = node->user_tag;
+        node->link.state.store(kIdle, std::memory_order_release);
+    }
+}
+
+slc_err_t CompletionQueueCore::post(slc_cq_node_t* raw, void* user_ctx,
+                                    uint64_t user_tag, slc_err_t op_ec) noexcept {
+    if (raw == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    CqNode* n = nullptr;
+    slc_err_t rc = arm_cq_node(raw, &n);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    if (!try_add_binding()) {
+        n->link.state.store(kIdle, std::memory_order_release);
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    n->link.kind = SLC_CQ_EVENT_USER_NODE;
+    n->op_ec = static_cast<int32_t>(op_ec);
+    n->leaf_rc = static_cast<int32_t>(SLC_OK);
+    n->user_ctx = user_ctx;
+    n->user_tag = user_tag;
+    n->aux_ptr = nullptr;
+    enqueue_link(&n->link);
+    return SLC_OK;
+}
+
+size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
+                                  uint32_t* out_flags) noexcept {
+    if (out_flags != nullptr) {
+        *out_flags = 0u;
+    }
+    if (out_events == nullptr || max_events == 0u || is_fork_poisoned()) {
+        return 0u;
+    }
+#if !defined(NDEBUG)
+    struct DrainGuard {
+        std::atomic<bool>& g;
+        explicit DrainGuard(std::atomic<bool>& x) noexcept : g(x) {
+            const bool prev = g.exchange(true, std::memory_order_acq_rel);
+            assert(!prev && "slc_cq_drain is single-consumer only");
+            (void)prev;
+        }
+        ~DrainGuard() noexcept {
+            g.store(false, std::memory_order_release);
+        }
+    } dg(draining_guard_);
+#endif
+
+    size_t cnt = 0u;
+    uint32_t fl = 0u;
+
+    auto push_stub = [&]() noexcept {
+        stub_.next.store(nullptr, std::memory_order_relaxed);
+        CqLink* p = head_.exchange(&stub_, std::memory_order_acq_rel);
+        p->next.store(&stub_, std::memory_order_release);
+    };
+
+    for (;;) {
+        bool tr = false;
+        while (cnt < max_events) {
+            CqLink* t = tail_;
+            CqLink* nx = t->next.load(std::memory_order_acquire);
+            CqLink* pop = nullptr;
+            if (t == &stub_) {
+                if (nx == nullptr) {
+                    if (head_.load(std::memory_order_acquire) != &stub_) {
+                        tr = true; /* W1 */
+                    }
+                    break;
+                }
+                tail_ = t = nx;
+                nx = t->next.load(std::memory_order_acquire);
+            }
+            if (nx != nullptr) {
+                tail_ = nx;
+                pop = t;
+            } else {
+                if (t != head_.load(std::memory_order_acquire)) {
+                    tr = true; /* W2 */
+                    break;
+                }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (sluice_test_on_cq_before_push_stub != nullptr) {
+                    sluice_test_on_cq_before_push_stub();
+                }
+#endif
+                push_stub();
+                nx = t->next.load(std::memory_order_acquire);
+                if (nx != nullptr) {
+                    tail_ = nx;
+                    pop = t;
+                } else {
+                    tr = true; /* W3 */
+                    break;
+                }
+            }
+            fill_event_and_detach(pop, out_events[cnt++]);
+            bs_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+
+        if (cnt == max_events) {
+            fl = SLC_CQ_FLAG_MORE;
+            break;
+        }
+        if (tr) {
+            bool ok = false;
+            for (int i = 0; i < 16; ++i) {
+                if (tail_->next.load(std::memory_order_acquire) != nullptr) {
+                    ok = true;
+                    break;
+                }
+                cpu_relax_or_yield(i);
+            }
+            if (ok) {
+                continue;
+            }
+        }
+        if (wake_fn_ != nullptr) {
+            wp_.store(false, std::memory_order_release); /* C_Y */
+            std::atomic_thread_fence(std::memory_order_seq_cst); /* F_C */
+            if (tail_->next.load(std::memory_order_acquire) != nullptr) { /* C_X */
+                continue;
+            }
+        } else if (tail_->next.load(std::memory_order_acquire) != nullptr) {
+            continue;
+        }
+        if (tr || head_.load(std::memory_order_acquire) != tail_) {
+            fl = SLC_CQ_FLAG_TRANSIENT_EMPTY;
+        }
+        break;
+    }
+
+    if (out_flags != nullptr) {
+        *out_flags = fl;
+    }
+    return cnt;
+}
+
+slc_err_t CompletionQueueCore::close() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    bs_.fetch_or(kClosed, std::memory_order_acq_rel);
+    return SLC_OK;
+}
+
+slc_err_t CompletionQueueCore::destroy() noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (g_tls_slot.engine != nullptr || tls_in_any_sluice_callback()) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    for (uint64_t e = bs_.load(std::memory_order_acquire);;) {
+        if ((e & ~kClosed) != 0u) {
+            return SLC_ERR_BUSY;
+        }
+        if ((e & kClosed) != 0u ||
+            bs_.compare_exchange_weak(
+                e, kClosed, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+    if ((ww_.load(std::memory_order_acquire) & ~kWait) != 0u) {
+        LockGuard lk(dmu_);
+        ww_.fetch_or(kWait, std::memory_order_acq_rel);
+        while ((ww_.load(std::memory_order_acquire) & ~kWait) != 0u) {
+            dcv_.wait(dmu_);
+        }
+    }
+    assert(tail_ == &stub_ &&
+           head_.load(std::memory_order_acquire) == &stub_ &&
+           stub_.next.load(std::memory_order_acquire) == nullptr);
+    delete this;
+    return SLC_OK;
+}
+
+} // namespace core
+} // namespace sluice

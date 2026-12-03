@@ -2325,9 +2325,9 @@ void test_callback_reentrant_get_stats() {
         auto* lctx = static_cast<LeafCtx*>(raw);
         slc_lane_stats_t ls{};
         ls.struct_size = static_cast<uint32_t>(sizeof(ls));
-        ls.abi_version = SLC_ABI_VERSION_1_1;
+        ls.abi_version = SLC_LANE_STATS_ABI_VERSION;
         SLC_CHECK(slc_lane_get_stats(lctx->lane, &ls) == SLC_OK);
-        SLC_CHECK(ls.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(ls.abi_version == SLC_LANE_STATS_ABI_VERSION);
         SLC_CHECK(ls.capacity_k == 2u);
         SLC_CHECK(ls.fast_reserve_k == 1u);
         SLC_CHECK(ls.active_permits >= 1u && ls.active_permits <= 2u);

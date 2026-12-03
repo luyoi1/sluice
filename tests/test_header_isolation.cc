@@ -86,7 +86,7 @@ int main() {
 
         slc_lane_stats_t ls{};
         SLC_CHECK(lane.stats(ls) == SLC_OK);
-        SLC_CHECK(ls.abi_version == SLC_STATS_ABI_VERSION);
+        SLC_CHECK(ls.abi_version == SLC_LANE_STATS_ABI_VERSION);
         SLC_CHECK(ls.total_runs == 4);
         SLC_CHECK(lane.close() == SLC_OK);
     }

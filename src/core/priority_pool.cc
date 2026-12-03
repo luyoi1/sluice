@@ -219,12 +219,16 @@ bool EngineCore::in_worker_thread() const noexcept {
     return g_tls_slot.engine == static_cast<const void*>(this);
 }
 
-bool EngineCore::register_group(GroupCore* g) noexcept {
+bool EngineCore::in_any_worker_thread() noexcept {
+    return g_tls_slot.engine != nullptr;
+}
+
+slc_err_t EngineCore::register_group(GroupCore* g) noexcept {
     LockGuard lk(registry_mu_);
     if (is_closing()) {
-        return false;
+        return SLC_ERR_ENGINE_CLOSING;
     }
-    return groups_.add(g);
+    return groups_.add(g) ? SLC_OK : SLC_ERR_NO_MEM;
 }
 
 void EngineCore::unregister_group(GroupCore* g) noexcept {
@@ -232,12 +236,12 @@ void EngineCore::unregister_group(GroupCore* g) noexcept {
     groups_.remove(g);
 }
 
-bool EngineCore::register_gate(ByteGateCore* g) noexcept {
+slc_err_t EngineCore::register_gate(ByteGateCore* g) noexcept {
     LockGuard lk(registry_mu_);
     if (is_closing()) {
-        return false;
+        return SLC_ERR_ENGINE_CLOSING;
     }
-    return gates_.add(g);
+    return gates_.add(g) ? SLC_OK : SLC_ERR_NO_MEM;
 }
 
 void EngineCore::unregister_gate(ByteGateCore* g) noexcept {
@@ -245,12 +249,12 @@ void EngineCore::unregister_gate(ByteGateCore* g) noexcept {
     gates_.remove(g);
 }
 
-bool EngineCore::register_lane(ResourceLaneCore* l) noexcept {
+slc_err_t EngineCore::register_lane(ResourceLaneCore* l) noexcept {
     LockGuard lk(registry_mu_);
     if (is_closing()) {
-        return false;
+        return SLC_ERR_ENGINE_CLOSING;
     }
-    return lanes_.add(l);
+    return lanes_.add(l) ? SLC_OK : SLC_ERR_NO_MEM;
 }
 
 void EngineCore::unregister_lane(ResourceLaneCore* l) noexcept {
@@ -258,12 +262,12 @@ void EngineCore::unregister_lane(ResourceLaneCore* l) noexcept {
     lanes_.remove(l);
 }
 
-bool EngineCore::register_committer(OrderedCommitterCore* c) noexcept {
+slc_err_t EngineCore::register_committer(OrderedCommitterCore* c) noexcept {
     LockGuard lk(registry_mu_);
     if (is_closing()) {
-        return false;
+        return SLC_ERR_ENGINE_CLOSING;
     }
-    return committers_.add(c);
+    return committers_.add(c) ? SLC_OK : SLC_ERR_NO_MEM;
 }
 
 void EngineCore::unregister_committer(OrderedCommitterCore* c) noexcept {
@@ -271,29 +275,109 @@ void EngineCore::unregister_committer(OrderedCommitterCore* c) noexcept {
     committers_.remove(c);
 }
 
-void EngineCore::broadcast_closing_to_children() noexcept {
-    timer_heap_.cancel_all();
+bool EngineCore::broadcast_closing_to_children() noexcept {
+    /* Phase 1: Prevent timer re-arming and drop all pending entries before notifying children */
+    timer_heap_.begin_closing();
 
+    BroadcastOwner self_owner;
+    self_owner.tid = ::pthread_self();
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
+    OrderedCommitterCore* claimed_head = nullptr;
+    OrderedCommitterCore* claimed_tail = nullptr;
     {
         LockGuard lk(registry_mu_);
-        for (size_t i = 0u; i < groups_.count; ++i) {
-            groups_.items[i]->on_engine_closing(batch_head, batch_tail);
+        for (BroadcastOwner* cur = active_broadcasters_; cur != nullptr; cur = cur->next) {
+            if (::pthread_equal(cur->tid, self_owner.tid) != 0) {
+                /* Re-entrant request_close() from inside Step 1/2 callback on this same thread:
+                 * our outer frame already holds responsibility for completing Steps 1-3. */
+                return true;
+            }
         }
+        self_owner.next = active_broadcasters_;
+        active_broadcasters_ = &self_owner;
+
+        /* Close Gates and Lanes BEFORE Groups so Gate/Lane closing_ is set and queued ops are
+         * cancelled with ENGINE_CLOSING before any Group cancel scan runs (prevents MAJOR-12). */
         for (size_t i = 0u; i < gates_.count; ++i) {
             gates_.items[i]->on_engine_closing(batch_head, batch_tail);
         }
         for (size_t i = 0u; i < lanes_.count; ++i) {
             lanes_.items[i]->on_engine_closing(batch_head, batch_tail);
         }
+        for (size_t i = 0u; i < groups_.count; ++i) {
+            groups_.items[i]->on_engine_closing(batch_head, batch_tail);
+        }
         for (size_t i = 0u; i < committers_.count; ++i) {
-            committers_.items[i]->on_engine_closing();
+            OrderedCommitterCore* c = committers_.items[i];
+            if (c->try_claim_closing_cleanup()) {
+                c->closing_next_ = nullptr;
+                if (claimed_tail != nullptr) {
+                    claimed_tail->closing_next_ = c;
+                } else {
+                    claimed_head = c;
+                }
+                claimed_tail = c;
+            }
         }
     }
-    if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+
+    CqNode* cq_batch_head = nullptr;
+    CqNode* cq_batch_tail = nullptr;
+    {
+        /* Universal Non-Blocking Callback Law: mark broadcast_closing_to_children() dispatch
+         * so no Step 1/Step 2 callback can block on another Engine/Committer/Group/Gate/Lane. */
+        TlsCallbackScope cb_scope;
+
+        /* Step 1: Dispatch all cancelled ops so Group undelivered_group_ops_ reaches 0 */
+        if (batch_head != nullptr) {
+            dispatch_op_batch(batch_head, batch_tail);
+            if (is_fork_poisoned()) {
+                return false;
+            }
+        }
+
+        /* Step 2: Destroy claimed Committer artifacts outside registry_mu_ and collect CQ notifications */
+        OrderedCommitterCore* cur_c = claimed_head;
+        while (cur_c != nullptr) {
+            OrderedCommitterCore* next_c = cur_c->closing_next_;
+            cur_c->closing_next_ = nullptr;
+            if (!cur_c->finish_claimed_closing_cleanup(cq_batch_head, cq_batch_tail)) {
+                return false;
+            }
+            cur_c = next_c;
+        }
     }
+
+    /* Step 3: Post collected COMMITTER_DONE CQ notifications */
+    CqNode* cur_n = cq_batch_head;
+    while (cur_n != nullptr) {
+        CqNode* next_n = reinterpret_cast<CqNode*>(cur_n->link.next.load(std::memory_order_relaxed));
+        auto* cq = static_cast<CompletionQueueCore*>(cur_n->aux_ptr);
+        cur_n->link.next.store(nullptr, std::memory_order_relaxed);
+        cur_n->aux_ptr = nullptr;
+        cq->enqueue_link(&cur_n->link);
+        if (is_fork_poisoned()) {
+            return false;
+        }
+        cur_n = next_n;
+    }
+
+    /* Unlink self_owner. request_close() is a pure non-blocking shutdown signal with respect
+     * to in-flight timer callbacks: EngineCore::destroy() -> timer_heap_.shutdown() serves as
+     * the sole synchronous barrier joining the timer thread before Engine teardown. */
+    {
+        LockGuard lk(registry_mu_);
+        BroadcastOwner** pp = &active_broadcasters_;
+        while (*pp != nullptr) {
+            if (*pp == &self_owner) {
+                *pp = self_owner.next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    return true;
 }
 
 slc_err_t EngineCore::request_close() noexcept {
@@ -306,7 +390,9 @@ slc_err_t EngineCore::request_close() noexcept {
         closing_ = true;
         quiesce_cv_.notify_all();
     }
-    broadcast_closing_to_children();
+    if (!broadcast_closing_to_children()) {
+        return SLC_ERR_FORK_POISONED;
+    }
     return SLC_OK;
 }
 
@@ -314,15 +400,20 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    if (in_worker_thread()) {
+    if (in_worker_thread() || timer_heap_.is_timer_thread()) {
         return SLC_ERR_SELF_DESTROY;
+    }
+    if (in_any_worker_thread() || tls_in_any_sluice_callback()) {
+        return SLC_ERR_WOULD_DEADLOCK;
     }
     if (live_children_.load(std::memory_order_seq_cst) > 0) {
         return SLC_ERR_BUSY;
     }
 
     atomic_closing_.store(true, std::memory_order_seq_cst);
-    broadcast_closing_to_children();
+    if (!broadcast_closing_to_children()) {
+        return SLC_ERR_FORK_POISONED;
+    }
 
     {
         LockGuard lk(mu_);
@@ -346,7 +437,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
                     sluice_test_on_quiesce_wait_enter();
                 }
 #endif
-                (void)quiesce_cv_.wait_until_ms(mu_, deadline);
+                (void)quiesce_cv_.wait_until_ms(mu_, to_raw_wait_deadline_ms(now, deadline));
             }
         }
 
@@ -358,7 +449,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
         work_cv_.notify_all();
     }
 
-    timer_heap_.shutdown();
+    const bool timer_joined = timer_heap_.shutdown();
 
     bool all_joined = true;
     for (uint32_t i = 0; i < num_threads_; ++i) {
@@ -366,7 +457,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
             all_joined = false;
         }
     }
-    if (!all_joined) {
+    if (!timer_joined || !all_joined) {
         return SLC_ERR_INTERNAL;
     }
     for (uint32_t i = num_threads_; i > 0; --i) {
@@ -485,7 +576,7 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
         stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
         if (prio == SLC_PRIO_P0_EGRESS) {
             q_p0_.push(node);
-            stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
+            stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
         } else if (prio == SLC_PRIO_P1_COMPUTE) {
             if (lane_cls == SLC_LANE_FAST) {
                 q_p1_fast_.push(node);
@@ -615,7 +706,11 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             for (;;) {
                 node = pop_next_locked();
                 if (node != nullptr) {
-                    stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
+                    if (node->prio == SLC_PRIO_P0_EGRESS) {
+                        stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
+                    } else {
+                        stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
+                    }
                     stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
                     stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
                     stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
@@ -659,7 +754,10 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         }
 
         if (node->destroy_ctx != nullptr) {
-            node->destroy_ctx(node->task_ctx);
+            {
+                TlsCallbackScope cb_scope;
+                node->destroy_ctx(node->task_ctx);
+            }
             if (is_fork_poisoned()) {
                 break;
             }

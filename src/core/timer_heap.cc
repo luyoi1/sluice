@@ -1,8 +1,24 @@
 #include "core/timer_heap.h"
 
+#include "core/byte_gate.h"
 #include "core/group_core.h"
+#include "core/resource_lane.h"
+#include "core/worker_slot.h"
 
+#include <cassert>
+#include <climits>
 #include <new>
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(__APPLE__)
+#define SLUICE_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_before_target_fire(void* target);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_cancel_sync_wait(void* target);
+extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_upsert(void* target, uint64_t deadline_abs_ms);
+#endif
 
 namespace sluice {
 namespace core {
@@ -12,13 +28,21 @@ TimerHeap::~TimerHeap() noexcept {
     heap_ = nullptr;
     size_ = 0;
     cap_ = 0;
+    group_entries_ = 0;
+    reserved_slots_ = 0;
 }
 
 bool TimerHeap::ensure_capacity_locked(size_t needed) noexcept {
     if (needed <= cap_) {
         return true;
     }
-    const size_t new_cap = (cap_ == 0) ? 16u : (cap_ * 2u);
+    size_t new_cap = (cap_ == 0u) ? 16u : cap_;
+    while (new_cap < needed) {
+        if (new_cap > (SIZE_MAX / 2u)) {
+            return false;
+        }
+        new_cap *= 2u;
+    }
     Entry* next = new (std::nothrow) Entry[new_cap];
     if (next == nullptr) {
         return false;
@@ -32,9 +56,25 @@ bool TimerHeap::ensure_capacity_locked(size_t needed) noexcept {
     return true;
 }
 
+slc_err_t TimerHeap::ensure_thread_started_locked() noexcept {
+    if (started_) {
+        return SLC_OK;
+    }
+    ThreadConfig cfg;
+    cfg.stack_bytes = 256u * 1024u;
+    cfg.guard_bytes = 65536u;
+    cfg.name = "slc-timer";
+    slc_err_t rc = thread_.start(&TimerHeap::thread_entry, this, cfg);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    started_ = true;
+    return SLC_OK;
+}
+
 void TimerHeap::sift_up_locked(size_t idx) noexcept {
-    while (idx > 0) {
-        const size_t parent = (idx - 1) / 2;
+    while (idx > 0u) {
+        const size_t parent = (idx - 1u) / 2u;
         if (heap_[parent].deadline_ms <= heap_[idx].deadline_ms) {
             break;
         }
@@ -48,8 +88,8 @@ void TimerHeap::sift_up_locked(size_t idx) noexcept {
 void TimerHeap::sift_down_locked(size_t idx) noexcept {
     for (;;) {
         size_t smallest = idx;
-        const size_t left = idx * 2 + 1;
-        const size_t right = idx * 2 + 2;
+        const size_t left = idx * 2u + 1u;
+        const size_t right = idx * 2u + 2u;
         if (left < size_ && heap_[left].deadline_ms < heap_[smallest].deadline_ms) {
             smallest = left;
         }
@@ -67,15 +107,44 @@ void TimerHeap::sift_down_locked(size_t idx) noexcept {
 }
 
 void TimerHeap::remove_at_locked(size_t idx) noexcept {
-    const size_t last = size_ - 1;
+    if (heap_[idx].kind == TimerTargetKind::Group && group_entries_ > 0u) {
+        --group_entries_;
+    }
+    const size_t last = size_ - 1u;
     --size_;
     if (idx != last) {
         heap_[idx] = heap_[last];
-        if (idx > 0 && heap_[idx].deadline_ms < heap_[(idx - 1) / 2].deadline_ms) {
+        if (idx > 0u && heap_[idx].deadline_ms < heap_[(idx - 1u) / 2u].deadline_ms) {
             sift_up_locked(idx);
         } else {
             sift_down_locked(idx);
         }
+    }
+}
+
+slc_err_t TimerHeap::reserve_slot() noexcept {
+    LockGuard lk(mu_);
+    if (stop_ || closing_) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    if (reserved_slots_ == SIZE_MAX || group_entries_ > (SIZE_MAX - reserved_slots_ - 1u)) {
+        return SLC_ERR_NO_MEM;
+    }
+    if (!ensure_capacity_locked(group_entries_ + reserved_slots_ + 1u)) {
+        return SLC_ERR_NO_MEM;
+    }
+    slc_err_t rc = ensure_thread_started_locked();
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    ++reserved_slots_;
+    return SLC_OK;
+}
+
+void TimerHeap::release_slot() noexcept {
+    LockGuard lk(mu_);
+    if (reserved_slots_ > 0u) {
+        --reserved_slots_;
     }
 }
 
@@ -87,43 +156,41 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     *out_timer_id = 0;
 
     LockGuard lk(mu_);
-    if (stop_) {
+    if (stop_ || closing_) {
         return SLC_ERR_ENGINE_CLOSING;
     }
-    if (!ensure_capacity_locked(size_ + 1)) {
+    if (group_entries_ == SIZE_MAX || reserved_slots_ > (SIZE_MAX - group_entries_ - 1u)) {
         return SLC_ERR_NO_MEM;
     }
-    if (!started_) {
-        ThreadConfig cfg;
-        cfg.stack_bytes = 256u * 1024u;
-        cfg.guard_bytes = 65536u;
-        cfg.name = "slc-timer";
-        slc_err_t rc = thread_.start(&TimerHeap::thread_entry, this, cfg);
-        if (rc != SLC_OK) {
-            return rc;
-        }
-        started_ = true;
+    if (!ensure_capacity_locked(group_entries_ + 1u + reserved_slots_)) {
+        return SLC_ERR_NO_MEM;
+    }
+    slc_err_t rc = ensure_thread_started_locked();
+    if (rc != SLC_OK) {
+        return rc;
     }
 
     uint64_t id = next_id_++;
-    if (id == 0) {
+    if (id == 0u) {
         id = next_id_++;
     }
 
     Entry e;
     e.deadline_ms = deadline_abs_ms;
     e.timer_id = id;
-    e.group = grp;
+    e.target = grp;
+    e.kind = TimerTargetKind::Group;
     heap_[size_] = e;
     ++size_;
-    sift_up_locked(size_ - 1);
+    ++group_entries_;
+    sift_up_locked(size_ - 1u);
     *out_timer_id = id;
     wake_cv_.notify_one();
     return SLC_OK;
 }
 
 void TimerHeap::cancel(uint64_t timer_id) noexcept {
-    if (timer_id == 0) {
+    if (timer_id == 0u) {
         return;
     }
     LockGuard lk(mu_);
@@ -143,31 +210,123 @@ void TimerHeap::cancel(uint64_t timer_id) noexcept {
     }
 }
 
-void TimerHeap::cancel_all() noexcept {
+void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
+                                          uint64_t deadline_abs_ms) noexcept {
+    if (target == nullptr) {
+        return;
+    }
     LockGuard lk(mu_);
-    size_ = 0;
-    wake_cv_.notify_all();
+    if (stop_ || closing_) {
+        return;
+    }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (sluice_test_on_timer_upsert != nullptr) {
+        sluice_test_on_timer_upsert(target, deadline_abs_ms);
+    }
+#endif
+    for (size_t i = 0; i < size_; ++i) {
+        if (heap_[i].target == target && heap_[i].kind == kind) {
+            const uint64_t old_dl = heap_[i].deadline_ms;
+            heap_[i].deadline_ms = deadline_abs_ms;
+            if (deadline_abs_ms < old_dl) {
+                sift_up_locked(i);
+                wake_cv_.notify_one();
+            } else if (deadline_abs_ms > old_dl) {
+                sift_down_locked(i);
+            }
+            return;
+        }
+    }
+    assert(size_ < cap_ && "reserved_slots_ must guarantee capacity for ACTIVE target");
+    if (size_ >= cap_) {
+        return;
+    }
+    uint64_t id = next_id_++;
+    if (id == 0u) {
+        id = next_id_++;
+    }
+    Entry e;
+    e.deadline_ms = deadline_abs_ms;
+    e.timer_id = id;
+    e.target = target;
+    e.kind = kind;
+    heap_[size_] = e;
+    ++size_;
+    sift_up_locked(size_ - 1u);
+    wake_cv_.notify_one();
+}
+
+void TimerHeap::disarm_target(void* target, TimerTargetKind kind) noexcept {
+    if (target == nullptr) {
+        return;
+    }
+    LockGuard lk(mu_);
+    for (size_t i = 0; i < size_; ++i) {
+        if (heap_[i].target == target && heap_[i].kind == kind) {
+            remove_at_locked(i);
+            wake_cv_.notify_one();
+            break;
+        }
+    }
+}
+
+void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind) noexcept {
+    if (target == nullptr) {
+        return;
+    }
+    LockGuard lk(mu_);
+    for (size_t i = 0; i < size_; ++i) {
+        if (heap_[i].target == target && heap_[i].kind == kind) {
+            remove_at_locked(i);
+            wake_cv_.notify_one();
+            break;
+        }
+    }
     const bool on_timer_thread =
         has_timer_tid_ && (::pthread_equal(::pthread_self(), timer_tid_) != 0);
     if (!on_timer_thread) {
-        while (firing_id_ != 0u) {
+        while (firing_target_ == target) {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+            if (sluice_test_on_timer_cancel_sync_wait != nullptr) {
+                sluice_test_on_timer_cancel_sync_wait(target);
+            }
+#endif
             cancel_cv_.wait(mu_);
         }
     }
 }
 
-void TimerHeap::shutdown() noexcept {
+bool TimerHeap::is_timer_thread() const noexcept {
+    return tls_is_timer_heap(this);
+}
+
+bool TimerHeap::in_any_timer_thread() noexcept {
+    return tls_in_any_timer_thread();
+}
+
+void TimerHeap::begin_closing() noexcept {
+    LockGuard lk(mu_);
+    closing_ = true;
+    size_ = 0u;
+    group_entries_ = 0u;
+    wake_cv_.notify_all();
+}
+
+bool TimerHeap::shutdown() noexcept {
     {
         LockGuard lk(mu_);
         if (!started_) {
             stop_ = true;
-            return;
+            size_ = 0u;
+            group_entries_ = 0u;
+            return true;
         }
         stop_ = true;
-        size_ = 0;
+        size_ = 0u;
+        group_entries_ = 0u;
         wake_cv_.notify_all();
     }
-    (void)thread_.join();
+    return thread_.join();
 }
 
 void TimerHeap::thread_entry(void* raw) noexcept {
@@ -175,6 +334,7 @@ void TimerHeap::thread_entry(void* raw) noexcept {
 }
 
 void TimerHeap::run_loop() noexcept {
+    tls_set_timer_heap(this);
     LockGuard lk(mu_);
     timer_tid_ = ::pthread_self();
     has_timer_tid_ = true;
@@ -182,28 +342,56 @@ void TimerHeap::run_loop() noexcept {
         if (stop_) {
             break;
         }
-        if (size_ == 0) {
+        if (size_ == 0u) {
             wake_cv_.wait(mu_);
             continue;
         }
         const uint64_t next_deadline = heap_[0].deadline_ms;
         const uint64_t now = monotonic_now_ms();
         if (now < next_deadline) {
-            (void)wake_cv_.wait_until_ms(mu_, next_deadline);
+            (void)wake_cv_.wait_until_ms(mu_, to_raw_wait_deadline_ms(now, next_deadline));
             continue;
         }
         Entry expired = heap_[0];
-        remove_at_locked(0);
+        remove_at_locked(0u);
         firing_id_ = expired.timer_id;
+        firing_target_ = expired.target;
         mu_.unlock();
 
-        expired.group->on_soft_timeout();
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        if (sluice_test_on_timer_before_target_fire != nullptr) {
+            sluice_test_on_timer_before_target_fire(expired.target);
+        }
+#endif
+
+        OpState* batch_head = nullptr;
+        OpState* batch_tail = nullptr;
+        if (expired.kind == TimerTargetKind::Group) {
+            static_cast<GroupCore*>(expired.target)->on_soft_timeout(batch_head, batch_tail);
+        } else if (expired.kind == TimerTargetKind::Gate) {
+            static_cast<ByteGateCore*>(expired.target)->on_deadline_timer(batch_head, batch_tail);
+        } else if (expired.kind == TimerTargetKind::Lane) {
+            static_cast<ResourceLaneCore*>(expired.target)->on_deadline_timer(batch_head, batch_tail);
+        }
+
+        /* Target access is complete: release firing_id_/firing_target_ BEFORE running user
+         * callbacks in dispatch_op_batch() so target::destroy() cannot deadlock with a callback.
+         * Any ops in batch_head keep Gate/Lane alive via pending_ops_ and Group alive via
+         * undelivered_group_ops_ until retired/delivered. */
+        mu_.lock();
+        firing_id_ = 0u;
+        firing_target_ = nullptr;
+        cancel_cv_.notify_all();
+        mu_.unlock();
+
+        if (batch_head != nullptr) {
+            dispatch_op_batch(batch_head, batch_tail);
+        }
 
         mu_.lock();
-        firing_id_ = 0;
-        cancel_cv_.notify_all();
     }
     has_timer_tid_ = false;
+    tls_set_timer_heap(nullptr);
 }
 
 } // namespace core

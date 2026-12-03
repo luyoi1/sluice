@@ -2,6 +2,7 @@
 #define SLUICE_CORE_RESOURCE_LANE_H
 
 #include "core/group_core.h"
+#include "core/latency_hist.h"
 #include "core/op_state.h"
 #include "core/platform_thread.h"
 
@@ -14,6 +15,7 @@
 namespace sluice {
 namespace core {
 
+class BlockedWorkerScope;
 class EngineCore;
 class GroupCore;
 
@@ -21,6 +23,9 @@ class ResourceLaneCore {
 public:
     static slc_err_t create(EngineCore* engine, uint32_t capacity_k, uint32_t fast_reserve_k,
                             const slc_lane_ops_t* ops, ResourceLaneCore** out) noexcept;
+
+    static slc_err_t create_ex(EngineCore* engine, const slc_lane_options_t* opts,
+                               ResourceLaneCore** out) noexcept;
 
     slc_err_t run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                        uint64_t priority_key, slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
@@ -32,12 +37,19 @@ public:
                         slc_lane_done_fn_t done_cb, void* done_ctx,
                         slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
 
+    slc_err_t run_async_ex(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                           const slc_op_attrs_t* attrs_or_null, slc_op_storage_t* storage,
+                           slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                           slc_lane_done_fn_t done_cb_or_null, void* done_or_cq_ctx,
+                           slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
+
     slc_err_t destroy() noexcept;
 
     bool cancel_op_from_api(OpState* op) noexcept;
     bool cancel_op_from_group(OpState* op, slc_err_t reason,
                               OpState*& batch_head, OpState*& batch_tail) noexcept;
     void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept;
     void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
 
     void release_permit_and_append_batch(uint32_t permit_id,
@@ -46,11 +58,16 @@ public:
     void release_permit_and_dispatch(uint32_t permit_id) noexcept;
     static void complete_sync_handoff(void* waiter_ctx, uint32_t permit_id, void* permit_ctx) noexcept;
 
+    void record_exec_latency_ns(uint64_t start_ns, uint64_t end_ns) noexcept {
+        exec_hist_.record_ns_diff(start_ns, end_ns);
+    }
+
     void on_op_retired() noexcept {
         pending_ops_.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     slc_err_t get_stats(slc_lane_stats_t& out) const noexcept;
+    slc_err_t get_latency(slc_latency_hist_t* out_wait, slc_latency_hist_t* out_exec) const noexcept;
     EngineCore* engine() const noexcept { return engine_; }
 
 private:
@@ -60,15 +77,18 @@ private:
         bool     is_slow = false;
     };
 
-    ResourceLaneCore(EngineCore* engine, uint32_t capacity_k, uint32_t fast_reserve_k,
+    ResourceLaneCore(EngineCore* engine, const slc_lane_options_t& opts,
                      bool has_ops, const slc_lane_ops_t& ops) noexcept;
     ~ResourceLaneCore() noexcept;
 
     slc_err_t run_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
-                             uint64_t priority_key, slc_op_storage_t* storage,
+                             const slc_op_attrs_t* attrs_or_null, uint64_t default_prio_key,
+                             slc_op_storage_t* storage,
                              slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
-                             slc_lane_done_fn_t done_cb, void* done_ctx, bool sync_handoff,
-                             slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
+                             slc_lane_done_fn_t done_cb_or_null, void* done_or_cq_ctx,
+                             bool sync_handoff,
+                             slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op,
+                             BlockedWorkerScope* sync_block_scope = nullptr) noexcept;
 
     bool can_grant_fast_locked() const noexcept;
     bool can_grant_slow_locked() const noexcept;
@@ -76,25 +96,35 @@ private:
     uint32_t alloc_permit_locked(slc_lane_class_t cls) noexcept;
     void free_permit_locked(uint32_t permit_id) noexcept;
     void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
+                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
-                                 OpState*& batch_head, OpState*& batch_tail) noexcept;
+                                 OpState*& batch_head, OpState*& batch_tail,
+                                 bool is_deadline_expire = false) noexcept;
 
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
 
-    EngineCore* const   engine_;
-    const uint32_t      capacity_k_;
-    const uint32_t      fast_reserve_k_;
-    const bool          has_ops_;
+    EngineCore* const    engine_;
+    const uint32_t       capacity_k_;
+    const uint32_t       fast_reserve_k_;
+    const uint32_t       max_waiters_total_;
+    const uint32_t       max_waiters_slow_;
+    const uint32_t       deadline_mode_;
+    const bool           track_latency_;
+    const bool           has_ops_;
     const slc_lane_ops_t ops_;
 
     mutable Mutex mu_;
     bool          closing_ = false;
+    bool          destroying_ = false;
+    pthread_t     destroyer_tid_{};
     bool          group_drain_pending_ = false;
     uint32_t      active_permits_ = 0;
     uint32_t      active_slow_permits_ = 0;
     size_t        queued_ops_ = 0;
+    size_t        active_deadline_ops_ = 0;
+    uint64_t      armed_timer_deadline_ms_ = 0;
     uint32_t      fast_skip_count_ = 0;
     uint32_t      slow_skip_count_ = 0;
     uint64_t      next_enq_seq_ = 1u;
@@ -113,6 +143,11 @@ private:
     std::atomic<uint64_t> stat_queued_slow_{0};
     std::atomic<uint64_t> stat_total_runs_{0};
     std::atomic<uint64_t> stat_total_cancellations_{0};
+    std::atomic<uint64_t> stat_total_overloaded_{0};
+    std::atomic<uint64_t> stat_total_deadline_expired_{0};
+    LatencyHistogram      wait_hist_;
+    LatencyHistogram      exec_hist_;
+
     static_assert(std::atomic<uint32_t>::is_always_lock_free &&
                   std::atomic<uint64_t>::is_always_lock_free,
                   "ResourceLaneCore stats atomics must be lock-free");

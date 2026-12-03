@@ -2,6 +2,7 @@
 
 #include "core/abi_utils.h"
 #include "core/byte_gate.h"
+#include "core/completion_queue.h"
 #include "core/group_core.h"
 #include "core/op_state.h"
 #include "core/ordered_committer.h"
@@ -15,6 +16,16 @@
 
 static_assert(sizeof(slc_op_storage_t) == 256, "slc_op_storage_t must be 256 bytes");
 static_assert(alignof(slc_op_storage_t) >= 8, "slc_op_storage_t must be at least 8-byte aligned");
+static_assert(sizeof(slc_cq_node_t) == 48, "slc_cq_node_t must be 48 bytes");
+static_assert(alignof(slc_cq_node_t) == 8, "slc_cq_node_t must be 8-byte aligned");
+static_assert(sizeof(slc_cq_event_t) == 40, "slc_cq_event_t must be 40 bytes");
+static_assert(sizeof(slc_cq_options_t) == 32, "slc_cq_options_t must be 32 bytes");
+static_assert(sizeof(slc_op_attrs_t) == 40, "slc_op_attrs_t must be 40 bytes");
+static_assert(sizeof(slc_gate_options_t) == 56, "slc_gate_options_t must be 56 bytes");
+static_assert(sizeof(slc_lane_options_t) == 40, "slc_lane_options_t must be 40 bytes");
+static_assert(sizeof(slc_latency_hist_t) == 224, "slc_latency_hist_t must be 224 bytes");
+static_assert(sizeof(slc_gate_stats_t) == 112, "slc_gate_stats_t must be 112 bytes");
+static_assert(sizeof(slc_lane_stats_t) == 72, "slc_lane_stats_t must be 72 bytes");
 
 namespace {
 
@@ -58,6 +69,14 @@ inline slc_committer_t to_committer_handle(sluice::core::OrderedCommitterCore* p
     return reinterpret_cast<slc_committer_t>(p);
 }
 
+inline sluice::core::CompletionQueueCore* as_cq(slc_cq_t h) noexcept {
+    return reinterpret_cast<sluice::core::CompletionQueueCore*>(h);
+}
+
+inline slc_cq_t to_cq_handle(sluice::core::CompletionQueueCore* p) noexcept {
+    return reinterpret_cast<slc_cq_t>(p);
+}
+
 constexpr size_t kEngineOptsBoundaries[] = {
     offsetof(slc_engine_options_t, abi_version) + sizeof(uint32_t),
     offsetof(slc_engine_options_t, compute_threads) + sizeof(uint32_t),
@@ -84,6 +103,10 @@ constexpr size_t kEngineStatsBoundaries[] = {
     sizeof(slc_engine_stats_t),
 };
 
+constexpr size_t kGateStatsV11Size =
+    offsetof(slc_gate_stats_t, fast_skips_observed) + sizeof(uint64_t);
+static_assert(kGateStatsV11Size == 80u, "SLUICE_1.1 slc_gate_stats_t size must remain 80B");
+
 constexpr size_t kGateStatsBoundaries[] = {
     offsetof(slc_gate_stats_t, abi_version) + sizeof(uint32_t),
     offsetof(slc_gate_stats_t, total_bytes) + sizeof(int64_t),
@@ -94,8 +117,16 @@ constexpr size_t kGateStatsBoundaries[] = {
     offsetof(slc_gate_stats_t, queued_slow) + sizeof(uint64_t),
     offsetof(slc_gate_stats_t, total_grants) + sizeof(uint64_t),
     offsetof(slc_gate_stats_t, total_cancellations) + sizeof(uint64_t),
+    kGateStatsV11Size,
+    offsetof(slc_gate_stats_t, used_slow_bytes) + sizeof(int64_t),
+    offsetof(slc_gate_stats_t, queued_bytes) + sizeof(int64_t),
+    offsetof(slc_gate_stats_t, total_overloaded) + sizeof(uint64_t),
     sizeof(slc_gate_stats_t),
 };
+
+constexpr size_t kLaneStatsV11Size =
+    offsetof(slc_lane_stats_t, total_cancellations) + sizeof(uint64_t);
+static_assert(kLaneStatsV11Size == 56u, "SLUICE_1.1 slc_lane_stats_t size must remain 56B");
 
 constexpr size_t kLaneStatsBoundaries[] = {
     offsetof(slc_lane_stats_t, abi_version) + sizeof(uint32_t),
@@ -106,7 +137,17 @@ constexpr size_t kLaneStatsBoundaries[] = {
     offsetof(slc_lane_stats_t, queued_fast) + sizeof(uint64_t),
     offsetof(slc_lane_stats_t, queued_slow) + sizeof(uint64_t),
     offsetof(slc_lane_stats_t, total_runs) + sizeof(uint64_t),
+    kLaneStatsV11Size,
+    offsetof(slc_lane_stats_t, total_overloaded) + sizeof(uint64_t),
     sizeof(slc_lane_stats_t),
+};
+
+constexpr size_t kLatencyHistBoundaries[] = {
+    offsetof(slc_latency_hist_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_latency_hist_t, total_samples) + sizeof(uint64_t),
+    offsetof(slc_latency_hist_t, sum_us) + sizeof(uint64_t),
+    offsetof(slc_latency_hist_t, max_us) + sizeof(uint64_t),
+    sizeof(slc_latency_hist_t),
 };
 
 constexpr size_t kCommitterStatsBoundaries[] = {
@@ -133,20 +174,13 @@ constexpr size_t kGroupStatsBoundaries[] = {
 
 template <typename CoreT, typename StatsT, size_t N>
 inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
-                                      const size_t (&boundaries)[N]) noexcept {
+                                      const size_t (&boundaries)[N],
+                                      size_t v11_size, uint32_t latest_ver) noexcept {
     if (core == nullptr || out_stats == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
     uint32_t caller_size = 0;
-    std::memcpy(&caller_size, out_stats, sizeof(uint32_t));
-    if (caller_size < sluice::core::kMinStructHeaderBytes) {
-        return SLC_ERR_ABI_MISMATCH;
-    }
-    uint32_t caller_ver = 0;
-    std::memcpy(&caller_ver,
-                reinterpret_cast<const char*>(out_stats) + sizeof(uint32_t),
-                sizeof(uint32_t));
-    if (!sluice::core::is_major_abi_compatible(caller_ver)) {
+    if (!sluice::core::validate_struct_header(out_stats, &caller_size)) {
         return SLC_ERR_ABI_MISMATCH;
     }
     StatsT local{};
@@ -154,10 +188,10 @@ inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
     if (rc != SLC_OK) {
         return rc;
     }
-    local.struct_size = caller_size;
-    local.abi_version = SLC_STATS_ABI_VERSION;
     const size_t copy_bytes = sluice::core::floor_struct_size(
         static_cast<size_t>(caller_size), sizeof(local), boundaries);
+    local.struct_size = caller_size;
+    local.abi_version = (copy_bytes <= v11_size) ? SLC_ABI_VERSION_1_1 : latest_ver;
     std::memcpy(out_stats, &local, copy_bytes);
     return SLC_OK;
 }
@@ -167,28 +201,30 @@ inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_2;
+    return SLC_ABI_VERSION_1_3;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
     switch (code) {
-    case SLC_OK:                 return "SLC_OK";
-    case SLC_PENDING:            return "SLC_PENDING";
-    case SLC_ERR_INVALID_ARG:    return "SLC_ERR_INVALID_ARG";
-    case SLC_ERR_NO_MEM:         return "SLC_ERR_NO_MEM";
-    case SLC_ERR_BUSY:           return "SLC_ERR_BUSY";
-    case SLC_ERR_CANCELLED:      return "SLC_ERR_CANCELLED";
-    case SLC_ERR_TIMEOUT:        return "SLC_ERR_TIMEOUT";
-    case SLC_ERR_OVER_BUDGET:    return "SLC_ERR_OVER_BUDGET";
-    case SLC_ERR_ENGINE_CLOSING: return "SLC_ERR_ENGINE_CLOSING";
-    case SLC_ERR_SELF_DESTROY:   return "SLC_ERR_SELF_DESTROY";
-    case SLC_ERR_FORK_POISONED:  return "SLC_ERR_FORK_POISONED";
-    case SLC_ERR_WOULD_DEADLOCK: return "SLC_ERR_WOULD_DEADLOCK";
-    case SLC_ERR_THREAD_CREATE:  return "SLC_ERR_THREAD_CREATE";
-    case SLC_ERR_ABI_MISMATCH:   return "SLC_ERR_ABI_MISMATCH";
-    case SLC_ERR_TYPE_MISMATCH:  return "SLC_ERR_TYPE_MISMATCH";
-    case SLC_ERR_INTERNAL:       return "SLC_ERR_INTERNAL";
-    default:                     return "SLC_ERR_UNKNOWN";
+    case SLC_OK:                    return "SLC_OK";
+    case SLC_PENDING:               return "SLC_PENDING";
+    case SLC_ERR_INVALID_ARG:       return "SLC_ERR_INVALID_ARG";
+    case SLC_ERR_NO_MEM:            return "SLC_ERR_NO_MEM";
+    case SLC_ERR_BUSY:              return "SLC_ERR_BUSY";
+    case SLC_ERR_CANCELLED:         return "SLC_ERR_CANCELLED";
+    case SLC_ERR_TIMEOUT:           return "SLC_ERR_TIMEOUT";
+    case SLC_ERR_OVER_BUDGET:       return "SLC_ERR_OVER_BUDGET";
+    case SLC_ERR_ENGINE_CLOSING:    return "SLC_ERR_ENGINE_CLOSING";
+    case SLC_ERR_SELF_DESTROY:      return "SLC_ERR_SELF_DESTROY";
+    case SLC_ERR_FORK_POISONED:     return "SLC_ERR_FORK_POISONED";
+    case SLC_ERR_WOULD_DEADLOCK:    return "SLC_ERR_WOULD_DEADLOCK";
+    case SLC_ERR_THREAD_CREATE:     return "SLC_ERR_THREAD_CREATE";
+    case SLC_ERR_ABI_MISMATCH:      return "SLC_ERR_ABI_MISMATCH";
+    case SLC_ERR_TYPE_MISMATCH:     return "SLC_ERR_TYPE_MISMATCH";
+    case SLC_ERR_INTERNAL:          return "SLC_ERR_INTERNAL";
+    case SLC_ERR_OVERLOADED:        return "SLC_ERR_OVERLOADED";
+    case SLC_ERR_DEADLINE_EXCEEDED: return "SLC_ERR_DEADLINE_EXCEEDED";
+    default:                        return "SLC_ERR_UNKNOWN";
     }
 }
 
@@ -257,13 +293,9 @@ SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine
     (void)slc_engine_options_init(&local_opts, sizeof(local_opts));
 
     if (opts != nullptr) {
-        if (opts->struct_size < sluice::core::kMinStructHeaderBytes ||
-            !sluice::core::is_major_abi_compatible(opts->abi_version)) {
+        if (!sluice::core::copy_versioned_input_struct(opts, local_opts, kEngineOptsBoundaries)) {
             return SLC_ERR_ABI_MISMATCH;
         }
-        const size_t copy_bytes = sluice::core::floor_struct_size(
-            static_cast<size_t>(opts->struct_size), sizeof(local_opts), kEngineOptsBoundaries);
-        std::memcpy(&local_opts, opts, copy_bytes);
     }
 
     if (local_opts.reserved_flags != 0) {
@@ -516,6 +548,15 @@ SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane) {
     return as_lane(lane)->destroy();
 }
 
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(__APPLE__)
+#define SLUICE_CAPI_WEAK_HOOK __attribute__((weak_import))
+#else
+#define SLUICE_CAPI_WEAK_HOOK __attribute__((weak))
+#endif
+extern "C" SLUICE_CAPI_WEAK_HOOK void sluice_test_on_cancel_after_pin(void* op);
+#endif
+
 /* --- Week 2 Universal Single-Op Cancellation --- */
 
 SLC_API bool slc_op_cancel(slc_op_t op) {
@@ -534,6 +575,12 @@ SLC_API bool slc_op_cancel(slc_op_t op) {
             break;
         }
     }
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (sluice_test_on_cancel_after_pin != nullptr) {
+        sluice_test_on_cancel_after_pin(op);
+    }
+#endif
 
     void* const owner = state->owner;
     const auto kind = state->owner_kind;
@@ -669,23 +716,292 @@ SLC_API slc_err_t slc_group_destroy(slc_group_t grp) {
 /* --- SLUICE_1.1 Lock-Free Observation Snapshots --- */
 
 SLC_API slc_err_t slc_engine_get_stats(slc_engine_t engine, slc_engine_stats_t* out_stats) {
-    return read_versioned_stats(as_engine(engine), out_stats, kEngineStatsBoundaries);
+    return read_versioned_stats(as_engine(engine), out_stats, kEngineStatsBoundaries,
+                                sizeof(slc_engine_stats_t), SLC_ENGINE_STATS_ABI_VERSION);
 }
 
 SLC_API slc_err_t slc_gate_get_stats(slc_gate_t gate, slc_gate_stats_t* out_stats) {
-    return read_versioned_stats(as_gate(gate), out_stats, kGateStatsBoundaries);
+    return read_versioned_stats(as_gate(gate), out_stats, kGateStatsBoundaries,
+                                kGateStatsV11Size, SLC_GATE_STATS_ABI_VERSION);
 }
 
 SLC_API slc_err_t slc_lane_get_stats(slc_lane_t lane, slc_lane_stats_t* out_stats) {
-    return read_versioned_stats(as_lane(lane), out_stats, kLaneStatsBoundaries);
+    return read_versioned_stats(as_lane(lane), out_stats, kLaneStatsBoundaries,
+                                kLaneStatsV11Size, SLC_LANE_STATS_ABI_VERSION);
 }
 
 SLC_API slc_err_t slc_committer_get_stats(slc_committer_t committer, slc_committer_stats_t* out_stats) {
-    return read_versioned_stats(as_committer(committer), out_stats, kCommitterStatsBoundaries);
+    return read_versioned_stats(as_committer(committer), out_stats, kCommitterStatsBoundaries,
+                                sizeof(slc_committer_stats_t), SLC_COMMITTER_STATS_ABI_VERSION);
 }
 
 SLC_API slc_err_t slc_group_get_stats(slc_group_t grp, slc_group_stats_t* out_stats) {
-    return read_versioned_stats(as_group(grp), out_stats, kGroupStatsBoundaries);
+    return read_versioned_stats(as_group(grp), out_stats, kGroupStatsBoundaries,
+                                sizeof(slc_group_stats_t), SLC_GROUP_STATS_ABI_VERSION);
+}
+
+/* --- SLUICE_1.3 CompletionQueue, Overload/Deadline Extensions & Latency Histograms --- */
+
+SLC_API slc_err_t slc_cq_options_init(slc_cq_options_t* opts, size_t opts_size) {
+    if (opts == nullptr || opts_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (opts_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_cq_options_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(opts_size);
+    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    std::memset(opts, 0, opts_size);
+    std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_cq_node_init(slc_cq_node_t* node, size_t node_size) {
+    return sluice::core::CompletionQueueCore::node_init(node, node_size);
+}
+
+SLC_API slc_err_t slc_cq_create(const slc_cq_options_t* opts, slc_cq_t* out_cq) {
+    if (out_cq != nullptr) {
+        *out_cq = nullptr;
+    }
+    if (out_cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::core::CompletionQueueCore* cq = nullptr;
+    slc_err_t rc = sluice::core::CompletionQueueCore::create(opts, &cq);
+    if (rc == SLC_OK) {
+        *out_cq = to_cq_handle(cq);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_cq_post(slc_cq_t cq, slc_cq_node_t* node, void* user_ctx,
+                              uint64_t user_tag, slc_err_t op_ec) {
+    if (cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_cq(cq)->post(node, user_ctx, user_tag, op_ec);
+}
+
+SLC_API size_t slc_cq_drain(slc_cq_t cq, slc_cq_event_t* out_events,
+                            size_t max_events, uint32_t* out_flags) {
+    if (out_flags != nullptr) {
+        *out_flags = 0u;
+    }
+    if (cq == nullptr) {
+        return 0u;
+    }
+    return as_cq(cq)->drain(out_events, max_events, out_flags);
+}
+
+SLC_API slc_err_t slc_cq_close(slc_cq_t cq) {
+    if (cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_cq(cq)->close();
+}
+
+SLC_API slc_err_t slc_cq_destroy(slc_cq_t cq) {
+    if (cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_cq(cq)->destroy();
+}
+
+SLC_API slc_err_t slc_op_attrs_init(slc_op_attrs_t* attrs, size_t attrs_size) {
+    if (attrs == nullptr || attrs_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (attrs_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_op_attrs_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(attrs_size);
+    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    defaults.priority_key = SLC_LANE_PRIO_DEFAULT;
+    std::memset(attrs, 0, attrs_size);
+    std::memcpy(attrs, &defaults, std::min(attrs_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_gate_options_init(slc_gate_options_t* opts, size_t opts_size) {
+    if (opts == nullptr || opts_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (opts_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_gate_options_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(opts_size);
+    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    std::memset(opts, 0, opts_size);
+    std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_gate_create_ex(slc_engine_t eng, const slc_gate_options_t* opts,
+                                     slc_gate_t* out_gate) {
+    if (out_gate != nullptr) {
+        *out_gate = nullptr;
+    }
+    if (eng == nullptr || opts == nullptr || out_gate == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::core::ByteGateCore* gate = nullptr;
+    slc_err_t rc = sluice::core::ByteGateCore::create_ex(as_engine(eng), opts, &gate);
+    if (rc == SLC_OK) {
+        *out_gate = to_gate_handle(gate);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_gate_acquire_async_ex(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                            slc_lane_class_t cls, int64_t est_bytes,
+                                            const slc_op_attrs_t* attrs_or_null,
+                                            slc_op_storage_t* storage,
+                                            slc_gate_complete_fn_t cb_or_null, void* cb_or_cq_ctx,
+                                            slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) {
+    if (out_lease_if_ok != nullptr) {
+        *out_lease_if_ok = 0;
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (gate == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_gate(gate)->acquire_async_ex(
+        as_group(grp_or_null), ordinal, cls, est_bytes, attrs_or_null, storage,
+        cb_or_null, cb_or_cq_ctx, out_lease_if_ok, out_op);
+}
+
+SLC_API slc_err_t slc_lane_options_init(slc_lane_options_t* opts, size_t opts_size) {
+    if (opts == nullptr || opts_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (opts_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_lane_options_t defaults{};
+    defaults.struct_size = static_cast<uint32_t>(opts_size);
+    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    std::memset(opts, 0, opts_size);
+    std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_lane_create_ex(slc_engine_t eng, const slc_lane_options_t* opts,
+                                     slc_lane_t* out_lane) {
+    if (out_lane != nullptr) {
+        *out_lane = nullptr;
+    }
+    if (eng == nullptr || opts == nullptr || out_lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::core::ResourceLaneCore* lane = nullptr;
+    slc_err_t rc = sluice::core::ResourceLaneCore::create_ex(as_engine(eng), opts, &lane);
+    if (rc == SLC_OK) {
+        *out_lane = to_lane_handle(lane);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_lane_run_async_ex(slc_lane_t lane, slc_group_t grp_or_null, uint32_t ordinal,
+                                        slc_lane_class_t cls, const slc_op_attrs_t* attrs_or_null,
+                                        slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                        void* leaf_ctx, slc_lane_done_fn_t done_cb_or_null,
+                                        void* done_or_cq_ctx, slc_err_t* out_leaf_rc_if_ok,
+                                        slc_op_t* out_op) {
+    if (out_leaf_rc_if_ok != nullptr) {
+        *out_leaf_rc_if_ok = SLC_OK;
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->run_async_ex(
+        as_group(grp_or_null), ordinal, cls, attrs_or_null, storage, leaf_fn, leaf_ctx,
+        done_cb_or_null, done_or_cq_ctx, out_leaf_rc_if_ok, out_op);
+}
+
+SLC_API slc_err_t slc_group_notify_on_drained(slc_group_t grp, slc_cq_t cq, slc_cq_node_t* node,
+                                              void* user_ctx, uint64_t user_tag) {
+    if (grp == nullptr || cq == nullptr || node == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->notify_on_drained(as_cq(cq), node, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_committer_notify_on_done(slc_committer_t committer, slc_cq_t cq,
+                                               slc_cq_node_t* node, void* user_ctx, uint64_t user_tag) {
+    if (committer == nullptr || cq == nullptr || node == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->notify_on_done(as_cq(cq), node, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_gate_get_latency(slc_gate_t gate, slc_latency_hist_t* out_wait_hist) {
+    if (gate == nullptr || out_wait_hist == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    uint32_t caller_size = 0;
+    if (!sluice::core::validate_struct_header(out_wait_hist, &caller_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_latency_hist_t local{};
+    slc_err_t rc = as_gate(gate)->get_latency(local);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    const size_t copy_bytes = sluice::core::floor_struct_size(
+        static_cast<size_t>(caller_size), sizeof(local), kLatencyHistBoundaries);
+    local.struct_size = caller_size;
+    local.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+    std::memcpy(out_wait_hist, &local, copy_bytes);
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_lane_get_latency(slc_lane_t lane, slc_latency_hist_t* out_wait_hist,
+                                       slc_latency_hist_t* out_exec_hist) {
+    if (lane == nullptr || (out_wait_hist == nullptr && out_exec_hist == nullptr)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    uint32_t wait_size = 0;
+    uint32_t exec_size = 0;
+    if (out_wait_hist != nullptr &&
+        !sluice::core::validate_struct_header(out_wait_hist, &wait_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    if (out_exec_hist != nullptr &&
+        !sluice::core::validate_struct_header(out_exec_hist, &exec_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_latency_hist_t local_wait{};
+    slc_latency_hist_t local_exec{};
+    slc_err_t rc = as_lane(lane)->get_latency(
+        out_wait_hist != nullptr ? &local_wait : nullptr,
+        out_exec_hist != nullptr ? &local_exec : nullptr);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    if (out_wait_hist != nullptr) {
+        const size_t copy_bytes = sluice::core::floor_struct_size(
+            static_cast<size_t>(wait_size), sizeof(local_wait), kLatencyHistBoundaries);
+        local_wait.struct_size = wait_size;
+        local_wait.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        std::memcpy(out_wait_hist, &local_wait, copy_bytes);
+    }
+    if (out_exec_hist != nullptr) {
+        const size_t copy_bytes = sluice::core::floor_struct_size(
+            static_cast<size_t>(exec_size), sizeof(local_exec), kLatencyHistBoundaries);
+        local_exec.struct_size = exec_size;
+        local_exec.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        std::memcpy(out_exec_hist, &local_exec, copy_bytes);
+    }
+    return SLC_OK;
 }
 
 } // extern "C"

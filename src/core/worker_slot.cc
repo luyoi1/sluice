@@ -22,7 +22,7 @@
 namespace sluice {
 namespace core {
 
-__thread TlsSlotState g_tls_slot = {nullptr, 0u, 0u, 0u, 0u};
+__thread TlsSlotState g_tls_slot = {nullptr, nullptr, 0u, 0u, 0u, 0u, 0u, 0u};
 
 namespace {
 
@@ -84,7 +84,11 @@ slc_err_t WorkerSlot::init(uint32_t id, const slc_slot_workspace_ops_t* in_ops) 
     has_ops = true;
 
     if (ops.init != nullptr) {
-        slc_err_t rc = ops.init(slot_id, ops.user_ctx, &workspace);
+        slc_err_t rc = SLC_OK;
+        {
+            TlsCallbackScope cb_scope;
+            rc = ops.init(slot_id, ops.user_ctx, &workspace);
+        }
         if (rc != SLC_OK) {
             workspace = nullptr;
             return rc;
@@ -102,6 +106,7 @@ void WorkerSlot::destroy() noexcept {
     }
     unpoison_region(workspace, ops.workspace_bytes);
     if (has_ops && ops.destroy != nullptr) {
+        TlsCallbackScope cb_scope;
         ops.destroy(slot_id, ops.user_ctx, workspace);
     }
     workspace = nullptr;
@@ -119,7 +124,10 @@ bool WorkerSlot::on_task_enter(bool pass_raw_slot_ws, uint64_t expected_fork_gen
         /* Hooks receive raw workspace access regardless of whether the task itself is scoped. */
         g_tls_slot.pass_raw_ws = 1u;
         unpoison_region(workspace, ops.workspace_bytes);
-        ops.on_task_enter(slot_id, ops.user_ctx, workspace);
+        {
+            TlsCallbackScope cb_scope;
+            ops.on_task_enter(slot_id, ops.user_ctx, workspace);
+        }
         if (fork_guard_generation() != expected_fork_gen) {
             return false;
         }
@@ -146,7 +154,10 @@ bool WorkerSlot::on_task_leave(uint64_t expected_fork_gen) noexcept {
         const uint8_t prev_pass_raw = g_tls_slot.pass_raw_ws;
         g_tls_slot.pass_raw_ws = 1u;
         unpoison_region(workspace, ops.workspace_bytes);
-        ops.on_task_leave(slot_id, ops.user_ctx, workspace);
+        {
+            TlsCallbackScope cb_scope;
+            ops.on_task_leave(slot_id, ops.user_ctx, workspace);
+        }
         if (fork_guard_generation() != expected_fork_gen) {
             return false;
         }

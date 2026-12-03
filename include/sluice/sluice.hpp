@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -95,12 +96,22 @@ public:
         return *this;
     }
 
+    /*
+     * Precondition: Engine MUST be destroyed on a normal (non-worker, non-callback, non-timer)
+     * thread after all child handles are destroyed (or callers should invoke explicit close()
+     * to destroy the engine, or release() to transfer handle ownership). Violating this
+     * precondition in Release builds fails fast via std::abort() rather than silently leaking
+     * the handle.
+     * Note: slc_engine_destroy() performs context/children checks before entering closing state,
+     * so we do not call slc_engine_request_close() beforehand.
+     */
     ~Engine() noexcept {
         if (handle_ != nullptr) {
-            (void)slc_engine_request_close(handle_);
             const slc_err_t rc = slc_engine_destroy(handle_, 5000);
             assert(rc == SLC_OK && "Failed to destroy Sluice Engine in destructor");
-            (void)rc;
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
             handle_ = nullptr;
         }
     }
@@ -181,7 +192,7 @@ public:
     [[nodiscard]] slc_err_t stats(slc_engine_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_STATS_ABI_VERSION;
+        out.abi_version = SLC_ENGINE_STATS_ABI_VERSION;
         return slc_engine_get_stats(handle_, &out);
     }
 
@@ -197,6 +208,322 @@ public:
 
 private:
     slc_engine_t handle_ = nullptr;
+};
+
+class CqOptions {
+public:
+    CqOptions() noexcept {
+        (void)slc_cq_options_init(&raw_, sizeof(raw_));
+    }
+
+    CqOptions& wake_fn(slc_cq_wake_fn_t fn, void* ctx = nullptr) noexcept {
+        raw_.wake_fn = fn;
+        raw_.wake_ctx = ctx;
+        return *this;
+    }
+
+    CqOptions& flags(uint32_t f) noexcept {
+        raw_.flags = f;
+        return *this;
+    }
+
+    const slc_cq_options_t* raw() const noexcept { return &raw_; }
+    slc_cq_options_t* raw() noexcept { return &raw_; }
+
+private:
+    slc_cq_options_t raw_{};
+};
+
+class CqNode {
+public:
+    CqNode() noexcept {
+        (void)slc_cq_node_init(&raw_, sizeof(raw_));
+    }
+
+    CqNode(const CqNode&) = delete;
+    CqNode& operator=(const CqNode&) = delete;
+    CqNode(CqNode&&) = delete;
+    CqNode& operator=(CqNode&&) = delete;
+
+    slc_cq_node_t* raw() noexcept { return &raw_; }
+    const slc_cq_node_t* raw() const noexcept { return &raw_; }
+
+private:
+    slc_cq_node_t raw_{};
+};
+
+class CompletionQueue {
+public:
+    CompletionQueue() noexcept = default;
+    explicit CompletionQueue(slc_cq_t h) noexcept : handle_(h) {}
+
+    CompletionQueue(const CompletionQueue&) = delete;
+    CompletionQueue& operator=(const CompletionQueue&) = delete;
+
+    CompletionQueue(CompletionQueue&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+
+    CompletionQueue& operator=(CompletionQueue&& other) noexcept {
+        if (this != &other) {
+            if (handle_ != nullptr) {
+                slc_err_t rc = destroy();
+                if (rc != SLC_OK) {
+                    return *this;
+                }
+            }
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    /*
+     * Precondition: CompletionQueue MUST be destroyed on a normal (non-worker, non-callback,
+     * non-timer) thread after all bound pending operations/events are drained (or callers should
+     * invoke explicit destroy() / release() to transfer ownership). Violating this precondition
+     * in Release builds fails fast via std::abort() rather than silently leaking the CQ handle
+     * and any granted Gate leases queued inside it.
+     */
+    ~CompletionQueue() noexcept {
+        if (handle_ != nullptr) {
+            const slc_err_t rc = slc_cq_destroy(handle_);
+            assert(rc == SLC_OK && "Failed to destroy Sluice CompletionQueue in destructor");
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
+            handle_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] static slc_err_t create(const CqOptions& opts, CompletionQueue& out) noexcept {
+        if (out.handle_ != nullptr) {
+            return SLC_ERR_BUSY;
+        }
+        slc_cq_t h = nullptr;
+        slc_err_t rc = slc_cq_create(opts.raw(), &h);
+        if (rc == SLC_OK) {
+            out.handle_ = h;
+        }
+        return rc;
+    }
+
+    [[nodiscard]] static slc_err_t create(CompletionQueue& out) noexcept {
+        if (out.handle_ != nullptr) {
+            return SLC_ERR_BUSY;
+        }
+        slc_cq_t h = nullptr;
+        slc_err_t rc = slc_cq_create(nullptr, &h);
+        if (rc == SLC_OK) {
+            out.handle_ = h;
+        }
+        return rc;
+    }
+
+    [[nodiscard]] slc_err_t post(slc_cq_node_t* node, void* user_ctx,
+                                 uint64_t user_tag, slc_err_t op_ec = SLC_OK) noexcept {
+        return slc_cq_post(handle_, node, user_ctx, user_tag, op_ec);
+    }
+
+    [[nodiscard]] slc_err_t post(CqNode& node, void* user_ctx,
+                                 uint64_t user_tag, slc_err_t op_ec = SLC_OK) noexcept {
+        return slc_cq_post(handle_, node.raw(), user_ctx, user_tag, op_ec);
+    }
+
+    size_t drain(slc_cq_event_t* out_events, size_t max_events,
+                 uint32_t* out_flags = nullptr) noexcept {
+        return slc_cq_drain(handle_, out_events, max_events, out_flags);
+    }
+
+    [[nodiscard]] slc_err_t close() noexcept {
+        if (handle_ == nullptr) {
+            return SLC_OK;
+        }
+        return slc_cq_close(handle_);
+    }
+
+    [[nodiscard]] slc_err_t destroy() noexcept {
+        if (handle_ == nullptr) {
+            return SLC_OK;
+        }
+        slc_err_t rc = slc_cq_destroy(handle_);
+        if (rc == SLC_OK) {
+            handle_ = nullptr;
+        }
+        return rc;
+    }
+
+    slc_cq_t native_handle() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    slc_cq_t release() noexcept {
+        slc_cq_t tmp = handle_;
+        handle_ = nullptr;
+        return tmp;
+    }
+
+private:
+    slc_cq_t handle_ = nullptr;
+};
+
+class OpAttrs {
+public:
+    OpAttrs() noexcept {
+        (void)slc_op_attrs_init(&raw_, sizeof(raw_));
+    }
+
+    OpAttrs& priority_key(uint64_t key) noexcept {
+        raw_.priority_key = key;
+        return *this;
+    }
+
+    OpAttrs& queue_deadline_ms(uint64_t ms) noexcept {
+        raw_.queue_deadline_ms = ms;
+        return *this;
+    }
+
+    OpAttrs& cq(slc_cq_t c) noexcept {
+        raw_.cq_or_null = c;
+        return *this;
+    }
+
+    OpAttrs& cq(CompletionQueue& c) noexcept {
+        raw_.cq_or_null = c.native_handle();
+        return *this;
+    }
+
+    OpAttrs& user_tag(uint64_t tag) noexcept {
+        raw_.user_tag = tag;
+        return *this;
+    }
+
+    const slc_op_attrs_t* raw() const noexcept { return &raw_; }
+    slc_op_attrs_t* raw() noexcept { return &raw_; }
+
+private:
+    slc_op_attrs_t raw_{};
+};
+
+class GateOptions {
+public:
+    GateOptions() noexcept {
+        (void)slc_gate_options_init(&raw_, sizeof(raw_));
+    }
+
+    GateOptions& total_bytes(int64_t bytes) noexcept {
+        raw_.total_bytes = bytes;
+        return *this;
+    }
+
+    GateOptions& fast_reserve_bytes(int64_t bytes) noexcept {
+        raw_.fast_reserve_bytes = bytes;
+        return *this;
+    }
+
+    GateOptions& clamp_oversized(bool clamp) noexcept {
+        raw_.clamp_oversized = clamp ? 1u : 0u;
+        return *this;
+    }
+
+    GateOptions& max_waiters_total(uint32_t n) noexcept {
+        raw_.max_waiters_total = n;
+        return *this;
+    }
+
+    GateOptions& max_waiters_slow(uint32_t n) noexcept {
+        raw_.max_waiters_slow = n;
+        return *this;
+    }
+
+    GateOptions& deadline_mode(uint32_t mode) noexcept {
+        raw_.deadline_mode = mode;
+        return *this;
+    }
+
+    GateOptions& max_queued_bytes(int64_t bytes) noexcept {
+        raw_.max_queued_bytes = bytes;
+        return *this;
+    }
+
+    GateOptions& flags(uint32_t f) noexcept {
+        raw_.flags = f;
+        return *this;
+    }
+
+    const slc_gate_options_t* raw() const noexcept { return &raw_; }
+    slc_gate_options_t* raw() noexcept { return &raw_; }
+
+private:
+    slc_gate_options_t raw_{};
+};
+
+class LaneOptions {
+public:
+    LaneOptions() noexcept {
+        (void)slc_lane_options_init(&raw_, sizeof(raw_));
+    }
+
+    LaneOptions& capacity_k(uint32_t k) noexcept {
+        raw_.capacity_k = k;
+        return *this;
+    }
+
+    LaneOptions& fast_reserve_k(uint32_t k) noexcept {
+        raw_.fast_reserve_k = k;
+        return *this;
+    }
+
+    LaneOptions& ops(const slc_lane_ops_t* lane_ops) noexcept {
+        raw_.ops = lane_ops;
+        return *this;
+    }
+
+    LaneOptions& max_waiters_total(uint32_t n) noexcept {
+        raw_.max_waiters_total = n;
+        return *this;
+    }
+
+    LaneOptions& max_waiters_slow(uint32_t n) noexcept {
+        raw_.max_waiters_slow = n;
+        return *this;
+    }
+
+    LaneOptions& deadline_mode(uint32_t mode) noexcept {
+        raw_.deadline_mode = mode;
+        return *this;
+    }
+
+    LaneOptions& flags(uint32_t f) noexcept {
+        raw_.flags = f;
+        return *this;
+    }
+
+    const slc_lane_options_t* raw() const noexcept { return &raw_; }
+    slc_lane_options_t* raw() noexcept { return &raw_; }
+
+private:
+    slc_lane_options_t raw_{};
+};
+
+class LatencyHist {
+public:
+    LatencyHist() noexcept {
+        raw_.struct_size = static_cast<uint32_t>(sizeof(raw_));
+        raw_.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+    }
+
+    slc_latency_hist_t* raw() noexcept { return &raw_; }
+    const slc_latency_hist_t* raw() const noexcept { return &raw_; }
+
+    uint64_t total_samples() const noexcept { return raw_.total_samples; }
+    uint64_t sum_us() const noexcept { return raw_.sum_us; }
+    uint64_t max_us() const noexcept { return raw_.max_us; }
+    uint64_t bucket(size_t idx) const noexcept {
+        return (idx < SLC_LATENCY_BUCKETS) ? raw_.buckets[idx] : 0u;
+    }
+
+private:
+    slc_latency_hist_t raw_{};
 };
 
 class LeaseGuard {
@@ -290,13 +617,27 @@ public:
         return *this;
     }
 
+    /*
+     * Precondition: ByteGate MUST be closed/destroyed on a normal (non-worker, non-callback,
+     * non-timer) thread once idle (or moved / release()'d to a normal thread). Violating this
+     * precondition in Release builds fails fast via std::abort() rather than silently dropping
+     * the handle and permanently pinning the parent Engine's live_children_ count.
+     */
     ~ByteGate() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
             assert(rc == SLC_OK && "Failed to close Sluice ByteGate in destructor");
-            (void)rc;
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
             handle_ = nullptr;
         }
+    }
+
+    slc_gate_t release() noexcept {
+        slc_gate_t h = handle_;
+        handle_ = nullptr;
+        return h;
     }
 
     [[nodiscard]] static slc_err_t create(Engine& eng, int64_t total_bytes, int64_t fast_reserve_bytes,
@@ -311,6 +652,31 @@ public:
             out.handle_ = h;
         }
         return rc;
+    }
+
+    [[nodiscard]] static slc_err_t create_ex(Engine& eng, const GateOptions& opts,
+                                             ByteGate& out) noexcept {
+        if (out.handle_ != nullptr) {
+            return SLC_ERR_BUSY;
+        }
+        slc_gate_t h = nullptr;
+        slc_err_t rc = slc_gate_create_ex(eng.native_handle(), opts.raw(), &h);
+        if (rc == SLC_OK) {
+            out.handle_ = h;
+        }
+        return rc;
+    }
+
+    [[nodiscard]] slc_err_t acquire_async_ex(slc_group_t grp_or_null, uint32_t ordinal,
+                                             slc_lane_class_t cls, int64_t est_bytes,
+                                             const slc_op_attrs_t* attrs_or_null,
+                                             slc_op_storage_t* storage,
+                                             slc_gate_complete_fn_t cb_or_null, void* cb_or_cq_ctx,
+                                             slc_lease_token_t* out_lease_if_ok,
+                                             slc_op_t* out_op) noexcept {
+        return slc_gate_acquire_async_ex(handle_, grp_or_null, ordinal, cls, est_bytes,
+                                         attrs_or_null, storage, cb_or_null, cb_or_cq_ctx,
+                                         out_lease_if_ok, out_op);
     }
 
     [[nodiscard]] slc_err_t close() noexcept {
@@ -330,8 +696,15 @@ public:
     [[nodiscard]] slc_err_t stats(slc_gate_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_STATS_ABI_VERSION;
+        out.abi_version = SLC_GATE_STATS_ABI_VERSION;
         return slc_gate_get_stats(handle_, &out);
+    }
+
+    [[nodiscard]] slc_err_t latency(slc_latency_hist_t& out_wait) const noexcept {
+        out_wait = {};
+        out_wait.struct_size = static_cast<uint32_t>(sizeof(out_wait));
+        out_wait.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        return slc_gate_get_latency(handle_, &out_wait);
     }
 
 private:
@@ -368,13 +741,27 @@ public:
         return *this;
     }
 
+    /*
+     * Precondition: ResourceLane MUST be closed/destroyed on a normal (non-worker, non-callback,
+     * non-timer) thread once idle (or moved / release()'d to a normal thread). Violating this
+     * precondition in Release builds fails fast via std::abort() rather than silently dropping
+     * the handle and permanently pinning the parent Engine's live_children_ count.
+     */
     ~ResourceLane() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
             assert(rc == SLC_OK && "Failed to close Sluice ResourceLane in destructor");
-            (void)rc;
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
             handle_ = nullptr;
         }
+    }
+
+    slc_lane_t release() noexcept {
+        slc_lane_t h = handle_;
+        handle_ = nullptr;
+        return h;
     }
 
     [[nodiscard]] static slc_err_t create(Engine& eng, uint32_t capacity_k, uint32_t fast_reserve_k,
@@ -384,6 +771,19 @@ public:
         }
         slc_lane_t h = nullptr;
         slc_err_t rc = slc_lane_create(eng.native_handle(), capacity_k, fast_reserve_k, ops, &h);
+        if (rc == SLC_OK) {
+            out.handle_ = h;
+        }
+        return rc;
+    }
+
+    [[nodiscard]] static slc_err_t create_ex(Engine& eng, const LaneOptions& opts,
+                                             ResourceLane& out) noexcept {
+        if (out.handle_ != nullptr) {
+            return SLC_ERR_BUSY;
+        }
+        slc_lane_t h = nullptr;
+        slc_err_t rc = slc_lane_create_ex(eng.native_handle(), opts.raw(), &h);
         if (rc == SLC_OK) {
             out.handle_ = h;
         }
@@ -438,11 +838,37 @@ public:
                                        out_op);
     }
 
+    [[nodiscard]] slc_err_t run_async_ex(slc_group_t grp_or_null, uint32_t ordinal,
+                                         slc_lane_class_t cls, const slc_op_attrs_t* attrs_or_null,
+                                         slc_op_storage_t* storage, slc_lane_leaf_fn_t leaf_fn,
+                                         void* leaf_ctx, slc_lane_done_fn_t done_cb_or_null,
+                                         void* done_or_cq_ctx, slc_err_t* out_leaf_rc_if_ok,
+                                         slc_op_t* out_op) noexcept {
+        return slc_lane_run_async_ex(handle_, grp_or_null, ordinal, cls, attrs_or_null, storage,
+                                     leaf_fn, leaf_ctx, done_cb_or_null, done_or_cq_ctx,
+                                     out_leaf_rc_if_ok, out_op);
+    }
+
     [[nodiscard]] slc_err_t stats(slc_lane_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_STATS_ABI_VERSION;
+        out.abi_version = SLC_LANE_STATS_ABI_VERSION;
         return slc_lane_get_stats(handle_, &out);
+    }
+
+    [[nodiscard]] slc_err_t latency(slc_latency_hist_t* out_wait,
+                                    slc_latency_hist_t* out_exec) const noexcept {
+        if (out_wait != nullptr) {
+            *out_wait = {};
+            out_wait->struct_size = static_cast<uint32_t>(sizeof(*out_wait));
+            out_wait->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        }
+        if (out_exec != nullptr) {
+            *out_exec = {};
+            out_exec->struct_size = static_cast<uint32_t>(sizeof(*out_exec));
+            out_exec->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        }
+        return slc_lane_get_latency(handle_, out_wait, out_exec);
     }
 
 private:
@@ -479,13 +905,27 @@ public:
         return *this;
     }
 
+    /*
+     * Precondition: OrderedCommitter MUST be closed/destroyed on a normal (non-worker,
+     * non-callback, non-timer) thread (or moved / release()'d to a normal thread). Violating
+     * this precondition in Release builds fails fast via std::abort() rather than silently
+     * dropping the handle and permanently pinning the parent Engine's live_children_ count.
+     */
     ~OrderedCommitter() noexcept {
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
             assert(rc == SLC_OK && "Failed to close Sluice OrderedCommitter in destructor");
-            (void)rc;
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
             handle_ = nullptr;
         }
+    }
+
+    slc_committer_t release() noexcept {
+        slc_committer_t h = handle_;
+        handle_ = nullptr;
+        return h;
     }
 
     [[nodiscard]] static slc_err_t create(Engine& eng, uint32_t total_items, uint32_t max_reorder_window,
@@ -525,10 +965,21 @@ public:
     slc_committer_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
 
+    [[nodiscard]] slc_err_t notify_on_done(slc_cq_t cq, slc_cq_node_t* node,
+                                           void* user_ctx, uint64_t user_tag) noexcept {
+        return slc_committer_notify_on_done(handle_, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] slc_err_t notify_on_done(CompletionQueue& cq, CqNode& node,
+                                           void* user_ctx, uint64_t user_tag) noexcept {
+        return slc_committer_notify_on_done(handle_, cq.native_handle(), node.raw(),
+                                            user_ctx, user_tag);
+    }
+
     [[nodiscard]] slc_err_t stats(slc_committer_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_STATS_ABI_VERSION;
+        out.abi_version = SLC_COMMITTER_STATS_ABI_VERSION;
         return slc_committer_get_stats(handle_, &out);
     }
 
@@ -538,9 +989,11 @@ private:
 
 /*
  * RAII wrapper for slc_group_t.
- * - A non-drained TaskGroup MUST NOT be closed/destroyed from within a worker thread of the same
- *   Engine (returns SLC_ERR_WOULD_DEADLOCK).
- * - Move-assignment preserves both handles if close() fails; destructor asserts in non-NDEBUG builds.
+ * - TaskGroup MUST be closed/destroyed on a normal (non-worker, non-callback, non-timer)
+ *   thread (or moved / release()'d to a normal thread); calling close/destroy from any worker
+ *   thread or Sluice callback returns SLC_ERR_WOULD_DEADLOCK.
+ * - Move-assignment preserves both handles if close() fails; destructor fails fast via
+ *   std::abort() in Release if close() fails (other than SLC_ERR_FORK_POISONED).
  */
 class TaskGroup {
 public:
@@ -572,9 +1025,17 @@ public:
         if (handle_ != nullptr) {
             const slc_err_t rc = close();
             assert(rc == SLC_OK && "Failed to close Sluice TaskGroup in destructor");
-            (void)rc;
+            if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
+                std::abort();
+            }
             handle_ = nullptr;
         }
+    }
+
+    slc_group_t release() noexcept {
+        slc_group_t h = handle_;
+        handle_ = nullptr;
+        return h;
     }
 
     [[nodiscard]] static slc_err_t create(Engine& eng, slc_lane_class_t cls, uint64_t soft_deadline_ms,
@@ -668,10 +1129,21 @@ public:
     slc_group_t native_handle() const noexcept { return handle_; }
     explicit operator bool() const noexcept { return handle_ != nullptr; }
 
+    [[nodiscard]] slc_err_t notify_on_drained(slc_cq_t cq, slc_cq_node_t* node,
+                                              void* user_ctx, uint64_t user_tag) noexcept {
+        return slc_group_notify_on_drained(handle_, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] slc_err_t notify_on_drained(CompletionQueue& cq, CqNode& node,
+                                              void* user_ctx, uint64_t user_tag) noexcept {
+        return slc_group_notify_on_drained(handle_, cq.native_handle(), node.raw(),
+                                           user_ctx, user_tag);
+    }
+
     [[nodiscard]] slc_err_t stats(slc_group_stats_t& out) const noexcept {
         out = {};
         out.struct_size = static_cast<uint32_t>(sizeof(out));
-        out.abi_version = SLC_STATS_ABI_VERSION;
+        out.abi_version = SLC_GROUP_STATS_ABI_VERSION;
         return slc_group_get_stats(handle_, &out);
     }
 

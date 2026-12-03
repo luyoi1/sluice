@@ -244,9 +244,22 @@ void test_cross_engine_nesting() {
 
     std::atomic<int> inner_ok{0};
     std::atomic<slc_err_t> same_engine_rc{SLC_OK};
+    std::atomic<slc_err_t> cross_wait_rc{SLC_OK};
+    std::atomic<slc_err_t> cross_grp_close_rc{SLC_OK};
+    std::atomic<slc_err_t> cross_eng_close_rc{SLC_OK};
+    std::atomic<int> b_ran{0};
+
+    sluice::EngineOptions opts_b;
+    opts_b.compute_threads(1);
+    sluice::Engine eng_b;
+    SLC_CHECK(sluice::Engine::create(opts_b, eng_b) == SLC_OK);
+
+    sluice::TaskGroup grp_b;
+    SLC_CHECK(sluice::TaskGroup::create(eng_b, SLC_LANE_FAST, 0, grp_b) == SLC_OK);
 
     SLC_CHECK(grp_a.submit(0, SLC_PRIO_P1_COMPUTE, [&]() {
         SLC_CHECK(eng_a.in_worker_thread());
+        SLC_CHECK(!eng_b.in_worker_thread());
 
         /* Same-engine wait_sync on non-drained group MUST report SLC_ERR_WOULD_DEADLOCK;
          * TaskGroup move-assignment on failed close() MUST preserve both handles! */
@@ -259,20 +272,9 @@ void test_cross_engine_nesting() {
             SLC_CHECK(grp_other.native_handle() == nullptr);
         }
 
-        /* Nested Engine B created, waited, and destroyed from Engine A's worker thread MUST succeed */
-        sluice::EngineOptions opts_b;
-        opts_b.compute_threads(1);
-        sluice::Engine eng_b;
-        if (sluice::Engine::create(opts_b, eng_b) != SLC_OK) {
-            return;
-        }
-        SLC_CHECK(!eng_b.in_worker_thread());
-
-        sluice::TaskGroup grp_b;
-        if (sluice::TaskGroup::create(eng_b, SLC_LANE_FAST, 0, grp_b) != SLC_OK) {
-            return;
-        }
-        std::atomic<int> b_ran{0};
+        /* Submitting work to foreign Engine B from Engine A's worker is allowed, while
+         * blocking wait/destroy (grp_b.wait_sync / grp_b.close / eng_b.close) from ANY
+         * Sluice worker MUST return SLC_ERR_WOULD_DEADLOCK (R5-B2 / R5-B4). */
         if (grp_b.submit(0, SLC_PRIO_P1_COMPUTE, [&]() {
                 SLC_CHECK(eng_b.in_worker_thread());
                 SLC_CHECK(!eng_a.in_worker_thread());
@@ -283,24 +285,23 @@ void test_cross_engine_nesting() {
         if (grp_b.seal() != SLC_OK) {
             return;
         }
-        if (grp_b.wait_sync() != SLC_OK) {
-            return;
-        }
-        if (grp_b.close() != SLC_OK) {
-            return;
-        }
-        if (eng_b.close(5000) != SLC_OK) {
-            return;
-        }
-        if (b_ran.load(std::memory_order_acquire) == 1) {
-            inner_ok.store(1, std::memory_order_release);
-        }
+        cross_wait_rc.store(grp_b.wait_sync(), std::memory_order_release);
+        cross_grp_close_rc.store(grp_b.close(), std::memory_order_release);
+        cross_eng_close_rc.store(eng_b.close(5000), std::memory_order_release);
+        inner_ok.store(1, std::memory_order_release);
     }) == SLC_OK);
 
     SLC_CHECK(grp_a.seal() == SLC_OK);
     SLC_CHECK(grp_a.wait_sync() == SLC_OK);
     SLC_CHECK(same_engine_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
+    SLC_CHECK(cross_wait_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
+    SLC_CHECK(cross_grp_close_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
+    SLC_CHECK(cross_eng_close_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
     SLC_CHECK(inner_ok.load(std::memory_order_acquire) == 1);
+    SLC_CHECK(grp_b.wait_sync() == SLC_OK);
+    SLC_CHECK(b_ran.load(std::memory_order_acquire) == 1);
+    SLC_CHECK(grp_b.close() == SLC_OK);
+    SLC_CHECK(eng_b.close(5000) == SLC_OK);
     SLC_CHECK(grp_a.close() == SLC_OK);
     SLC_CHECK(eng_a.close(5000) == SLC_OK);
     std::printf("  [ok] test_cross_engine_nesting\n");

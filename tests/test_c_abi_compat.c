@@ -136,12 +136,19 @@ typedef char slc_pin_op_storage_align[(offsetof(slc_op_align_probe_t, s) == 8u) 
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_2);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_3);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
+    SLC_CHECK(SLC_GATE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_3);
+    SLC_CHECK(SLC_LANE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_3);
+    SLC_CHECK(SLC_LATENCY_HIST_ABI_VERSION == SLC_ABI_VERSION_1_3);
     SLC_CHECK(SLC_LANE_PRIO_DEFAULT == UINT64_C(0x7FFFFFFFFFFFFFFF));
     SLC_CHECK(strcmp(slc_err_str(SLC_OK), "SLC_OK") == 0);
     SLC_CHECK(strcmp(slc_err_str(SLC_ERR_SELF_DESTROY), "SLC_ERR_SELF_DESTROY") == 0);
+    SLC_CHECK(SLC_ERR_OVERLOADED == -15);
+    SLC_CHECK(SLC_ERR_DEADLINE_EXCEEDED == -16);
+    SLC_CHECK(strcmp(slc_err_str(SLC_ERR_OVERLOADED), "SLC_ERR_OVERLOADED") == 0);
+    SLC_CHECK(strcmp(slc_err_str(SLC_ERR_DEADLINE_EXCEEDED), "SLC_ERR_DEADLINE_EXCEEDED") == 0);
 
     /* 1. Older smaller struct_size ABI compatibility */
     old_engine_options_v0_t old_opts;

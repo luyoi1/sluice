@@ -38,6 +38,24 @@ private:
     Mutex& m_;
 };
 
+class UniqueLock {
+public:
+    explicit UniqueLock(Mutex& m) noexcept : m_(&m) { m_->lock(); }
+    ~UniqueLock() noexcept {
+        if (m_ != nullptr) {
+            m_->unlock();
+        }
+    }
+
+    UniqueLock(const UniqueLock&) = delete;
+    UniqueLock& operator=(const UniqueLock&) = delete;
+
+    void release() noexcept { m_ = nullptr; }
+
+private:
+    Mutex* m_ = nullptr;
+};
+
 class CondVar {
 public:
     CondVar() noexcept;
@@ -73,6 +91,31 @@ private:
 /* Unhooked monotonic clock in ms (CLOCK_UPTIME_RAW on Darwin, CLOCK_MONOTONIC on Linux). */
 uint64_t raw_monotonic_now_ms() noexcept;
 uint64_t monotonic_now_ms() noexcept;
+uint64_t raw_monotonic_now_ns() noexcept;
+uint64_t monotonic_now_ns() noexcept;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+bool is_monotonic_clock_hooked() noexcept;
+#endif
+
+/* Convert a logical monotonic_now_ms()-based deadline into a raw_monotonic_now_ms() deadline
+ * suitable for CondVar::wait_until_ms(). Under Hooks virtual clock, caps each wait chunk to 2ms
+ * on the raw clock so callers release their mutex and avoid spinning when virtual time < host uptime. */
+inline uint64_t to_raw_wait_deadline_ms(uint64_t now_ms, uint64_t deadline_ms) noexcept {
+    if (deadline_ms <= now_ms) {
+        return raw_monotonic_now_ms();
+    }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (is_monotonic_clock_hooked()) {
+        uint64_t wait_ms = deadline_ms - now_ms;
+        if (wait_ms > 2u) {
+            wait_ms = 2u;
+        }
+        const uint64_t raw_now = raw_monotonic_now_ms();
+        return (wait_ms > UINT64_MAX - raw_now) ? UINT64_MAX : (raw_now + wait_ms);
+    }
+#endif
+    return deadline_ms;
+}
 
 struct ThreadConfig {
     size_t      stack_bytes = 0;        /* 0 => default 8 MiB */

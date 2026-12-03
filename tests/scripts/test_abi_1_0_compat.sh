@@ -2,18 +2,19 @@
 set -euo pipefail
 export LC_ALL=C
 
-# Verifies SLUICE_1.0 -> SLUICE_1.2, SLUICE_1.1 -> SLUICE_1.2, and frozen SLUICE_1.2
+# Verifies SLUICE_1.0 -> SLUICE_1.3, SLUICE_1.1 -> SLUICE_1.3, and frozen SLUICE_1.2
 # drop-in binary compatibility WITHOUT relinking:
 # 1. Builds a link-time stub libsluice.so.0 exporting ONLY SLUICE_1.0 symbols.
 # 2. Compiles a strict C99 consumer executable (-std=c99 -Werror) against the frozen SLUICE_1.0
 #    header snapshot (tests/abi/v1_0) and the 1.0 stub.
 # 3. Deletes the stub .so and verifies via readelf --dyn-syms -W / -V that the consumer references ONLY
-#    @SLUICE_1.0 symbols (zero SLUICE_1.1/1.2 references).
+#    @SLUICE_1.0 symbols (zero SLUICE_1.1/1.2/1.3 references).
 # 4. Runs the un-relinked binary in an isolated symlink dir (env -u LD_PRELOAD, LD_LIBRARY_PATH=$RUN_LIB_DIR)
-#    loading the target SLUICE_1.2 libsluice.so.0, verifies loaded path via dladdr()+realpath(),
+#    loading the target SLUICE_1.3 libsluice.so.0, verifies loaded path via dladdr()+realpath(),
 #    and executes the full Engine/Gate/Lane/Committer/Group lifecycle.
 # 5. Repeats frozen-header stub-linked probes for SLUICE_1.1 (tests/abi/v1_1 + v0.1.0 consumer_c99.c),
-#    v0.2 C++17 legacy-names-only (@SLUICE_1.0), and SLUICE_1.2 (tests/abi/v1_2).
+#    frozen SLUICE_1.2 (tests/abi/v1_2), and frozen d3ae3b2 v0.2 C++17 consumer (Part 4b, LD_BIND_NOW=1);
+#    also builds a current-header C++17 legacy-names-only consumer directly linked against $TARGET_REAL (Part 3).
 # NOTE: Never uses rm -rf; cleanup uses Python shutil.rmtree.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,14 +48,19 @@ fi
 TARGET_SHA="$(sha256sum "$TARGET_REAL" | awk '{print $1}')"
 echo "Target shared library: $TARGET_REAL (sha256=$TARGET_SHA)"
 
-# Verify target shared library actually provides SLUICE_1.1 and SLUICE_1.2 symbols alongside SLUICE_1.0
+# Verify target shared library actually provides SLUICE_1.1, SLUICE_1.2, and SLUICE_1.3 symbols alongside SLUICE_1.0
 LIB_DYNSYMS="$(readelf --dyn-syms -W "$TARGET_REAL")"
-if ! grep -q '@@SLUICE_1\.1' <<<"$LIB_DYNSYMS"; then
+if ! grep -Eq '@@SLUICE_1\.1($|[[:space:]])' <<<"$LIB_DYNSYMS"; then
   echo "[FAIL] Target library does not export @@SLUICE_1.1 symbols: $TARGET_REAL" >&2
   exit 1
 fi
-if ! grep -q '@@SLUICE_1\.2' <<<"$LIB_DYNSYMS"; then
+if ! grep -Eq '@@SLUICE_1\.2($|[[:space:]])' <<<"$LIB_DYNSYMS"; then
   echo "[FAIL] Target library does not export @@SLUICE_1.2 symbols: $TARGET_REAL" >&2
+  exit 1
+fi
+V13_COUNT="$(grep -Ec '@@SLUICE_1\.3($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+if [[ "$V13_COUNT" -ne 18 ]]; then
+  echo "[FAIL] Target library expected 18 @@SLUICE_1.3 symbols, found $V13_COUNT: $TARGET_REAL" >&2
   exit 1
 fi
 
@@ -421,7 +427,7 @@ EOF
   -I"$INCLUDE_DIR" "$WORK_DIR/consumer_1_0.c" \
   -L"$STUB_DIR" -lsluice -ldl -o "$WORK_DIR/consumer_1_0"
 
-# Remove stub library completely so consumer_1_0 can only load the real 1.1 library
+# Remove stub library completely so consumer_1_0 can only load the real 1.3 library
 cleanup_dir "$STUB_DIR"
 if [[ -e "$STUB_DIR" ]]; then
   echo "[FAIL] Failed to delete stub dir: $STUB_DIR" >&2
@@ -476,8 +482,12 @@ if grep -q 'SLUICE_1\.2' <<<"$VER_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.2 version requirement found in consumer_1_0" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.3' <<<"$VER_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.3 version requirement found in consumer_1_0" >&2
+  exit 1
+fi
 
-# Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.2 shared library symlink
+# Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.3 shared library symlink
 if command -v timeout >/dev/null 2>&1; then
   env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" SLUICE_EXPECT_SO="$TARGET_REAL" \
     timeout 60 "$WORK_DIR/consumer_1_0"
@@ -485,12 +495,12 @@ else
   env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" SLUICE_EXPECT_SO="$TARGET_REAL" \
     "$WORK_DIR/consumer_1_0"
 fi
-echo "SLUICE_1.0 -> SLUICE_1.2 binary compatibility check passed ($SLC_10_COUNT @SLUICE_1.0 symbols verified)"
+echo "SLUICE_1.0 -> SLUICE_1.3 binary compatibility check passed ($SLC_10_COUNT @SLUICE_1.0 symbols verified)"
 
 # ==============================================================================
 # Part 2: Compatibility probe built against frozen v0.1.0 header
 #         (tests/abi/v1_1/sluice/sluice_c.h from v0.1.0 tag b286803)
-#         Verifies all 5/5 SLUICE_1.1 get_stats exports drop-in on SLUICE_1.2.
+#         Verifies all 5/5 SLUICE_1.1 get_stats exports drop-in on SLUICE_1.3.
 # ==============================================================================
 INCLUDE_1_1_DIR="$REPO_ROOT/tests/abi/v1_1"
 if [[ ! -f "$INCLUDE_1_1_DIR/sluice/sluice_c.h" ]]; then
@@ -694,12 +704,22 @@ if grep -q 'SLUICE_1\.2' <<<"$VER_1_1_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.2 version requirement found in consumer_1_1" >&2
   exit 1
 fi
-env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1"
-echo "Frozen v0.1.0 header SLUICE_1.1 -> SLUICE_1.2 compatibility probe passed (5/5 get_stats verified, LD_BIND_NOW=1)"
+if grep -q 'SLUICE_1\.3' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.3 version requirement found in consumer_1_1" >&2
+  exit 1
+fi
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1" > "$WORK_DIR/consumer_1_1.log" 2>&1
+cat "$WORK_DIR/consumer_1_1.log"
+OBSERVED_ABI_HEX="$(grep -oE '0x[0-9a-fA-F]+' "$WORK_DIR/consumer_1_1.log" | head -n1 || true)"
+if [[ -z "$OBSERVED_ABI_HEX" ]]; then
+  echo "[FAIL] Failed to extract observed ABI version hex from consumer_1_1.log" >&2
+  exit 1
+fi
+echo "Frozen v0.1.0 header SLUICE_1.1 -> SLUICE_1.3 compatibility probe passed (5/5 get_stats verified, observed_abi=${OBSERVED_ABI_HEX}, LD_BIND_NOW=1)"
 
-# Verify unmodified historical v0.1.0 consumer_c99 ELF imports @SLUICE_1.0/@SLUICE_1.1 (zero SLUICE_1.2)
-# and runs with LD_BIND_NOW=1 on SLUICE_1.2: dynamic load + symbol binding succeed; app exits non-zero at its
-# deliberate strict equality check slc_abi_version() == SLC_ABI_VERSION_1_1 (0x00010100 vs observed 0x00010200).
+# Verify unmodified historical v0.1.0 consumer_c99 ELF imports @SLUICE_1.0/@SLUICE_1.1 (zero SLUICE_1.2/1.3)
+# and loads with LD_BIND_NOW=1 on SLUICE_1.3: dynamic load + symbol binding succeed; unmodified app exits
+# non-zero at its deliberate strict equality check slc_abi_version() == SLC_ABI_VERSION_1_1.
 ORIG_SYMS_OUT="$(readelf --dyn-syms -W "$WORK_DIR/orig_v010_consumer_c99")"
 for sym_orig in slc_engine_get_stats@SLUICE_1.1 slc_group_get_stats@SLUICE_1.1 slc_abi_version@SLUICE_1.0; do
   if ! grep -q "$sym_orig" <<<"$ORIG_SYMS_OUT"; then
@@ -712,6 +732,10 @@ if grep -q 'SLUICE_1\.2' <<<"$ORIG_VER_OUT"; then
   echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.2" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.3' <<<"$ORIG_VER_OUT"; then
+  echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.3" >&2
+  exit 1
+fi
 set +e
 (
   ulimit -c 0
@@ -719,8 +743,9 @@ set +e
 ) > "$WORK_DIR/orig_v010.log" 2>&1
 ORIG_RC=$?
 set -e
-if [[ "$ORIG_RC" -eq 0 ]]; then
-  echo "[FAIL] Unmodified v0.1.0 consumer_c99 unexpectedly returned 0 despite == SLC_ABI_VERSION_1_1 check" >&2
+if [[ "$ORIG_RC" -ne 134 ]]; then
+  echo "[FAIL] Unmodified v0.1.0 consumer_c99 exited with rc=${ORIG_RC} (expected SIGABRT rc=134 at == SLC_ABI_VERSION_1_1 check)" >&2
+  cat "$WORK_DIR/orig_v010.log" >&2
   exit 1
 fi
 if grep -qiE 'symbol lookup error|undefined symbol|version .* not found|error while loading shared libraries' "$WORK_DIR/orig_v010.log"; then
@@ -733,13 +758,16 @@ if ! grep -qF 'slc_abi_version() == SLC_ABI_VERSION_1_1' "$WORK_DIR/orig_v010.lo
   cat "$WORK_DIR/orig_v010.log" >&2
   exit 1
 fi
-echo "Historical v0.1.0 (${ORIG_C99_COMMIT}:${ORIG_C99_PATH}, src_sha256=${ORIG_C99_SRC_SHA}, elf_sha256=${ORIG_C99_ELF_SHA}): LD_BIND_NOW=1 dynamic load & symbol binding succeeded on ${TARGET_REAL} (sha256=${TARGET_SHA}); unmodified app exited non-zero (rc=${ORIG_RC}) at strict 'slc_abi_version() == SLC_ABI_VERSION_1_1' check (observed 0x00010200 != 0x00010100): $(tr '\n' ' ' < "$WORK_DIR/orig_v010.log")"
+echo "Historical v0.1.0 (${ORIG_C99_COMMIT}:${ORIG_C99_PATH}, src_sha256=${ORIG_C99_SRC_SHA}, elf_sha256=${ORIG_C99_ELF_SHA}): [LOAD/BIND=PASS] LD_BIND_NOW=1 dynamic load & symbol binding succeeded on ${TARGET_REAL} (sha256=${TARGET_SHA}, target_abi=${OBSERVED_ABI_HEX}); [APP_EXIT=EXPECTED_NONZERO rc=${ORIG_RC}] unmodified app exited at strict 'slc_abi_version() == SLC_ABI_VERSION_1_1' assertion (${OBSERVED_ABI_HEX} != 0x00010100): $(tr '\n' ' ' < "$WORK_DIR/orig_v010.log")"
 
 # ==============================================================================
-# Part 3: Independent v0.2 C++17 legacy-names-only consumer (Astra R2-M2)
+# Part 3: Independent current-header C++17 legacy-names-only consumer
 #         Calls ONLY ResourceLane::run_sync and ResourceLane::run_async using
-#         v0.2 include/sluice/sluice.hpp; MUST bind 100% @SLUICE_1.0 with ZERO
-#         SLUICE_1.1 and ZERO SLUICE_1.2 requirements (plus negative control).
+#         current include/sluice/sluice.hpp, linked directly against the target
+#         SLUICE_1.3 DSO; MUST bind 100% @SLUICE_1.0 with ZERO SLUICE_1.1,
+#         SLUICE_1.2, and SLUICE_1.3 requirements (plus negative control).
+#         (Frozen d3ae3b2 v0.2 C++17 drop-in compat using frozen headers + stub
+#         is verified separately in Part 4b.)
 # ==============================================================================
 verify_cxx_legacy_1_0_only() {
   local bin="$1"
@@ -776,6 +804,10 @@ verify_cxx_legacy_1_0_only() {
   fi
   if grep -q 'SLUICE_1\.2' <<<"$ver_out"; then
     echo "[FAIL] $bin unexpectedly requires SLUICE_1.2!" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.3' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.3!" >&2
     return 1
   fi
   return 0
@@ -861,7 +893,7 @@ if ! grep -q 'slc_lane_get_stats@SLUICE_1\.1' "$WORK_DIR/neg_1_1.log"; then
   cat "$WORK_DIR/neg_1_1.log" >&2
   exit 1
 fi
-echo "v0.2 C++17 legacy-names-only consumer verified: 100% @SLUICE_1.0 only (ZERO SLUICE_1.1/1.2, negative control caught @SLUICE_1.1)"
+echo "Current-header (v0.3) C++17 legacy-names-only consumer verified: 100% @SLUICE_1.0 only (ZERO SLUICE_1.1/1.2/1.3, negative control caught @SLUICE_1.1)"
 
 # ==============================================================================
 # Part 4: Frozen v0.2.0 header probe (tests/abi/v1_2/sluice/sluice_c.h)
@@ -884,7 +916,67 @@ echo "Frozen 1.2 header verified: $INCLUDE_1_2_DIR/sluice/sluice_c.h (sha256=$FR
 
 STUB_1_2_DIR="$WORK_DIR/stub_1_2"
 mkdir -p "$STUB_1_2_DIR"
-cp "$REPO_ROOT/cmake/sluice.lds" "$STUB_1_2_DIR/sluice_1_2.lds"
+cat > "$STUB_1_2_DIR/sluice_1_2.lds" <<'EOF'
+SLUICE_1.0 {
+  global:
+    slc_abi_version;
+    slc_committer_create;
+    slc_committer_destroy;
+    slc_committer_submit;
+    slc_committer_wait_all;
+    slc_engine_create;
+    slc_engine_destroy;
+    slc_engine_in_worker_thread;
+    slc_engine_options_init;
+    slc_engine_post;
+    slc_engine_request_close;
+    slc_engine_track_op_begin;
+    slc_engine_track_op_clone;
+    slc_engine_track_op_end;
+    slc_engine_worker_count;
+    slc_err_str;
+    slc_gate_acquire_async;
+    slc_gate_acquire_sync;
+    slc_gate_create;
+    slc_gate_destroy;
+    slc_gate_release;
+    slc_group_create;
+    slc_group_destroy;
+    slc_group_min_error;
+    slc_group_report_error;
+    slc_group_request_cancel;
+    slc_group_seal;
+    slc_group_submit;
+    slc_group_wait_sync;
+    slc_lane_create;
+    slc_lane_destroy;
+    slc_lane_ops_init;
+    slc_lane_run_async;
+    slc_lane_run_sync;
+    slc_op_cancel;
+    slc_slot_borrow;
+    slc_slot_unborrow;
+    slc_slot_workspace_ops_init;
+  local:
+    *;
+};
+
+SLUICE_1.1 {
+  global:
+    slc_committer_get_stats;
+    slc_engine_get_stats;
+    slc_gate_get_stats;
+    slc_group_get_stats;
+    slc_lane_get_stats;
+} SLUICE_1.0;
+
+SLUICE_1.2 {
+  global:
+    slc_gate_shrink_lease;
+    slc_lane_run_async_prio;
+    slc_lane_run_sync_prio;
+} SLUICE_1.1;
+EOF
 awk '
   /slc_[a-z0-9_]+;/ {
     sym = $1
@@ -980,7 +1072,24 @@ EOF
 "$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
   -I"$INCLUDE_1_2_DIR" "$WORK_DIR/consumer_1_2.c" \
   -L"$STUB_1_2_DIR" -lsluice -o "$WORK_DIR/consumer_1_2"
+
+# Part 4b (N5): TRUE frozen v0.2 (d3ae3b2) C++17 consumer built against frozen v0.2 headers
+# and linked ONLY against the frozen v0.2 (SLUICE_1.0/1.1/1.2) stub DSO, then stub is deleted
+# and binary is run drop-in against target libsluice.so.0 with LD_BIND_NOW=1.
+FROZEN_V02_COMMIT="d3ae3b2"
+FROZEN_V02_INC="$WORK_DIR/frozen_v02_inc"
+mkdir -p "$FROZEN_V02_INC/sluice"
+git -C "$REPO_ROOT" show "${FROZEN_V02_COMMIT}:include/sluice/sluice_c.h" > "$FROZEN_V02_INC/sluice/sluice_c.h"
+git -C "$REPO_ROOT" show "${FROZEN_V02_COMMIT}:include/sluice/sluice.hpp" > "$FROZEN_V02_INC/sluice/sluice.hpp"
+"$CXX_BIN" -std=c++17 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$FROZEN_V02_INC" "$WORK_DIR/consumer_cxx_legacy_names.cc" \
+  -L"$STUB_1_2_DIR" -Wl,--no-as-needed -lsluice -o "$WORK_DIR/consumer_frozen_v02_cxx17"
+
 cleanup_dir "$STUB_1_2_DIR"
+
+verify_cxx_legacy_1_0_only "$WORK_DIR/consumer_frozen_v02_cxx17"
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_frozen_v02_cxx17"
+echo "Frozen v0.2 (${FROZEN_V02_COMMIT}) C++17 consumer drop-in binary compatibility verified (stub-linked @SLUICE_1.0, LD_BIND_NOW=1 on target DSO)"
 
 SYMS_1_2_OUT="$(readelf --dyn-syms -W "$WORK_DIR/consumer_1_2")"
 for sym12 in slc_gate_shrink_lease slc_lane_run_sync_prio slc_lane_run_async_prio; do
@@ -996,5 +1105,9 @@ for vreq in SLUICE_1.0 SLUICE_1.1 SLUICE_1.2; do
     exit 1
   fi
 done
+if grep -q 'SLUICE_1\.3' <<<"$VER_1_2_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.3 version requirement found in consumer_1_2" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_2"
-echo "Frozen v0.2.0 header SLUICE_1.2 compatibility probe passed (3/3 SLUICE_1.2 exports verified, LD_BIND_NOW=1)"
+echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.3 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3, LD_BIND_NOW=1)"

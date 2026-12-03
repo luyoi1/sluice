@@ -536,7 +536,7 @@ else
 fi
 audit_one_so "$SO_PATH" "$WHITELIST" "pass" "@@SLUICE_1.0" "libsluice.so.0" \
   "$CHECK_VER_NEEDS" "$MAX_GLIBC" "$MAX_GLIBCXX" "$MAX_CXXABI" "$MAX_GCC" "$EXPECT_STATIC_CPP"
-echo "  [PASS] Primary symbol (@@SLUICE_1.0/1.1/1.2), DT_SONAME, DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
+echo "  [PASS] Primary symbol (@@SLUICE_1.0/1.1/1.2/1.3), DT_SONAME, DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
 
 echo "[2/2] Running named negative-control libraries and version-needs self-tests..."
 NEG_DIR="$(mktemp -d)"

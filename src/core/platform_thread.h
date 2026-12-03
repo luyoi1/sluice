@@ -5,10 +5,23 @@
 
 #include <cstddef>
 #include <cstdint>
+
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 
 namespace sluice {
 namespace core {
+
+#if defined(_WIN32)
+using PlatformThreadId = uint32_t;
+#else
+using PlatformThreadId = pthread_t;
+#endif
+
+PlatformThreadId platform_current_thread_id() noexcept;
+bool platform_thread_id_equal(PlatformThreadId a, PlatformThreadId b) noexcept;
+void platform_yield() noexcept;
 
 class Mutex {
 public:
@@ -20,10 +33,23 @@ public:
 
     void lock() noexcept;
     void unlock() noexcept;
+
+#if defined(_WIN32)
+    void* native_handle() noexcept { return &mu_; }
+#else
     pthread_mutex_t* native_handle() noexcept { return &mu_; }
+#endif
 
 private:
+#if defined(_WIN32)
+    /* Opaque SRWLOCK storage (avoids leaking <windows.h> into headers). */
+    struct WinSrwLockStorage {
+        void* ptr;
+    };
+    WinSrwLockStorage mu_{nullptr};
+#else
     pthread_mutex_t mu_{};
+#endif
 };
 
 class LockGuard {
@@ -85,10 +111,18 @@ public:
                             uint64_t max_rel_ms, uint32_t* out_chunks = nullptr) noexcept;
 
 private:
+#if defined(_WIN32)
+    /* Opaque CONDITION_VARIABLE storage (avoids leaking <windows.h> into headers). */
+    struct WinCondVarStorage {
+        void* ptr;
+    };
+    WinCondVarStorage cv_{nullptr};
+#else
     pthread_cond_t cv_{};
+#endif
 };
 
-/* Unhooked monotonic clock in ms (CLOCK_UPTIME_RAW on Darwin, CLOCK_MONOTONIC on Linux). */
+/* Unhooked monotonic clock in ms/ns (QPC on Win32, CLOCK_UPTIME_RAW on Darwin, CLOCK_MONOTONIC on Linux). */
 uint64_t raw_monotonic_now_ms() noexcept;
 uint64_t monotonic_now_ms() noexcept;
 uint64_t raw_monotonic_now_ns() noexcept;
@@ -118,8 +152,8 @@ inline uint64_t to_raw_wait_deadline_ms(uint64_t now_ms, uint64_t deadline_ms) n
 }
 
 struct ThreadConfig {
-    size_t      stack_bytes = 0;        /* 0 => default 8 MiB */
-    size_t      guard_bytes = 65536;    /* >= 64 KiB, page-aligned */
+    size_t      stack_bytes = 0;        /* 0 => default 8 MiB (Win32: reserved stack size, <= UINT_MAX) */
+    size_t      guard_bytes = 65536;    /* POSIX: >= 64 KiB page-aligned guard; Win32: ignored (OS manages default stack guard page) */
     int32_t     cpu_pin_id = -1;        /* < 0 => no affinity pin */
     const char* name = nullptr;         /* Truncated to 15 chars on Linux */
 };
@@ -137,9 +171,14 @@ public:
     bool joinable() const noexcept { return started_ && !joined_; }
 
 private:
+#if defined(_WIN32)
+    static unsigned __stdcall win32_trampoline(void* raw);
+    void* handle_ = nullptr;
+#else
     static void* trampoline(void* raw) noexcept;
-
     pthread_t tid_{};
+#endif
+
     bool started_ = false;
     bool joined_ = false;
 

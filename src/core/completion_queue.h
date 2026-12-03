@@ -94,7 +94,7 @@ public:
     }
 
     /* Must be called outside L0-L2 locks; NEVER access `n` or `this` after! */
-    void enqueue_link(CqLink* n) noexcept;
+    [[nodiscard]] bool enqueue_link(CqLink* n) noexcept;
 
     slc_err_t post(slc_cq_node_t* raw, void* user_ctx, uint64_t user_tag, slc_err_t op_ec) noexcept;
     size_t    drain(slc_cq_event_t* out_events, size_t max_events, uint32_t* out_flags) noexcept;

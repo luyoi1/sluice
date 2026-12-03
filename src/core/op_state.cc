@@ -2,22 +2,17 @@
 
 #include "core/byte_gate.h"
 #include "core/completion_queue.h"
+#include "core/fork_guard.h"
 #include "core/group_core.h"
 #include "core/platform_thread.h"
 #include "core/resource_lane.h"
 #include "core/worker_slot.h"
 
-#include <sched.h>
+#include "core/test_hooks.h"
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_op_unlinked_before_cq_enqueue, (uint64_t user_tag))
 #endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_op_unlinked_before_cq_enqueue(uint64_t user_tag);
-#endif
-
 namespace sluice {
 namespace core {
 
@@ -29,7 +24,7 @@ inline void retire_op_to_done(OpState* op) noexcept {
         expected, OpState::kPhaseDone,
         std::memory_order_acq_rel, std::memory_order_acquire)) {
         if ((expected & ~OpState::kPhaseMask) != 0u) {
-            (void)::sched_yield();
+            platform_yield();
         }
         expected = OpState::kPhaseCompleting;
     }
@@ -44,8 +39,9 @@ inline GroupCore* unlink_group_op(OpState* c) noexcept {
 
 } // namespace
 
-void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
+bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
     (void)batch_tail;
+    const uint64_t saved_fork_gen = fork_guard_generation();
 
     OpState* cb_list_head = nullptr;
     OpState* cb_list_tail = nullptr;
@@ -94,12 +90,15 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 /* NEVER access `owner` after on_op_retired()! */
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-                if (sluice_test_on_op_unlinked_before_cq_enqueue != nullptr) {
-                    sluice_test_on_op_unlinked_before_cq_enqueue(c->cq_user_tag);
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_op_unlinked_before_cq_enqueue);
+                    fn != nullptr) {
+                    fn(c->cq_user_tag);
                 }
 #endif
 
-                cq->enqueue_link(&c->cq_link);
+                if (!cq->enqueue_link(&c->cq_link)) {
+                    return false;
+                }
                 /* NEVER access `c` or `cq` after enqueue_link()! */
 
                 if (g != nullptr) {
@@ -211,6 +210,9 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                     TlsCallbackScope cb_scope;
                     leaf_rc = leaf_fn(permit_id, permit_ctx, leaf_ctx);
                 }
+                if (fork_guard_generation() != saved_fork_gen) {
+                    return false;
+                }
                 if (track_lat) {
                     const uint64_t t1 = monotonic_now_ns();
                     lane->record_exec_latency_ns(t0, t1);
@@ -224,7 +226,9 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             if (has_cq) {
                 c->cq_link.kind = SLC_CQ_EVENT_LANE;
                 c->lane_leaf_rc = static_cast<int32_t>(leaf_rc);
-                cq->enqueue_link(&c->cq_link);
+                if (!cq->enqueue_link(&c->cq_link)) {
+                    return false;
+                }
                 /* NEVER access `c` or `cq` after enqueue_link()! */
                 if (g != nullptr) {
                     g->on_op_delivered(pbn_head, pbn_tail);
@@ -259,6 +263,9 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 const slc_lease_token_t tok = c->lease_token;
                 /* L0 storage contract: NEVER access `c` after invoking cb! */
                 cb(ctx, ec, tok);
+                if (fork_guard_generation() != saved_fork_gen) {
+                    return false;
+                }
             } else if (c->owner_kind == OpOwnerKind::ResourceLane) {
                 const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
                 const slc_err_t leaf_rc = static_cast<slc_err_t>(c->lane_leaf_rc);
@@ -266,6 +273,9 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 void* const done_ctx = c->cb_ctx;
                 /* L0 storage contract: NEVER access `c` after invoking callback! */
                 done_cb(done_ctx, op_ec, leaf_rc);
+                if (fork_guard_generation() != saved_fork_gen) {
+                    return false;
+                }
             }
 
             c = next;
@@ -279,10 +289,13 @@ void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
         auto* cq = static_cast<CompletionQueueCore*>(n->aux_ptr);
         n->link.next.store(nullptr, std::memory_order_relaxed);
         n->aux_ptr = nullptr;
-        cq->enqueue_link(&n->link);
+        if (!cq->enqueue_link(&n->link)) {
+            return false;
+        }
         /* NEVER access `n` or `cq` after enqueue_link()! */
         n = next;
     }
+    return true;
 }
 
 } // namespace core

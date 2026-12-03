@@ -149,7 +149,7 @@ private:
     mutable Mutex mu_;
     bool          closing_ = false;
     bool          destroying_ = false;
-    pthread_t     destroyer_tid_{};
+    PlatformThreadId destroyer_tid_{};
     bool          group_drain_pending_ = false;
     int64_t       used_bytes_ = 0;
     int64_t       used_slow_bytes_ = 0;

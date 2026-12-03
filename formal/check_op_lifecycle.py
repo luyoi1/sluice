@@ -2156,13 +2156,18 @@ def lane_transitions(
             ))
 
         # 3. CompleteDispatch (in release-before-cb mode, done_cb runs AFTER permit release AND Pass 1b sync wake
-        #    for any sync successor granted a permit in the same dispatch_op_batch())
+        #    for any sync successor granted a permit or cancelled in the same dispatch_op_batch())
         is_sync_op = op_id in cfg.sync_op_ids
         has_same_batch_unwoken_sync = (not is_sync_op) and bool(cfg.sync_op_ids) and any(
             s.phases[j] == "Completing"
-            and s.results[j] == "OK"
             and not s.sync_woken[j]
-            and s.sync_grant_pred[j] == op_id
+            and (
+                (s.results[j] == "OK" and s.sync_grant_pred[j] == op_id)
+                or (
+                    s.sync_grant_pred[j] <= -100
+                    and (((-s.sync_grant_pred[j] - 100) & (1 << op_id)) != 0)
+                )
+            )
             for j in cfg.sync_op_ids
         )
         can_complete_dispatch = (
@@ -2251,11 +2256,13 @@ def lane_transitions(
                 ph2 = list(s.phases)
                 rs2 = list(s.results)
                 pm2 = list(s.permit_held)
+                cancelled_ops = []
                 fq1, fi1, fr1 = s.fast_q, s.fast_intra_skip, s.fast_non_head_run
                 for x in s.fast_q:
                     if cfg.ops[x][3] >= k:
                         ph2[x] = "Completing"
                         rs2[x] = "Cancelled"
+                        cancelled_ops.append(x)
                         prev_fi = fi1
                         fq1, fi1, fr1 = prio_q_remove(
                             fq1, x, fi1, fr1, mutate_remove_inc_skip=mutate_remove_inc_skip
@@ -2269,6 +2276,7 @@ def lane_transitions(
                     if cfg.ops[x][3] >= k:
                         ph2[x] = "Completing"
                         rs2[x] = "Cancelled"
+                        cancelled_ops.append(x)
                         prev_si = si1
                         sq1, si1, sr1 = prio_q_remove(
                             sq1, x, si1, sr1, mutate_remove_inc_skip=mutate_remove_inc_skip
@@ -2286,27 +2294,60 @@ def lane_transitions(
                     mutate_skip_aging=mutate_skip_aging,
                     mutate_aging_pick_no_reset=mutate_aging_pick_no_reset,
                 )
+                if cfg.sync_op_ids and cancelled_ops:
+                    async_mask = 0
+                    for x in cancelled_ops:
+                        if x not in cfg.sync_op_ids:
+                            async_mask |= (1 << x)
+                    if async_mask != 0:
+                        sgp2 = list(s.sync_grant_pred)
+                        for x in cancelled_ops:
+                            if x in cfg.sync_op_ids:
+                                sgp2[x] = -(100 + async_mask)
+                        sgp_next = tuple(sgp2)
+                    else:
+                        sgp_next = s.sync_grant_pred
+                else:
+                    sgp_next = s.sync_grant_pred
                 next_states.append(LaneState(
                     s.engine_closing, k, act2, acts2, fs2, ss2, fq2, sq2,
                     fi2, si2, fr2, sr2, fa2, s.fast_reset_after_limit,
-                    tuple(ph2), s.accepted_q, tuple(rs2), tuple(pm2), s.cb_counts, s.sync_woken, s.sync_grant_pred
+                    tuple(ph2), s.accepted_q, tuple(rs2), tuple(pm2), s.cb_counts, s.sync_woken, sgp_next
                 ))
 
     # 6. EngineClose
     if not s.engine_closing:
         ph2 = list(s.phases)
         rs2 = list(s.results)
+        cancelled_ops = []
         for x in s.fast_q:
             ph2[x] = "Completing"
             rs2[x] = "Closing"
+            cancelled_ops.append(x)
         for x in s.slow_q:
             ph2[x] = "Completing"
             rs2[x] = "Closing"
+            cancelled_ops.append(x)
+        if cfg.sync_op_ids and cancelled_ops:
+            async_mask = 0
+            for x in cancelled_ops:
+                if x not in cfg.sync_op_ids:
+                    async_mask |= (1 << x)
+            if async_mask != 0:
+                sgp2 = list(s.sync_grant_pred)
+                for x in cancelled_ops:
+                    if x in cfg.sync_op_ids:
+                        sgp2[x] = -(100 + async_mask)
+                sgp_next = tuple(sgp2)
+            else:
+                sgp_next = s.sync_grant_pred
+        else:
+            sgp_next = s.sync_grant_pred
         next_states.append(LaneState(
             True, s.cancel_from, s.active_permits, s.active_slow_permits,
             s.fast_skip, s.slow_skip, (), (),
             0, 0, 0, 0, s.fast_aged_once, s.fast_reset_after_limit,
-            tuple(ph2), s.accepted_q, tuple(rs2), s.permit_held, s.cb_counts, s.sync_woken, s.sync_grant_pred
+            tuple(ph2), s.accepted_q, tuple(rs2), s.permit_held, s.cb_counts, s.sync_woken, sgp_next
         ))
 
     return next_states

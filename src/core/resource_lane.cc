@@ -6,20 +6,15 @@
 #include "core/priority_pool.h"
 #include "core/timer_heap.h"
 
+#include "core/test_hooks.h"
+
 #include <cassert>
 #include <cstring>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_before_op_check(
-    void* grp, uint32_t ordinal);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_drain_op_granted(
-    void* grp, uint32_t ordinal);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_before_op_check, (void* grp, uint32_t ordinal))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_op_granted, (void* grp, uint32_t ordinal))
 #endif
 
 namespace sluice {
@@ -309,8 +304,8 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
     stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
     append_batch_node(batch_head, batch_tail, op);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_drain_op_granted != nullptr) {
-        sluice_test_on_drain_op_granted(op->group, op->ordinal);
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_op_granted); fn != nullptr) {
+        fn(op->group, op->ordinal);
     }
 #endif
 }
@@ -335,8 +330,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
         slc_err_t cancel_reason = SLC_OK;
         if (OpState* fast_cand = fast_q_.peek_next()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(fast_cand->group, fast_cand->ordinal);
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_before_op_check); fn != nullptr) {
+                fn(fast_cand->group, fast_cand->ordinal);
             }
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason)) {
@@ -353,8 +348,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
         }
         if (OpState* slow_cand = slow_q_.peek_next()) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_drain_before_op_check != nullptr) {
-                sluice_test_on_drain_before_op_check(slow_cand->group, slow_cand->ordinal);
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_before_op_check); fn != nullptr) {
+                fn(slow_cand->group, slow_cand->ordinal);
             }
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason)) {
@@ -486,7 +481,7 @@ void ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept 
         drain_fifo_locked(batch_head, batch_tail);
     }
     if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+        (void)dispatch_op_batch(batch_head, batch_tail);
     }
 }
 
@@ -637,7 +632,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             drain_fifo_locked(batch_head, batch_tail);
         }
         if (batch_head != nullptr) {
-            dispatch_op_batch(batch_head, batch_tail);
+            if (!dispatch_op_batch(batch_head, batch_tail)) {
+                return SLC_ERR_FORK_POISONED;
+            }
         }
 
         *out_leaf_rc_if_ok = leaf_rc;
@@ -834,7 +831,7 @@ bool ResourceLaneCore::cancel_op_from_api(OpState* op) noexcept {
     op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
 
     if (cancelled && batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+        (void)dispatch_op_batch(batch_head, batch_tail);
     }
     return cancelled;
 }
@@ -951,7 +948,7 @@ slc_err_t ResourceLaneCore::destroy() noexcept {
     {
         LockGuard lk(mu_);
         if (destroying_) {
-            if (::pthread_equal(::pthread_self(), destroyer_tid_) != 0) {
+            if (platform_thread_id_equal(platform_current_thread_id(), destroyer_tid_)) {
                 return SLC_ERR_WOULD_DEADLOCK;
             }
             return SLC_ERR_BUSY;
@@ -961,7 +958,7 @@ slc_err_t ResourceLaneCore::destroy() noexcept {
             return SLC_ERR_BUSY;
         }
         destroying_ = true;
-        destroyer_tid_ = ::pthread_self();
+        destroyer_tid_ = platform_current_thread_id();
         closing_ = true;
     }
     engine_->unregister_lane(this);

@@ -43,7 +43,7 @@ public:
     slc_err_t destroy() noexcept;
 
     bool try_begin_task(uint32_t ordinal) noexcept;
-    void finish_task() noexcept;
+    [[nodiscard]] bool finish_task() noexcept;
 
     /* Hooks for Gate/Lane/TimerHeap/EngineCore respecting GroupCore::mu_ -> Gate::mu_/Lane::mu_ */
     void lock_mutex() noexcept { mu_.lock(); }

@@ -37,7 +37,13 @@ namespace {
 std::atomic<uint64_t> g_quiesce_wait_enter_count{0};
 } // namespace
 
-extern "C" void sluice_test_on_quiesce_wait_enter(void) {
+#if defined(_WIN32)
+#define SLUICE_TEST_HOOK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define SLUICE_TEST_HOOK_EXPORT extern "C"
+#endif
+
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_quiesce_wait_enter(void) {
     g_quiesce_wait_enter_count.fetch_add(1, std::memory_order_acq_rel);
 }
 #endif

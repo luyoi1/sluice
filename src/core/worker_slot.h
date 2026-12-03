@@ -24,7 +24,19 @@ struct alignas(32) TlsSlotState {
 static_assert(sizeof(TlsSlotState) == 32, "TLS slot state must be 32 bytes");
 static_assert(std::is_trivial<TlsSlotState>::value, "TLS slot state must be trivial POD");
 
+#if defined(_WIN32)
+extern thread_local TlsSlotState g_tls_slot;
+#else
 extern __thread TlsSlotState g_tls_slot;
+#endif
+
+inline TlsSlotState& current_tls_slot() noexcept {
+    return g_tls_slot;
+}
+
+inline const TlsSlotState* try_current_tls_slot() noexcept {
+    return &g_tls_slot;
+}
 
 inline constexpr uint8_t kTlsFlagInTimerThread = 0x01u;
 

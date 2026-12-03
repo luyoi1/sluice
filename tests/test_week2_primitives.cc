@@ -19,6 +19,11 @@
     } while (0)
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(_WIN32)
+#define SLUICE_TEST_HOOK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define SLUICE_TEST_HOOK_EXPORT extern "C"
+#endif
 namespace {
 struct GroupCancelGapHookState {
     std::atomic<bool> active{false};
@@ -42,7 +47,7 @@ struct GroupCancelGapHookState {
 GroupCancelGapHookState g_gap_hook;
 } // namespace
 
-extern "C" void sluice_test_on_group_cancel_pass1_step(void) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_group_cancel_pass1_step(void) {
     if (!g_gap_hook.active.load(std::memory_order_acquire)) {
         return;
     }
@@ -54,14 +59,14 @@ extern "C" void sluice_test_on_group_cancel_pass1_step(void) {
     }
 }
 
-extern "C" void sluice_test_on_gate_release_drained(void) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_gate_release_drained(void) {
     if (!g_gap_hook.active.load(std::memory_order_acquire)) {
         return;
     }
     g_gap_hook.release_drained.store(true, std::memory_order_release);
 }
 
-extern "C" void sluice_test_on_group_cancel_watermark_published(void* grp, uint64_t watermark) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_group_cancel_watermark_published(void* grp, uint64_t watermark) {
     if (!g_gap_hook.drain_hook_active.load(std::memory_order_acquire)) {
         return;
     }
@@ -77,7 +82,7 @@ extern "C" void sluice_test_on_group_cancel_watermark_published(void* grp, uint6
     }
 }
 
-extern "C" void sluice_test_on_drain_before_op_check(void* grp, uint32_t ordinal) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_drain_before_op_check(void* grp, uint32_t ordinal) {
     if (!g_gap_hook.drain_hook_active.load(std::memory_order_acquire)) {
         return;
     }
@@ -92,7 +97,7 @@ extern "C" void sluice_test_on_drain_before_op_check(void* grp, uint32_t ordinal
     }
 }
 
-extern "C" void sluice_test_on_drain_op_granted(void* grp, uint32_t ordinal) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_drain_op_granted(void* grp, uint32_t ordinal) {
     if (!g_gap_hook.drain_hook_active.load(std::memory_order_acquire)) {
         return;
     }

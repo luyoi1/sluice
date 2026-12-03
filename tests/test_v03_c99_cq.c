@@ -1,16 +1,42 @@
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  include <sched.h>
+#  include <time.h>
 #endif
 #include <sluice/sluice_c.h>
 
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static size_t c99_drain_wait(slc_cq_t cq, slc_cq_event_t* evs, size_t max_ev, uint32_t* flags) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, t0, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    for (;;) {
+        size_t got = slc_cq_drain(cq, evs, max_ev, flags);
+        if (got > 0u) {
+            return got;
+        }
+        QueryPerformanceCounter(&now);
+        long long elapsed_ms = (freq.QuadPart > 0)
+            ? ((long long)(now.QuadPart - t0.QuadPart) * 1000LL) / (long long)freq.QuadPart
+            : 5000LL;
+        if (elapsed_ms >= 5000LL) {
+            return 0u;
+        }
+        Sleep(0);
+    }
+#else
     struct timespec t0, now;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
@@ -26,6 +52,7 @@ static size_t c99_drain_wait(slc_cq_t cq, slc_cq_event_t* evs, size_t max_ev, ui
         }
         sched_yield();
     }
+#endif
 }
 
 #define CHECK(cond)                                                               \

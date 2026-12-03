@@ -74,16 +74,16 @@ private:
     bool      failed_ = false;
     uint32_t  err_ord_ = 0;
     slc_err_t err_ = SLC_OK;
-    bool      closing_ = false;
-    bool      done_ = false;
-    bool      drain_cb_active_ = false;
-    pthread_t drain_tid_{};
-    bool      closing_cleanup_active_ = false;
-    pthread_t closing_cleanup_tid_{};
-    bool      destroying_ = false;
-    pthread_t destroyer_tid_{};
-    uint32_t  buffered_items_ = 0;
-    uint32_t  waiters_ = 0;
+    bool             closing_ = false;
+    bool             done_ = false;
+    bool             drain_cb_active_ = false;
+    PlatformThreadId drain_tid_{};
+    bool             closing_cleanup_active_ = false;
+    PlatformThreadId closing_cleanup_tid_{};
+    bool             destroying_ = false;
+    PlatformThreadId destroyer_tid_{};
+    uint32_t         buffered_items_ = 0;
+    uint32_t         waiters_ = 0;
 
     /* Single-slot non-blocking COMMITTER_DONE CQ notification */
     CompletionQueueCore* notify_cq_ = nullptr;

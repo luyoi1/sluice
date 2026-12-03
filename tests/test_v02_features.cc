@@ -29,6 +29,14 @@
 #endif
 
 #if defined(SLUICE_TEST_COUNT_NEW)
+#if defined(__linux__) || defined(__APPLE__)
+#define SLUICE_TEST_COUNT_MALLOC 1
+#endif
+#if defined(_MSC_VER)
+#define SLUICE_TEST_NOINLINE __declspec(noinline)
+#else
+#define SLUICE_TEST_NOINLINE __attribute__((noinline))
+#endif
 extern "C" uint64_t sluice_test_malloc_calls() noexcept;
 extern "C" uint64_t sluice_test_free_calls() noexcept;
 
@@ -36,7 +44,7 @@ namespace {
 std::atomic<uint64_t> g_new_calls{0};
 } // namespace
 
-__attribute__((noinline)) void* operator new(std::size_t sz) {
+SLUICE_TEST_NOINLINE void* operator new(std::size_t sz) {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1u : sz);
     if (!p) {
@@ -45,7 +53,7 @@ __attribute__((noinline)) void* operator new(std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz) {
+SLUICE_TEST_NOINLINE void* operator new[](std::size_t sz) {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1u : sz);
     if (!p) {
@@ -54,22 +62,22 @@ __attribute__((noinline)) void* operator new[](std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
+SLUICE_TEST_NOINLINE void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1u : sz);
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
+SLUICE_TEST_NOINLINE void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1u : sz);
 }
 
-__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
 #endif
 
 #define SLC_CHECK(cond)                                                          \
@@ -89,12 +97,18 @@ uint64_t g_clock_pos_delta = 0;
 uint64_t g_wait_hook_delta = 0;
 } // namespace
 
-extern "C" uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
+#if defined(_WIN32)
+#define SLUICE_TEST_HOOK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define SLUICE_TEST_HOOK_EXPORT extern "C"
+#endif
+
+SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
     g_clock_hook_calls.fetch_add(1, std::memory_order_relaxed);
     return real_now_ms;
 }
 
-extern "C" void sluice_test_on_drain_before_op_check(void* /*grp*/, uint32_t /*ordinal*/) {
+SLUICE_TEST_HOOK_EXPORT void sluice_test_on_drain_before_op_check(void* /*grp*/, uint32_t /*ordinal*/) {
     g_drain_op_checks.fetch_add(1, std::memory_order_relaxed);
 }
 #endif
@@ -760,12 +774,12 @@ void test_lane_priority_and_group_cancel() {
     /* 3b. Zero hot-path heap allocation check via global operator new/delete + dlsym malloc/free counters */
     {
         sluice::ResourceLane lane;
-#if defined(SLUICE_TEST_COUNT_NEW)
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         /* Cross-DSO positive control: ResourceLane::create inside libsluice.so must hit malloc counter */
         const uint64_t lib_create_malloc_before = sluice_test_malloc_calls();
 #endif
         SLC_CHECK(sluice::ResourceLane::create(eng, 1, 0, nullptr, lane) == SLC_OK);
-#if defined(SLUICE_TEST_COUNT_NEW)
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         SLC_CHECK(sluice_test_malloc_calls() > lib_create_malloc_before);
 #endif
         BlockingLeafCtx blocker;
@@ -781,12 +795,16 @@ void test_lane_priority_and_group_cancel() {
         CancelRec rec[8]{};
         slc_op_t ops[8]{};
 #if defined(SLUICE_TEST_COUNT_NEW)
-        /* Positive control self-checks: prove both global operator new and dlsym malloc/free counters work */
+        /* Positive control self-checks: prove global operator new (and malloc/free on POSIX) counters work */
         const uint64_t self_before = g_new_calls.load(std::memory_order_relaxed);
         int* volatile probe_alloc = new int(42);
         delete probe_alloc;
         SLC_CHECK(g_new_calls.load(std::memory_order_relaxed) == self_before + 1u);
+#if defined(_WIN32)
+        std::printf("  test_v02_features: win32_cross_dll_alloc_interpose=unmeasured (EXE-only)\n");
+#endif
 
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         const uint64_t malloc_self_before = sluice_test_malloc_calls();
         const uint64_t free_self_before = sluice_test_free_calls();
         void* volatile p = std::malloc(64);
@@ -794,10 +812,13 @@ void test_lane_priority_and_group_cancel() {
         std::free(p);
         SLC_CHECK(sluice_test_malloc_calls() == malloc_self_before + 1u);
         SLC_CHECK(sluice_test_free_calls() == free_self_before + 1u);
+#endif
 
         const uint64_t enq_new_before = g_new_calls.load(std::memory_order_relaxed);
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         const uint64_t enq_malloc_before = sluice_test_malloc_calls();
         const uint64_t enq_free_before = sluice_test_free_calls();
+#endif
 #else
         std::printf("  [SKIP] global operator new and malloc/free counters disabled under Sanitizer build\n");
 #endif
@@ -810,19 +831,25 @@ void test_lane_priority_and_group_cancel() {
         }
 #if defined(SLUICE_TEST_COUNT_NEW)
         SLC_CHECK(g_new_calls.load(std::memory_order_relaxed) == enq_new_before);
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         SLC_CHECK(sluice_test_malloc_calls() == enq_malloc_before);
         SLC_CHECK(sluice_test_free_calls() == enq_free_before);
+#endif
         const uint64_t can_new_before = g_new_calls.load(std::memory_order_relaxed);
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         const uint64_t can_malloc_before = sluice_test_malloc_calls();
         const uint64_t can_free_before = sluice_test_free_calls();
+#endif
 #endif
         for (int i = 0; i < 8; ++i) {
             SLC_CHECK(slc_op_cancel(ops[i]));
         }
 #if defined(SLUICE_TEST_COUNT_NEW)
         SLC_CHECK(g_new_calls.load(std::memory_order_relaxed) == can_new_before);
+#if defined(SLUICE_TEST_COUNT_MALLOC)
         SLC_CHECK(sluice_test_malloc_calls() == can_malloc_before);
         SLC_CHECK(sluice_test_free_calls() == can_free_before);
+#endif
 #endif
         blocker.release.store(true, std::memory_order_release);
         holder.join();

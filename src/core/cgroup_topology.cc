@@ -1,9 +1,137 @@
 #include "core/cgroup_topology.h"
 
 #include <algorithm>
+#include <cstdint>
+
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace sluice {
+namespace core {
+
+namespace {
+
+uint32_t popcount_mask(DWORD_PTR mask) noexcept {
+    uint32_t count = 0u;
+    while (mask != 0u) {
+        mask &= (mask - 1u);
+        ++count;
+    }
+    return count;
+}
+
+uint32_t query_total_cpus() noexcept {
+    const DWORD active = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (active > 0u) {
+        return static_cast<uint32_t>(active);
+    }
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    return (si.dwNumberOfProcessors > 0u) ? static_cast<uint32_t>(si.dwNumberOfProcessors) : 1u;
+}
+
+uint32_t query_affinity_cpus() noexcept {
+    const HANDLE proc = ::GetCurrentProcess();
+    USHORT groups[64]{};
+    USHORT group_count = static_cast<USHORT>(sizeof(groups) / sizeof(groups[0]));
+    if (::GetProcessGroupAffinity(proc, &group_count, groups) != 0 && group_count > 0u) {
+        if (group_count == 1u) {
+            DWORD_PTR proc_mask = 0u;
+            DWORD_PTR sys_mask = 0u;
+            if (::GetProcessAffinityMask(proc, &proc_mask, &sys_mask) != 0 && proc_mask != 0u) {
+                const uint32_t proc_cnt = popcount_mask(proc_mask);
+                if (proc_cnt > 0u) {
+                    return proc_cnt;
+                }
+            }
+            const DWORD active = ::GetActiveProcessorCount(groups[0]);
+            if (active > 0u) {
+                return static_cast<uint32_t>(active);
+            }
+        } else {
+            uint64_t sum = 0u;
+            for (USHORT i = 0u; i < group_count; ++i) {
+                sum += static_cast<uint64_t>(::GetActiveProcessorCount(groups[i]));
+            }
+            if (sum > 0u) {
+                return static_cast<uint32_t>(std::min<uint64_t>(sum, UINT32_MAX));
+            }
+        }
+    }
+
+    DWORD_PTR proc_mask = 0u;
+    DWORD_PTR sys_mask = 0u;
+    if (::GetProcessAffinityMask(proc, &proc_mask, &sys_mask) != 0 && proc_mask != 0u) {
+        const uint32_t proc_cnt = popcount_mask(proc_mask);
+        if (proc_cnt > 0u) {
+            return proc_cnt;
+        }
+    }
+    return query_total_cpus();
+}
+
+} // namespace
+
+CgroupTopologyResult detect_concurrency(const char* /*proc_root*/,
+                                        const char* /*cgroup_fs_root*/,
+                                        uint32_t affinity_override) noexcept {
+    CgroupTopologyResult res;
+    res.affinity_cpus = (affinity_override > 0u) ? affinity_override : query_affinity_cpus();
+    res.effective_cpus = std::max<uint32_t>(1u, res.affinity_cpus);
+
+    /*
+     * Query the immediate enclosing Job Object CPU rate control.
+     * Supports HARD_CAP (CpuRate) and MIN_MAX_RATE (MaxRate); WEIGHT_BASED is not a hard cap.
+     * Limitation: Win32 does not expose ancestor budgets in nested Job hierarchies; hosts
+     * running under nested Job caps can explicitly set slc_engine_options_t::compute_threads.
+     */
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION info{};
+    if (::QueryInformationJobObject(
+            nullptr,
+            JobObjectCpuRateControlInformation,
+            &info,
+            sizeof(info),
+            nullptr) != 0) {
+        DWORD effective_rate = 0u;
+        if ((info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0u) {
+            if ((info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP) != 0u) {
+                effective_rate = info.CpuRate;
+            }
+#if defined(JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE)
+            else if ((info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0u) {
+                effective_rate = static_cast<DWORD>(info.MaxRate);
+            }
+#endif
+        }
+        if (effective_rate > 0u) {
+            const uint32_t total = std::max<uint32_t>(1u, query_total_cpus());
+            const uint64_t scaled =
+                (static_cast<uint64_t>(total) * static_cast<uint64_t>(effective_rate) + 9999u) /
+                10000u;
+            const uint32_t quota_cpus = static_cast<uint32_t>(
+                std::max<uint64_t>(1u, std::min<uint64_t>(scaled, UINT32_MAX)));
+            res.cgroup_limited = true;
+            res.cgroup_quota_cpus = quota_cpus;
+            res.effective_cpus = std::max<uint32_t>(1u, std::min(res.affinity_cpus, quota_cpus));
+        }
+    }
+    return res;
+}
+
+} // namespace core
+} // namespace sluice
+
+#else /* !defined(_WIN32) */
+
 #include <cctype>
 #include <cerrno>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -479,3 +607,5 @@ CgroupTopologyResult detect_concurrency(const char* proc_root,
 
 } // namespace core
 } // namespace sluice
+
+#endif /* defined(_WIN32) */

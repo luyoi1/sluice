@@ -539,7 +539,7 @@ inline void append_batch_node(OpState*& batch_head, OpState*& batch_tail, OpStat
     batch_tail = op;
 }
 
-void dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept;
+[[nodiscard]] bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept;
 
 } // namespace core
 } // namespace sluice

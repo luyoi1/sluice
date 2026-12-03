@@ -9,10 +9,10 @@
 extern "C" {
 #endif
 
-#if defined(SLC_STATIC)
+#if defined(SLC_STATIC) || defined(SLUICE_STATIC)
 #  define SLC_API
 #elif defined(_WIN32) || defined(__CYGWIN__)
-#  ifdef SLC_BUILDING_DLL
+#  if defined(SLC_BUILDING_DLL) || defined(SLUICE_BUILDING_DLL)
 #    define SLC_API __declspec(dllexport)
 #  else
 #    define SLC_API __declspec(dllimport)
@@ -249,14 +249,14 @@ SLC_API slc_err_t slc_lane_ops_init(slc_lane_ops_t* ops, size_t ops_size);
  * - Class A (Destroy / Drain-Wait APIs): slc_engine_destroy, slc_group_wait_sync, slc_group_destroy,
  *   slc_committer_wait_all, slc_committer_destroy, slc_gate_destroy, slc_lane_destroy, and
  *   slc_cq_destroy MUST NOT be called from ANY Sluice worker thread or ANY Sluice callback /
- *   TimerHeap thread. Calling them from those contexts unconditionally returns SLC_ERR_WOULD_DEADLOCK
- *   without mutating state or waiting (even if the Group is already Drained or the Committer is
- *   already done), except same-engine worker/timer calling slc_engine_destroy which returns
- *   SLC_ERR_SELF_DESTROY.
+ *   TimerHeap thread. After basic argument and fork validation, calling them from those contexts
+ *   unconditionally returns SLC_ERR_WOULD_DEADLOCK without mutating state or waiting (even if the
+ *   Group is already Drained or the Committer is already done), except same-engine worker/timer
+ *   calling slc_engine_destroy which returns SLC_ERR_SELF_DESTROY.
  * - Class B (Blocking Acquire / Run / Submit APIs): slc_gate_acquire_sync, slc_lane_run_sync,
  *   slc_lane_run_sync_prio, and slc_committer_submit MUST NOT be called from ANY Sluice callback /
- *   TimerHeap thread (unconditionally returning SLC_ERR_WOULD_DEADLOCK; use async *_ex + CQ for
- *   follow-ups). Normal (non-callback) Engine worker tasks may call Class B APIs subject to the
+ *   TimerHeap thread (after basic argument and fork validation, returning SLC_ERR_WOULD_DEADLOCK;
+ *   use async *_ex + CQ for follow-ups). Normal (non-callback) Engine worker tasks may call Class B APIs subject to the
  *   pool-starvation guards:
  *   (1) a foreign-engine worker attempting to block on a full OrderedCommitter window returns
  *       SLC_ERR_WOULD_DEADLOCK;
@@ -421,8 +421,10 @@ SLC_API slc_err_t slc_lane_run_sync(slc_lane_t lane, slc_group_t grp_or_null, ui
  *     fast_reserve_k == 1 under SLOW-only saturation), single-op CQ events continue to advance while
  *     deferred Pass 2 callbacks and Pass 3 GROUP_DRAINED notifications wait for a producer lull.
  *   * Constant-stack scope: the library's internal nx_head wave drain is strictly iterative (O(1)
- *     stack). Both leaf_fn and done_cb are governed by the Universal Non-Blocking Callback Law (all
- *     Class A and Class B blocking APIs immediately return SLC_ERR_WOULD_DEADLOCK). However, because
+ *     stack). Both leaf_fn and done_cb are governed by the Universal Non-Blocking Callback Law
+ *     above (after argument and fork validation, Class A and Class B blocking APIs return
+ *     SLC_ERR_WOULD_DEADLOCK, with the same-engine slc_engine_destroy SLC_ERR_SELF_DESTROY
+ *     exception). However, because
  *     slc_lane_run_async*() is allowed inside callbacks and may take a synchronous fast path (SLC_OK,
  *     executing leaf_fn inline and dispatching follow-up completions before returning), unbounded
  *     user-initiated chains MUST be driven iteratively from a CQ consumer loop (including handling
@@ -480,12 +482,14 @@ SLC_API bool slc_op_cancel(slc_op_t op);
  *   (1) slc_committer_wait_all() callers already registered inside the lock before destroy begins,
  *       which are safely woken after artifact cleanup finishes while destroy waits for waiters == 0;
  *   (2) same-thread re-entrant destroy/wait_all from destroy_artifact, which returns WOULD_DEADLOCK.
- * - Universal Non-Blocking Callback & Worker-Wait Law: calling slc_committer_wait_all() or
- *   slc_committer_destroy() from ANY Sluice worker thread or ANY Sluice callback / TimerHeap thread
- *   unconditionally returns SLC_ERR_WOULD_DEADLOCK without mutating state or waiting (even if the
- *   committer is already done). Calling slc_committer_submit() from ANY Sluice callback / TimerHeap
- *   thread unconditionally returns SLC_ERR_WOULD_DEADLOCK; calling it from a foreign-engine worker
- *   when the reorder window is full also returns SLC_ERR_WOULD_DEADLOCK.
+ * - Universal Non-Blocking Callback & Worker-Wait Law (see full Class A / Class B rules above,
+ *   including the same-engine slc_engine_destroy SLC_ERR_SELF_DESTROY exception): after argument
+ *   and fork validation, calling slc_committer_wait_all() or slc_committer_destroy() from ANY
+ *   Sluice worker thread or ANY Sluice callback / TimerHeap thread unconditionally returns
+ *   SLC_ERR_WOULD_DEADLOCK without mutating state or waiting (even if the committer is already
+ *   done). Calling slc_committer_submit() from ANY Sluice callback / TimerHeap thread returns
+ *   SLC_ERR_WOULD_DEADLOCK after argument and fork validation; calling it from a foreign-engine
+ *   worker when the reorder window is full also returns SLC_ERR_WOULD_DEADLOCK.
  * - Sink return contract: slc_commit_sink_fn_t MUST return SLC_OK (0) on success or a negative
  *   slc_err_t (< 0) on failure. Any unsupported positive return value (such as SLC_PENDING) is
  *   treated as a sink failure and normalized to SLC_ERR_INTERNAL so subsequent slc_committer_submit()

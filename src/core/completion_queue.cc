@@ -2,20 +2,20 @@
 
 #include "core/abi_utils.h"
 #include "core/op_state.h"
+#include "core/platform_thread.h"
+#include "core/test_hooks.h"
 #include "core/worker_slot.h"
 
 #include <cassert>
 #include <cstring>
-#include <sched.h>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_cq_push_mid(void);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_cq_before_push_stub(void);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_cq_push_mid, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_cq_before_push_stub, (void))
 #endif
 
 namespace sluice {
@@ -33,13 +33,15 @@ constexpr size_t kCqOptsBoundaries[] = {
 
 inline void cpu_relax_or_yield(int iter) noexcept {
     if (iter < 8) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(__arm__)
         asm volatile("yield" ::: "memory");
 #endif
     } else {
-        (void)::sched_yield();
+        platform_yield();
     }
 }
 
@@ -101,13 +103,14 @@ slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
     return SLC_OK;
 }
 
-void CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
+bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
+    const uint64_t saved_fork_gen = create_fork_gen_;
     ww_.fetch_add(1u, std::memory_order_acq_rel); /* P0 */
     n->next.store(nullptr, std::memory_order_relaxed);
     CqLink* prev = head_.exchange(n, std::memory_order_acq_rel); /* P1 */
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_cq_push_mid != nullptr) {
-        sluice_test_on_cq_push_mid();
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cq_push_mid); fn != nullptr) {
+        fn();
     }
 #endif
     prev->next.store(n, std::memory_order_release); /* P2 */
@@ -119,10 +122,10 @@ void CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
                 TlsCallbackScope cb_scope;
                 wake_fn_(wake_ctx_);
             }
-            if (is_fork_poisoned()) {
+            if (fork_guard_generation() != saved_fork_gen) {
                 /* Child process after fork() inside wake_fn_: unwind immediately without
                  * touching inherited ww_ / dmu_ / dcv_ state. */
-                return;
+                return false;
             }
         }
     }
@@ -141,6 +144,7 @@ void CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
             break;
         }
     }
+    return true;
 }
 
 void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out_ev) noexcept {
@@ -193,7 +197,9 @@ slc_err_t CompletionQueueCore::post(slc_cq_node_t* raw, void* user_ctx,
     n->user_ctx = user_ctx;
     n->user_tag = user_tag;
     n->aux_ptr = nullptr;
-    enqueue_link(&n->link);
+    if (!enqueue_link(&n->link)) {
+        return SLC_ERR_FORK_POISONED;
+    }
     return SLC_OK;
 }
 
@@ -253,8 +259,9 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
                     break;
                 }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-                if (sluice_test_on_cq_before_push_stub != nullptr) {
-                    sluice_test_on_cq_before_push_stub();
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cq_before_push_stub);
+                    fn != nullptr) {
+                    fn();
                 }
 #endif
                 push_stub();

@@ -3,6 +3,7 @@
 #include "core/byte_gate.h"
 #include "core/group_core.h"
 #include "core/resource_lane.h"
+#include "core/test_hooks.h"
 #include "core/worker_slot.h"
 
 #include <cassert>
@@ -10,14 +11,9 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_before_target_fire(void* target);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_cancel_sync_wait(void* target);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_timer_upsert(void* target, uint64_t deadline_abs_ms);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_timer_before_target_fire, (void* target))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_timer_cancel_sync_wait, (void* target))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_timer_upsert, (void* target, uint64_t deadline_abs_ms))
 #endif
 
 namespace sluice {
@@ -202,7 +198,7 @@ void TimerHeap::cancel(uint64_t timer_id) noexcept {
         }
     }
     const bool on_timer_thread =
-        has_timer_tid_ && (::pthread_equal(::pthread_self(), timer_tid_) != 0);
+        has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
         while (firing_id_ == timer_id) {
             cancel_cv_.wait(mu_);
@@ -220,8 +216,8 @@ void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
         return;
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_timer_upsert != nullptr) {
-        sluice_test_on_timer_upsert(target, deadline_abs_ms);
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_upsert); fn != nullptr) {
+        fn(target, deadline_abs_ms);
     }
 #endif
     for (size_t i = 0; i < size_; ++i) {
@@ -283,12 +279,13 @@ void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind) noexcept 
         }
     }
     const bool on_timer_thread =
-        has_timer_tid_ && (::pthread_equal(::pthread_self(), timer_tid_) != 0);
+        has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
         while (firing_target_ == target) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_timer_cancel_sync_wait != nullptr) {
-                sluice_test_on_timer_cancel_sync_wait(target);
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_cancel_sync_wait);
+                fn != nullptr) {
+                fn(target);
             }
 #endif
             cancel_cv_.wait(mu_);
@@ -335,8 +332,8 @@ void TimerHeap::thread_entry(void* raw) noexcept {
 
 void TimerHeap::run_loop() noexcept {
     tls_set_timer_heap(this);
-    LockGuard lk(mu_);
-    timer_tid_ = ::pthread_self();
+    UniqueLock lk(mu_);
+    timer_tid_ = platform_current_thread_id();
     has_timer_tid_ = true;
     for (;;) {
         if (stop_) {
@@ -359,8 +356,9 @@ void TimerHeap::run_loop() noexcept {
         mu_.unlock();
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (sluice_test_on_timer_before_target_fire != nullptr) {
-            sluice_test_on_timer_before_target_fire(expired.target);
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_before_target_fire);
+            fn != nullptr) {
+            fn(expired.target);
         }
 #endif
 
@@ -385,7 +383,11 @@ void TimerHeap::run_loop() noexcept {
         mu_.unlock();
 
         if (batch_head != nullptr) {
-            dispatch_op_batch(batch_head, batch_tail);
+            if (!dispatch_op_batch(batch_head, batch_tail)) {
+                lk.release();
+                tls_set_timer_heap(nullptr);
+                return;
+            }
         }
 
         mu_.lock();

@@ -1,6 +1,7 @@
 #include "core/ordered_committer.h"
 
 #include "core/priority_pool.h"
+#include "core/test_hooks.h"
 #include "core/timer_heap.h"
 #include "core/worker_slot.h"
 
@@ -8,13 +9,8 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_committer_before_post(void);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_committer_wait_enter(void);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_before_post, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_wait_enter, (void))
 #endif
 
 namespace sluice {
@@ -125,7 +121,7 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
     {
         LockGuard lk(mu_);
         const bool on_drain_cb_thread =
-            drain_cb_active_ && (::pthread_equal(::pthread_self(), drain_tid_) != 0);
+            drain_cb_active_ && platform_thread_id_equal(platform_current_thread_id(), drain_tid_);
         BlockedWorkerScope block_scope(EngineCore::current_worker_engine(), true);
         while (!failed_ && !closing_ && ordinal >= next_commit_ord_ &&
                (ordinal - next_commit_ord_) >= window_size_) {
@@ -140,8 +136,8 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
             }
             ++waiters_;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_committer_wait_enter != nullptr) {
-                sluice_test_on_committer_wait_enter();
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
+                fn();
             }
 #endif
             cv_.wait(mu_);
@@ -179,8 +175,8 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
 
     if (need_schedule) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (sluice_test_on_committer_before_post != nullptr) {
-            sluice_test_on_committer_before_post();
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_before_post); fn != nullptr) {
+            fn();
         }
 #endif
         const slc_err_t post_rc = engine_->post(
@@ -198,7 +194,7 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
             stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
             if (closing_ && next_commit_ord_ < total_items_) {
                 closing_cleanup_active_ = true;
-                closing_cleanup_tid_ = ::pthread_self();
+                closing_cleanup_tid_ = platform_current_thread_id();
                 if (!destroy_remaining_slots_locked()) {
                     return SLC_ERR_FORK_POISONED;
                 }
@@ -212,7 +208,9 @@ slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcep
             mu_.unlock();
             if (fire_node != nullptr) {
                 fire_node->aux_ptr = nullptr;
-                fire_cq->enqueue_link(&fire_node->link);
+                if (!fire_cq->enqueue_link(&fire_node->link)) {
+                    return SLC_ERR_FORK_POISONED;
+                }
             }
             return post_rc;
         }
@@ -277,7 +275,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
         stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
         in_flight_ = true;
         in_flight_ord_ = ord;
-        drain_tid_ = ::pthread_self();
+        drain_tid_ = platform_current_thread_id();
         drain_cb_active_ = true;
 
         mu_.unlock();
@@ -332,7 +330,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
 
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        (void)fire_cq->enqueue_link(&fire_node->link);
     }
 }
 
@@ -379,7 +377,9 @@ slc_err_t OrderedCommitterCore::notify_on_done(CompletionQueueCore* cq, slc_cq_n
     mu_.unlock();
 
     if (fire_now) {
-        cq->enqueue_link(&n->link);
+        if (!cq->enqueue_link(&n->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -401,15 +401,15 @@ slc_err_t OrderedCommitterCore::wait_all(uint32_t* out_err_ord, slc_err_t* out_e
     LockGuard lk(mu_);
     while (!done_ || closing_cleanup_active_) {
         if ((closing_cleanup_active_ &&
-             ::pthread_equal(::pthread_self(), closing_cleanup_tid_) != 0) ||
+             platform_thread_id_equal(platform_current_thread_id(), closing_cleanup_tid_)) ||
             (drain_cb_active_ &&
-             ::pthread_equal(::pthread_self(), drain_tid_) != 0)) {
+             platform_thread_id_equal(platform_current_thread_id(), drain_tid_))) {
             return SLC_ERR_WOULD_DEADLOCK;
         }
         ++waiters_;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (sluice_test_on_committer_wait_enter != nullptr) {
-            sluice_test_on_committer_wait_enter();
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
+            fn();
         }
 #endif
         cv_.wait(mu_);
@@ -449,7 +449,7 @@ bool OrderedCommitterCore::try_claim_closing_cleanup() noexcept {
     cv_.notify_all();
     if (!drain_scheduled_) {
         closing_cleanup_active_ = true;
-        closing_cleanup_tid_ = ::pthread_self();
+        closing_cleanup_tid_ = platform_current_thread_id();
         closing_next_ = nullptr;
         return true;
     }
@@ -495,21 +495,21 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
     {
         UniqueLock lk(mu_);
         if (destroying_) {
-            if (::pthread_equal(::pthread_self(), destroyer_tid_) != 0) {
+            if (platform_thread_id_equal(platform_current_thread_id(), destroyer_tid_)) {
                 return SLC_ERR_WOULD_DEADLOCK;
             }
             return SLC_ERR_BUSY;
         }
         if ((closing_cleanup_active_ &&
-             ::pthread_equal(::pthread_self(), closing_cleanup_tid_) != 0) ||
+             platform_thread_id_equal(platform_current_thread_id(), closing_cleanup_tid_)) ||
             (drain_cb_active_ &&
-             ::pthread_equal(::pthread_self(), drain_tid_) != 0)) {
+             platform_thread_id_equal(platform_current_thread_id(), drain_tid_))) {
             return SLC_ERR_WOULD_DEADLOCK;
         }
 
         /* Claim unique final-destruction ownership before waiting. */
         destroying_ = true;
-        destroyer_tid_ = ::pthread_self();
+        destroyer_tid_ = platform_current_thread_id();
         closing_ = true;
         cv_.notify_all(); /* Wake any blocked submit() waiters */
 
@@ -519,7 +519,7 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
 
         if (!done_) {
             closing_cleanup_active_ = true;
-            closing_cleanup_tid_ = ::pthread_self();
+            closing_cleanup_tid_ = platform_current_thread_id();
             if (!destroy_remaining_slots_locked()) {
                 /* Child process after fork() inside destroy_artifact_: mu_ is NOT held. */
                 lk.release();
@@ -540,7 +540,9 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
 
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
 
     engine_->unregister_committer(this);

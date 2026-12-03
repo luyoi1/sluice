@@ -270,10 +270,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run BFS Lifecycle Model Checker (3.23M states)
+      - name: Run BFS Lifecycle Model Checker (3.87M states)
         run: python3 formal/check_op_lifecycle.py
 
-      - name: Run Formal Mutation Self-Tests (5/5)
+      - name: Run Formal Mutation Self-Tests (9/9)
         run: python3 formal/check_op_lifecycle.py --self-test
 
       - name: Sensitive Term Hygiene Scan
@@ -302,7 +302,7 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF
           cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
           count="$(ctest --test-dir build-rel -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 7
+          test "${count:-0}" -eq 9
           ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
 
       - name: Mach-O Gate Audit (Release dylib)
@@ -310,12 +310,12 @@ jobs:
           DYLIB="$(pwd)/build-rel/libsluice.0.dylib"
           test -f "$DYLIB"
 
-          # 1. Verify exact 46 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          # 1. Verify exact 64 exported _slc_* symbols matching cmake/exports_whitelist.txt
           awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
           nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
           exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
           echo "Exported Mach-O symbols: $exp_count"
-          test "$exp_count" -eq 46
+          test "$exp_count" -eq 64
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
 
           # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
@@ -379,9 +379,249 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=ON
           cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
           count="$(ctest --test-dir build-hooks -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 7
+          test "${count:-0}" -eq 9
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
-          # Export list must remain exact 46 _slc_* symbols even with TEST_HOOKS=ON
+          # Export list must remain exact 64 _slc_* symbols even with TEST_HOOKS=ON
           nm -gU build-hooks/libsluice.0.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
+
+  windows-msvc:
+    name: Windows x64 MSVC (Release + Static + Hooks + DLL Gate)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure & Build Release (Shared, TEST_HOOKS=OFF)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native {
+            param([Parameter(Mandatory=$true)][string]$Exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
+            & $Exe @Rest
+            if ($LASTEXITCODE -ne 0) { throw "Command failed (exit $LASTEXITCODE): $Exe $($Rest -join ' ')" }
+          }
+          Invoke-Native cmake -S . -B build-rel -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=ON `
+            -DSLUICE_BUILD_TESTS=ON `
+            -DSLUICE_BUILD_EXAMPLES=ON `
+            -DSLUICE_BUILD_BENCHMARKS=ON `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          Invoke-Native cmake --build build-rel --config Release --parallel
+
+      - name: Install Release (Shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cmake --install build-rel --config Release --prefix install-rel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Release CTest (Shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit Release DLL Exports (64 symbols) & LoadLibraryW Smoke
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          python tests\scripts\audit_win32_exports.py --self-test
+          if errorlevel 1 exit /b %errorlevel%
+          dumpbin /EXPORTS install-rel\bin\sluice.dll > build-rel\exports_rel.txt
+          if errorlevel 1 exit /b %errorlevel%
+          python tests\scripts\audit_win32_exports.py build-rel\exports_rel.txt cmake\exports_whitelist.txt
+          if errorlevel 1 exit /b %errorlevel%
+          cl /nologo /TC /W4 /WX tests\win32_loadlibrary_smoke.c /Fe:build-rel\win32_load_smoke.exe
+          if errorlevel 1 exit /b %errorlevel%
+          build-rel\win32_load_smoke.exe install-rel\bin\sluice.dll
+          if errorlevel 1 exit /b %errorlevel%
+
+      - name: Configure, Build & Install Static Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native {
+            param([Parameter(Mandatory=$true)][string]$Exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
+            & $Exe @Rest
+            if ($LASTEXITCODE -ne 0) { throw "Command failed (exit $LASTEXITCODE): $Exe $($Rest -join ' ')" }
+          }
+          Invoke-Native cmake -S . -B build-static -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=OFF `
+            -DSLUICE_BUILD_TESTS=OFF `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          Invoke-Native cmake --build build-static --config Release --parallel
+          Invoke-Native cmake --install build-static --config Release --prefix install-static
+
+      - name: Verify find_package(Sluice CONFIG REQUIRED) Consumers (Shared & Static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native {
+            param([Parameter(Mandatory=$true)][string]$Exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
+            & $Exe @Rest
+            if ($LASTEXITCODE -ne 0) { throw "Command failed (exit $LASTEXITCODE): $Exe $($Rest -join ' ')" }
+          }
+          $consumerSrc = Join-Path $env:RUNNER_TEMP "sluice-win32-consumer-src"
+          $sharedBuild = Join-Path $env:RUNNER_TEMP "sluice-win32-consumer-shared-build"
+          $staticBuild = Join-Path $env:RUNNER_TEMP "sluice-win32-consumer-static-build"
+          New-Item -ItemType Directory -Force -Path $consumerSrc | Out-Null
+
+          @'
+          cmake_minimum_required(VERSION 3.20)
+          project(sluice_win32_consumer LANGUAGES C)
+          option(EXPECT_STATIC "Require SLC_STATIC and SLUICE_STATIC" OFF)
+          find_package(Sluice CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE Sluice::sluice)
+          if(EXPECT_STATIC)
+              target_compile_definitions(consumer PRIVATE EXPECT_STATIC=1)
+          endif()
+          '@ | Set-Content -Path (Join-Path $consumerSrc "CMakeLists.txt") -Encoding UTF8
+
+          @'
+          #include <sluice/sluice_c.h>
+          #include <stdio.h>
+          #if defined(_WIN32)
+          #  define WIN32_LEAN_AND_MEAN
+          #  include <windows.h>
+          #endif
+          #if defined(EXPECT_STATIC)
+          #  if !defined(SLC_STATIC) || !defined(SLUICE_STATIC)
+          #    error "Expected SLC_STATIC and SLUICE_STATIC to be propagated by static Sluice::sluice"
+          #  endif
+          #endif
+          int main(void) {
+              uint32_t ver = slc_abi_version();
+              if (ver != 0x00010300u) {
+                  fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
+                  return 1;
+              }
+          #if defined(_WIN32) && !defined(EXPECT_STATIC)
+              HMODULE hMod = GetModuleHandleW(L"sluice.dll");
+              if (!hMod) {
+                  fprintf(stderr, "GetModuleHandleW(sluice.dll) failed: %lu\n", (unsigned long)GetLastError());
+                  return 1;
+              }
+              wchar_t loadedPath[4096];
+              DWORD loadedLen = GetModuleFileNameW(hMod, loadedPath, (DWORD)(sizeof(loadedPath) / sizeof(loadedPath[0])));
+              if (loadedLen == 0 || loadedLen >= (DWORD)(sizeof(loadedPath) / sizeof(loadedPath[0]))) {
+                  fprintf(stderr, "GetModuleFileNameW failed: %lu\n", (unsigned long)GetLastError());
+                  return 1;
+              }
+              wchar_t expectedPath[4096];
+              DWORD expLen = GetEnvironmentVariableW(L"SLUICE_EXPECTED_DLL", expectedPath, (DWORD)(sizeof(expectedPath) / sizeof(expectedPath[0])));
+              if (expLen == 0 || expLen >= (DWORD)(sizeof(expectedPath) / sizeof(expectedPath[0]))) {
+                  fprintf(stderr, "SLUICE_EXPECTED_DLL not set or too long\n");
+                  return 1;
+              }
+              wchar_t loadedFull[4096];
+              wchar_t expectedFull[4096];
+              if (!GetFullPathNameW(loadedPath, (DWORD)(sizeof(loadedFull) / sizeof(loadedFull[0])), loadedFull, NULL) ||
+                  !GetFullPathNameW(expectedPath, (DWORD)(sizeof(expectedFull) / sizeof(expectedFull[0])), expectedFull, NULL)) {
+                  fprintf(stderr, "GetFullPathNameW failed: %lu\n", (unsigned long)GetLastError());
+                  return 1;
+              }
+              if (_wcsicmp(loadedFull, expectedFull) != 0) {
+                  fprintf(stderr, "loaded sluice.dll path mismatch: actual=%ls expected=%ls\n", loadedFull, expectedFull);
+                  return 1;
+              }
+              printf("shared consumer loaded sluice.dll from: %ls\n", loadedFull);
+          #elif defined(_WIN32) && defined(EXPECT_STATIC)
+              if (GetModuleHandleW(L"sluice.dll") != NULL) {
+                  fprintf(stderr, "unexpected sluice.dll loaded in static consumer\n");
+                  return 1;
+              }
+          #endif
+              printf("find_package consumer passed: abi=0x%08x\n", (unsigned)ver);
+              return 0;
+          }
+          '@ | Set-Content -Path (Join-Path $consumerSrc "main.c") -Encoding UTF8
+
+          $sharedPrefix = (Resolve-Path "install-rel").Path
+          $staticPrefix = (Resolve-Path "install-static").Path
+
+          # Shared install consumer: loads sluice.dll exclusively from install-rel\bin
+          Invoke-Native cmake -S $consumerSrc -B $sharedBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_PREFIX_PATH=$sharedPrefix" -DEXPECT_STATIC=OFF
+          Invoke-Native cmake --build $sharedBuild --config Release
+          $origPath = $env:PATH
+          $origExpectedDll = $env:SLUICE_EXPECTED_DLL
+          try {
+            $env:PATH = (Join-Path $sharedPrefix "bin") + ";" + $origPath
+            $env:SLUICE_EXPECTED_DLL = Join-Path $sharedPrefix "bin\sluice.dll"
+            Invoke-Native (Join-Path $sharedBuild "Release\consumer.exe")
+          } finally {
+            $env:PATH = $origPath
+            $env:SLUICE_EXPECTED_DLL = $origExpectedDll
+          }
+
+          # Static install consumer: verifies SLC_STATIC/SLUICE_STATIC and zero sluice.dll dependency
+          if (Test-Path (Join-Path $staticPrefix "bin\sluice.dll")) {
+            throw "Unexpected sluice.dll present in static install prefix"
+          }
+          Invoke-Native cmake -S $consumerSrc -B $staticBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_PREFIX_PATH=$staticPrefix" -DEXPECT_STATIC=ON
+          Invoke-Native cmake --build $staticBuild --config Release
+          $staticExe = Join-Path $staticBuild "Release\consumer.exe"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = (& $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          if (-not $vsInstall) {
+            throw "Visual Studio installation not found via vswhere"
+          }
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          $dumpbinBat = Join-Path $env:RUNNER_TEMP "check_static_dependents.cmd"
+          @"
+          @echo off
+          call "$vcvars" >nul || exit /b 1
+          dumpbin /DEPENDENTS "%~1" || exit /b 1
+          "@ | Set-Content -Path $dumpbinBat -Encoding ASCII
+          $depsOut = & cmd /c $dumpbinBat $staticExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /DEPENDENTS failed (exit $LASTEXITCODE)"
+          }
+          $depsText = $depsOut -join "`n"
+          Write-Host $depsText
+          if ($depsText -notmatch '(?i)KERNEL32\.dll') {
+            throw "Unexpected dumpbin /DEPENDENTS output (missing KERNEL32.dll)"
+          }
+          if ($depsText -match '(?i)\bsluice\.dll\b') {
+            throw "Static consumer unexpectedly depends on sluice.dll"
+          }
+          Invoke-Native $staticExe
+
+      - name: Configure, Build & Test Hooks (TEST_HOOKS=ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native {
+            param([Parameter(Mandatory=$true)][string]$Exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest)
+            & $Exe @Rest
+            if ($LASTEXITCODE -ne 0) { throw "Command failed (exit $LASTEXITCODE): $Exe $($Rest -join ' ')" }
+          }
+          Invoke-Native cmake -S . -B build-hooks -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=ON `
+            -DSLUICE_BUILD_TESTS=ON `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+          Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
+          Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Audit Hooks DLL Exports (still exact 64 symbols)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          dumpbin /EXPORTS build-hooks\RelWithDebInfo\sluice.dll > build-hooks\exports_hooks.txt
+          if errorlevel 1 exit /b %errorlevel%
+          python tests\scripts\audit_win32_exports.py build-hooks\exports_hooks.txt cmake\exports_whitelist.txt
+          if errorlevel 1 exit /b %errorlevel%

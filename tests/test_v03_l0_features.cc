@@ -13,14 +13,31 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <mutex>
 #include <new>
-#include <poll.h>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <poll.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
+
+#if defined(_WIN32)
+#  define SLUICE_TEST_HOOK_EXPORT __declspec(dllexport)
+#else
+#  define SLUICE_TEST_HOOK_EXPORT
+#endif
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
@@ -33,6 +50,14 @@
 #endif
 
 #if defined(SLUICE_TEST_COUNT_NEW)
+#  if defined(__linux__) || defined(__APPLE__)
+#    define SLUICE_TEST_COUNT_MALLOC 1
+#  endif
+#  if defined(_MSC_VER)
+#    define SLUICE_TEST_NOINLINE __declspec(noinline)
+#  else
+#    define SLUICE_TEST_NOINLINE __attribute__((noinline))
+#  endif
 extern "C" uint64_t sluice_test_malloc_calls() noexcept;
 extern "C" uint64_t sluice_test_free_calls() noexcept;
 
@@ -40,7 +65,7 @@ namespace {
 std::atomic<uint64_t> g_new_calls{0};
 } // namespace
 
-__attribute__((noinline)) void* operator new(std::size_t sz) {
+SLUICE_TEST_NOINLINE void* operator new(std::size_t sz) {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1u : sz);
     if (!p) {
@@ -49,7 +74,7 @@ __attribute__((noinline)) void* operator new(std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz) {
+SLUICE_TEST_NOINLINE void* operator new[](std::size_t sz) {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1u : sz);
     if (!p) {
@@ -58,22 +83,22 @@ __attribute__((noinline)) void* operator new[](std::size_t sz) {
     return p;
 }
 
-__attribute__((noinline)) void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
+SLUICE_TEST_NOINLINE void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1u : sz);
 }
 
-__attribute__((noinline)) void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
+SLUICE_TEST_NOINLINE void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
     g_new_calls.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1u : sz);
 }
 
-__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
-__attribute__((noinline)) void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+SLUICE_TEST_NOINLINE void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
 #endif
 
 #define SLC_CHECK(cond)                                                          \
@@ -207,7 +232,7 @@ PauseGate g_cancel_after_pin_pause;
 std::atomic<void*> g_cancel_after_pin_op{nullptr};
 } // namespace
 
-extern "C" uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
+extern "C" SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
     g_ms_clock_calls.fetch_add(1, std::memory_order_relaxed);
     if (g_use_virtual_clock.load(std::memory_order_acquire)) {
         return g_virtual_now_ms.load(std::memory_order_acquire);
@@ -215,12 +240,12 @@ extern "C" uint64_t sluice_test_monotonic_now_ms(uint64_t real_now_ms) {
     return real_now_ms;
 }
 
-extern "C" uint64_t sluice_test_monotonic_now_ns(uint64_t real_now_ns) {
+extern "C" SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ns(uint64_t real_now_ns) {
     g_ns_clock_calls.fetch_add(1, std::memory_order_relaxed);
     return real_now_ns;
 }
 
-extern "C" void sluice_test_on_cq_push_mid(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_cq_push_mid(void) {
     bool expected = true;
     if (g_cq_mid_arm.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
         std::unique_lock<std::mutex> lk(g_cq_mid_mu);
@@ -230,7 +255,7 @@ extern "C" void sluice_test_on_cq_push_mid(void) {
     }
 }
 
-extern "C" void sluice_test_on_cq_before_push_stub(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_cq_before_push_stub(void) {
     bool expected = true;
     if (g_cq_stub_arm.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
         std::unique_lock<std::mutex> lk(g_cq_stub_mu);
@@ -240,18 +265,18 @@ extern "C" void sluice_test_on_cq_before_push_stub(void) {
     }
 }
 
-extern "C" void sluice_test_on_timer_before_target_fire(void* target) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_timer_before_target_fire(void* target) {
     void* filter = g_timer_fire_filter.load(std::memory_order_acquire);
     if (filter == nullptr || filter == target) {
         g_timer_fire_pause.hit_once();
     }
 }
 
-extern "C" void sluice_test_on_timer_cancel_sync_wait(void*) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_timer_cancel_sync_wait(void*) {
     g_timer_cancel_sync_wait_entered.store(true, std::memory_order_release);
 }
 
-extern "C" void sluice_test_on_timer_upsert(void* target, uint64_t deadline_abs_ms) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_timer_upsert(void* target, uint64_t deadline_abs_ms) {
     g_timer_upsert_calls.fetch_add(1, std::memory_order_relaxed);
     if (target != nullptr && target == g_timer_upsert_gate_target.load(std::memory_order_acquire)) {
         const uint64_t idx = g_timer_upsert_gate_calls.fetch_add(1, std::memory_order_relaxed);
@@ -267,30 +292,30 @@ extern "C" void sluice_test_on_timer_upsert(void* target, uint64_t deadline_abs_
     }
 }
 
-extern "C" void sluice_test_on_op_unlinked_before_cq_enqueue(uint64_t user_tag) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_op_unlinked_before_cq_enqueue(uint64_t user_tag) {
     uint64_t want = g_op_unlinked_tag.load(std::memory_order_acquire);
     if (want != 0u && want == user_tag) {
         g_op_unlinked_pause.hit_once();
     }
 }
 
-extern "C" void sluice_test_on_committer_before_post(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_before_post(void) {
     g_committer_before_post_pause.hit_once();
 }
 
-extern "C" void sluice_test_on_committer_wait_enter(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_wait_enter(void) {
     g_committer_wait_entered.store(true, std::memory_order_release);
 }
 
-extern "C" void sluice_test_on_group_destroy_wait_enter(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_group_destroy_wait_enter(void) {
     g_group_destroy_wait_entered.store(true, std::memory_order_release);
 }
 
-extern "C" bool sluice_test_should_fail_registry_grow(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT bool sluice_test_should_fail_registry_grow(void) {
     return g_fail_registry_grow.load(std::memory_order_acquire);
 }
 
-extern "C" void sluice_test_on_cancel_after_pin(void* op) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_cancel_after_pin(void* op) {
     void* want = g_cancel_after_pin_op.load(std::memory_order_acquire);
     if (want != nullptr && want == op) {
         g_cancel_after_pin_pause.hit_once();
@@ -350,6 +375,7 @@ slc_lane_t make_lane_ex(slc_engine_t eng, uint32_t cap_k, uint32_t fast_reserve_
 /* --------------------------------------------------------------------------
  * 10. M8: Standalone CQ fork poison (run FIRST before any Engine threads exist)
  * -------------------------------------------------------------------------- */
+#if !defined(_WIN32)
 void test_m8_standalone_cq_fork_poison() {
     slc_cq_t cq = nullptr;
     SLC_CHECK(slc_cq_create(nullptr, &cq) == SLC_OK);
@@ -392,7 +418,112 @@ void test_m8_standalone_cq_fork_poison() {
     SLC_CHECK(evs[0].user_tag == 41u && evs[1].user_tag == 42u);
     SLC_CHECK(slc_cq_close(cq) == SLC_OK);
     SLC_CHECK(slc_cq_destroy(cq) == SLC_OK);
+
+    /* R8-M1 + R6-M3: Explicit slc_committer_destroy() firing armed COMMITTER_DONE CQ wake_fn
+     * that forks, AND Step 1 dispatch_op_batch() with two user callbacks where the first forks.
+     * Run here while process is single-threaded (no Engine worker threads spawned yet? Wait:
+     * make_engine spawns 1 worker, so fork in wake_fn/cb is POSIX-safe only for immediate _exit). */
+    {
+        struct ForkWakeCtx {
+            pid_t child_pid = -1;
+            bool in_child = false;
+        } wctx;
+        auto fork_wake = [](void* raw) noexcept {
+            auto* c = static_cast<ForkWakeCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+        };
+        slc_engine_t eng = make_engine(1u);
+        slc_cq_options_t cq_opts{};
+        SLC_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+        cq_opts.wake_fn = fork_wake;
+        cq_opts.wake_ctx = &wctx;
+        slc_cq_t cq2 = nullptr;
+        SLC_CHECK(slc_cq_create(&cq_opts, &cq2) == SLC_OK);
+
+        auto sink = [](uint32_t, void*, void*) noexcept -> slc_err_t { return SLC_OK; };
+        slc_committer_t comm = nullptr;
+        SLC_CHECK(slc_committer_create(eng, 2u, 2u, sink, nullptr, nullptr, &comm) == SLC_OK);
+        slc_cq_node_t done_node{};
+        SLC_CHECK(slc_cq_node_init(&done_node, sizeof(done_node)) == SLC_OK);
+        SLC_CHECK(slc_committer_notify_on_done(comm, cq2, &done_node, nullptr, 8101u) == SLC_OK);
+
+        /* Explicit committer destroy fires COMMITTER_DONE -> fork_wake -> child must unwind
+         * immediately with SLC_ERR_FORK_POISONED without touching registry_mu_ or deleting comm! */
+        slc_err_t drc = slc_committer_destroy(comm);
+        if (wctx.in_child) {
+            _exit(drc == SLC_ERR_FORK_POISONED ? 0 : 21);
+        }
+        SLC_CHECK(drc == SLC_OK);
+        SLC_CHECK(wctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(wctx.child_pid, &st, 0) == wctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        slc_cq_event_t ev{};
+        uint32_t ev_fl = 0u;
+        SLC_CHECK(slc_cq_drain(cq2, &ev, 1u, &ev_fl) == 1u);
+        SLC_CHECK(ev.kind == SLC_CQ_EVENT_COMMITTER_DONE && ev.user_tag == 8101u);
+        SLC_CHECK(slc_cq_close(cq2) == SLC_OK);
+        SLC_CHECK(slc_cq_destroy(cq2) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
+
+    {
+        /* R6-M3: Two queued async callbacks in one batch; first forks -> child must unwind
+         * immediately with SLC_ERR_FORK_POISONED and MUST NOT invoke second callback! */
+        struct BatchForkCtx {
+            pid_t child_pid = -1;
+            bool in_child = false;
+            int cb2_calls = 0;
+        } bctx;
+        slc_engine_t eng = make_engine(1u);
+        slc_gate_t gate = make_gate_ex(eng, 100, 0);
+        slc_lease_token_t held = 0u;
+        SLC_CHECK(slc_gate_acquire_sync(gate, nullptr, 0u, SLC_LANE_FAST, 100, &held) == SLC_OK);
+
+        slc_op_storage_t st1{}, st2{};
+        slc_lease_token_t l1 = 0u, l2 = 0u;
+        slc_op_t op1 = nullptr, op2 = nullptr;
+        auto cb1 = [](void* raw, slc_err_t, slc_lease_token_t) noexcept {
+            auto* c = static_cast<BatchForkCtx*>(raw);
+            pid_t p = ::fork();
+            if (p == 0) {
+                c->in_child = true;
+            } else {
+                c->child_pid = p;
+            }
+        };
+        auto cb2 = [](void* raw, slc_err_t, slc_lease_token_t) noexcept {
+            auto* c = static_cast<BatchForkCtx*>(raw);
+            c->cb2_calls += 1;
+        };
+        SLC_CHECK(slc_gate_acquire_async(gate, nullptr, 0u, SLC_LANE_FAST, 50,
+                                         &st1, cb1, &bctx, &l1, &op1) == SLC_PENDING);
+        SLC_CHECK(slc_gate_acquire_async(gate, nullptr, 1u, SLC_LANE_FAST, 50,
+                                         &st2, cb2, &bctx, &l2, &op2) == SLC_PENDING);
+
+        slc_err_t crc = slc_engine_request_close(eng);
+        if (bctx.in_child) {
+            _exit((crc == SLC_ERR_FORK_POISONED && bctx.cb2_calls == 0) ? 0 : 22);
+        }
+        SLC_CHECK(crc == SLC_OK);
+        SLC_CHECK(bctx.cb2_calls == 1);
+        SLC_CHECK(bctx.child_pid > 0);
+        int st = 0;
+        SLC_CHECK(::waitpid(bctx.child_pid, &st, 0) == bctx.child_pid);
+        SLC_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        SLC_CHECK(slc_gate_release(gate, held) == SLC_OK);
+        SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
+        SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    }
 }
+#endif /* !defined(_WIN32) */
 
 /* --------------------------------------------------------------------------
  * 1. B1: Dual-item same-batch callback self-destroy deadlock prevention
@@ -2630,7 +2761,7 @@ void test_steady_state_zero_malloc() {
         SLC_CHECK(slc_gate_release(gate, ev.lease) == SLC_OK);
     }
 
-#if defined(SLUICE_TEST_COUNT_NEW)
+#if defined(SLUICE_TEST_COUNT_MALLOC)
     /* Positive control: verify cross-DSO malloc counter observes libsluice.so allocations */
     {
         const uint64_t ctrl_malloc_before = sluice_test_malloc_calls();
@@ -2818,6 +2949,38 @@ void test_steady_state_zero_malloc() {
  * 13b. slc_cq_t W1/W2/W3 deterministic zero-lost-wakeup + 1M-event TSan stress
  * -------------------------------------------------------------------------- */
 struct PipeWake {
+#if defined(_WIN32)
+    HANDLE ev = nullptr;
+    std::atomic<uint64_t> wake_calls{0};
+    std::atomic<uint64_t> write_errors{0};
+
+    PipeWake() {
+        ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        SLC_CHECK(ev != nullptr);
+    }
+    ~PipeWake() {
+        if (ev != nullptr) {
+            (void)::CloseHandle(ev);
+        }
+    }
+
+    static void wake_fn(void* raw) noexcept {
+        auto* self = static_cast<PipeWake*>(raw);
+        self->wake_calls.fetch_add(1, std::memory_order_relaxed);
+        if (::SetEvent(self->ev) == 0) {
+            self->write_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool wait_for_wake(int timeout_ms) {
+        const DWORD wait_ms = (timeout_ms > 0) ? static_cast<DWORD>(timeout_ms) : 1u;
+        return ::WaitForSingleObject(ev, wait_ms) == WAIT_OBJECT_0;
+    }
+
+    void drain_pending_bytes() {
+        SLC_CHECK(::ResetEvent(ev) != 0);
+    }
+#else
     int fds[2]{-1, -1};
     std::atomic<uint64_t> wake_calls{0};
     std::atomic<uint64_t> write_errors{0};
@@ -2921,6 +3084,7 @@ struct PipeWake {
             break;
         }
     }
+#endif
 };
 
 void test_cq_mpsc_wake_coalescing_and_w1_w3() {
@@ -3473,8 +3637,7 @@ void test_r2_block01_cross_engine_committer_group_destroy() {
 void test_r2_block02_timer_cb_vs_step2_gate_destroy_and_reentrant_close() {
     /* Path A: ACTIVE Gate expire callback releases last lease and checks wait_all -> WOULD_DEADLOCK,
      * then waits on user cv while external request_close() Step 2 artifact destructor attempts
-     * slc_gate_destroy(gate) -> WOULD_DEADLOCK and releases timer cb; main thread then destroys gate
-     * after timer cb entered (verifying firing_target_ was already cleared before user callback). */
+     * slc_gate_destroy(gate) -> WOULD_DEADLOCK and releases timer cb; main thread then destroys gate. */
     {
         slc_engine_t eng = make_engine(1u);
         slc_gate_t gate = make_gate_ex(eng, 100, 0, 0u, 0u, 0, SLC_DEADLINE_MODE_ACTIVE);
@@ -3537,7 +3700,6 @@ void test_r2_block02_timer_cb_vs_step2_gate_destroy_and_reentrant_close() {
         SLC_CHECK(slc_engine_request_close(eng) == SLC_OK);
         SLC_CHECK(ctx.gate_destroy_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
         SLC_CHECK(ctx.wait_rc.load(std::memory_order_acquire) == SLC_ERR_WOULD_DEADLOCK);
-        /* Destroy gate on main thread (proving firing_target_ was cleared before timer user cb) */
         SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
         SLC_CHECK(slc_committer_destroy(comm) == SLC_OK);
         SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
@@ -4309,15 +4471,16 @@ void test_r4_n2_group_zero_ticket_seal_soft_timeout() {
     SLC_CHECK(slc_gate_release(gate, held) == SLC_OK);
     SLC_CHECK(slc_group_destroy(grp) == SLC_OK);
     SLC_CHECK(slc_gate_destroy(gate) == SLC_OK);
-    /* Confirm zero stray tail events remain in CQ after all producers exited (N2) */
+    /* Join Engine (including TimerHeap thread) BEFORE final empty CQ drain (N2) */
+    SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
     {
         slc_cq_event_t extra{};
-        uint32_t extra_fl = 0u;
+        uint32_t extra_fl = 0xFFFFFFFFu;
         SLC_CHECK(slc_cq_drain(cq, &extra, 1u, &extra_fl) == 0u);
+        SLC_CHECK(extra_fl == 0u);
     }
     SLC_CHECK(slc_cq_close(cq) == SLC_OK);
     SLC_CHECK(slc_cq_destroy(cq) == SLC_OK);
-    SLC_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
 }
 
 void test_r4_n3_registry_oom_returns_no_mem() {
@@ -5470,8 +5633,8 @@ void test_r7_blocks_and_majors() {
             std::atomic<bool> w1_entered{false};
             std::atomic<bool> w1_done{false};
             std::atomic<slc_err_t> w1_rc{SLC_ERR_INTERNAL};
-            std::atomic<slc_err_t> w2_gate_rc{SLC_OK};
-            std::atomic<slc_err_t> w2_lane_rc{SLC_OK};
+            std::atomic<slc_err_t> w2_gate_rc{SLC_ERR_INTERNAL};
+            std::atomic<slc_err_t> w2_lane_rc{SLC_ERR_INTERNAL};
             std::atomic<bool> w2_done{false};
         } bctx{gate, lane, comm};
 
@@ -5544,6 +5707,8 @@ void test_r7_blocks_and_majors() {
             release_lane.store(true, std::memory_order_release);
             lane_holder.join();
             SLC_CHECK(slc_group_wait_sync(grp, nullptr, nullptr) == SLC_OK);
+            SLC_CHECK(bctx.w2_gate_rc.load(std::memory_order_acquire) == SLC_OK);
+            SLC_CHECK(bctx.w2_lane_rc.load(std::memory_order_acquire) == SLC_OK);
             SLC_CHECK(slc_committer_submit(comm, 0u, nullptr) == SLC_OK);
             SLC_CHECK(slc_committer_submit(comm, 1u, nullptr) == SLC_OK);
             SLC_CHECK(slc_committer_wait_all(comm, nullptr, nullptr) == SLC_OK);
@@ -5735,7 +5900,9 @@ void test_r7_blocks_and_majors() {
 } // namespace
 
 int main() {
+#if !defined(_WIN32)
     test_m8_standalone_cq_fork_poison();
+#endif
     test_b1_dual_item_batch_self_destroy();
     test_rb1_dual_dispatcher_cq_causal_order();
     test_rb3_b8_committer_shutdown_destroy_artifact();

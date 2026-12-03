@@ -67,8 +67,8 @@ private:
     mutable Mutex  mu_;
     CondVar        wake_cv_;
     CondVar        cancel_cv_;
-    PlatformThread thread_;
-    pthread_t      timer_tid_{};
+    PlatformThread   thread_;
+    PlatformThreadId timer_tid_{};
     bool           has_timer_tid_ = false;
     bool           started_ = false;
     bool           closing_ = false;

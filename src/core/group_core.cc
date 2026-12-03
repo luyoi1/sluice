@@ -7,19 +7,15 @@
 #include "core/timer_heap.h"
 #include "core/worker_slot.h"
 
+#include "core/test_hooks.h"
+
 #include <algorithm>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_pass1_step(void);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_cancel_watermark_published(
-    void* grp, uint64_t watermark);
-extern "C" SLUICE_WEAK_HOOK void sluice_test_on_group_destroy_wait_enter(void);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_pass1_step, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_watermark_published, (void* grp, uint64_t watermark))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_destroy_wait_enter, (void))
 #endif
 
 namespace sluice {
@@ -104,8 +100,11 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
         }
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (updated && sluice_test_on_group_cancel_watermark_published != nullptr) {
-        sluice_test_on_group_cancel_watermark_published(this, new_ord);
+    if (updated) {
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_watermark_published);
+            fn != nullptr) {
+            fn(this, new_ord);
+        }
     }
 #else
     (void)updated;
@@ -275,8 +274,11 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
                         cur, reason, batch_head, batch_tail);
             }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (cur->grp_drain_check && sluice_test_on_group_cancel_pass1_step != nullptr) {
-                sluice_test_on_group_cancel_pass1_step();
+            if (cur->grp_drain_check) {
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_pass1_step);
+                    fn != nullptr) {
+                    fn();
+                }
             }
 #endif
         }
@@ -373,7 +375,9 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
         }
         if (fire_node != nullptr) {
             fire_node->aux_ptr = nullptr;
-            fire_cq->enqueue_link(&fire_node->link);
+            if (!fire_cq->enqueue_link(&fire_node->link)) {
+                return SLC_ERR_FORK_POISONED;
+            }
         }
         return post_rc;
     }
@@ -402,7 +406,9 @@ slc_err_t GroupCore::seal() noexcept {
     }
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -416,7 +422,7 @@ bool GroupCore::try_begin_task(uint32_t ordinal) noexcept {
     return true;
 }
 
-void GroupCore::finish_task() noexcept {
+bool GroupCore::finish_task() noexcept {
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
     {
@@ -435,8 +441,11 @@ void GroupCore::finish_task() noexcept {
     }
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return false;
+        }
     }
+    return true;
 }
 
 slc_err_t GroupCore::notify_on_drained(CompletionQueueCore* cq, slc_cq_node_t* raw_node,
@@ -482,7 +491,9 @@ slc_err_t GroupCore::notify_on_drained(CompletionQueueCore* cq, slc_cq_node_t* r
     mu_.unlock();
 
     if (fire_now) {
-        cq->enqueue_link(&n->link);
+        if (!cq->enqueue_link(&n->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -498,7 +509,7 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
     {
-        LockGuard lk(mu_);
+        UniqueLock lk(mu_);
         if (state_ == State::Drained) {
             return SLC_OK;
         }
@@ -540,6 +551,10 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
                             TlsCallbackScope cb_scope;
                             poll_rc = poll_or_null(poll_ctx);
                         }
+                        if (engine_->is_fork_poisoned()) {
+                            lk.release();
+                            return SLC_ERR_FORK_POISONED;
+                        }
                         mu_.lock();
                         if (poll_rc < 0) {
                             OpState* batch_head = nullptr;
@@ -548,7 +563,10 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
                             cancel_matching_ops_locked(0u, poll_rc, batch_head, batch_tail);
                             if (batch_head != nullptr) {
                                 mu_.unlock();
-                                dispatch_op_batch(batch_head, batch_tail);
+                                if (!dispatch_op_batch(batch_head, batch_tail)) {
+                                    lk.release();
+                                    return SLC_ERR_FORK_POISONED;
+                                }
                                 mu_.lock();
                             }
                         }
@@ -562,7 +580,9 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
 
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -583,7 +603,9 @@ slc_err_t GroupCore::request_cancel(uint32_t from_ordinal, slc_err_t reason) noe
         drained_cv_.notify_all();
     }
     if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -615,7 +637,9 @@ slc_err_t GroupCore::report_error(uint32_t failing_ordinal, slc_err_t err) noexc
         }
     }
     if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
     return SLC_OK;
 }
@@ -673,7 +697,9 @@ slc_err_t GroupCore::destroy() noexcept {
         }
     }
     if (batch_head != nullptr) {
-        dispatch_op_batch(batch_head, batch_tail);
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
 
     CqNode* fire_node = nullptr;
@@ -682,8 +708,9 @@ slc_err_t GroupCore::destroy() noexcept {
         LockGuard lk(mu_);
         while (undelivered_group_ops_ > 0u) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_on_group_destroy_wait_enter != nullptr) {
-                sluice_test_on_group_destroy_wait_enter();
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_destroy_wait_enter);
+                fn != nullptr) {
+                fn();
             }
 #endif
             drained_cv_.wait(mu_);
@@ -692,7 +719,9 @@ slc_err_t GroupCore::destroy() noexcept {
     }
     if (fire_node != nullptr) {
         fire_node->aux_ptr = nullptr;
-        fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
     }
 
     engine_->unregister_group(this);

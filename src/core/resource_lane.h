@@ -118,7 +118,7 @@ private:
     mutable Mutex mu_;
     bool          closing_ = false;
     bool          destroying_ = false;
-    pthread_t     destroyer_tid_{};
+    PlatformThreadId destroyer_tid_{};
     bool          group_drain_pending_ = false;
     uint32_t      active_permits_ = 0;
     uint32_t      active_slow_permits_ = 0;

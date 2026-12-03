@@ -548,13 +548,10 @@ SLC_API slc_err_t slc_lane_destroy(slc_lane_t lane) {
     return as_lane(lane)->destroy();
 }
 
+#include "core/test_hooks.h"
+
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_CAPI_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_CAPI_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_CAPI_WEAK_HOOK void sluice_test_on_cancel_after_pin(void* op);
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_cancel_after_pin, (void* op))
 #endif
 
 /* --- Week 2 Universal Single-Op Cancellation --- */
@@ -577,8 +574,8 @@ SLC_API bool slc_op_cancel(slc_op_t op) {
     }
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (sluice_test_on_cancel_after_pin != nullptr) {
-        sluice_test_on_cancel_after_pin(op);
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_after_pin); fn != nullptr) {
+        fn(op);
     }
 #endif
 

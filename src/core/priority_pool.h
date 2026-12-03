@@ -2,6 +2,7 @@
 #define SLUICE_CORE_PRIORITY_POOL_H
 
 #include "core/platform_thread.h"
+#include "core/test_hooks.h"
 #include "core/timer_heap.h"
 #include "core/worker_slot.h"
 
@@ -13,12 +14,7 @@
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-#if defined(__APPLE__)
-#define SLUICE_PP_WEAK_HOOK __attribute__((weak_import))
-#else
-#define SLUICE_PP_WEAK_HOOK __attribute__((weak))
-#endif
-extern "C" SLUICE_PP_WEAK_HOOK bool sluice_test_should_fail_registry_grow(void);
+SLUICE_DECLARE_TEST_HOOK(bool, sluice_test_should_fail_registry_grow, (void))
 #endif
 
 namespace sluice {
@@ -98,8 +94,8 @@ struct RawPtrList {
     bool add(T* ptr) noexcept {
         if (count == cap) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (sluice_test_should_fail_registry_grow != nullptr &&
-                sluice_test_should_fail_registry_grow()) {
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_should_fail_registry_grow);
+                fn != nullptr && fn()) {
                 return false;
             }
 #endif
@@ -287,7 +283,7 @@ private:
                   "EngineCore stats atomics must be lock-free");
 
     struct BroadcastOwner {
-        pthread_t       tid{};
+        PlatformThreadId tid{};
         BroadcastOwner* next = nullptr;
     };
 

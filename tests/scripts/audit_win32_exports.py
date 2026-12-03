@@ -35,11 +35,22 @@ _RE_OBJDUMP_NUM_IN = re.compile(r"^\s*Number in:\s*$")
 _RE_OBJDUMP_EAT_COUNT = re.compile(r"^\s*Export Address Table\s+([0-9A-Fa-f]+)\s*$")
 _RE_OBJDUMP_NAME_COUNT = re.compile(r"^\s*\[Name Pointer/Ordinal\] Table\s+([0-9A-Fa-f]+)\s*$")
 _RE_OBJDUMP_EAT_HEADER = re.compile(r"^\s*Export Address Table\s+--\s+Ordinal Base\s+\d+\s*$")
+_RE_OBJDUMP_EAT_COL_HEADER = re.compile(
+    r"^\s*Ordinal\s+(?:Address|RVA)\s+Type\s*$", re.IGNORECASE
+)
 _RE_OBJDUMP_EAT_ROW = re.compile(
     r"^\s*\[\s*(\d+)\]\s+\+base\[\s*(\d+)\]\s+([0-9A-Fa-f]+)\s+(?:Export RVA|Forwarder RVA\b.*|--\s*\(unused\))\s*$"
 )
-_RE_OBJDUMP_NAME_HEADER = re.compile(r"^\s*\[Ordinal/Name Pointer\] Table\s*$")
-_RE_OBJDUMP_NAME_ROW = re.compile(r"^\s*\[\s*(\d+)\]\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_RE_OBJDUMP_OTHER_BRACKET_HEADER = re.compile(r"^\s*\[[A-Za-z][^\]]*\]\s+Table\b.*$")
+_RE_OBJDUMP_NAME_HEADER = re.compile(
+    r"^\s*\[Ordinal/Name Pointer\] Table(?:\s+--\s+\S.*)?\s*$"
+)
+_RE_OBJDUMP_NAME_COL_HEADER = re.compile(
+    r"^\s*Ordinal\s+(?:Hint\s+)?Name(?:\s+Pointer)?\s*$", re.IGNORECASE
+)
+_RE_OBJDUMP_NAME_ROW = re.compile(
+    r"^\s*\[\s*(?P<ord>\d+)\](?:\s+\+base\[\s*\d+\](?:\s+[0-9A-Fa-f]+)?)?\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*$"
+)
 
 
 def load_whitelist(path: pathlib.Path) -> List[str]:
@@ -164,7 +175,9 @@ def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List
     num_names: Optional[int] = None
     saw_number_in = False
     saw_eat_header = False
+    saw_eat_col_header = False
     saw_name_header = False
+    saw_name_col_header = False
 
     state = "scan"  # scan | number_in | eat | names
     eat_seen_indices = set()
@@ -180,10 +193,12 @@ def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List
             continue
         if _RE_OBJDUMP_EAT_HEADER.match(line):
             saw_eat_header = True
+            saw_eat_col_header = False
             state = "eat"
             continue
         if _RE_OBJDUMP_NAME_HEADER.match(line):
             saw_name_header = True
+            saw_name_col_header = False
             state = "names"
             continue
 
@@ -203,7 +218,15 @@ def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List
             continue
 
         if state == "eat":
+            # Keep state == "eat" across blank lines until the next explicit section header
+            # (e.g. `[Ordinal/Name Pointer] Table` or another `[...] Table` header) so stray
+            # EAT rows separated by blank lines cannot slip past the audit.
             if not line.strip():
+                continue
+            if not eat_seen_indices and not saw_eat_col_header and _RE_OBJDUMP_EAT_COL_HEADER.match(line):
+                saw_eat_col_header = True
+                continue
+            if _RE_OBJDUMP_OTHER_BRACKET_HEADER.match(line):
                 state = "scan"
                 continue
             m_row = _RE_OBJDUMP_EAT_ROW.match(line)
@@ -222,11 +245,14 @@ def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List
             if not line.strip():
                 state = "scan"
                 continue
+            if not named_ordinals and not saw_name_col_header and _RE_OBJDUMP_NAME_COL_HEADER.match(line):
+                saw_name_col_header = True
+                continue
             m_row = _RE_OBJDUMP_NAME_ROW.match(line)
             if not m_row:
                 raise AuditError(f"line {lineno}: unrecognized objdump name row: {line.strip()}")
-            ord_idx = int(m_row.group(1))
-            sym_name = m_row.group(2)
+            ord_idx = int(m_row.group("ord"))
+            sym_name = m_row.group("name")
             if ord_idx in named_ordinals:
                 raise AuditError(f"line {lineno}: duplicate objdump ordinal index {ord_idx}")
             named_ordinals.add(ord_idx)
@@ -253,6 +279,16 @@ def audit_mingw_objdump_text(text: str, whitelist: List[str]) -> Tuple[int, List
         raise AuditError(
             f"objdump header count mismatch: eat={num_functions}, names={num_names}, "
             f"expected={expected_count}"
+        )
+    bad_eat_indices = sorted(idx for idx in eat_seen_indices if idx < 0 or idx >= num_functions)
+    if bad_eat_indices:
+        raise AuditError(
+            f"objdump EAT index out of bounds [0, {num_functions}): {bad_eat_indices}"
+        )
+    bad_name_indices = sorted(idx for idx in named_ordinals if idx < 0 or idx >= num_functions)
+    if bad_name_indices:
+        raise AuditError(
+            f"objdump Name table ordinal index out of bounds [0, {num_functions}): {bad_name_indices}"
         )
     if len(eat_nonzero_indices) != expected_count:
         raise AuditError(
@@ -416,9 +452,16 @@ def run_self_test(whitelist_path: pathlib.Path) -> int:
         num_functions: Optional[int] = None,
         num_names: Optional[int] = None,
         extra_eat_rows: Optional[List[str]] = None,
+        eat_col_header: Optional[str] = None,
+        name_header: str = "[Ordinal/Name Pointer] Table",
+        name_col_header: Optional[str] = None,
+        name_row_with_base: bool = False,
+        indices: Optional[List[int]] = None,
+        extra_name_rows: Optional[List[str]] = None,
     ) -> str:
         nf = len(names) if num_functions is None else num_functions
         nn = len(names) if num_names is None else num_names
+        row_indices = list(range(len(names))) if indices is None else indices
         lines = [
             "build-mingw/libsluice.dll:     file format pei-x86-64",
             "",
@@ -433,13 +476,22 @@ def run_self_test(whitelist_path: pathlib.Path) -> int:
             "",
             "Export Address Table -- Ordinal Base 1",
         ]
-        for idx in range(len(names)):
+        if eat_col_header is not None:
+            lines.append(eat_col_header)
+        for idx in row_indices:
             lines.append(f"\t[{idx:4d}] +base[{idx + 1:4d}] {0x1000 + idx * 16:04x} Export RVA")
         if extra_eat_rows:
             lines.extend(extra_eat_rows)
-        lines.extend(["", "[Ordinal/Name Pointer] Table"])
-        for idx, sym in enumerate(names):
-            lines.append(f"\t[{idx:4d}] {sym}")
+        lines.extend(["", name_header])
+        if name_col_header is not None:
+            lines.append(name_col_header)
+        for hint_idx, (idx, sym) in enumerate(zip(row_indices, names)):
+            if name_row_with_base:
+                lines.append(f"\t[{idx:4d}] +base[{idx + 1:4d}]  {hint_idx:04x}  {sym}")
+            else:
+                lines.append(f"\t[{idx:4d}] {sym}")
+        if extra_name_rows:
+            lines.extend(extra_name_rows)
         lines.append("")
         return "\n".join(lines)
 
@@ -479,7 +531,81 @@ def run_self_test(whitelist_path: pathlib.Path) -> int:
     except AuditError:
         pass
 
-    print(f"[PASS] audit_win32_exports self-test (10/10 cases, whitelist={len(whitelist)} symbols)")
+    # Case 11: valid GNU objdump -p with EAT column header, suffixed name header, and +base/hint rows must pass.
+    col_header_objdump = _build_synthetic_objdump(
+        whitelist,
+        eat_col_header="\tOrdinal  Address  Type",
+        name_header="[Ordinal/Name Pointer] Table -- Ordinal Base 1",
+        name_row_with_base=True,
+    )
+    col_count, _ = audit_mingw_objdump_text(col_header_objdump, whitelist)
+    if col_count != len(whitelist):
+        print(f"[FAIL] self-test case 11: expected {len(whitelist)}, got {col_count}", file=sys.stderr)
+        return 1
+
+    # Case 12: out-of-bounds 0-based index (last pair 63 -> 64 when num_functions == 64) must fail.
+    oob_indices = list(range(len(whitelist)))
+    oob_indices[-1] = len(whitelist)
+    oob_objdump = _build_synthetic_objdump(
+        whitelist,
+        num_functions=len(whitelist),
+        num_names=len(whitelist),
+        eat_col_header="\tOrdinal  Address  Type",
+        name_header="[Ordinal/Name Pointer] Table -- Ordinal Base 1",
+        name_row_with_base=True,
+        indices=oob_indices,
+    )
+    try:
+        audit_mingw_objdump_text(oob_objdump, whitelist)
+        print("[FAIL] self-test case 12: out-of-bounds EAT/Name index (>= num_functions) was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 13: stray EAT row after a blank line before [Ordinal/Name Pointer] Table must fail.
+    stray_after_blank_objdump = _build_synthetic_objdump(
+        whitelist,
+        num_functions=len(whitelist),
+        num_names=len(whitelist),
+        extra_eat_rows=["", f"\t[{extra_idx:4d}] +base[{extra_idx + 1:4d}] 9000 Export RVA"],
+    )
+    try:
+        audit_mingw_objdump_text(stray_after_blank_objdump, whitelist)
+        print("[FAIL] self-test case 13: stray EAT row after blank line was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    # Case 14: malformed +base/hint name row or misplaced EAT column header must fail.
+    bad_name_objdump = _build_synthetic_objdump(
+        whitelist[:-1],
+        num_functions=len(whitelist),
+        num_names=len(whitelist),
+        eat_col_header="\tOrdinal  Address  Type",
+        name_header="[Ordinal/Name Pointer] Table -- Ordinal Base 1",
+        name_row_with_base=True,
+        extra_name_rows=[f"\t[{len(whitelist) - 1:4d}] +base[{len(whitelist):4d}]  003f  {whitelist[-1]} garbage"],
+    )
+    try:
+        audit_mingw_objdump_text(bad_name_objdump, whitelist)
+        print("[FAIL] self-test case 14a: malformed +base/hint name row was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    misplaced_col_objdump = _build_synthetic_objdump(
+        whitelist,
+        eat_col_header="\tOrdinal  Address  Type",
+        extra_eat_rows=["\tOrdinal  Address  Type"],
+    )
+    try:
+        audit_mingw_objdump_text(misplaced_col_objdump, whitelist)
+        print("[FAIL] self-test case 14b: misplaced EAT column header after data row was not rejected", file=sys.stderr)
+        return 1
+    except AuditError:
+        pass
+
+    print(f"[PASS] audit_win32_exports self-test (14/14 cases, whitelist={len(whitelist)} symbols)")
     return 0
 
 

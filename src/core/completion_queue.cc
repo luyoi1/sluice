@@ -113,11 +113,12 @@ bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
         fn();
     }
 #endif
-    prev->next.store(n, std::memory_order_release); /* P2 */
+    prev->next.store(n, (wake_fn_ != nullptr)
+                            ? std::memory_order_seq_cst
+                            : std::memory_order_release); /* P2 */
 
     if (wake_fn_ != nullptr) {
-        std::atomic_thread_fence(std::memory_order_seq_cst); /* F_P */
-        if (!wp_.exchange(true, std::memory_order_acq_rel)) { /* P3 */
+        if (!wp_.exchange(true, std::memory_order_seq_cst)) { /* P3 */
             {
                 TlsCallbackScope cb_scope;
                 wake_fn_(wake_ctx_);
@@ -296,9 +297,8 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
             }
         }
         if (wake_fn_ != nullptr) {
-            wp_.store(false, std::memory_order_release); /* C_Y */
-            std::atomic_thread_fence(std::memory_order_seq_cst); /* F_C */
-            if (tail_->next.load(std::memory_order_acquire) != nullptr) { /* C_X */
+            wp_.store(false, std::memory_order_seq_cst); /* C_Y */
+            if (tail_->next.load(std::memory_order_seq_cst) != nullptr) { /* C_X */
                 continue;
             }
         } else if (tail_->next.load(std::memory_order_acquire) != nullptr) {

@@ -35,6 +35,7 @@ set(SLUICE_CORE_SOURCES
     src/capi/sluice_c_api.cc
 )
 
+set(_sluice_c99_use_cxx_linker OFF)
 if(SLUICE_BUILD_SHARED)
     add_library(sluice SHARED ${SLUICE_CORE_SOURCES})
     target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1 SLUICE_BUILDING_DLL=1)
@@ -47,8 +48,24 @@ if(SLUICE_BUILD_SHARED)
             "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
             "-Wl,-z,nodelete"
         )
-        if(NOT (CMAKE_CXX_FLAGS MATCHES "fsanitize=thread" OR CMAKE_C_FLAGS MATCHES "fsanitize=thread"))
+        # Sanitizer runtimes (e.g. Clang ASan/UBSan/TSan static runtimes) are linked into
+        # the final executable rather than shared libraries unless -shared-libasan is used,
+        # so skip -Wl,--no-undefined when any -fsanitize= instrumentation is active.
+        set(_sluice_san_flags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
+        if(CMAKE_BUILD_TYPE)
+            string(TOUPPER "${CMAKE_BUILD_TYPE}" _sluice_bt_upper)
+            string(APPEND _sluice_san_flags
+                " ${CMAKE_C_FLAGS_${_sluice_bt_upper}} ${CMAKE_CXX_FLAGS_${_sluice_bt_upper}} ${CMAKE_SHARED_LINKER_FLAGS_${_sluice_bt_upper}}")
+        endif()
+        if(NOT _sluice_san_flags MATCHES "(^|[ \t;])-fsanitize=")
             target_link_options(sluice PRIVATE "-Wl,--no-undefined")
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+               _sluice_san_flags MATCHES "(^|[ \t;])-fsanitize=[^ \t;]*(undefined|function)")
+            # libsluice.so is C++, so Clang UBSan emits C++ handler calls (e.g.
+            # __ubsan_handle_function_type_mismatch_v1_abort) defined in
+            # libclang_rt.{asan,ubsan_standalone}_cxx.a, which only clang++ links.
+            # Pure-C99 targets still compile strictly as -std=c99 -Werror.
+            set(_sluice_c99_use_cxx_linker ON)
         endif()
         set_target_properties(sluice PROPERTIES
             LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
@@ -218,6 +235,9 @@ if(SLUICE_BUILD_TESTS)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
+    if(_sluice_c99_use_cxx_linker)
+        set_target_properties(test_c_abi_compat PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
     target_compile_options(test_c_abi_compat PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_c_abi_compat COMMAND test_c_abi_compat)
 
@@ -314,6 +334,9 @@ if(SLUICE_BUILD_TESTS)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
+    if(_sluice_c99_use_cxx_linker)
+        set_target_properties(test_v03_c99_cq PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
     target_compile_options(test_v03_c99_cq PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_v03_c99_cq COMMAND test_v03_c99_cq)
 
@@ -426,6 +449,9 @@ if(SLUICE_BUILD_EXAMPLES)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
+    if(_sluice_c99_use_cxx_linker)
+        set_target_properties(example_c99_gate_lane_committer PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
     target_compile_options(example_c99_gate_lane_committer PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME example_c99_gate_lane_committer COMMAND example_c99_gate_lane_committer)
 

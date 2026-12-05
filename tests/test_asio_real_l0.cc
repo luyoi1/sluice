@@ -229,8 +229,9 @@ int main() {
     SLC_CHECK(sluice::OrderedCommitter::create(
         eng, kPages, 4u, sink, destroy_art, &committed, committer) == SLC_OK);
 
+    /* Asio cancel_after requires a serialized executor (strand) per timed op. */
     auto f1 = asio::co_spawn(
-        p1_ex,
+        asio::make_strand(p1_ex),
         run_doc_pipeline(eng, adm_gate, page_gate, parser_lane, committer),
         asio::use_future);
     f1.get();
@@ -243,8 +244,9 @@ int main() {
         SLC_CHECK(committed[i] == i);
     }
 
+    /* Asio cancel_after requires a serialized executor (strand) per timed op. */
     auto f2 = asio::co_spawn(
-        p1_ex,
+        asio::make_strand(p1_ex),
         test_real_l0_cancel_after_coro(eng, page_gate, parser_lane),
         asio::use_future);
     f2.get();

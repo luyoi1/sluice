@@ -79,7 +79,7 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 retire_op_to_done(c);
                 c->cq_link.kind = is_lane ? SLC_CQ_EVENT_LANE : SLC_CQ_EVENT_GATE;
                 if (is_lane) {
-                    c->lane_leaf_rc = static_cast<int32_t>(SLC_OK);
+                    c->payload.lane.lane_leaf_rc = static_cast<int32_t>(SLC_OK);
                 }
 
                 if (is_lane) {
@@ -127,7 +127,7 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 c->sync_permit_handoff || ((c->op_flags & OpState::kFlagSyncWaiter) != 0u);
 
             if (kind == OpOwnerKind::ResourceLane && !c->sync_permit_handoff) {
-                c->lane_leaf_rc = static_cast<int32_t>(SLC_OK);
+                c->payload.lane.lane_leaf_rc = static_cast<int32_t>(SLC_OK);
             }
 
             retire_op_to_done(c);
@@ -160,17 +160,17 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             c->prev = nullptr;
 
             if (c->owner_kind == OpOwnerKind::ByteGate) {
-                const slc_gate_complete_fn_t cb = c->gate_cb;
+                const slc_gate_complete_fn_t cb = c->payload.gate.gate_cb;
                 void* const ctx = c->cb_ctx;
                 const slc_err_t ec = static_cast<slc_err_t>(c->result_code);
-                const slc_lease_token_t tok = c->lease_token;
+                const slc_lease_token_t tok = c->payload.gate.lease_token;
                 /* NEVER access `c` after waking sync waiter! */
                 cb(ctx, ec, tok);
             } else if (c->owner_kind == OpOwnerKind::ResourceLane) {
                 const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
-                const uint32_t permit_id = c->permit_id;
-                void* const permit_ctx = c->permit_ctx;
-                const slc_lane_done_fn_t done_cb = c->lane_done_cb;
+                const uint32_t permit_id = c->payload.lane.permit_id;
+                void* const permit_ctx = c->payload.lane.permit_ctx;
+                const slc_lane_done_fn_t done_cb = c->payload.lane.lane_done_cb;
                 void* const done_ctx = c->cb_ctx;
                 /* NEVER access `c` after waking sync waiter! */
                 if (op_ec == SLC_OK) {
@@ -193,10 +193,10 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             GroupCore* const g = unlink_group_op(c);
             auto* const lane = static_cast<ResourceLaneCore*>(c->owner);
             const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
-            const uint32_t permit_id = c->permit_id;
-            void* const permit_ctx = c->permit_ctx;
-            const slc_lane_leaf_fn_t leaf_fn = c->lane_leaf_fn;
-            void* const leaf_ctx = c->lane_leaf_ctx;
+            const uint32_t permit_id = c->payload.lane.permit_id;
+            void* const permit_ctx = c->payload.lane.permit_ctx;
+            const slc_lane_leaf_fn_t leaf_fn = c->payload.lane.lane_leaf_fn;
+            void* const leaf_ctx = c->payload.lane.lane_leaf_ctx;
             const bool has_cq = (c->op_flags & OpState::kFlagHasCq) != 0u;
             const bool track_lat = (c->op_flags & OpState::kFlagTrackLatency) != 0u;
             CompletionQueueCore* const cq = c->cq;
@@ -225,7 +225,7 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
 
             if (has_cq) {
                 c->cq_link.kind = SLC_CQ_EVENT_LANE;
-                c->lane_leaf_rc = static_cast<int32_t>(leaf_rc);
+                c->payload.lane.lane_leaf_rc = static_cast<int32_t>(leaf_rc);
                 if (!cq->enqueue_link(&c->cq_link)) {
                     return false;
                 }
@@ -234,7 +234,7 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                     g->on_op_delivered(pbn_head, pbn_tail);
                 }
             } else {
-                c->lane_leaf_rc = static_cast<int32_t>(leaf_rc);
+                c->payload.lane.lane_leaf_rc = static_cast<int32_t>(leaf_rc);
                 if (g != nullptr) {
                     g->on_op_delivered(pbn_head, pbn_tail);
                 }
@@ -257,10 +257,10 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             c->prev = nullptr;
 
             if (c->owner_kind == OpOwnerKind::ByteGate) {
-                const slc_gate_complete_fn_t cb = c->gate_cb;
+                const slc_gate_complete_fn_t cb = c->payload.gate.gate_cb;
                 void* const ctx = c->cb_ctx;
                 const slc_err_t ec = static_cast<slc_err_t>(c->result_code);
-                const slc_lease_token_t tok = c->lease_token;
+                const slc_lease_token_t tok = c->payload.gate.lease_token;
                 /* L0 storage contract: NEVER access `c` after invoking cb! */
                 cb(ctx, ec, tok);
                 if (fork_guard_generation() != saved_fork_gen) {
@@ -268,8 +268,8 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 }
             } else if (c->owner_kind == OpOwnerKind::ResourceLane) {
                 const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
-                const slc_err_t leaf_rc = static_cast<slc_err_t>(c->lane_leaf_rc);
-                const slc_lane_done_fn_t done_cb = c->lane_done_cb;
+                const slc_err_t leaf_rc = static_cast<slc_err_t>(c->payload.lane.lane_leaf_rc);
+                const slc_lane_done_fn_t done_cb = c->payload.lane.lane_done_cb;
                 void* const done_ctx = c->cb_ctx;
                 /* L0 storage contract: NEVER access `c` after invoking callback! */
                 done_cb(done_ctx, op_ec, leaf_rc);

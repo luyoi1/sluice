@@ -156,10 +156,10 @@ void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out
         auto* op = reinterpret_cast<OpState*>(pop);
         out_ev.op_ec = static_cast<slc_err_t>(op->result_code);
         out_ev.leaf_rc = (kind == SLC_CQ_EVENT_LANE)
-            ? static_cast<slc_err_t>(op->lane_leaf_rc)
+            ? static_cast<slc_err_t>(op->payload.lane.lane_leaf_rc)
             : SLC_OK;
         out_ev.reserved = 0u;
-        out_ev.lease = (kind == SLC_CQ_EVENT_GATE) ? op->lease_token : 0u;
+        out_ev.lease = (kind == SLC_CQ_EVENT_GATE) ? op->payload.gate.lease_token : 0u;
         out_ev.user_ctx = op->cb_ctx;
         out_ev.user_tag = op->cq_user_tag;
         /* Zero writes to OpState */

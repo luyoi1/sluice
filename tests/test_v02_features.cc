@@ -127,26 +127,26 @@ int verify_rb_node(const OpState* node, const OpState* expected_parent, size_t& 
         return 1; /* Null leaf is black */
     }
     ++visited;
-    SLC_CHECK(node->lane_rb_parent == expected_parent);
-    if (node->lane_rb_color == IntrusiveOpRbTree::kRed) {
-        SLC_CHECK(!IntrusiveOpRbTree::is_red(node->lane_rb_left));
-        SLC_CHECK(!IntrusiveOpRbTree::is_red(node->lane_rb_right));
+    SLC_CHECK(node->payload.lane.lane_rb_parent == expected_parent);
+    if (IntrusiveOpRbTree::is_red(node)) {
+        SLC_CHECK(!IntrusiveOpRbTree::is_red(node->payload.lane.lane_rb_left));
+        SLC_CHECK(!IntrusiveOpRbTree::is_red(node->payload.lane.lane_rb_right));
     }
-    if (node->lane_rb_left != nullptr) {
-        SLC_CHECK(IntrusiveOpRbTree::less(node->lane_rb_left, node));
+    if (node->payload.lane.lane_rb_left != nullptr) {
+        SLC_CHECK(IntrusiveOpRbTree::less(node->payload.lane.lane_rb_left, node));
     }
-    if (node->lane_rb_right != nullptr) {
-        SLC_CHECK(IntrusiveOpRbTree::less(node, node->lane_rb_right));
+    if (node->payload.lane.lane_rb_right != nullptr) {
+        SLC_CHECK(IntrusiveOpRbTree::less(node, node->payload.lane.lane_rb_right));
     }
-    const int lh = verify_rb_node(node->lane_rb_left, node, visited, ref_it, ref_end);
+    const int lh = verify_rb_node(node->payload.lane.lane_rb_left, node, visited, ref_it, ref_end);
     /* Full in-order element-by-element comparison against independent std::set oracle */
     SLC_CHECK(ref_it != ref_end);
-    SLC_CHECK(node->lane_prio_key == ref_it->first);
-    SLC_CHECK(node->lane_enq_seq == ref_it->second);
+    SLC_CHECK(node->payload.lane.lane_prio_key == ref_it->first);
+    SLC_CHECK(node->payload.lane.lane_enq_seq == ref_it->second);
     ++ref_it;
-    const int rh = verify_rb_node(node->lane_rb_right, node, visited, ref_it, ref_end);
+    const int rh = verify_rb_node(node->payload.lane.lane_rb_right, node, visited, ref_it, ref_end);
     SLC_CHECK(lh == rh);
-    return lh + (node->lane_rb_color == IntrusiveOpRbTree::kBlack ? 1 : 0);
+    return lh + (IntrusiveOpRbTree::is_red(node) ? 0 : 1);
 }
 
 void verify_rb_tree(const IntrusiveOpRbTree& tree,
@@ -158,7 +158,7 @@ void verify_rb_tree(const IntrusiveOpRbTree& tree,
         return;
     }
     SLC_CHECK(tree.root_ != nullptr);
-    SLC_CHECK(tree.root_->lane_rb_color == IntrusiveOpRbTree::kBlack);
+    SLC_CHECK(!IntrusiveOpRbTree::is_red(tree.root_));
     size_t visited = 0;
     auto ref_it = ref.begin();
     (void)verify_rb_node(tree.root_, nullptr, visited, ref_it, ref.end());
@@ -168,8 +168,8 @@ void verify_rb_tree(const IntrusiveOpRbTree& tree,
     OpState* leftmost = IntrusiveOpRbTree::tree_minimum(tree.root_);
     SLC_CHECK(tree.min() == leftmost);
     const auto expected_min = *ref.begin();
-    SLC_CHECK(tree.min()->lane_prio_key == expected_min.first);
-    SLC_CHECK(tree.min()->lane_enq_seq == expected_min.second);
+    SLC_CHECK(tree.min()->payload.lane.lane_prio_key == expected_min.first);
+    SLC_CHECK(tree.min()->payload.lane.lane_enq_seq == expected_min.second);
 }
 
 /* ============================================================================
@@ -195,8 +195,8 @@ void test_rb_tree_and_priority_queue_differential() {
             OpState* op = &pool[idx];
             const uint64_t k = (rng() % 3 == 0) ? key_palette[rng() % 8] : (rng() % 64);
             const uint64_t s = next_seq++;
-            op->lane_prio_key = k;
-            op->lane_enq_seq = s;
+            op->payload.lane.lane_prio_key = k;
+            op->payload.lane.lane_enq_seq = s;
             op->ordinal = static_cast<uint32_t>(idx);
             ref.insert({k, s});
             tree.insert(op);
@@ -205,14 +205,14 @@ void test_rb_tree_and_priority_queue_differential() {
             OpState* op = (rng() % 4 == 0 && tree.min() != nullptr) ? tree.min() : &pool[idx];
             const size_t real_idx = static_cast<size_t>(op - pool.data());
             const uint32_t saved_ord = op->ordinal;
-            const auto key_pair = std::make_pair(op->lane_prio_key, op->lane_enq_seq);
+            const auto key_pair = std::make_pair(op->payload.lane.lane_prio_key, op->payload.lane.lane_enq_seq);
             tree.erase(op);
             /* Node-splicing must never mutate erased node's payload or leave dangling links */
             SLC_CHECK(op->ordinal == saved_ord);
-            SLC_CHECK(op->lane_rb_parent == nullptr);
-            SLC_CHECK(op->lane_rb_left == nullptr);
-            SLC_CHECK(op->lane_rb_right == nullptr);
-            SLC_CHECK(op->lane_rb_color == IntrusiveOpRbTree::kBlack);
+            SLC_CHECK(op->payload.lane.lane_rb_parent == nullptr);
+            SLC_CHECK(op->payload.lane.lane_rb_left == nullptr);
+            SLC_CHECK(op->payload.lane.lane_rb_right == nullptr);
+            SLC_CHECK(!IntrusiveOpRbTree::is_red(op));
             SLC_CHECK(ref.erase(key_pair) == 1u);
             in_tree[real_idx] = false;
         }
@@ -221,7 +221,7 @@ void test_rb_tree_and_priority_queue_differential() {
 
     while (!tree.empty()) {
         OpState* m = tree.min();
-        const auto kp = std::make_pair(m->lane_prio_key, m->lane_enq_seq);
+        const auto kp = std::make_pair(m->payload.lane.lane_prio_key, m->payload.lane.lane_enq_seq);
         tree.erase(m);
         SLC_CHECK(ref.erase(kp) == 1u);
         verify_rb_tree(tree, ref);
@@ -267,9 +267,9 @@ void test_rb_tree_and_priority_queue_differential() {
             OpState* actual = pq.pop_next();
             SLC_CHECK(actual == ref_chosen.op);
             SLC_CHECK(actual->prev == nullptr && actual->next == nullptr);
-            SLC_CHECK(actual->lane_rb_parent == nullptr &&
-                      actual->lane_rb_left == nullptr &&
-                      actual->lane_rb_right == nullptr);
+            SLC_CHECK(actual->payload.lane.lane_rb_parent == nullptr &&
+                      actual->payload.lane.lane_rb_left == nullptr &&
+                      actual->payload.lane.lane_rb_right == nullptr);
 
             for (auto it = ref_fifo.begin(); it != ref_fifo.end(); ++it) {
                 if (it->op == ref_chosen.op) {

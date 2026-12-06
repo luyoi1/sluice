@@ -303,6 +303,9 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     --queued_ops_;
     if ((op->op_flags & OpState::kFlagHasDeadline) != 0u) {
+        if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
+            dl_tree_.erase(op);
+        }
         assert(active_deadline_ops_ > 0u);
         --active_deadline_ops_;
     }
@@ -310,8 +313,8 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
         wait_hist_.record_ns_diff(op->enqueue_ts_ns, monotonic_now_ns());
     }
     const uint32_t pid = alloc_permit_locked(op->lane_cls);
-    op->permit_id = pid;
-    op->permit_ctx = permits_[pid].ctx;
+    op->payload.lane.permit_id = pid;
+    op->payload.lane.permit_ctx = permits_[pid].ctx;
     op->result_code = SLC_OK;
     stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
     append_batch_node(batch_head, batch_tail, op);
@@ -450,6 +453,9 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
     }
     --queued_ops_;
     if ((op->op_flags & OpState::kFlagHasDeadline) != 0u) {
+        if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
+            dl_tree_.erase(op);
+        }
         assert(active_deadline_ops_ > 0u);
         --active_deadline_ops_;
     }
@@ -727,9 +733,11 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     op->lane_cls = cls;
     op->sync_permit_handoff = sync_handoff;
     op->op_flags = flags;
-    op->lane_leaf_fn = leaf_fn;
-    op->lane_leaf_ctx = leaf_ctx;
-    op->lane_done_cb = done_cb_or_null;
+    op->payload.lane = OpState::LaneFields{};
+    op->payload.lane.lane_leaf_rc = SLC_OK;
+    op->payload.lane.lane_leaf_fn = leaf_fn;
+    op->payload.lane.lane_leaf_ctx = leaf_ctx;
+    op->payload.lane.lane_done_cb = done_cb_or_null;
     op->cb_ctx = done_or_cq_ctx;
     op->enqueue_ts_ns = track_latency_ ? monotonic_now_ns() : 0u;
     op->deadline_abs_ms = has_deadline
@@ -756,6 +764,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     }
     ++queued_ops_;
     if (has_deadline) {
+        if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
+            dl_tree_.insert(op);
+        }
         ++active_deadline_ops_;
     }
     pending_ops_.fetch_add(1, std::memory_order_acq_rel);
@@ -764,7 +775,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
         if (armed_timer_deadline_ms_ == 0u || op->deadline_abs_ms < armed_timer_deadline_ms_) {
             armed_timer_deadline_ms_ = op->deadline_abs_ms;
             engine_->timer_heap().upsert_target_nonblocking(
-                this, TimerTargetKind::Lane, op->deadline_abs_ms);
+                this, TimerTargetKind::Lane, op->deadline_abs_ms, &timer_heap_idx_);
         }
     }
 
@@ -900,8 +911,9 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
         return;
     }
     if (active_deadline_ops_ == 0u) {
+        assert(dl_tree_.empty());
         armed_timer_deadline_ms_ = 0u;
-        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane);
+        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane, &timer_heap_idx_);
         return;
     }
 
@@ -909,51 +921,34 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
     const uint64_t now_ms = monotonic_now_ms();
     bool removed_any = false;
 
-    auto scan_queue = [&](PriorityOpQueue& q) noexcept {
-        OpState* cur = q.head_fifo();
-        while (cur != nullptr) {
-            OpState* next = cur->next;
-            slc_err_t reason = SLC_OK;
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, cur, &reason)) {
-                cancel_queued_op_locked(cur, reason, batch_head, batch_tail, false);
-                removed_any = true;
-            } else if ((cur->op_flags & OpState::kFlagHasDeadline) != 0u &&
-                       now_ms >= cur->deadline_abs_ms) {
-                cancel_queued_op_locked(cur, SLC_ERR_DEADLINE_EXCEEDED,
-                                        batch_head, batch_tail, true);
-                removed_any = true;
-            }
-            cur = next;
+    /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
+    while (OpState* op = dl_tree_.min()) {
+        if (now_ms < op->deadline_abs_ms) {
+            break;
         }
-    };
-
-    scan_queue(fast_q_);
-    scan_queue(slow_q_);
+        slc_err_t reason = SLC_OK;
+        if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason)) {
+            cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
+        } else {
+            cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
+                                    batch_head, batch_tail, true);
+        }
+        removed_any = true;
+    }
 
     if (removed_any) {
         drain_fifo_locked(batch_head, batch_tail, true, now_ms);
     }
 
-    uint64_t next_min = 0u;
-    if (active_deadline_ops_ > 0u) {
-        auto find_min = [&](const PriorityOpQueue& q) noexcept {
-            for (OpState* cur = q.head_fifo(); cur != nullptr; cur = cur->next) {
-                if ((cur->op_flags & OpState::kFlagHasDeadline) != 0u) {
-                    if (next_min == 0u || cur->deadline_abs_ms < next_min) {
-                        next_min = cur->deadline_abs_ms;
-                    }
-                }
-            }
-        };
-        find_min(fast_q_);
-        find_min(slow_q_);
-    }
+    OpState* const next_op = dl_tree_.min();
+    const uint64_t next_min = (next_op != nullptr) ? next_op->deadline_abs_ms : 0u;
 
     armed_timer_deadline_ms_ = next_min;
     if (next_min > 0u) {
-        engine_->timer_heap().upsert_target_nonblocking(this, TimerTargetKind::Lane, next_min);
+        engine_->timer_heap().upsert_target_nonblocking(
+            this, TimerTargetKind::Lane, next_min, &timer_heap_idx_);
     } else {
-        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane);
+        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane, &timer_heap_idx_);
     }
 }
 
@@ -962,7 +957,7 @@ void ResourceLaneCore::on_engine_closing(OpState*& batch_head, OpState*& batch_t
     closing_ = true;
     armed_timer_deadline_ms_ = 0u;
     if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
-        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane);
+        engine_->timer_heap().disarm_target(this, TimerTargetKind::Lane, &timer_heap_idx_);
     }
     while (!fast_q_.empty()) {
         cancel_queued_op_locked(fast_q_.head_fifo(), SLC_ERR_ENGINE_CLOSING,
@@ -972,6 +967,7 @@ void ResourceLaneCore::on_engine_closing(OpState*& batch_head, OpState*& batch_t
         cancel_queued_op_locked(slow_q_.head_fifo(), SLC_ERR_ENGINE_CLOSING,
                                 batch_head, batch_tail, false);
     }
+    assert(dl_tree_.empty());
 }
 
 slc_err_t ResourceLaneCore::destroy() noexcept {
@@ -999,7 +995,7 @@ slc_err_t ResourceLaneCore::destroy() noexcept {
     }
     engine_->unregister_lane(this);
     if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
-        engine_->timer_heap().cancel_target_sync(this, TimerTargetKind::Lane);
+        engine_->timer_heap().cancel_target_sync(this, TimerTargetKind::Lane, &timer_heap_idx_);
         engine_->timer_heap().release_slot();
     }
     if (has_ops_ && ops_.destroy_permit != nullptr) {

@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- **`SLUICE_1.4` Wave 1 C99 ABI (+7 symbols, 71 total exports; PR #20 / Issue #17)**:
+  - **Non-blocking `ByteGate` probe & configurable slot preallocation**: `slc_gate_try_acquire` (`SLC_ERR_BUSY` on contended lock or insufficient budget with zero allocation and zero side effects), plus `slc_gate_options_t` extended from `56 B` to `64 B` with `prealloc_lease_slots` (`[0, 1u << 20]`, default `64`) and backward-compatible `slc_gate_options_init` layout negotiation (`SLC_ABI_VERSION_1_3` / `SLC_ABI_VERSION_1_4`).
+  - **Intrusive zero-allocation task submission**: 128-byte `slc_task_node_t` (`slc_task_node_init`, `slc_engine_post_node`, `slc_group_submit_node`) with worker dequeue retirement prior to callback invocation, enabling caller-owned node reuse without internal `TaskNode` heap allocations.
+  - **`ResourceLane` dedicated Token Mode**: `SLC_LANE_FLAG_PERMIT_TOKEN`, `SLC_CQ_EVENT_LANE_PERMIT`, `slc_permit_token_t`, `slc_lane_permit_t`, `slc_lane_try_acquire_permit`, `slc_lane_acquire_permit_async`, `slc_lane_release_permit`, and inline `slc_cq_event_extract_permit` for external event-loop permit ownership without `leaf_fn`/`done_cb` execution (mutually exclusive with `slc_lane_run_*`, returning `SLC_ERR_INVALID_ARG` on cross-mode calls).
+  - **Zero-alloc `GroupCancelSnapshotTable` overflow chain**: Intrusive single-linked overflow chaining on `OpState`, eliminating heap growth beyond the inline table when more than 64 `TaskGroup`-bound operations are queued concurrently.
+  - **Frozen `SLUICE_1.3` compatibility & Wave 1 C++ wrappers**: Frozen `tests/abi/v1_3/sluice/sluice_c.h` (`test_v04_abi_v13_compat`), C++17/20 Wave 1 wrappers (`TaskNode`, `EngineRef::post_node*`, `TaskGroupRef::submit_node*`, `ByteGateRef::try_acquire`, `PermitGuard`/`TypedPermitGuard`, `TokenResourceLane`/`TypedTokenResourceLane`/`TokenLaneRef`/`TypedTokenLaneRef`, `CqEvent::has_permit`/`take_permit*`), and two zero-socket host reference examples (`examples/c99_host_backpressure_cq.c`, `examples/cxx_host_token_lane_pool.cc`).
+- **First-class zero-overhead C++17/20 modular API (PR #12 / Issue #11, PR #19 / Issue #14)**:
+  - **13 core `-fno-exceptions -fno-rtti` headers + opt-in exceptions**: `<sluice/cxx.hpp>` and `include/sluice/cxx/*.hpp` (`error`, `span`, `expected`, `types`, `config`, `op`, `engine`, `gate`, `lane`, `cq`, `committer`, `group`) plus independent opt-in `<sluice/cxx/exceptions.hpp>` (`ErrorCategory`, `SluiceError`, `or_throw` with compile-time `-fno-exceptions` guard), introducing 0 new DSO symbols and preserving `@SLUICE_1.0` symbol bindings on legacy paths.
+  - **Typed & zero-alloc ergonomics**: `Expected<T, Error>`/`Status`, `Span<T>`/`ByteSpan`, `InPlaceTask`/`InPlaceTaskStorage`, `OpStorage`/`CheckedOpStorage`, `CqNode`/`CheckedCqNode`, `ValueSlot` + `ValueOrderedCommitter`, `TypedOrderedCommitter`, `SlotWorkspaceOps::for_type*`/`TypedSlotWorkspaceOps`, `LaneOps::for_permit*`/`TypedResourceLane`, callback-safe 8-byte `GateRef`/`LaneRef`/`TypedLaneRef`/`GroupRef`/`CqRef` views, and `-DSLUICE_CXX_FORBID_HEAP_ALLOC=1` boxed-overload deletion.
+  - **Packaging, include hygiene & examples**: CMake targets `Sluice::c` and `Sluice::cxx`, relocatable `pkg-config` (`cmake/sluice.pc.in`), two-tier include/DAG checker (`tests/scripts/check_cxx_includes.py`, 14/14 headers), cross-DSO zero-allocation verification (`test_cxx_api_64_coverage`, `test_cxx_phase2_runtime`, `test_v04_wave1_cxx_runtime`), and runnable examples (`examples/cxx_sync_pipeline.cc`, `examples/cxx_zero_alloc_cq.cc`).
+- **Zero-socket `Core-Bench-1` microbenchmark suite (PR #15 / Issue #13, updated in PR #20)**:
+  - Added `benchmarks/core_net_bench.cc` (`core_net_bench` under `SLUICE_BUILD_BENCHMARKS=ON`) covering Bench-1A (`ByteGate` multi-thread contention & elephant/mouse isolation), Bench-1B (`CompletionQueue` multi-producer wake coalescing), Bench-1C (`ACTIVE` deadline scan & `TimerHeap` cancel scaling), and Bench-1D (`slc_engine_post` vs `slc_engine_post_node` barrier-burst `malloc`/`free` interposition across `B ∈ {512, 2048, 8192}`, verifying `delta_malloc=0, delta_free=0` for `slc_engine_post_node` vs `7,172`–`8,132` allocations for `slc_engine_post` at `B=8192`), with a 9-run statistical protocol (`--runs >= 7` non-smoke gate, machine/clock/noise telemetry).
+- **Expanded formal verification (PR #20)**:
+  - Expanded `formal/check_op_lifecycle.py` to **24 scenarios** (12 `ByteGate` + 10 `ResourceLane` + 2 `TokenLane`, **3,932,215** reachable states, **54,810** terminal states, 0 violations) and **12/12** `--self-test` mutation checks.
+
+### Performance
+- **0-ABI `DeadlineRbTree` & `TimerHeap` reverse index (PR #18 / Issue #16)**:
+  - Merged mutually exclusive `ByteGate`/`ResourceLane` `OpState` fields into `OpState::KindPayload` (preserving `232 B` `sizeof(OpState)`), added generic `IntrusiveRbTree<Traits>` + `DeadlineRbTree` for `O(log Q)` `ACTIVE` deadline expiration, and added `O(log M)` `TimerHeap` reverse indexing (`timer_heap_idx_`) with heap-head-only `wake_cv_` notifications.
+  - On Apple M4 (`macOS 15.7.9`, `Core-Bench-1` Bench-1C 7-run median), reduced `C1_active_gate_Q10000` `fast_probe_max_us` from **418.46 us to 189.75 us** (`-54.7%`, `2.21×` speedup) and `C2_timer_heap_cancel_M1000` `cancel_p99_us` from **8.71 us to 0.50 us** (`-94.3%`, `17.42×` speedup; `M=5000` P99 `8.79 -> 1.33 us`, `M=10000` P99 `10.67 -> 3.00 us`).
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

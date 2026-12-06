@@ -761,4 +761,17 @@ if(SLUICE_BUILD_BENCHMARKS)
             TIMEOUT 120
         )
     endif()
+
+    add_executable(core_net_bench
+        benchmarks/core_net_bench.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(core_net_bench PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(core_net_bench PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(core_net_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
 endif()

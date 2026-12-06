@@ -58,6 +58,7 @@ struct GateConfig {
     DeadlineMode deadline_mode = DeadlineMode::lazy;
     int64_t max_queued_bytes = 0;
     bool enable_latency_hist = false;
+    uint32_t prealloc_lease_slots = 0u;
 
     [[nodiscard]] Status to_raw(slc_gate_options_t& out) const noexcept {
         const slc_err_t rc = slc_gate_options_init(&out, sizeof(out));
@@ -72,6 +73,7 @@ struct GateConfig {
         out.deadline_mode = static_cast<uint32_t>(deadline_mode);
         out.max_queued_bytes = max_queued_bytes;
         out.flags = enable_latency_hist ? SLC_FLAG_LATENCY_HIST : 0u;
+        out.prealloc_lease_slots = prealloc_lease_slots;
         return Status::ok();
     }
 };

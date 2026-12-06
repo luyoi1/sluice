@@ -79,3 +79,14 @@ SLUICE_1.3 {
     slc_lane_run_async_ex;
     slc_op_attrs_init;
 } SLUICE_1.2;
+
+SLUICE_1.4 {
+  global:
+    slc_engine_post_node;
+    slc_gate_try_acquire;
+    slc_group_submit_node;
+    slc_lane_acquire_permit_async;
+    slc_lane_release_permit;
+    slc_lane_try_acquire_permit;
+    slc_task_node_init;
+} SLUICE_1.3;

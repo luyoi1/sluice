@@ -59,6 +59,30 @@ struct U128 {
 
 class ByteGateCore {
 public:
+    static constexpr uint32_t kLeaseSlotIndexBits = 20u;
+    static constexpr size_t   kMaxLeaseSlots = (size_t{1} << kLeaseSlotIndexBits);
+
+    static constexpr size_t compute_next_lease_slots_cap(size_t current_cap,
+                                                         size_t min_slots) noexcept {
+        if (min_slots <= current_cap) {
+            return current_cap;
+        }
+        if (min_slots > kMaxLeaseSlots) {
+            return 0u; /* Signals out-of-range / NO_MEM */
+        }
+        if (current_cap == 0u) {
+            return min_slots; /* Exact initial allocation (e.g. 3 -> 3, 16 -> 16, 64 -> 64) */
+        }
+        size_t new_cap = current_cap;
+        while (new_cap < min_slots) {
+            if (new_cap >= (kMaxLeaseSlots / 2u)) {
+                return kMaxLeaseSlots; /* Clamp to kMaxLeaseSlots without overflow */
+            }
+            new_cap *= 2u;
+        }
+        return new_cap;
+    }
+
     static slc_err_t create(EngineCore* engine, int64_t total_bytes, int64_t fast_reserve_bytes,
                             bool clamp_oversized, ByteGateCore** out) noexcept;
 
@@ -67,6 +91,9 @@ public:
 
     slc_err_t acquire_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                            int64_t est_bytes, slc_lease_token_t* out_lease) noexcept;
+
+    slc_err_t try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                          int64_t est_bytes, slc_lease_token_t* out_lease) noexcept;
 
     slc_err_t acquire_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                             int64_t est_bytes, slc_op_storage_t* storage,

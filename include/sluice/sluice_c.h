@@ -29,6 +29,7 @@ extern "C" {
 #define SLC_ABI_VERSION_1_1             0x00010100u
 #define SLC_ABI_VERSION_1_2             0x00010200u
 #define SLC_ABI_VERSION_1_3             0x00010300u
+#define SLC_ABI_VERSION_1_4             0x00010400u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_1
@@ -48,6 +49,7 @@ extern "C" {
 #define SLC_CQ_EVENT_USER_NODE      ((uint32_t)3u)
 #define SLC_CQ_EVENT_GROUP_DRAINED  ((uint32_t)4u)
 #define SLC_CQ_EVENT_COMMITTER_DONE ((uint32_t)5u)
+#define SLC_CQ_EVENT_LANE_PERMIT    ((uint32_t)6u)
 
 #define SLC_CQ_FLAG_MORE            ((uint32_t)(1u << 0))
 #define SLC_CQ_FLAG_TRANSIENT_EMPTY ((uint32_t)(1u << 1))
@@ -56,6 +58,7 @@ extern "C" {
 #define SLC_DEADLINE_MODE_ACTIVE    ((uint32_t)1u)
 
 #define SLC_FLAG_LATENCY_HIST       ((uint32_t)(1u << 0))
+#define SLC_LANE_FLAG_PERMIT_TOKEN  ((uint32_t)(1u << 1)) /* ResourceLane dedicated token mode */
 #define SLC_LATENCY_BUCKETS         24u
 
 typedef int32_t  slc_err_t;
@@ -175,6 +178,9 @@ typedef struct slc_gate_options_s {
     int64_t  max_queued_bytes;
     uint32_t flags;
     uint32_t reserved0;
+    /* SLUICE_1.4 tail extensions (bytes [56, 64)) */
+    uint32_t prealloc_lease_slots; /* 0 = default 64; [0, 1u << 20]; exact preallocation */
+    uint32_t reserved1;            /* Must be 0 */
 } slc_gate_options_t;
 
 typedef struct slc_slot_workspace_ops_s {
@@ -642,10 +648,14 @@ SLC_API slc_err_t slc_group_get_stats(slc_group_t grp, slc_group_stats_t* out_st
  * 4. Before calling slc_cq_destroy(), callers MUST quiesce all external concurrent calls that
  *    read the raw slc_cq_t handle — including slc_cq_post/drain/close AND indirect admission APIs
  *    that inspect the CQ before acquiring a binding (slc_gate_acquire_async_ex,
- *    slc_lane_run_async_ex, slc_group_notify_on_drained, slc_committer_notify_on_done) — and drain
+ *    slc_lane_run_async_ex, slc_lane_acquire_permit_async, slc_group_notify_on_drained,
+ *    slc_committer_notify_on_done) — and drain
  *    all bound operations/events (returns SLC_ERR_BUSY if any bound op or queued event remains).
  * 5. For Gate CQ events with ev.kind == SLC_CQ_EVENT_GATE && ev.op_ec == SLC_OK, ownership of
  *    ev.lease transfers to the draining consumer, who MUST release it via slc_gate_release().
+ * 6. For Token-Mode Lane CQ events with ev.kind == SLC_CQ_EVENT_LANE_PERMIT && ev.op_ec == SLC_OK,
+ *    permit ownership transfers to the draining consumer, who MUST release it via
+ *    slc_lane_release_permit(). permit_ctx is valid strictly before slc_lane_release_permit().
  */
 SLC_API slc_err_t slc_cq_options_init(slc_cq_options_t* opts, size_t opts_size);
 SLC_API slc_err_t slc_cq_node_init(slc_cq_node_t* node, size_t node_size);
@@ -699,6 +709,150 @@ SLC_API slc_err_t slc_committer_notify_on_done(slc_committer_t committer, slc_cq
 SLC_API slc_err_t slc_gate_get_latency(slc_gate_t gate, slc_latency_hist_t* out_wait_hist);
 SLC_API slc_err_t slc_lane_get_latency(slc_lane_t lane, slc_latency_hist_t* out_wait_hist,
                                        slc_latency_hist_t* out_exec_hist);
+
+/* --- SLUICE_1.4 Non-Blocking Probes, Intrusive Task Nodes & Dedicated Token-Mode ResourceLane --- */
+
+/* Caller-provided inline intrusive task node for zero-malloc Engine/Group post (128B, align == 8).
+ *
+ * Initialization & Lifetime Contract:
+ * 1. MUST be initialized exclusively (no concurrent init/post/submit on the same node) via
+ *    slc_task_node_init(node, sizeof(*node)) before its first submission.
+ * 2. Once initialized, MUST NOT be copied or moved by value (non-copyable / non-movable in place).
+ *    Callers MUST NOT inspect or mutate internal opaque fields directly.
+ * 3. Zero-initialized nodes (`slc_task_node_t n = {0};`) are safely rejected with SLC_ERR_INVALID_ARG.
+ *    Passing uninitialized (indeterminate) bytes or forged bit patterns is unsupported and does NOT
+ *    guarantee detection.
+ *
+ * Retirement & Failure Ownership Contract:
+ * 4. On a successful submission (returning SLC_OK), the node storage itself is retired when a worker
+ *    dequeues the task (before fn or destroy_ctx runs); once retired, the node is idle and reusable
+ *    without re-calling slc_task_node_init().
+ * 5. A negative return (< 0) from slc_engine_post_node() or slc_group_submit_node() transfers NO
+ *    ownership of THIS call's task_ctx / destroy_ctx / lease_to_release. Only when THIS call itself
+ *    armed the node and subsequently rolled back due to a later admission/enqueue failure does THIS
+ *    call undo its own arm back to idle.
+ * 6. CRITICAL: Receiving SLC_ERR_BUSY (or any negative error) NEVER proves that an earlier successful
+ *    submission of the same node has retired! Submitting an already-armed node returns SLC_ERR_BUSY
+ *    without modifying or retiring the earlier in-flight submission; callers MUST NOT free or reuse
+ *    the node based on a failed submission return. Observe retirement of an earlier submission ONLY
+ *    via worker entry into fn (or destroy_ctx on group cancel) or a later synchronized completion
+ *    point (e.g., slc_group_wait_sync / SLC_CQ_EVENT_GROUP_DRAINED / slc_engine_destroy quiesce).
+ * 7. Node retirement on worker dequeue covers ONLY the slc_task_node_t storage itself; task_ctx must
+ *    remain valid until fn and destroy_ctx have completed. */
+typedef struct slc_task_node_s {
+    uint64_t opaque_init_tag; /* Read-only init marker (offset 0, 8B); never overlapped by placement-new */
+#if defined(__cplusplus)
+    alignas(8) unsigned char opaque_storage[120];
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    _Alignas(8) unsigned char opaque_storage[120];
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned char opaque_storage[120] __attribute__((aligned(8)));
+#elif defined(_MSC_VER)
+    __declspec(align(8)) unsigned char opaque_storage[120];
+#else
+#error "slc_task_node_t requires C++11, C11, GCC/Clang, or MSVC aligned(8) support"
+#endif
+} slc_task_node_t;
+
+SLC_API slc_err_t slc_task_node_init(slc_task_node_t* node, size_t node_size);
+SLC_API slc_err_t slc_engine_post_node(slc_engine_t engine, slc_task_node_t* node,
+                                       slc_priority_t prio, slc_lane_class_t lane_cls,
+                                       slc_work_fn_t fn, void* task_ctx,
+                                       void (*destroy_ctx)(void*));
+SLC_API slc_err_t slc_group_submit_node(slc_group_t grp, slc_task_node_t* node,
+                                        uint32_t ordinal, slc_priority_t prio,
+                                        slc_gate_t release_gate_or_null,
+                                        slc_lease_token_t lease_to_release,
+                                        slc_work_fn_t fn, void* task_ctx,
+                                        void (*destroy_ctx)(void*));
+
+/* Bit layout: [63:44] 20b non-zero lane_tag | [43:20] 24b non-zero gen | [19:0] 20b permit_id.
+ * 0 = invalid token. */
+typedef uint64_t slc_permit_token_t;
+
+typedef struct slc_lane_permit_s {
+    slc_permit_token_t token;      /* offset 0,  8B */
+    uint32_t           permit_id;  /* offset 8,  4B */
+    uint32_t           reserved0;  /* offset 12, 4B (always 0) */
+    void*              permit_ctx; /* offset 16, 8B (LP64/LLP64) / 4B (ILP32); valid strictly before release_permit */
+} slc_lane_permit_t;
+
+/* Zero-symbol C99 helper decoding (token, permit_id, permit_ctx) from SLC_CQ_EVENT_LANE_PERMIT.
+ * - Pure, repeatable, NON-CONSUMING, NON-AUTHENTICATING decoder: takes `const slc_cq_event_t*`,
+ *   does NOT mutate `*ev`, does NOT clear `ev->lease`, and does NOT verify token authenticity or
+ *   lane ownership against any `slc_lane_t`.
+ * - Zeroes *out_permit first if non-NULL.
+ * - Returns SLC_ERR_INVALID_ARG if ev==NULL, out_permit==NULL, ev->kind!=SLC_CQ_EVENT_LANE_PERMIT,
+ *   or (ev->op_ec == SLC_OK && ev->lease == 0u) [rejects zero-cleared / C++-consumed events; does
+ *   NOT guard against re-decoding a retained non-zero copy — duplicate release is rejected by
+ *   slc_lane_release_permit() with SLC_ERR_INVALID_ARG].
+ * - Returns ev->op_ec (< 0) if the async acquire failed/cancelled/expired/closing.
+ * - Returns SLC_OK with non-zero out_permit->token and stable out_permit->permit_ctx on grant. */
+static inline slc_err_t slc_cq_event_extract_permit(const slc_cq_event_t* ev,
+                                                    slc_lane_permit_t* out_permit) {
+    if (out_permit != NULL) {
+        out_permit->token = 0u;
+        out_permit->permit_id = 0u;
+        out_permit->reserved0 = 0u;
+        out_permit->permit_ctx = NULL;
+    }
+    if (ev == NULL || out_permit == NULL || ev->kind != SLC_CQ_EVENT_LANE_PERMIT) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (ev->op_ec != SLC_OK) {
+        return ev->op_ec;
+    }
+    if (ev->lease == 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    {
+        uint32_t lo32 = (uint32_t)ev->leaf_rc;
+        uint64_t pbits = ((uint64_t)lo32) | (((uint64_t)ev->reserved) << 32);
+        out_permit->token      = ev->lease;
+        out_permit->permit_id  = (uint32_t)(ev->lease & UINT64_C(0xFFFFF));
+        out_permit->permit_ctx = (void*)(uintptr_t)pbits;
+    }
+    return SLC_OK;
+}
+
+/* Strictly zero-wait (try_lock), zero-allocation, zero-callback probe (Class C; forbidden in wake_fn). */
+SLC_API slc_err_t slc_gate_try_acquire(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                       slc_lane_class_t cls, int64_t est_bytes,
+                                       slc_lease_token_t* out_lease);
+
+/* Strictly zero-wait (try_lock), zero-allocation, zero-callback probe for Token-Mode Lane (Class C; forbidden in wake_fn). */
+SLC_API slc_err_t slc_lane_try_acquire_permit(slc_lane_t lane, slc_group_t grp_or_null,
+                                              uint32_t ordinal, slc_lane_class_t cls,
+                                              slc_lane_permit_t* out_permit);
+
+/* Zero-allocation CQ-only async permit acquisition for Token-Mode Lane (Class C; forbidden in wake_fn).
+ * - Requires attrs != NULL && attrs->cq_or_null != NULL.
+ * - Storage & CQ Lifetime Contracts:
+ *   1. When returning SLC_PENDING, caller MUST keep `storage` alive until BOTH (a) the corresponding
+ *      SLC_CQ_EVENT_LANE_PERMIT event has been drained via slc_cq_drain(), AND (b) all concurrent
+ *      slc_op_cancel(*out_op) calls for that operation have returned.
+ *   2. When returning SLC_OK or < 0, no CQ event is emitted and `storage` is unused.
+ *   3. Before calling slc_cq_destroy(), callers MUST quiesce all un-bound concurrent calls to
+ *      slc_lane_acquire_permit_async() targeting that CQ (in addition to all other CQ admission APIs).
+ *   4. For SLC_CQ_EVENT_LANE_PERMIT with op_ec == SLC_OK, permit ownership transfers to the draining
+ *      consumer, who MUST release it via slc_lane_release_permit(). `permit_ctx` is valid strictly
+ *      before slc_lane_release_permit() is called. */
+SLC_API slc_err_t slc_lane_acquire_permit_async(slc_lane_t lane, slc_group_t grp_or_null,
+                                                uint32_t ordinal, slc_lane_class_t cls,
+                                                const slc_op_attrs_t* attrs,
+                                                slc_op_storage_t* storage,
+                                                void* cq_ctx,
+                                                slc_lane_permit_t* out_permit_if_ok,
+                                                slc_op_t* out_op);
+
+/* Releases a Token-Mode permit (Class C; forbidden in wake_fn).
+ * - Runs 0 leaf_fn and 0 done_cb for this token op; each individual CQ wakeup link enqueue is O(1).
+ * - NOT strictly zero-wait / wait-free or end-to-end O(1): acquires blocking Lane mutex, may sweep
+ *   multiple cancelled/expired queued waiters in drain_fifo_locked(), and retirement may briefly yield
+ *   for an in-flight slc_op_cancel() pin.
+ * - Uniform C Exclusive-Ownership Destroy Contract applies to slc_lane_destroy(): callers MUST quiesce
+ *   all bare-handle callers before destroying the lane handle. */
+SLC_API slc_err_t slc_lane_release_permit(slc_lane_t lane, slc_permit_token_t token);
 
 #ifdef __cplusplus
 }

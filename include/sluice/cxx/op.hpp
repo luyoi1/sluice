@@ -19,6 +19,7 @@ class ByteGate;
 class GateRef;
 class ResourceLane;
 class LaneRef;
+class TokenLaneRef;
 class Engine;
 class TaskGroup;
 
@@ -119,6 +120,7 @@ private:
     friend class GateRef;
     friend class ResourceLane;
     friend class LaneRef;
+    friend class TokenLaneRef;
 
     void debug_arm() noexcept {
         const uint8_t prev = in_flight_.exchange(1u, std::memory_order_acq_rel);
@@ -175,6 +177,42 @@ private:
 
 static_assert(sizeof(OpHandle) == sizeof(slc_op_t), "OpHandle must be pointer-sized");
 static_assert(std::is_trivially_copyable_v<OpHandle>, "OpHandle must be trivially copyable");
+
+/**
+ * Non-copyable, non-movable pinned inline intrusive task node (128B, align >= 8) for
+ * zero-malloc Engine::post_node* / TaskGroup::submit_node* (SLUICE_1.4).
+ *
+ * Retirement & Failure Contract (mirrors sluice_c.h):
+ * - On successful submission, the node storage itself is retired when a worker dequeues the task
+ *   (before fn or destroy_ctx runs) and is reusable without re-initializing.
+ * - Receiving Error::busy (or any negative error) NEVER proves an earlier submission of the same
+ *   node has retired; observe retirement ONLY via worker entry into fn/destroy_ctx or a later
+ *   synchronized completion point.
+ * - task_ctx / InPlaceTask / InPlaceTaskStorage must remain alive until fn and destroy_ctx finish.
+ */
+class TaskNode {
+public:
+    TaskNode() noexcept {
+        const slc_err_t rc = slc_task_node_init(&raw_, sizeof(raw_));
+        assert(rc == SLC_OK && "slc_task_node_init failed");
+        (void)rc;
+    }
+
+    TaskNode(const TaskNode&) = delete;
+    TaskNode& operator=(const TaskNode&) = delete;
+    TaskNode(TaskNode&&) = delete;
+    TaskNode& operator=(TaskNode&&) = delete;
+    ~TaskNode() noexcept = default;
+
+    [[nodiscard]] slc_task_node_t* raw() noexcept { return &raw_; }
+    [[nodiscard]] const slc_task_node_t* raw() const noexcept { return &raw_; }
+
+private:
+    slc_task_node_t raw_{};
+};
+
+static_assert(sizeof(TaskNode) == 128u, "TaskNode must always be 128 bytes");
+static_assert(alignof(TaskNode) >= 8u, "TaskNode must be at least 8-byte aligned");
 
 /**
  * Typed zero-allocation pinned task slot (Empty / Ready / InFlight / Busy-emplacing).

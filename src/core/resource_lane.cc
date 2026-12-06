@@ -8,6 +8,7 @@
 
 #include "core/test_hooks.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <new>
@@ -15,6 +16,7 @@
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_before_op_check, (void* grp, uint32_t ordinal))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_op_granted, (void* grp, uint32_t ordinal))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_lane_deadline_timer_locked, (void* lane))
 #endif
 
 namespace sluice {
@@ -53,6 +55,35 @@ inline uint64_t saturating_add_ms(uint64_t now_ms, uint64_t delta_ms) noexcept {
     return (delta_ms > UINT64_MAX - now_ms) ? UINT64_MAX : (now_ms + delta_ms);
 }
 
+constexpr uint32_t kPermitIdBits      = 20u;
+constexpr uint32_t kPermitGenBits     = 24u;
+constexpr uint32_t kPermitLaneTagBits = 20u;
+constexpr uint32_t kPermitIdMask      = (1u << kPermitIdBits) - 1u;
+constexpr uint32_t kPermitGenMask     = (1u << kPermitGenBits) - 1u;
+constexpr uint32_t kPermitLaneTagMask = (1u << kPermitLaneTagBits) - 1u;
+constexpr uint32_t kPermitGenShift    = kPermitIdBits;
+constexpr uint32_t kPermitTagShift    = kPermitIdBits + kPermitGenBits;
+constexpr uint32_t kMaxTokenCapacityK = (1u << kPermitIdBits);
+
+inline uint32_t initial_permit_gen(uint32_t lane_tag, uint32_t pid) noexcept {
+    const uint32_t perm = ((pid * 0x9E3779u) ^ lane_tag) & ((1u << 23u) - 1u);
+    return (perm << 1u) | 1u;
+}
+
+inline uint32_t next_nonzero_permit_gen(uint32_t gen) noexcept {
+    const uint32_t next = (gen + 1u) & kPermitGenMask;
+    return (next == 0u) ? 1u : next;
+}
+
+inline slc_permit_token_t make_permit_token(uint32_t lane_tag, uint32_t pid, uint32_t gen) noexcept {
+    assert(lane_tag != 0u && lane_tag <= kPermitLaneTagMask);
+    assert(gen != 0u && gen <= kPermitGenMask);
+    assert(pid <= kPermitIdMask);
+    return (static_cast<uint64_t>(lane_tag & kPermitLaneTagMask) << kPermitTagShift) |
+           (static_cast<uint64_t>(gen & kPermitGenMask) << kPermitGenShift) |
+           static_cast<uint64_t>(pid & kPermitIdMask);
+}
+
 struct SyncLaneWaiter {
     Mutex     mu;
     CondVar   cv;
@@ -87,7 +118,8 @@ void ResourceLaneCore::complete_sync_handoff(void* waiter_ctx,
 }
 
 ResourceLaneCore::ResourceLaneCore(EngineCore* engine, const slc_lane_options_t& opts,
-                                   bool has_ops, const slc_lane_ops_t& ops) noexcept
+                                   bool has_ops, const slc_lane_ops_t& ops,
+                                   uint32_t lane_tag) noexcept
     : engine_(engine),
       capacity_k_(opts.capacity_k),
       fast_reserve_k_(opts.fast_reserve_k),
@@ -95,6 +127,8 @@ ResourceLaneCore::ResourceLaneCore(EngineCore* engine, const slc_lane_options_t&
       max_waiters_slow_(opts.max_waiters_slow),
       deadline_mode_(opts.deadline_mode),
       track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
+      token_mode_((opts.flags & SLC_LANE_FLAG_PERMIT_TOKEN) != 0u),
+      lane_tag_(lane_tag),
       has_ops_(has_ops),
       ops_(ops) {}
 
@@ -133,11 +167,14 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
         return SLC_ERR_ABI_MISMATCH;
     }
 
+    constexpr uint32_t kAllowedFlags = SLC_FLAG_LATENCY_HIST | SLC_LANE_FLAG_PERMIT_TOKEN;
+    const bool token_mode = (local_opts.flags & SLC_LANE_FLAG_PERMIT_TOKEN) != 0u;
     if (local_opts.capacity_k == 0u ||
+        (token_mode && local_opts.capacity_k > kMaxTokenCapacityK) ||
         local_opts.fast_reserve_k > local_opts.capacity_k ||
         (local_opts.max_waiters_total > 0u && local_opts.max_waiters_slow > local_opts.max_waiters_total) ||
         local_opts.deadline_mode > SLC_DEADLINE_MODE_ACTIVE ||
-        (local_opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u) {
+        (local_opts.flags & ~kAllowedFlags) != 0u) {
         return SLC_ERR_INVALID_ARG;
     }
 
@@ -166,7 +203,8 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
         reserved_timer_slot = true;
     }
 
-    auto* lane = new (std::nothrow) ResourceLaneCore(engine, local_opts, has_ops, local_ops);
+    const uint32_t lane_tag = token_mode ? engine->next_lane_tag() : 0u;
+    auto* lane = new (std::nothrow) ResourceLaneCore(engine, local_opts, has_ops, local_ops, lane_tag);
     if (lane == nullptr) {
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();
@@ -184,9 +222,26 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
     }
     for (uint32_t i = 0; i < local_opts.capacity_k; ++i) {
         lane->permits_[i].ctx = nullptr;
+        lane->permits_[i].acquire_ts_ns = 0u;
+        lane->permits_[i].gen = token_mode ? initial_permit_gen(lane_tag, i) : 1u;
+        lane->permits_[i].active = false;
+        lane->permits_[i].is_slow = false;
         lane->permits_[i].next_free = (i + 1u < local_opts.capacity_k) ? (i + 1u) : UINT32_MAX;
     }
     lane->free_head_ = 0u;
+
+    if (token_mode) {
+        const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
+            ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
+            : 32u;
+        if (!lane->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
+            if (reserved_timer_slot) {
+                engine->timer_heap().release_slot();
+            }
+            delete lane;
+            return SLC_ERR_NO_MEM;
+        }
+    }
 
     /* Hold a parent child handle BEFORE invoking any user init_permit / destroy_permit
      * callbacks so rollback lifetime matches normal destroy() (engine cannot be destroyed
@@ -273,10 +328,12 @@ bool ResourceLaneCore::slow_quota_saturated_locked() const noexcept {
     return active_slow_permits_ >= (capacity_k_ - fast_reserve_k_);
 }
 
-uint32_t ResourceLaneCore::alloc_permit_locked(slc_lane_class_t cls) noexcept {
+uint32_t ResourceLaneCore::alloc_permit_locked(slc_lane_class_t cls, uint64_t now_ns) noexcept {
     const uint32_t pid = free_head_;
     free_head_ = permits_[pid].next_free;
     permits_[pid].next_free = UINT32_MAX;
+    permits_[pid].active = true;
+    permits_[pid].acquire_ts_ns = (token_mode_ && track_latency_) ? now_ns : 0u;
     permits_[pid].is_slow = (cls == SLC_LANE_SLOW);
     if (permits_[pid].is_slow) {
         ++active_slow_permits_;
@@ -287,6 +344,11 @@ uint32_t ResourceLaneCore::alloc_permit_locked(slc_lane_class_t cls) noexcept {
 }
 
 void ResourceLaneCore::free_permit_locked(uint32_t permit_id) noexcept {
+    permits_[permit_id].active = false;
+    permits_[permit_id].acquire_ts_ns = 0u;
+    if (token_mode_) {
+        permits_[permit_id].gen = next_nonzero_permit_gen(permits_[permit_id].gen);
+    }
     if (permits_[permit_id].is_slow) {
         permits_[permit_id].is_slow = false;
         --active_slow_permits_;
@@ -297,9 +359,146 @@ void ResourceLaneCore::free_permit_locked(uint32_t permit_id) noexcept {
     stat_active_permits_.store(active_permits_, std::memory_order_relaxed);
 }
 
+bool ResourceLaneCore::can_grant_fast_path_locked(slc_lane_class_t cls) const noexcept {
+    if (cls == SLC_LANE_FAST) {
+        const bool throttled = !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
+                               !slow_quota_saturated_locked();
+        return fast_q_.empty() && !throttled && can_grant_fast_locked();
+    }
+    const bool slow_throttled =
+        !fast_q_.empty() && active_permits_ > 0u &&
+        slow_skip_count_ >= kMaxSlowSkips;
+    return slow_q_.empty() && !slow_throttled && can_grant_slow_locked();
+}
+
+void ResourceLaneCore::advance_fast_path_skips_locked(slc_lane_class_t cls) noexcept {
+    if (cls == SLC_LANE_FAST) {
+        slow_skip_count_ = 0u;
+        if (!slow_q_.empty()) {
+            if (fast_skip_count_ < UINT32_MAX) {
+                ++fast_skip_count_;
+            }
+        } else {
+            fast_skip_count_ = 0u;
+        }
+    } else {
+        fast_skip_count_ = 0u;
+        if (!fast_q_.empty()) {
+            ++slow_skip_count_;
+        } else {
+            slow_skip_count_ = 0u;
+        }
+    }
+}
+
+slc_lane_permit_t ResourceLaneCore::snapshot_fast_grant_locked(slc_lane_class_t cls) noexcept {
+    const uint64_t now_ns = track_latency_ ? monotonic_now_ns() : 0u;
+    const uint32_t pid = alloc_permit_locked(cls, now_ns);
+    const slc_permit_token_t tok = make_permit_token(lane_tag_, pid, permits_[pid].gen);
+    assert(tok != 0u);
+    stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
+    if (track_latency_) {
+        wait_hist_.record_us(0u);
+    }
+    slc_lane_permit_t out{};
+    out.token = tok;
+    out.permit_id = pid;
+    out.reserved0 = 0u;
+    out.permit_ctx = permits_[pid].ctx;
+    return out;
+}
+
+void ResourceLaneCore::commit_queued_op_locked(slc_op_storage_t* storage, GroupCore* grp,
+                                               uint32_t ordinal, slc_lane_class_t cls,
+                                               const slc_op_attrs_t& local_attrs,
+                                               CompletionQueueCore* cq, void* cb_or_cq_ctx,
+                                               bool is_token_mode, bool sync_handoff,
+                                               slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                               slc_lane_done_fn_t done_cb_or_null,
+                                               slc_op_t* out_op) noexcept {
+    const bool has_deadline = (local_attrs.queue_deadline_ms > 0u);
+    uint8_t flags = 0u;
+    if (has_deadline) {
+        flags |= OpState::kFlagHasDeadline;
+    }
+    if (cq != nullptr) {
+        flags |= OpState::kFlagHasCq;
+    }
+    if (track_latency_) {
+        flags |= OpState::kFlagTrackLatency;
+    }
+    if (sync_handoff) {
+        flags |= OpState::kFlagSyncWaiter;
+    }
+    if (is_token_mode) {
+        flags |= OpState::kFlagLanePermitToken;
+    }
+
+    OpState* op = new (storage) OpState();
+    op->owner = this;
+    op->owner_kind = OpOwnerKind::ResourceLane;
+    op->group = grp;
+    op->ordinal = ordinal;
+    op->lane_cls = cls;
+    op->sync_permit_handoff = sync_handoff;
+    op->op_flags = flags;
+    op->payload.lane = OpState::LaneFields{};
+    if (is_token_mode) {
+        op->payload.lane.rc_or_snap.snap_cancel_reason = static_cast<int32_t>(SLC_ERR_CANCELLED);
+        op->payload.lane.mode.token.permit_token = 0u;
+        op->payload.lane.mode.token.snap_watermark = UINT64_MAX;
+        op->payload.lane.mode.token.snap_next = nullptr;
+    } else {
+        op->payload.lane.rc_or_snap.lane_leaf_rc = SLC_OK;
+        op->payload.lane.mode.legacy.lane_leaf_fn = leaf_fn;
+        op->payload.lane.mode.legacy.lane_leaf_ctx = leaf_ctx;
+        op->payload.lane.mode.legacy.lane_done_cb = done_cb_or_null;
+    }
+    op->cb_ctx = cb_or_cq_ctx;
+    op->enqueue_ts_ns = track_latency_ ? monotonic_now_ns() : 0u;
+    op->deadline_abs_ms = has_deadline
+        ? saturating_add_ms(monotonic_now_ms(), local_attrs.queue_deadline_ms)
+        : 0u;
+    op->cq = cq;
+    op->cq_user_tag = (cq != nullptr) ? local_attrs.user_tag : 0u;
+    op->sync_word.store(OpState::kPhaseQueued, std::memory_order_release);
+
+    *out_op = reinterpret_cast<slc_op_t>(op);
+
+    if (grp != nullptr) {
+        grp->link_pending_op_locked(op);
+    }
+
+    const uint64_t seq = next_enq_seq_++;
+    if (cls == SLC_LANE_FAST) {
+        fast_q_.push(op, local_attrs.priority_key, seq);
+        stat_queued_fast_.store(fast_q_.count(), std::memory_order_relaxed);
+    } else {
+        slow_q_.push(op, local_attrs.priority_key, seq);
+        stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
+    }
+    ++queued_ops_;
+    if (has_deadline) {
+        if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
+            dl_tree_.insert(op);
+        }
+        ++active_deadline_ops_;
+    }
+    pending_ops_.fetch_add(1, std::memory_order_acq_rel);
+
+    if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE && has_deadline) {
+        if (armed_timer_deadline_ms_ == 0u || op->deadline_abs_ms < armed_timer_deadline_ms_) {
+            armed_timer_deadline_ms_ = op->deadline_abs_ms;
+            engine_->timer_heap().upsert_target_nonblocking(
+                this, TimerTargetKind::Lane, op->deadline_abs_ms, &timer_heap_idx_);
+        }
+    }
+}
+
 void ResourceLaneCore::grant_queued_op_locked(OpState* op,
                                               OpState*& batch_head,
                                               OpState*& batch_tail) noexcept {
+    /* Preserved verbatim from baseline src/core/resource_lane.cc:303-311 */
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     --queued_ops_;
     if ((op->op_flags & OpState::kFlagHasDeadline) != 0u) {
@@ -309,15 +508,25 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
         assert(active_deadline_ops_ > 0u);
         --active_deadline_ops_;
     }
+
+    /* Replaces ONLY baseline src/core/resource_lane.cc:312-320 */
+    const uint64_t now_ns = track_latency_ ? monotonic_now_ns() : 0u;
     if ((op->op_flags & OpState::kFlagTrackLatency) != 0u) {
-        wait_hist_.record_ns_diff(op->enqueue_ts_ns, monotonic_now_ns());
+        wait_hist_.record_ns_diff(op->enqueue_ts_ns, now_ns);
     }
-    const uint32_t pid = alloc_permit_locked(op->lane_cls);
+    const uint32_t pid = alloc_permit_locked(op->lane_cls, now_ns);
     op->payload.lane.permit_id = pid;
     op->payload.lane.permit_ctx = permits_[pid].ctx;
+    if (token_mode_) {
+        const slc_permit_token_t tok = make_permit_token(lane_tag_, pid, permits_[pid].gen);
+        assert(tok != 0u);
+        op->payload.lane.mode.token.permit_token = tok;
+    }
     op->result_code = SLC_OK;
     stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
     append_batch_node(batch_head, batch_tail, op);
+
+    /* Preserved verbatim from baseline src/core/resource_lane.cc:321-325 */
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_op_granted); fn != nullptr) {
         fn(op->group, op->ordinal);
@@ -330,7 +539,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
     if (closing_ || engine_->is_closing()) {
         return;
     }
-    const uint64_t drain_gen = cancel_table_.begin_drain_locked();
+    GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_);
+    const uint64_t drain_gen = snap_scope.gen;
     bool has_now = has_now_snapshot;
     uint64_t now_ms = now_snapshot_ms;
     auto get_now_ms = [&]() noexcept -> uint64_t {
@@ -349,7 +559,7 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
                 fn(fast_cand->group, fast_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason, token_mode_)) {
                 cancel_queued_op_locked(fast_cand, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -367,7 +577,7 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
                 fn(slow_cand->group, slow_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason, token_mode_)) {
                 cancel_queued_op_locked(slow_cand, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -465,6 +675,11 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         stat_total_cancellations_.fetch_add(1u, std::memory_order_relaxed);
     }
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
+    if (token_mode_) {
+        op->payload.lane.permit_id = 0u;
+        op->payload.lane.permit_ctx = nullptr;
+        op->payload.lane.mode.token.permit_token = 0u;
+    }
     op->result_code = reason;
     append_batch_node(batch_head, batch_tail, op);
 }
@@ -544,6 +759,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     if (out_op != nullptr) {
         *out_op = nullptr;
     }
+    if (token_mode_) {
+        return SLC_ERR_INVALID_ARG;
+    }
     if (cls > SLC_LANE_SLOW || storage == nullptr || leaf_fn == nullptr ||
         out_leaf_rc_if_ok == nullptr || out_op == nullptr) {
         return SLC_ERR_INVALID_ARG;
@@ -593,40 +811,8 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     }
 
     /* Read-only fast-path check */
-    bool fast_path = false;
-    if (cls == SLC_LANE_FAST) {
-        const bool throttled = !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
-                               !slow_quota_saturated_locked();
-        if (fast_q_.empty() && !throttled && can_grant_fast_locked()) {
-            fast_path = true;
-        }
-    } else {
-        const bool slow_throttled =
-            !fast_q_.empty() && active_permits_ > 0u &&
-            slow_skip_count_ >= kMaxSlowSkips;
-        if (slow_q_.empty() && !slow_throttled && can_grant_slow_locked()) {
-            fast_path = true;
-        }
-    }
-
-    if (fast_path) {
-        if (cls == SLC_LANE_FAST) {
-            slow_skip_count_ = 0;
-            if (!slow_q_.empty()) {
-                if (fast_skip_count_ < UINT32_MAX) {
-                    ++fast_skip_count_;
-                }
-            } else {
-                fast_skip_count_ = 0;
-            }
-        } else {
-            fast_skip_count_ = 0;
-            if (!fast_q_.empty()) {
-                ++slow_skip_count_;
-            } else {
-                slow_skip_count_ = 0;
-            }
-        }
+    if (can_grant_fast_path_locked(cls)) {
+        advance_fast_path_skips_locked(cls);
         const uint32_t pid = alloc_permit_locked(cls);
         stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
         if (track_latency_) {
@@ -710,74 +896,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     }
 
     /* Slow path (e): Infallible commit */
-    const bool has_deadline = (local_attrs.queue_deadline_ms > 0u);
-    uint8_t flags = 0u;
-    if (has_deadline) {
-        flags |= OpState::kFlagHasDeadline;
-    }
-    if (cq != nullptr) {
-        flags |= OpState::kFlagHasCq;
-    }
-    if (track_latency_) {
-        flags |= OpState::kFlagTrackLatency;
-    }
-    if (sync_handoff) {
-        flags |= OpState::kFlagSyncWaiter;
-    }
-
-    OpState* op = new (storage) OpState();
-    op->owner = this;
-    op->owner_kind = OpOwnerKind::ResourceLane;
-    op->group = grp;
-    op->ordinal = ordinal;
-    op->lane_cls = cls;
-    op->sync_permit_handoff = sync_handoff;
-    op->op_flags = flags;
-    op->payload.lane = OpState::LaneFields{};
-    op->payload.lane.lane_leaf_rc = SLC_OK;
-    op->payload.lane.lane_leaf_fn = leaf_fn;
-    op->payload.lane.lane_leaf_ctx = leaf_ctx;
-    op->payload.lane.lane_done_cb = done_cb_or_null;
-    op->cb_ctx = done_or_cq_ctx;
-    op->enqueue_ts_ns = track_latency_ ? monotonic_now_ns() : 0u;
-    op->deadline_abs_ms = has_deadline
-        ? saturating_add_ms(monotonic_now_ms(), local_attrs.queue_deadline_ms)
-        : 0u;
-    op->cq = cq;
-    op->cq_user_tag = (cq != nullptr) ? local_attrs.user_tag : 0u;
-    op->sync_word.store(OpState::kPhaseQueued, std::memory_order_release);
-
     *out_leaf_rc_if_ok = SLC_OK;
-    *out_op = reinterpret_cast<slc_op_t>(op);
-
-    if (grp != nullptr) {
-        grp->link_pending_op_locked(op);
-    }
-
-    const uint64_t seq = next_enq_seq_++;
-    if (cls == SLC_LANE_FAST) {
-        fast_q_.push(op, local_attrs.priority_key, seq);
-        stat_queued_fast_.store(fast_q_.count(), std::memory_order_relaxed);
-    } else {
-        slow_q_.push(op, local_attrs.priority_key, seq);
-        stat_queued_slow_.store(slow_q_.count(), std::memory_order_relaxed);
-    }
-    ++queued_ops_;
-    if (has_deadline) {
-        if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE) {
-            dl_tree_.insert(op);
-        }
-        ++active_deadline_ops_;
-    }
-    pending_ops_.fetch_add(1, std::memory_order_acq_rel);
-
-    if (deadline_mode_ == SLC_DEADLINE_MODE_ACTIVE && has_deadline) {
-        if (armed_timer_deadline_ms_ == 0u || op->deadline_abs_ms < armed_timer_deadline_ms_) {
-            armed_timer_deadline_ms_ = op->deadline_abs_ms;
-            engine_->timer_heap().upsert_target_nonblocking(
-                this, TimerTargetKind::Lane, op->deadline_abs_ms, &timer_heap_idx_);
-        }
-    }
+    commit_queued_op_locked(storage, grp, ordinal, cls, local_attrs, cq, done_or_cq_ctx,
+                            false, sync_handoff, leaf_fn, leaf_ctx, done_cb_or_null, out_op);
 
     mu_.unlock();
     if (grp != nullptr) {
@@ -787,11 +908,218 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     return SLC_PENDING;
 }
 
+slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
+                                               slc_lane_class_t cls,
+                                               slc_lane_permit_t* out_permit) noexcept {
+    if (out_permit != nullptr) {
+        std::memset(out_permit, 0, sizeof(*out_permit));
+    }
+    if (out_permit == nullptr || cls > SLC_LANE_SLOW || !token_mode_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (grp != nullptr && grp->engine() != engine_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    /* Global lock order: GroupCore::mu_ -> ResourceLaneCore::mu_ (strict try_lock) */
+    if (grp != nullptr) {
+        if (!grp->try_lock_mutex()) {
+            return SLC_ERR_BUSY;
+        }
+        slc_err_t admit_rc = SLC_OK;
+        if (!grp->check_op_admission_locked(ordinal, &admit_rc)) {
+            grp->unlock_mutex();
+            return admit_rc;
+        }
+    }
+
+    if (!mu_.try_lock()) {
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_BUSY;
+    }
+
+    if (closing_ || engine_->is_closing()) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    if (!can_grant_fast_path_locked(cls)) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_BUSY;
+    }
+
+    advance_fast_path_skips_locked(cls);
+    const slc_lane_permit_t granted = snapshot_fast_grant_locked(cls);
+    mu_.unlock();
+    if (grp != nullptr) {
+        grp->unlock_mutex();
+    }
+    *out_permit = granted;
+    return SLC_OK;
+}
+
+slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordinal,
+                                                 slc_lane_class_t cls,
+                                                 const slc_op_attrs_t* attrs,
+                                                 slc_op_storage_t* storage,
+                                                 void* cq_ctx,
+                                                 slc_lane_permit_t* out_permit_if_ok,
+                                                 slc_op_t* out_op) noexcept {
+    if (out_permit_if_ok != nullptr) {
+        std::memset(out_permit_if_ok, 0, sizeof(*out_permit_if_ok));
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (!token_mode_ || cls > SLC_LANE_SLOW || attrs == nullptr || storage == nullptr ||
+        out_permit_if_ok == nullptr || out_op == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    slc_op_attrs_t local_attrs{};
+    local_attrs.struct_size = static_cast<uint32_t>(sizeof(local_attrs));
+    local_attrs.abi_version = SLC_ABI_VERSION_1_3;
+    local_attrs.priority_key = SLC_LANE_PRIO_DEFAULT;
+    if (!copy_versioned_input_struct(attrs, local_attrs, kLaneOpAttrsBoundaries)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+
+    auto* const cq = reinterpret_cast<CompletionQueueCore*>(local_attrs.cq_or_null);
+    if (cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned() || cq->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (grp != nullptr && grp->engine() != engine_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (cq->is_closed()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    /* Global lock order: GroupCore::mu_ -> ResourceLaneCore::mu_ */
+    if (grp != nullptr) {
+        grp->lock_mutex();
+        slc_err_t admit_rc = SLC_OK;
+        if (!grp->check_op_admission_locked(ordinal, &admit_rc)) {
+            grp->unlock_mutex();
+            return admit_rc;
+        }
+    }
+
+    mu_.lock();
+    if (closing_ || engine_->is_closing()) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    if (can_grant_fast_path_locked(cls)) {
+        advance_fast_path_skips_locked(cls);
+        const slc_lane_permit_t granted = snapshot_fast_grant_locked(cls);
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        *out_permit_if_ok = granted;
+        *out_op = nullptr;
+        return SLC_OK;
+    }
+
+    /* Slow path (a): Overload fast-reject */
+    const bool overloaded =
+        (max_waiters_total_ > 0u && queued_ops_ >= static_cast<size_t>(max_waiters_total_)) ||
+        (cls == SLC_LANE_SLOW && max_waiters_slow_ > 0u &&
+         slow_q_.count() >= static_cast<size_t>(max_waiters_slow_));
+    if (overloaded) {
+        stat_total_overloaded_.fetch_add(1u, std::memory_order_relaxed);
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_OVERLOADED;
+    }
+
+    /* Slow path (b): Zero-alloc guarantee — NEVER call cancel_table_.ensure_capacity_for_locked() */
+
+    /* Slow path (c): Last failable step — bind CQ */
+    if (!cq->try_add_binding()) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    /* Slow path (d): Infallible commit */
+    commit_queued_op_locked(storage, grp, ordinal, cls, local_attrs, cq, cq_ctx,
+                            true, false, nullptr, nullptr, nullptr, out_op);
+
+    mu_.unlock();
+    if (grp != nullptr) {
+        grp->unlock_mutex();
+    }
+    return SLC_PENDING;
+}
+
+slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (!token_mode_ || token == 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    const uint32_t tok_tag = static_cast<uint32_t>((token >> kPermitTagShift) & kPermitLaneTagMask);
+    const uint32_t tok_gen = static_cast<uint32_t>((token >> kPermitGenShift) & kPermitGenMask);
+    const uint32_t pid     = static_cast<uint32_t>(token & kPermitIdMask);
+    if (tok_tag != lane_tag_ || tok_gen == 0u || pid >= capacity_k_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (!permits_[pid].active || permits_[pid].gen != tok_gen) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        if (track_latency_) {
+            exec_hist_.record_ns_diff(permits_[pid].acquire_ts_ns, monotonic_now_ns());
+        }
+        free_permit_locked(pid);
+        drain_fifo_locked(batch_head, batch_tail);
+    }
+
+    if (batch_head != nullptr) {
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return engine_->is_fork_poisoned() ? SLC_ERR_FORK_POISONED : SLC_OK;
+}
+
 slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                                      uint64_t priority_key, slc_lane_leaf_fn_t leaf_fn,
                                      void* leaf_ctx, slc_err_t* out_leaf_rc) noexcept {
     if (out_leaf_rc != nullptr) {
         *out_leaf_rc = SLC_OK;
+    }
+    if (token_mode_) {
+        return SLC_ERR_INVALID_ARG;
     }
     if (cls > SLC_LANE_SLOW || leaf_fn == nullptr) {
         return SLC_ERR_INVALID_ARG;
@@ -906,6 +1234,11 @@ void ResourceLaneCore::drain_after_group_cancel(OpState*& batch_head,
 
 void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept {
     LockGuard lk(mu_);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_lane_deadline_timer_locked); fn != nullptr) {
+        fn(this);
+    }
+#endif
     if (closing_ || engine_->is_closing()) {
         armed_timer_deadline_ms_ = 0u;
         return;
@@ -917,23 +1250,27 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
         return;
     }
 
-    const uint64_t drain_gen = cancel_table_.begin_drain_locked();
     const uint64_t now_ms = monotonic_now_ms();
     bool removed_any = false;
 
-    /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
-    while (OpState* op = dl_tree_.min()) {
-        if (now_ms < op->deadline_abs_ms) {
-            break;
+    {
+        GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_);
+        const uint64_t drain_gen = snap_scope.gen;
+
+        /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
+        while (OpState* op = dl_tree_.min()) {
+            if (now_ms < op->deadline_abs_ms) {
+                break;
+            }
+            slc_err_t reason = SLC_OK;
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason, token_mode_)) {
+                cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
+            } else {
+                cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
+                                        batch_head, batch_tail, true);
+            }
+            removed_any = true;
         }
-        slc_err_t reason = SLC_OK;
-        if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason)) {
-            cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
-        } else {
-            cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
-                                    batch_head, batch_tail, true);
-        }
-        removed_any = true;
     }
 
     if (removed_any) {

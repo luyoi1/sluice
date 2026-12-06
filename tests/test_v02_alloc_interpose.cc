@@ -165,6 +165,23 @@ extern "C" uint64_t sluice_test_free_calls() noexcept {
     return g_free_calls.load(std::memory_order_relaxed);
 }
 
+extern "C" int sluice_test_alloc_interpose_active() noexcept {
+    static std::atomic<int> s_checked{-1};
+    int v = s_checked.load(std::memory_order_acquire);
+    if (v >= 0) {
+        return v;
+    }
+    const uint64_t m0 = g_malloc_calls.load(std::memory_order_relaxed);
+    void* volatile p = std::malloc(16u);
+    const uint64_t m1 = g_malloc_calls.load(std::memory_order_relaxed);
+    if (p != nullptr) {
+        std::free(p);
+    }
+    v = (m1 > m0) ? 1 : 0;
+    s_checked.store(v, std::memory_order_release);
+    return v;
+}
+
 #elif defined(SLUICE_TEST_INTERPOSE_MALLOC) && defined(__APPLE__)
 
 namespace {
@@ -224,6 +241,23 @@ extern "C" uint64_t sluice_test_free_calls() noexcept {
     return g_free_calls.load(std::memory_order_relaxed);
 }
 
+extern "C" int sluice_test_alloc_interpose_active() noexcept {
+    static std::atomic<int> s_checked{-1};
+    int v = s_checked.load(std::memory_order_acquire);
+    if (v >= 0) {
+        return v;
+    }
+    const uint64_t m0 = g_malloc_calls.load(std::memory_order_relaxed);
+    void* volatile p = std::malloc(16u);
+    const uint64_t m1 = g_malloc_calls.load(std::memory_order_relaxed);
+    if (p != nullptr) {
+        std::free(p);
+    }
+    v = (m1 > m0) ? 1 : 0;
+    s_checked.store(v, std::memory_order_release);
+    return v;
+}
+
 #else
 
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {
@@ -232,6 +266,10 @@ extern "C" uint64_t sluice_test_malloc_calls() noexcept {
 
 extern "C" uint64_t sluice_test_free_calls() noexcept {
     return 0u;
+}
+
+extern "C" int sluice_test_alloc_interpose_active() noexcept {
+    return 0;
 }
 
 #endif

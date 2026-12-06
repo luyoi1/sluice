@@ -339,6 +339,72 @@ public:
             destroy_ctx));
     }
 
+    /// @SLUICE_1.4 zero-allocation intrusive task posting (available under SLUICE_CXX_FORBID_HEAP_ALLOC).
+    [[nodiscard]] Status post_node_raw(TaskNode& node,
+                                       Priority prio,
+                                       LaneClass cls,
+                                       slc_work_fn_t fn,
+                                       void* task_ctx = nullptr,
+                                       void (*destroy_ctx)(void*) = nullptr,
+                                       PriorityFlags flags = PriorityFlags::none) noexcept {
+        return status_from_raw(slc_engine_post_node(
+            handle_,
+            node.raw(),
+            to_raw_priority(prio, flags),
+            static_cast<slc_lane_class_t>(cls),
+            fn,
+            task_ctx,
+            destroy_ctx));
+    }
+
+    template <typename Fn>
+    [[nodiscard]] Status post_node(TaskNode& node,
+                                   Priority prio,
+                                   LaneClass cls,
+                                   InPlaceTask<Fn>& task,
+                                   PriorityFlags flags = PriorityFlags::none) noexcept {
+        return task.dispatch_with(
+            prio,
+            flags,
+            [this, &node, cls](slc_priority_t raw_prio,
+                               slc_work_fn_t fn,
+                               void* ctx,
+                               void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_engine_post_node(
+                    handle_, node.raw(), raw_prio, static_cast<slc_lane_class_t>(cls),
+                    fn, ctx, destroy_fn);
+            });
+    }
+
+    template <std::size_t Cap,
+              std::size_t Align,
+              typename Fn,
+              std::enable_if_t<is_storable_work_callable_v<Fn, Cap, Align>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowWorkCallable<Fn> &&
+                 (sizeof(std::decay_t<Fn>) <= Cap) &&
+                 (alignof(std::decay_t<Fn>) <= Align)
+#endif
+    [[nodiscard]] Status post_node(TaskNode& node,
+                                   InPlaceTaskStorage<Cap, Align>& slot,
+                                   Priority prio,
+                                   LaneClass cls,
+                                   Fn&& fn,
+                                   PriorityFlags flags = PriorityFlags::none) noexcept {
+        return slot.dispatch_with(
+            prio,
+            flags,
+            std::forward<Fn>(fn),
+            [this, &node, cls](slc_priority_t raw_prio,
+                               slc_work_fn_t invoke_fn,
+                               void* ctx,
+                               void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_engine_post_node(
+                    handle_, node.raw(), raw_prio, static_cast<slc_lane_class_t>(cls),
+                    invoke_fn, ctx, destroy_fn);
+            });
+    }
+
     template <typename Fn>
     [[nodiscard]] Status post_in_place(Priority prio,
                                        LaneClass cls,

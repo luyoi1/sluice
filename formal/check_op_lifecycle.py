@@ -2499,6 +2499,1039 @@ def run_lane_scenario(
     return len(visited), terminal_count
 
 
+# ==============================================================================
+# SLUICE_1.4 Dedicated Token-Mode ResourceLane Model (2 scenarios + 3 mutations)
+# ==============================================================================
+
+TOKEN_LANE_TAG = 0x1A5
+
+@dataclass(**_DC_KW)
+class TokenLaneConfig:
+    name: str
+    capacity_k: int
+    fast_reserve_k: int
+    max_fast_skips: int
+    max_slow_skips: int
+    max_intra_skips: int
+    ops: Tuple[Tuple[int, str, int, int], ...]  # (id, cls, prio_key, ordinal)
+    max_waiters_total: int = 0
+    max_waiters_slow: int = 0
+    enable_group_cancel: bool = False
+    enable_deadline: bool = False
+    enable_try_acquire: bool = True
+
+
+TOKEN_LANE_SCENARIOS = [
+    TokenLaneConfig(
+        name="token_lane_lifecycle_cq_cancel_close",
+        capacity_k=1,
+        fast_reserve_k=0,
+        max_fast_skips=2,
+        max_slow_skips=2,
+        max_intra_skips=2,
+        ops=((0, "Fast", 10, 0), (1, "Fast", 20, 1), (2, "Fast", 5, 2)),
+        max_waiters_total=2,
+        max_waiters_slow=0,
+        enable_group_cancel=True,
+        enable_deadline=True,
+        enable_try_acquire=True,
+    ),
+    TokenLaneConfig(
+        name="token_lane_cross_class_overload_priority",
+        capacity_k=2,
+        fast_reserve_k=1,
+        max_fast_skips=1,
+        max_slow_skips=1,
+        max_intra_skips=2,
+        ops=((0, "Fast", 10, 0), (1, "Slow", 20, 1), (2, "Slow", 5, 2), (3, "Fast", 1, 3)),
+        max_waiters_total=2,
+        max_waiters_slow=1,
+        enable_group_cancel=False,
+        enable_deadline=False,
+        enable_try_acquire=True,
+    ),
+]
+
+
+@dataclass(**_DC_KW)
+class TokenLaneState:
+    engine_closing: bool
+    lane_destroyed: bool
+    cancel_from: int
+    active_permits: int
+    active_slow_permits: int
+    fast_skip: int
+    slow_skip: int
+    fast_q: Tuple[int, ...]
+    slow_q: Tuple[int, ...]
+    fast_intra_skip: int
+    slow_intra_skip: int
+    slot_active: Tuple[bool, ...]
+    slot_gen: Tuple[int, ...]
+    slot_owner: Tuple[int, ...]
+    cq_closed: bool
+    cq_destroyed: bool
+    phases: Tuple[str, ...]
+    accepted_q: Tuple[bool, ...]
+    results: Tuple[str, ...]
+    permit_held: Tuple[bool, ...]
+    consumer_permits: Tuple[bool, ...]
+    issued_token: Tuple[Optional[Tuple[int, int, int]], ...]
+    delivered_count: Tuple[int, ...]
+    expired_q: Tuple[bool, ...]
+    leaf_exec_count: int
+    done_cb_count: int
+
+
+def _token_can_grant_fast(cfg: TokenLaneConfig, active: int) -> bool:
+    return active < cfg.capacity_k
+
+
+def _token_can_grant_slow(cfg: TokenLaneConfig, active: int, fast_q: Tuple[int, ...], fast_skip: int) -> bool:
+    if active < (cfg.capacity_k - cfg.fast_reserve_k):
+        return True
+    if cfg.fast_reserve_k == cfg.capacity_k and active == 0:
+        if (not fast_q) or fast_skip >= cfg.max_fast_skips:
+            return True
+    return False
+
+
+def _token_slow_quota_saturated(cfg: TokenLaneConfig, active_slow: int) -> bool:
+    if cfg.fast_reserve_k == cfg.capacity_k:
+        return active_slow > 0
+    return active_slow >= (cfg.capacity_k - cfg.fast_reserve_k)
+
+
+def _token_alloc_slot(slot_active: list, slot_gen: list, slot_owner: list, op_id: int) -> Tuple[int, Tuple[int, int, int]]:
+    for pid in range(len(slot_active)):
+        if not slot_active[pid]:
+            slot_active[pid] = True
+            slot_owner[pid] = op_id
+            return pid, (TOKEN_LANE_TAG, pid, slot_gen[pid])
+    raise AssertionError("[ERR_TOKEN_NO_FREE_SLOT] alloc_slot called with no free permit slot")
+
+
+def validate_and_release_token(
+    cfg: TokenLaneConfig,
+    s: TokenLaneState,
+    tok: Optional[Tuple[int, int, int]],
+    mutate_ignore_gen: bool = False,
+) -> Tuple[bool, TokenLaneState]:
+    """Unified production release validator: checks ONLY (tag, pid, gen, active), NEVER slot_owner."""
+    if tok is None:
+        return False, s
+    tok_tag, tok_pid, tok_gen = tok
+    if tok_tag != TOKEN_LANE_TAG or tok_gen == 0 or tok_pid < 0 or tok_pid >= cfg.capacity_k:
+        return False, s
+    if not s.slot_active[tok_pid]:
+        return False, s
+    if (not mutate_ignore_gen) and s.slot_gen[tok_pid] != tok_gen:
+        return False, s
+
+    sa = list(s.slot_active)
+    sg = list(s.slot_gen)
+    so = list(s.slot_owner)
+    pm = list(s.permit_held)
+    actual_owner = so[tok_pid]
+    sa[tok_pid] = False
+    sg[tok_pid] = sg[tok_pid] + 1
+    so[tok_pid] = -1
+    act = s.active_permits - 1
+    acts = s.active_slow_permits
+    if actual_owner >= 0:
+        pm[actual_owner] = False
+        if cfg.ops[actual_owner][1] == "Slow":
+            acts -= 1
+
+    ns = TokenLaneState(
+        s.engine_closing, s.lane_destroyed, s.cancel_from, act, acts,
+        s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+        tuple(sa), tuple(sg), tuple(so),
+        s.cq_closed, s.cq_destroyed,
+        s.phases, s.accepted_q, s.results, tuple(pm), s.consumer_permits,
+        s.issued_token, s.delivered_count, s.expired_q,
+        s.leaf_exec_count, s.done_cb_count,
+    )
+    return True, ns
+
+
+def _token_pick_next(cfg: TokenLaneConfig, q_tuple: Tuple[int, ...], intra_skip: int) -> Tuple[int, Tuple[int, ...], int]:
+    if not q_tuple:
+        return -1, q_tuple, 0
+    head_id = q_tuple[0]
+    if intra_skip >= cfg.max_intra_skips or len(q_tuple) == 1:
+        rest = q_tuple[1:]
+        return head_id, rest, 0
+    best_idx = 0
+    best_key = cfg.ops[head_id][2]
+    for i in range(1, len(q_tuple)):
+        k = cfg.ops[q_tuple[i]][2]
+        if k < best_key:
+            best_key = k
+            best_idx = i
+    chosen = q_tuple[best_idx]
+    rest = q_tuple[:best_idx] + q_tuple[best_idx + 1:]
+    if not rest:
+        return chosen, rest, 0
+    if best_idx == 0:
+        return chosen, rest, 0
+    return chosen, rest, intra_skip + 1
+
+
+def _token_peek_next(cfg: TokenLaneConfig, q_tuple: Tuple[int, ...], intra_skip: int) -> int:
+    if not q_tuple:
+        return -1
+    if intra_skip >= cfg.max_intra_skips or len(q_tuple) == 1:
+        return q_tuple[0]
+    best_idx = 0
+    best_key = cfg.ops[q_tuple[0]][2]
+    for i in range(1, len(q_tuple)):
+        k = cfg.ops[q_tuple[i]][2]
+        if k < best_key:
+            best_key = k
+            best_idx = i
+    return q_tuple[best_idx]
+
+
+def _token_remove_from_q(q_tuple: Tuple[int, ...], op_id: int, intra_skip: int) -> Tuple[Tuple[int, ...], int]:
+    idx = q_tuple.index(op_id)
+    rest = q_tuple[:idx] + q_tuple[idx + 1:]
+    if not rest:
+        return rest, 0
+    return rest, intra_skip
+
+
+def _token_drain_fifo(cfg: TokenLaneConfig, s: TokenLaneState, stats: dict) -> TokenLaneState:
+    if s.engine_closing or s.lane_destroyed:
+        return s
+    act = s.active_permits
+    acts = s.active_slow_permits
+    fs = s.fast_skip
+    ss = s.slow_skip
+    fq = s.fast_q
+    sq = s.slow_q
+    fi = s.fast_intra_skip
+    si = s.slow_intra_skip
+    sa = list(s.slot_active)
+    sg = list(s.slot_gen)
+    so = list(s.slot_owner)
+    ph = list(s.phases)
+    rs = list(s.results)
+    pm = list(s.permit_held)
+    it = list(s.issued_token)
+    ex = list(s.expired_q) if s.expired_q else None
+
+    while True:
+        fc = _token_peek_next(cfg, fq, fi)
+        if fc >= 0:
+            if cfg.ops[fc][3] >= s.cancel_from:
+                fq, fi = _token_remove_from_q(fq, fc, fi)
+                if not fq:
+                    ss = 0
+                ph[fc] = "Completing"
+                rs[fc] = "Cancelled"
+                if ex is not None:
+                    ex[fc] = False
+                continue
+            if ex is not None and ex[fc]:
+                fq, fi = _token_remove_from_q(fq, fc, fi)
+                if not fq:
+                    ss = 0
+                ph[fc] = "Completing"
+                rs[fc] = "Expired"
+                ex[fc] = False
+                assert (not pm[fc]) and (it[fc] is None), (
+                    f"[ERR_TOKEN_LAZY_ZOMBIE] [{cfg.name}] Lazy-expired fast op {fc} held permit/token"
+                )
+                continue
+        sc = _token_peek_next(cfg, sq, si)
+        if sc >= 0:
+            if cfg.ops[sc][3] >= s.cancel_from:
+                sq, si = _token_remove_from_q(sq, sc, si)
+                if not sq:
+                    fs = 0
+                ph[sc] = "Completing"
+                rs[sc] = "Cancelled"
+                if ex is not None:
+                    ex[sc] = False
+                continue
+            if ex is not None and ex[sc]:
+                sq, si = _token_remove_from_q(sq, sc, si)
+                if not sq:
+                    fs = 0
+                ph[sc] = "Completing"
+                rs[sc] = "Expired"
+                ex[sc] = False
+                assert (not pm[sc]) and (it[sc] is None), (
+                    f"[ERR_TOKEN_LAZY_ZOMBIE] [{cfg.name}] Lazy-expired slow op {sc} held permit/token"
+                )
+                continue
+
+        slow_throttled = bool(fq) and act > 0 and ss >= cfg.max_slow_skips
+
+        if sq and fs >= cfg.max_fast_skips:
+            if (not slow_throttled) and _token_can_grant_slow(cfg, act, fq, fs):
+                op_id, sq, si = _token_pick_next(cfg, sq, si)
+                pid, tok = _token_alloc_slot(sa, sg, so, op_id)
+                act += 1
+                acts += 1
+                ph[op_id] = "Completing"
+                rs[op_id] = "OK"
+                pm[op_id] = True
+                it[op_id] = tok
+                fs = 0
+                ss = ss + 1 if fq else 0
+                continue
+            if not _token_slow_quota_saturated(cfg, acts):
+                break
+
+        if fq and _token_can_grant_fast(cfg, act):
+            op_id, fq, fi = _token_pick_next(cfg, fq, fi)
+            pid, tok = _token_alloc_slot(sa, sg, so, op_id)
+            act += 1
+            ph[op_id] = "Completing"
+            rs[op_id] = "OK"
+            pm[op_id] = True
+            it[op_id] = tok
+            ss = 0
+            fs = fs + 1 if sq else 0
+            continue
+
+        if sq and (not slow_throttled) and _token_can_grant_slow(cfg, act, fq, fs):
+            op_id, sq, si = _token_pick_next(cfg, sq, si)
+            pid, tok = _token_alloc_slot(sa, sg, so, op_id)
+            act += 1
+            acts += 1
+            ph[op_id] = "Completing"
+            rs[op_id] = "OK"
+            pm[op_id] = True
+            it[op_id] = tok
+            fs = 0
+            ss = ss + 1 if fq else 0
+            continue
+
+        break
+
+    return TokenLaneState(
+        s.engine_closing, s.lane_destroyed, s.cancel_from, act, acts,
+        fs, ss, fq, sq, fi, si,
+        tuple(sa), tuple(sg), tuple(so),
+        s.cq_closed, s.cq_destroyed,
+        tuple(ph), s.accepted_q, tuple(rs), tuple(pm), s.consumer_permits,
+        tuple(it), s.delivered_count, tuple(ex) if ex is not None else (),
+        s.leaf_exec_count, s.done_cb_count,
+    )
+
+
+def token_cq_can_destroy(s: TokenLaneState) -> bool:
+    if s.cq_destroyed:
+        return False
+    return all(p not in ("Queued", "Completing", "CqPending") for p in s.phases)
+
+
+def token_lane_can_destroy(s: TokenLaneState) -> bool:
+    if s.lane_destroyed:
+        return False
+    return (
+        s.active_permits == 0
+        and (not s.fast_q)
+        and (not s.slow_q)
+        and all(p != "Completing" for p in s.phases)
+    )
+
+
+def token_lane_check_invariants(cfg: TokenLaneConfig, s: TokenLaneState, stats: dict) -> None:
+    n = len(cfg.ops)
+    assert s.leaf_exec_count == 0 and s.done_cb_count == 0, (
+        f"[{cfg.name}] Token Mode executed leaf_fn or done_cb: {s}"
+    )
+    assert 0 <= s.active_permits <= cfg.capacity_k, (
+        f"[{cfg.name}] active_permits out of bounds: {s}"
+    )
+    held_cnt = sum(1 for x in s.permit_held if x)
+    slot_cnt = sum(1 for x in s.slot_active if x)
+    assert s.active_permits == held_cnt == slot_cnt, (
+        f"[ERR_TOKEN_PERMIT_CONSERVATION] [{cfg.name}] active={s.active_permits} held={held_cnt} slots={slot_cnt}"
+    )
+    for pid in range(cfg.capacity_k):
+        if s.slot_active[pid]:
+            owner = s.slot_owner[pid]
+            assert 0 <= owner < n and s.permit_held[owner], (
+                f"[ERR_TOKEN_SLOT_OWNER] [{cfg.name}] pid={pid} owner={owner} state={s}"
+            )
+        else:
+            assert s.slot_owner[pid] == -1, f"[{cfg.name}] inactive slot has owner: {s}"
+    for i in range(n):
+        assert s.delivered_count[i] <= 1, f"[{cfg.name}] duplicate CQ delivery for op {i}: {s}"
+        if s.consumer_permits[i]:
+            assert s.permit_held[i] and s.issued_token[i] is not None, (
+                f"[ERR_TOKEN_CLOSE_REVOKE] [{cfg.name}] consumer permit revoked for op {i}: {s}"
+            )
+        if s.phases[i] in ("Completing", "CqPending") and s.results[i] == "OK":
+            assert s.permit_held[i] and s.issued_token[i] is not None, (
+                f"[ERR_TOKEN_CLOSE_REVOKE] [{cfg.name}] pending OK permit lost for op {i}: {s}"
+            )
+    if s.lane_destroyed:
+        assert s.active_permits == 0 and (not any(s.permit_held)) and (not any(s.slot_active)), (
+            f"[ERR_TOKEN_EARLY_LANE_DESTROY] [{cfg.name}] lane destroyed with active permit: {s}"
+        )
+        assert (not s.fast_q) and (not s.slow_q) and all(p != "Completing" for p in s.phases), (
+            f"[ERR_TOKEN_EARLY_LANE_DESTROY] [{cfg.name}] lane destroyed with queued/completing op: {s}"
+        )
+        for i in range(n):
+            assert not (s.phases[i] == "CqPending" and s.results[i] == "OK"), (
+                f"[ERR_TOKEN_EARLY_LANE_DESTROY] [{cfg.name}] lane destroyed while CqPending OK op {i} remains: {s}"
+            )
+    if (not s.engine_closing) and (not s.lane_destroyed):
+        has_unexpired_fast = any(
+            (not s.expired_q or not s.expired_q[x]) and cfg.ops[x][3] < s.cancel_from
+            for x in s.fast_q
+        )
+        if has_unexpired_fast and _token_can_grant_fast(cfg, s.active_permits):
+            throttled = bool(s.slow_q) and s.fast_skip >= cfg.max_fast_skips and (not _token_slow_quota_saturated(cfg, s.active_slow_permits))
+            assert throttled, f"[ERR_TOKEN_WORK_CONS] [{cfg.name}] Fast waiter starved with free slot: {s}"
+        has_unexpired_slow = any(
+            (not s.expired_q or not s.expired_q[x]) and cfg.ops[x][3] < s.cancel_from
+            for x in s.slow_q
+        )
+        if has_unexpired_slow and _token_can_grant_slow(cfg, s.active_permits, s.fast_q, s.fast_skip):
+            slow_throttled = bool(s.fast_q) and s.active_permits > 0 and s.slow_skip >= cfg.max_slow_skips
+            assert slow_throttled, f"[ERR_TOKEN_WORK_CONS] [{cfg.name}] Slow waiter starved with eligible slot: {s}"
+        if 0 < s.active_permits < cfg.capacity_k:
+            slow_blocked_by_reserve = has_unexpired_slow and (not _token_can_grant_slow(cfg, s.active_permits, s.fast_q, s.fast_skip))
+            fast_throttled_waiter = has_unexpired_fast and _token_can_grant_fast(cfg, s.active_permits)
+            if slow_blocked_by_reserve or fast_throttled_waiter:
+                stats["token_partial_active_work_cons"] += 1
+
+
+def token_lane_transitions(
+    cfg: TokenLaneConfig,
+    s: TokenLaneState,
+    stats: dict,
+    mutate_close_revokes_active: bool = False,
+    mutate_early_lane_destroy: bool = False,
+    mutate_ignore_gen: bool = False,
+):
+    next_states = []
+    n = len(cfg.ops)
+
+    # 1. TryAcquirePermit (gated only by not s.lane_destroyed)
+    if cfg.enable_try_acquire and (not s.lane_destroyed):
+        for i in range(n):
+            if s.phases[i] != "Init":
+                continue
+            _, cls, _, ordinal = cfg.ops[i]
+            if s.engine_closing or ordinal >= s.cancel_from:
+                continue
+            if cls == "Fast":
+                throttled = bool(s.slow_q) and s.fast_skip >= cfg.max_fast_skips and (not _token_slow_quota_saturated(cfg, s.active_slow_permits))
+                can_now = (not s.fast_q) and (not throttled) and _token_can_grant_fast(cfg, s.active_permits)
+            else:
+                slow_throttled = bool(s.fast_q) and s.active_permits > 0 and s.slow_skip >= cfg.max_slow_skips
+                can_now = (not s.slow_q) and (not slow_throttled) and _token_can_grant_slow(cfg, s.active_permits, s.fast_q, s.fast_skip)
+            if can_now:
+                sa = list(s.slot_active)
+                sg = list(s.slot_gen)
+                so = list(s.slot_owner)
+                pid, tok = _token_alloc_slot(sa, sg, so, i)
+                ph = list(s.phases)
+                rs = list(s.results)
+                pm = list(s.permit_held)
+                cp = list(s.consumer_permits)
+                it = list(s.issued_token)
+                ph[i] = "Done"
+                rs[i] = "OK"
+                pm[i] = True
+                cp[i] = True
+                it[i] = tok
+                fs = s.fast_skip
+                ss = s.slow_skip
+                acts = s.active_slow_permits
+                if cls == "Fast":
+                    ss = 0
+                    fs = fs + 1 if s.slow_q else 0
+                else:
+                    fs = 0
+                    ss = ss + 1 if s.fast_q else 0
+                    acts += 1
+                stats["token_try_ok"] += 1
+                next_states.append(TokenLaneState(
+                    s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits + 1, acts,
+                    fs, ss, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                    tuple(sa), tuple(sg), tuple(so),
+                    s.cq_closed, s.cq_destroyed,
+                    tuple(ph), s.accepted_q, tuple(rs), tuple(pm), tuple(cp),
+                    tuple(it), s.delivered_count, s.expired_q,
+                    s.leaf_exec_count, s.done_cb_count,
+                ))
+            else:
+                # TryBusy: read-only probe, strictly zero mutation
+                stats["token_try_busy_zero_mutate"] += 1
+
+    # 2. AcquirePermitAsync (gated by not s.lane_destroyed and not s.cq_destroyed)
+    if (not s.lane_destroyed) and (not s.cq_destroyed):
+        for i in range(n):
+            if s.phases[i] != "Init":
+                continue
+            _, cls, _, ordinal = cfg.ops[i]
+            if s.engine_closing or s.cq_closed or ordinal >= s.cancel_from:
+                ph = list(s.phases)
+                rs = list(s.results)
+                ph[i] = "Rejected"
+                rs[i] = "Closing" if (s.engine_closing or s.cq_closed) else "Cancelled"
+                next_states.append(TokenLaneState(
+                    s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                    s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                    s.slot_active, s.slot_gen, s.slot_owner,
+                    s.cq_closed, s.cq_destroyed,
+                    tuple(ph), s.accepted_q, tuple(rs), s.permit_held, s.consumer_permits,
+                    s.issued_token, s.delivered_count, s.expired_q,
+                    s.leaf_exec_count, s.done_cb_count,
+                ))
+                continue
+            if cls == "Fast":
+                throttled = bool(s.slow_q) and s.fast_skip >= cfg.max_fast_skips and (not _token_slow_quota_saturated(cfg, s.active_slow_permits))
+                can_now = (not s.fast_q) and (not throttled) and _token_can_grant_fast(cfg, s.active_permits)
+            else:
+                slow_throttled = bool(s.fast_q) and s.active_permits > 0 and s.slow_skip >= cfg.max_slow_skips
+                can_now = (not s.slow_q) and (not slow_throttled) and _token_can_grant_slow(cfg, s.active_permits, s.fast_q, s.fast_skip)
+            if can_now:
+                # Fast-path immediate grant (0 CQ events)
+                sa = list(s.slot_active)
+                sg = list(s.slot_gen)
+                so = list(s.slot_owner)
+                pid, tok = _token_alloc_slot(sa, sg, so, i)
+                ph = list(s.phases)
+                rs = list(s.results)
+                pm = list(s.permit_held)
+                cp = list(s.consumer_permits)
+                it = list(s.issued_token)
+                ph[i] = "Done"
+                rs[i] = "OK"
+                pm[i] = True
+                cp[i] = True
+                it[i] = tok
+                fs = s.fast_skip
+                ss = s.slow_skip
+                acts = s.active_slow_permits
+                if cls == "Fast":
+                    ss = 0
+                    fs = fs + 1 if s.slow_q else 0
+                else:
+                    fs = 0
+                    ss = ss + 1 if s.fast_q else 0
+                    acts += 1
+                next_states.append(TokenLaneState(
+                    s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits + 1, acts,
+                    fs, ss, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                    tuple(sa), tuple(sg), tuple(so),
+                    s.cq_closed, s.cq_destroyed,
+                    tuple(ph), s.accepted_q, tuple(rs), tuple(pm), tuple(cp),
+                    tuple(it), s.delivered_count, s.expired_q,
+                    s.leaf_exec_count, s.done_cb_count,
+                ))
+            else:
+                queued_total = len(s.fast_q) + len(s.slow_q)
+                overloaded = (
+                    (cfg.max_waiters_total > 0 and queued_total >= cfg.max_waiters_total)
+                    or (cls == "Slow" and cfg.max_waiters_slow > 0 and len(s.slow_q) >= cfg.max_waiters_slow)
+                )
+                if overloaded:
+                    ph = list(s.phases)
+                    rs = list(s.results)
+                    ph[i] = "Rejected"
+                    rs[i] = "Overloaded"
+                    next_states.append(TokenLaneState(
+                        s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                        s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                        s.slot_active, s.slot_gen, s.slot_owner,
+                        s.cq_closed, s.cq_destroyed,
+                        tuple(ph), s.accepted_q, tuple(rs), s.permit_held, s.consumer_permits,
+                        s.issued_token, s.delivered_count, s.expired_q,
+                        s.leaf_exec_count, s.done_cb_count,
+                    ))
+                else:
+                    if cls == "Fast" and cfg.max_waiters_slow > 0 and len(s.slow_q) >= cfg.max_waiters_slow:
+                        stats["token_overload_slow_full_fast_admitted"] += 1
+                    ph = list(s.phases)
+                    aq = list(s.accepted_q)
+                    ph[i] = "Queued"
+                    aq[i] = True
+                    fq = s.fast_q + (i,) if cls == "Fast" else s.fast_q
+                    sq = s.slow_q + (i,) if cls == "Slow" else s.slow_q
+                    next_states.append(TokenLaneState(
+                        s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                        s.fast_skip, s.slow_skip, fq, sq, s.fast_intra_skip, s.slow_intra_skip,
+                        s.slot_active, s.slot_gen, s.slot_owner,
+                        s.cq_closed, s.cq_destroyed,
+                        tuple(ph), tuple(aq), s.results, s.permit_held, s.consumer_permits,
+                        s.issued_token, s.delivered_count, s.expired_q,
+                        s.leaf_exec_count, s.done_cb_count,
+                    ))
+
+    # 3. CancelOp (gated by not s.lane_destroyed)
+    if not s.lane_destroyed:
+        for i in range(n):
+            if s.phases[i] == "Queued":
+                _, cls, _, _ = cfg.ops[i]
+                fq, sq = s.fast_q, s.slow_q
+                fi, si = s.fast_intra_skip, s.slow_intra_skip
+                fs, ss = s.fast_skip, s.slow_skip
+                if cls == "Fast":
+                    fq, fi = _token_remove_from_q(fq, i, fi)
+                    if not fq:
+                        ss = 0
+                else:
+                    sq, si = _token_remove_from_q(sq, i, si)
+                    if not sq:
+                        fs = 0
+                ph = list(s.phases)
+                rs = list(s.results)
+                ex = list(s.expired_q) if s.expired_q else None
+                ph[i] = "Completing"
+                rs[i] = "Cancelled"
+                if ex is not None:
+                    ex[i] = False
+                st = TokenLaneState(
+                    s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                    fs, ss, fq, sq, fi, si,
+                    s.slot_active, s.slot_gen, s.slot_owner,
+                    s.cq_closed, s.cq_destroyed,
+                    tuple(ph), s.accepted_q, tuple(rs), s.permit_held, s.consumer_permits,
+                    s.issued_token, s.delivered_count, tuple(ex) if ex is not None else (),
+                    s.leaf_exec_count, s.done_cb_count,
+                )
+                next_states.append(_token_drain_fifo(cfg, st, stats))
+            elif s.accepted_q[i] and s.phases[i] in ("Completing", "CqPending", "Done") and s.results[i] == "OK" and s.permit_held[i]:
+                # Cancel after grant on a real queued handle (accepted_q[i]) returns False and preserves permit_held
+                stats["token_cancel_vs_grant_preserved"] += 1
+
+    # 4. GroupCancel (gated by not s.lane_destroyed)
+    if cfg.enable_group_cancel and (not s.lane_destroyed):
+        for k in range(s.cancel_from):
+            fq = s.fast_q
+            sq = s.slow_q
+            fi, si = s.fast_intra_skip, s.slow_intra_skip
+            fs, ss = s.fast_skip, s.slow_skip
+            ph = list(s.phases)
+            rs = list(s.results)
+            ex = list(s.expired_q) if s.expired_q else None
+            removed_any = False
+            for x in list(fq):
+                if cfg.ops[x][3] >= k:
+                    fq, fi = _token_remove_from_q(fq, x, fi)
+                    ph[x] = "Completing"
+                    rs[x] = "Cancelled"
+                    if ex is not None:
+                        ex[x] = False
+                    removed_any = True
+            if not fq:
+                ss = 0
+            for x in list(sq):
+                if cfg.ops[x][3] >= k:
+                    sq, si = _token_remove_from_q(sq, x, si)
+                    ph[x] = "Completing"
+                    rs[x] = "Cancelled"
+                    if ex is not None:
+                        ex[x] = False
+                    removed_any = True
+            if not sq:
+                fs = 0
+            st = TokenLaneState(
+                s.engine_closing, s.lane_destroyed, k, s.active_permits, s.active_slow_permits,
+                fs, ss, fq, sq, fi, si,
+                s.slot_active, s.slot_gen, s.slot_owner,
+                s.cq_closed, s.cq_destroyed,
+                tuple(ph), s.accepted_q, tuple(rs), s.permit_held, s.consumer_permits,
+                s.issued_token, s.delivered_count, tuple(ex) if ex is not None else (),
+                s.leaf_exec_count, s.done_cb_count,
+            )
+            if removed_any:
+                st = _token_drain_fifo(cfg, st, stats)
+            next_states.append(st)
+
+    # 5. DeadlineExpire (ACTIVE direct removal) & DeadlineTick (LAZY mark expired in queue)
+    if cfg.enable_deadline and (not s.lane_destroyed):
+        for i in range(n):
+            if s.phases[i] == "Queued":
+                # 5a. LAZY DeadlineTick: mark queued op expired in-place; drained on subsequent ReleasePermit/Cancel
+                if (not s.engine_closing) and s.expired_q and (not s.expired_q[i]):
+                    ex_lazy = list(s.expired_q)
+                    ex_lazy[i] = True
+                    next_states.append(TokenLaneState(
+                        s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                        s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                        s.slot_active, s.slot_gen, s.slot_owner,
+                        s.cq_closed, s.cq_destroyed,
+                        s.phases, s.accepted_q, s.results, s.permit_held, s.consumer_permits,
+                        s.issued_token, s.delivered_count, tuple(ex_lazy),
+                        s.leaf_exec_count, s.done_cb_count,
+                    ))
+                # 5b. ACTIVE DeadlineExpire: timer directly removes queued op and emits Expired without token
+                if (not s.expired_q) or (not s.expired_q[i]):
+                    _, cls, _, _ = cfg.ops[i]
+                    fq, sq = s.fast_q, s.slow_q
+                    fi, si = s.fast_intra_skip, s.slow_intra_skip
+                    fs, ss = s.fast_skip, s.slow_skip
+                    if cls == "Fast":
+                        fq, fi = _token_remove_from_q(fq, i, fi)
+                        if not fq:
+                            ss = 0
+                    else:
+                        sq, si = _token_remove_from_q(sq, i, si)
+                        if not sq:
+                            fs = 0
+                    ph = list(s.phases)
+                    rs = list(s.results)
+                    ph[i] = "Completing"
+                    rs[i] = "Expired"
+                    assert (not s.permit_held[i]) and (s.issued_token[i] is None), (
+                        f"[ERR_TOKEN_ACTIVE_ZOMBIE] [{cfg.name}] Active-expired op {i} held permit/token"
+                    )
+                    stats["token_deadline_active_no_zombie_permit"] += 1
+                    st = TokenLaneState(
+                        s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                        fs, ss, fq, sq, fi, si,
+                        s.slot_active, s.slot_gen, s.slot_owner,
+                        s.cq_closed, s.cq_destroyed,
+                        tuple(ph), s.accepted_q, tuple(rs), s.permit_held, s.consumer_permits,
+                        s.issued_token, s.delivered_count, s.expired_q,
+                        s.leaf_exec_count, s.done_cb_count,
+                    )
+                    next_states.append(_token_drain_fifo(cfg, st, stats))
+
+    # 6. EngineClose
+    if not s.engine_closing:
+        ph = list(s.phases)
+        rs = list(s.results)
+        ex_close = list(s.expired_q) if s.expired_q else None
+        if not s.lane_destroyed:
+            for x in s.fast_q:
+                ph[x] = "Completing"
+                rs[x] = "Closing"
+                if ex_close is not None:
+                    ex_close[x] = False
+            for x in s.slow_q:
+                ph[x] = "Completing"
+                rs[x] = "Closing"
+                if ex_close is not None:
+                    ex_close[x] = False
+        act = s.active_permits
+        acts = s.active_slow_permits
+        pm = s.permit_held
+        sa = s.slot_active
+        so = s.slot_owner
+        if mutate_close_revokes_active and act > 0:
+            act = 0
+            acts = 0
+            pm = (False,) * n
+            sa = (False,) * cfg.capacity_k
+            so = (-1,) * cfg.capacity_k
+        elif act > 0:
+            stats["token_close_preserved_active_permit"] += 1
+        next_states.append(TokenLaneState(
+            True, s.lane_destroyed, s.cancel_from, act, acts,
+            s.fast_skip, s.slow_skip, (), (), 0, 0,
+            sa, s.slot_gen, so,
+            s.cq_closed, s.cq_destroyed,
+            tuple(ph), s.accepted_q, tuple(rs), pm, s.consumer_permits,
+            s.issued_token, s.delivered_count, tuple(ex_close) if ex_close is not None else (),
+            s.leaf_exec_count, s.done_cb_count,
+        ))
+
+    # 7. CompleteDispatch (Completing -> CqPending)
+    for i in range(n):
+        if s.phases[i] == "Completing":
+            assert (not s.cq_destroyed) and (not s.lane_destroyed), (
+                f"[{cfg.name}] CompleteDispatch with destroyed CQ/Lane: {s}"
+            )
+            if s.results[i] == "OK":
+                assert s.issued_token[i] is not None, f"[{cfg.name}] OK op missing issued_token: {s}"
+            ph = list(s.phases)
+            ph[i] = "CqPending"
+            next_states.append(TokenLaneState(
+                s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                s.slot_active, s.slot_gen, s.slot_owner,
+                s.cq_closed, s.cq_destroyed,
+                tuple(ph), s.accepted_q, s.results, s.permit_held, s.consumer_permits,
+                s.issued_token, s.delivered_count, s.expired_q,
+                s.leaf_exec_count, s.done_cb_count,
+            ))
+
+    # 8. CqDrain (gated ONLY by not s.cq_destroyed; allows error drain after lane_destroyed!)
+    if not s.cq_destroyed:
+        for i in range(n):
+            if s.phases[i] == "CqPending":
+                if s.lane_destroyed:
+                    assert s.results[i] != "OK", (
+                        f"[ERR_TOKEN_EARLY_LANE_DESTROY] [{cfg.name}] Draining OK permit after lane destroy: {s}"
+                    )
+                    stats["token_drain_error_after_lane_destroy"] += 1
+                ph = list(s.phases)
+                dc = list(s.delivered_count)
+                cp = list(s.consumer_permits)
+                ph[i] = "Done"
+                dc[i] += 1
+                if s.results[i] == "OK":
+                    cp[i] = True
+                next_states.append(TokenLaneState(
+                    s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+                    s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                    s.slot_active, s.slot_gen, s.slot_owner,
+                    s.cq_closed, s.cq_destroyed,
+                    tuple(ph), s.accepted_q, s.results, s.permit_held, tuple(cp),
+                    s.issued_token, tuple(dc), s.expired_q,
+                    s.leaf_exec_count, s.done_cb_count,
+                ))
+
+    # 9. ReleasePermit (gated ONLY by not s.lane_destroyed and consumer_permits[i]; allows release after cq_destroyed!)
+    if not s.lane_destroyed:
+        for i in range(n):
+            if s.consumer_permits[i]:
+                if s.engine_closing:
+                    stats["token_release_during_closing"] += 1
+                if s.cq_destroyed:
+                    stats["token_release_after_cq_destroy"] += 1
+                pre_expired = s.expired_q
+                pre_phases = s.phases
+                ok, st = validate_and_release_token(cfg, s, s.issued_token[i], mutate_ignore_gen=mutate_ignore_gen)
+                assert ok, f"[{cfg.name}] Valid ReleasePermit unexpectedly rejected for op {i}: {s}"
+                cp = list(st.consumer_permits)
+                cp[i] = False
+                st = TokenLaneState(
+                    st.engine_closing, st.lane_destroyed, st.cancel_from, st.active_permits, st.active_slow_permits,
+                    st.fast_skip, st.slow_skip, st.fast_q, st.slow_q, st.fast_intra_skip, st.slow_intra_skip,
+                    st.slot_active, st.slot_gen, st.slot_owner,
+                    st.cq_closed, st.cq_destroyed,
+                    st.phases, st.accepted_q, st.results, st.permit_held, tuple(cp),
+                    st.issued_token, st.delivered_count, st.expired_q,
+                    st.leaf_exec_count, st.done_cb_count,
+                )
+                if not st.engine_closing:
+                    st = _token_drain_fifo(cfg, st, stats)
+                if pre_expired:
+                    for j in range(n):
+                        if pre_expired[j] and pre_phases[j] == "Queued" and st.phases[j] != "Queued":
+                            assert (
+                                st.results[j] != "OK"
+                                and (not st.permit_held[j])
+                                and (st.issued_token[j] is None)
+                            ), (
+                                f"[ERR_TOKEN_RELEASE_EXPIRED_GRANT] [{cfg.name}] "
+                                f"Release granted permit/token to already-expired waiter op {j}: {st}"
+                            )
+                            if st.results[j] == "Expired":
+                                stats["token_deadline_lazy_drain_no_zombie_permit"] += 1
+                next_states.append(st)
+
+    # 10. StaleRelease (read-only invariant probe; stale_released_ops strictly ONLY consumer-released Done ops!)
+    if not s.lane_destroyed:
+        stale_released_ops = [
+            j for j in range(n)
+            if s.phases[j] == "Done" and s.issued_token[j] is not None and (not s.consumer_permits[j])
+        ]
+        assert all(s.phases[j] == "Done" for j in stale_released_ops)
+        for b in range(n):
+            if s.phases[b] in ("Completing", "CqPending") and s.results[b] == "OK" and s.issued_token[b] is not None:
+                assert b not in stale_released_ops, (
+                    f"[{cfg.name}] Undrained OK op {b} erroneously included in stale_released_ops!"
+                )
+                stats["token_undrained_grant_excluded_from_stale"] += 1
+
+        candidates = [None, (TOKEN_LANE_TAG + 1, 0, 1), (TOKEN_LANE_TAG, cfg.capacity_k, 1)]
+        for j in stale_released_ops:
+            candidates.append(s.issued_token[j])
+
+        for tok in candidates:
+            ok, st2 = validate_and_release_token(cfg, s, tok, mutate_ignore_gen=mutate_ignore_gen)
+            assert (not ok) and (st2 == s), (
+                f"[ERR_TOKEN_STALE_RELEASE] [{cfg.name}] Stale/invalid token {tok} was accepted! state={s}"
+            )
+            stats["token_stale_release_rejected"] += 1
+            if tok is not None and tok[0] == TOKEN_LANE_TAG and 0 <= tok[1] < cfg.capacity_k:
+                pid = tok[1]
+                if s.slot_active[pid]:
+                    assert st2.slot_active[pid] and st2.slot_owner[pid] == s.slot_owner[pid] and st2.slot_gen[pid] == s.slot_gen[pid]
+                    stats["token_stale_after_reoccupy_rejected"] += 1
+
+    # 11. CqClose & CqDestroy
+    if (not s.cq_closed) and (not s.cq_destroyed):
+        next_states.append(TokenLaneState(
+            s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+            s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+            s.slot_active, s.slot_gen, s.slot_owner,
+            True, s.cq_destroyed,
+            s.phases, s.accepted_q, s.results, s.permit_held, s.consumer_permits,
+            s.issued_token, s.delivered_count, s.expired_q,
+            s.leaf_exec_count, s.done_cb_count,
+        ))
+    if token_cq_can_destroy(s):
+        if any(s.consumer_permits):
+            stats["token_cq_destroy_while_permit_held"] += 1
+        next_states.append(TokenLaneState(
+            s.engine_closing, s.lane_destroyed, s.cancel_from, s.active_permits, s.active_slow_permits,
+            s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+            s.slot_active, s.slot_gen, s.slot_owner,
+            s.cq_closed, True,
+            s.phases, s.accepted_q, s.results, s.permit_held, s.consumer_permits,
+            s.issued_token, s.delivered_count, s.expired_q,
+            s.leaf_exec_count, s.done_cb_count,
+        ))
+
+    # 12. LaneDestroy
+    if not s.lane_destroyed:
+        can_destroy = token_lane_can_destroy(s)
+        if mutate_early_lane_destroy and any(s.phases[i] == "CqPending" and s.results[i] == "OK" for i in range(n)):
+            can_destroy = True
+        if can_destroy:
+            stats["token_lane_destroy_ok"] += 1
+            next_states.append(TokenLaneState(
+                s.engine_closing, True, s.cancel_from, s.active_permits, s.active_slow_permits,
+                s.fast_skip, s.slow_skip, s.fast_q, s.slow_q, s.fast_intra_skip, s.slow_intra_skip,
+                s.slot_active, s.slot_gen, s.slot_owner,
+                s.cq_closed, s.cq_destroyed,
+                s.phases, s.accepted_q, s.results, s.permit_held, s.consumer_permits,
+                s.issued_token, s.delivered_count, s.expired_q,
+                s.leaf_exec_count, s.done_cb_count,
+            ))
+        else:
+            if any(s.phases[i] == "CqPending" and s.results[i] == "OK" for i in range(n)):
+                stats["token_lane_destroy_busy_while_cq_pending_ok"] += 1
+
+    return next_states
+
+
+def run_token_lane_scenario(
+    cfg: TokenLaneConfig,
+    mutate_close_revokes_active: bool = False,
+    mutate_early_lane_destroy: bool = False,
+    mutate_ignore_gen: bool = False,
+    quiet: bool = False,
+):
+    t0 = time.monotonic()
+    n = len(cfg.ops)
+    init = TokenLaneState(
+        engine_closing=False,
+        lane_destroyed=False,
+        cancel_from=n,
+        active_permits=0,
+        active_slow_permits=0,
+        fast_skip=0,
+        slow_skip=0,
+        fast_q=(),
+        slow_q=(),
+        fast_intra_skip=0,
+        slow_intra_skip=0,
+        slot_active=(False,) * cfg.capacity_k,
+        slot_gen=(1,) * cfg.capacity_k,
+        slot_owner=(-1,) * cfg.capacity_k,
+        cq_closed=False,
+        cq_destroyed=False,
+        phases=("Init",) * n,
+        accepted_q=(False,) * n,
+        results=("None",) * n,
+        permit_held=(False,) * n,
+        consumer_permits=(False,) * n,
+        issued_token=(None,) * n,
+        delivered_count=(0,) * n,
+        expired_q=(False,) * n if cfg.enable_deadline else (),
+        leaf_exec_count=0,
+        done_cb_count=0,
+    )
+
+    visited = {init}
+    q = deque([init])
+    terminal_count = 0
+    stats = {
+        "token_try_ok": 0,
+        "token_try_busy_zero_mutate": 0,
+        "token_cancel_vs_grant_preserved": 0,
+        "token_close_preserved_active_permit": 0,
+        "token_release_during_closing": 0,
+        "token_lane_destroy_busy_while_cq_pending_ok": 0,
+        "token_cq_destroy_while_permit_held": 0,
+        "token_release_after_cq_destroy": 0,
+        "token_drain_error_after_lane_destroy": 0,
+        "token_stale_release_rejected": 0,
+        "token_undrained_grant_excluded_from_stale": 0,
+        "token_stale_after_reoccupy_rejected": 0,
+        "token_deadline_active_no_zombie_permit": 0,
+        "token_deadline_lazy_drain_no_zombie_permit": 0,
+        "token_overload_slow_full_fast_admitted": 0,
+        "token_partial_active_work_cons": 0,
+        "token_lane_destroy_ok": 0,
+    }
+
+    while q:
+        cur = q.popleft()
+        token_lane_check_invariants(cfg, cur, stats)
+        nxt = token_lane_transitions(
+            cfg, cur, stats,
+            mutate_close_revokes_active=mutate_close_revokes_active,
+            mutate_early_lane_destroy=mutate_early_lane_destroy,
+            mutate_ignore_gen=mutate_ignore_gen,
+        )
+        if not nxt:
+            terminal_count += 1
+            assert cur.engine_closing and cur.lane_destroyed and cur.cq_destroyed and cur.active_permits == 0, (
+                f"[{cfg.name}] Unexpected non-terminal deadlock: {cur}"
+            )
+            for op_id in range(n):
+                assert cur.phases[op_id] in ("Init", "Done", "Rejected")
+                if cur.accepted_q[op_id]:
+                    assert cur.delivered_count[op_id] == 1
+                else:
+                    assert cur.delivered_count[op_id] == 0
+        for st in nxt:
+            if st not in visited:
+                visited.add(st)
+                q.append(st)
+
+    if cfg.name == "token_lane_lifecycle_cq_cancel_close":
+        required = (
+            "token_try_ok",
+            "token_try_busy_zero_mutate",
+            "token_cancel_vs_grant_preserved",
+            "token_close_preserved_active_permit",
+            "token_release_during_closing",
+            "token_lane_destroy_busy_while_cq_pending_ok",
+            "token_cq_destroy_while_permit_held",
+            "token_release_after_cq_destroy",
+            "token_drain_error_after_lane_destroy",
+            "token_stale_release_rejected",
+            "token_undrained_grant_excluded_from_stale",
+            "token_stale_after_reoccupy_rejected",
+            "token_deadline_active_no_zombie_permit",
+            "token_deadline_lazy_drain_no_zombie_permit",
+        )
+        for key in required:
+            assert stats[key] > 0, f"[{cfg.name}] Mandatory witness '{key}' never reached!"
+    elif cfg.name == "token_lane_cross_class_overload_priority":
+        required = (
+            "token_overload_slow_full_fast_admitted",
+            "token_partial_active_work_cons",
+            "token_try_ok",
+            "token_try_busy_zero_mutate",
+            "token_lane_destroy_ok",
+        )
+        for key in required:
+            assert stats[key] > 0, f"[{cfg.name}] Mandatory witness '{key}' never reached!"
+
+    dt = time.monotonic() - t0
+    if not quiet:
+        print(
+            f"check_op_lifecycle.py [TokenLane:{cfg.name}] PASSED: "
+            f"{len(visited)} states, {terminal_count} terminal, 0 violations | "
+            f"lazy_exp={stats['token_deadline_lazy_drain_no_zombie_permit']}, "
+            f"active_exp={stats['token_deadline_active_no_zombie_permit']}, "
+            f"try_ok={stats['token_try_ok']}, try_busy={stats['token_try_busy_zero_mutate']}, "
+            f"cancel_vs_grant={stats['token_cancel_vs_grant_preserved']} ({dt:.2f}s).",
+            flush=True,
+        )
+    return len(visited), terminal_count
+
+
 def run_self_test():
     """Verify all mandatory mutations are caught by their exact expected invariant tags."""
     mutations = [
@@ -2583,6 +3616,33 @@ def run_self_test():
                 quiet=True,
             ),
         ),
+        (
+            "token_close_revokes_active_permit",
+            "[ERR_TOKEN_CLOSE_REVOKE]",
+            lambda: run_token_lane_scenario(
+                next(c for c in TOKEN_LANE_SCENARIOS if c.name == "token_lane_lifecycle_cq_cancel_close"),
+                mutate_close_revokes_active=True,
+                quiet=True,
+            ),
+        ),
+        (
+            "token_early_lane_destroy_with_pending_ok",
+            "[ERR_TOKEN_EARLY_LANE_DESTROY]",
+            lambda: run_token_lane_scenario(
+                next(c for c in TOKEN_LANE_SCENARIOS if c.name == "token_lane_lifecycle_cq_cancel_close"),
+                mutate_early_lane_destroy=True,
+                quiet=True,
+            ),
+        ),
+        (
+            "token_stale_release_ignores_gen",
+            "[ERR_TOKEN_STALE_RELEASE]",
+            lambda: run_token_lane_scenario(
+                next(c for c in TOKEN_LANE_SCENARIOS if c.name == "token_lane_lifecycle_cq_cancel_close"),
+                mutate_ignore_gen=True,
+                quiet=True,
+            ),
+        ),
     ]
 
     for name, expected_tag, fn in mutations:
@@ -2612,6 +3672,8 @@ def _run_job(job):
     kind, cfg = job
     if kind == "gate":
         return run_scenario(cfg)
+    if kind == "token_lane":
+        return run_token_lane_scenario(cfg)
     return run_lane_scenario(cfg)
 
 
@@ -2630,7 +3692,11 @@ def main():
     t0 = time.monotonic()
     total_states = 0
     total_terminals = 0
-    jobs = [("gate", cfg) for cfg in SCENARIOS] + [("lane", lcfg) for lcfg in LANE_SCENARIOS]
+    jobs = (
+        [("gate", cfg) for cfg in SCENARIOS]
+        + [("lane", lcfg) for lcfg in LANE_SCENARIOS]
+        + [("token_lane", tcfg) for tcfg in TOKEN_LANE_SCENARIOS]
+    )
     max_workers = min(8, os.cpu_count() or 4, len(jobs))
     with ProcessPoolExecutor(max_workers=max_workers) as pool:
         for s_cnt, t_cnt in pool.map(_run_job, jobs):
@@ -2651,7 +3717,8 @@ def main():
         f"Formal model time budget exceeded: {elapsed:.2f}s >= {max_seconds:.2f}s"
     )
     print(
-        f"check_op_lifecycle.py TOTAL PASSED: {len(SCENARIOS)} Gate + {len(LANE_SCENARIOS)} Lane scenarios, "
+        f"check_op_lifecycle.py TOTAL PASSED: {len(SCENARIOS)} Gate + {len(LANE_SCENARIOS)} Lane + "
+        f"{len(TOKEN_LANE_SCENARIOS)} TokenLane scenarios, "
         f"{total_states} reachable states, {total_terminals} terminal states, 0 violations ({elapsed:.2f}s, budget<{max_seconds:.2f}s).",
         flush=True,
     )

@@ -75,6 +75,16 @@ template <typename E>
     return Unexpected<std::decay_t<E>>(std::forward<E>(e));
 }
 
+namespace detail {
+
+template <typename T>
+struct is_rvalue_arrow_disabled : std::false_type {};
+
+template <typename T>
+inline constexpr bool is_rvalue_arrow_disabled_v = is_rvalue_arrow_disabled<T>::value;
+
+} // namespace detail
+
 template <typename T, typename E = Error>
 class Expected;
 
@@ -470,13 +480,48 @@ struct expected_default_ctor_base<T, E, false> : expected_move_assign_base<T, E>
     expected_default_ctor_base& operator=(expected_default_ctor_base&&) = default;
 };
 
+template <typename Derived, typename T, bool DisableRvalueArrow = is_rvalue_arrow_disabled_v<T>>
+struct ExpectedArrowBase {
+    [[nodiscard]] constexpr T* operator->() noexcept {
+        auto* self = static_cast<Derived*>(this);
+        assert(self->has_val_ && "Expected::operator-> called on error state");
+        return std::addressof(self->val_);
+    }
+
+    [[nodiscard]] constexpr const T* operator->() const noexcept {
+        const auto* self = static_cast<const Derived*>(this);
+        assert(self->has_val_ && "Expected::operator-> called on error state");
+        return std::addressof(self->val_);
+    }
+};
+
+template <typename Derived, typename T>
+struct ExpectedArrowBase<Derived, T, true> {
+    [[nodiscard]] constexpr T* operator->() & noexcept {
+        auto* self = static_cast<Derived*>(this);
+        assert(self->has_val_ && "Expected::operator-> called on error state");
+        return std::addressof(self->val_);
+    }
+
+    [[nodiscard]] constexpr const T* operator->() const& noexcept {
+        const auto* self = static_cast<const Derived*>(this);
+        assert(self->has_val_ && "Expected::operator-> called on error state");
+        return std::addressof(self->val_);
+    }
+
+    T* operator->() && = delete;
+    const T* operator->() const&& = delete;
+};
+
 } // namespace detail
 
 /**
  * Exception-free Expected<T, E> value-or-error sum type.
  */
 template <typename T, typename E>
-class [[nodiscard]] Expected : private detail::expected_default_ctor_base<T, E> {
+class [[nodiscard]] Expected
+    : private detail::expected_default_ctor_base<T, E>,
+      public detail::ExpectedArrowBase<Expected<T, E>, T> {
     static_assert(!std::is_reference_v<T>, "Expected<T&, E> is not supported");
     static_assert(!std::is_reference_v<E>, "Expected<T, E&> is not supported");
     static_assert(!std::is_void_v<E>, "Expected<T, void> is not supported");
@@ -484,6 +529,10 @@ class [[nodiscard]] Expected : private detail::expected_default_ctor_base<T, E> 
     static_assert(!std::is_same_v<std::remove_cv_t<T>, unexpect_t>, "Expected<unexpect_t, E> is ill-formed");
 
     using base_t = detail::expected_default_ctor_base<T, E>;
+    using arrow_base_t = detail::ExpectedArrowBase<Expected<T, E>, T>;
+
+    template <typename, typename, bool>
+    friend struct detail::ExpectedArrowBase;
 
 public:
     using value_type = T;
@@ -666,15 +715,7 @@ public:
         return std::move(this->val_);
     }
 
-    [[nodiscard]] constexpr T* operator->() noexcept {
-        assert(this->has_val_ && "Expected::operator-> called on error state");
-        return std::addressof(this->val_);
-    }
-
-    [[nodiscard]] constexpr const T* operator->() const noexcept {
-        assert(this->has_val_ && "Expected::operator-> called on error state");
-        return std::addressof(this->val_);
-    }
+    using arrow_base_t::operator->;
 
     [[nodiscard]] constexpr E& error() & noexcept {
         assert(!this->has_val_ && "Expected::error called on value state");

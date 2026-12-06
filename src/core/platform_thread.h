@@ -32,6 +32,7 @@ public:
     Mutex& operator=(const Mutex&) = delete;
 
     void lock() noexcept;
+    bool try_lock() noexcept;
     void unlock() noexcept;
 
 #if defined(_WIN32)

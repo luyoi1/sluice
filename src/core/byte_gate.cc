@@ -15,6 +15,7 @@
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_release_drained, (void))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_before_op_check, (void* grp, uint32_t ordinal))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_op_granted, (void* grp, uint32_t ordinal))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_deadline_timer_locked, (void* gate))
 #endif
 
 namespace sluice {
@@ -22,7 +23,7 @@ namespace core {
 
 namespace {
 
-constexpr uint32_t kTokenIdxBits     = 20u;
+constexpr uint32_t kTokenIdxBits     = ByteGateCore::kLeaseSlotIndexBits;
 constexpr uint32_t kTokenGenBits     = 24u;
 constexpr uint32_t kTokenGateTagBits = 20u;
 
@@ -32,7 +33,6 @@ constexpr uint32_t kTokenGateTagMask = (1u << kTokenGateTagBits) - 1u;
 
 constexpr uint32_t kTokenGenShift     = kTokenIdxBits;
 constexpr uint32_t kTokenGateTagShift = kTokenIdxBits + kTokenGenBits;
-constexpr size_t   kMaxLeaseSlots     = (size_t{1} << kTokenIdxBits);
 
 constexpr size_t kGateOptsBoundaries[] = {
     offsetof(slc_gate_options_t, abi_version) + sizeof(uint32_t),
@@ -44,7 +44,9 @@ constexpr size_t kGateOptsBoundaries[] = {
     offsetof(slc_gate_options_t, deadline_mode) + sizeof(uint32_t),
     offsetof(slc_gate_options_t, max_queued_bytes) + sizeof(int64_t),
     offsetof(slc_gate_options_t, flags) + sizeof(uint32_t),
-    sizeof(slc_gate_options_t),
+    offsetof(slc_gate_options_t, reserved0) + sizeof(uint32_t),             /* 56B (SLUICE_1.3) */
+    offsetof(slc_gate_options_t, prealloc_lease_slots) + sizeof(uint32_t),  /* 60B */
+    sizeof(slc_gate_options_t),                                             /* 64B (SLUICE_1.4) */
 };
 
 constexpr size_t kGateOpAttrsBoundaries[] = {
@@ -125,7 +127,7 @@ slc_err_t ByteGateCore::create(EngineCore* engine, int64_t total_bytes, int64_t 
     }
     slc_gate_options_t opts{};
     opts.struct_size = static_cast<uint32_t>(sizeof(opts));
-    opts.abi_version = SLC_ABI_VERSION_1_3;
+    opts.abi_version = SLC_ABI_VERSION_1_4;
     opts.total_bytes = total_bytes;
     opts.fast_reserve_bytes = fast_reserve_bytes;
     opts.clamp_oversized = clamp_oversized ? 1u : 0u;
@@ -143,7 +145,7 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
 
     slc_gate_options_t local_opts{};
     local_opts.struct_size = static_cast<uint32_t>(sizeof(local_opts));
-    local_opts.abi_version = SLC_ABI_VERSION_1_3;
+    local_opts.abi_version = SLC_ABI_VERSION_1_4;
     if (!copy_versioned_input_struct(opts, local_opts, kGateOptsBoundaries)) {
         return SLC_ERR_ABI_MISMATCH;
     }
@@ -154,6 +156,8 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
         local_opts.clamp_oversized > 1u ||
         local_opts.max_queued_bytes < 0 ||
         local_opts.reserved0 != 0u ||
+        local_opts.reserved1 != 0u ||
+        static_cast<size_t>(local_opts.prealloc_lease_slots) > ByteGateCore::kMaxLeaseSlots ||
         (local_opts.max_waiters_total > 0u && local_opts.max_waiters_slow > local_opts.max_waiters_total) ||
         local_opts.deadline_mode > SLC_DEADLINE_MODE_ACTIVE ||
         (local_opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u) {
@@ -184,7 +188,10 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
         }
         return SLC_ERR_NO_MEM;
     }
-    if (!gate->ensure_lease_slots_locked(64u)) {
+    const size_t initial_slots = (local_opts.prealloc_lease_slots == 0u)
+        ? 64u
+        : static_cast<size_t>(local_opts.prealloc_lease_slots);
+    if (!gate->ensure_lease_slots_locked(initial_slots)) {
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();
         }
@@ -207,18 +214,12 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
 }
 
 bool ByteGateCore::ensure_lease_slots_locked(size_t min_slots) noexcept {
-    if (min_slots <= slots_cap_) {
-        return true;
-    }
-    size_t new_cap = (slots_cap_ == 0) ? 64u : slots_cap_;
-    while (new_cap < min_slots) {
-        if (new_cap > (SIZE_MAX / 2u)) {
-            return false;
-        }
-        new_cap *= 2u;
-    }
-    if (new_cap > kMaxLeaseSlots) {
+    const size_t new_cap = compute_next_lease_slots_cap(slots_cap_, min_slots);
+    if (new_cap == 0u) {
         return false;
+    }
+    if (new_cap == slots_cap_) {
+        return true;
     }
 
     auto* next = new (std::nothrow) LeaseSlot[new_cap];
@@ -490,6 +491,121 @@ slc_err_t ByteGateCore::acquire_async_ex(GroupCore* grp, uint32_t ordinal, slc_l
                                          slc_op_t* out_op) noexcept {
     return acquire_async_impl(grp, ordinal, cls, est_bytes, attrs_or_null, storage,
                               cb_or_null, cb_or_cq_ctx, false, out_lease_if_ok, out_op);
+}
+
+slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                                    int64_t est_bytes, slc_lease_token_t* out_lease) noexcept {
+    if (out_lease != nullptr) {
+        *out_lease = 0u;
+    }
+    if (out_lease == nullptr || cls > SLC_LANE_SLOW || est_bytes < 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (grp != nullptr && grp->engine() != engine_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (est_bytes > total_bytes_ && !clamp_oversized_) {
+        return SLC_ERR_OVER_BUDGET;
+    }
+    const int64_t eff_bytes = (est_bytes > total_bytes_) ? total_bytes_ : est_bytes;
+
+    /* Preserve global lock order: GroupCore::mu_ -> ByteGateCore::mu_ (strict try_lock) */
+    if (grp != nullptr) {
+        if (!grp->try_lock_mutex()) {
+            return SLC_ERR_BUSY;
+        }
+        slc_err_t admit_rc = SLC_OK;
+        if (!grp->check_op_admission_locked(ordinal, &admit_rc)) {
+            grp->unlock_mutex();
+            return admit_rc;
+        }
+    }
+
+    if (!mu_.try_lock()) {
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_BUSY;
+    }
+
+    if (closing_ || engine_->is_closing()) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    /* Read-only fairness check (identical to acquire_async_impl; 0 mutation on failure) */
+    bool can_grant_now = false;
+    if (cls == SLC_LANE_FAST) {
+        const bool bypass =
+            !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
+            is_slow_head_blocked_by_slow_locked(slow_q_.head->payload.gate.eff_bytes);
+        const bool throttled = !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips && !bypass;
+        const bool fits = bypass
+            ? can_grant_fast_during_slow_bypass_locked(eff_bytes)
+            : can_grant_fast_locked(eff_bytes);
+        can_grant_now = fast_q_.empty() && !throttled && fits;
+    } else {
+        const bool slow_throttled =
+            !fast_q_.empty() && used_bytes_ > 0 && slow_skip_count_ >= kMaxSlowSkips;
+        can_grant_now = slow_q_.empty() && !slow_throttled && can_grant_slow_locked(eff_bytes);
+    }
+
+    if (!can_grant_now) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_BUSY;
+    }
+
+    /* Zero-alloc guard: NEVER call ensure_lease_slots_locked(); preserve drain_fifo invariant */
+    if (active_leases_ + queued_ops_ + 1u > slots_cap_) {
+        mu_.unlock();
+        if (grp != nullptr) {
+            grp->unlock_mutex();
+        }
+        return SLC_ERR_NO_MEM;
+    }
+    assert(free_head_ != UINT32_MAX);
+
+    /* Infallible fast-path commit */
+    if (cls == SLC_LANE_FAST) {
+        slow_skip_count_ = 0u;
+        if (!slow_q_.empty()) {
+            if (fast_skip_count_ < UINT32_MAX) {
+                ++fast_skip_count_;
+            }
+            stat_fast_skips_observed_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            fast_skip_count_ = 0u;
+        }
+    } else {
+        fast_skip_count_ = 0u;
+        if (!fast_q_.empty()) {
+            ++slow_skip_count_;
+        } else {
+            slow_skip_count_ = 0u;
+        }
+    }
+    used_bytes_ += eff_bytes;
+    stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
+    const slc_lease_token_t lease = alloc_lease_locked(eff_bytes, cls);
+    stat_total_grants_.fetch_add(1u, std::memory_order_relaxed);
+    if (track_latency_) {
+        wait_hist_.record_us(0u);
+    }
+    mu_.unlock();
+    if (grp != nullptr) {
+        grp->unlock_mutex();
+    }
+    *out_lease = lease;
+    return SLC_OK;
 }
 
 slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -946,6 +1062,11 @@ void ByteGateCore::drain_after_group_cancel(OpState*& batch_head, OpState*& batc
 
 void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept {
     LockGuard lk(mu_);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_gate_deadline_timer_locked); fn != nullptr) {
+        fn(this);
+    }
+#endif
     if (closing_ || engine_->is_closing()) {
         armed_timer_deadline_ms_ = 0u;
         return;

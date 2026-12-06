@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <type_traits>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(bool, sluice_test_should_fail_registry_grow, (void))
@@ -26,19 +27,42 @@ class OrderedCommitterCore;
 class ResourceLaneCore;
 
 struct TaskNode {
-    TaskNode*         next = nullptr;
-    uint64_t          enqueue_seq = 0;
-    slc_priority_t    prio = SLC_PRIO_P1_COMPUTE;
-    slc_lane_class_t  lane_cls = SLC_LANE_FAST;
-    bool              pass_raw_slot_ws = true;
-    slc_work_fn_t     fn = nullptr;
-    void*             task_ctx = nullptr;
-    void            (*destroy_ctx)(void*) = nullptr;
-    GroupCore*        group = nullptr;
-    uint32_t          ordinal = 0;
-    ByteGateCore*     release_gate = nullptr;
-    slc_lease_token_t release_lease = 0;
+    static constexpr uint32_t kStatePooled = 0x534C5450u; /* "SLTP" */
+    static constexpr uint32_t kStateIdle   = 0x534C5449u; /* "SLTI" */
+    static constexpr uint32_t kStateArmed  = 0x534C5441u; /* "SLTA" */
+
+    TaskNode*             next = nullptr;
+    uint64_t              enqueue_seq = 0;
+    std::atomic<uint32_t> state{kStatePooled};
+    slc_priority_t        prio = SLC_PRIO_P1_COMPUTE;
+    slc_lane_class_t      lane_cls = SLC_LANE_FAST;
+    bool                  pass_raw_slot_ws = true;
+    bool                  is_intrusive = false;
+    slc_work_fn_t         fn = nullptr;
+    void*                 task_ctx = nullptr;
+    void                (*destroy_ctx)(void*) = nullptr;
+    GroupCore*            group = nullptr;
+    uint32_t              ordinal = 0;
+    uint32_t              reserved_pad = 0;
+    ByteGateCore*         release_gate = nullptr;
+    slc_lease_token_t     release_lease = 0;
 };
+
+static constexpr uint64_t kTaskNodeInitMagic = UINT64_C(0x534C544E494E4954); /* "SLTNINIT" */
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(std::atomic<uint32_t>) == 4u,
+              "TaskNode::state must be a 4-byte lock-free atomic");
+static_assert(sizeof(TaskNode) <= sizeof(slc_task_node_t::opaque_storage),
+              "TaskNode must fit inside 120-byte slc_task_node_t::opaque_storage");
+static_assert(sizeof(TaskNode) == 80u || sizeof(void*) != 8u,
+              "LP64/LLP64 TaskNode must remain 80 bytes with zero bloat");
+static_assert(alignof(TaskNode) <= alignof(slc_task_node_t),
+              "TaskNode alignment must not exceed slc_task_node_t");
+static_assert((offsetof(slc_task_node_t, opaque_storage) % alignof(TaskNode)) == 0u,
+              "opaque_storage offset must preserve TaskNode alignment");
+static_assert(std::is_standard_layout<TaskNode>::value &&
+              std::is_trivially_destructible<TaskNode>::value,
+              "TaskNode must be standard-layout and trivially destructible");
 
 struct IntrusiveTaskQueue {
     TaskNode* head = nullptr;
@@ -152,6 +176,22 @@ public:
                    ByteGateCore* release_gate = nullptr,
                    slc_lease_token_t release_lease = 0) noexcept;
 
+    static slc_err_t task_node_init(slc_task_node_t* raw, size_t node_size) noexcept;
+    static slc_err_t arm_task_node(slc_task_node_t* raw, TaskNode** out) noexcept;
+
+    slc_err_t post_armed_node(TaskNode* node, slc_priority_t prio, slc_lane_class_t lane_cls,
+                              slc_work_fn_t fn, void* task_ctx,
+                              void (*destroy_ctx)(void*),
+                              GroupCore* group, uint32_t ordinal,
+                              bool pass_raw_slot_ws = true,
+                              bool allow_during_drain = false,
+                              ByteGateCore* release_gate = nullptr,
+                              slc_lease_token_t release_lease = 0) noexcept;
+
+    slc_err_t post_node(slc_task_node_t* raw, slc_priority_t prio, slc_lane_class_t lane_cls,
+                        slc_work_fn_t fn, void* task_ctx,
+                        void (*destroy_ctx)(void*)) noexcept;
+
     slc_err_t slot_borrow(uint64_t expected_type_tag, uint32_t* out_slot_id, void** out_ws) noexcept;
     slc_err_t slot_unborrow() noexcept;
 
@@ -210,6 +250,16 @@ public:
     TimerHeap& timer_heap() noexcept { return timer_heap_; }
 
     static uint32_t next_gate_salt() noexcept;
+    static inline uint32_t next_lane_tag_from_atomic(std::atomic<uint32_t>& seq) noexcept {
+        for (;;) {
+            const uint32_t tag =
+                seq.fetch_add(0x9E3779B9u, std::memory_order_relaxed) & 0xFFFFFu;
+            if (tag != 0u) {
+                return tag;
+            }
+        }
+    }
+    static uint32_t next_lane_tag() noexcept;
 
     void add_child_handle() noexcept {
         live_children_.fetch_add(1, std::memory_order_seq_cst);

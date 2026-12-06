@@ -355,8 +355,9 @@ int main() {
                     got_committer_done = true;
                     break;
                 }
-                case CqEventKind::user_node: {
-                    EX_CHECK(false && "unexpected user_node event");
+                case CqEventKind::user_node:
+                case CqEventKind::lane_permit: {
+                    EX_CHECK(false && "unexpected user_node/lane_permit event");
                     break;
                 }
             }

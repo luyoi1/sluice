@@ -3,18 +3,25 @@
 
 #include "core/op_state.h"
 #include "core/platform_thread.h"
+#include "core/test_hooks.h"
 #include "core/timer_heap.h"
 
 #include <sluice/sluice_c.h>
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_cancel_snap_overflow, (uint64_t drain_gen, bool is_reuse_hit))
+#endif
+
 namespace sluice {
 namespace core {
 
+class ByteGateCore;
 class CompletionQueueCore;
 class EngineCore;
 
@@ -33,6 +40,10 @@ public:
                      slc_gate_t release_gate_or_null, slc_lease_token_t lease_to_release,
                      slc_work_fn_t fn, void* task_ctx, void (*destroy_ctx)(void*)) noexcept;
 
+    slc_err_t submit_node(slc_task_node_t* raw_node, uint32_t ordinal, slc_priority_t prio,
+                          ByteGateCore* release_gate_or_null, slc_lease_token_t lease_to_release,
+                          slc_work_fn_t fn, void* task_ctx, void (*destroy_ctx)(void*)) noexcept;
+
     slc_err_t seal() noexcept;
     slc_err_t wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx) noexcept;
     slc_err_t request_cancel(uint32_t from_ordinal, slc_err_t reason) noexcept;
@@ -48,6 +59,7 @@ public:
 
     /* Hooks for Gate/Lane/TimerHeap/EngineCore respecting GroupCore::mu_ -> Gate::mu_/Lane::mu_ */
     void lock_mutex() noexcept { mu_.lock(); }
+    bool try_lock_mutex() noexcept { return mu_.try_lock(); }
     void unlock_mutex() noexcept { mu_.unlock(); }
     bool check_op_admission_locked(uint32_t ordinal, slc_err_t* out_err) noexcept;
     void link_pending_op_locked(OpState* op) noexcept;
@@ -154,6 +166,19 @@ struct GroupCancelSnapshotTable {
     Slot*    slots = nullptr;
     size_t   cap = 0;
     uint64_t drain_gen = 0;
+    OpState* overflow_head = nullptr;
+
+    struct DrainScope {
+        GroupCancelSnapshotTable& table;
+        uint64_t                  gen;
+
+        explicit DrainScope(GroupCancelSnapshotTable& t) noexcept
+            : table(t), gen(t.begin_drain_locked()) {}
+        ~DrainScope() noexcept { table.end_drain_locked(); }
+
+        DrainScope(const DrainScope&) = delete;
+        DrainScope& operator=(const DrainScope&) = delete;
+    };
 
     GroupCancelSnapshotTable() noexcept = default;
     ~GroupCancelSnapshotTable() noexcept {
@@ -188,6 +213,7 @@ struct GroupCancelSnapshotTable {
     }
 
     uint64_t begin_drain_locked() noexcept {
+        assert(overflow_head == nullptr);
         if (++drain_gen == 0u) {
             for (size_t i = 0; i < cap; ++i) {
                 slots[i].gen = 0u;
@@ -197,21 +223,29 @@ struct GroupCancelSnapshotTable {
         return drain_gen;
     }
 
-    bool is_op_cancelled_locked(uint64_t cur_gen, const OpState* op,
-                                slc_err_t* out_reason) noexcept {
+    void end_drain_locked() noexcept {
+        OpState* cur = overflow_head;
+        overflow_head = nullptr;
+        while (cur != nullptr) {
+            OpState* next = cur->payload.lane.mode.token.snap_next;
+            cur->payload.lane.mode.token.snap_next = nullptr;
+            cur = next;
+        }
+    }
+
+    bool is_op_cancelled_locked(uint64_t cur_gen, OpState* op,
+                                slc_err_t* out_reason,
+                                bool allow_token_overflow = false) noexcept {
         if (op->group == nullptr) {
             return false;
         }
         uint64_t wm = UINT64_MAX;
         slc_err_t reason = SLC_ERR_CANCELLED;
-        if (cap == 0u) {
-            wm = op->group->cancel_watermark();
-            reason = op->group->cancel_reason_hint();
-        } else {
+        bool resolved = false;
+        if (cap > 0u) {
             const size_t mask = cap - 1u;
             const uintptr_t addr = reinterpret_cast<uintptr_t>(op->group);
             size_t idx = static_cast<size_t>(((addr >> 4) * 11400714819323198485ULL)) & mask;
-            bool resolved = false;
             for (size_t probe = 0; probe < cap; ++probe) {
                 Slot& s = slots[idx];
                 if (s.gen != cur_gen) {
@@ -232,10 +266,43 @@ struct GroupCancelSnapshotTable {
                 }
                 idx = (idx + 1u) & mask;
             }
+        }
+        if (!resolved && allow_token_overflow) {
+            assert((op->op_flags & OpState::kFlagLanePermitToken) != 0u);
+            for (OpState* cur = overflow_head; cur != nullptr;
+                 cur = cur->payload.lane.mode.token.snap_next) {
+                if (cur->group == op->group) {
+                    wm = cur->payload.lane.mode.token.snap_watermark;
+                    reason = static_cast<slc_err_t>(cur->payload.lane.rc_or_snap.snap_cancel_reason);
+                    resolved = true;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
+                        fn != nullptr) {
+                        fn(cur_gen, true);
+                    }
+#endif
+                    break;
+                }
+            }
             if (!resolved) {
                 wm = op->group->cancel_watermark();
                 reason = op->group->cancel_reason_hint();
+                op->payload.lane.mode.token.snap_watermark = wm;
+                op->payload.lane.rc_or_snap.snap_cancel_reason = static_cast<int32_t>(reason);
+                op->payload.lane.mode.token.snap_next = overflow_head;
+                overflow_head = op;
+                resolved = true;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
+                    fn != nullptr) {
+                    fn(cur_gen, false);
+                }
+#endif
             }
+        }
+        if (!resolved) {
+            wm = op->group->cancel_watermark();
+            reason = op->group->cancel_reason_hint();
         }
         if (static_cast<uint64_t>(op->ordinal) >= wm) {
             if (out_reason != nullptr) {

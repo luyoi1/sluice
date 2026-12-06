@@ -19,6 +19,7 @@ EXPORTS
     slc_engine_in_worker_thread
     slc_engine_options_init
     slc_engine_post
+    slc_engine_post_node
     slc_engine_request_close
     slc_engine_track_op_begin
     slc_engine_track_op_clone
@@ -36,6 +37,7 @@ EXPORTS
     slc_gate_options_init
     slc_gate_release
     slc_gate_shrink_lease
+    slc_gate_try_acquire
     slc_group_create
     slc_group_destroy
     slc_group_get_stats
@@ -45,7 +47,9 @@ EXPORTS
     slc_group_request_cancel
     slc_group_seal
     slc_group_submit
+    slc_group_submit_node
     slc_group_wait_sync
+    slc_lane_acquire_permit_async
     slc_lane_create
     slc_lane_create_ex
     slc_lane_destroy
@@ -53,13 +57,16 @@ EXPORTS
     slc_lane_get_stats
     slc_lane_ops_init
     slc_lane_options_init
+    slc_lane_release_permit
     slc_lane_run_async
     slc_lane_run_async_ex
     slc_lane_run_async_prio
     slc_lane_run_sync
     slc_lane_run_sync_prio
+    slc_lane_try_acquire_permit
     slc_op_attrs_init
     slc_op_cancel
     slc_slot_borrow
     slc_slot_unborrow
     slc_slot_workspace_ops_init
+    slc_task_node_init

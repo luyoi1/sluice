@@ -73,6 +73,18 @@ set_target_properties(consumer_target_cxx20 PROPERTIES
 target_compile_options(consumer_target_cxx20 PRIVATE ${CONS_NOEXCEPT_FLAGS})
 target_compile_definitions(consumer_target_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
 
+add_executable(consumer_target_cxx_exceptions consumer_cxx_exceptions.cc)
+target_link_libraries(consumer_target_cxx_exceptions PRIVATE Sluice::cxx)
+set_target_properties(consumer_target_cxx_exceptions PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(consumer_target_cxx_exceptions PRIVATE
+    ${CONS_COMMON_WARN}
+    $<$<BOOL:${MSVC}>:/EHsc>
+)
+
 if(ENABLE_ASIO)
     find_package(asio CONFIG REQUIRED)
     add_executable(consumer_asio consumer_asio.cc)

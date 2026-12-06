@@ -127,6 +127,42 @@ int main() {
         HOOK_CHECK(std::strstr(buf, "HOOK:ByteGate::operator=:-3") != nullptr);
         HOOK_CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
     }
+
+    // Case 3: ValueSlot<int>::~ValueSlot() while in-flight -> invokes hook + MUST abort
+    {
+        int fds[2]{-1, -1};
+        HOOK_CHECK(::pipe(fds) == 0);
+        const pid_t pid = ::fork();
+        HOOK_CHECK(pid >= 0);
+        if (pid == 0) {
+            ::close(fds[0]);
+            struct rlimit rl{0, 0};
+            ::setrlimit(RLIMIT_CORE, &rl);
+            g_hook_pipe_fd = fds[1];
+
+            auto eng_r = Engine::create(EngineConfig{});
+            if (!eng_r) _exit(2);
+            auto sink_fn = [](uint32_t, int&) noexcept -> Status { return Status::ok(); };
+            auto comm_r = ValueOrderedCommitter<int>::create(*eng_r, 2u, 2u, sink_fn);
+            if (!comm_r) _exit(3);
+            {
+                ValueSlot<int> dying_slot;
+                // Submit ordinal 1 without ordinal 0 so dying_slot remains kInFlight at scope exit.
+                if (!comm_r->submit_in_place(dying_slot, 1u, 42).has_value()) _exit(4);
+            }
+            _exit(99);
+        }
+        ::close(fds[1]);
+        char buf[256]{};
+        const ssize_t rd = ::read(fds[0], buf, sizeof(buf) - 1u);
+        ::close(fds[0]);
+        int st = 0;
+        HOOK_CHECK(::waitpid(pid, &st, 0) == pid);
+        HOOK_CHECK(rd > 0);
+        buf[rd] = '\0';
+        HOOK_CHECK(std::strstr(buf, "HOOK:ValueSlot:-3") != nullptr);
+        HOOK_CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+    }
     std::printf("test_cxx_dtor_error_hook passed\n");
     return 0;
 #else

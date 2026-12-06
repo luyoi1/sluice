@@ -4,5 +4,6 @@ int sluice_cxx_standalone_gate_probe() noexcept {
     using namespace sluice::cxx;
     Lease lease;
     ByteGate gate;
-    return (!lease.valid() && !gate.valid()) ? 1 : 0;
+    GateRef gref = gate.ref();
+    return (!lease.valid() && !gate.valid() && !gref.valid()) ? 1 : 0;
 }

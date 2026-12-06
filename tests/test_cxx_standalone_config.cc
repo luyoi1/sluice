@@ -14,10 +14,14 @@ int sluice_cxx_standalone_config_probe() noexcept {
     slc_op_attrs_t araw{};
     SlotWorkspaceOps ws_ops;
     LaneOps lane_ops;
+    auto typed_ws = SlotWorkspaceOps::for_type<int>(0x1001ULL);
+    auto typed_lane = LaneOps::for_permit<int>(0x1002ULL);
     LatencyHist hist;
     return (ecfg.to_raw(eraw) && gcfg.to_raw(graw) && lcfg.to_raw(lraw) &&
             ccfg.to_raw(craw) && attrs.to_raw(araw) && ws_ops.raw() != nullptr &&
-            lane_ops.raw() != nullptr && hist.buckets().size() == kLatencyBuckets)
+            lane_ops.raw() != nullptr && typed_ws.raw() != nullptr &&
+            typed_lane.raw() != nullptr && typed_ws.type_tag() == 0x1001ULL &&
+            typed_lane.type_tag() == 0x1002ULL && hist.buckets().size() == kLatencyBuckets)
                ? 1
                : 0;
 }

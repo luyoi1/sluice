@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <type_traits>
+#include <utility>
 
 namespace sluice {
 namespace cxx {
@@ -164,6 +166,180 @@ struct OpAttrs {
 
 static_assert(std::is_aggregate_v<OpAttrs>, "OpAttrs must remain an aggregate");
 
+class SlotWorkspaceOps;
+class LaneOps;
+
+template <typename T, typename Ctx = void>
+class TypedSlotWorkspaceOps;
+
+template <typename PermitT>
+class TypedLaneOps;
+
+namespace detail {
+
+template <typename T>
+inline constexpr bool is_valid_typed_ws_v =
+    std::conjunction<
+        std::bool_constant<is_valid_typed_object_v<T>>,
+        std::is_nothrow_destructible<T>,
+        std::is_nothrow_default_constructible<T>,
+        is_aligned_for_global_new_impl<T>>::value;
+
+template <typename PermitT>
+inline constexpr bool is_valid_typed_permit_base_v =
+    std::conjunction<
+        std::bool_constant<is_valid_typed_object_v<PermitT>>,
+        std::is_nothrow_destructible<PermitT>,
+        is_aligned_for_global_new_impl<PermitT>>::value;
+
+template <auto InitFn, typename T, typename Ctx>
+inline slc_err_t invoke_typed_init(uint32_t id, T& obj, Ctx* ctx) noexcept {
+    using Fn = decltype(InitFn);
+    if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>) {
+        (void)ctx;
+        return InitFn(uint32_t{id}, obj).raw_code();
+    } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, Fn&, uint32_t, T&>) {
+        (void)ctx;
+        return InitFn(uint32_t{id}, obj);
+    } else if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&, Ctx*>) {
+        return InitFn(uint32_t{id}, obj, static_cast<Ctx*>(ctx)).raw_code();
+    } else {
+        return InitFn(uint32_t{id}, obj, static_cast<Ctx*>(ctx));
+    }
+}
+
+template <typename T>
+inline void typed_ws_destroy_trampoline(uint32_t slot_id, void* user_ctx, void* workspace) noexcept {
+    (void)slot_id;
+    (void)user_ctx;
+    if (workspace != nullptr) {
+        ::delete static_cast<T*>(workspace);
+    }
+}
+
+template <typename T>
+inline slc_err_t typed_ws_init_default_trampoline(
+    uint32_t slot_id, void* user_ctx, void** out_workspace) noexcept {
+    (void)slot_id;
+    (void)user_ctx;
+    if (out_workspace == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_workspace = nullptr;
+    T* p = ::new (std::nothrow) T();
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(T)) == 0u);
+    *out_workspace = p;
+    return SLC_OK;
+}
+
+template <typename T, auto InitFn, typename Ctx>
+inline slc_err_t typed_ws_init_fn_trampoline(
+    uint32_t slot_id, void* user_ctx, void** out_workspace) noexcept {
+    if (out_workspace == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_workspace = nullptr;
+    T* p = ::new (std::nothrow) T();
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    const slc_err_t rc = invoke_typed_init<InitFn>(slot_id, *p, static_cast<Ctx*>(user_ctx));
+    if (rc != SLC_OK) {
+        ::delete p;
+        return (rc < 0) ? rc : SLC_ERR_INTERNAL;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(T)) == 0u);
+    *out_workspace = p;
+    return SLC_OK;
+}
+
+template <typename PermitT>
+inline void typed_permit_destroy_trampoline(
+    uint32_t permit_id, void* user_ctx, void* permit_ctx) noexcept {
+    (void)permit_id;
+    (void)user_ctx;
+    if (permit_ctx != nullptr) {
+        ::delete static_cast<PermitT*>(permit_ctx);
+    }
+}
+
+template <typename PermitT>
+inline slc_err_t typed_permit_init_default_trampoline(
+    uint32_t permit_id, void* user_ctx, void** out_permit_ctx) noexcept {
+    (void)permit_id;
+    (void)user_ctx;
+    if (out_permit_ctx == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_permit_ctx = nullptr;
+    PermitT* p = ::new (std::nothrow) PermitT();
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(PermitT)) == 0u);
+    *out_permit_ctx = p;
+    return SLC_OK;
+}
+
+template <typename PermitT>
+inline slc_err_t typed_permit_init_with_id_trampoline(
+    uint32_t permit_id, void* user_ctx, void** out_permit_ctx) noexcept {
+    (void)user_ctx;
+    if (out_permit_ctx == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_permit_ctx = nullptr;
+    PermitT* p = ::new (std::nothrow) PermitT(uint32_t{permit_id});
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(PermitT)) == 0u);
+    *out_permit_ctx = p;
+    return SLC_OK;
+}
+
+template <typename PermitT, typename Ctx>
+inline slc_err_t typed_permit_init_ctor_trampoline(
+    uint32_t permit_id, void* user_ctx, void** out_permit_ctx) noexcept {
+    if (out_permit_ctx == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_permit_ctx = nullptr;
+    PermitT* p = ::new (std::nothrow) PermitT(uint32_t{permit_id}, static_cast<Ctx*>(user_ctx));
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(PermitT)) == 0u);
+    *out_permit_ctx = p;
+    return SLC_OK;
+}
+
+template <typename PermitT, auto InitFn, typename Ctx>
+inline slc_err_t typed_permit_init_fn_trampoline(
+    uint32_t permit_id, void* user_ctx, void** out_permit_ctx) noexcept {
+    if (out_permit_ctx == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_permit_ctx = nullptr;
+    PermitT* p = ::new (std::nothrow) PermitT();
+    if (p == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    const slc_err_t rc = invoke_typed_init<InitFn>(permit_id, *p, static_cast<Ctx*>(user_ctx));
+    if (rc != SLC_OK) {
+        ::delete p;
+        return (rc < 0) ? rc : SLC_ERR_INTERNAL;
+    }
+    assert((reinterpret_cast<std::uintptr_t>(p) % alignof(PermitT)) == 0u);
+    *out_permit_ctx = p;
+    return SLC_OK;
+}
+
+} // namespace detail
+
 /**
  * Non-template wrapper for slc_slot_workspace_ops_t (SLUICE_1.0).
  * Reserved non-template name for Phase 2 static factory extension.
@@ -183,6 +359,51 @@ public:
         assert(rc == SLC_OK && "slc_slot_workspace_ops_init failed");
         (void)rc;
     }
+
+    template <typename T,
+              std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                               (slot_type_tag<T>::value != 0u),
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires detail::is_valid_typed_ws_v<T> && (slot_type_tag<T>::value != 0u)
+#endif
+    [[nodiscard]] static TypedSlotWorkspaceOps<T> for_type() noexcept;
+
+    template <typename T,
+              std::enable_if_t<detail::is_valid_typed_ws_v<T>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires detail::is_valid_typed_ws_v<T>
+#endif
+    [[nodiscard]] static TypedSlotWorkspaceOps<T> for_type(uint64_t tag) noexcept;
+
+    template <typename T,
+              auto InitFn,
+              std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                               detail::is_nonnull_fn_nttp_v<InitFn> &&
+                               detail::is_nothrow_typed_init_v<decltype(InitFn), T>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_valid_typed_ws_v<T> &&
+                  detail::is_nonnull_fn_nttp_v<InitFn> &&
+                  detail::is_nothrow_typed_init_v<decltype(InitFn), T>)
+#endif
+    [[nodiscard]] static TypedSlotWorkspaceOps<T> for_type_init(
+        uint64_t tag = slot_type_tag<T>::value) noexcept;
+
+    template <typename T,
+              auto InitFn,
+              typename Ctx,
+              std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                               detail::is_nonnull_fn_nttp_v<InitFn> &&
+                               detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), T, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_valid_typed_ws_v<T> &&
+                  detail::is_nonnull_fn_nttp_v<InitFn> &&
+                  detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), T, Ctx>)
+#endif
+    [[nodiscard]] static TypedSlotWorkspaceOps<T, Ctx> for_type_init(
+        Ctx* ctx, uint64_t tag = slot_type_tag<T>::value) noexcept;
 
     [[nodiscard]] Status reset() noexcept {
         return status_from_raw(slc_slot_workspace_ops_init(&raw_, sizeof(raw_)));
@@ -252,6 +473,176 @@ private:
 };
 
 /**
+ * Type-bound SlotWorkspaceOps<T, Ctx> (SLUICE_1.0).
+ * Note: The ops table itself need only outlive Engine::create(...); any Ctx*
+ * used by task hooks/destroy MUST outlive actual native slc_engine_destroy() == SLC_OK.
+ */
+template <typename T, typename Ctx>
+class TypedSlotWorkspaceOps {
+    static_assert(detail::is_valid_typed_ws_v<T>,
+                  "TypedSlotWorkspaceOps requires an unqualified, nothrow default-constructible "
+                  "and nothrow destructible object type T aligned for global new");
+
+public:
+    template <auto HookFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<HookFn> &&
+                               detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<HookFn> &&
+                  detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>)
+#endif
+    TypedSlotWorkspaceOps& on_task_enter() & noexcept {
+        ops_.on_task_enter(&TypedSlotWorkspaceOps::template hook_trampoline<HookFn>);
+        return *this;
+    }
+
+    template <auto HookFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<HookFn> &&
+                               detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<HookFn> &&
+                  detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>)
+#endif
+    [[nodiscard]] TypedSlotWorkspaceOps on_task_enter() && noexcept {
+        ops_.on_task_enter(&TypedSlotWorkspaceOps::template hook_trampoline<HookFn>);
+        return *this;
+    }
+
+    template <auto HookFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<HookFn> &&
+                               detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<HookFn> &&
+                  detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>)
+#endif
+    TypedSlotWorkspaceOps& on_task_leave() & noexcept {
+        ops_.on_task_leave(&TypedSlotWorkspaceOps::template hook_trampoline<HookFn>);
+        return *this;
+    }
+
+    template <auto HookFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<HookFn> &&
+                               detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<HookFn> &&
+                  detail::is_nothrow_typed_hook_v<decltype(HookFn), T, Ctx>)
+#endif
+    [[nodiscard]] TypedSlotWorkspaceOps on_task_leave() && noexcept {
+        ops_.on_task_leave(&TypedSlotWorkspaceOps::template hook_trampoline<HookFn>);
+        return *this;
+    }
+
+    [[nodiscard]] const slc_slot_workspace_ops_t* raw() const & noexcept { return ops_.raw(); }
+    const slc_slot_workspace_ops_t* raw() const && = delete;
+
+    [[nodiscard]] const SlotWorkspaceOps& ops() const & noexcept { return ops_; }
+    const SlotWorkspaceOps& ops() const && = delete;
+
+    [[nodiscard]] uint64_t type_tag() const noexcept { return ops_.raw()->type_tag; }
+
+private:
+    friend class SlotWorkspaceOps;
+
+    template <auto HookFn>
+    static void hook_trampoline(uint32_t slot_id, void* user_ctx, void* workspace) noexcept {
+        if (workspace == nullptr) {
+            return;
+        }
+        assert((reinterpret_cast<std::uintptr_t>(workspace) % alignof(T)) == 0u);
+        T& ws = *static_cast<T*>(workspace);
+        using Fn = decltype(HookFn);
+        if constexpr (detail::is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&>) {
+            (void)user_ctx;
+            HookFn(uint32_t{slot_id}, ws);
+        } else if constexpr (!std::is_void_v<Ctx> &&
+                             detail::is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&, Ctx*>) {
+            HookFn(uint32_t{slot_id}, ws, static_cast<Ctx*>(user_ctx));
+        } else {
+            HookFn(uint32_t{slot_id}, ws, static_cast<void*>(user_ctx));
+        }
+    }
+
+    explicit TypedSlotWorkspaceOps(const SlotWorkspaceOps& ops) noexcept : ops_(ops) {}
+
+    SlotWorkspaceOps ops_{};
+};
+
+template <typename T,
+          std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                           (slot_type_tag<T>::value != 0u),
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires detail::is_valid_typed_ws_v<T> && (slot_type_tag<T>::value != 0u)
+#endif
+inline TypedSlotWorkspaceOps<T> SlotWorkspaceOps::for_type() noexcept {
+    return for_type<T>(slot_type_tag<T>::value);
+}
+
+template <typename T,
+          std::enable_if_t<detail::is_valid_typed_ws_v<T>, int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires detail::is_valid_typed_ws_v<T>
+#endif
+inline TypedSlotWorkspaceOps<T> SlotWorkspaceOps::for_type(uint64_t tag) noexcept {
+    assert(tag != 0u && "SlotWorkspaceOps::for_type requires non-zero type_tag");
+    SlotWorkspaceOps ops;
+    ops.type_tag(tag)
+        .workspace_bytes(sizeof(T))
+        .init(&detail::typed_ws_init_default_trampoline<T>)
+        .destroy(&detail::typed_ws_destroy_trampoline<T>);
+    return TypedSlotWorkspaceOps<T>(ops);
+}
+
+template <typename T,
+          auto InitFn,
+          std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                           detail::is_nonnull_fn_nttp_v<InitFn> &&
+                           detail::is_nothrow_typed_init_v<decltype(InitFn), T>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (detail::is_valid_typed_ws_v<T> &&
+              detail::is_nonnull_fn_nttp_v<InitFn> &&
+              detail::is_nothrow_typed_init_v<decltype(InitFn), T>)
+#endif
+inline TypedSlotWorkspaceOps<T> SlotWorkspaceOps::for_type_init(uint64_t tag) noexcept {
+    assert(tag != 0u && "SlotWorkspaceOps::for_type_init requires non-zero type_tag");
+    SlotWorkspaceOps ops;
+    ops.type_tag(tag)
+        .workspace_bytes(sizeof(T))
+        .init(&detail::typed_ws_init_fn_trampoline<T, InitFn, void>)
+        .destroy(&detail::typed_ws_destroy_trampoline<T>);
+    return TypedSlotWorkspaceOps<T>(ops);
+}
+
+template <typename T,
+          auto InitFn,
+          typename Ctx,
+          std::enable_if_t<detail::is_valid_typed_ws_v<T> &&
+                           detail::is_nonnull_fn_nttp_v<InitFn> &&
+                           detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), T, Ctx>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (detail::is_valid_typed_ws_v<T> &&
+              detail::is_nonnull_fn_nttp_v<InitFn> &&
+              detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), T, Ctx>)
+#endif
+inline TypedSlotWorkspaceOps<T, Ctx> SlotWorkspaceOps::for_type_init(
+    Ctx* ctx, uint64_t tag) noexcept {
+    assert(tag != 0u && "SlotWorkspaceOps::for_type_init requires non-zero type_tag");
+    SlotWorkspaceOps ops;
+    ops.type_tag(tag)
+        .workspace_bytes(sizeof(T))
+        .user_ctx(const_cast<void*>(static_cast<const void*>(ctx)))
+        .init(&detail::typed_ws_init_fn_trampoline<T, InitFn, Ctx>)
+        .destroy(&detail::typed_ws_destroy_trampoline<T>);
+    return TypedSlotWorkspaceOps<T, Ctx>(ops);
+}
+
+/**
  * Non-template wrapper for slc_lane_ops_t (SLUICE_1.0).
  * Reserved non-template name for Phase 2 static factory extension.
  */
@@ -268,6 +659,73 @@ public:
         assert(rc == SLC_OK && "slc_lane_ops_init failed");
         (void)rc;
     }
+
+    template <typename PermitT,
+              std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                               std::is_nothrow_default_constructible_v<PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires detail::is_valid_typed_permit_base_v<PermitT> &&
+                 std::is_nothrow_default_constructible_v<PermitT>
+#endif
+    [[nodiscard]] static TypedLaneOps<PermitT> for_permit(
+        uint64_t tag = permit_type_tag<PermitT>::value) noexcept;
+
+    template <typename PermitT,
+              std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                               std::is_nothrow_constructible_v<PermitT, uint32_t>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires detail::is_valid_typed_permit_base_v<PermitT> &&
+                 std::is_nothrow_constructible_v<PermitT, uint32_t>
+#endif
+    [[nodiscard]] static TypedLaneOps<PermitT> for_permit_with_id(
+        uint64_t tag = permit_type_tag<PermitT>::value) noexcept;
+
+    template <typename PermitT,
+              typename Ctx,
+              std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                               std::is_nothrow_constructible_v<PermitT, uint32_t, Ctx*>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires detail::is_valid_typed_permit_base_v<PermitT> &&
+                 std::is_nothrow_constructible_v<PermitT, uint32_t, Ctx*>
+#endif
+    [[nodiscard]] static TypedLaneOps<PermitT> for_permit_ctor(
+        Ctx* ctx, uint64_t tag = permit_type_tag<PermitT>::value) noexcept;
+
+    template <typename PermitT,
+              auto InitFn,
+              std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                               std::is_nothrow_default_constructible_v<PermitT> &&
+                               detail::is_nonnull_fn_nttp_v<InitFn> &&
+                               detail::is_nothrow_typed_init_v<decltype(InitFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_valid_typed_permit_base_v<PermitT> &&
+                  std::is_nothrow_default_constructible_v<PermitT> &&
+                  detail::is_nonnull_fn_nttp_v<InitFn> &&
+                  detail::is_nothrow_typed_init_v<decltype(InitFn), PermitT>)
+#endif
+    [[nodiscard]] static TypedLaneOps<PermitT> for_permit_init(
+        uint64_t tag = permit_type_tag<PermitT>::value) noexcept;
+
+    template <typename PermitT,
+              auto InitFn,
+              typename Ctx,
+              std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                               std::is_nothrow_default_constructible_v<PermitT> &&
+                               detail::is_nonnull_fn_nttp_v<InitFn> &&
+                               detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), PermitT, Ctx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_valid_typed_permit_base_v<PermitT> &&
+                  std::is_nothrow_default_constructible_v<PermitT> &&
+                  detail::is_nonnull_fn_nttp_v<InitFn> &&
+                  detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), PermitT, Ctx>)
+#endif
+    [[nodiscard]] static TypedLaneOps<PermitT> for_permit_init(
+        Ctx* ctx, uint64_t tag = permit_type_tag<PermitT>::value) noexcept;
 
     [[nodiscard]] Status reset() noexcept {
         return status_from_raw(slc_lane_ops_init(&raw_, sizeof(raw_)));
@@ -310,6 +768,128 @@ public:
 private:
     slc_lane_ops_t raw_{};
 };
+
+/**
+ * Type-bound LaneOps<PermitT> (SLUICE_1.0).
+ * Note: The ops table itself need only outlive ResourceLane/TypedResourceLane::create[_ex];
+ * any Ctx* used by PermitT or destroy callbacks MUST outlive actual native slc_lane_destroy() == SLC_OK.
+ */
+template <typename PermitT>
+class TypedLaneOps {
+    static_assert(detail::is_valid_typed_permit_base_v<PermitT>,
+                  "TypedLaneOps requires an unqualified, nothrow destructible object type "
+                  "PermitT aligned for global new");
+
+public:
+    [[nodiscard]] const slc_lane_ops_t* raw() const & noexcept { return ops_.raw(); }
+    const slc_lane_ops_t* raw() const && = delete;
+
+    [[nodiscard]] const LaneOps& ops() const & noexcept { return ops_; }
+    const LaneOps& ops() const && = delete;
+
+    [[nodiscard]] uint64_t type_tag() const noexcept { return ops_.raw()->type_tag; }
+
+private:
+    friend class LaneOps;
+
+    explicit TypedLaneOps(const LaneOps& ops) noexcept : ops_(ops) {}
+
+    LaneOps ops_{};
+};
+
+template <typename PermitT,
+          std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                           std::is_nothrow_default_constructible_v<PermitT>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires detail::is_valid_typed_permit_base_v<PermitT> &&
+             std::is_nothrow_default_constructible_v<PermitT>
+#endif
+inline TypedLaneOps<PermitT> LaneOps::for_permit(uint64_t tag) noexcept {
+    LaneOps ops;
+    ops.type_tag(tag)
+        .init_permit(&detail::typed_permit_init_default_trampoline<PermitT>)
+        .destroy_permit(&detail::typed_permit_destroy_trampoline<PermitT>);
+    return TypedLaneOps<PermitT>(ops);
+}
+
+template <typename PermitT,
+          std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                           std::is_nothrow_constructible_v<PermitT, uint32_t>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires detail::is_valid_typed_permit_base_v<PermitT> &&
+             std::is_nothrow_constructible_v<PermitT, uint32_t>
+#endif
+inline TypedLaneOps<PermitT> LaneOps::for_permit_with_id(uint64_t tag) noexcept {
+    LaneOps ops;
+    ops.type_tag(tag)
+        .init_permit(&detail::typed_permit_init_with_id_trampoline<PermitT>)
+        .destroy_permit(&detail::typed_permit_destroy_trampoline<PermitT>);
+    return TypedLaneOps<PermitT>(ops);
+}
+
+template <typename PermitT,
+          typename Ctx,
+          std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                           std::is_nothrow_constructible_v<PermitT, uint32_t, Ctx*>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires detail::is_valid_typed_permit_base_v<PermitT> &&
+             std::is_nothrow_constructible_v<PermitT, uint32_t, Ctx*>
+#endif
+inline TypedLaneOps<PermitT> LaneOps::for_permit_ctor(Ctx* ctx, uint64_t tag) noexcept {
+    LaneOps ops;
+    ops.type_tag(tag)
+        .user_ctx(const_cast<void*>(static_cast<const void*>(ctx)))
+        .init_permit(&detail::typed_permit_init_ctor_trampoline<PermitT, Ctx>)
+        .destroy_permit(&detail::typed_permit_destroy_trampoline<PermitT>);
+    return TypedLaneOps<PermitT>(ops);
+}
+
+template <typename PermitT,
+          auto InitFn,
+          std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                           std::is_nothrow_default_constructible_v<PermitT> &&
+                           detail::is_nonnull_fn_nttp_v<InitFn> &&
+                           detail::is_nothrow_typed_init_v<decltype(InitFn), PermitT>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (detail::is_valid_typed_permit_base_v<PermitT> &&
+              std::is_nothrow_default_constructible_v<PermitT> &&
+              detail::is_nonnull_fn_nttp_v<InitFn> &&
+              detail::is_nothrow_typed_init_v<decltype(InitFn), PermitT>)
+#endif
+inline TypedLaneOps<PermitT> LaneOps::for_permit_init(uint64_t tag) noexcept {
+    LaneOps ops;
+    ops.type_tag(tag)
+        .init_permit(&detail::typed_permit_init_fn_trampoline<PermitT, InitFn, void>)
+        .destroy_permit(&detail::typed_permit_destroy_trampoline<PermitT>);
+    return TypedLaneOps<PermitT>(ops);
+}
+
+template <typename PermitT,
+          auto InitFn,
+          typename Ctx,
+          std::enable_if_t<detail::is_valid_typed_permit_base_v<PermitT> &&
+                           std::is_nothrow_default_constructible_v<PermitT> &&
+                           detail::is_nonnull_fn_nttp_v<InitFn> &&
+                           detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), PermitT, Ctx>,
+                           int>>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (detail::is_valid_typed_permit_base_v<PermitT> &&
+              std::is_nothrow_default_constructible_v<PermitT> &&
+              detail::is_nonnull_fn_nttp_v<InitFn> &&
+              detail::is_nothrow_typed_init_ctx_v<decltype(InitFn), PermitT, Ctx>)
+#endif
+inline TypedLaneOps<PermitT> LaneOps::for_permit_init(Ctx* ctx, uint64_t tag) noexcept {
+    LaneOps ops;
+    ops.type_tag(tag)
+        .user_ctx(const_cast<void*>(static_cast<const void*>(ctx)))
+        .init_permit(&detail::typed_permit_init_fn_trampoline<PermitT, InitFn, Ctx>)
+        .destroy_permit(&detail::typed_permit_destroy_trampoline<PermitT>);
+    return TypedLaneOps<PermitT>(ops);
+}
 
 /**
  * Value-initialized latency histogram snapshot wrapper (0 C calls on construction).

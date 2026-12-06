@@ -203,6 +203,55 @@ static_assert(std::is_trivially_copyable_v<GroupRef>, "GroupRef must be triviall
 
 namespace detail {
 
+#if defined(__STDCPP_DEFAULT_NEW_ALIGNMENT__)
+inline constexpr std::size_t kDefaultNewAlignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+#else
+inline constexpr std::size_t kDefaultNewAlignment = alignof(std::max_align_t);
+#endif
+
+#if defined(__cpp_aligned_new)
+inline constexpr bool kHasAlignedNew = true;
+#else
+inline constexpr bool kHasAlignedNew = false;
+#endif
+
+template <typename T>
+inline constexpr bool is_valid_typed_object_v =
+    !std::is_void_v<T> && !std::is_reference_v<T> &&
+    !std::is_const_v<T> && !std::is_volatile_v<T> && !std::is_array_v<T>;
+
+template <typename T, bool ValidObj = is_valid_typed_object_v<T>>
+struct is_aligned_for_global_new_impl : std::false_type {};
+
+template <typename T>
+struct is_aligned_for_global_new_impl<T, true>
+    : std::bool_constant<kHasAlignedNew || (alignof(T) <= kDefaultNewAlignment)> {};
+
+template <typename T>
+inline constexpr bool is_aligned_for_global_new_v =
+    is_aligned_for_global_new_impl<T>::value;
+
+// GCC 14 + UBSan (-O1 -fsanitize=address,undefined, C++17/20) rejects `F != nullptr`
+// on function-pointer NTTPs as a non-constant expression. Compare the specialization
+// std::integral_constant<decltype(F), F> against std::integral_constant<decltype(F), nullptr>
+// via std::is_same_v instead; IsFnPtr partial specialization ensures non-function-pointer
+// NTTPs (e.g., int, object pointer, std::nullptr_t) cleanly yield false without hard errors.
+template <typename FnPtr,
+          FnPtr F,
+          bool IsFnPtr = std::is_pointer_v<FnPtr> &&
+                         std::is_function_v<std::remove_pointer_t<FnPtr>>>
+struct is_nonnull_fn_nttp_impl : std::false_type {};
+
+template <typename FnPtr, FnPtr F>
+struct is_nonnull_fn_nttp_impl<FnPtr, F, true>
+    : std::bool_constant<!std::is_same_v<
+          std::integral_constant<FnPtr, F>,
+          std::integral_constant<FnPtr, nullptr>>> {};
+
+template <auto F>
+inline constexpr bool is_nonnull_fn_nttp_v =
+    is_nonnull_fn_nttp_impl<decltype(F), F>::value;
+
 template <typename Ret, typename Fn, typename... Args>
 struct is_nothrow_invocable_exact_impl {
     template <typename F>
@@ -220,7 +269,126 @@ template <typename Ret, typename Fn, typename... Args>
 inline constexpr bool is_nothrow_invocable_exact_v =
     is_nothrow_invocable_exact_impl<Ret, Fn, Args...>::value;
 
+template <typename Fn, typename T, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_sink_ref_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_typed_sink_ref_impl<Fn, T, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T&>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T&>> {};
+
+template <typename Fn, typename T, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_sink_ptr_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_typed_sink_ptr_impl<Fn, T, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T*>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T*>> {};
+
+template <typename Fn, typename T>
+struct is_nothrow_typed_sink_impl
+    : std::disjunction<
+          is_nothrow_typed_sink_ref_impl<Fn, T>,
+          is_nothrow_typed_sink_ptr_impl<Fn, T>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_sink_ref_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_typed_sink_ref_ctx_impl<Fn, T, Ctx, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T&, Ctx*>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T&, Ctx*>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_sink_ptr_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_typed_sink_ptr_ctx_impl<Fn, T, Ctx, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T*, Ctx*>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T*, Ctx*>> {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_typed_sink_ctx_impl
+    : std::disjunction<
+          is_nothrow_typed_sink_ref_ctx_impl<Fn, T, Ctx>,
+          is_nothrow_typed_sink_ptr_ctx_impl<Fn, T, Ctx>> {};
+
+template <typename T>
+inline constexpr bool is_borrowable_slot_object_v =
+    !std::is_void_v<T> && !std::is_reference_v<T> && !std::is_function_v<T>;
+
+template <typename Fn, typename T, typename = void>
+struct is_nothrow_slot_callable_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_slot_callable_impl<
+    Fn, T,
+    std::enable_if_t<is_borrowable_slot_object_v<T>, std::void_t<T&>>>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<void, Fn&, uint32_t, T&>,
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T&>> {};
+
+template <typename Fn, typename PermitT, bool Valid = is_valid_typed_object_v<PermitT>>
+struct is_nothrow_typed_leaf_callable_impl : std::false_type {};
+
+template <typename Fn, typename PermitT>
+struct is_nothrow_typed_leaf_callable_impl<Fn, PermitT, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, PermitT&>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, PermitT&>> {};
+
+template <typename Fn, typename PermitT, typename LeafCtx, bool Valid = is_valid_typed_object_v<PermitT>>
+struct is_nothrow_typed_leaf_ctx_impl : std::false_type {};
+
+template <typename Fn, typename PermitT, typename LeafCtx>
+struct is_nothrow_typed_leaf_ctx_impl<Fn, PermitT, LeafCtx, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, PermitT&, LeafCtx*>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, PermitT&, LeafCtx*>> {};
+
+template <typename Fn, typename T, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_init_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_typed_init_impl<Fn, T, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T&>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T&>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_init_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_typed_init_ctx_impl<Fn, T, Ctx, true>
+    : std::disjunction<
+          is_nothrow_invocable_exact_impl<Status, Fn&, uint32_t, T&, Ctx*>,
+          is_nothrow_invocable_exact_impl<slc_err_t, Fn&, uint32_t, T&, Ctx*>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_typed_hook_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_typed_hook_impl<Fn, T, Ctx, true>
+    : std::bool_constant<
+          is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&> ||
+          is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&, void*> ||
+          (!std::is_void_v<Ctx> && is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&, Ctx*>)> {};
+
 } // namespace detail
+
+template <typename T, typename = void>
+struct slot_type_tag {
+    static constexpr uint64_t value = 0u;
+};
+
+template <typename PermitT, typename = void>
+struct permit_type_tag {
+    static constexpr uint64_t value = 0u;
+};
 
 template <typename Fn>
 inline constexpr bool is_nothrow_nullary_work_v =
@@ -247,8 +415,56 @@ inline constexpr bool is_nothrow_poll_callable_v =
 
 template <typename Fn, typename T>
 inline constexpr bool is_nothrow_slot_callable_v =
-    detail::is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&> ||
-    detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>;
+    detail::is_nothrow_slot_callable_impl<Fn, T>::value;
+
+// TypedOrderedCommitter / ValueOrderedCommitter sink callables (noexcept, returning Status or slc_err_t)
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_typed_sink_ref_v =
+    detail::is_nothrow_typed_sink_ref_impl<Fn, T>::value;
+
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_typed_sink_ptr_v =
+    detail::is_nothrow_typed_sink_ptr_impl<Fn, T>::value;
+
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_typed_sink_v =
+    detail::is_nothrow_typed_sink_impl<Fn, T>::value;
+
+template <typename Fn, typename PermitT>
+inline constexpr bool is_nothrow_typed_leaf_callable_v =
+    detail::is_nothrow_typed_leaf_callable_impl<Fn, PermitT>::value;
+
+namespace detail {
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_typed_sink_ref_ctx_v =
+    is_nothrow_typed_sink_ref_ctx_impl<Fn, T, Ctx>::value;
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_typed_sink_ptr_ctx_v =
+    is_nothrow_typed_sink_ptr_ctx_impl<Fn, T, Ctx>::value;
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_typed_sink_ctx_v =
+    is_nothrow_typed_sink_ctx_impl<Fn, T, Ctx>::value;
+
+template <typename Fn, typename PermitT, typename LeafCtx>
+inline constexpr bool is_nothrow_typed_leaf_ctx_v =
+    is_nothrow_typed_leaf_ctx_impl<Fn, PermitT, LeafCtx>::value;
+
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_typed_init_v =
+    is_nothrow_typed_init_impl<Fn, T>::value;
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_typed_init_ctx_v =
+    is_nothrow_typed_init_ctx_impl<Fn, T, Ctx>::value;
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_typed_hook_v =
+    is_nothrow_typed_hook_impl<Fn, T, Ctx>::value;
+
+} // namespace detail
 
 #if SLUICE_CXX_HAS_CONCEPTS
 template <typename Fn>
@@ -262,6 +478,15 @@ concept NothrowPollCallable = is_nothrow_poll_callable_v<Fn>;
 
 template <typename Fn, typename T>
 concept NothrowSlotCallable = is_nothrow_slot_callable_v<Fn, T>;
+
+template <typename Fn, typename T>
+concept NothrowTypedSink = is_nothrow_typed_sink_v<Fn, T>;
+
+template <typename Fn, typename T>
+concept NothrowValueSink = is_nothrow_typed_sink_ref_v<Fn, T>;
+
+template <typename Fn, typename PermitT>
+concept NothrowTypedLeafCallable = is_nothrow_typed_leaf_callable_v<Fn, PermitT>;
 #endif
 
 } // namespace cxx

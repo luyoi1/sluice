@@ -16,7 +16,9 @@ namespace sluice {
 namespace cxx {
 
 class ByteGate;
+class GateRef;
 class ResourceLane;
+class LaneRef;
 class Engine;
 class TaskGroup;
 
@@ -46,7 +48,7 @@ inline void dispatch_work_callable(DecayFn& fn, uint32_t slot_id, void* slot_ws)
         (void)slot_ws;
         fn();
     } else {
-        fn(slot_id, slot_ws);
+        fn(uint32_t{slot_id}, static_cast<void*>(slot_ws));
     }
 }
 
@@ -114,7 +116,9 @@ public:
 
 private:
     friend class ByteGate;
+    friend class GateRef;
     friend class ResourceLane;
+    friend class LaneRef;
 
     void debug_arm() noexcept {
         const uint8_t prev = in_flight_.exchange(1u, std::memory_order_acq_rel);

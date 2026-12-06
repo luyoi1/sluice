@@ -769,18 +769,10 @@ echo "Historical v0.1.0 (${ORIG_C99_COMMIT}:${ORIG_C99_PATH}, src_sha256=${ORIG_
 #         (Frozen d3ae3b2 v0.2 C++17 drop-in compat using frozen headers + stub
 #         is verified separately in Part 4b.)
 # ==============================================================================
-verify_cxx_legacy_1_0_only() {
+verify_elf_1_0_version_only() {
   local bin="$1"
   local syms_out ver_out bad_slc
   syms_out="$(readelf --dyn-syms -W "$bin")"
-  if ! grep -q 'slc_lane_run_sync@SLUICE_1\.0' <<<"$syms_out"; then
-    echo "[FAIL] $bin missing slc_lane_run_sync@SLUICE_1.0" >&2
-    return 1
-  fi
-  if ! grep -q 'slc_lane_run_async@SLUICE_1\.0' <<<"$syms_out"; then
-    echo "[FAIL] $bin missing slc_lane_run_async@SLUICE_1.0" >&2
-    return 1
-  fi
   bad_slc="$(printf '%s\n' "$syms_out" | awk '
     NR > 3 && NF >= 8 && $7 == "UND" {
       sym = $8
@@ -811,6 +803,21 @@ verify_cxx_legacy_1_0_only() {
     return 1
   fi
   return 0
+}
+
+verify_cxx_legacy_1_0_only() {
+  local bin="$1"
+  local syms_out
+  syms_out="$(readelf --dyn-syms -W "$bin")"
+  if ! grep -q 'slc_lane_run_sync@SLUICE_1\.0' <<<"$syms_out"; then
+    echo "[FAIL] $bin missing slc_lane_run_sync@SLUICE_1.0" >&2
+    return 1
+  fi
+  if ! grep -q 'slc_lane_run_async@SLUICE_1\.0' <<<"$syms_out"; then
+    echo "[FAIL] $bin missing slc_lane_run_async@SLUICE_1.0" >&2
+    return 1
+  fi
+  verify_elf_1_0_version_only "$bin"
 }
 
 CXX_BIN="${CXX:-c++}"
@@ -934,6 +941,7 @@ cat > "$WORK_DIR/consumer_cxx_v2_1_0_only.cc" <<'EOF'
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 
 #define V2_CHECK(cond)                                                          \
     do {                                                                        \
@@ -944,17 +952,26 @@ cat > "$WORK_DIR/consumer_cxx_v2_1_0_only.cc" <<'EOF'
         }                                                                       \
     } while (0)
 
-static slc_err_t v2_ws_init(uint32_t, void*, void** out_ws) noexcept {
-    static uint64_t val = 0x5632ULL;
-    *out_ws = &val;
-    return SLC_OK;
-}
-static void v2_ws_destroy(uint32_t, void*, void*) noexcept {}
-static slc_err_t v2_permit_init(uint32_t, void*, void** out_ctx) noexcept {
-    *out_ctx = nullptr;
-    return SLC_OK;
-}
-static void v2_permit_destroy(uint32_t, void*, void*) noexcept {}
+struct V2Ws {
+    uint64_t tag = 0x5632ULL;
+    uint32_t enters = 0u;
+    uint32_t leaves = 0u;
+};
+struct V2Permit {
+    uint32_t calls = 0u;
+};
+
+namespace sluice {
+namespace cxx {
+template <>
+struct slot_type_tag<V2Ws> {
+    static constexpr uint64_t value = 0x2020ULL;
+};
+} // namespace cxx
+} // namespace sluice
+
+static void v2_ws_enter(uint32_t, V2Ws& ws) noexcept { ws.enters += 1u; }
+static void v2_ws_leave(uint32_t, V2Ws& ws) noexcept { ws.leaves += 1u; }
 static void v2_gate_cb(void* ctx, slc_err_t ec, slc_lease_token_t) noexcept {
     *static_cast<slc_err_t*>(ctx) = ec;
 }
@@ -962,11 +979,23 @@ static slc_err_t v2_leaf_fn(uint32_t, void*, void* ctx) noexcept {
     *static_cast<int*>(ctx) += 1;
     return SLC_OK;
 }
+static sluice::cxx::Status v2_typed_leaf_fn(uint32_t, V2Permit& p) noexcept {
+    p.calls += 1u;
+    return sluice::cxx::Status::ok();
+}
 static void v2_done_fn(void*, slc_err_t, slc_err_t) noexcept {}
 static slc_err_t v2_sink_fn(uint32_t, void* art, void* ctx) noexcept {
     (void)art;
     *static_cast<int*>(ctx) += 1;
     return SLC_OK;
+}
+static sluice::cxx::Status v2_typed_sink_fn(uint32_t, int& val) noexcept {
+    val += 1;
+    return sluice::cxx::Status::ok();
+}
+static sluice::cxx::Status v2_val_sink_fn(uint32_t, int& val) noexcept {
+    val += 10;
+    return sluice::cxx::Status::ok();
 }
 
 int main() {
@@ -974,16 +1003,14 @@ int main() {
     V2_CHECK(abi_major(abi_version()) == 1u);
     V2_CHECK(error_string(Error::cancelled) != nullptr);
 
-    SlotWorkspaceOps ws_ops;
-    ws_ops.type_tag(0x2020ULL).workspace_bytes(sizeof(uint64_t))
-          .init(&v2_ws_init).destroy(&v2_ws_destroy);
-    LaneOps lane_ops;
-    lane_ops.type_tag(0x2021ULL).init_permit(&v2_permit_init).destroy_permit(&v2_permit_destroy);
+    auto ws_ops = SlotWorkspaceOps::for_type<V2Ws>()
+                      .on_task_enter<&v2_ws_enter>()
+                      .on_task_leave<&v2_ws_leave>();
+    auto lane_ops = LaneOps::for_permit<V2Permit>();
 
     EngineConfig ecfg{};
     ecfg.compute_threads = 1u;
-    ecfg.workspace_ops = ws_ops.raw();
-    auto eng_r = Engine::create(ecfg);
+    auto eng_r = Engine::create(ecfg, ws_ops);
     V2_CHECK(eng_r.has_value());
     Engine eng = std::move(*eng_r);
     V2_CHECK(eng.worker_count() == 1u);
@@ -1000,8 +1027,8 @@ int main() {
     InPlaceTaskStorage<64> post_slot;
     V2_CHECK(eng.post_in_place(post_slot, Priority::p1_compute, LaneClass::fast,
                                [&eng, &slot_ran]() noexcept {
-        V2_CHECK(with_current_slot<uint64_t>(eng, 0x2020ULL, [](uint32_t, uint64_t& ws) noexcept {
-            V2_CHECK(ws == 0x5632ULL);
+        V2_CHECK(with_current_slot<V2Ws>(eng, [](uint32_t, V2Ws& ws) noexcept {
+            V2_CHECK(ws.tag == 0x5632ULL && ws.enters >= 1u);
         }).has_value());
         slot_ran.fetch_add(1, std::memory_order_release);
     }).has_value());
@@ -1010,29 +1037,37 @@ int main() {
     auto gate_r = ByteGate::create(eng, 256, 64, true);
     V2_CHECK(gate_r.has_value());
     ByteGate gate = std::move(*gate_r);
+    GateRef gref = gate.ref();
     auto lease_r = gate.acquire_sync(LaneClass::fast, 256);
     V2_CHECK(lease_r.has_value());
     Lease lease = std::move(*lease_r);
 
     OpStorage g_st;
     slc_err_t g_ec = SLC_OK;
-    auto g_async = gate.acquire_async(LaneClass::fast, 64, g_st, &v2_gate_cb, &g_ec);
+    auto g_async = gref.acquire_async(LaneClass::fast, 64, g_st, &v2_gate_cb, &g_ec);
     V2_CHECK(g_async.has_value() && g_async->is_pending());
     V2_CHECK(g_async->op().cancel());
+    V2_CHECK(gref.release_raw(lease.detach()).has_value());
     V2_CHECK(lease.reset().has_value());
 
-    auto lane_r = ResourceLane::create(eng, 2u, 1u, lane_ops);
+    auto lane_r = TypedResourceLane<V2Permit>::create(eng, 2u, 1u, lane_ops);
     V2_CHECK(lane_r.has_value());
-    ResourceLane lane = std::move(*lane_r);
+    TypedResourceLane<V2Permit> lane = std::move(*lane_r);
+    TypedLaneRef<V2Permit> tlref = lane.ref();
+    LaneRef lref = lane.untyped_ref();
     int ran = 0;
-    auto ls = lane.run_sync(LaneClass::fast, [&ran](uint32_t, void*) noexcept -> Status {
+    auto ls = lane.run_sync(LaneClass::fast, [&ran](uint32_t, V2Permit& p) noexcept -> Status {
+        p.calls += 1u;
         ran += 1;
         return Status::ok();
     });
     V2_CHECK(ls.has_value() && ls->leaf_ok() && ran == 1);
     OpStorage l_st;
-    auto la = lane.run_async(LaneClass::fast, l_st, &v2_leaf_fn, &ran, &v2_done_fn, nullptr);
+    auto la = lref.run_async(LaneClass::fast, l_st, &v2_leaf_fn, &ran, &v2_done_fn, nullptr);
     V2_CHECK(la.has_value() && la->is_completed() && ran == 2);
+    OpStorage tl_st;
+    auto tla = tlref.run_async<&v2_typed_leaf_fn>(LaneClass::fast, tl_st, &v2_done_fn, nullptr);
+    V2_CHECK(tla.has_value() && tla->is_completed() && tla->result().leaf_ok());
 
     int committed = 0;
     auto comm_r = OrderedCommitter::create(eng, 1u, 1u, &v2_sink_fn, nullptr, &committed);
@@ -1041,6 +1076,20 @@ int main() {
     V2_CHECK(comm.submit(0u, nullptr).has_value());
     V2_CHECK(comm.wait_all().has_value());
     V2_CHECK(committed == 1);
+
+    int typed_item = 10;
+    auto tcomm_r = TypedOrderedCommitter<int, NoopDeleter<int>>::create<&v2_typed_sink_fn>(eng, 1u, 1u);
+    V2_CHECK(tcomm_r.has_value());
+    std::unique_ptr<int, NoopDeleter<int>> tptr(&typed_item);
+    V2_CHECK(tcomm_r->submit(0u, tptr).has_value());
+    V2_CHECK(tcomm_r->wait_all().has_value());
+    V2_CHECK(typed_item == 11);
+
+    ValueSlot<int> vslot;
+    auto vcomm_r = ValueOrderedCommitter<int>::create<&v2_val_sink_fn>(eng, 1u, 1u);
+    V2_CHECK(vcomm_r.has_value());
+    V2_CHECK(vcomm_r->submit_in_place(vslot, 0u, 5).has_value());
+    V2_CHECK(vcomm_r->wait_all().has_value());
 
     auto grp_r = TaskGroup::create(eng, LaneClass::fast);
     V2_CHECK(grp_r.has_value());
@@ -1060,6 +1109,8 @@ int main() {
     V2_CHECK(g_done == 1);
 
     V2_CHECK(grp.close().has_value());
+    V2_CHECK(vcomm_r->close().has_value());
+    V2_CHECK(tcomm_r->close().has_value());
     V2_CHECK(comm.close().has_value());
     V2_CHECK(lane.close().has_value());
     V2_CHECK(gate.close().has_value());
@@ -1083,9 +1134,96 @@ for cxx_std in c++17 c++20; do
   done
 done
 
-# Negative control for Part 3b: adding (void)lease.shrink(128) MUST trigger both .o and ELF @SLUICE_1.2 detection
-sed 's/V2_CHECK(lease\.reset()\.has_value());/(void)lease.shrink(128); V2_CHECK(lease.reset().has_value());/' \
+# Opt-in <sluice/cxx/exceptions.hpp> 1.0-only subset probe (exceptions enabled, C++17/20 x -O0/-O2)
+cat > "$WORK_DIR/consumer_cxx_v2_exceptions_1_0_subset.cc" <<'EOF'
+#include <sluice/cxx/exceptions.hpp>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+int main() {
+    using namespace sluice::cxx;
+    std::error_code ec = Error::busy;
+    if (std::strcmp(error_category().name(), "sluice") != 0 || ec.message().empty()) {
+        std::abort();
+    }
+    bool caught = false;
+    try {
+        or_throw(Status(Error::over_budget), "probe");
+    } catch (const SluiceError& ex) {
+        caught = (ex.error() == Error::over_budget);
+    }
+    if (!caught) {
+        std::abort();
+    }
+    int unwrapped = or_throw(Expected<int, Error>(7));
+    if (unwrapped != 7) {
+        std::abort();
+    }
+    std::printf("consumer_cxx_v2_exceptions_1_0_subset passed\n");
+    return 0;
+}
+EOF
+
+verify_cxx_v2_exceptions_subset_1_0() {
+  local obj="$1"
+  local bin="$2"
+  local obj_syms elf_syms extra_syms extra_elf_syms
+  obj_syms="$(readelf --syms -W "$obj" | awk '$7 == "UND" && $8 ~ /^slc_/ { sub(/@.*$/, "", $8); print $8 }' | sort -u)"
+  if [[ -z "$obj_syms" ]]; then
+    echo "[FAIL] $obj has no undefined slc_* symbols (expected non-empty SLUICE_1.0 subset)" >&2
+    return 1
+  fi
+  printf '%s\n' "$obj_syms" > "$WORK_DIR/actual_exc_obj_slc.txt"
+  if ! grep -qx 'slc_err_str' "$WORK_DIR/actual_exc_obj_slc.txt"; then
+    echo "[FAIL] $obj missing expected slc_err_str in exceptions.hpp probe" >&2
+    return 1
+  fi
+  extra_syms="$(comm -23 "$WORK_DIR/actual_exc_obj_slc.txt" "$WORK_DIR/expected_1_0_38.txt")"
+  if [[ -n "$extra_syms" ]]; then
+    echo "[FAIL] $obj imports non-SLUICE_1.0 symbols: $extra_syms" >&2
+    return 1
+  fi
+  verify_elf_1_0_version_only "$bin"
+  elf_syms="$(readelf --dyn-syms -W "$bin" | awk '$7 == "UND" && $8 ~ /^slc_[a-z0-9_]+@SLUICE_1\.0$/ { sub(/@SLUICE_1\.0$/, "", $8); print $8 }' | sort -u)"
+  if [[ -z "$elf_syms" ]]; then
+    echo "[FAIL] $bin has no @SLUICE_1.0 dynamic slc_* symbols" >&2
+    return 1
+  fi
+  printf '%s\n' "$elf_syms" > "$WORK_DIR/actual_exc_elf_slc.txt"
+  if ! grep -qx 'slc_err_str' "$WORK_DIR/actual_exc_elf_slc.txt"; then
+    echo "[FAIL] $bin missing expected slc_err_str@SLUICE_1.0 in exceptions.hpp probe" >&2
+    return 1
+  fi
+  extra_elf_syms="$(comm -23 "$WORK_DIR/actual_exc_elf_slc.txt" "$WORK_DIR/expected_1_0_38.txt")"
+  if [[ -n "$extra_elf_syms" ]]; then
+    echo "[FAIL] $bin @SLUICE_1.0 dynamic symbols outside 38-symbol whitelist: $extra_elf_syms" >&2
+    return 1
+  fi
+  return 0
+}
+
+for cxx_std in c++17 c++20; do
+  for opt_lvl in -O0 -O2; do
+    tag="${cxx_std}_${opt_lvl#-}"
+    obj_file="$WORK_DIR/consumer_cxx_v2_exc_${tag}.o"
+    bin_file="$WORK_DIR/consumer_cxx_v2_exc_${tag}"
+    "$CXX_BIN" -std="$cxx_std" "$opt_lvl" -Wall -Wextra -Wpedantic -Werror \
+      -I"$REPO_ROOT/include" -c "$WORK_DIR/consumer_cxx_v2_exceptions_1_0_subset.cc" -o "$obj_file"
+    "$CXX_BIN" "$obj_file" -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$bin_file"
+    verify_cxx_v2_exceptions_subset_1_0 "$obj_file" "$bin_file"
+    env -u LD_PRELOAD LD_LIBRARY_PATH="$RUN_LIB_DIR" "$bin_file"
+  done
+done
+
+# Negative control for Part 3b: adding V2_CHECK(lease.shrink(128).has_value()) BEFORE detach()
+# MUST trigger both .o (slc_gate_shrink_lease) and ELF (@SLUICE_1.2) detection even under -O2.
+sed 's/V2_CHECK(gref\.release_raw(lease\.detach())\.has_value());/V2_CHECK(lease.shrink(128).has_value()); V2_CHECK(gref.release_raw(lease.detach()).has_value());/' \
   "$WORK_DIR/consumer_cxx_v2_1_0_only.cc" > "$WORK_DIR/consumer_cxx_v2_neg_1_2.cc"
+if ! grep -qF 'lease.shrink(128)' "$WORK_DIR/consumer_cxx_v2_neg_1_2.cc"; then
+  echo "[FAIL] Part 3b negative control sed failed to inject lease.shrink(128)!" >&2
+  exit 1
+fi
 "$CXX_BIN" -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -O2 \
   -I"$REPO_ROOT/include" -c "$WORK_DIR/consumer_cxx_v2_neg_1_2.cc" \
   -o "$WORK_DIR/consumer_cxx_v2_neg_1_2.o"

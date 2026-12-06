@@ -6,6 +6,7 @@
 #include <sluice/cxx/op.hpp>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -211,11 +212,355 @@ struct GateStats {
 };
 
 /**
+ * 8-byte trivially copyable non-owning view of slc_gate_t exposing only callback-safe ops
+ * (excludes Class A destroy/ownership and Class B acquire_sync; also excludes CompletionQueue wake_fn).
+ * Caller MUST ensure the originating ByteGate outlives all GateRef views and any derived Lease.
+ */
+class GateRef {
+public:
+    using nothrow_complete_fn_t = void (*)(void* user_ctx, slc_err_t ec, slc_lease_token_t lease) noexcept;
+
+    constexpr GateRef() noexcept = default;
+    constexpr GateRef(std::nullptr_t) noexcept {}
+
+    [[nodiscard]] static constexpr GateRef from_native(slc_gate_t h) noexcept {
+        return GateRef(h);
+    }
+
+    [[nodiscard]] constexpr slc_gate_t native_handle() const noexcept { return handle_; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async(
+        LaneClass cls,
+        int64_t est_bytes,
+        OpStorage& storage,
+        nothrow_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return acquire_async_raw(
+            cls,
+            est_bytes,
+            storage,
+            reinterpret_cast<slc_gate_complete_fn_t>(cb),
+            cb_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async(
+        LaneClass cls,
+        int64_t est_bytes,
+        CheckedOpStorage& storage,
+        nothrow_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return acquire_async_raw(
+            cls,
+            est_bytes,
+            storage,
+            reinterpret_cast<slc_gate_complete_fn_t>(cb),
+            cb_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees cb is noexcept.
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        OpStorage& storage,
+        slc_gate_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        const slc_gate_t h = handle_;
+        slc_lease_token_t tok = 0u;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_gate_acquire_async(
+            h,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            storage.raw(),
+            cb,
+            cb_ctx,
+            &tok,
+            &op);
+        return finish_acquire_outcome(h, rc, tok, op);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        CheckedOpStorage& storage,
+        slc_gate_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        storage.debug_arm();
+        auto res = acquire_async_raw(cls, est_bytes, storage.storage(), cb, cb_ctx, ordinal, group);
+        if (!res.has_value() || res->is_granted()) {
+            storage.debug_disarm();
+        }
+        return res;
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        const slc_gate_t h = handle_;
+        slc_lease_token_t tok = 0u;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_gate_acquire_async_ex(
+            h,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &raw_attrs,
+            storage.raw(),
+            nullptr,
+            cq_user_ctx,
+            &tok,
+            &op);
+        return finish_acquire_outcome(h, rc, tok, op);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        const slc_gate_t h = handle_;
+        storage.debug_arm();
+        slc_lease_token_t tok = 0u;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_gate_acquire_async_ex(
+            h,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &raw_attrs,
+            storage.raw(),
+            nullptr,
+            cq_user_ctx,
+            &tok,
+            &op);
+        if (rc != SLC_PENDING) {
+            storage.debug_disarm();
+        }
+        return finish_acquire_outcome(h, rc, tok, op);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        nothrow_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return acquire_async_ex_cb_raw(
+            cls,
+            est_bytes,
+            attrs,
+            storage,
+            reinterpret_cast<slc_gate_complete_fn_t>(cb),
+            cb_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        nothrow_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return acquire_async_ex_cb_raw(
+            cls,
+            est_bytes,
+            attrs,
+            storage,
+            reinterpret_cast<slc_gate_complete_fn_t>(cb),
+            cb_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees cb is noexcept.
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        slc_gate_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        const slc_gate_t h = handle_;
+        slc_lease_token_t tok = 0u;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_gate_acquire_async_ex(
+            h,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &raw_attrs,
+            storage.raw(),
+            cb,
+            cb_ctx,
+            &tok,
+            &op);
+        return finish_acquire_outcome(h, rc, tok, op);
+    }
+
+    [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        slc_gate_complete_fn_t cb,
+        void* cb_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        const slc_gate_t h = handle_;
+        storage.debug_arm();
+        slc_lease_token_t tok = 0u;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_gate_acquire_async_ex(
+            h,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &raw_attrs,
+            storage.raw(),
+            cb,
+            cb_ctx,
+            &tok,
+            &op);
+        if (rc != SLC_PENDING) {
+            storage.debug_disarm();
+        }
+        return finish_acquire_outcome(h, rc, tok, op);
+    }
+
+    [[nodiscard]] Status release_raw(slc_lease_token_t lease) const noexcept {
+        return status_from_raw(slc_gate_release(handle_, lease));
+    }
+
+    [[nodiscard]] Status shrink_lease_raw(slc_lease_token_t lease, int64_t new_bytes) const noexcept {
+        return status_from_raw(slc_gate_shrink_lease(handle_, lease, new_bytes));
+    }
+
+    [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {
+        slc_gate_stats_t raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        raw.abi_version = SLC_GATE_STATS_ABI_VERSION;
+        const slc_err_t rc = slc_gate_get_stats(handle_, &raw);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        GateStats out{};
+        out.abi_version = raw.abi_version;
+        out.total_bytes = raw.total_bytes;
+        out.fast_reserve_bytes = raw.fast_reserve_bytes;
+        out.used_bytes = raw.used_bytes;
+        out.active_leases = raw.active_leases;
+        out.queued_fast = raw.queued_fast;
+        out.queued_slow = raw.queued_slow;
+        out.total_grants = raw.total_grants;
+        out.total_cancellations = raw.total_cancellations;
+        out.fast_skips_observed = raw.fast_skips_observed;
+        out.used_slow_bytes = raw.used_slow_bytes;
+        out.queued_bytes = raw.queued_bytes;
+        out.total_overloaded = raw.total_overloaded;
+        out.total_deadline_expired = raw.total_deadline_expired;
+        return out;
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
+        LatencyHist hist{};
+        const slc_err_t rc = slc_gate_get_latency(handle_, hist.raw());
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return hist;
+    }
+
+private:
+    constexpr explicit GateRef(slc_gate_t h) noexcept : handle_(h) {}
+
+    [[nodiscard]] static Expected<GateAcquireOutcome, Error> finish_acquire_outcome(
+        slc_gate_t h, slc_err_t rc, slc_lease_token_t tok, slc_op_t op) noexcept {
+        if (rc == SLC_OK) {
+            return GateAcquireOutcome::make_granted(Lease::from_native(h, tok));
+        }
+        if (rc == SLC_PENDING) {
+            return GateAcquireOutcome::make_pending(OpHandle::from_native(op));
+        }
+        return from_raw_error(rc);
+    }
+
+    slc_gate_t handle_ = nullptr;
+};
+
+[[nodiscard]] constexpr bool operator==(GateRef lhs, GateRef rhs) noexcept {
+    return lhs.native_handle() == rhs.native_handle();
+}
+
+[[nodiscard]] constexpr bool operator!=(GateRef lhs, GateRef rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+static_assert(sizeof(GateRef) == sizeof(slc_gate_t), "GateRef must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<GateRef>, "GateRef must be trivially copyable");
+
+/**
  * RAII owner for slc_gate_t (requires C exclusive-ownership and non-callback thread on destroy).
  */
 class ByteGate {
 public:
-    using nothrow_complete_fn_t = void (*)(void* user_ctx, slc_err_t ec, slc_lease_token_t lease) noexcept;
+    using nothrow_complete_fn_t = GateRef::nothrow_complete_fn_t;
 
     ByteGate() noexcept = default;
     ByteGate(const ByteGate&) = delete;
@@ -310,14 +655,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return acquire_async_raw(
-            cls,
-            est_bytes,
-            storage,
-            reinterpret_cast<slc_gate_complete_fn_t>(cb),
-            cb_ctx,
-            ordinal,
-            group);
+        return ref().acquire_async(cls, est_bytes, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async(
@@ -328,14 +666,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return acquire_async_raw(
-            cls,
-            est_bytes,
-            storage,
-            reinterpret_cast<slc_gate_complete_fn_t>(cb),
-            cb_ctx,
-            ordinal,
-            group);
+        return ref().acquire_async(cls, est_bytes, storage, cb, cb_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees cb is noexcept.
@@ -347,20 +678,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_lease_token_t tok = 0u;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_gate_acquire_async(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            est_bytes,
-            storage.raw(),
-            cb,
-            cb_ctx,
-            &tok,
-            &op);
-        return finish_acquire_outcome(rc, tok, op);
+        return ref().acquire_async_raw(cls, est_bytes, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_raw(
@@ -371,12 +689,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        storage.debug_arm();
-        auto res = acquire_async_raw(cls, est_bytes, storage.storage(), cb, cb_ctx, ordinal, group);
-        if (!res.has_value() || res->is_granted()) {
-            storage.debug_disarm();
-        }
-        return res;
+        return ref().acquire_async_raw(cls, est_bytes, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex(
@@ -387,26 +700,7 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        slc_lease_token_t tok = 0u;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_gate_acquire_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            est_bytes,
-            &raw_attrs,
-            storage.raw(),
-            nullptr,
-            cq_user_ctx,
-            &tok,
-            &op);
-        return finish_acquire_outcome(rc, tok, op);
+        return ref().acquire_async_ex(cls, est_bytes, attrs, storage, cq_user_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex(
@@ -417,30 +711,7 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        storage.debug_arm();
-        slc_lease_token_t tok = 0u;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_gate_acquire_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            est_bytes,
-            &raw_attrs,
-            storage.raw(),
-            nullptr,
-            cq_user_ctx,
-            &tok,
-            &op);
-        if (rc != SLC_PENDING) {
-            storage.debug_disarm();
-        }
-        return finish_acquire_outcome(rc, tok, op);
+        return ref().acquire_async_ex(cls, est_bytes, attrs, storage, cq_user_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb(
@@ -452,15 +723,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return acquire_async_ex_cb_raw(
-            cls,
-            est_bytes,
-            attrs,
-            storage,
-            reinterpret_cast<slc_gate_complete_fn_t>(cb),
-            cb_ctx,
-            ordinal,
-            group);
+        return ref().acquire_async_ex_cb(cls, est_bytes, attrs, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb(
@@ -472,15 +735,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return acquire_async_ex_cb_raw(
-            cls,
-            est_bytes,
-            attrs,
-            storage,
-            reinterpret_cast<slc_gate_complete_fn_t>(cb),
-            cb_ctx,
-            ordinal,
-            group);
+        return ref().acquire_async_ex_cb(cls, est_bytes, attrs, storage, cb, cb_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees cb is noexcept.
@@ -493,26 +748,7 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        slc_lease_token_t tok = 0u;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_gate_acquire_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            est_bytes,
-            &raw_attrs,
-            storage.raw(),
-            cb,
-            cb_ctx,
-            &tok,
-            &op);
-        return finish_acquire_outcome(rc, tok, op);
+        return ref().acquire_async_ex_cb_raw(cls, est_bytes, attrs, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async_ex_cb_raw(
@@ -524,73 +760,23 @@ public:
         void* cb_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        storage.debug_arm();
-        slc_lease_token_t tok = 0u;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_gate_acquire_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            est_bytes,
-            &raw_attrs,
-            storage.raw(),
-            cb,
-            cb_ctx,
-            &tok,
-            &op);
-        if (rc != SLC_PENDING) {
-            storage.debug_disarm();
-        }
-        return finish_acquire_outcome(rc, tok, op);
+        return ref().acquire_async_ex_cb_raw(cls, est_bytes, attrs, storage, cb, cb_ctx, ordinal, group);
     }
 
     [[nodiscard]] Status release_raw(slc_lease_token_t lease) noexcept {
-        return status_from_raw(slc_gate_release(handle_, lease));
+        return ref().release_raw(lease);
     }
 
     [[nodiscard]] Status shrink_lease_raw(slc_lease_token_t lease, int64_t new_bytes) noexcept {
-        return status_from_raw(slc_gate_shrink_lease(handle_, lease, new_bytes));
+        return ref().shrink_lease_raw(lease, new_bytes);
     }
 
     [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {
-        slc_gate_stats_t raw{};
-        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
-        raw.abi_version = SLC_GATE_STATS_ABI_VERSION;
-        const slc_err_t rc = slc_gate_get_stats(handle_, &raw);
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        GateStats out{};
-        out.abi_version = raw.abi_version;
-        out.total_bytes = raw.total_bytes;
-        out.fast_reserve_bytes = raw.fast_reserve_bytes;
-        out.used_bytes = raw.used_bytes;
-        out.active_leases = raw.active_leases;
-        out.queued_fast = raw.queued_fast;
-        out.queued_slow = raw.queued_slow;
-        out.total_grants = raw.total_grants;
-        out.total_cancellations = raw.total_cancellations;
-        out.fast_skips_observed = raw.fast_skips_observed;
-        out.used_slow_bytes = raw.used_slow_bytes;
-        out.queued_bytes = raw.queued_bytes;
-        out.total_overloaded = raw.total_overloaded;
-        out.total_deadline_expired = raw.total_deadline_expired;
-        return out;
+        return ref().stats();
     }
 
     [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
-        LatencyHist hist{};
-        const slc_err_t rc = slc_gate_get_latency(handle_, hist.raw());
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        return hist;
+        return ref().wait_latency();
     }
 
     [[nodiscard]] Status close() noexcept {
@@ -620,6 +806,18 @@ public:
         return Status::ok();
     }
 
+    /// Returns a non-owning callback-safe GateRef.
+    /// Caller MUST first bind and retain the factory Expected<ByteGate, Error> or moved-out
+    /// ByteGate owner in a named variable before calling ref(), and keep the owner alive across
+    /// all derived GateRef/Lease lifetimes (e.g. `ByteGate::create(...)->ref()` is a temporary
+    /// dangling anti-pattern: Expected::operator-> yields an lvalue whose temporary owner
+    /// is destroyed at the semicolon).
+    [[nodiscard]] GateRef ref() const & noexcept { return GateRef::from_native(handle_); }
+    GateRef ref() const && = delete;
+
+    [[nodiscard]] operator GateRef() const & noexcept { return ref(); }
+    operator GateRef() const && = delete;
+
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] slc_gate_t native_handle() const noexcept { return handle_; }
@@ -632,17 +830,6 @@ public:
 
 private:
     explicit ByteGate(slc_gate_t h) noexcept : handle_(h) {}
-
-    [[nodiscard]] Expected<GateAcquireOutcome, Error> finish_acquire_outcome(
-        slc_err_t rc, slc_lease_token_t tok, slc_op_t op) const noexcept {
-        if (rc == SLC_OK) {
-            return GateAcquireOutcome::make_granted(Lease::from_native(handle_, tok));
-        }
-        if (rc == SLC_PENDING) {
-            return GateAcquireOutcome::make_pending(OpHandle::from_native(op));
-        }
-        return from_raw_error(rc);
-    }
 
     slc_gate_t handle_ = nullptr;
 };

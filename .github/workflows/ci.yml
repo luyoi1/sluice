@@ -66,11 +66,18 @@ jobs:
         env:
           HOOKS: ${{ matrix.hooks }}
         run: |
-          count="$(ctest --test-dir build -N | awk '/Total Tests:/ {print $NF}')"
+          test_list="$(ctest --test-dir build -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           if [[ "$HOOKS" == "OFF" ]]; then
-            test "${count:-0}" -ge 19
+            test "${count:-0}" -ge 26
+            for req in example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+              printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+            done
           else
-            test "${count:-0}" -ge 16
+            test "${count:-0}" -ge 21
           fi
           ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
 
@@ -138,6 +145,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="$SAN_FLAGS" \
             -DCMAKE_C_FLAGS_RELWITHDEBINFO="$RELDEB_FLAGS" \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$RELDEB_FLAGS" \
+            -DSLUICE_BUILD_EXAMPLES=ON \
             -DSLUICE_BUILD_BENCHMARKS=ON \
             -DSLUICE_ENABLE_ASSERTS="$ASSERT_OPT" \
             -DSLUICE_ENABLE_TEST_HOOKS=ON
@@ -152,8 +160,12 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          count="$(ctest --test-dir build-san -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 16
+          test_list="$(ctest --test-dir build-san -E "^audit_symbols$" -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 25
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           setarch "$(uname -m)" -R ctest --test-dir build-san -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
 
       - name: Synthetic Benchmark Sanitizer Smoke
@@ -213,8 +225,12 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF \
             -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
           cmake --build build-asio-rel -j "$(nproc)"
-          count="$(ctest --test-dir build-asio-rel -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 24
+          test_list="$(ctest --test-dir build-asio-rel -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 31
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           ctest --test-dir build-asio-rel --no-tests=error --timeout 120 --output-on-failure
 
       - name: Build & Run Asio Tests + Examples (Hooks)
@@ -228,8 +244,12 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=ON \
             -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
           cmake --build build-asio-hooks -j "$(nproc)"
-          count="$(ctest --test-dir build-asio-hooks -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 24
+          test_list="$(ctest --test-dir build-asio-hooks -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -ge 31
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           ctest --test-dir build-asio-hooks --no-tests=error --timeout 120 --output-on-failure
 
       - name: Packaging Consumer Test with Standalone Asio
@@ -307,8 +327,12 @@ jobs:
             -DSLUICE_BUILD_SHARED=ON \
             -DSLUICE_ENABLE_TEST_HOOKS=OFF
           cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
-          count="$(ctest --test-dir build-rel -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 17
+          test_list="$(ctest --test-dir build-rel -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -eq 23
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
 
       - name: Mach-O Gate Audit (Release dylib)
@@ -384,8 +408,12 @@ jobs:
             -DSLUICE_BUILD_SHARED=ON \
             -DSLUICE_ENABLE_TEST_HOOKS=ON
           cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
-          count="$(ctest --test-dir build-hooks -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 17
+          test_list="$(ctest --test-dir build-hooks -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -eq 23
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
           # Export list must remain exact 64 _slc_* symbols even with TEST_HOOKS=ON
@@ -428,6 +456,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 27) {
+            throw "Unexpected MSVC Release CTest count (expected 27):`n$testList"
+          }
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq')) {
+            if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
+          }
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -684,6 +720,14 @@ jobs:
             -DSLUICE_BUILD_BENCHMARKS=OFF `
             -DSLUICE_ENABLE_TEST_HOOKS=ON
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
+          $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 22) {
+            throw "Unexpected MSVC Hooks CTest count (expected 22):`n$testList"
+          }
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes')) {
+            if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
+          }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
 
       - name: Audit Hooks DLL Exports (still exact 64 symbols)
@@ -729,6 +773,12 @@ jobs:
             -DSLUICE_BUILD_BENCHMARKS=OFF \
             -DSLUICE_ENABLE_TEST_HOOKS=OFF
           cmake --build build-mingw -j 4
+          test_list="$(ctest --test-dir build-mingw -N)"
+          count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
+          test "${count:-0}" -eq 26
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+            printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
+          done
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
           cmake --install build-mingw --prefix install-mingw-shared
 

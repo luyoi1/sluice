@@ -6,6 +6,7 @@
 #include <sluice/cxx/op.hpp>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <type_traits>
@@ -81,6 +82,1089 @@ struct LaneLatency {
     LatencyHist wait{};
     LatencyHist exec{};
 };
+
+/// UNCHECKED type conversion for raw void* permit_ctx (e.g. untyped ResourceLane callbacks).
+/// Caller GUARANTEES that permit_ctx actually points to a live PermitT object.
+/// Rejects ONLY nullptr or addresses misaligned for alignof(PermitT).
+/// For any non-null, properly aligned address, this function does NOT verify the runtime
+/// object type or type_tag and NEVER reads prefix memory before permit_ctx.
+template <typename PermitT>
+[[nodiscard]] inline PermitT* permit_cast_unchecked(void* permit_ctx) noexcept {
+    static_assert(!std::is_void_v<PermitT> && !std::is_reference_v<PermitT> && !std::is_array_v<PermitT>,
+                  "permit_cast_unchecked requires a non-void, non-reference, non-array object type");
+    if (permit_ctx == nullptr) {
+        return nullptr;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(permit_ctx) % alignof(PermitT)) != 0u) {
+        return nullptr;
+    }
+    return static_cast<PermitT*>(permit_ctx);
+}
+
+namespace detail {
+
+template <typename PermitT, typename LeafFn>
+struct TypedLeafBridge {
+    LeafFn& fn;
+};
+
+template <typename PermitT, typename LeafFn>
+slc_err_t typed_lane_leaf_trampoline(
+    uint32_t permit_id, void* permit_ctx, void* leaf_ctx) noexcept {
+    PermitT* const p = permit_cast_unchecked<PermitT>(permit_ctx);
+    if (p == nullptr) {
+        return SLC_ERR_TYPE_MISMATCH;
+    }
+    auto* const bridge = static_cast<TypedLeafBridge<PermitT, LeafFn>*>(leaf_ctx);
+    if constexpr (is_nothrow_invocable_exact_v<Status, LeafFn&, uint32_t, PermitT&>) {
+        return bridge->fn(uint32_t{permit_id}, *p).raw_code();
+    } else {
+        return bridge->fn(uint32_t{permit_id}, *p);
+    }
+}
+
+template <typename PermitT, auto LeafFn, typename LeafCtx = void>
+slc_err_t typed_lane_async_leaf_trampoline(
+    uint32_t permit_id, void* permit_ctx, void* leaf_ctx) noexcept {
+    PermitT* const p = permit_cast_unchecked<PermitT>(permit_ctx);
+    if (p == nullptr) {
+        return SLC_ERR_TYPE_MISMATCH;
+    }
+    using Fn = decltype(LeafFn);
+    if constexpr (is_nothrow_typed_leaf_callable_v<Fn, PermitT>) {
+        (void)leaf_ctx;
+        if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, PermitT&>) {
+            return LeafFn(uint32_t{permit_id}, *p).raw_code();
+        } else {
+            return LeafFn(uint32_t{permit_id}, *p);
+        }
+    } else {
+        auto* const typed_ctx = static_cast<LeafCtx*>(leaf_ctx);
+        if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, PermitT&, LeafCtx*>) {
+            return LeafFn(uint32_t{permit_id}, *p, static_cast<LeafCtx*>(typed_ctx)).raw_code();
+        } else {
+            return LeafFn(uint32_t{permit_id}, *p, static_cast<LeafCtx*>(typed_ctx));
+        }
+    }
+}
+
+} // namespace detail
+
+/**
+ * 8-byte trivially copyable non-owning view of slc_lane_t exposing only callback-safe ops
+ * (excludes Class A destroy/ownership and Class B run_sync/run_sync_prio; also excludes CompletionQueue wake_fn).
+ * Caller MUST ensure the originating ResourceLane outlives all LaneRef views.
+ */
+class LaneRef {
+public:
+    using nothrow_leaf_fn_t = slc_err_t (*)(uint32_t permit_id, void* permit_ctx, void* leaf_ctx) noexcept;
+    using nothrow_done_fn_t = void (*)(void* user_ctx, slc_err_t op_ec, slc_err_t leaf_rc) noexcept;
+
+    constexpr LaneRef() noexcept = default;
+    constexpr LaneRef(std::nullptr_t) noexcept {}
+
+    [[nodiscard]] static constexpr LaneRef from_native(slc_lane_t h) noexcept {
+        return LaneRef(h);
+    }
+
+    [[nodiscard]] constexpr slc_lane_t native_handle() const noexcept { return handle_; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        OpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_raw(
+            cls,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_raw(
+            cls,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_raw(
+        LaneClass cls,
+        OpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            done_cb,
+            done_ctx,
+            &leaf_rc,
+            &op);
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_raw(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        storage.debug_arm();
+        auto res = run_async_raw(
+            cls, storage.storage(), leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
+        if (!res.has_value() || res->is_completed()) {
+            storage.debug_disarm();
+        }
+        return res;
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio_raw(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async_prio(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            priority_key,
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            done_cb,
+            done_ctx,
+            &leaf_rc,
+            &op);
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio_raw(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        storage.debug_arm();
+        auto res = run_async_prio_raw(
+            cls, priority_key, storage.storage(), leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
+        if (!res.has_value() || res->is_completed()) {
+            storage.debug_disarm();
+        }
+        return res;
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx = nullptr,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx = nullptr,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees leaf_fn is noexcept.
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_raw(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx = nullptr,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async_ex(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            &raw_attrs,
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            nullptr,
+            cq_user_ctx,
+            &leaf_rc,
+            &op);
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_raw(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx = nullptr,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        storage.debug_arm();
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async_ex(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            &raw_attrs,
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            nullptr,
+            cq_user_ctx,
+            &leaf_rc,
+            &op);
+        if (rc != SLC_PENDING) {
+            storage.debug_disarm();
+        }
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        nothrow_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
+            leaf_ctx,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb_raw(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async_ex(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            &raw_attrs,
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            done_cb,
+            done_ctx,
+            &leaf_rc,
+            &op);
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb_raw(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        slc_lane_leaf_fn_t leaf_fn,
+        void* leaf_ctx,
+        slc_lane_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_op_attrs_t raw_attrs{};
+        const Status st = attrs.to_raw(raw_attrs);
+        if (!st) {
+            return st.error();
+        }
+        storage.debug_arm();
+        slc_err_t leaf_rc = SLC_OK;
+        slc_op_t op = nullptr;
+        const slc_err_t rc = slc_lane_run_async_ex(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            &raw_attrs,
+            storage.raw(),
+            leaf_fn,
+            leaf_ctx,
+            done_cb,
+            done_ctx,
+            &leaf_rc,
+            &op);
+        if (rc != SLC_PENDING) {
+            storage.debug_disarm();
+        }
+        return finish_run_outcome(rc, leaf_rc, op);
+    }
+
+    [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
+        slc_lane_stats_t raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        raw.abi_version = SLC_LANE_STATS_ABI_VERSION;
+        const slc_err_t rc = slc_lane_get_stats(handle_, &raw);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        LaneStats out{};
+        out.abi_version = raw.abi_version;
+        out.capacity_k = raw.capacity_k;
+        out.fast_reserve_k = raw.fast_reserve_k;
+        out.active_permits = raw.active_permits;
+        out.queued_fast = raw.queued_fast;
+        out.queued_slow = raw.queued_slow;
+        out.total_runs = raw.total_runs;
+        out.total_cancellations = raw.total_cancellations;
+        out.total_overloaded = raw.total_overloaded;
+        out.total_deadline_expired = raw.total_deadline_expired;
+        return out;
+    }
+
+    [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept {
+        LaneLatency out{};
+        const slc_err_t rc = slc_lane_get_latency(handle_, out.wait.raw(), out.exec.raw());
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
+        LatencyHist out{};
+        const slc_err_t rc = slc_lane_get_latency(handle_, out.raw(), nullptr);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept {
+        LatencyHist out{};
+        const slc_err_t rc = slc_lane_get_latency(handle_, nullptr, out.raw());
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+
+private:
+    constexpr explicit LaneRef(slc_lane_t h) noexcept : handle_(h) {}
+
+    [[nodiscard]] static Expected<LaneRunOutcome, Error> finish_run_outcome(
+        slc_err_t rc, slc_err_t leaf_rc, slc_op_t op) noexcept {
+        if (rc == SLC_OK) {
+            return LaneRunOutcome::make_completed(leaf_rc);
+        }
+        if (rc == SLC_PENDING) {
+            return LaneRunOutcome::make_pending(OpHandle::from_native(op));
+        }
+        return from_raw_error(rc);
+    }
+
+    slc_lane_t handle_ = nullptr;
+};
+
+[[nodiscard]] constexpr bool operator==(LaneRef lhs, LaneRef rhs) noexcept {
+    return lhs.native_handle() == rhs.native_handle();
+}
+
+[[nodiscard]] constexpr bool operator!=(LaneRef lhs, LaneRef rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+static_assert(sizeof(LaneRef) == sizeof(slc_lane_t), "LaneRef must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<LaneRef>, "LaneRef must be trivially copyable");
+
+/**
+ * 8-byte trivially copyable typed non-owning view of slc_lane_t (bound to PermitT).
+ * Excludes Class A destroy/ownership, Class B run_sync/run_sync_prio, and CompletionQueue wake_fn.
+ */
+template <typename PermitT>
+class TypedLaneRef {
+    static_assert(detail::is_valid_typed_object_v<PermitT>,
+                  "TypedLaneRef requires an unqualified non-void, non-reference, non-array object type PermitT");
+
+public:
+    using nothrow_done_fn_t = LaneRef::nothrow_done_fn_t;
+
+    constexpr TypedLaneRef() noexcept = default;
+    constexpr TypedLaneRef(std::nullptr_t) noexcept {}
+
+    [[nodiscard]] static constexpr TypedLaneRef from_native_unchecked(slc_lane_t h) noexcept {
+        return TypedLaneRef(LaneRef::from_native(h));
+    }
+
+    [[nodiscard]] constexpr LaneRef untyped() const noexcept { return untyped_; }
+    [[nodiscard]] constexpr slc_lane_t native_handle() const noexcept { return untyped_.native_handle(); }
+    [[nodiscard]] constexpr bool valid() const noexcept { return untyped_.valid(); }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return untyped_.valid(); }
+
+    [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
+        return untyped_.stats();
+    }
+
+    [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept {
+        return untyped_.latency();
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
+        return untyped_.wait_latency();
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept {
+        return untyped_.exec_latency();
+    }
+
+    // @SLUICE_1.0: run_async (2-arg LeafFn)
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_raw(
+            cls,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_raw(
+            cls,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.0: run_async (3-arg LeafFn with LeafCtx*)
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_raw(
+            cls,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_raw(
+            cls,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.2: run_async_prio (2-arg LeafFn)
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.2: run_async_prio (3-arg LeafFn with LeafCtx*)
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_prio_raw(
+            cls,
+            priority_key,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.3: run_async_ex (2-arg LeafFn)
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.3: run_async_ex (3-arg LeafFn with LeafCtx*)
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            cq_user_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.3: run_async_ex_cb (2-arg LeafFn)
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn>,
+            nullptr,
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    // @SLUICE_1.3: run_async_ex_cb (3-arg LeafFn with LeafCtx*)
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return untyped_.run_async_ex_cb_raw(
+            cls,
+            attrs,
+            storage,
+            &detail::typed_lane_async_leaf_trampoline<PermitT, LeafFn, LeafCtx>,
+            const_cast<void*>(static_cast<const void*>(leaf_ctx)),
+            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
+            done_ctx,
+            ordinal,
+            group);
+    }
+
+private:
+    constexpr explicit TypedLaneRef(LaneRef r) noexcept : untyped_(r) {}
+
+    LaneRef untyped_{};
+};
+
+template <typename PermitT>
+[[nodiscard]] constexpr bool operator==(TypedLaneRef<PermitT> lhs, TypedLaneRef<PermitT> rhs) noexcept {
+    return lhs.native_handle() == rhs.native_handle();
+}
+
+template <typename PermitT>
+[[nodiscard]] constexpr bool operator!=(TypedLaneRef<PermitT> lhs, TypedLaneRef<PermitT> rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+static_assert(sizeof(TypedLaneRef<int>) == sizeof(slc_lane_t),
+              "TypedLaneRef must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<TypedLaneRef<int>>,
+              "TypedLaneRef must be trivially copyable");
 
 /**
  * RAII owner for slc_lane_t (requires C exclusive-ownership and non-callback thread on destroy).
@@ -158,6 +1242,16 @@ public:
             return from_raw_error(rc);
         }
         return ResourceLane(h);
+    }
+
+    [[nodiscard]] static Expected<ResourceLane, Error> create_ex(
+        Engine& eng, const LaneConfig& cfg, const LaneOps& ops) noexcept {
+        if (cfg.ops != nullptr) {
+            return Error::invalid_arg;
+        }
+        LaneConfig copy = cfg;
+        copy.ops = ops.raw();
+        return create_ex(eng, copy);
     }
 
     [[nodiscard]] static ResourceLane from_native(slc_lane_t h) noexcept {
@@ -263,15 +1357,7 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_raw(
-            cls,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async(cls, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
@@ -283,15 +1369,7 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_raw(
-            cls,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async(cls, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
@@ -304,21 +1382,7 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            done_cb,
-            done_ctx,
-            &leaf_rc,
-            &op);
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_raw(cls, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_raw(
@@ -330,13 +1394,7 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        storage.debug_arm();
-        auto res = run_async_raw(
-            cls, storage.storage(), leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
-        if (!res.has_value() || res->is_completed()) {
-            storage.debug_disarm();
-        }
-        return res;
+        return ref().run_async_raw(cls, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
@@ -349,16 +1407,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_prio_raw(
-            cls,
-            priority_key,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async_prio(
+            cls, priority_key, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
@@ -371,16 +1421,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_prio_raw(
-            cls,
-            priority_key,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async_prio(
+            cls, priority_key, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
@@ -394,22 +1436,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async_prio(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            priority_key,
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            done_cb,
-            done_ctx,
-            &leaf_rc,
-            &op);
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_prio_raw(
+            cls, priority_key, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio_raw(
@@ -422,13 +1450,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        storage.debug_arm();
-        auto res = run_async_prio_raw(
-            cls, priority_key, storage.storage(), leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
-        if (!res.has_value() || res->is_completed()) {
-            storage.debug_disarm();
-        }
-        return res;
+        return ref().run_async_prio_raw(
+            cls, priority_key, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
@@ -440,15 +1463,7 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_ex_raw(
-            cls,
-            attrs,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            cq_user_ctx,
-            ordinal,
-            group);
+        return ref().run_async_ex(cls, attrs, storage, leaf_fn, leaf_ctx, cq_user_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
@@ -460,15 +1475,7 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_ex_raw(
-            cls,
-            attrs,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            cq_user_ctx,
-            ordinal,
-            group);
+        return ref().run_async_ex(cls, attrs, storage, leaf_fn, leaf_ctx, cq_user_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees leaf_fn is noexcept.
@@ -481,27 +1488,8 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            &raw_attrs,
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            nullptr,
-            cq_user_ctx,
-            &leaf_rc,
-            &op);
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_ex_raw(
+            cls, attrs, storage, leaf_fn, leaf_ctx, cq_user_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_raw(
@@ -513,31 +1501,8 @@ public:
         void* cq_user_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        storage.debug_arm();
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            &raw_attrs,
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            nullptr,
-            cq_user_ctx,
-            &leaf_rc,
-            &op);
-        if (rc != SLC_PENDING) {
-            storage.debug_disarm();
-        }
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_ex_raw(
+            cls, attrs, storage, leaf_fn, leaf_ctx, cq_user_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
@@ -550,16 +1515,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_ex_cb_raw(
-            cls,
-            attrs,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async_ex_cb(
+            cls, attrs, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
@@ -572,16 +1529,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        return run_async_ex_cb_raw(
-            cls,
-            attrs,
-            storage,
-            reinterpret_cast<slc_lane_leaf_fn_t>(leaf_fn),
-            leaf_ctx,
-            reinterpret_cast<slc_lane_done_fn_t>(done_cb),
-            done_ctx,
-            ordinal,
-            group);
+        return ref().run_async_ex_cb(
+            cls, attrs, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     /// Raw C callback entry: caller guarantees leaf_fn and done_cb are noexcept.
@@ -595,27 +1544,8 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            &raw_attrs,
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            done_cb,
-            done_ctx,
-            &leaf_rc,
-            &op);
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_ex_cb_raw(
+            cls, attrs, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb_raw(
@@ -628,80 +1558,24 @@ public:
         void* done_ctx = nullptr,
         uint32_t ordinal = 0u,
         GroupRef group = {}) noexcept {
-        slc_op_attrs_t raw_attrs{};
-        const Status st = attrs.to_raw(raw_attrs);
-        if (!st) {
-            return st.error();
-        }
-        storage.debug_arm();
-        slc_err_t leaf_rc = SLC_OK;
-        slc_op_t op = nullptr;
-        const slc_err_t rc = slc_lane_run_async_ex(
-            handle_,
-            group.native_handle(),
-            ordinal,
-            static_cast<slc_lane_class_t>(cls),
-            &raw_attrs,
-            storage.raw(),
-            leaf_fn,
-            leaf_ctx,
-            done_cb,
-            done_ctx,
-            &leaf_rc,
-            &op);
-        if (rc != SLC_PENDING) {
-            storage.debug_disarm();
-        }
-        return finish_run_outcome(rc, leaf_rc, op);
+        return ref().run_async_ex_cb_raw(
+            cls, attrs, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
-        slc_lane_stats_t raw{};
-        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
-        raw.abi_version = SLC_LANE_STATS_ABI_VERSION;
-        const slc_err_t rc = slc_lane_get_stats(handle_, &raw);
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        LaneStats out{};
-        out.abi_version = raw.abi_version;
-        out.capacity_k = raw.capacity_k;
-        out.fast_reserve_k = raw.fast_reserve_k;
-        out.active_permits = raw.active_permits;
-        out.queued_fast = raw.queued_fast;
-        out.queued_slow = raw.queued_slow;
-        out.total_runs = raw.total_runs;
-        out.total_cancellations = raw.total_cancellations;
-        out.total_overloaded = raw.total_overloaded;
-        out.total_deadline_expired = raw.total_deadline_expired;
-        return out;
+        return ref().stats();
     }
 
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept {
-        LaneLatency out{};
-        const slc_err_t rc = slc_lane_get_latency(handle_, out.wait.raw(), out.exec.raw());
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        return out;
+        return ref().latency();
     }
 
     [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
-        LatencyHist out{};
-        const slc_err_t rc = slc_lane_get_latency(handle_, out.raw(), nullptr);
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        return out;
+        return ref().wait_latency();
     }
 
     [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept {
-        LatencyHist out{};
-        const slc_err_t rc = slc_lane_get_latency(handle_, nullptr, out.raw());
-        if (rc != SLC_OK) {
-            return from_raw_error(rc);
-        }
-        return out;
+        return ref().exec_latency();
     }
 
     [[nodiscard]] Status close() noexcept {
@@ -731,6 +1605,18 @@ public:
         return Status::ok();
     }
 
+    /// Returns a non-owning callback-safe LaneRef.
+    /// Caller MUST first bind and retain the factory Expected<ResourceLane, Error> or moved-out
+    /// ResourceLane owner in a named variable before calling ref(), and keep the owner alive
+    /// across all derived LaneRef lifetimes (e.g. `ResourceLane::create(...)->ref()` is a
+    /// temporary dangling anti-pattern: Expected::operator-> yields an lvalue whose temporary
+    /// owner is destroyed at the semicolon).
+    [[nodiscard]] LaneRef ref() const & noexcept { return LaneRef::from_native(handle_); }
+    LaneRef ref() const && = delete;
+
+    [[nodiscard]] operator LaneRef() const & noexcept { return ref(); }
+    operator LaneRef() const && = delete;
+
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] slc_lane_t native_handle() const noexcept { return handle_; }
@@ -744,25 +1630,14 @@ public:
 private:
     explicit ResourceLane(slc_lane_t h) noexcept : handle_(h) {}
 
-    [[nodiscard]] static Expected<LaneRunOutcome, Error> finish_run_outcome(
-        slc_err_t rc, slc_err_t leaf_rc, slc_op_t op) noexcept {
-        if (rc == SLC_OK) {
-            return LaneRunOutcome::make_completed(leaf_rc);
-        }
-        if (rc == SLC_PENDING) {
-            return LaneRunOutcome::make_pending(OpHandle::from_native(op));
-        }
-        return from_raw_error(rc);
-    }
-
     template <typename Bridge, typename LeafFn>
     static slc_err_t leaf_trampoline(
         uint32_t permit_id, void* permit_ctx, void* leaf_ctx) noexcept {
         auto* bridge = static_cast<Bridge*>(leaf_ctx);
         if constexpr (detail::is_nothrow_invocable_exact_v<Status, LeafFn&, uint32_t, void*>) {
-            return bridge->fn(permit_id, permit_ctx).raw_code();
+            return bridge->fn(uint32_t{permit_id}, static_cast<void*>(permit_ctx)).raw_code();
         } else {
-            return bridge->fn(permit_id, permit_ctx);
+            return bridge->fn(uint32_t{permit_id}, static_cast<void*>(permit_ctx));
         }
     }
 
@@ -770,6 +1645,459 @@ private:
 };
 
 static_assert(sizeof(ResourceLane) == sizeof(slc_lane_t), "ResourceLane must be pointer-sized");
+
+/**
+ * Type-safe RAII owner for slc_lane_t bound to PermitT via TypedLaneOps<PermitT>.
+ * Fixed 8B layout; adopts only handles created by a matching TypedLaneOps<PermitT> factory.
+ */
+template <typename PermitT>
+class TypedResourceLane {
+    static_assert(detail::is_valid_typed_object_v<PermitT>,
+                  "TypedResourceLane requires an unqualified non-void, non-reference, non-array object type PermitT");
+
+public:
+    using nothrow_done_fn_t = LaneRef::nothrow_done_fn_t;
+
+    TypedResourceLane() noexcept = default;
+    TypedResourceLane(const TypedResourceLane&) = delete;
+    TypedResourceLane& operator=(const TypedResourceLane&) = delete;
+    TypedResourceLane(TypedResourceLane&&) noexcept = default;
+    TypedResourceLane& operator=(TypedResourceLane&&) noexcept = default;
+    ~TypedResourceLane() noexcept = default;
+
+    [[nodiscard]] static Expected<TypedResourceLane, Error> create(
+        Engine& eng,
+        uint32_t capacity_k,
+        uint32_t fast_reserve_k,
+        const TypedLaneOps<PermitT>& ops) noexcept {
+        auto r = ResourceLane::create(eng, capacity_k, fast_reserve_k, ops.ops());
+        if (!r) {
+            return r.error();
+        }
+        return TypedResourceLane(std::move(*r));
+    }
+
+    [[nodiscard]] static Expected<TypedResourceLane, Error> create_ex(
+        Engine& eng, const LaneConfig& cfg, const TypedLaneOps<PermitT>& ops) noexcept {
+        auto r = ResourceLane::create_ex(eng, cfg, ops.ops());
+        if (!r) {
+            return r.error();
+        }
+        return TypedResourceLane(std::move(*r));
+    }
+
+    /// Adopts an existing native handle ONLY if created by a matching TypedLaneOps<PermitT> factory.
+    [[nodiscard]] static TypedResourceLane adopt_native_unchecked(slc_lane_t h) noexcept {
+        return TypedResourceLane(ResourceLane::from_native(h));
+    }
+
+    template <typename LeafFn,
+              std::enable_if_t<is_nothrow_typed_leaf_callable_v<LeafFn, PermitT>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowTypedLeafCallable<LeafFn, PermitT>
+#endif
+    [[nodiscard]] Expected<LaneSyncResult, Error> run_sync(
+        LaneClass cls,
+        LeafFn&& leaf_fn,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        detail::TypedLeafBridge<PermitT, LeafFn> bridge{leaf_fn};
+        return lane_.run_sync_raw(
+            cls,
+            &detail::typed_lane_leaf_trampoline<PermitT, LeafFn>,
+            &bridge,
+            ordinal,
+            group);
+    }
+
+    template <typename LeafFn,
+              std::enable_if_t<is_nothrow_typed_leaf_callable_v<LeafFn, PermitT>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowTypedLeafCallable<LeafFn, PermitT>
+#endif
+    [[nodiscard]] Expected<LaneSyncResult, Error> run_sync_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        LeafFn&& leaf_fn,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        detail::TypedLeafBridge<PermitT, LeafFn> bridge{leaf_fn};
+        return lane_.run_sync_prio_raw(
+            cls,
+            priority_key,
+            &detail::typed_lane_leaf_trampoline<PermitT, LeafFn>,
+            &bridge,
+            ordinal,
+            group);
+    }
+
+    // Async delegation to TypedLaneRef<PermitT>
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async<LeafFn>(cls, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async<LeafFn>(cls, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async<LeafFn, LeafCtx>(
+            cls, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async(
+        LaneClass cls,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async<LeafFn, LeafCtx>(
+            cls, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_prio<LeafFn>(
+            cls, priority_key, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_prio<LeafFn>(
+            cls, priority_key, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_prio<LeafFn, LeafCtx>(
+            cls, priority_key, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_prio(
+        LaneClass cls,
+        uint64_t priority_key,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_prio<LeafFn, LeafCtx>(
+            cls, priority_key, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex<LeafFn>(
+            cls, attrs, storage, cq_user_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex<LeafFn>(
+            cls, attrs, storage, cq_user_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex<LeafFn, LeafCtx>(
+            cls, attrs, storage, leaf_ctx, cq_user_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        void* cq_user_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex<LeafFn, LeafCtx>(
+            cls, attrs, storage, leaf_ctx, cq_user_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex_cb<LeafFn>(
+            cls, attrs, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               is_nothrow_typed_leaf_callable_v<decltype(LeafFn), PermitT>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  NothrowTypedLeafCallable<decltype(LeafFn), PermitT>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex_cb<LeafFn>(
+            cls, attrs, storage, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        OpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex_cb<LeafFn, LeafCtx>(
+            cls, attrs, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    template <auto LeafFn,
+              typename LeafCtx = void,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                               detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>,
+                               int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires (detail::is_nonnull_fn_nttp_v<LeafFn> &&
+                  detail::is_nothrow_typed_leaf_ctx_v<decltype(LeafFn), PermitT, LeafCtx>)
+#endif
+    [[nodiscard]] Expected<LaneRunOutcome, Error> run_async_ex_cb(
+        LaneClass cls,
+        const OpAttrs& attrs,
+        CheckedOpStorage& storage,
+        LeafCtx* leaf_ctx,
+        nothrow_done_fn_t done_cb,
+        void* done_ctx = nullptr,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) noexcept {
+        return ref().template run_async_ex_cb<LeafFn, LeafCtx>(
+            cls, attrs, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
+    }
+
+    [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }
+    [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return ref().latency(); }
+    [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept { return ref().wait_latency(); }
+    [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept { return ref().exec_latency(); }
+
+    [[nodiscard]] Status close() noexcept { return lane_.close(); }
+    [[nodiscard]] Status replace(TypedResourceLane&& other) noexcept {
+        return lane_.replace(std::move(other.lane_));
+    }
+
+    /// Returns a non-owning callback-safe TypedLaneRef<PermitT>.
+    /// Caller MUST first bind and retain the factory Expected<TypedResourceLane, Error> or
+    /// moved-out TypedResourceLane owner in a named variable before calling ref() / untyped_ref(),
+    /// and keep the owner alive across all derived view lifetimes
+    /// (e.g. `TypedResourceLane<T>::create(...)->ref()` is a temporary dangling anti-pattern:
+    /// Expected::operator-> yields an lvalue whose temporary owner is destroyed at the semicolon).
+    [[nodiscard]] TypedLaneRef<PermitT> ref() const & noexcept {
+        return TypedLaneRef<PermitT>::from_native_unchecked(lane_.native_handle());
+    }
+    TypedLaneRef<PermitT> ref() const && = delete;
+
+    [[nodiscard]] operator TypedLaneRef<PermitT>() const & noexcept { return ref(); }
+    operator TypedLaneRef<PermitT>() const && = delete;
+
+    [[nodiscard]] LaneRef untyped_ref() const & noexcept { return lane_.ref(); }
+    LaneRef untyped_ref() const && = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return lane_.valid(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return lane_.valid(); }
+    [[nodiscard]] slc_lane_t native_handle() const noexcept { return lane_.native_handle(); }
+    slc_lane_t release() noexcept { return lane_.release(); }
+
+private:
+    explicit TypedResourceLane(ResourceLane&& lane) noexcept : lane_(std::move(lane)) {}
+
+    ResourceLane lane_{};
+};
+
+static_assert(sizeof(TypedResourceLane<int>) == sizeof(slc_lane_t),
+              "TypedResourceLane must be pointer-sized");
 
 } // namespace cxx
 } // namespace sluice

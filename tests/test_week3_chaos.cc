@@ -241,11 +241,15 @@ void run_scenario_a_chaos() {
             delete c;
         };
 
+        uint32_t slow_submitted = 0u;
         for (uint32_t i = 0; i < kSlowTasks; ++i) {
             const int64_t req_bytes = static_cast<int64_t>(128 + (rng() % 1800));
             auto* sctx = new SlowTaskCtx{&gate, &lane, &slow_ran_or_pruned, i, req_bytes};
             slc_err_t s_rc = slow_grp.submit(i, SLC_PRIO_P2_INGRESS, slow_work, sctx, slow_destroy);
-            if (s_rc != SLC_OK && s_rc != SLC_PENDING) {
+            if (s_rc == SLC_OK || s_rc == SLC_PENDING) {
+                ++slow_submitted;
+            } else {
+                SLC_CHECK(slow_deadline != 0u && s_rc == SLC_ERR_TIMEOUT);
                 delete sctx;
             }
         }
@@ -329,7 +333,10 @@ void run_scenario_a_chaos() {
         SLC_CHECK(slow_wait_rc == SLC_OK ||
                   slow_wait_rc == SLC_ERR_CANCELLED ||
                   slow_wait_rc == SLC_ERR_TIMEOUT);
-        SLC_CHECK(slow_ran_or_pruned.load(std::memory_order_acquire) == kSlowTasks);
+        if (slow_deadline == 0u) {
+            SLC_CHECK(slow_submitted == kSlowTasks);
+        }
+        SLC_CHECK(slow_ran_or_pruned.load(std::memory_order_acquire) == slow_submitted);
 
         SLC_CHECK(committer.wait_all() == SLC_OK);
         SLC_CHECK(sink_state.committed_count.load(std::memory_order_relaxed) == kItems);

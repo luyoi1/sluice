@@ -1,6 +1,6 @@
 # Sluice
 
-**Sluice** is a zero-dependency C99 black-box thread-pool and deterministic concurrency library (`libsluice`), paired with a header-only C++17/20 RAII wrapper (`sluice/sluice.hpp`) and an optional header-only Standalone Asio executor/coroutine adapter (`sluice/asio.hpp`).
+**Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`, 64 versioned `SLUICE_1.0`..`1.3` exports) and a modular header-only C++17/20 API (`Sluice::cxx` / `<sluice/cxx.hpp>`, 13 exception-free/RTTI-free core headers + independent opt-in `<sluice/cxx/exceptions.hpp>`), alongside an optional Standalone Asio adapter (`Sluice::asio` / `<sluice/asio.hpp>`) and the 100%-compatible legacy wrapper (`Sluice::sluice` / `<sluice/sluice.hpp>`).
 
 ## Key Capabilities
 
@@ -11,15 +11,69 @@
 - **OrderedCommitter & TaskGroup**: Bounded-window `P0_Egress` sequential commit buffer (`SLC_ERR_WOULD_DEADLOCK` self-reentry guard) plus `Open -> Sealed -> Drained` structured task groups with suffix pruning cancellation and `MinOrdinalError` tracking.
 - **Lock-free `SLUICE_1.1`/`1.3` snapshots, histograms & MPSC `CompletionQueue`**: Allocation-free, lock-free `slc_*_get_stats` / `.stats()` inspection across Engine, ByteGate, ResourceLane, OrderedCommitter, and TaskGroup with forward/backward `struct_size` ABI negotiation; plus **`SLUICE_1.3`** lock-free Vyukov MPSC `CompletionQueue` (`slc_cq_*` with coalesced `wake_fn`), overload fast-reject (`SLC_ERR_OVERLOADED`), `LAZY`/`ACTIVE` queue deadlines (`SLC_ERR_DEADLINE_EXCEEDED`), 24-bucket logarithmic latency histograms (`slc_gate_get_latency` / `slc_lane_get_latency`), and non-blocking `TaskGroup`/`OrderedCommitter` notifications (`slc_group_notify_on_drained` / `slc_committer_notify_on_done`).
 - **Zero-allocation & binary hygiene discipline**: Strict 64-symbol export whitelist (`SLUICE_1.0` + `SLUICE_1.1` + `SLUICE_1.2` + `SLUICE_1.3`), Debian Bullseye release profile verification (`--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, optional `--expect-static-cpp`), macOS `arm64` Mach-O export/`@rpath` audit, and cross-DSO zero-allocation verification (`dlsym` `malloc`/`free` interposition on Linux; `malloc_logger` interposition on macOS).
-- **Three-layer public headers**:
+- **Four-layer public headers**:
   - `sluice/sluice_c.h`: Pure C99 ABI (`-std=c99 -Werror` clean, zero STL/Asio, versioned `SLUICE_1.0`, `SLUICE_1.1`, `SLUICE_1.2`, & `SLUICE_1.3` exports — 64 symbols total).
-  - `sluice/sluice.hpp`: Zero-dependency C++17/20 RAII wrappers (`Engine`, `ByteGate`, `LeaseGuard`, `ResourceLane`, `OrderedCommitter`, `TaskGroup`, `CompletionQueue`, `CqNode`, `OpAttrs`, `GateOptions`, `LaneOptions`, `with_current_slot`).
-  - `sluice/asio.hpp`: Optional header-only Standalone Asio executor and C++20 `co_await` adapter (`async_acquire`, `async_with_permit`, `asio::cancel_after` + `asio::strand`).
+  - `sluice/cxx.hpp` + `sluice/cxx/*.hpp`: First-class header-only C++17/20 API comprising **13 core `-fno-exceptions -fno-rtti` headers** (`Expected`/`Status`, `Span`/`ByteSpan`, zero-alloc `InPlaceTask`/`ValueSlot`/`OpStorage`/`CqNode`, `TypedOrderedCommitter`/`ValueOrderedCommitter`, `SlotWorkspaceOps::for_type` + `TypedSlotWorkspaceOps`, `LaneOps::for_permit` + `TypedResourceLane`, callback-safe views `GateRef`/`LaneRef`/`TypedLaneRef`/`GroupRef`/`CqRef`) plus the independent opt-in `<sluice/cxx/exceptions.hpp>` (`ErrorCategory`, `SluiceError`, `or_throw`).
+  - `sluice/asio.hpp`: Optional standalone header-only Asio executor and C++20 `co_await` adapter (`find_package(Sluice CONFIG REQUIRED COMPONENTS Asio)`).
+  - `sluice/sluice.hpp`: Legacy v0.1–v0.3 C++17/20 compatibility wrapper (100% preserved, zero breaking changes).
+
+## Quick Start: Dual First-Class Entries (C99 & C++17/20)
+
+| Entry | Header | CMake Target | `pkg-config` | Mode / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Pure C99** | `<sluice/sluice_c.h>` | `Sluice::c` | `pkg-config --cflags --libs sluice` | `-std=c99 -Werror` clean, 64 versioned C symbols |
+| **First-Class C++17/20** | `<sluice/cxx.hpp>` (+ optional `<sluice/cxx/exceptions.hpp>`) | `Sluice::cxx` | `pkg-config --cflags --libs sluice` | 13 core no-exception/no-RTTI headers; opt-in exceptions |
+| **Standalone Asio** | `<sluice/asio.hpp>` | `Sluice::asio` | — | Enabled via `find_package(Sluice CONFIG REQUIRED COMPONENTS Asio)` |
+| **Legacy C++ Wrapper** | `<sluice/sluice.hpp>` | `Sluice::sluice` | `pkg-config --cflags --libs sluice` | v0.1–v0.3 backward compatibility |
+
+**Entry A — Pure C99 (`<sluice/sluice_c.h>` + `Sluice::c`)**:
+```c
+#include <sluice/sluice_c.h>
+int main(void) {
+    slc_engine_options_t opts;
+    slc_engine_options_init(&opts, sizeof(opts));
+    opts.compute_threads = 2;
+    slc_engine_t eng = NULL;
+    if (slc_engine_create(&opts, &eng) != SLC_OK) return 1;
+    slc_gate_t gate = NULL;
+    if (slc_gate_create(eng, 4096, 1024, true, &gate) == SLC_OK) slc_gate_destroy(gate);
+    return slc_engine_destroy(eng, 5000) == SLC_OK ? 0 : 1;
+}
+```
+
+**Entry B — First-Class C++17/20 (`<sluice/cxx.hpp>` + `Sluice::cxx`)**:
+```cpp
+#include <sluice/cxx.hpp>
+struct Ws { uint64_t tag = 1u; };
+struct Permit { uint32_t id = 0u; explicit Permit(uint32_t p) noexcept : id(p) {} };
+int main() {
+    using namespace sluice::cxx;
+    auto ws_ops = SlotWorkspaceOps::for_type<Ws>(0x1001u);
+    auto lane_ops = LaneOps::for_permit_with_id<Permit>();
+    EngineConfig ecfg{}; ecfg.compute_threads = 2u;
+    auto eng = Engine::create(ecfg, ws_ops);
+    if (!eng) return 1;
+    GateConfig gcfg{}; gcfg.total_bytes = 4096; gcfg.fast_reserve_bytes = 1024;
+    auto gate = ByteGate::create_ex(*eng, gcfg);
+    LaneConfig lcfg{}; lcfg.capacity_k = 2u; lcfg.fast_reserve_k = 1u;
+    auto lane = TypedResourceLane<Permit>::create_ex(*eng, lcfg, lane_ops);
+    if (!gate || !lane) return 1;
+    (void)lane->run_sync(LaneClass::fast, [](uint32_t, Permit&) noexcept { return Status::ok(); });
+    return (lane->close() && gate->close() && eng->close()) ? 0 : 1;
+}
+```
+- **Zero-allocation & boxed-API policy**:
+  - **C++ wrapper layer (`Sluice::cxx`)**: Pinned inline primitives (`InPlaceTask`, `InPlaceTaskStorage`, `ValueSlot` + `ValueOrderedCommitter::submit_in_place`, `OpStorage`/`CheckedOpStorage`, `CqNode`/`CheckedCqNode`, and `TypedOrderedCommitter<T, NoopDeleter<T>>` with caller-owned objects) perform **0 heap allocations** in the C++ wrapper layer itself.
+  - **Forbid-boxed-API macro**: Compile with `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1` to delete all heap-boxing wrapper overloads (`Engine::post_boxed`, `TaskGroup::submit_boxed`, `ValueOrderedCommitter::submit_boxed`).
+  - **L0 prewarm & snapshot capacity boundary**: Cross-DSO zero `malloc`/`free` guarantees on the verified non-pending hot paths (`test_cxx_phase2_runtime`) hold while L0 prewarmed capacities have headroom (`16 * worker_count` prewarmed `TaskNode`s capped at `1024`, and `64` initially preallocated `ByteGate` lease slots reserved across **active + queued** requests). `ByteGate` grows lease slots via `new (std::nothrow)` inside the DSO only when `active_leases + queued_ops + 1` exceeds its **current** slot capacity (initially `64`, doubling as needed; requests within the expanded capacity do not reallocate), and `OrderedCommitter` falls back to `new (std::nothrow)` when scheduling P0 drain tasks after exhausting the `TaskNode` free list. Additionally, `GroupCancelSnapshotTable` starts with capacity `0`: when a `GroupRef`-bound request enters the pending queue on a `ByteGate` or `ResourceLane` and `queued_ops + 1 > cap / 2`, the table doubles `new_cap` starting from `64` (or current `cap`) until `queued_ops + 1 <= new_cap / 2` and then performs a single `new (std::nothrow) Slot[new_cap]` allocation inside the DSO.
+- **Optional exception style**: `#include <sluice/cxx/exceptions.hpp>` at the application boundary to unwrap `Expected<T, Error>` / `Status` with `or_throw(...)` (`SluiceError` / `std::error_code`).
+
+> **Legacy `<sluice/sluice.hpp>` compatibility:** Existing `<sluice/sluice.hpp>` wrappers (`Sluice::sluice`) remain 100% intact with zero breaking changes; new code is encouraged to adopt `<sluice/cxx.hpp>` (`sluice::cxx`).
 
 ## Compatibility & Zero-Regression Guarantee
 
 - **Drop-in forward ABI compatibility without relinking**: Existing binaries compiled and linked against `SLUICE_1.0` (`38` symbols), `SLUICE_1.1` (`+5` stats symbols), or `SLUICE_1.2` (`+3` shrink/prio symbols) run unmodified (`LD_BIND_NOW=1`) against `SLUICE_1.3` (`+18` symbols, `64` total exports; `libsluice.so.0` / `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.3.0`) with zero relinking required.
-- **Zero symbol-version creep for legacy C++ callers**: C++17/20 `ResourceLane::run_sync` / `run_async` remain distinct non-overloaded methods from `run_sync_prio` / `run_async_prio` and `run_async_ex`, ensuring legacy C++ consumers bind exclusively to `@SLUICE_1.0` symbols with zero unintended `SLUICE_1.1` / `SLUICE_1.2` / `SLUICE_1.3` dependencies.
+- **Zero symbol-version creep for legacy & `<sluice/cxx.hpp>` callers**: Both `<sluice/sluice.hpp>` and `<sluice/cxx.hpp>` bind `SLUICE_1.0` paths (`run_sync`/`run_async`/`TypedResourceLane::create`/`TypedOrderedCommitter`/`ValueOrderedCommitter`/`GateRef`/`LaneRef`) exclusively to `@SLUICE_1.0` symbols with zero unintended `SLUICE_1.1`/`1.2`/`1.3` dependencies (verified in `test_abi_1_0_compat.sh` Part 3b across C++17/20 and `-O0/-O2`, including the `<sluice/cxx/exceptions.hpp>` `1.0` subset probe).
 - **Extensible observation structs**: `slc_*_stats_t` preserves caller-supplied `struct_size` and negotiates layout `abi_version` across major version 1 (`SLC_ABI_VERSION_1_1` for Engine/Committer/Group and legacy Gate/Lane prefixes; `SLC_ABI_VERSION_1_3` for `v0.3.0` Gate/Lane tail extensions).
 
 ## Build, Examples & Install
@@ -62,7 +116,9 @@ target_link_libraries(my_target PRIVATE Sluice::sluice)
 
 Runnable examples under `examples/`:
 - `examples/c99_gate_lane_committer.c` — Pure C99 `ByteGate -> ResourceLane -> OrderedCommitter` pipeline with `SLUICE_1.1` stats.
-- `examples/cpp_raii_pipeline.cc` — C++17 RAII wrappers, `LeaseGuard`, and `with_current_slot` scoped worker scratch.
+- `examples/cxx_sync_pipeline.cc` — First-class C++17 pipeline using `Sluice::cxx`, opt-in `<sluice/cxx/exceptions.hpp>` (`or_throw`), `TypedSlotWorkspaceOps`, `TypedResourceLane`, `GateRef`/`LaneRef`, and `TypedOrderedCommitter`.
+- `examples/cxx_zero_alloc_cq.cc` — First-class C++20 zero-exception, zero-RTTI, wrapper-zero-alloc (`SLUICE_CXX_FORBID_HEAP_ALLOC=1`) `CompletionQueue` pipeline with `CheckedOpStorage`, `ValueSlot` + `ValueOrderedCommitter`, `TaskGroup`, deterministic pending gate/lane CQ handling, and 5-step CQ teardown.
+- `examples/cpp_raii_pipeline.cc` — Legacy `<sluice/sluice.hpp>` C++17 RAII compatibility example (`LeaseGuard` and `with_current_slot`).
 - `examples/asio_coro_pipeline.cc` — C++20 `co_spawn`, `asio::strand`, `async_acquire`, `async_with_permit`, and `OrderedCommitter`.
 
 ---
@@ -156,6 +212,7 @@ Key suites:
 - `test_v03_c99_cq` & `test_v03_l0_features`: Pure C99 (`-std=c99 -Werror`) `CompletionQueue` + `_ex` API contract tests, overload fast-reject, `LAZY`/`ACTIVE` queue deadlines, 24-bucket latency histograms, Universal Non-Blocking Callback Law (`SLC_ERR_WOULD_DEADLOCK`), fork-poison unwind propagation, and zero-malloc `malloc_logger` / `dlsym` interposition gates for `SLUICE_1.3` paths.
 - `test_week3_chaos` & `test_asio_chaos`: Multi-round chaos stress, concurrent close races, lock-free `SLUICE_1.1` `get_stats` invariant polling, and C++20 `co_spawn` + `asio::cancel_after` + `asio::strand`.
 - `audit_symbols` & `test_abi_1_0_compat.sh`: Verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) + `SLUICE_1.2` (3) + `SLUICE_1.3` (18) = **64** ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended global writable state, negative-control self-tests, optional Debian Bullseye `--release-profile bullseye` (`GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`), and verified drop-in `SLUICE_1.0` / `SLUICE_1.1` / `SLUICE_1.2` consumer binary compatibility without relinking (with `SLUICE_1.3` added as the current version).
+- `test_cxx_*` & `check_cxx_includes.py`: First-class C++17/20 API verification suite covering standalone subheader compilation, `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1`, 64-symbol coverage and cross-DSO zero-allocation interposition, Phase 2 `TypedOrderedCommitter`/`ValueOrderedCommitter`, type-bound workspace/permit factories, callback-safe `GateRef`/`LaneRef`/`TypedLaneRef`, opt-in `<sluice/cxx/exceptions.hpp>` with `-fno-exceptions` negative-compile guard, and two-tier `check_cxx_includes.py` DAG hygiene.
 - `formal/check_op_lifecycle.py`: Exhaustive BFS model checker verifying 22 scenarios (12 ByteGate + 10 ResourceLane: **3,866,969** reachable states, **51,504** terminal states, 0 invariant violations) plus `--self-test` (**9/9** mutation self-tests).
 
 ## License

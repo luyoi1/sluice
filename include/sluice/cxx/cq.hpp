@@ -169,6 +169,14 @@ public:
         return take_lease(gate.native_handle());
     }
 
+    /// Transfers lease ownership once. Empty GateRef does NOT clear raw_.lease.
+    /// Non-empty GateRef MUST refer to the originating ByteGate (not runtime-checked
+    /// because slc_cq_event_t does not store gate identity), and that ByteGate MUST
+    /// outlive the returned Lease.
+    [[nodiscard]] Lease take_lease(GateRef gate) noexcept {
+        return take_lease(gate.native_handle());
+    }
+
     [[nodiscard]] constexpr void* user_ctx() const noexcept { return raw_.user_ctx; }
 
     template <typename T>

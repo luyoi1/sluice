@@ -628,6 +628,87 @@ if(SLUICE_BUILD_TESTS)
     target_compile_options(test_cxx_expected_exceptions PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_cxx_expected_exceptions COMMAND test_cxx_expected_exceptions)
 
+    # First-class C++17/C++20 API Phase 2 tests
+    add_executable(test_cxx_phase2_noexcept_cxx17 tests/test_cxx_phase2_noexcept.cc)
+    target_link_libraries(test_cxx_phase2_noexcept_cxx17 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_phase2_noexcept_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_phase2_noexcept_cxx17 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_phase2_noexcept_cxx17 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_phase2_noexcept_cxx17 COMMAND test_cxx_phase2_noexcept_cxx17)
+
+    add_executable(test_cxx_phase2_noexcept_cxx20 tests/test_cxx_phase2_noexcept.cc)
+    target_link_libraries(test_cxx_phase2_noexcept_cxx20 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_phase2_noexcept_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_phase2_noexcept_cxx20 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_phase2_noexcept_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_phase2_noexcept_cxx20 COMMAND test_cxx_phase2_noexcept_cxx20)
+
+    add_executable(test_cxx_phase2_runtime
+        tests/test_cxx_phase2_runtime.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_cxx_phase2_runtime PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_cxx_phase2_runtime PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_cxx_phase2_runtime PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_cxx_phase2_runtime PRIVATE
+        SLUICE_TEST_SHARED_BUILD=$<IF:$<BOOL:${SLUICE_BUILD_SHARED}>,1,0>
+        SLUICE_CXX_IS_RELEASE_CONFIG=$<IF:$<CONFIG:Release>,1,0>
+    )
+    add_test(NAME test_cxx_phase2_runtime COMMAND test_cxx_phase2_runtime)
+    set_tests_properties(test_cxx_phase2_runtime PROPERTIES TIMEOUT 90)
+
+    add_executable(test_cxx_exceptions
+        tests/test_cxx_exceptions.cc
+        tests/test_cxx_umbrella_no_exceptions_leak.cc
+    )
+    target_link_libraries(test_cxx_exceptions PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_exceptions PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_exceptions PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME test_cxx_exceptions COMMAND test_cxx_exceptions)
+
+    add_library(sluice_cxx_exceptions_noexcept_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_exceptions_noexcept_neg.cc
+    )
+    target_link_libraries(sluice_cxx_exceptions_noexcept_neg PRIVATE Sluice::cxx)
+    set_target_properties(sluice_cxx_exceptions_noexcept_neg PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_exceptions_noexcept_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_exceptions_noexcept_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_exceptions_noexcept_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=requires C++ exceptions to be enabled"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(
@@ -745,6 +826,30 @@ if(SLUICE_BUILD_EXAMPLES)
     )
     target_compile_options(example_cpp_raii_pipeline PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME example_cpp_raii_pipeline COMMAND example_cpp_raii_pipeline)
+
+    add_executable(example_cxx_sync_pipeline examples/cxx_sync_pipeline.cc)
+    target_link_libraries(example_cxx_sync_pipeline PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(example_cxx_sync_pipeline PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx_sync_pipeline PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME example_cxx_sync_pipeline COMMAND example_cxx_sync_pipeline)
+
+    add_executable(example_cxx_zero_alloc_cq examples/cxx_zero_alloc_cq.cc)
+    target_link_libraries(example_cxx_zero_alloc_cq PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(example_cxx_zero_alloc_cq PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx_zero_alloc_cq PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(example_cxx_zero_alloc_cq PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME example_cxx_zero_alloc_cq COMMAND example_cxx_zero_alloc_cq)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         if(NOT TARGET asio::asio)

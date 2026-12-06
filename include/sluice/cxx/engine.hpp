@@ -231,6 +231,22 @@ public:
         return create_raw(&raw_opts);
     }
 
+    [[nodiscard]] static Expected<Engine, Error> create(
+        const EngineConfig& cfg, const SlotWorkspaceOps& ops) noexcept {
+        if (cfg.workspace_ops != nullptr) {
+            return Error::invalid_arg;
+        }
+        EngineConfig copy = cfg;
+        copy.workspace_ops = ops.raw();
+        return create(copy);
+    }
+
+    template <typename T, typename Ctx>
+    [[nodiscard]] static Expected<Engine, Error> create(
+        const EngineConfig& cfg, const TypedSlotWorkspaceOps<T, Ctx>& ops) noexcept {
+        return create(cfg, ops.ops());
+    }
+
     [[nodiscard]] static Expected<Engine, Error> create_raw(const slc_engine_options_t* opts) noexcept {
         slc_engine_t h = nullptr;
         const slc_err_t rc = slc_engine_create(opts, &h);
@@ -465,11 +481,6 @@ inline Expected<TrackedOpGuard, Error> TrackedOpGuard::begin(Engine& eng) noexce
     return begin(eng.native_handle());
 }
 
-template <typename T, typename = void>
-struct slot_type_tag {
-    static constexpr uint64_t value = 0u;
-};
-
 template <typename T, typename Fn>
 #if SLUICE_CXX_HAS_CONCEPTS
     requires NothrowSlotCallable<Fn, T>
@@ -491,10 +502,13 @@ template <typename T, typename Fn>
     if (ws == nullptr) {
         return Error::internal;
     }
+    if ((reinterpret_cast<std::uintptr_t>(ws) % alignof(T)) != 0u) {
+        return Error::type_mismatch;
+    }
     if constexpr (detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>) {
-        return fn(slot_id, *static_cast<T*>(ws));
+        return fn(uint32_t{slot_id}, *static_cast<T*>(ws));
     } else {
-        fn(slot_id, *static_cast<T*>(ws));
+        fn(uint32_t{slot_id}, *static_cast<T*>(ws));
         return Status::ok();
     }
 }

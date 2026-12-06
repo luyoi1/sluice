@@ -185,7 +185,7 @@ verify_consumers_against_prefix() {
   cmake --build "$c_only_bld" -j"$JOBS"
 
   local lib_path="$prefix_dir/lib:$prefix_dir/lib64"
-  for bin_name in consumer_c99 consumer_cxx17 consumer_target_c consumer_target_cxx17 consumer_target_cxx20; do
+  for bin_name in consumer_c99 consumer_cxx17 consumer_target_c consumer_target_cxx17 consumer_target_cxx20 consumer_target_cxx_exceptions; do
     LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
       "$cons_bld/$bin_name"
@@ -197,6 +197,7 @@ verify_consumers_against_prefix() {
   # Verify @rpath works on macOS with DYLD_LIBRARY_PATH explicitly cleared
   if [[ "$shared_flag" == "ON" ]] && [[ "$(uname -s)" == "Darwin" ]]; then
     env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_target_cxx17"
+    env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_target_cxx_exceptions"
     env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$c_only_bld/consumer_c_only"
   fi
 

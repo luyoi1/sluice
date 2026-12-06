@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.3.0 LANGUAGES C CXX)
+project(sluice VERSION 0.4.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
@@ -112,11 +112,14 @@ if(SLUICE_BUILD_SHARED)
                 "-Wl,-U,_sluice_test_on_group_destroy_wait_enter"
                 "-Wl,-U,_sluice_test_should_fail_registry_grow"
                 "-Wl,-U,_sluice_test_on_cancel_after_pin"
+                "-Wl,-U,_sluice_test_on_gate_deadline_timer_locked"
+                "-Wl,-U,_sluice_test_on_lane_deadline_timer_locked"
+                "-Wl,-U,_sluice_test_on_cancel_snap_overflow"
             )
         endif()
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.3.0
+            MACHO_CURRENT_VERSION 1.4.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
@@ -435,6 +438,12 @@ if(SLUICE_BUILD_TESTS)
     target_compile_options(test_v02_features PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     if(SLUICE_ENABLE_TEST_HOOKS)
         target_compile_definitions(test_v02_features PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        if(APPLE)
+            target_link_options(test_v02_features PRIVATE
+                "-Wl,-U,_sluice_test_monotonic_now_ms"
+                "-Wl,-U,_sluice_test_monotonic_now_ns"
+            )
+        endif()
     endif()
     add_test(NAME test_v02_features COMMAND test_v02_features)
     set_tests_properties(test_v02_features PROPERTIES TIMEOUT 60)
@@ -492,6 +501,101 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_p1_deadline_rbtree COMMAND test_p1_deadline_rbtree)
     set_tests_properties(test_p1_deadline_rbtree PROPERTIES TIMEOUT 90)
+
+    # SLUICE_1.4 Wave 1 core, host patterns, v1.3 ABI compat & C++ tests
+    add_executable(test_v04_wave1_core
+        tests/test_v04_wave1_core.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v04_wave1_core PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v04_wave1_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v04_wave1_core PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v04_wave1_core PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_v04_wave1_core PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_v04_wave1_core COMMAND test_v04_wave1_core)
+    set_tests_properties(test_v04_wave1_core PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v04_wave1_host_patterns tests/test_v04_wave1_host_patterns.cc)
+    target_link_libraries(test_v04_wave1_host_patterns PRIVATE sluice Threads::Threads)
+    set_target_properties(test_v04_wave1_host_patterns PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v04_wave1_host_patterns PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v04_wave1_host_patterns COMMAND test_v04_wave1_host_patterns)
+    set_tests_properties(test_v04_wave1_host_patterns PROPERTIES TIMEOUT 60)
+
+    add_executable(test_v04_abi_v13_compat
+        tests/test_v04_abi_v13_compat.c
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_include_directories(test_v04_abi_v13_compat BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/v1_3)
+    target_link_libraries(test_v04_abi_v13_compat PRIVATE sluice ${CMAKE_DL_LIBS})
+    set_target_properties(test_v04_abi_v13_compat PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v04_abi_v13_compat PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v04_abi_v13_compat COMMAND test_v04_abi_v13_compat)
+
+    add_executable(test_v04_wave1_cxx_noexcept_cxx17 tests/test_v04_wave1_cxx_noexcept.cc)
+    target_link_libraries(test_v04_wave1_cxx_noexcept_cxx17 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_v04_wave1_cxx_noexcept_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v04_wave1_cxx_noexcept_cxx17 PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v04_wave1_cxx_noexcept_cxx17 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_v04_wave1_cxx_noexcept_cxx17 COMMAND test_v04_wave1_cxx_noexcept_cxx17)
+
+    add_executable(test_v04_wave1_cxx_noexcept_cxx20 tests/test_v04_wave1_cxx_noexcept.cc)
+    target_link_libraries(test_v04_wave1_cxx_noexcept_cxx20 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_v04_wave1_cxx_noexcept_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v04_wave1_cxx_noexcept_cxx20 PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v04_wave1_cxx_noexcept_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_v04_wave1_cxx_noexcept_cxx20 COMMAND test_v04_wave1_cxx_noexcept_cxx20)
+
+    add_executable(test_v04_wave1_cxx_runtime
+        tests/test_v04_wave1_cxx_runtime.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v04_wave1_cxx_runtime PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_v04_wave1_cxx_runtime PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v04_wave1_cxx_runtime PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME test_v04_wave1_cxx_runtime COMMAND test_v04_wave1_cxx_runtime)
+    set_tests_properties(test_v04_wave1_cxx_runtime PROPERTIES TIMEOUT 90)
 
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
@@ -850,6 +954,36 @@ if(SLUICE_BUILD_EXAMPLES)
     target_compile_options(example_cxx_zero_alloc_cq PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
     target_compile_definitions(example_cxx_zero_alloc_cq PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
     add_test(NAME example_cxx_zero_alloc_cq COMMAND example_cxx_zero_alloc_cq)
+
+    add_executable(example_c99_host_backpressure_cq examples/c99_host_backpressure_cq.c)
+    target_link_libraries(example_c99_host_backpressure_cq PRIVATE Sluice::c Threads::Threads)
+    set_target_properties(example_c99_host_backpressure_cq PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(_sluice_c99_use_cxx_linker)
+        set_target_properties(example_c99_host_backpressure_cq PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
+    target_compile_options(example_c99_host_backpressure_cq PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME example_c99_host_backpressure_cq COMMAND example_c99_host_backpressure_cq)
+
+    add_executable(example_cxx_host_token_lane_pool examples/cxx_host_token_lane_pool.cc)
+    target_link_libraries(example_cxx_host_token_lane_pool PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(example_cxx_host_token_lane_pool PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx_host_token_lane_pool PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(example_cxx_host_token_lane_pool PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME example_cxx_host_token_lane_pool COMMAND example_cxx_host_token_lane_pool)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         if(NOT TARGET asio::asio)

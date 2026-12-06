@@ -18,6 +18,7 @@ slc_engine_get_stats @@SLUICE_1.1
 slc_engine_in_worker_thread @@SLUICE_1.0
 slc_engine_options_init @@SLUICE_1.0
 slc_engine_post @@SLUICE_1.0
+slc_engine_post_node @@SLUICE_1.4
 slc_engine_request_close @@SLUICE_1.0
 slc_engine_track_op_begin @@SLUICE_1.0
 slc_engine_track_op_clone @@SLUICE_1.0
@@ -35,6 +36,7 @@ slc_gate_get_stats @@SLUICE_1.1
 slc_gate_options_init @@SLUICE_1.3
 slc_gate_release @@SLUICE_1.0
 slc_gate_shrink_lease @@SLUICE_1.2
+slc_gate_try_acquire @@SLUICE_1.4
 slc_group_create @@SLUICE_1.0
 slc_group_destroy @@SLUICE_1.0
 slc_group_get_stats @@SLUICE_1.1
@@ -44,7 +46,9 @@ slc_group_report_error @@SLUICE_1.0
 slc_group_request_cancel @@SLUICE_1.0
 slc_group_seal @@SLUICE_1.0
 slc_group_submit @@SLUICE_1.0
+slc_group_submit_node @@SLUICE_1.4
 slc_group_wait_sync @@SLUICE_1.0
+slc_lane_acquire_permit_async @@SLUICE_1.4
 slc_lane_create @@SLUICE_1.0
 slc_lane_create_ex @@SLUICE_1.3
 slc_lane_destroy @@SLUICE_1.0
@@ -52,13 +56,16 @@ slc_lane_get_latency @@SLUICE_1.3
 slc_lane_get_stats @@SLUICE_1.1
 slc_lane_ops_init @@SLUICE_1.0
 slc_lane_options_init @@SLUICE_1.3
+slc_lane_release_permit @@SLUICE_1.4
 slc_lane_run_async @@SLUICE_1.0
 slc_lane_run_async_ex @@SLUICE_1.3
 slc_lane_run_async_prio @@SLUICE_1.2
 slc_lane_run_sync @@SLUICE_1.0
 slc_lane_run_sync_prio @@SLUICE_1.2
+slc_lane_try_acquire_permit @@SLUICE_1.4
 slc_op_attrs_init @@SLUICE_1.3
 slc_op_cancel @@SLUICE_1.0
 slc_slot_borrow @@SLUICE_1.0
 slc_slot_unborrow @@SLUICE_1.0
 slc_slot_workspace_ops_init @@SLUICE_1.0
+slc_task_node_init @@SLUICE_1.4

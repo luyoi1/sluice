@@ -386,6 +386,78 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
     return SLC_OK;
 }
 
+slc_err_t GroupCore::submit_node(slc_task_node_t* raw_node, uint32_t ordinal, slc_priority_t prio,
+                                 ByteGateCore* release_gate, slc_lease_token_t lease_to_release,
+                                 slc_work_fn_t fn, void* task_ctx,
+                                 void (*destroy_ctx)(void*)) noexcept {
+    const bool pass_raw = (prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
+    const slc_priority_t base_prio = static_cast<slc_priority_t>(prio & ~SLC_PRIO_FLAG_SCOPED_SLOT);
+    if (raw_node == nullptr || fn == nullptr || base_prio > SLC_PRIO_P2_INGRESS) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if ((release_gate == nullptr) != (lease_to_release == 0u)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (release_gate != nullptr && release_gate->engine() != engine_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+
+    TaskNode* tn = nullptr;
+    const slc_err_t arm_rc = EngineCore::arm_task_node(raw_node, &tn);
+    if (arm_rc != SLC_OK) {
+        return arm_rc;
+    }
+
+    {
+        LockGuard lk(mu_);
+        check_deadline_locked();
+        if (state_ != State::Open) {
+            tn->state.store(TaskNode::kStateIdle, std::memory_order_release);
+            return SLC_ERR_BUSY;
+        }
+        if (cancel_active_ && ordinal >= cancel_from_ordinal_) {
+            const slc_err_t cancel_rc = (has_term_reason_ && term_reason_ < 0)
+                ? term_reason_
+                : SLC_ERR_CANCELLED;
+            tn->state.store(TaskNode::kStateIdle, std::memory_order_release);
+            return cancel_rc;
+        }
+        ++active_tickets_;
+        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+    }
+
+    const slc_err_t post_rc = engine_->post_armed_node(
+        tn, base_prio, lane_cls_, fn, task_ctx, destroy_ctx,
+        this, ordinal, pass_raw, false, release_gate, lease_to_release);
+    if (post_rc != SLC_OK) {
+        CqNode* fire_node = nullptr;
+        CompletionQueueCore* fire_cq = nullptr;
+        {
+            LockGuard lk(mu_);
+            --active_tickets_;
+            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+            if (state_ == State::Sealed && active_tickets_ == 0u) {
+                state_ = State::Drained;
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                drained_cv_.notify_all();
+                fire_node = take_notify_if_ready_locked(&fire_cq);
+            }
+        }
+        if (fire_node != nullptr) {
+            fire_node->aux_ptr = nullptr;
+            if (!fire_cq->enqueue_link(&fire_node->link)) {
+                return SLC_ERR_FORK_POISONED;
+            }
+        }
+        return post_rc;
+    }
+    stat_submitted_tasks_.fetch_add(1u, std::memory_order_relaxed);
+    return SLC_OK;
+}
+
 slc_err_t GroupCore::seal() noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;

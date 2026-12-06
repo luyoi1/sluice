@@ -107,7 +107,7 @@ static void test_cq_node_and_reuse(void) {
 
     wake_st.wake_count = 0;
 
-    CHECK(slc_abi_version() == SLC_ABI_VERSION_1_3);
+    CHECK(slc_abi_version() >= SLC_ABI_VERSION_1_3);
     CHECK(strcmp(slc_err_str(SLC_ERR_OVERLOADED), "SLC_ERR_OVERLOADED") == 0);
     CHECK(strcmp(slc_err_str(SLC_ERR_DEADLINE_EXCEEDED), "SLC_ERR_DEADLINE_EXCEEDED") == 0);
 

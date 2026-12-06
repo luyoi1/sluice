@@ -21,7 +21,32 @@ static_assert(alignof(slc_cq_node_t) == 8, "slc_cq_node_t must be 8-byte aligned
 static_assert(sizeof(slc_cq_event_t) == 40, "slc_cq_event_t must be 40 bytes");
 static_assert(sizeof(slc_cq_options_t) == 32, "slc_cq_options_t must be 32 bytes");
 static_assert(sizeof(slc_op_attrs_t) == 40, "slc_op_attrs_t must be 40 bytes");
-static_assert(sizeof(slc_gate_options_t) == 56, "slc_gate_options_t must be 56 bytes");
+constexpr size_t kGateOptsV13Size =
+    offsetof(slc_gate_options_t, reserved0) + sizeof(uint32_t);
+static_assert(kGateOptsV13Size == 56u, "SLUICE_1.3 slc_gate_options_t prefix must remain 56 bytes");
+static_assert(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u,
+              "slc_gate_options_t::prealloc_lease_slots must be at offset 56");
+static_assert(offsetof(slc_gate_options_t, reserved1) == 60u,
+              "slc_gate_options_t::reserved1 must be at offset 60");
+static_assert(sizeof(slc_gate_options_t) == 64u, "slc_gate_options_t must be 64 bytes in SLUICE_1.4");
+static_assert(sizeof(slc_task_node_t) == 128u, "slc_task_node_t must be 128 bytes");
+static_assert(alignof(slc_task_node_t) >= 8u, "slc_task_node_t must be at least 8-byte aligned");
+static_assert(offsetof(slc_task_node_t, opaque_init_tag) == 0u,
+              "slc_task_node_t::opaque_init_tag must be at offset 0");
+static_assert(offsetof(slc_task_node_t, opaque_storage) == 8u,
+              "slc_task_node_t::opaque_storage must be at offset 8");
+static_assert((offsetof(slc_task_node_t, opaque_storage) % alignof(sluice::core::TaskNode)) == 0u,
+              "opaque_storage offset must satisfy TaskNode alignment");
+static_assert(offsetof(slc_lane_permit_t, token) == 0u,
+              "slc_lane_permit_t::token must be at offset 0");
+static_assert(offsetof(slc_lane_permit_t, permit_id) == 8u,
+              "slc_lane_permit_t::permit_id must be at offset 8");
+static_assert(offsetof(slc_lane_permit_t, reserved0) == 12u,
+              "slc_lane_permit_t::reserved0 must be at offset 12");
+static_assert(offsetof(slc_lane_permit_t, permit_ctx) == 16u,
+              "slc_lane_permit_t::permit_ctx must be at offset 16");
+static_assert(sizeof(slc_lane_permit_t) == 24u || sizeof(void*) != 8u,
+              "slc_lane_permit_t must be 24 bytes on 64-bit platforms");
 static_assert(sizeof(slc_lane_options_t) == 40, "slc_lane_options_t must be 40 bytes");
 static_assert(sizeof(slc_latency_hist_t) == 224, "slc_latency_hist_t must be 224 bytes");
 static_assert(sizeof(slc_gate_stats_t) == 112, "slc_gate_stats_t must be 112 bytes");
@@ -201,7 +226,7 @@ inline slc_err_t read_versioned_stats(const CoreT* core, StatsT* out_stats,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_3;
+    return SLC_ABI_VERSION_1_4;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -831,7 +856,7 @@ SLC_API slc_err_t slc_gate_options_init(slc_gate_options_t* opts, size_t opts_si
     }
     slc_gate_options_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    defaults.abi_version = (opts_size <= kGateOptsV13Size) ? SLC_ABI_VERSION_1_3 : SLC_ABI_VERSION_1_4;
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
     return SLC_OK;
@@ -999,6 +1024,86 @@ SLC_API slc_err_t slc_lane_get_latency(slc_lane_t lane, slc_latency_hist_t* out_
         std::memcpy(out_exec_hist, &local_exec, copy_bytes);
     }
     return SLC_OK;
+}
+
+SLC_API slc_err_t slc_task_node_init(slc_task_node_t* node, size_t node_size) {
+    return sluice::core::EngineCore::task_node_init(node, node_size);
+}
+
+SLC_API slc_err_t slc_engine_post_node(slc_engine_t engine, slc_task_node_t* node,
+                                       slc_priority_t prio, slc_lane_class_t lane_cls,
+                                       slc_work_fn_t fn, void* task_ctx,
+                                       void (*destroy_ctx)(void*)) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->post_node(node, prio, lane_cls, fn, task_ctx, destroy_ctx);
+}
+
+SLC_API slc_err_t slc_group_submit_node(slc_group_t grp, slc_task_node_t* node,
+                                        uint32_t ordinal, slc_priority_t prio,
+                                        slc_gate_t release_gate_or_null,
+                                        slc_lease_token_t lease_to_release,
+                                        slc_work_fn_t fn, void* task_ctx,
+                                        void (*destroy_ctx)(void*)) {
+    if (grp == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_group(grp)->submit_node(
+        node, ordinal, prio, as_gate(release_gate_or_null), lease_to_release,
+        fn, task_ctx, destroy_ctx);
+}
+
+SLC_API slc_err_t slc_gate_try_acquire(slc_gate_t gate, slc_group_t grp_or_null, uint32_t ordinal,
+                                       slc_lane_class_t cls, int64_t est_bytes,
+                                       slc_lease_token_t* out_lease) {
+    if (out_lease != nullptr) {
+        *out_lease = 0u;
+    }
+    if (gate == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_gate(gate)->try_acquire(as_group(grp_or_null), ordinal, cls, est_bytes, out_lease);
+}
+
+SLC_API slc_err_t slc_lane_try_acquire_permit(slc_lane_t lane, slc_group_t grp_or_null,
+                                              uint32_t ordinal, slc_lane_class_t cls,
+                                              slc_lane_permit_t* out_permit) {
+    if (out_permit != nullptr) {
+        std::memset(out_permit, 0, sizeof(*out_permit));
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->try_acquire_permit(as_group(grp_or_null), ordinal, cls, out_permit);
+}
+
+SLC_API slc_err_t slc_lane_acquire_permit_async(slc_lane_t lane, slc_group_t grp_or_null,
+                                                uint32_t ordinal, slc_lane_class_t cls,
+                                                const slc_op_attrs_t* attrs,
+                                                slc_op_storage_t* storage,
+                                                void* cq_ctx,
+                                                slc_lane_permit_t* out_permit_if_ok,
+                                                slc_op_t* out_op) {
+    if (out_permit_if_ok != nullptr) {
+        std::memset(out_permit_if_ok, 0, sizeof(*out_permit_if_ok));
+    }
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->acquire_permit_async(
+        as_group(grp_or_null), ordinal, cls, attrs, storage, cq_ctx,
+        out_permit_if_ok, out_op);
+}
+
+SLC_API slc_err_t slc_lane_release_permit(slc_lane_t lane, slc_permit_token_t token) {
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->release_permit(token);
 }
 
 } // extern "C"

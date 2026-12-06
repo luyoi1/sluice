@@ -163,6 +163,46 @@ int main() {
         HOOK_CHECK(std::strstr(buf, "HOOK:ValueSlot:-3") != nullptr);
         HOOK_CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
     }
+
+    // Case 4: PermitGuard::~PermitGuard() with stale/already-released token -> invokes hook + MUST abort
+    {
+        int fds[2]{-1, -1};
+        HOOK_CHECK(::pipe(fds) == 0);
+        const pid_t pid = ::fork();
+        HOOK_CHECK(pid >= 0);
+        if (pid == 0) {
+            ::close(fds[0]);
+            struct rlimit rl{0, 0};
+            ::setrlimit(RLIMIT_CORE, &rl);
+            g_hook_pipe_fd = fds[1];
+
+            auto eng_r = Engine::create(EngineConfig{});
+            if (!eng_r) _exit(2);
+            LaneConfig lcfg{};
+            lcfg.capacity_k = 1u;
+            auto lane_r = TokenResourceLane::create_ex(*eng_r, lcfg);
+            if (!lane_r) _exit(3);
+            auto raw_p = lane_r->try_acquire_permit_raw(LaneClass::fast);
+            if (!raw_p) _exit(4);
+            if (!lane_r->release_permit_raw(raw_p->token)) _exit(5);
+            {
+                // Adopt an already-released stale permit token; destructor release fails with INVALID_ARG (-1).
+                PermitGuard stale_guard = PermitGuard::from_native(lane_r->native_handle(), *raw_p);
+                (void)stale_guard;
+            }
+            _exit(99);
+        }
+        ::close(fds[1]);
+        char buf[256]{};
+        const ssize_t rd = ::read(fds[0], buf, sizeof(buf) - 1u);
+        ::close(fds[0]);
+        int st = 0;
+        HOOK_CHECK(::waitpid(pid, &st, 0) == pid);
+        HOOK_CHECK(rd > 0);
+        buf[rd] = '\0';
+        HOOK_CHECK(std::strstr(buf, "HOOK:PermitGuard:-1") != nullptr);
+        HOOK_CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+    }
     std::printf("test_cxx_dtor_error_hook passed\n");
     return 0;
 #else

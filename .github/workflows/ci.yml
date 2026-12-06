@@ -68,16 +68,16 @@ jobs:
         run: |
           test_list="$(ctest --test-dir build -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard; do
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           if [[ "$HOOKS" == "OFF" ]]; then
-            test "${count:-0}" -ge 26
-            for req in example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+            test "${count:-0}" -ge 37
+            for req in example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
               printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
             done
           else
-            test "${count:-0}" -ge 21
+            test "${count:-0}" -ge 30
           fi
           ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
 
@@ -88,9 +88,18 @@ jobs:
         if: matrix.compiler == 'gcc' && matrix.hooks == 'OFF'
         run: bash tests/scripts/test_install_package.sh
 
-      - name: Synthetic Benchmark Smoke
+      - name: Synthetic Benchmark Smoke & Bench CLI Negative Gate
         if: matrix.hooks == 'OFF'
-        run: ./build/synthetic_doc_bench --scale-ms 1
+        run: |
+          ./build/synthetic_doc_bench --scale-ms 1
+          if ./build/core_net_bench --suite 1D --runs 9; then
+            echo "ERROR: core_net_bench unexpectedly accepted --suite 1D --runs 9" >&2
+            exit 1
+          fi
+          if ./build/core_net_bench --suite 1d --runs -1; then
+            echo "ERROR: core_net_bench unexpectedly accepted --suite 1d --runs -1" >&2
+            exit 1
+          fi
 
   linux-sanitizers:
     name: Linux ${{ matrix.compiler }} ${{ matrix.sanitizer }}
@@ -162,8 +171,8 @@ jobs:
         run: |
           test_list="$(ctest --test-dir build-san -E "^audit_symbols$" -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 25
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+          test "${count:-0}" -ge 36
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           setarch "$(uname -m)" -R ctest --test-dir build-san -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
@@ -227,8 +236,8 @@ jobs:
           cmake --build build-asio-rel -j "$(nproc)"
           test_list="$(ctest --test-dir build-asio-rel -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 31
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+          test "${count:-0}" -ge 42
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-asio-rel --no-tests=error --timeout 120 --output-on-failure
@@ -246,8 +255,8 @@ jobs:
           cmake --build build-asio-hooks -j "$(nproc)"
           test_list="$(ctest --test-dir build-asio-hooks -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 31
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+          test "${count:-0}" -ge 42
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-asio-hooks --no-tests=error --timeout 120 --output-on-failure
@@ -293,10 +302,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Run BFS Lifecycle Model Checker (3.87M states)
+      - name: Run BFS Lifecycle Model Checker (<=4M states)
         run: python3 formal/check_op_lifecycle.py
 
-      - name: Run Formal Mutation Self-Tests (9/9)
+      - name: Run Formal Mutation Self-Tests (12/12)
         run: python3 formal/check_op_lifecycle.py --self-test
 
       - name: Sensitive Term Hygiene Scan
@@ -329,8 +338,8 @@ jobs:
           cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
           test_list="$(ctest --test-dir build-rel -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 23
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes; do
+          test "${count:-0}" -eq 29
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
@@ -340,12 +349,12 @@ jobs:
           DYLIB="$(pwd)/build-rel/libsluice.0.dylib"
           test -f "$DYLIB"
 
-          # 1. Verify exact 64 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          # 1. Verify exact 71 exported _slc_* symbols matching cmake/exports_whitelist.txt
           awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
           nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
           exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
           echo "Exported Mach-O symbols: $exp_count"
-          test "$exp_count" -eq 64
+          test "$exp_count" -eq 71
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
 
           # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
@@ -410,13 +419,13 @@ jobs:
           cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
           test_list="$(ctest --test-dir build-hooks -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 23
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes; do
+          test "${count:-0}" -eq 29
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
-          # Export list must remain exact 64 _slc_* symbols even with TEST_HOOKS=ON
+          # Export list must remain exact 71 _slc_* symbols even with TEST_HOOKS=ON
           nm -gU build-hooks/libsluice.0.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
 
@@ -458,16 +467,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 27) {
-            throw "Unexpected MSVC Release CTest count (expected 27):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 35) {
+            throw "Unexpected MSVC Release CTest count (expected 35):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Audit Release DLL Exports (64 symbols) & LoadLibraryW Smoke
+      - name: Audit Release DLL Exports (71 symbols) & LoadLibraryW Smoke
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -546,7 +555,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != 0x00010300u) {
+              if (ver != SLC_ABI_VERSION_1_4) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -565,7 +574,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != 0x00010300u || error_string(Error::busy) == nullptr) {
+              if (abi_version() != SLC_ABI_VERSION_1_4 || error_string(Error::busy) == nullptr) {
                   return 1;
               }
               auto eng_r = Engine::create(EngineConfig{});
@@ -595,7 +604,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != 0x00010300u) {
+              if (ver != SLC_ABI_VERSION_1_4) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -722,15 +731,15 @@ jobs:
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
           $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 22) {
-            throw "Unexpected MSVC Hooks CTest count (expected 22):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 28) {
+            throw "Unexpected MSVC Hooks CTest count (expected 28):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
 
-      - name: Audit Hooks DLL Exports (still exact 64 symbols)
+      - name: Audit Hooks DLL Exports (still exact 71 symbols)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -775,14 +784,14 @@ jobs:
           cmake --build build-mingw -j 4
           test_list="$(ctest --test-dir build-mingw -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 26
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes example_cxx_sync_pipeline example_cxx_zero_alloc_cq; do
+          test "${count:-0}" -eq 34
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
           cmake --install build-mingw --prefix install-mingw-shared
 
-      - name: Audit MinGW DLL Exports (64 symbols, EAT + Name Table) & LoadLibraryW Smoke
+      - name: Audit MinGW DLL Exports (71 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
           objdump -p build-mingw/libsluice.dll > build-mingw/exports_mingw.txt
           python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt
@@ -831,7 +840,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != 0x00010300u) return 1;
+              if (ver != SLC_ABI_VERSION_1_4) return 1;
               printf("MinGW Sluice::c consumer passed: abi=0x%08x\n", (unsigned)ver);
               return 0;
           }
@@ -846,7 +855,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != 0x00010300u) return 1;
+              if (abi_version() != SLC_ABI_VERSION_1_4) return 1;
               auto eng_r = Engine::create(EngineConfig{});
               if (!eng_r.has_value() || !eng_r->close().has_value()) return 2;
               std::printf("MinGW Sluice::cxx consumer passed: abi=0x%08x\n",

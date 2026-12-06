@@ -109,6 +109,10 @@ void Mutex::lock() noexcept {
     ::AcquireSRWLockExclusive(reinterpret_cast<SRWLOCK*>(&mu_));
 }
 
+bool Mutex::try_lock() noexcept {
+    return ::TryAcquireSRWLockExclusive(reinterpret_cast<SRWLOCK*>(&mu_)) != 0;
+}
+
 void Mutex::unlock() noexcept {
     ::ReleaseSRWLockExclusive(reinterpret_cast<SRWLOCK*>(&mu_));
 }
@@ -279,6 +283,10 @@ Mutex::~Mutex() noexcept {
 
 void Mutex::lock() noexcept {
     (void)::pthread_mutex_lock(&mu_);
+}
+
+bool Mutex::try_lock() noexcept {
+    return ::pthread_mutex_trylock(&mu_) == 0;
 }
 
 void Mutex::unlock() noexcept {

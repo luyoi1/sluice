@@ -232,6 +232,160 @@ public:
         return st;
     }
 
+    /// @SLUICE_1.4 zero-allocation intrusive TaskGroup submission (available under SLUICE_CXX_FORBID_HEAP_ALLOC).
+    [[nodiscard]] Status submit_node_raw(TaskNode& node,
+                                         uint32_t ordinal,
+                                         Priority prio,
+                                         slc_work_fn_t fn,
+                                         void* task_ctx = nullptr,
+                                         void (*destroy_ctx)(void*) = nullptr,
+                                         PriorityFlags flags = PriorityFlags::none) noexcept {
+        return status_from_raw(slc_group_submit_node(
+            handle_,
+            node.raw(),
+            ordinal,
+            to_raw_priority(prio, flags),
+            nullptr,
+            0u,
+            fn,
+            task_ctx,
+            destroy_ctx));
+    }
+
+    [[nodiscard]] Status submit_node_raw(TaskNode& node,
+                                         uint32_t ordinal,
+                                         Priority prio,
+                                         Lease& lease_to_release,
+                                         slc_work_fn_t fn,
+                                         void* task_ctx = nullptr,
+                                         void (*destroy_ctx)(void*) = nullptr,
+                                         PriorityFlags flags = PriorityFlags::none) noexcept {
+        const slc_gate_t g = lease_to_release.gate();
+        const slc_lease_token_t tok = lease_to_release.detach();
+        const slc_err_t rc = slc_group_submit_node(
+            handle_,
+            node.raw(),
+            ordinal,
+            to_raw_priority(prio, flags),
+            g,
+            tok,
+            fn,
+            task_ctx,
+            destroy_ctx);
+        if (rc < 0) {
+            lease_to_release = Lease::from_native(g, tok);
+        }
+        return status_from_raw(rc);
+    }
+
+    template <typename Fn>
+    [[nodiscard]] Status submit_node(TaskNode& node,
+                                     uint32_t ordinal,
+                                     Priority prio,
+                                     InPlaceTask<Fn>& task,
+                                     PriorityFlags flags = PriorityFlags::none) noexcept {
+        return task.dispatch_with(
+            prio,
+            flags,
+            [this, &node, ordinal](slc_priority_t raw_prio,
+                                   slc_work_fn_t fn,
+                                   void* ctx,
+                                   void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_group_submit_node(
+                    handle_, node.raw(), ordinal, raw_prio, nullptr, 0u, fn, ctx, destroy_fn);
+            });
+    }
+
+    template <typename Fn>
+    [[nodiscard]] Status submit_node(TaskNode& node,
+                                     uint32_t ordinal,
+                                     Priority prio,
+                                     Lease& lease_to_release,
+                                     InPlaceTask<Fn>& task,
+                                     PriorityFlags flags = PriorityFlags::none) noexcept {
+        const slc_gate_t g = lease_to_release.gate();
+        const slc_lease_token_t tok = lease_to_release.detach();
+        const Status st = task.dispatch_with(
+            prio,
+            flags,
+            [this, &node, ordinal, g, tok](slc_priority_t raw_prio,
+                                           slc_work_fn_t fn,
+                                           void* ctx,
+                                           void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_group_submit_node(
+                    handle_, node.raw(), ordinal, raw_prio, g, tok, fn, ctx, destroy_fn);
+            });
+        if (!st) {
+            lease_to_release = Lease::from_native(g, tok);
+        }
+        return st;
+    }
+
+    template <std::size_t Cap,
+              std::size_t Align,
+              typename Fn,
+              std::enable_if_t<is_storable_work_callable_v<Fn, Cap, Align>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowWorkCallable<Fn> &&
+                 (sizeof(std::decay_t<Fn>) <= Cap) &&
+                 (alignof(std::decay_t<Fn>) <= Align)
+#endif
+    [[nodiscard]] Status submit_node(TaskNode& node,
+                                     InPlaceTaskStorage<Cap, Align>& slot,
+                                     uint32_t ordinal,
+                                     Priority prio,
+                                     Fn&& fn,
+                                     PriorityFlags flags = PriorityFlags::none) noexcept {
+        return slot.dispatch_with(
+            prio,
+            flags,
+            std::forward<Fn>(fn),
+            [this, &node, ordinal](slc_priority_t raw_prio,
+                                   slc_work_fn_t invoke_fn,
+                                   void* ctx,
+                                   void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_group_submit_node(
+                    handle_, node.raw(), ordinal, raw_prio, nullptr, 0u,
+                    invoke_fn, ctx, destroy_fn);
+            });
+    }
+
+    template <std::size_t Cap,
+              std::size_t Align,
+              typename Fn,
+              std::enable_if_t<is_storable_work_callable_v<Fn, Cap, Align>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowWorkCallable<Fn> &&
+                 (sizeof(std::decay_t<Fn>) <= Cap) &&
+                 (alignof(std::decay_t<Fn>) <= Align)
+#endif
+    [[nodiscard]] Status submit_node(TaskNode& node,
+                                     InPlaceTaskStorage<Cap, Align>& slot,
+                                     uint32_t ordinal,
+                                     Priority prio,
+                                     Lease& lease_to_release,
+                                     Fn&& fn,
+                                     PriorityFlags flags = PriorityFlags::none) noexcept {
+        const slc_gate_t g = lease_to_release.gate();
+        const slc_lease_token_t tok = lease_to_release.detach();
+        const Status st = slot.dispatch_with(
+            prio,
+            flags,
+            std::forward<Fn>(fn),
+            [this, &node, ordinal, g, tok](slc_priority_t raw_prio,
+                                           slc_work_fn_t invoke_fn,
+                                           void* ctx,
+                                           void (*destroy_fn)(void*)) noexcept -> slc_err_t {
+                return slc_group_submit_node(
+                    handle_, node.raw(), ordinal, raw_prio, g, tok,
+                    invoke_fn, ctx, destroy_fn);
+            });
+        if (!st) {
+            lease_to_release = Lease::from_native(g, tok);
+        }
+        return st;
+    }
+
 #if SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
     template <typename Fn>
     Status submit_boxed(uint32_t, Priority, Fn&&, PriorityFlags = PriorityFlags::none) noexcept = delete;

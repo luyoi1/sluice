@@ -3,6 +3,7 @@
 
 #include <sluice/cxx/config.hpp>
 #include <sluice/cxx/gate.hpp>
+#include <sluice/cxx/lane.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -141,9 +142,15 @@ public:
     [[nodiscard]] constexpr slc_err_t raw_op_ec() const noexcept { return raw_.op_ec; }
 
     [[nodiscard]] constexpr Status leaf_status() const noexcept {
+        if (raw_.kind == SLC_CQ_EVENT_LANE_PERMIT) {
+            return Status::ok();
+        }
         return status_from_raw(raw_.leaf_rc);
     }
 
+    /// Raw leaf_rc field from slc_cq_event_t. Note: for CqEventKind::lane_permit,
+    /// this field carries the low 32 bits of permit_ctx rather than a leaf error code;
+    /// use leaf_status() (which returns Status::ok() for lane_permit) or extract_permit*().
     [[nodiscard]] constexpr slc_err_t raw_leaf_rc() const noexcept { return raw_.leaf_rc; }
 
     [[nodiscard]] constexpr bool has_lease() const noexcept {
@@ -176,6 +183,80 @@ public:
     [[nodiscard]] Lease take_lease(GateRef gate) noexcept {
         return take_lease(gate.native_handle());
     }
+
+    [[nodiscard]] constexpr bool has_permit() const noexcept {
+        return raw_.kind == SLC_CQ_EVENT_LANE_PERMIT && raw_.op_ec == SLC_OK && raw_.lease != 0u;
+    }
+
+    /// Repeatable, non-consuming, non-authenticating C99 decoder (0 exported symbols).
+    [[nodiscard]] Status extract_permit_raw(slc_lane_permit_t& out) const noexcept {
+        return status_from_raw(slc_cq_event_extract_permit(&raw_, &out));
+    }
+
+    /// Untyped permit extraction (no type cast). Does NOT clear raw_.lease on failure.
+    [[nodiscard]] PermitGuard take_permit(slc_lane_t lane) noexcept {
+        if (lane == nullptr || !has_permit()) {
+            return PermitGuard{};
+        }
+        slc_lane_permit_t p{};
+        if (slc_cq_event_extract_permit(&raw_, &p) != SLC_OK) {
+            return PermitGuard{};
+        }
+        raw_.lease = 0u;
+        return PermitGuard::from_native(lane, p);
+    }
+
+    [[nodiscard]] PermitGuard take_permit(TokenResourceLane& lane) noexcept {
+        return take_permit(lane.native_handle());
+    }
+
+    [[nodiscard]] PermitGuard take_permit(const TokenResourceLane& lane) noexcept {
+        return take_permit(lane.native_handle());
+    }
+
+    PermitGuard take_permit(const TokenResourceLane&&) = delete;
+
+    [[nodiscard]] PermitGuard take_permit(TokenLaneRef lane) noexcept {
+        return take_permit(lane.native_handle());
+    }
+
+    /// UNCHECKED typed permit extraction: slc_cq_event_t carries neither source slc_lane_t nor
+    /// runtime type_tag; caller MUST route by user_ctx()/user_tag() to the originating lane.
+    /// Rejects null lane, non-permit/error/consumed events, or null/misaligned permit_ctx
+    /// WITHOUT clearing raw_.lease.
+    template <typename PermitT>
+    [[nodiscard]] TypedPermitGuard<PermitT> take_permit_unchecked(
+        TypedTokenLaneRef<PermitT> lane) noexcept {
+        const slc_lane_t h = lane.native_handle();
+        if (h == nullptr || !has_permit()) {
+            return TypedPermitGuard<PermitT>{};
+        }
+        slc_lane_permit_t p{};
+        if (slc_cq_event_extract_permit(&raw_, &p) != SLC_OK) {
+            return TypedPermitGuard<PermitT>{};
+        }
+        if (permit_cast_unchecked<PermitT>(p.permit_ctx) == nullptr) {
+            return TypedPermitGuard<PermitT>{};
+        }
+        raw_.lease = 0u;
+        return TypedPermitGuard<PermitT>::adopt_native_unchecked(h, p);
+    }
+
+    template <typename PermitT>
+    [[nodiscard]] TypedPermitGuard<PermitT> take_permit_unchecked(
+        TypedTokenResourceLane<PermitT>& lane) noexcept {
+        return take_permit_unchecked(lane.ref());
+    }
+
+    template <typename PermitT>
+    [[nodiscard]] TypedPermitGuard<PermitT> take_permit_unchecked(
+        const TypedTokenResourceLane<PermitT>& lane) noexcept {
+        return take_permit_unchecked(lane.ref());
+    }
+
+    template <typename PermitT>
+    TypedPermitGuard<PermitT> take_permit_unchecked(
+        const TypedTokenResourceLane<PermitT>&&) = delete;
 
     [[nodiscard]] constexpr void* user_ctx() const noexcept { return raw_.user_ctx; }
 

@@ -578,6 +578,7 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
     node->prio = prio;
     node->lane_cls = lane_cls;
     node->pass_raw_slot_ws = pass_raw_slot_ws;
+    node->is_intrusive = false;
     node->fn = fn;
     node->task_ctx = task_ctx;
     node->destroy_ctx = destroy_ctx;
@@ -624,6 +625,130 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
         work_cv_.notify_one();
     }
     return SLC_OK;
+}
+
+slc_err_t EngineCore::task_node_init(slc_task_node_t* raw, size_t node_size) noexcept {
+    if (raw == nullptr ||
+        (reinterpret_cast<uintptr_t>(raw) % alignof(slc_task_node_t)) != 0u ||
+        (reinterpret_cast<uintptr_t>(raw->opaque_storage) % alignof(TaskNode)) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (node_size != sizeof(slc_task_node_t)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    raw->opaque_init_tag = 0u;
+    std::memset(raw->opaque_storage, 0, sizeof(raw->opaque_storage));
+    auto* n = ::new (static_cast<void*>(raw->opaque_storage)) TaskNode();
+    n->is_intrusive = true;
+    n->state.store(TaskNode::kStateIdle, std::memory_order_release);
+    raw->opaque_init_tag = kTaskNodeInitMagic; /* Read-only immutable after exclusive init */
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::arm_task_node(slc_task_node_t* raw, TaskNode** out) noexcept {
+    if (raw == nullptr || out == nullptr ||
+        (reinterpret_cast<uintptr_t>(raw) % alignof(slc_task_node_t)) != 0u ||
+        (reinterpret_cast<uintptr_t>(raw->opaque_storage) % alignof(TaskNode)) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    /* Check outer read-only init tag BEFORE touching opaque_storage / TaskNode::state.
+     * Safely rejects zero-initialized `{0}` nodes without UB on unconstructed std::atomic. */
+    if (raw->opaque_init_tag != kTaskNodeInitMagic) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    auto* n = std::launder(reinterpret_cast<TaskNode*>(raw->opaque_storage));
+    uint32_t expected = TaskNode::kStateIdle;
+    if (!n->state.compare_exchange_strong(
+            expected, TaskNode::kStateArmed,
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return (expected == TaskNode::kStateArmed) ? SLC_ERR_BUSY : SLC_ERR_INVALID_ARG;
+    }
+    *out = n;
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::post_armed_node(TaskNode* node, slc_priority_t prio, slc_lane_class_t lane_cls,
+                                      slc_work_fn_t fn, void* task_ctx,
+                                      void (*destroy_ctx)(void*),
+                                      GroupCore* group, uint32_t ordinal,
+                                      bool pass_raw_slot_ws,
+                                      bool allow_during_drain,
+                                      ByteGateCore* release_gate,
+                                      slc_lease_token_t release_lease) noexcept {
+    node->next = nullptr;
+    node->prio = prio;
+    node->lane_cls = lane_cls;
+    node->pass_raw_slot_ws = pass_raw_slot_ws;
+    node->is_intrusive = true;
+    node->fn = fn;
+    node->task_ctx = task_ctx;
+    node->destroy_ctx = destroy_ctx;
+    node->group = group;
+    node->ordinal = ordinal;
+    node->reserved_pad = 0u;
+    node->release_gate = release_gate;
+    node->release_lease = release_lease;
+
+    {
+        LockGuard lk(mu_);
+        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+            node->fn = nullptr;
+            node->task_ctx = nullptr;
+            node->destroy_ctx = nullptr;
+            node->group = nullptr;
+            node->release_gate = nullptr;
+            node->release_lease = 0u;
+            node->state.store(TaskNode::kStateIdle, std::memory_order_release);
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        node->enqueue_seq = ++enqueue_seq_;
+        ++active_tasks_;
+        stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
+        if (prio == SLC_PRIO_P0_EGRESS) {
+            q_p0_.push(node);
+            stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
+        } else if (prio == SLC_PRIO_P1_COMPUTE) {
+            if (lane_cls == SLC_LANE_FAST) {
+                q_p1_fast_.push(node);
+                stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
+            } else {
+                q_p1_slow_.push(node);
+                stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
+            }
+        } else {
+            if (lane_cls == SLC_LANE_FAST) {
+                q_p2_fast_.push(node);
+                stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
+            } else {
+                q_p2_slow_.push(node);
+                stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
+            }
+        }
+        work_cv_.notify_one();
+    }
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::post_node(slc_task_node_t* raw, slc_priority_t prio, slc_lane_class_t lane_cls,
+                                slc_work_fn_t fn, void* task_ctx,
+                                void (*destroy_ctx)(void*)) noexcept {
+    const bool pass_raw = (prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
+    const bool allow_during_drain = (prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0u;
+    const slc_priority_t base_prio = static_cast<slc_priority_t>(
+        prio & ~(SLC_PRIO_FLAG_SCOPED_SLOT | SLC_PRIO_FLAG_COMPLETION_DRAIN));
+    if (raw == nullptr || fn == nullptr || base_prio > SLC_PRIO_P2_INGRESS || lane_cls > SLC_LANE_SLOW) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    TaskNode* node = nullptr;
+    const slc_err_t arm_rc = arm_task_node(raw, &node);
+    if (arm_rc != SLC_OK) {
+        return arm_rc;
+    }
+    return post_armed_node(node, base_prio, lane_cls, fn, task_ctx, destroy_ctx,
+                           nullptr, 0u, pass_raw, allow_during_drain, nullptr, 0u);
 }
 
 slc_err_t EngineCore::slot_borrow(uint64_t expected_type_tag,
@@ -731,14 +856,27 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
     tls.borrowed = 0u;
     tls.pass_raw_ws = 0u;
 
+    struct ExecTask {
+        slc_work_fn_t     fn = nullptr;
+        void*             task_ctx = nullptr;
+        void            (*destroy_ctx)(void*) = nullptr;
+        GroupCore*        group = nullptr;
+        uint32_t          ordinal = 0u;
+        ByteGateCore*     release_gate = nullptr;
+        slc_lease_token_t release_lease = 0u;
+        bool              pass_raw_slot_ws = true;
+    };
+
     for (;;) {
-        TaskNode* node = nullptr;
+        bool have_task = false;
+        TaskNode* pooled_to_recycle = nullptr;
+        ExecTask exec{};
         {
             LockGuard lk(mu_);
             for (;;) {
-                node = pop_next_locked();
-                if (node != nullptr) {
-                    if (node->prio == SLC_PRIO_P0_EGRESS) {
+                TaskNode* popped = pop_next_locked();
+                if (popped != nullptr) {
+                    if (popped->prio == SLC_PRIO_P0_EGRESS) {
                         stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
                     } else {
                         stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
@@ -747,6 +885,25 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                     stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
                     stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
                     stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
+
+                    exec.fn               = popped->fn;
+                    exec.task_ctx         = popped->task_ctx;
+                    exec.destroy_ctx      = popped->destroy_ctx;
+                    exec.group            = popped->group;
+                    exec.ordinal          = popped->ordinal;
+                    exec.release_gate     = popped->release_gate;
+                    exec.release_lease    = popped->release_lease;
+                    exec.pass_raw_slot_ws = popped->pass_raw_slot_ws;
+                    have_task = true;
+
+                    /* Retire intrusive node on dequeue; retain only pooled nodes for recycling */
+                    if (popped->is_intrusive) {
+                        pooled_to_recycle = nullptr;
+                        popped->state.store(TaskNode::kStateIdle, std::memory_order_release);
+                        popped = nullptr; /* NEVER dereference intrusive node after publishing Idle! */
+                    } else {
+                        pooled_to_recycle = popped;
+                    }
                     break;
                 }
                 if (stop_workers_) {
@@ -756,13 +913,13 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             }
         }
 
-        if (node == nullptr) {
+        if (!have_task) {
             break;
         }
 
-        GroupCore* grp = node->group;
-        const bool pass_raw = node->pass_raw_slot_ws;
-        const bool should_run = (grp == nullptr) || grp->try_begin_task(node->ordinal);
+        GroupCore* grp = exec.group;
+        const bool pass_raw = exec.pass_raw_slot_ws;
+        const bool should_run = (grp == nullptr) || grp->try_begin_task(exec.ordinal);
 
         if (should_run) {
             tls.pass_raw_ws = pass_raw ? 1u : 0u;
@@ -770,7 +927,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 break;
             }
             void* ws_arg = pass_raw ? slots_[slot_id].workspace : nullptr;
-            node->fn(slot_id, ws_arg, node->task_ctx);
+            exec.fn(slot_id, ws_arg, exec.task_ctx);
             if (is_fork_poisoned()) {
                 /* Child process after fork() inside worker callback: exit loop immediately without
                  * touching inherited mutexes, queues, or shared Engine/Group state. */
@@ -785,18 +942,18 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             tls.pass_raw_ws = 0u;
         }
 
-        if (node->destroy_ctx != nullptr) {
+        if (exec.destroy_ctx != nullptr) {
             {
                 TlsCallbackScope cb_scope;
-                node->destroy_ctx(node->task_ctx);
+                exec.destroy_ctx(exec.task_ctx);
             }
             if (is_fork_poisoned()) {
                 break;
             }
         }
 
-        ByteGateCore* const release_gate = node->release_gate;
-        const slc_lease_token_t release_lease = node->release_lease;
+        ByteGateCore* const release_gate = exec.release_gate;
+        const slc_lease_token_t release_lease = exec.release_lease;
         if (release_gate != nullptr && release_lease != 0u) {
             (void)release_gate->release(release_lease);
             if (is_fork_poisoned()) {
@@ -806,16 +963,18 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
 
         {
             LockGuard lk(mu_);
-            if (free_nodes_.count < kMaxCachedNodes) {
-                node->fn = nullptr;
-                node->task_ctx = nullptr;
-                node->destroy_ctx = nullptr;
-                node->group = nullptr;
-                node->release_gate = nullptr;
-                node->release_lease = 0u;
-                free_nodes_.push(node);
-            } else {
-                delete node;
+            if (pooled_to_recycle != nullptr) {
+                if (free_nodes_.count < kMaxCachedNodes) {
+                    pooled_to_recycle->fn = nullptr;
+                    pooled_to_recycle->task_ctx = nullptr;
+                    pooled_to_recycle->destroy_ctx = nullptr;
+                    pooled_to_recycle->group = nullptr;
+                    pooled_to_recycle->release_gate = nullptr;
+                    pooled_to_recycle->release_lease = 0u;
+                    free_nodes_.push(pooled_to_recycle);
+                } else {
+                    delete pooled_to_recycle;
+                }
             }
             --active_tasks_;
             stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
@@ -841,6 +1000,11 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
 uint32_t EngineCore::next_gate_salt() noexcept {
     static std::atomic<uint32_t> g_gate_salt_seq{1};
     return g_gate_salt_seq.fetch_add(0x9E3779B9u, std::memory_order_relaxed);
+}
+
+uint32_t EngineCore::next_lane_tag() noexcept {
+    static std::atomic<uint32_t> g_lane_salt_seq{1u};
+    return next_lane_tag_from_atomic(g_lane_salt_seq);
 }
 
 slc_err_t EngineCore::get_stats(slc_engine_stats_t& out) const noexcept {

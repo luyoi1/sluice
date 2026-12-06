@@ -149,17 +149,36 @@ bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
 }
 
 void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out_ev) noexcept {
+    static_assert(sizeof(void*) <= 8u && sizeof(uintptr_t) <= 8u,
+                  "SLC_CQ_EVENT_LANE_PERMIT packs permit_ctx into 64 bits");
     out_ev = {};
     const uint32_t kind = pop->kind;
     out_ev.kind = kind;
-    if (kind == SLC_CQ_EVENT_GATE || kind == SLC_CQ_EVENT_LANE) {
+    if (kind == SLC_CQ_EVENT_GATE || kind == SLC_CQ_EVENT_LANE ||
+        kind == SLC_CQ_EVENT_LANE_PERMIT) {
         auto* op = reinterpret_cast<OpState*>(pop);
         out_ev.op_ec = static_cast<slc_err_t>(op->result_code);
-        out_ev.leaf_rc = (kind == SLC_CQ_EVENT_LANE)
-            ? static_cast<slc_err_t>(op->payload.lane.lane_leaf_rc)
-            : SLC_OK;
-        out_ev.reserved = 0u;
-        out_ev.lease = (kind == SLC_CQ_EVENT_GATE) ? op->payload.gate.lease_token : 0u;
+        if (kind == SLC_CQ_EVENT_LANE_PERMIT) {
+            if (out_ev.op_ec == SLC_OK) {
+                const uint64_t pbits =
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(op->payload.lane.permit_ctx));
+                const uint32_t lo32 = static_cast<uint32_t>(pbits & UINT64_C(0xFFFFFFFF));
+                const uint32_t hi32 = static_cast<uint32_t>(pbits >> 32);
+                std::memcpy(&out_ev.leaf_rc, &lo32, sizeof(lo32));
+                out_ev.reserved = hi32;
+                out_ev.lease = op->payload.lane.mode.token.permit_token;
+            } else {
+                out_ev.leaf_rc = SLC_OK;
+                out_ev.reserved = 0u;
+                out_ev.lease = 0u;
+            }
+        } else {
+            out_ev.leaf_rc = (kind == SLC_CQ_EVENT_LANE)
+                ? static_cast<slc_err_t>(op->payload.lane.rc_or_snap.lane_leaf_rc)
+                : SLC_OK;
+            out_ev.reserved = 0u;
+            out_ev.lease = (kind == SLC_CQ_EVENT_GATE) ? op->payload.gate.lease_token : 0u;
+        }
         out_ev.user_ctx = op->cb_ctx;
         out_ev.user_tag = op->cq_user_tag;
         /* Zero writes to OpState */

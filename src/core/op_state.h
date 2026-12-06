@@ -40,11 +40,12 @@ struct OpState {
     static constexpr uint32_t kPhaseDone       = 0x3u;
     static constexpr uint32_t kCancelStep      = 0x4u;
 
-    static constexpr uint8_t kFlagHasDeadline  = 1u << 0;
-    static constexpr uint8_t kFlagHasCq        = 1u << 1;
-    static constexpr uint8_t kFlagTrackLatency = 1u << 2;
-    static constexpr uint8_t kFlagSyncWaiter   = 1u << 3;
-    static constexpr uint8_t kFlagDlRbRed      = 1u << 5;
+    static constexpr uint8_t kFlagHasDeadline     = 1u << 0;
+    static constexpr uint8_t kFlagHasCq           = 1u << 1;
+    static constexpr uint8_t kFlagTrackLatency    = 1u << 2;
+    static constexpr uint8_t kFlagSyncWaiter      = 1u << 3;
+    static constexpr uint8_t kFlagLanePermitToken = 1u << 4;
+    static constexpr uint8_t kFlagDlRbRed         = 1u << 5;
 
     struct GateFields {
         int64_t                eff_bytes;
@@ -53,17 +54,34 @@ struct OpState {
     };
 
     struct LaneFields {
-        uint32_t           permit_id;
-        int32_t            lane_leaf_rc;
-        void*              permit_ctx;
-        slc_lane_leaf_fn_t lane_leaf_fn;
-        void*              lane_leaf_ctx;
-        slc_lane_done_fn_t lane_done_cb;
-        uint64_t           lane_prio_key;
-        uint64_t           lane_enq_seq;
-        OpState*           lane_rb_parent;
-        OpState*           lane_rb_left;
-        OpState*           lane_rb_right;
+        struct LegacyLaneData {
+            slc_lane_leaf_fn_t lane_leaf_fn;  /* +0  (8B) */
+            void*              lane_leaf_ctx; /* +8  (8B) */
+            slc_lane_done_fn_t lane_done_cb;  /* +16 (8B) */
+        };
+        struct TokenLaneData {
+            slc_permit_token_t permit_token;  /* +0  (8B): non-zero token snapshotted under mu_ on grant */
+            uint64_t           snap_watermark;/* +8  (8B): per-drain overflow snapshot watermark (under mu_ only) */
+            OpState*           snap_next;     /* +16 (8B): per-drain overflow chain link (cleared before unlock) */
+        };
+        union LeafRcOrSnapReason {
+            int32_t lane_leaf_rc;        /* Active iff Legacy mode */
+            int32_t snap_cancel_reason;  /* Active iff Token mode (under mu_ only) */
+        };
+        union ModeData {
+            TokenLaneData  token;        /* First member (24B on LP64/LLP64): value-init clears all 24B */
+            LegacyLaneData legacy;
+        };
+
+        uint32_t           permit_id;      /* +0  (4B) */
+        LeafRcOrSnapReason rc_or_snap;     /* +4  (4B) */
+        void*              permit_ctx;     /* +8  (8B) */
+        ModeData           mode;           /* +16 (24B) */
+        uint64_t           lane_prio_key;  /* +40 (8B) */
+        uint64_t           lane_enq_seq;   /* +48 (8B) */
+        OpState*           lane_rb_parent; /* +56 (8B) */
+        OpState*           lane_rb_left;   /* +64 (8B) */
+        OpState*           lane_rb_right;  /* +72 (8B) */
     };
 
     /* Standard-layout union of mutually exclusive ByteGate / ResourceLane fields.
@@ -118,6 +136,12 @@ struct OpState {
 static_assert(offsetof(OpState, cq_link) == 0u,
               "OpState::cq_link must be at offset 0 for C++17 pointer-interconvertibility");
 
+static_assert(sizeof(OpState::LaneFields::LeafRcOrSnapReason) == 4u,
+              "LeafRcOrSnapReason must be 4 bytes");
+static_assert(sizeof(OpState::LaneFields::ModeData) == 24u || sizeof(void*) != 8u,
+              "ModeData must be 24 bytes on 64-bit platforms");
+static_assert(sizeof(OpState::LaneFields) == 80u || sizeof(void*) != 8u,
+              "LaneFields must remain 80 bytes on 64-bit platforms");
 static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),

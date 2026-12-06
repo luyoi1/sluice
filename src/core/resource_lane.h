@@ -44,6 +44,16 @@ public:
                            slc_lane_done_fn_t done_cb_or_null, void* done_or_cq_ctx,
                            slc_err_t* out_leaf_rc_if_ok, slc_op_t* out_op) noexcept;
 
+    slc_err_t try_acquire_permit(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                                 slc_lane_permit_t* out_permit) noexcept;
+
+    slc_err_t acquire_permit_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
+                                   const slc_op_attrs_t* attrs, slc_op_storage_t* storage,
+                                   void* cq_ctx, slc_lane_permit_t* out_permit_if_ok,
+                                   slc_op_t* out_op) noexcept;
+
+    slc_err_t release_permit(slc_permit_token_t token) noexcept;
+
     slc_err_t destroy() noexcept;
 
     bool cancel_op_from_api(OpState* op) noexcept;
@@ -74,12 +84,15 @@ public:
 private:
     struct PermitSlot {
         void*    ctx = nullptr;
+        uint64_t acquire_ts_ns = 0u;
+        uint32_t gen = 1u;
         uint32_t next_free = UINT32_MAX;
+        bool     active = false;
         bool     is_slow = false;
     };
 
     ResourceLaneCore(EngineCore* engine, const slc_lane_options_t& opts,
-                     bool has_ops, const slc_lane_ops_t& ops) noexcept;
+                     bool has_ops, const slc_lane_ops_t& ops, uint32_t lane_tag) noexcept;
     ~ResourceLaneCore() noexcept;
 
     slc_err_t run_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -94,7 +107,17 @@ private:
     bool can_grant_fast_locked() const noexcept;
     bool can_grant_slow_locked() const noexcept;
     bool slow_quota_saturated_locked() const noexcept;
-    uint32_t alloc_permit_locked(slc_lane_class_t cls) noexcept;
+    bool can_grant_fast_path_locked(slc_lane_class_t cls) const noexcept;
+    void advance_fast_path_skips_locked(slc_lane_class_t cls) noexcept;
+    slc_lane_permit_t snapshot_fast_grant_locked(slc_lane_class_t cls) noexcept;
+    void commit_queued_op_locked(slc_op_storage_t* storage, GroupCore* grp, uint32_t ordinal,
+                                 slc_lane_class_t cls, const slc_op_attrs_t& local_attrs,
+                                 CompletionQueueCore* cq, void* cb_or_cq_ctx,
+                                 bool is_token_mode, bool sync_handoff,
+                                 slc_lane_leaf_fn_t leaf_fn, void* leaf_ctx,
+                                 slc_lane_done_fn_t done_cb_or_null,
+                                 slc_op_t* out_op) noexcept;
+    uint32_t alloc_permit_locked(slc_lane_class_t cls, uint64_t now_ns = 0u) noexcept;
     void free_permit_locked(uint32_t permit_id) noexcept;
     void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
     void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
@@ -113,6 +136,8 @@ private:
     const uint32_t       max_waiters_slow_;
     const uint32_t       deadline_mode_;
     const bool           track_latency_;
+    const bool           token_mode_;
+    const uint32_t       lane_tag_;
     const bool           has_ops_;
     const slc_lane_ops_t ops_;
 

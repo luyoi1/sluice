@@ -129,14 +129,25 @@ typedef struct slc_op_align_probe_s {
     slc_op_storage_t s;
 } slc_op_align_probe_t;
 
-/* Compile-time pin of public slc_op_storage_t size & alignment (must never change across 1.x) */
+/* Compile-time pin of public slc_op_storage_t, slc_task_node_t & slc_gate_options_t layout */
 typedef char slc_pin_op_storage_size[(sizeof(slc_op_storage_t) == 256u) ? 1 : -1];
 typedef char slc_pin_op_storage_align[(offsetof(slc_op_align_probe_t, s) == 8u) ? 1 : -1];
+typedef struct slc_task_node_align_probe_s {
+    char c;
+    slc_task_node_t n;
+} slc_task_node_align_probe_t;
+typedef char slc_pin_task_node_size[(sizeof(slc_task_node_t) == 128u) ? 1 : -1];
+typedef char slc_pin_task_node_align[(offsetof(slc_task_node_align_probe_t, n) == 8u) ? 1 : -1];
+typedef char slc_pin_task_node_tag_off[(offsetof(slc_task_node_t, opaque_init_tag) == 0u) ? 1 : -1];
+typedef char slc_pin_task_node_storage_off[(offsetof(slc_task_node_t, opaque_storage) == 8u) ? 1 : -1];
+typedef char slc_pin_gate_opts_size[(sizeof(slc_gate_options_t) == 64u) ? 1 : -1];
+typedef char slc_pin_gate_opts_prealloc_off[(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u) ? 1 : -1];
+typedef char slc_pin_gate_opts_res1_off[(offsetof(slc_gate_options_t, reserved1) == 60u) ? 1 : -1];
 
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_3);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_4);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
     SLC_CHECK(SLC_GATE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_3);

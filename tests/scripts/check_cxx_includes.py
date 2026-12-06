@@ -104,6 +104,7 @@ CORE_EXPECTED_HEADERS = {
         "internal": {
             "sluice/cxx/config.hpp",
             "sluice/cxx/gate.hpp",
+            "sluice/cxx/lane.hpp",
         },
         "std": {"atomic", "cassert", "cstddef", "cstdint", "utility"},
     },

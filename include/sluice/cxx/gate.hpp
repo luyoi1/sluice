@@ -231,6 +231,45 @@ public:
     [[nodiscard]] constexpr bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return handle_ != nullptr; }
 
+    /// @SLUICE_1.4 strictly zero-wait (try_lock), zero-allocation, zero-callback probe (Class C; forbidden in wake_fn).
+    [[nodiscard]] Expected<Lease, Error> try_acquire(
+        LaneClass cls,
+        int64_t est_bytes,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_lease_token_t tok = 0u;
+        const slc_err_t rc = slc_gate_try_acquire(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &tok);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return Lease::from_native(handle_, tok);
+    }
+
+    [[nodiscard]] Expected<slc_lease_token_t, Error> try_acquire_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        slc_lease_token_t tok = 0u;
+        const slc_err_t rc = slc_gate_try_acquire(
+            handle_,
+            group.native_handle(),
+            ordinal,
+            static_cast<slc_lane_class_t>(cls),
+            est_bytes,
+            &tok);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return tok;
+    }
+
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async(
         LaneClass cls,
         int64_t est_bytes,
@@ -645,6 +684,23 @@ public:
             return from_raw_error(rc);
         }
         return Lease::from_native(handle_, tok);
+    }
+
+    /// @SLUICE_1.4 strictly zero-wait (try_lock), zero-allocation, zero-callback probe.
+    [[nodiscard]] Expected<Lease, Error> try_acquire(
+        LaneClass cls,
+        int64_t est_bytes,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return ref().try_acquire(cls, est_bytes, ordinal, group);
+    }
+
+    [[nodiscard]] Expected<slc_lease_token_t, Error> try_acquire_raw(
+        LaneClass cls,
+        int64_t est_bytes,
+        uint32_t ordinal = 0u,
+        GroupRef group = {}) const noexcept {
+        return ref().try_acquire_raw(cls, est_bytes, ordinal, group);
     }
 
     [[nodiscard]] Expected<GateAcquireOutcome, Error> acquire_async(

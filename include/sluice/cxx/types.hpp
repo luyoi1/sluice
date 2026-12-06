@@ -75,6 +75,7 @@ enum class CqEventKind : uint32_t {
     user_node      = SLC_CQ_EVENT_USER_NODE,
     group_drained  = SLC_CQ_EVENT_GROUP_DRAINED,
     committer_done = SLC_CQ_EVENT_COMMITTER_DONE,
+    lane_permit    = SLC_CQ_EVENT_LANE_PERMIT,
 };
 
 enum class CqDrainFlags : uint32_t {

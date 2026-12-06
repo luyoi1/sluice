@@ -4,4 +4,42 @@ include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/SluiceTargets.cmake")
+
+set(Sluice_c_FOUND TRUE)
+set(Sluice_C_FOUND TRUE)
+set(Sluice_cxx_FOUND TRUE)
+set(Sluice_CXX_FOUND TRUE)
+
+set(_sluice_want_asio FALSE)
+foreach(_sluice_comp IN LISTS Sluice_FIND_COMPONENTS)
+    if(_sluice_comp STREQUAL "Asio" OR _sluice_comp STREQUAL "asio")
+        set(_sluice_want_asio TRUE)
+    endif()
+endforeach()
+
+if(_sluice_want_asio)
+    if(NOT TARGET asio::asio)
+        find_package(asio CONFIG QUIET)
+    endif()
+    if(TARGET asio::asio)
+        if(NOT TARGET Sluice::asio)
+            add_library(Sluice::asio INTERFACE IMPORTED)
+            set_target_properties(Sluice::asio PROPERTIES
+                INTERFACE_LINK_LIBRARIES "Sluice::cxx;asio::asio"
+            )
+        endif()
+        set(Sluice_Asio_FOUND TRUE)
+        set(Sluice_asio_FOUND TRUE)
+    else()
+        set(Sluice_Asio_FOUND FALSE)
+        set(Sluice_asio_FOUND FALSE)
+        if(Sluice_FIND_REQUIRED_Asio OR Sluice_FIND_REQUIRED_asio)
+            set(Sluice_NOT_FOUND_MESSAGE
+                "Sluice component 'Asio' requires Standalone Asio package 'asio' (target asio::asio)")
+        endif()
+    endif()
+endif()
+unset(_sluice_want_asio)
+unset(_sluice_comp)
+
 check_required_components(Sluice)

@@ -1,0 +1,12 @@
+prefix=@SLUICE_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@SLUICE_PC_LIBDIR@
+includedir=@SLUICE_PC_INCLUDEDIR@
+
+Name: sluice
+Description: Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime (C99 ABI + header-only C++17/20 API)
+Version: @PROJECT_VERSION@
+URL: https://github.com/luyoi1/sluice
+Libs: -L${libdir} -lsluice@SLUICE_PC_LIBS_EXTRA@
+Libs.private: @SLUICE_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}@SLUICE_PC_CFLAGS_EXTRA@

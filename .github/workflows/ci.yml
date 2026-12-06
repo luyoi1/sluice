@@ -30,7 +30,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang cmake ninja-build binutils python3
+          sudo apt-get install -y build-essential clang cmake ninja-build binutils python3 pkg-config
 
       - name: Configure
         env:
@@ -68,9 +68,9 @@ jobs:
         run: |
           count="$(ctest --test-dir build -N | awk '/Total Tests:/ {print $NF}')"
           if [[ "$HOOKS" == "OFF" ]]; then
-            test "${count:-0}" -ge 11
+            test "${count:-0}" -ge 19
           else
-            test "${count:-0}" -ge 8
+            test "${count:-0}" -ge 16
           fi
           ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
 
@@ -101,7 +101,7 @@ jobs:
       - name: Install compilers & build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang cmake ninja-build binutils
+          sudo apt-get install -y build-essential clang cmake ninja-build binutils python3
 
       - name: Configure
         env:
@@ -153,7 +153,7 @@ jobs:
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
           count="$(ctest --test-dir build-san -E "^audit_symbols$" -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 8
+          test "${count:-0}" -ge 16
           setarch "$(uname -m)" -R ctest --test-dir build-san -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
 
       - name: Synthetic Benchmark Sanitizer Smoke
@@ -214,7 +214,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
           cmake --build build-asio-rel -j "$(nproc)"
           count="$(ctest --test-dir build-asio-rel -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 16
+          test "${count:-0}" -ge 24
           ctest --test-dir build-asio-rel --no-tests=error --timeout 120 --output-on-failure
 
       - name: Build & Run Asio Tests + Examples (Hooks)
@@ -229,7 +229,7 @@ jobs:
             -DCMAKE_PREFIX_PATH="$ASIO_PREFIX"
           cmake --build build-asio-hooks -j "$(nproc)"
           count="$(ctest --test-dir build-asio-hooks -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -ge 16
+          test "${count:-0}" -ge 24
           ctest --test-dir build-asio-hooks --no-tests=error --timeout 120 --output-on-failure
 
       - name: Packaging Consumer Test with Standalone Asio
@@ -237,6 +237,8 @@ jobs:
 
   linux-abi-compat:
     name: Linux ABI Drop-In Compat (SLUICE_1.0 / 1.1 / 1.2 / 1.3)
+    # Runs standard ELF symbol & drop-in compat checks on ubuntu-24.04;
+    # --release-profile bullseye ceiling verification requires a Debian Bullseye / <= GLIBC_2.31 sysroot.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -280,6 +282,9 @@ jobs:
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 
+      - name: C++ Header Direct-Include & DAG Hygiene Check
+        run: python3 tests/scripts/check_cxx_includes.py
+
   macos-arm64:
     name: macOS arm64 (Release + Hooks + Mach-O Gate)
     runs-on: macos-15
@@ -303,7 +308,7 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF
           cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
           count="$(ctest --test-dir build-rel -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 9
+          test "${count:-0}" -eq 17
           ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
 
       - name: Mach-O Gate Audit (Release dylib)
@@ -380,7 +385,7 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=ON
           cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
           count="$(ctest --test-dir build-hooks -N | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 9
+          test "${count:-0}" -eq 17
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
           # Export list must remain exact 64 _slc_* symbols even with TEST_HOOKS=ON
@@ -477,15 +482,68 @@ jobs:
 
           @'
           cmake_minimum_required(VERSION 3.20)
-          project(sluice_win32_consumer LANGUAGES C)
+          project(sluice_win32_consumer LANGUAGES C CXX)
           option(EXPECT_STATIC "Require SLC_STATIC and SLUICE_STATIC" OFF)
-          find_package(Sluice CONFIG REQUIRED)
+          find_package(Sluice CONFIG REQUIRED COMPONENTS C CXX)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE Sluice::sluice)
+          add_executable(consumer_c main_c.c)
+          target_link_libraries(consumer_c PRIVATE Sluice::c)
+          add_executable(consumer_cxx main_cxx.cc)
+          target_link_libraries(consumer_cxx PRIVATE Sluice::cxx)
+          target_compile_options(consumer_cxx PRIVATE /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+          target_compile_definitions(consumer_cxx PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
           if(EXPECT_STATIC)
               target_compile_definitions(consumer PRIVATE EXPECT_STATIC=1)
+              target_compile_definitions(consumer_c PRIVATE EXPECT_STATIC=1)
+              target_compile_definitions(consumer_cxx PRIVATE EXPECT_STATIC=1)
           endif()
           '@ | Set-Content -Path (Join-Path $consumerSrc "CMakeLists.txt") -Encoding UTF8
+
+          @'
+          #include <sluice/sluice_c.h>
+          #include <stdio.h>
+          #if defined(EXPECT_STATIC)
+          #  if !defined(SLC_STATIC) || !defined(SLUICE_STATIC)
+          #    error "Expected SLC_STATIC and SLUICE_STATIC on Sluice::c"
+          #  endif
+          #endif
+          int main(void) {
+              uint32_t ver = slc_abi_version();
+              if (ver != 0x00010300u) {
+                  fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
+                  return 1;
+              }
+              printf("Sluice::c MSVC consumer passed: abi=0x%08x\n", (unsigned)ver);
+              return 0;
+          }
+          '@ | Set-Content -Path (Join-Path $consumerSrc "main_c.c") -Encoding UTF8
+
+          @'
+          #include <sluice/cxx.hpp>
+          #include <cstdio>
+          #if defined(EXPECT_STATIC)
+          #  if !defined(SLC_STATIC) || !defined(SLUICE_STATIC)
+          #    error "Expected SLC_STATIC and SLUICE_STATIC on Sluice::cxx"
+          #  endif
+          #endif
+          int main() {
+              using namespace sluice::cxx;
+              if (abi_version() != 0x00010300u || error_string(Error::busy) == nullptr) {
+                  return 1;
+              }
+              auto eng_r = Engine::create(EngineConfig{});
+              if (!eng_r.has_value()) {
+                  return 2;
+              }
+              if (!eng_r->close().has_value()) {
+                  return 3;
+              }
+              std::printf("Sluice::cxx MSVC consumer passed: abi=0x%08x\n",
+                          static_cast<unsigned>(abi_version()));
+              return 0;
+          }
+          '@ | Set-Content -Path (Join-Path $consumerSrc "main_cxx.cc") -Encoding UTF8
 
           @'
           #include <sluice/sluice_c.h>
@@ -559,6 +617,8 @@ jobs:
             $env:PATH = (Join-Path $sharedPrefix "bin") + ";" + $origPath
             $env:SLUICE_EXPECTED_DLL = Join-Path $sharedPrefix "bin\sluice.dll"
             Invoke-Native (Join-Path $sharedBuild "Release\consumer.exe")
+            Invoke-Native (Join-Path $sharedBuild "Release\consumer_c.exe")
+            Invoke-Native (Join-Path $sharedBuild "Release\consumer_cxx.exe")
           } finally {
             $env:PATH = $origPath
             $env:SLUICE_EXPECTED_DLL = $origExpectedDll
@@ -597,6 +657,16 @@ jobs:
             throw "Static consumer unexpectedly depends on sluice.dll"
           }
           Invoke-Native $staticExe
+          $staticCxxExe = Join-Path $staticBuild "Release\consumer_cxx.exe"
+          $cxxDepsOut = & cmd /c $dumpbinBat $staticCxxExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin /DEPENDENTS failed for consumer_cxx (exit $LASTEXITCODE)"
+          }
+          if (($cxxDepsOut -join "`n") -match '(?i)\bsluice\.dll\b') {
+            throw "Static C++ consumer unexpectedly depends on sluice.dll"
+          }
+          Invoke-Native (Join-Path $staticBuild "Release\consumer_c.exe")
+          Invoke-Native $staticCxxExe
 
       - name: Configure, Build & Test Hooks (TEST_HOOKS=ON)
         shell: pwsh
@@ -628,7 +698,7 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
 
   windows-mingw:
-    name: Windows x64 MinGW-w64 (Release Shared + CTest + LoadLibraryW Smoke)
+    name: Windows x64 MinGW-w64 (Release Shared + Static + Consumers + DLL Gate)
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
@@ -649,7 +719,7 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-python
 
-      - name: Configure, Build & Test Release (Shared)
+      - name: Configure, Build, Install & Test Release (Shared)
         run: |
           cmake -S . -B build-mingw -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -660,6 +730,7 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF
           cmake --build build-mingw -j 4
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
+          cmake --install build-mingw --prefix install-mingw-shared
 
       - name: Audit MinGW DLL Exports (64 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
@@ -667,3 +738,94 @@ jobs:
           python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt
           gcc -municode -std=c99 -Wall -Wextra -Werror tests/win32_loadlibrary_smoke.c -o build-mingw/win32_load_smoke.exe
           ./build-mingw/win32_load_smoke.exe build-mingw/libsluice.dll
+
+      - name: Configure, Build & Install Static Release
+        run: |
+          cmake -S . -B build-mingw-static -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=OFF \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-mingw-static -j 4
+          cmake --install build-mingw-static --prefix install-mingw-static
+
+      - name: Verify MinGW Import Library (Shared) & Static Archive Consumers
+        run: |
+          CONSUMER_SRC="$RUNNER_TEMP/mingw_consumer_src"
+          mkdir -p "$CONSUMER_SRC"
+          cat > "$CONSUMER_SRC/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(sluice_mingw_consumer LANGUAGES C CXX)
+          option(EXPECT_STATIC "Require static linkage" OFF)
+          find_package(Sluice CONFIG REQUIRED COMPONENTS C CXX)
+          add_executable(consumer_c main_c.c)
+          target_link_libraries(consumer_c PRIVATE Sluice::c)
+          add_executable(consumer_cxx main_cxx.cc)
+          target_link_libraries(consumer_cxx PRIVATE Sluice::cxx)
+          target_compile_options(consumer_cxx PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+          target_compile_definitions(consumer_cxx PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+          if(EXPECT_STATIC)
+              target_compile_definitions(consumer_c PRIVATE EXPECT_STATIC=1)
+              target_compile_definitions(consumer_cxx PRIVATE EXPECT_STATIC=1)
+          endif()
+          EOF
+          cat > "$CONSUMER_SRC/main_c.c" <<'EOF'
+          #include <sluice/sluice_c.h>
+          #include <stdio.h>
+          #if defined(EXPECT_STATIC)
+          #  if !defined(SLC_STATIC) || !defined(SLUICE_STATIC)
+          #    error "Expected SLC_STATIC and SLUICE_STATIC for static archive"
+          #  endif
+          #endif
+          int main(void) {
+              uint32_t ver = slc_abi_version();
+              if (ver != 0x00010300u) return 1;
+              printf("MinGW Sluice::c consumer passed: abi=0x%08x\n", (unsigned)ver);
+              return 0;
+          }
+          EOF
+          cat > "$CONSUMER_SRC/main_cxx.cc" <<'EOF'
+          #include <sluice/cxx.hpp>
+          #include <cstdio>
+          #if defined(EXPECT_STATIC)
+          #  if !defined(SLC_STATIC) || !defined(SLUICE_STATIC)
+          #    error "Expected SLC_STATIC and SLUICE_STATIC for static archive"
+          #  endif
+          #endif
+          int main() {
+              using namespace sluice::cxx;
+              if (abi_version() != 0x00010300u) return 1;
+              auto eng_r = Engine::create(EngineConfig{});
+              if (!eng_r.has_value() || !eng_r->close().has_value()) return 2;
+              std::printf("MinGW Sluice::cxx consumer passed: abi=0x%08x\n",
+                          static_cast<unsigned>(abi_version()));
+              return 0;
+          }
+          EOF
+
+          SHARED_PREFIX="$(pwd)/install-mingw-shared"
+          STATIC_PREFIX="$(pwd)/install-mingw-static"
+          test -f "$SHARED_PREFIX/lib/libsluice.dll.a"
+          test -f "$STATIC_PREFIX/lib/libsluice.a"
+
+          cmake -S "$CONSUMER_SRC" -B "$RUNNER_TEMP/mingw_cons_shared" -G Ninja \
+            -DCMAKE_PREFIX_PATH="$SHARED_PREFIX" -DEXPECT_STATIC=OFF
+          cmake --build "$RUNNER_TEMP/mingw_cons_shared"
+          PATH="$SHARED_PREFIX/bin:$PATH" "$RUNNER_TEMP/mingw_cons_shared/consumer_c.exe"
+          PATH="$SHARED_PREFIX/bin:$PATH" "$RUNNER_TEMP/mingw_cons_shared/consumer_cxx.exe"
+
+          cmake -S "$CONSUMER_SRC" -B "$RUNNER_TEMP/mingw_cons_static" -G Ninja \
+            -DCMAKE_PREFIX_PATH="$STATIC_PREFIX" -DEXPECT_STATIC=ON
+          cmake --build "$RUNNER_TEMP/mingw_cons_static"
+          if objdump -p "$RUNNER_TEMP/mingw_cons_static/consumer_c.exe" | grep -qi 'libsluice\.dll'; then
+            echo "[FAIL] Static MinGW C consumer unexpectedly imports libsluice.dll" >&2
+            exit 1
+          fi
+          if objdump -p "$RUNNER_TEMP/mingw_cons_static/consumer_cxx.exe" | grep -qi 'libsluice\.dll'; then
+            echo "[FAIL] Static MinGW C++ consumer unexpectedly imports libsluice.dll" >&2
+            exit 1
+          fi
+          "$RUNNER_TEMP/mingw_cons_static/consumer_c.exe"
+          "$RUNNER_TEMP/mingw_cons_static/consumer_cxx.exe"

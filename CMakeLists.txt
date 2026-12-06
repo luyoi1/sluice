@@ -358,41 +358,46 @@ if(SLUICE_BUILD_TESTS)
         target_compile_options(test_asio_executor_smoke PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
         add_test(NAME test_asio_executor_smoke COMMAND test_asio_executor_smoke)
 
-        add_executable(test_asio_l2_contract tests/test_asio_l2_contract.cc)
-        target_link_libraries(test_asio_l2_contract PRIVATE sluice asio::asio Threads::Threads)
-        set_target_properties(test_asio_l2_contract PROPERTIES
-            CXX_STANDARD 20
-            CXX_STANDARD_REQUIRED ON
-            CXX_EXTENSIONS OFF
-            ENABLE_EXPORTS ON
-        )
-        target_compile_options(test_asio_l2_contract PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
-        if(WIN32 AND SLUICE_BUILD_SHARED)
-            # Defines 7 local slc_* C API stubs while linking sluice for slc_engine_*;
-            # suppress dllimport on Windows shared builds so MSVC /WX accepts local definitions.
-            target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
-        endif()
-        if(SLUICE_ENABLE_TEST_HOOKS)
-            target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
-        endif()
-        add_test(NAME test_asio_l2_contract COMMAND test_asio_l2_contract)
+        # test_asio_l2_contract relies on dynamic symbol interposition for 7 local
+        # slc_* stubs while linking real slc_engine_* / slc_group_* / slc_err_str
+        # from libsluice, so it requires SLUICE_BUILD_SHARED=ON.
+        if(SLUICE_BUILD_SHARED)
+            add_executable(test_asio_l2_contract tests/test_asio_l2_contract.cc)
+            target_link_libraries(test_asio_l2_contract PRIVATE sluice asio::asio Threads::Threads)
+            set_target_properties(test_asio_l2_contract PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+                ENABLE_EXPORTS ON
+            )
+            target_compile_options(test_asio_l2_contract PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+            if(WIN32)
+                # Defines 7 local slc_* C API stubs while linking sluice for slc_engine_*;
+                # suppress dllimport on Windows shared builds so MSVC /WX accepts local definitions.
+                target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+            endif()
+            if(SLUICE_ENABLE_TEST_HOOKS)
+                target_compile_definitions(test_asio_l2_contract PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+            endif()
+            add_test(NAME test_asio_l2_contract COMMAND test_asio_l2_contract)
 
-        add_executable(test_asio_l2_contract_cxx17 tests/test_asio_l2_contract.cc)
-        target_link_libraries(test_asio_l2_contract_cxx17 PRIVATE sluice asio::asio Threads::Threads)
-        set_target_properties(test_asio_l2_contract_cxx17 PROPERTIES
-            CXX_STANDARD 17
-            CXX_STANDARD_REQUIRED ON
-            CXX_EXTENSIONS OFF
-            ENABLE_EXPORTS ON
-        )
-        target_compile_options(test_asio_l2_contract_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
-        if(WIN32 AND SLUICE_BUILD_SHARED)
-            target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+            add_executable(test_asio_l2_contract_cxx17 tests/test_asio_l2_contract.cc)
+            target_link_libraries(test_asio_l2_contract_cxx17 PRIVATE sluice asio::asio Threads::Threads)
+            set_target_properties(test_asio_l2_contract_cxx17 PROPERTIES
+                CXX_STANDARD 17
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+                ENABLE_EXPORTS ON
+            )
+            target_compile_options(test_asio_l2_contract_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+            if(WIN32)
+                target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+            endif()
+            if(SLUICE_ENABLE_TEST_HOOKS)
+                target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+            endif()
+            add_test(NAME test_asio_l2_contract_cxx17 COMMAND test_asio_l2_contract_cxx17)
         endif()
-        if(SLUICE_ENABLE_TEST_HOOKS)
-            target_compile_definitions(test_asio_l2_contract_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
-        endif()
-        add_test(NAME test_asio_l2_contract_cxx17 COMMAND test_asio_l2_contract_cxx17)
 
         add_executable(test_asio_real_l0 tests/test_asio_real_l0.cc)
         target_link_libraries(test_asio_real_l0 PRIVATE sluice asio::asio Threads::Threads)

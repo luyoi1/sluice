@@ -3,6 +3,7 @@ project(sluice VERSION 0.3.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
+option(SLUICE_ENABLE_ASIO "Create build-tree Sluice::asio target (requires Standalone Asio)" OFF)
 option(SLUICE_BUILD_ASIO_TESTS "Build Standalone Asio integration smoke tests" OFF)
 option(SLUICE_BUILD_EXAMPLES "Build Sluice example programs" OFF)
 option(SLUICE_BUILD_BENCHMARKS "Build Sluice synthetic benchmarks" OFF)
@@ -132,10 +133,13 @@ endif()
 
 add_library(Sluice::sluice ALIAS sluice)
 
+include(CMakePackageConfigHelpers)
+include(GNUInstallDirs)
+
 target_include_directories(sluice
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -168,6 +172,13 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
         /D_CRT_SECURE_NO_WARNINGS
     )
+    set(SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS
+        /W4 /WX /wd4324
+        $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->
+        $<$<COMPILE_LANGUAGE:CXX>:/GR->
+        $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_EXCEPTIONS=0>
+        /D_CRT_SECURE_NO_WARNINGS
+    )
 else()
     target_compile_options(sluice PRIVATE
         -Wall -Wextra -Wpedantic -Werror
@@ -180,15 +191,43 @@ else()
         )
     endif()
     set(SLUICE_TEST_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror)
+    set(SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS
+        -Wall -Wextra -Wpedantic -Werror
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
+    )
 endif()
 if(SLUICE_ENABLE_TEST_HOOKS)
     target_compile_definitions(sluice PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
 endif()
 
 target_link_libraries(sluice PRIVATE Threads::Threads)
+if(NOT SLUICE_BUILD_SHARED AND NOT MSVC)
+    if(APPLE OR "c++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        target_link_libraries(sluice PRIVATE "$<$<LINK_LANGUAGE:C>:-lc++>")
+    else()
+        target_link_libraries(sluice PRIVATE "$<$<LINK_LANGUAGE:C>:-lstdc++>")
+    endif()
+endif()
 
-include(CMakePackageConfigHelpers)
-include(GNUInstallDirs)
+add_library(sluice_c INTERFACE)
+add_library(Sluice::c ALIAS sluice_c)
+set_target_properties(sluice_c PROPERTIES EXPORT_NAME c)
+target_link_libraries(sluice_c INTERFACE sluice)
+target_compile_features(sluice_c INTERFACE c_std_99)
+
+add_library(sluice_cxx INTERFACE)
+add_library(Sluice::cxx ALIAS sluice_cxx)
+set_target_properties(sluice_cxx PROPERTIES EXPORT_NAME cxx)
+target_link_libraries(sluice_cxx INTERFACE sluice)
+target_compile_features(sluice_cxx INTERFACE cxx_std_17)
+
+if(SLUICE_ENABLE_ASIO OR SLUICE_BUILD_ASIO_TESTS)
+    find_package(asio CONFIG REQUIRED)
+    add_library(sluice_asio INTERFACE)
+    add_library(Sluice::asio ALIAS sluice_asio)
+    target_link_libraries(sluice_asio INTERFACE sluice_cxx asio::asio)
+endif()
 
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SluiceConfig.cmake.in
@@ -202,7 +241,7 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-install(TARGETS sluice
+install(TARGETS sluice sluice_c sluice_cxx
     EXPORT SluiceTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -222,6 +261,80 @@ install(FILES
 export(EXPORT SluiceTargets
     FILE "${CMAKE_CURRENT_BINARY_DIR}/SluiceTargets.cmake"
     NAMESPACE Sluice::
+)
+
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(SLUICE_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+    set(SLUICE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+    file(TO_CMAKE_PATH "${CMAKE_INSTALL_LIBDIR}" _sluice_libdir_norm)
+    string(REGEX REPLACE "^/+|/+$" "" _sluice_libdir_norm "${_sluice_libdir_norm}")
+    set(_sluice_pc_prefix "\${pcfiledir}/..")
+    if(_sluice_libdir_norm)
+        string(REPLACE "/" ";" _sluice_libdir_parts "${_sluice_libdir_norm}")
+        foreach(_part IN LISTS _sluice_libdir_parts)
+            if(NOT _part STREQUAL "" AND NOT _part STREQUAL ".")
+                string(APPEND _sluice_pc_prefix "/..")
+            endif()
+        endforeach()
+    endif()
+    set(SLUICE_PC_PREFIX "${_sluice_pc_prefix}")
+    set(SLUICE_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+endif()
+if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(SLUICE_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+    set(SLUICE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+
+set(_sluice_pc_static_deps "")
+if(APPLE)
+    list(APPEND _sluice_pc_static_deps "-lc++")
+elseif(UNIX)
+    if("c++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        list(APPEND _sluice_pc_static_deps "-lc++")
+    else()
+        list(APPEND _sluice_pc_static_deps "-lstdc++")
+    endif()
+    if(CMAKE_THREAD_LIBS_INIT)
+        list(APPEND _sluice_pc_static_deps "${CMAKE_THREAD_LIBS_INIT}")
+    else()
+        list(APPEND _sluice_pc_static_deps "-lpthread")
+    endif()
+elseif(MINGW)
+    if("c++" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+        list(APPEND _sluice_pc_static_deps "-lc++")
+    else()
+        list(APPEND _sluice_pc_static_deps "-lstdc++")
+    endif()
+    if(CMAKE_THREAD_LIBS_INIT)
+        list(APPEND _sluice_pc_static_deps "${CMAKE_THREAD_LIBS_INIT}")
+    endif()
+endif()
+list(JOIN _sluice_pc_static_deps " " _sluice_pc_static_deps_str)
+
+if(SLUICE_BUILD_SHARED)
+    set(SLUICE_PC_LIBS_EXTRA "")
+    set(SLUICE_PC_LIBS_PRIVATE "")
+    set(SLUICE_PC_CFLAGS_EXTRA "")
+else()
+    if(_sluice_pc_static_deps_str)
+        set(SLUICE_PC_LIBS_EXTRA " ${_sluice_pc_static_deps_str}")
+        set(SLUICE_PC_LIBS_PRIVATE "${_sluice_pc_static_deps_str}")
+    else()
+        set(SLUICE_PC_LIBS_EXTRA "")
+        set(SLUICE_PC_LIBS_PRIVATE "")
+    endif()
+    set(SLUICE_PC_CFLAGS_EXTRA " -DSLC_STATIC=1 -DSLUICE_STATIC=1")
+endif()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/sluice.pc"
+    @ONLY
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/sluice.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
 
 if(SLUICE_BUILD_TESTS)
@@ -360,6 +473,150 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v03_l0_features COMMAND test_v03_l0_features)
     set_tests_properties(test_v03_l0_features PROPERTIES TIMEOUT 90)
 
+    # First-class C++17/C++20 API Phase 1 tests
+    add_library(sluice_cxx_standalone_objs OBJECT
+        tests/test_cxx_standalone_error.cc
+        tests/test_cxx_standalone_span.cc
+        tests/test_cxx_standalone_expected.cc
+        tests/test_cxx_standalone_types.cc
+        tests/test_cxx_standalone_config.cc
+        tests/test_cxx_standalone_op.cc
+        tests/test_cxx_standalone_engine.cc
+        tests/test_cxx_standalone_gate.cc
+        tests/test_cxx_standalone_lane.cc
+        tests/test_cxx_standalone_cq.cc
+        tests/test_cxx_standalone_committer.cc
+        tests/test_cxx_standalone_group.cc
+    )
+    target_link_libraries(sluice_cxx_standalone_objs PRIVATE Sluice::cxx)
+    set_target_properties(sluice_cxx_standalone_objs PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_standalone_objs PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_standalone_objs PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+
+    add_executable(test_cxx_header_standalone
+        tests/test_cxx_header_standalone.cc
+        $<TARGET_OBJECTS:sluice_cxx_standalone_objs>
+    )
+    target_link_libraries(test_cxx_header_standalone PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_header_standalone PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_header_standalone PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_header_standalone PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_header_standalone COMMAND test_cxx_header_standalone)
+
+    add_library(sluice_cxx_standalone_cxx20_objs OBJECT
+        tests/test_cxx_standalone_error.cc
+        tests/test_cxx_standalone_span.cc
+        tests/test_cxx_standalone_expected.cc
+        tests/test_cxx_standalone_types.cc
+        tests/test_cxx_standalone_config.cc
+        tests/test_cxx_standalone_op.cc
+        tests/test_cxx_standalone_engine.cc
+        tests/test_cxx_standalone_gate.cc
+        tests/test_cxx_standalone_lane.cc
+        tests/test_cxx_standalone_cq.cc
+        tests/test_cxx_standalone_committer.cc
+        tests/test_cxx_standalone_group.cc
+    )
+    target_link_libraries(sluice_cxx_standalone_cxx20_objs PRIVATE Sluice::cxx)
+    set_target_properties(sluice_cxx_standalone_cxx20_objs PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_standalone_cxx20_objs PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_standalone_cxx20_objs PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+
+    add_executable(test_cxx_header_standalone_cxx20
+        tests/test_cxx_header_standalone.cc
+        $<TARGET_OBJECTS:sluice_cxx_standalone_cxx20_objs>
+    )
+    target_link_libraries(test_cxx_header_standalone_cxx20 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_header_standalone_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_header_standalone_cxx20 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_header_standalone_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_header_standalone_cxx20 COMMAND test_cxx_header_standalone_cxx20)
+
+    add_executable(test_cxx_noexcept_nortti_cxx17 tests/test_cxx_noexcept_nortti.cc)
+    target_link_libraries(test_cxx_noexcept_nortti_cxx17 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_noexcept_nortti_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_noexcept_nortti_cxx17 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_noexcept_nortti_cxx17 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_noexcept_nortti_cxx17 COMMAND test_cxx_noexcept_nortti_cxx17)
+
+    add_executable(test_cxx_noexcept_nortti_cxx20 tests/test_cxx_noexcept_nortti.cc)
+    target_link_libraries(test_cxx_noexcept_nortti_cxx20 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_noexcept_nortti_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_noexcept_nortti_cxx20 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_noexcept_nortti_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_cxx_noexcept_nortti_cxx20 COMMAND test_cxx_noexcept_nortti_cxx20)
+
+    add_executable(test_cxx_api_64_coverage
+        tests/test_cxx_api_64_coverage.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_cxx_api_64_coverage PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_cxx_api_64_coverage PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_cxx_api_64_coverage PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_cxx_api_64_coverage COMMAND test_cxx_api_64_coverage)
+    set_tests_properties(test_cxx_api_64_coverage PROPERTIES TIMEOUT 90)
+
+    add_executable(test_cxx_dtor_error_hook tests/test_cxx_dtor_error_hook.cc)
+    target_link_libraries(test_cxx_dtor_error_hook PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_cxx_dtor_error_hook PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_dtor_error_hook PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(UNIX)
+        add_test(NAME test_cxx_dtor_error_hook COMMAND test_cxx_dtor_error_hook)
+    endif()
+
+    # Exception-enabled consumer test verifying Expected<T, E> throwing ctor/emplace lifetime safety
+    add_executable(test_cxx_expected_exceptions tests/test_cxx_expected_exceptions.cc)
+    target_link_libraries(test_cxx_expected_exceptions PRIVATE Sluice::cxx)
+    set_target_properties(test_cxx_expected_exceptions PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_expected_exceptions PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_cxx_expected_exceptions COMMAND test_cxx_expected_exceptions)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME test_cxx_includes
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/check_cxx_includes.py"
+        )
+    endif()
+
     if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
         add_test(
             NAME audit_symbols
@@ -370,7 +627,6 @@ if(SLUICE_BUILD_TESTS)
     endif()
 
     if(SLUICE_BUILD_ASIO_TESTS)
-        find_package(asio CONFIG REQUIRED)
         add_executable(test_asio_executor_smoke tests/test_asio_executor_smoke.cc)
         target_link_libraries(test_asio_executor_smoke PRIVATE sluice asio::asio Threads::Threads)
         set_target_properties(test_asio_executor_smoke PROPERTIES

@@ -68,15 +68,39 @@ slc_err_t TimerHeap::ensure_thread_started_locked() noexcept {
     return SLC_OK;
 }
 
+void TimerHeap::place_entry_locked(size_t idx, const Entry& e) noexcept {
+    heap_[idx] = e;
+    if (e.back_idx != nullptr) {
+        *e.back_idx = idx;
+    }
+}
+
+void TimerHeap::swap_entries_locked(size_t a, size_t b) noexcept {
+    if (a == b) {
+        return;
+    }
+    Entry tmp = heap_[a];
+    place_entry_locked(a, heap_[b]);
+    place_entry_locked(b, tmp);
+}
+
+void TimerHeap::clear_all_locked() noexcept {
+    for (size_t i = 0; i < size_; ++i) {
+        if (heap_[i].back_idx != nullptr) {
+            *heap_[i].back_idx = kInvalidTimerHeapIndex;
+        }
+    }
+    size_ = 0u;
+    group_entries_ = 0u;
+}
+
 void TimerHeap::sift_up_locked(size_t idx) noexcept {
     while (idx > 0u) {
         const size_t parent = (idx - 1u) / 2u;
         if (heap_[parent].deadline_ms <= heap_[idx].deadline_ms) {
             break;
         }
-        Entry tmp = heap_[parent];
-        heap_[parent] = heap_[idx];
-        heap_[idx] = tmp;
+        swap_entries_locked(parent, idx);
         idx = parent;
     }
 }
@@ -95,21 +119,23 @@ void TimerHeap::sift_down_locked(size_t idx) noexcept {
         if (smallest == idx) {
             break;
         }
-        Entry tmp = heap_[idx];
-        heap_[idx] = heap_[smallest];
-        heap_[smallest] = tmp;
+        swap_entries_locked(idx, smallest);
         idx = smallest;
     }
 }
 
 void TimerHeap::remove_at_locked(size_t idx) noexcept {
+    assert(idx < size_);
     if (heap_[idx].kind == TimerTargetKind::Group && group_entries_ > 0u) {
         --group_entries_;
+    }
+    if (heap_[idx].back_idx != nullptr) {
+        *heap_[idx].back_idx = kInvalidTimerHeapIndex;
     }
     const size_t last = size_ - 1u;
     --size_;
     if (idx != last) {
-        heap_[idx] = heap_[last];
+        place_entry_locked(idx, heap_[last]);
         if (idx > 0u && heap_[idx].deadline_ms < heap_[(idx - 1u) / 2u].deadline_ms) {
             sift_up_locked(idx);
         } else {
@@ -145,8 +171,8 @@ void TimerHeap::release_slot() noexcept {
 }
 
 slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
-                              uint64_t* out_timer_id) noexcept {
-    if (grp == nullptr || out_timer_id == nullptr) {
+                              uint64_t* out_timer_id, size_t* back_idx) noexcept {
+    if (grp == nullptr || out_timer_id == nullptr || back_idx == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
     *out_timer_id = 0;
@@ -155,6 +181,7 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     if (stop_ || closing_) {
         return SLC_ERR_ENGINE_CLOSING;
     }
+    assert(*back_idx == kInvalidTimerHeapIndex);
     if (group_entries_ == SIZE_MAX || reserved_slots_ > (SIZE_MAX - group_entries_ - 1u)) {
         return SLC_ERR_NO_MEM;
     }
@@ -175,40 +202,51 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     e.deadline_ms = deadline_abs_ms;
     e.timer_id = id;
     e.target = grp;
+    e.back_idx = back_idx;
     e.kind = TimerTargetKind::Group;
-    heap_[size_] = e;
+    place_entry_locked(size_, e);
     ++size_;
     ++group_entries_;
     sift_up_locked(size_ - 1u);
     *out_timer_id = id;
-    wake_cv_.notify_one();
+    if (*back_idx == 0u) {
+        wake_cv_.notify_one();
+    }
     return SLC_OK;
 }
 
-void TimerHeap::cancel(uint64_t timer_id) noexcept {
-    if (timer_id == 0u) {
+void TimerHeap::cancel(uint64_t timer_id, size_t* back_idx) noexcept {
+    if (timer_id == 0u || back_idx == nullptr) {
         return;
     }
     LockGuard lk(mu_);
-    for (size_t i = 0; i < size_; ++i) {
-        if (heap_[i].timer_id == timer_id) {
-            remove_at_locked(i);
-            wake_cv_.notify_one();
-            break;
+    auto try_remove_locked = [&]() noexcept {
+        const size_t idx = *back_idx;
+        if (idx != kInvalidTimerHeapIndex && idx < size_ &&
+            heap_[idx].timer_id == timer_id && heap_[idx].kind == TimerTargetKind::Group &&
+            heap_[idx].back_idx == back_idx) {
+            remove_at_locked(idx);
+            if (idx == 0u) {
+                wake_cv_.notify_one();
+            }
         }
-    }
+    };
+    try_remove_locked();
     const bool on_timer_thread =
         has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
         while (firing_id_ == timer_id) {
             cancel_cv_.wait(mu_);
         }
+        /* Re-check under mu_ after waiting for in-flight firing to exit. */
+        try_remove_locked();
     }
+    assert(*back_idx == kInvalidTimerHeapIndex);
 }
 
 void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
-                                          uint64_t deadline_abs_ms) noexcept {
-    if (target == nullptr) {
+                                          uint64_t deadline_abs_ms, size_t* back_idx) noexcept {
+    if (target == nullptr || back_idx == nullptr) {
         return;
     }
     LockGuard lk(mu_);
@@ -220,15 +258,21 @@ void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
         fn(target, deadline_abs_ms);
     }
 #endif
-    for (size_t i = 0; i < size_; ++i) {
-        if (heap_[i].target == target && heap_[i].kind == kind) {
-            const uint64_t old_dl = heap_[i].deadline_ms;
-            heap_[i].deadline_ms = deadline_abs_ms;
+    const size_t idx = *back_idx;
+    if (idx != kInvalidTimerHeapIndex) {
+        assert(idx < size_ && heap_[idx].target == target &&
+               heap_[idx].kind == kind && heap_[idx].back_idx == back_idx);
+        if (idx < size_ && heap_[idx].target == target &&
+            heap_[idx].kind == kind && heap_[idx].back_idx == back_idx) {
+            const uint64_t old_dl = heap_[idx].deadline_ms;
+            heap_[idx].deadline_ms = deadline_abs_ms;
             if (deadline_abs_ms < old_dl) {
-                sift_up_locked(i);
-                wake_cv_.notify_one();
+                sift_up_locked(idx);
+                if (*back_idx == 0u) {
+                    wake_cv_.notify_one();
+                }
             } else if (deadline_abs_ms > old_dl) {
-                sift_down_locked(i);
+                sift_down_locked(idx);
             }
             return;
         }
@@ -245,39 +289,50 @@ void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
     e.deadline_ms = deadline_abs_ms;
     e.timer_id = id;
     e.target = target;
+    e.back_idx = back_idx;
     e.kind = kind;
-    heap_[size_] = e;
+    place_entry_locked(size_, e);
     ++size_;
     sift_up_locked(size_ - 1u);
-    wake_cv_.notify_one();
+    if (*back_idx == 0u) {
+        wake_cv_.notify_one();
+    }
 }
 
-void TimerHeap::disarm_target(void* target, TimerTargetKind kind) noexcept {
-    if (target == nullptr) {
+void TimerHeap::disarm_target(void* target, TimerTargetKind kind, size_t* back_idx) noexcept {
+    if (target == nullptr || back_idx == nullptr) {
         return;
     }
     LockGuard lk(mu_);
-    for (size_t i = 0; i < size_; ++i) {
-        if (heap_[i].target == target && heap_[i].kind == kind) {
-            remove_at_locked(i);
+    const size_t idx = *back_idx;
+    if (idx != kInvalidTimerHeapIndex && idx < size_ &&
+        heap_[idx].target == target && heap_[idx].kind == kind &&
+        heap_[idx].back_idx == back_idx) {
+        remove_at_locked(idx);
+        if (idx == 0u) {
             wake_cv_.notify_one();
-            break;
         }
     }
 }
 
-void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind) noexcept {
-    if (target == nullptr) {
+void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind,
+                                   size_t* back_idx) noexcept {
+    if (target == nullptr || back_idx == nullptr) {
         return;
     }
     LockGuard lk(mu_);
-    for (size_t i = 0; i < size_; ++i) {
-        if (heap_[i].target == target && heap_[i].kind == kind) {
-            remove_at_locked(i);
-            wake_cv_.notify_one();
-            break;
+    auto try_remove_locked = [&]() noexcept {
+        const size_t idx = *back_idx;
+        if (idx != kInvalidTimerHeapIndex && idx < size_ &&
+            heap_[idx].target == target && heap_[idx].kind == kind &&
+            heap_[idx].back_idx == back_idx) {
+            remove_at_locked(idx);
+            if (idx == 0u) {
+                wake_cv_.notify_one();
+            }
         }
-    }
+    };
+    try_remove_locked();
     const bool on_timer_thread =
         has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
@@ -290,7 +345,12 @@ void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind) noexcept 
 #endif
             cancel_cv_.wait(mu_);
         }
+        /* Re-check under mu_ after waiting for in-flight firing to exit: if the
+         * exiting callback re-armed a new heap entry before seeing closing_, remove
+         * it now so return guarantees 0 firing, 0 heap entries, and invalid back_idx. */
+        try_remove_locked();
     }
+    assert(*back_idx == kInvalidTimerHeapIndex);
 }
 
 bool TimerHeap::is_timer_thread() const noexcept {
@@ -304,8 +364,7 @@ bool TimerHeap::in_any_timer_thread() noexcept {
 void TimerHeap::begin_closing() noexcept {
     LockGuard lk(mu_);
     closing_ = true;
-    size_ = 0u;
-    group_entries_ = 0u;
+    clear_all_locked();
     wake_cv_.notify_all();
 }
 
@@ -314,13 +373,11 @@ bool TimerHeap::shutdown() noexcept {
         LockGuard lk(mu_);
         if (!started_) {
             stop_ = true;
-            size_ = 0u;
-            group_entries_ = 0u;
+            clear_all_locked();
             return true;
         }
         stop_ = true;
-        size_ = 0u;
-        group_entries_ = 0u;
+        clear_all_locked();
         wake_cv_.notify_all();
     }
     return thread_.join();

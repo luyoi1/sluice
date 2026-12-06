@@ -3,6 +3,7 @@
 
 #include "core/op_state.h"
 #include "core/platform_thread.h"
+#include "core/timer_heap.h"
 
 #include <sluice/sluice_c.h>
 
@@ -83,6 +84,8 @@ private:
     const uint64_t         soft_deadline_ms_;
     const uint64_t         deadline_abs_ms_;
     uint64_t               timer_id_ = 0;
+    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
+    size_t                 timer_heap_idx_ = kInvalidTimerHeapIndex;
 
     mutable Mutex mu_;
     CondVar       drained_cv_;

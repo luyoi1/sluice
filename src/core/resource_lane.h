@@ -5,6 +5,7 @@
 #include "core/latency_hist.h"
 #include "core/op_state.h"
 #include "core/platform_thread.h"
+#include "core/timer_heap.h"
 
 #include <sluice/sluice_c.h>
 
@@ -134,6 +135,9 @@ private:
 
     PriorityOpQueue fast_q_;
     PriorityOpQueue slow_q_;
+    DeadlineRbTree  dl_tree_;
+    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
+    size_t          timer_heap_idx_ = kInvalidTimerHeapIndex;
     GroupCancelSnapshotTable cancel_table_;
 
     std::atomic<uint32_t> pending_ops_{0};

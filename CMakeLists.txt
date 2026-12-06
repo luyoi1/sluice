@@ -473,6 +473,26 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v03_l0_features COMMAND test_v03_l0_features)
     set_tests_properties(test_v03_l0_features PROPERTIES TIMEOUT 90)
 
+    # P1 0-ABI DeadlineRbTree, OpState union & TimerHeap reverse-index test suite
+    add_executable(test_p1_deadline_rbtree
+        tests/test_p1_deadline_rbtree.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_p1_deadline_rbtree PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_p1_deadline_rbtree PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_p1_deadline_rbtree PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_p1_deadline_rbtree PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_p1_deadline_rbtree PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_p1_deadline_rbtree COMMAND test_p1_deadline_rbtree)
+    set_tests_properties(test_p1_deadline_rbtree PROPERTIES TIMEOUT 90)
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc

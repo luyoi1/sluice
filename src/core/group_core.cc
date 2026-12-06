@@ -61,7 +61,8 @@ slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
     }
 
     if (soft_deadline_ms > 0u) {
-        slc_err_t trc = engine->timer_heap().schedule(grp->deadline_abs_ms_, grp, &grp->timer_id_);
+        slc_err_t trc = engine->timer_heap().schedule(
+            grp->deadline_abs_ms_, grp, &grp->timer_id_, &grp->timer_heap_idx_);
         if (trc != SLC_OK) {
             engine->unregister_group(grp);
             engine->release_child_handle();
@@ -69,7 +70,7 @@ slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
             return trc;
         }
         if (engine->is_closing()) {
-            engine->timer_heap().cancel(grp->timer_id_);
+            engine->timer_heap().cancel(grp->timer_id_, &grp->timer_heap_idx_);
             engine->unregister_group(grp);
             engine->release_child_handle();
             delete grp;
@@ -684,7 +685,7 @@ slc_err_t GroupCore::destroy() noexcept {
     }
 
     if (timer_id_ != 0u) {
-        engine_->timer_heap().cancel(timer_id_);
+        engine_->timer_heap().cancel(timer_id_, &timer_heap_idx_);
         timer_id_ = 0u;
     }
 

@@ -44,6 +44,34 @@ struct OpState {
     static constexpr uint8_t kFlagHasCq        = 1u << 1;
     static constexpr uint8_t kFlagTrackLatency = 1u << 2;
     static constexpr uint8_t kFlagSyncWaiter   = 1u << 3;
+    static constexpr uint8_t kFlagDlRbRed      = 1u << 5;
+
+    struct GateFields {
+        int64_t                eff_bytes;
+        slc_lease_token_t      lease_token;
+        slc_gate_complete_fn_t gate_cb;
+    };
+
+    struct LaneFields {
+        uint32_t           permit_id;
+        int32_t            lane_leaf_rc;
+        void*              permit_ctx;
+        slc_lane_leaf_fn_t lane_leaf_fn;
+        void*              lane_leaf_ctx;
+        slc_lane_done_fn_t lane_done_cb;
+        uint64_t           lane_prio_key;
+        uint64_t           lane_enq_seq;
+        OpState*           lane_rb_parent;
+        OpState*           lane_rb_left;
+        OpState*           lane_rb_right;
+    };
+
+    /* Standard-layout union of mutually exclusive ByteGate / ResourceLane fields.
+     * LaneFields is listed first (80B >= 24B) so value-initialization zeroes the full union. */
+    union KindPayload {
+        LaneFields lane;
+        GateFields gate;
+    };
 
     /* Placed at offset 0 for strict C++17 standard-layout pointer-interconvertibility with CqLink* */
     CqLink   cq_link{};
@@ -68,28 +96,17 @@ struct OpState {
     uint8_t               lane_rb_color = 0; /* 0 = Black, 1 = Red */
     uint8_t               op_flags = 0;
 
-    /* ByteGate fields */
-    int64_t                eff_bytes = 0;
-    slc_lease_token_t      lease_token = 0;
-    slc_gate_complete_fn_t gate_cb = nullptr;
-
-    /* ResourceLane fields */
-    uint32_t           permit_id = 0;
-    int32_t            lane_leaf_rc = SLC_OK;
-    void*              permit_ctx = nullptr;
-    slc_lane_leaf_fn_t lane_leaf_fn = nullptr;
-    void*              lane_leaf_ctx = nullptr;
-    slc_lane_done_fn_t lane_done_cb = nullptr;
+    KindPayload payload{};
 
     /* Shared completion callback context */
     void* cb_ctx = nullptr;
 
-    /* ResourceLane priority-queue intrusive RB-Tree fields */
-    uint64_t lane_prio_key = 0;
-    uint64_t lane_enq_seq = 0;
-    OpState* lane_rb_parent = nullptr;
-    OpState* lane_rb_left = nullptr;
-    OpState* lane_rb_right = nullptr;
+    /* Independent DeadlineRbTree intrusive links (color bit: kFlagDlRbRed in op_flags).
+     * Strictly disjoint from payload.lane.lane_rb_* so ResourceLane ops can reside in
+     * PriorityOpQueue::fifo_, PriorityOpQueue::prio_, and dl_tree_ simultaneously. */
+    OpState* dl_rb_parent = nullptr;
+    OpState* dl_rb_left = nullptr;
+    OpState* dl_rb_right = nullptr;
 
     /* SLUICE_1.3 cold fields (latency, deadline, CQ) */
     uint64_t             enqueue_ts_ns = 0;
@@ -105,8 +122,11 @@ static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),
               "OpState alignment must not exceed slc_op_storage_t alignment");
-static_assert(offsetof(OpState, op_flags) < offsetof(OpState, eff_bytes),
-              "OpState::op_flags must reside in the hot header before eff_bytes");
+static_assert(offsetof(OpState, op_flags) < offsetof(OpState, payload),
+              "OpState::op_flags must reside in the hot header before payload");
+static_assert(offsetof(OpState, dl_rb_parent) >=
+                  offsetof(OpState, payload) + sizeof(OpState::KindPayload),
+              "OpState::dl_rb_* must be strictly disjoint from payload.lane.lane_rb_*");
 static_assert(std::is_standard_layout<OpState>::value,
               "OpState must be standard-layout");
 static_assert(std::is_trivially_destructible<OpState>::value,
@@ -171,201 +191,282 @@ struct IntrusiveOpQueue {
 };
 
 /*
- * Zero-allocation intrusive Red-Black Tree ordered strictly by (lane_prio_key, lane_enq_seq).
+ * Link-Traits for ResourceLane priority RB-Tree ordered strictly by (lane_prio_key, lane_enq_seq).
+ * Uses payload.lane.lane_rb_{parent,left,right} and lane_rb_color.
+ */
+struct LanePrioRbTraits {
+    static OpState*& parent(OpState* n) noexcept { return n->payload.lane.lane_rb_parent; }
+    static OpState*  parent(const OpState* n) noexcept { return n->payload.lane.lane_rb_parent; }
+    static OpState*& left(OpState* n) noexcept { return n->payload.lane.lane_rb_left; }
+    static OpState*  left(const OpState* n) noexcept { return n->payload.lane.lane_rb_left; }
+    static OpState*& right(OpState* n) noexcept { return n->payload.lane.lane_rb_right; }
+    static OpState*  right(const OpState* n) noexcept { return n->payload.lane.lane_rb_right; }
+
+    static bool is_red(const OpState* n) noexcept {
+        return n != nullptr && n->lane_rb_color != 0u;
+    }
+    static void set_red(OpState* n, bool red) noexcept {
+        n->lane_rb_color = red ? 1u : 0u;
+    }
+
+    static bool less(const OpState* a, const OpState* b) noexcept {
+        if (a->payload.lane.lane_prio_key != b->payload.lane.lane_prio_key) {
+            return a->payload.lane.lane_prio_key < b->payload.lane.lane_prio_key;
+        }
+        return a->payload.lane.lane_enq_seq < b->payload.lane.lane_enq_seq;
+    }
+};
+
+/*
+ * Link-Traits for ACTIVE deadline RB-Tree ordered strictly by (deadline_abs_ms, op_ptr).
+ * Uses dl_rb_{parent,left,right} and kFlagDlRbRed in op_flags (strictly disjoint from LanePrioRbTraits).
+ */
+struct DeadlineRbTraits {
+    static OpState*& parent(OpState* n) noexcept { return n->dl_rb_parent; }
+    static OpState*  parent(const OpState* n) noexcept { return n->dl_rb_parent; }
+    static OpState*& left(OpState* n) noexcept { return n->dl_rb_left; }
+    static OpState*  left(const OpState* n) noexcept { return n->dl_rb_left; }
+    static OpState*& right(OpState* n) noexcept { return n->dl_rb_right; }
+    static OpState*  right(const OpState* n) noexcept { return n->dl_rb_right; }
+
+    static bool is_red(const OpState* n) noexcept {
+        return n != nullptr && (n->op_flags & OpState::kFlagDlRbRed) != 0u;
+    }
+    static void set_red(OpState* n, bool red) noexcept {
+        if (red) {
+            n->op_flags |= OpState::kFlagDlRbRed;
+        } else {
+            n->op_flags &= static_cast<uint8_t>(~OpState::kFlagDlRbRed);
+        }
+    }
+
+    static bool less(const OpState* a, const OpState* b) noexcept {
+        if (a->deadline_abs_ms != b->deadline_abs_ms) {
+            return a->deadline_abs_ms < b->deadline_abs_ms;
+        }
+        return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
+    }
+};
+
+/*
+ * Zero-allocation intrusive Red-Black Tree parameterized by Link-Traits.
  * Maintains an O(1) cached min_ pointer. Two-child deletion strictly splices the successor node
  * (never swapping/copying OpState payloads so slc_op_t and GroupCore::pending_ops_ stay stable).
+ * Null nodes and null siblings are explicitly guarded as black sentinels in erase_fixup().
  */
-struct IntrusiveOpRbTree {
-    static constexpr uint8_t kBlack = 0u;
-    static constexpr uint8_t kRed   = 1u;
-
+template <typename Traits>
+struct IntrusiveRbTree {
     OpState* root_ = nullptr;
     OpState* min_  = nullptr;
     size_t   count_ = 0u;
 
     static bool is_red(const OpState* n) noexcept {
-        return n != nullptr && n->lane_rb_color == kRed;
+        return Traits::is_red(n);
     }
 
     static bool less(const OpState* a, const OpState* b) noexcept {
-        if (a->lane_prio_key != b->lane_prio_key) {
-            return a->lane_prio_key < b->lane_prio_key;
-        }
-        return a->lane_enq_seq < b->lane_enq_seq;
+        return Traits::less(a, b);
     }
 
     static OpState* tree_minimum(OpState* x) noexcept {
-        while (x->lane_rb_left != nullptr) {
-            x = x->lane_rb_left;
+        while (Traits::left(x) != nullptr) {
+            x = Traits::left(x);
         }
         return x;
     }
 
     static OpState* tree_successor(OpState* x) noexcept {
-        if (x->lane_rb_right != nullptr) {
-            return tree_minimum(x->lane_rb_right);
+        if (Traits::right(x) != nullptr) {
+            return tree_minimum(Traits::right(x));
         }
-        OpState* y = x->lane_rb_parent;
-        while (y != nullptr && x == y->lane_rb_right) {
+        OpState* y = Traits::parent(x);
+        while (y != nullptr && x == Traits::right(y)) {
             x = y;
-            y = y->lane_rb_parent;
+            y = Traits::parent(y);
         }
         return y;
     }
 
     void left_rotate(OpState* x) noexcept {
-        OpState* y = x->lane_rb_right;
-        x->lane_rb_right = y->lane_rb_left;
-        if (y->lane_rb_left != nullptr) {
-            y->lane_rb_left->lane_rb_parent = x;
+        OpState* y = Traits::right(x);
+        assert(y != nullptr);
+        Traits::right(x) = Traits::left(y);
+        if (Traits::left(y) != nullptr) {
+            Traits::parent(Traits::left(y)) = x;
         }
-        y->lane_rb_parent = x->lane_rb_parent;
-        if (x->lane_rb_parent == nullptr) {
+        Traits::parent(y) = Traits::parent(x);
+        if (Traits::parent(x) == nullptr) {
             root_ = y;
-        } else if (x == x->lane_rb_parent->lane_rb_left) {
-            x->lane_rb_parent->lane_rb_left = y;
+        } else if (x == Traits::left(Traits::parent(x))) {
+            Traits::left(Traits::parent(x)) = y;
         } else {
-            x->lane_rb_parent->lane_rb_right = y;
+            Traits::right(Traits::parent(x)) = y;
         }
-        y->lane_rb_left = x;
-        x->lane_rb_parent = y;
+        Traits::left(y) = x;
+        Traits::parent(x) = y;
     }
 
     void right_rotate(OpState* x) noexcept {
-        OpState* y = x->lane_rb_left;
-        x->lane_rb_left = y->lane_rb_right;
-        if (y->lane_rb_right != nullptr) {
-            y->lane_rb_right->lane_rb_parent = x;
+        OpState* y = Traits::left(x);
+        assert(y != nullptr);
+        Traits::left(x) = Traits::right(y);
+        if (Traits::right(y) != nullptr) {
+            Traits::parent(Traits::right(y)) = x;
         }
-        y->lane_rb_parent = x->lane_rb_parent;
-        if (x->lane_rb_parent == nullptr) {
+        Traits::parent(y) = Traits::parent(x);
+        if (Traits::parent(x) == nullptr) {
             root_ = y;
-        } else if (x == x->lane_rb_parent->lane_rb_right) {
-            x->lane_rb_parent->lane_rb_right = y;
+        } else if (x == Traits::right(Traits::parent(x))) {
+            Traits::right(Traits::parent(x)) = y;
         } else {
-            x->lane_rb_parent->lane_rb_left = y;
+            Traits::left(Traits::parent(x)) = y;
         }
-        y->lane_rb_right = x;
-        x->lane_rb_parent = y;
+        Traits::right(y) = x;
+        Traits::parent(x) = y;
     }
 
     void transplant(OpState* u, OpState* v) noexcept {
-        if (u->lane_rb_parent == nullptr) {
+        if (Traits::parent(u) == nullptr) {
             root_ = v;
-        } else if (u == u->lane_rb_parent->lane_rb_left) {
-            u->lane_rb_parent->lane_rb_left = v;
+        } else if (u == Traits::left(Traits::parent(u))) {
+            Traits::left(Traits::parent(u)) = v;
         } else {
-            u->lane_rb_parent->lane_rb_right = v;
+            Traits::right(Traits::parent(u)) = v;
         }
         if (v != nullptr) {
-            v->lane_rb_parent = u->lane_rb_parent;
+            Traits::parent(v) = Traits::parent(u);
         }
     }
 
     void insert_fixup(OpState* z) noexcept {
-        while (z->lane_rb_parent != nullptr && is_red(z->lane_rb_parent)) {
-            OpState* parent = z->lane_rb_parent;
-            OpState* grand = parent->lane_rb_parent;
-            if (parent == grand->lane_rb_left) {
-                OpState* uncle = grand->lane_rb_right;
+        while (Traits::parent(z) != nullptr && is_red(Traits::parent(z))) {
+            OpState* parent = Traits::parent(z);
+            OpState* grand = Traits::parent(parent);
+            if (grand == nullptr) {
+                break;
+            }
+            if (parent == Traits::left(grand)) {
+                OpState* uncle = Traits::right(grand);
                 if (is_red(uncle)) {
-                    parent->lane_rb_color = kBlack;
-                    uncle->lane_rb_color = kBlack;
-                    grand->lane_rb_color = kRed;
+                    Traits::set_red(parent, false);
+                    Traits::set_red(uncle, false);
+                    Traits::set_red(grand, true);
                     z = grand;
                 } else {
-                    if (z == parent->lane_rb_right) {
+                    if (z == Traits::right(parent)) {
                         z = parent;
                         left_rotate(z);
-                        parent = z->lane_rb_parent;
-                        grand = parent->lane_rb_parent;
+                        parent = Traits::parent(z);
+                        grand = Traits::parent(parent);
                     }
-                    parent->lane_rb_color = kBlack;
-                    grand->lane_rb_color = kRed;
+                    Traits::set_red(parent, false);
+                    Traits::set_red(grand, true);
                     right_rotate(grand);
                 }
             } else {
-                OpState* uncle = grand->lane_rb_left;
+                OpState* uncle = Traits::left(grand);
                 if (is_red(uncle)) {
-                    parent->lane_rb_color = kBlack;
-                    uncle->lane_rb_color = kBlack;
-                    grand->lane_rb_color = kRed;
+                    Traits::set_red(parent, false);
+                    Traits::set_red(uncle, false);
+                    Traits::set_red(grand, true);
                     z = grand;
                 } else {
-                    if (z == parent->lane_rb_left) {
+                    if (z == Traits::left(parent)) {
                         z = parent;
                         right_rotate(z);
-                        parent = z->lane_rb_parent;
-                        grand = parent->lane_rb_parent;
+                        parent = Traits::parent(z);
+                        grand = Traits::parent(parent);
                     }
-                    parent->lane_rb_color = kBlack;
-                    grand->lane_rb_color = kRed;
+                    Traits::set_red(parent, false);
+                    Traits::set_red(grand, true);
                     left_rotate(grand);
                 }
             }
         }
         if (root_ != nullptr) {
-            root_->lane_rb_color = kBlack;
+            Traits::set_red(root_, false);
         }
     }
 
     void erase_fixup(OpState* x, OpState* x_parent) noexcept {
-        while (x != root_ && !is_red(x)) {
-            if (x == x_parent->lane_rb_left) {
-                OpState* w = x_parent->lane_rb_right;
+        while (x != root_ && x_parent != nullptr && !is_red(x)) {
+            if (x == Traits::left(x_parent)) {
+                OpState* w = Traits::right(x_parent);
                 if (is_red(w)) {
-                    w->lane_rb_color = kBlack;
-                    x_parent->lane_rb_color = kRed;
+                    Traits::set_red(w, false);
+                    Traits::set_red(x_parent, true);
                     left_rotate(x_parent);
-                    w = x_parent->lane_rb_right;
+                    w = Traits::right(x_parent);
                 }
-                if (!is_red(w->lane_rb_left) && !is_red(w->lane_rb_right)) {
-                    w->lane_rb_color = kRed;
+                if (w == nullptr) {
+                    /* Treat null sibling as black sentinel and propagate up. */
                     x = x_parent;
-                    x_parent = x->lane_rb_parent;
+                    x_parent = Traits::parent(x);
+                    continue;
+                }
+                if (!is_red(Traits::left(w)) && !is_red(Traits::right(w))) {
+                    Traits::set_red(w, true);
+                    x = x_parent;
+                    x_parent = Traits::parent(x);
                 } else {
-                    if (!is_red(w->lane_rb_right)) {
-                        if (w->lane_rb_left != nullptr) {
-                            w->lane_rb_left->lane_rb_color = kBlack;
+                    if (!is_red(Traits::right(w))) {
+                        if (Traits::left(w) != nullptr) {
+                            Traits::set_red(Traits::left(w), false);
                         }
-                        w->lane_rb_color = kRed;
+                        Traits::set_red(w, true);
                         right_rotate(w);
-                        w = x_parent->lane_rb_right;
+                        w = Traits::right(x_parent);
+                        if (w == nullptr) {
+                            x = x_parent;
+                            x_parent = Traits::parent(x);
+                            continue;
+                        }
                     }
-                    w->lane_rb_color = x_parent->lane_rb_color;
-                    x_parent->lane_rb_color = kBlack;
-                    if (w->lane_rb_right != nullptr) {
-                        w->lane_rb_right->lane_rb_color = kBlack;
+                    Traits::set_red(w, is_red(x_parent));
+                    Traits::set_red(x_parent, false);
+                    if (Traits::right(w) != nullptr) {
+                        Traits::set_red(Traits::right(w), false);
                     }
                     left_rotate(x_parent);
                     x = root_;
                     break;
                 }
             } else {
-                OpState* w = x_parent->lane_rb_left;
+                OpState* w = Traits::left(x_parent);
                 if (is_red(w)) {
-                    w->lane_rb_color = kBlack;
-                    x_parent->lane_rb_color = kRed;
+                    Traits::set_red(w, false);
+                    Traits::set_red(x_parent, true);
                     right_rotate(x_parent);
-                    w = x_parent->lane_rb_left;
+                    w = Traits::left(x_parent);
                 }
-                if (!is_red(w->lane_rb_right) && !is_red(w->lane_rb_left)) {
-                    w->lane_rb_color = kRed;
+                if (w == nullptr) {
+                    /* Treat null sibling as black sentinel and propagate up. */
                     x = x_parent;
-                    x_parent = x->lane_rb_parent;
+                    x_parent = Traits::parent(x);
+                    continue;
+                }
+                if (!is_red(Traits::right(w)) && !is_red(Traits::left(w))) {
+                    Traits::set_red(w, true);
+                    x = x_parent;
+                    x_parent = Traits::parent(x);
                 } else {
-                    if (!is_red(w->lane_rb_left)) {
-                        if (w->lane_rb_right != nullptr) {
-                            w->lane_rb_right->lane_rb_color = kBlack;
+                    if (!is_red(Traits::left(w))) {
+                        if (Traits::right(w) != nullptr) {
+                            Traits::set_red(Traits::right(w), false);
                         }
-                        w->lane_rb_color = kRed;
+                        Traits::set_red(w, true);
                         left_rotate(w);
-                        w = x_parent->lane_rb_left;
+                        w = Traits::left(x_parent);
+                        if (w == nullptr) {
+                            x = x_parent;
+                            x_parent = Traits::parent(x);
+                            continue;
+                        }
                     }
-                    w->lane_rb_color = x_parent->lane_rb_color;
-                    x_parent->lane_rb_color = kBlack;
-                    if (w->lane_rb_left != nullptr) {
-                        w->lane_rb_left->lane_rb_color = kBlack;
+                    Traits::set_red(w, is_red(x_parent));
+                    Traits::set_red(x_parent, false);
+                    if (Traits::left(w) != nullptr) {
+                        Traits::set_red(Traits::left(w), false);
                     }
                     right_rotate(x_parent);
                     x = root_;
@@ -374,37 +475,38 @@ struct IntrusiveOpRbTree {
             }
         }
         if (x != nullptr) {
-            x->lane_rb_color = kBlack;
+            Traits::set_red(x, false);
         }
     }
 
     void insert(OpState* z) noexcept {
         assert(z != nullptr);
-        assert(z->lane_rb_parent == nullptr && z->lane_rb_left == nullptr && z->lane_rb_right == nullptr);
+        assert(Traits::parent(z) == nullptr && Traits::left(z) == nullptr &&
+               Traits::right(z) == nullptr);
         OpState* y = nullptr;
         OpState* x = root_;
         while (x != nullptr) {
             y = x;
             if (less(z, x)) {
-                x = x->lane_rb_left;
+                x = Traits::left(x);
             } else {
-                x = x->lane_rb_right;
+                x = Traits::right(x);
             }
         }
-        z->lane_rb_parent = y;
-        z->lane_rb_left = nullptr;
-        z->lane_rb_right = nullptr;
-        z->lane_rb_color = kRed;
+        Traits::parent(z) = y;
+        Traits::left(z) = nullptr;
+        Traits::right(z) = nullptr;
+        Traits::set_red(z, true);
         if (y == nullptr) {
             root_ = z;
             min_ = z;
         } else if (less(z, y)) {
-            y->lane_rb_left = z;
+            Traits::left(y) = z;
             if (min_ == nullptr || less(z, min_)) {
                 min_ = z;
             }
         } else {
-            y->lane_rb_right = z;
+            Traits::right(y) = z;
         }
         ++count_;
         insert_fixup(z);
@@ -417,48 +519,48 @@ struct IntrusiveOpRbTree {
         }
 
         OpState* y = z;
-        uint8_t y_orig_color = y->lane_rb_color;
+        bool y_orig_red = is_red(y);
         OpState* x = nullptr;
         OpState* x_parent = nullptr;
 
-        if (z->lane_rb_left == nullptr) {
-            x = z->lane_rb_right;
-            x_parent = z->lane_rb_parent;
-            transplant(z, z->lane_rb_right);
-        } else if (z->lane_rb_right == nullptr) {
-            x = z->lane_rb_left;
-            x_parent = z->lane_rb_parent;
-            transplant(z, z->lane_rb_left);
+        if (Traits::left(z) == nullptr) {
+            x = Traits::right(z);
+            x_parent = Traits::parent(z);
+            transplant(z, Traits::right(z));
+        } else if (Traits::right(z) == nullptr) {
+            x = Traits::left(z);
+            x_parent = Traits::parent(z);
+            transplant(z, Traits::left(z));
         } else {
-            y = tree_minimum(z->lane_rb_right);
-            y_orig_color = y->lane_rb_color;
-            x = y->lane_rb_right;
-            if (y->lane_rb_parent == z) {
+            y = tree_minimum(Traits::right(z));
+            y_orig_red = is_red(y);
+            x = Traits::right(y);
+            if (Traits::parent(y) == z) {
                 x_parent = y;
                 if (x != nullptr) {
-                    x->lane_rb_parent = y;
+                    Traits::parent(x) = y;
                 }
             } else {
-                x_parent = y->lane_rb_parent;
-                transplant(y, y->lane_rb_right);
-                y->lane_rb_right = z->lane_rb_right;
-                y->lane_rb_right->lane_rb_parent = y;
+                x_parent = Traits::parent(y);
+                transplant(y, Traits::right(y));
+                Traits::right(y) = Traits::right(z);
+                Traits::parent(Traits::right(y)) = y;
             }
             transplant(z, y);
-            y->lane_rb_left = z->lane_rb_left;
-            y->lane_rb_left->lane_rb_parent = y;
-            y->lane_rb_color = z->lane_rb_color;
+            Traits::left(y) = Traits::left(z);
+            Traits::parent(Traits::left(y)) = y;
+            Traits::set_red(y, is_red(z));
         }
 
-        z->lane_rb_parent = nullptr;
-        z->lane_rb_left = nullptr;
-        z->lane_rb_right = nullptr;
-        z->lane_rb_color = kBlack;
+        Traits::parent(z) = nullptr;
+        Traits::left(z) = nullptr;
+        Traits::right(z) = nullptr;
+        Traits::set_red(z, false);
         if (count_ > 0u) {
             --count_;
         }
 
-        if (y_orig_color == kBlack && root_ != nullptr) {
+        if (!y_orig_red && root_ != nullptr) {
             erase_fixup(x, x_parent);
         }
     }
@@ -467,6 +569,9 @@ struct IntrusiveOpRbTree {
     bool empty() const noexcept { return root_ == nullptr; }
     size_t count() const noexcept { return count_; }
 };
+
+using IntrusiveOpRbTree = IntrusiveRbTree<LanePrioRbTraits>;
+using DeadlineRbTree    = IntrusiveRbTree<DeadlineRbTraits>;
 
 /*
  * Dual-view intrusive priority queue for ResourceLane (FIFO arrival view + RB-Tree priority view).
@@ -481,8 +586,8 @@ struct PriorityOpQueue {
     uint32_t          intra_skip_count_ = 0u;
 
     void push(OpState* op, uint64_t priority_key, uint64_t enq_seq) noexcept {
-        op->lane_prio_key = priority_key;
-        op->lane_enq_seq = enq_seq;
+        op->payload.lane.lane_prio_key = priority_key;
+        op->payload.lane.lane_enq_seq = enq_seq;
         fifo_.push_back(op);
         prio_.insert(op);
     }

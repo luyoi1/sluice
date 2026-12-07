@@ -185,7 +185,8 @@ extern "C" void free(void* ptr) noexcept {
 extern "C" int posix_memalign(void** memptr, std::size_t alignment, std::size_t sz) noexcept {
     g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
     g_posix_memalign_calls.fetch_add(1, std::memory_order_relaxed);
-    if (memptr == nullptr || alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0u) {
+    void** volatile mp_chk = memptr;
+    if (mp_chk == nullptr || alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0u) {
         return EINVAL;
     }
     if (!ensure_real_allocators()) {
@@ -252,7 +253,6 @@ extern "C" void* memalign(std::size_t alignment, std::size_t sz) noexcept {
         }
     }
     return nullptr;
-}
 }
 
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {

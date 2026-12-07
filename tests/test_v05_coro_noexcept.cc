@@ -1114,6 +1114,87 @@ static void test_r1_blocks_and_majors(Engine& eng, ByteGate& gate, CoroCqDispatc
 
 } // namespace
 
+// v0.5.1 R1 B2 & B3 regression types: immovable awaitables (member & ADL operator co_await)
+// + immovable direct awaiter with poisoned operator& and explicit operator bool() await_ready().
+struct ExplicitBoolFlag {
+    bool v;
+    explicit operator bool() const noexcept { return v; }
+};
+
+struct PoisonedAddrExplicitBoolAwaiter {
+    int val = 0;
+    PoisonedAddrExplicitBoolAwaiter(int v) noexcept : val(v) {}
+    PoisonedAddrExplicitBoolAwaiter(const PoisonedAddrExplicitBoolAwaiter&) = delete;
+    PoisonedAddrExplicitBoolAwaiter(PoisonedAddrExplicitBoolAwaiter&&) = delete;
+    void operator&() const = delete;
+    ExplicitBoolFlag await_ready() const noexcept { return ExplicitBoolFlag{true}; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return val; }
+};
+
+struct MemberCoAwaitImmovable {
+    int val = 0;
+    explicit MemberCoAwaitImmovable(int v) noexcept : val(v) {}
+    MemberCoAwaitImmovable(const MemberCoAwaitImmovable&) = delete;
+    MemberCoAwaitImmovable(MemberCoAwaitImmovable&&) = delete;
+    struct Awaiter {
+        int val;
+        bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        int await_resume() const noexcept { return val; }
+    };
+    Awaiter operator co_await() & noexcept { return Awaiter{val + 10}; }
+};
+
+namespace adl_coawait_ns {
+struct AdlCoAwaitImmovable {
+    int val = 0;
+    explicit AdlCoAwaitImmovable(int v) noexcept : val(v) {}
+    AdlCoAwaitImmovable(const AdlCoAwaitImmovable&) = delete;
+    AdlCoAwaitImmovable(AdlCoAwaitImmovable&&) = delete;
+};
+struct AdlAwaiter {
+    int val;
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return val; }
+};
+inline AdlAwaiter operator co_await(AdlCoAwaitImmovable& x) noexcept {
+    return AdlAwaiter{x.val + 20};
+}
+} // namespace adl_coawait_ns
+
+// R2 P1-F4: immovable awaiter whose await_suspend only accepts rvalue coroutine_handle&& and returns false.
+struct RvalueHandleFalseAwaiter {
+    int val = 0;
+    explicit RvalueHandleFalseAwaiter(int v) noexcept : val(v) {}
+    RvalueHandleFalseAwaiter(const RvalueHandleFalseAwaiter&) = delete;
+    RvalueHandleFalseAwaiter(RvalueHandleFalseAwaiter&&) = delete;
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<>&&) const noexcept { return false; }
+    int await_resume() const noexcept { return val; }
+};
+
+coro::Task<int> test_v051_immovable_awaitables(std::allocator_arg_t, TestPool&) {
+    MemberCoAwaitImmovable mem_aw{100};
+    adl_coawait_ns::AdlCoAwaitImmovable adl_aw{200};
+    int a = co_await mem_aw;
+    int b = co_await adl_aw;
+    int c = co_await PoisonedAddrExplicitBoolAwaiter{300};
+    int d = co_await RvalueHandleFalseAwaiter{400};
+    co_return a + b + c + d;
+}
+
+coro::Task<void> test_v051_immovable_awaitables_void(std::allocator_arg_t, TestPool&, int* out) {
+    MemberCoAwaitImmovable mem_aw{1};
+    adl_coawait_ns::AdlCoAwaitImmovable adl_aw{2};
+    int a = co_await mem_aw;
+    int b = co_await adl_aw;
+    int c = co_await PoisonedAddrExplicitBoolAwaiter{3};
+    *out = a + b + c;
+    co_return;
+}
+
 int main() {
     test_compile_time_contracts();
 
@@ -1195,7 +1276,11 @@ int main() {
 
     // 7. Symmetric Transfer stack depth
     {
-#if defined(__OPTIMIZE__)
+#if defined(__SANITIZE_ADDRESS__) && defined(__GNUC__) && !defined(__clang__)
+        // GCC Bug 100897: ASan instrumentation disables sibling-call tail recursion
+        // on C++20 coroutine symmetric transfer and adds stack redzones per frame.
+        constexpr int kSteps = 1000;
+#elif defined(__OPTIMIZE__)
         constexpr int kSteps = 100000;
 #else
         constexpr int kSteps = 4000;
@@ -1226,6 +1311,15 @@ int main() {
                   test_fail_fast_primary_isolation(std::allocator_arg, pool, eng, gate, disp),
                   disp)
                   .has_value());
+    }
+
+    // 10b. v0.5.1 R1 B2 & B3 + R2 P1-F4: immovable member/ADL operator co_await + poisoned & + explicit bool + rvalue await_suspend
+    {
+        int r = coro::sync_wait(test_v051_immovable_awaitables(std::allocator_arg, pool));
+        CHECK(r == (110 + 220 + 300 + 400));
+        int void_sum = 0;
+        coro::sync_wait(test_v051_immovable_awaitables_void(std::allocator_arg, pool, &void_sum));
+        CHECK(void_sum == (11 + 22 + 3));
     }
 
     // 11. Prelaunch abort, A1, A7, A8, F2 + I-03

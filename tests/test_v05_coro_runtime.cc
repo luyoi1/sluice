@@ -559,7 +559,7 @@ int main(int argc, char** argv) {
             CHECK(pm1 > pm0);
 
             const uint64_t aa0 = sluice_test_aligned_alloc_calls();
-            void* p_aa = std::aligned_alloc(64u, 128u);
+            void* volatile p_aa = std::aligned_alloc(64u, 128u);
             CHECK(p_aa != nullptr);
             const uint64_t aa1 = sluice_test_aligned_alloc_calls();
             std::free(p_aa);

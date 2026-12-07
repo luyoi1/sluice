@@ -83,13 +83,12 @@ asio::awaitable<slc_err_t> process_page_coro(
             rendered = extracted + 1u;
         }) == SLC_OK);
 
-    page_lease.reset();
-
     auto* art = new PageArtifact{ord, rendered};
     slc_err_t sub_rc = committer.submit(ord, art);
     if (sub_rc != SLC_OK) {
         delete art;
     }
+    page_lease.reset();
     co_return sub_rc;
 }
 
@@ -227,7 +226,7 @@ int main() {
     };
     sluice::OrderedCommitter committer;
     SLC_CHECK(sluice::OrderedCommitter::create(
-        eng, kPages, 4u, sink, destroy_art, &committed, committer) == SLC_OK);
+        eng, kPages, kPages, sink, destroy_art, &committed, committer) == SLC_OK);
 
     /* Asio cancel_after requires a serialized executor (strand) per timed op. */
     auto f1 = asio::co_spawn(

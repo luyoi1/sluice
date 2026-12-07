@@ -274,14 +274,19 @@ audit_one_so() {
     failed=1
   fi
 
-  # 2. Verify DT_NEEDED contains only anchored system/sanitizer libraries (zero third-party libs)
+  # 2. Verify DT_NEEDED contains only anchored system libraries (zero third-party libs;
+  #    sanitizer runtime libs are permitted ONLY in non-release builds, NEVER under --release-profile)
   local bad_needed
-  bad_needed="$(printf '%s\n' "$dyn_info" | awk -v static_cpp="$expect_static_cpp" '
+  bad_needed="$(printf '%s\n' "$dyn_info" | awk -v static_cpp="$expect_static_cpp" -v release_mode="$check_ver_needs" '
     /\(NEEDED\)/ {
       line = $0
       sub(/.*\[/, "", line)
       sub(/\].*/, "", line)
       if (static_cpp == 1 && (line == "libstdc++.so.6" || line == "libgcc_s.so.1")) {
+        print line
+        next
+      }
+      if (release_mode == 1 && line ~ /^(libasan\.so\.[0-9]+|libtsan\.so\.[0-9]+|libubsan\.so\.[0-9]+)$/) {
         print line
         next
       }

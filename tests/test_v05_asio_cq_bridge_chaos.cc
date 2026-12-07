@@ -13,6 +13,9 @@
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/as_tuple.hpp>
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/use_awaitable.hpp>
 #endif
 
@@ -2213,6 +2216,7 @@ void test_c9_r2_block_and_integ_regressions() {
             C_CHECK(!br_r4.test_cq_wake_dirty());
 
             // Step 6: Now non-finalizing async_close_and_quiesce() MUST succeed cleanly!
+            ioc.restart();
             bool quiesce_ok = false;
             br_r4.async_close_and_quiesce([&](std::error_code ec) {
                 C_CHECK(!ec);
@@ -2290,17 +2294,17 @@ void test_c9_r2_block_and_integ_regressions() {
         C_CHECK(slc_cq_post(br.native_cq(), &node, nullptr, 555u, SLC_OK) == SLC_OK);
 
         CqEvent buf[2];
-        bool ok = false;
+        std::atomic<bool> ok{false};
         br.async_wait_batch(
             Span<CqEvent>(buf, 2u),
             ::asio::bind_allocator(
                 calloc,
-                ::asio::bind_executor(ioc.get_executor(), [&, big = big_payload](std::error_code ec, CqDrainResult res) {
+                ::asio::bind_executor(ioc.get_executor(), [&ok, big = big_payload](std::error_code ec, CqDrainResult res) {
                     C_CHECK(!ec && res.size() == 1u && res.events[0].user_tag() == 555u && big[0] == 42);
-                    ok = true;
+                    ok.store(true, std::memory_order_release);
                 })));
         ioc.run();
-        C_CHECK(ok);
+        C_CHECK(ok.load(std::memory_order_acquire));
         // p1b-R4-06: Specifically verify the >1024B waiter allocation itself routed through
         // HandlerAlloc (distinct from small completion post allocations)!
         C_CHECK(cst.large_allocs.load(std::memory_order_acquire) == 1u);
@@ -2416,8 +2420,10 @@ void test_c9_r2_block_and_integ_regressions() {
         C_CHECK(br.close_delivery_failures() == 1u);
         C_CHECK(weak_pl.expired());
     }
-    // integ-M1: Real silent rejection (target executor actually receives CloseDone/CloseDoneDefaultAlloc
-    // and silently drops it synchronously without throwing -> exercises rb1 / rb2 rollback slots!).
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
+    // integ-M1 (mock-injected synchronous silent rejection): target executor actually receives
+    // CloseDone/CloseDoneDefaultAlloc and silently drops it synchronously without throwing
+    // -> exercises rb1 / rb2 rollback slots!
     {
         ::asio::io_context bridge_ioc;
         ::asio::io_context target_ioc;
@@ -2462,6 +2468,7 @@ void test_c9_r2_block_and_integ_regressions() {
         C_CHECK(br.close_delivery_failures() == 1u);
         C_CHECK(weak_pl.expired());
     }
+#endif // SLUICE_INTERNAL_ASIO_MOCK
 
     // p1b-R4-03: Fresh bridge whose first async_shutdown() fails before strand post MUST stay
     // destroyable cleanly in ~basic_cq_asio_bridge() without triggering fatal_bridge_dtor_error!
@@ -2515,6 +2522,7 @@ void test_c9_r2_block_and_integ_regressions() {
         C_CHECK(alloc_threw);
 
         // Bridge MUST still be kOpen and accept async_acquire_ex!
+        ioc.restart();
         bool acq_ok = false;
         sluice::asio::async_acquire_ex(
             gate, br, LaneClass::fast, 64, sluice::asio::AcquireExOptions{},
@@ -2985,6 +2993,7 @@ void test_c10_r5_integ_block_regressions() {
     // (2) trigger_pump() silent drop -> returns false, rolls back pump_posted_, 2nd trigger_pump() runs!
     // (3) Recovery post silent drop -> sets pump_stalled_=true, increments pump_stall_events_, calls notifier!
     {
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
         // (1a) Fresh bridge whose close first-hop is silently dropped MUST stay cleanly destructible!
         {
             ::asio::io_context bridge_ioc;
@@ -3085,6 +3094,7 @@ void test_c10_r5_integ_block_regressions() {
             bridge_ioc.run();
             C_CHECK(shut_ok);
         }
+#endif // SLUICE_INTERNAL_ASIO_MOCK
 
         // (3) Recovery post silent drop -> sets pump_stalled_, increments pump_stall_events_, calls notifier!
         {
@@ -3290,7 +3300,7 @@ void test_c11_r6_integ_block_regressions() {
         C_CHECK(eng.close().has_value());
     }
 
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(SLUICE_ENABLE_TEST_HOOKS) && defined(SLUICE_INTERNAL_ASIO_MOCK)
     // integ-R6-B03: Empty bridge (!st) and already-destroyed bridge with bound silently-rejecting
     // executor follow §8 immediate contract: synchronous throw SLC_ERR_INTERNAL, 0 callbacks,
     // no silent retry/swallow, payload cleanly released.

@@ -345,7 +345,12 @@ struct ThrowingTaskPromise : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 
 private:
@@ -418,7 +423,12 @@ struct ThrowingTaskPromise<void> : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 
 private:

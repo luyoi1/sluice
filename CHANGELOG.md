@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-07
+
+### Fixed
+- **Linux GCC 12 / Clang 14 & real Standalone Asio 1.39.0 compatibility (Issue #31; 0 C ABI / symbol changes, `SLUICE_1.4` 71 exports & `MACHO_CURRENT_VERSION 1.4.0` unchanged)**:
+  - **C++20 coroutines (`<sluice/cxx/coro.hpp>`, `<sluice/cxx/coro_exceptions.hpp>`)**: Added zero-allocation `ImmovableAwaiterProxy` in `TaskPromise::await_transform` and `ThrowingTaskPromise::await_transform` to fix GCC 12 compilation failures when `co_await`-ing immovable awaiters while preserving `-fno-exceptions -fno-rtti` and exact `noexcept`/destruction semantics.
+  - **Standalone Asio adapter (`<sluice/asio.hpp>`)**:
+    - Automatically define `ASIO_NO_TYPEID 1` before `<asio/version.hpp>` when RTTI is disabled (`-fno-rtti`).
+    - Added `is_effectively_nothrow_move_constructible` unwrapping real Asio `executor_binder` / `allocator_binder` / `cancellation_slot_binder` so `PayloadOwner::kUseAssocAlloc` remains active against real Standalone Asio 1.39.0.
+    - Bound `CqAsioBridge::BridgeState::fallback_timer_` to `asio::basic_waitable_timer<..., strand_type>` (non-mock builds), eliminating the 96-byte `any_io_executor` heap allocation on timer emplacement.
+    - Fixed `is_tracked_sluice_executor` so erased executors still inspect `target<...>()` when real Asio's `outstanding_work_t::static_query` returns `untracked`.
+    - Added `asio_post_alloc_t` / `to_asio_post_alloc` for fancy-pointer allocators (`FancyPointerAlloc`), minimal P0443 executor SFINAE fallbacks (`post_or_execute`, `prefer_tracked_or_identity`), empty-allocator `copy_alloc_safe()`, and `[[maybe_unused]]` local typedef annotations for GCC 12 / Clang 14 `-O3 -Werror`.
+  - **Tests & packaging**: Fixed missing `<asio/detached.hpp>` includes in real-Asio tests/packaging checks (`consumer_asio_inc.cc`, `check_asio_1_0_symbols.py`, `test_v05_asio_*`), fixed Linux `test_v02_alloc_interpose.cc` syntax and `-Werror=nonnull-compare`, fixed `test_v04_wave1_cxx_noexcept.cc` `-Werror=address`, fixed `test_v05_asio_upgrade.cc` `run_backlog` `unpinned` worker barrier and libstdc++ `MinimalErasedExecutor` `noexcept` move, guarded GCC ASan symmetric-transfer stack depth (`GCC Bug 100897`) and `-O3` `aligned_alloc` elision, and gated mock-only silent-drop tests under `SLUICE_INTERNAL_ASIO_MOCK`.
+
+### Added
+- **CI Linux GCC 12 / Clang 14 + real Standalone Asio 1.39.0 gate (`.github/workflows/ci.yml`)**: Added `linux-asio-139-compat` matrix job (`gcc-12`, `clang-14`) pinned to official `asio-1-39-0` (`190a8d8daf1cc62909b4e0c72ff491ba264ca98e`), running full Release CTest, TSan chaos 5-round repeats (`test_asio_chaos`, `test_v05_asio_cq_bridge_chaos`), and `test_install_package.sh --asio-prefix`.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

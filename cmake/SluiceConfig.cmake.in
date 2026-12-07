@@ -9,6 +9,8 @@ set(Sluice_c_FOUND TRUE)
 set(Sluice_C_FOUND TRUE)
 set(Sluice_cxx_FOUND TRUE)
 set(Sluice_CXX_FOUND TRUE)
+set(Sluice_cxx_coro_FOUND TRUE)
+set(Sluice_CXX_CORO_FOUND TRUE)
 
 set(_sluice_want_asio FALSE)
 foreach(_sluice_comp IN LISTS Sluice_FIND_COMPONENTS)

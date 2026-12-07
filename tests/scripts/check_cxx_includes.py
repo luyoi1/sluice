@@ -160,6 +160,24 @@ CORE_EXPECTED_HEADERS = {
         },
         "std": set(),
     },
+    "include/sluice/cxx/coro.hpp": {
+        "rank": 9,
+        "internal": {
+            "sluice/cxx.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "memory",
+            "new",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
 }
 
 OPT_IN_EXCEPTION_HEADERS = {
@@ -170,6 +188,14 @@ OPT_IN_EXCEPTION_HEADERS = {
             "sluice/cxx/expected.hpp",
         },
         "std": {"new", "string", "system_error", "type_traits", "utility"},
+    },
+    "include/sluice/cxx/coro_exceptions.hpp": {
+        "rank": 10,
+        "internal": {
+            "sluice/cxx/coro.hpp",
+            "sluice/cxx/exceptions.hpp",
+        },
+        "std": {"cassert", "coroutine", "exception", "type_traits", "utility"},
     },
 }
 
@@ -186,11 +212,11 @@ COMMON_FORBIDDEN_HEADERS = {
     "sstream",
     "fstream",
     "stdexcept",
-    "exception",
     "typeinfo",
     "mutex",
     "thread",
     "condition_variable",
+    "stop_token",
     "future",
     "chrono",
     "algorithm",
@@ -213,9 +239,11 @@ COMMON_FORBIDDEN_HEADERS = {
 }
 
 CORE_FORBIDDEN_HEADERS = COMMON_FORBIDDEN_HEADERS | {
+    "exception",
     "string",
     "system_error",
     "sluice/cxx/exceptions.hpp",
+    "sluice/cxx/coro_exceptions.hpp",
 }
 
 OPT_IN_FORBIDDEN_HEADERS = COMMON_FORBIDDEN_HEADERS
@@ -544,7 +572,7 @@ def check_header_text(
 
         if inc.startswith("sluice/"):
             seen_internal.add(inc)
-            if inc.startswith("sluice/cxx/"):
+            if inc.startswith("sluice/cxx/") or inc == "sluice/cxx.hpp":
                 target_rel = f"include/{inc}"
                 if target_rel not in all_known_headers:
                     errors.append(
@@ -724,6 +752,16 @@ def run_self_tests() -> None:
         "self_test.hpp:7: forbidden direct include <vector>" in e
         for e in neg_after_raw_errs
     ), f"Expected forbidden include after multiline raw string at line 7, got: {neg_after_raw_errs}"
+
+    # 6. Core headers must reject <stop_token> and <exception>
+    neg_stop_errs = run_check("#include <stop_token>\n")
+    assert any("forbidden direct include <stop_token>" in e for e in neg_stop_errs), (
+        f"Expected forbidden direct include <stop_token>, got: {neg_stop_errs}"
+    )
+    neg_exc_errs = run_check("#include <exception>\n")
+    assert any("forbidden direct include <exception>" in e for e in neg_exc_errs), (
+        f"Expected forbidden direct include <exception>, got: {neg_exc_errs}"
+    )
 
 
 def check_repo(root: pathlib.Path) -> int:

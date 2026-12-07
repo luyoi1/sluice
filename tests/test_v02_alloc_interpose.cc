@@ -3,6 +3,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,14 +30,20 @@ using MallocFn = void* (*)(std::size_t);
 using CallocFn = void* (*)(std::size_t, std::size_t);
 using ReallocFn = void* (*)(void*, std::size_t);
 using FreeFn = void (*)(void*);
+using PosixMemalignFn = int (*)(void**, std::size_t, std::size_t);
+using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
 
 std::atomic<uint64_t> g_malloc_calls{0};
 std::atomic<uint64_t> g_free_calls{0};
+std::atomic<uint64_t> g_posix_memalign_calls{0};
+std::atomic<uint64_t> g_aligned_alloc_calls{0};
 
 MallocFn g_real_malloc = nullptr;
 CallocFn g_real_calloc = nullptr;
 ReallocFn g_real_realloc = nullptr;
 FreeFn g_real_free = nullptr;
+PosixMemalignFn g_real_posix_memalign = nullptr;
+AlignedAllocFn g_real_aligned_alloc = nullptr;
 
 std::atomic<int> g_init_state{0}; /* 0=uninit, 1=in_progress, 2=ready */
 std::atomic_flag g_init_lock = ATOMIC_FLAG_INIT;
@@ -94,6 +101,13 @@ bool ensure_real_allocators() noexcept {
         g_real_calloc = load_next_sym<CallocFn>("calloc");
         g_real_realloc = load_next_sym<ReallocFn>("realloc");
         g_real_free = load_next_sym<FreeFn>("free");
+        g_real_posix_memalign = load_next_sym<PosixMemalignFn>("posix_memalign");
+        {
+            void* sym = ::dlsym(RTLD_NEXT, "aligned_alloc");
+            if (sym != nullptr) {
+                std::memcpy(&g_real_aligned_alloc, &sym, sizeof(g_real_aligned_alloc));
+            }
+        }
         g_init_state.store(2, std::memory_order_release);
     }
     g_init_lock.clear(std::memory_order_release);
@@ -157,12 +171,49 @@ extern "C" void free(void* ptr) noexcept {
     g_real_free(ptr);
 }
 
+extern "C" int posix_memalign(void** memptr, std::size_t alignment, std::size_t size) noexcept {
+    g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    g_posix_memalign_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ensure_real_allocators()) {
+        return ENOMEM;
+    }
+    return g_real_posix_memalign(memptr, alignment, size);
+}
+
+extern "C" void* aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
+    g_malloc_calls.fetch_add(1, std::memory_order_relaxed);
+    g_aligned_alloc_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ensure_real_allocators()) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    if (g_real_aligned_alloc != nullptr) {
+        return g_real_aligned_alloc(alignment, size);
+    }
+    void* ptr = nullptr;
+    const int rc = g_real_posix_memalign(
+        &ptr, alignment < sizeof(void*) ? sizeof(void*) : alignment, size);
+    if (rc != 0) {
+        errno = rc;
+        return nullptr;
+    }
+    return ptr;
+}
+
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {
     return g_malloc_calls.load(std::memory_order_relaxed);
 }
 
 extern "C" uint64_t sluice_test_free_calls() noexcept {
     return g_free_calls.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t sluice_test_posix_memalign_calls() noexcept {
+    return g_posix_memalign_calls.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t sluice_test_aligned_alloc_calls() noexcept {
+    return g_aligned_alloc_calls.load(std::memory_order_relaxed);
 }
 
 extern "C" int sluice_test_alloc_interpose_active() noexcept {
@@ -241,6 +292,14 @@ extern "C" uint64_t sluice_test_free_calls() noexcept {
     return g_free_calls.load(std::memory_order_relaxed);
 }
 
+extern "C" uint64_t sluice_test_posix_memalign_calls() noexcept {
+    return 0u;
+}
+
+extern "C" uint64_t sluice_test_aligned_alloc_calls() noexcept {
+    return 0u;
+}
+
 extern "C" int sluice_test_alloc_interpose_active() noexcept {
     static std::atomic<int> s_checked{-1};
     int v = s_checked.load(std::memory_order_acquire);
@@ -265,6 +324,14 @@ extern "C" uint64_t sluice_test_malloc_calls() noexcept {
 }
 
 extern "C" uint64_t sluice_test_free_calls() noexcept {
+    return 0u;
+}
+
+extern "C" uint64_t sluice_test_posix_memalign_calls() noexcept {
+    return 0u;
+}
+
+extern "C" uint64_t sluice_test_aligned_alloc_calls() noexcept {
     return 0u;
 }
 

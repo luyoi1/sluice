@@ -5,6 +5,8 @@ option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
 option(SLUICE_ENABLE_ASIO "Create build-tree Sluice::asio target (requires Standalone Asio)" OFF)
 option(SLUICE_BUILD_ASIO_TESTS "Build Standalone Asio integration smoke tests" OFF)
+option(SLUICE_BUILD_ASIO_MOCK_TESTS "Build offline Asio adapter unit & chaos tests using clean-room test shim" OFF)
+set(SLUICE_ASIO_INCLUDE_DIR "" CACHE PATH "Optional include directory for Standalone Asio >= 1.38.2")
 option(SLUICE_BUILD_EXAMPLES "Build Sluice example programs" OFF)
 option(SLUICE_BUILD_BENCHMARKS "Build Sluice synthetic benchmarks" OFF)
 option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
@@ -36,94 +38,134 @@ set(SLUICE_CORE_SOURCES
     src/capi/sluice_c_api.cc
 )
 
-set(_sluice_c99_use_cxx_linker OFF)
+include(CheckLinkerFlag)
 
-# Shared helper (P3-M2 + P3-m1): Inspect raw flags/options and per-config
-# CMAKE_<LANG>_FLAGS_<CFG> without stripping $<$<CONFIG:...>:...> conditions into
-# unconditional flags, and iterate actual CMAKE_CONFIGURATION_TYPES when Multi-Config.
-function(_sluice_inspect_sanitizer_configs raw_flags prefixes san_re out_uncond out_cfgs)
-    set(_uncond_scan "${raw_flags}")
-    set(_cfg_genex_pairs "")
-    set(_genex_cfg_re "\\$<\\$<CONFIG:([^<>]*)>:([^<>]*)>")
-    while(_uncond_scan MATCHES "${_genex_cfg_re}")
-        set(_matched_full "${CMAKE_MATCH_0}")
-        set(_matched_cfgs "${CMAKE_MATCH_1}")
-        set(_matched_body "${CMAKE_MATCH_2}")
-        if(_matched_body MATCHES "${san_re}")
-            string(REPLACE "," ";" _split_cfgs "${_matched_cfgs}")
-            foreach(_gc IN LISTS _split_cfgs)
-                string(STRIP "${_gc}" _gc_trimmed)
-                if(_gc_trimmed)
-                    string(TOUPPER "${_gc_trimmed}" _gc_upper)
-                    list(APPEND _cfg_genex_pairs "${_gc_trimmed}|${_gc_upper}")
-                endif()
-            endforeach()
+# R5-P2-B02: Depth-aware generator-expression recombining & per-config option evaluator
+# shared by both shared-library/C99 sanitizer detection and sluice_apply_coro_ubsan_workaround.
+# Preserves semicolon-delimited multi-value genex payloads such as:
+#   $<$<CONFIG:Debug,RelWithDebInfo>:-fsanitize=undefined;-fno-omit-frame-pointer>
+function(_sluice_recombine_genex_list _in_list_var _out_list_var)
+    set(_res "")
+    set(_buf "")
+    set(_depth 0)
+    foreach(_tok IN LISTS ${_in_list_var})
+        if(_depth GREATER 0)
+            string(APPEND _buf ";${_tok}")
+        else()
+            set(_buf "${_tok}")
         endif()
-        string(REPLACE "${_matched_full}" " " _uncond_scan "${_uncond_scan}")
-    endwhile()
-
-    set(_genex_and_re "\\$<\\$<AND:(\\$<[^<>]*>|[^<>])*\\$<CONFIG:([^<>]*)>(\\$<[^<>]*>|[^<>])*>:([^<>]*)>")
-    while(_uncond_scan MATCHES "${_genex_and_re}")
-        set(_matched_full "${CMAKE_MATCH_0}")
-        set(_matched_cfgs "${CMAKE_MATCH_2}")
-        set(_matched_body "${CMAKE_MATCH_4}")
-        if(_matched_body MATCHES "${san_re}")
-            string(REPLACE "," ";" _split_cfgs "${_matched_cfgs}")
-            foreach(_gc IN LISTS _split_cfgs)
-                string(STRIP "${_gc}" _gc_trimmed)
-                if(_gc_trimmed)
-                    string(TOUPPER "${_gc_trimmed}" _gc_upper)
-                    list(APPEND _cfg_genex_pairs "${_gc_trimmed}|${_gc_upper}")
-                endif()
-            endforeach()
+        string(REGEX MATCHALL "\\$<" _opens "${_tok}")
+        string(REGEX MATCHALL ">" _closes "${_tok}")
+        list(LENGTH _opens _n_open)
+        list(LENGTH _closes _n_close)
+        math(EXPR _depth "${_depth} + ${_n_open} - ${_n_close}")
+        if(_depth LESS 0)
+            set(_depth 0)
         endif()
-        string(REPLACE "${_matched_full}" " " _uncond_scan "${_uncond_scan}")
-    endwhile()
-
-    if(_uncond_scan MATCHES "${san_re}")
-        set(${out_uncond} TRUE PARENT_SCOPE)
-        set(${out_cfgs} "" PARENT_SCOPE)
-        return()
-    endif()
-
-    set(_active_cfgs "")
-    if(CMAKE_CONFIGURATION_TYPES)
-        set(_active_cfgs "${CMAKE_CONFIGURATION_TYPES}")
-    elseif(CMAKE_BUILD_TYPE)
-        set(_active_cfgs "${CMAKE_BUILD_TYPE}")
-    endif()
-
-    set(_matched_list "")
-    foreach(_cfg IN LISTS _active_cfgs)
-        string(TOUPPER "${_cfg}" _cfg_upper)
-        set(_cfg_flags "")
-        foreach(_pfx IN LISTS prefixes)
-            if(DEFINED ${_pfx}_${_cfg_upper})
-                string(APPEND _cfg_flags " ${${_pfx}_${_cfg_upper}}")
-            endif()
-        endforeach()
-        set(_cfg_hit FALSE)
-        if(_cfg_flags MATCHES "${san_re}")
-            set(_cfg_hit TRUE)
-        endif()
-        if(NOT _cfg_hit)
-            foreach(_pair IN LISTS _cfg_genex_pairs)
-                string(REPLACE "|" ";" _parts "${_pair}")
-                list(GET _parts 1 _pair_upper)
-                if(_pair_upper STREQUAL "${_cfg_upper}")
-                    set(_cfg_hit TRUE)
-                    break()
-                endif()
-            endforeach()
-        endif()
-        if(_cfg_hit)
-            list(APPEND _matched_list "${_cfg}")
+        if(_depth EQUAL 0)
+            string(REPLACE ";" "__SLUICE_SEMI__" _encoded "${_buf}")
+            list(APPEND _res "${_encoded}")
+            set(_buf "")
         endif()
     endforeach()
-
-    set(${out_uncond} FALSE PARENT_SCOPE)
-    set(${out_cfgs} "${_matched_list}" PARENT_SCOPE)
+    if(NOT "${_buf}" STREQUAL "")
+        string(REPLACE ";" "__SLUICE_SEMI__" _encoded "${_buf}")
+        list(APPEND _res "${_encoded}")
+    endif()
+    set(${_out_list_var} "${_res}" PARENT_SCOPE)
 endfunction()
+
+function(_sluice_cfg_list_matches _cfgs_csv _cfg_lower _out_bool_var)
+    set(_matched FALSE)
+    string(REPLACE "," ";" _cfg_list "${_cfgs_csv}")
+    foreach(_oc IN LISTS _cfg_list)
+        string(STRIP "${_oc}" _oc)
+        string(TOLOWER "${_oc}" _oc_l)
+        if(_oc_l STREQUAL "${_cfg_lower}")
+            set(_matched TRUE)
+            break()
+        endif()
+    endforeach()
+    set(${_out_bool_var} "${_matched}" PARENT_SCOPE)
+endfunction()
+
+# R6-P2-B02: Exact static evaluation for per-config $<CONFIG:...>, $<NOT:$<CONFIG:...>>,
+# and $<OR:$<CONFIG:...>,...> generator expressions. Never flatten/guess unknown genexes
+# containing -fsanitize=; fail closed with an actionable FATAL_ERROR instead.
+function(_sluice_eval_opts_for_cfg _raw_opts_var _cfg_lower _out_flags_var)
+    set(_flags "${${_out_flags_var}}")
+    _sluice_recombine_genex_list(${_raw_opts_var} _balanced_opts)
+    foreach(_enc IN LISTS _balanced_opts)
+        string(REPLACE "__SLUICE_SEMI__" ";" _opt "${_enc}")
+        if(_opt MATCHES "^\\$<\\$<CONFIG:([^<>]+)>:([^<>]*)>$")
+            set(_opt_cfgs_raw "${CMAKE_MATCH_1}")
+            set(_opt_val "${CMAKE_MATCH_2}")
+            _sluice_cfg_list_matches("${_opt_cfgs_raw}" "${_cfg_lower}" _applies)
+            if(_applies)
+                string(REPLACE ";" " " _opt_val_sp "${_opt_val}")
+                string(APPEND _flags " ${_opt_val_sp}")
+            endif()
+        elseif(_opt MATCHES "^\\$<\\$<NOT:\\$<CONFIG:([^<>]+)>>:([^<>]*)>$")
+            set(_opt_cfgs_raw "${CMAKE_MATCH_1}")
+            set(_opt_val "${CMAKE_MATCH_2}")
+            _sluice_cfg_list_matches("${_opt_cfgs_raw}" "${_cfg_lower}" _neg_match)
+            if(NOT _neg_match)
+                string(REPLACE ";" " " _opt_val_sp "${_opt_val}")
+                string(APPEND _flags " ${_opt_val_sp}")
+            endif()
+        elseif(_opt MATCHES "^\\$<\\$<OR:(\\$<CONFIG:[^<>]+>([ \t]*,[ \t]*\\$<CONFIG:[^<>]+>)*)>:([^<>]*)>$")
+            set(_or_body "${CMAKE_MATCH_1}")
+            set(_opt_val "${CMAKE_MATCH_3}")
+            set(_applies FALSE)
+            string(REGEX MATCHALL "\\$<CONFIG:([^<>]+)>" _or_terms "${_or_body}")
+            foreach(_term IN LISTS _or_terms)
+                if(_term MATCHES "^\\$<CONFIG:([^<>]+)>$")
+                    _sluice_cfg_list_matches("${CMAKE_MATCH_1}" "${_cfg_lower}" _t_match)
+                    if(_t_match)
+                        set(_applies TRUE)
+                        break()
+                    endif()
+                endif()
+            endforeach()
+            if(_applies)
+                string(REPLACE ";" " " _opt_val_sp "${_opt_val}")
+                string(APPEND _flags " ${_opt_val_sp}")
+            endif()
+        elseif(_opt MATCHES "\\$<")
+            if(_opt MATCHES "-fsanitize=")
+                message(FATAL_ERROR
+                    "Sluice: cannot statically evaluate sanitizer generator expression '${_opt}' "
+                    "for configuration '${_cfg_lower}'. Please use per-config $<CONFIG:...>, "
+                    "$<NOT:$<CONFIG:...>>, $<OR:$<CONFIG:...>,...> forms or CMAKE_<LANG>_FLAGS_<CONFIG>.")
+            endif()
+        else()
+            string(APPEND _flags " ${_opt}")
+        endif()
+    endforeach()
+    set(${_out_flags_var} "${_flags}" PARENT_SCOPE)
+endfunction()
+
+# R6-P2-M02: Preserve exact -fsanitize= / -fno-sanitize= override ordering (collapse only
+# consecutive identical tokens so later overrides are never dropped by first-seen dedup).
+function(_sluice_extract_san_tokens _flags_str _out_list_var)
+    set(_toks "")
+    set(_last_tok "")
+    string(REGEX REPLACE "[;>:]" " " _flat "${_flags_str}")
+    string(REGEX MATCHALL "(^|[ \t])(-f(no-)?sanitize=[^ \t]+)" _matches "${_flat}")
+    foreach(_m IN LISTS _matches)
+        string(STRIP "${_m}" _m)
+        if(NOT "${_m}" STREQUAL "" AND NOT "${_m}" STREQUAL "${_last_tok}")
+            list(APPEND _toks "${_m}")
+            set(_last_tok "${_m}")
+        endif()
+    endforeach()
+    set(${_out_list_var} "${_toks}" PARENT_SCOPE)
+endfunction()
+
+set(_sluice_c99_single_san_flags "")
+set(_sluice_c99_single_needs_cxx_rt OFF)
+set(_sluice_c99_san_cfgs "")
+set(_sluice_c99_ubsan_cxx_cfgs "")
 if(SLUICE_BUILD_SHARED)
     add_library(sluice SHARED ${SLUICE_CORE_SOURCES})
     target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1 SLUICE_BUILDING_DLL=1)
@@ -138,53 +180,57 @@ if(SLUICE_BUILD_SHARED)
         )
         # Sanitizer runtimes (e.g. Clang ASan/UBSan/TSan static runtimes) are linked into
         # the final executable rather than shared libraries unless -shared-libasan is used,
-        # so skip -Wl,--no-undefined for configurations where -fsanitize= is active.
-        get_directory_property(_sluice_dir_comp_opts COMPILE_OPTIONS)
-        get_directory_property(_sluice_dir_link_opts LINK_OPTIONS)
-        get_target_property(_sluice_tgt_comp_opts sluice COMPILE_OPTIONS)
-        get_target_property(_sluice_tgt_link_opts sluice LINK_OPTIONS)
-        if(NOT _sluice_tgt_comp_opts)
-            set(_sluice_tgt_comp_opts "")
+        # so skip -Wl,--no-undefined when any -fsanitize= instrumentation is active.
+        # P2-R2-M04 / P2-R3-M04 / R5-P2-B02 / R5-P2-B03: handle single-config, multi-config,
+        # AND semicolon-delimited multi-value generator expressions faithfully.
+        set(_sluice_base_san_flags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
+        get_directory_property(_sluice_dir_copts COMPILE_OPTIONS)
+        get_directory_property(_sluice_dir_lopts LINK_OPTIONS)
+        set(_sluice_dir_raw_opts "")
+        if(_sluice_dir_copts)
+            list(APPEND _sluice_dir_raw_opts ${_sluice_dir_copts})
         endif()
-        if(NOT _sluice_tgt_link_opts)
-            set(_sluice_tgt_link_opts "")
+        if(_sluice_dir_lopts)
+            list(APPEND _sluice_dir_raw_opts ${_sluice_dir_lopts})
         endif()
-        set(_sluice_raw_san_flags
-            "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS} ${_sluice_dir_comp_opts} ${_sluice_dir_link_opts} ${_sluice_tgt_comp_opts} ${_sluice_tgt_link_opts}")
-        set(_sluice_san_prefixes "CMAKE_C_FLAGS;CMAKE_CXX_FLAGS;CMAKE_SHARED_LINKER_FLAGS")
-
-        _sluice_inspect_sanitizer_configs(
-            "${_sluice_raw_san_flags}"
-            "${_sluice_san_prefixes}"
-            "(^|[ \t;:])-fsanitize="
-            _sluice_any_san_uncond
-            _sluice_any_san_cfgs)
-
-        if(NOT _sluice_any_san_uncond)
-            if(NOT _sluice_any_san_cfgs)
-                target_link_options(sluice PRIVATE "-Wl,--no-undefined")
-            elseif(CMAKE_CONFIGURATION_TYPES)
-                foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
-                    if(NOT _cfg IN_LIST _sluice_any_san_cfgs)
-                        target_link_options(sluice PRIVATE $<$<CONFIG:${_cfg}>:-Wl,--no-undefined>)
+        if(CMAKE_CONFIGURATION_TYPES)
+            foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+                string(TOUPPER "${_cfg}" _cfg_upper)
+                string(TOLOWER "${_cfg}" _cfg_l)
+                set(_cfg_san_flags "${_sluice_base_san_flags} ${CMAKE_C_FLAGS_${_cfg_upper}} ${CMAKE_CXX_FLAGS_${_cfg_upper}} ${CMAKE_SHARED_LINKER_FLAGS_${_cfg_upper}}")
+                _sluice_eval_opts_for_cfg(_sluice_dir_raw_opts "${_cfg_l}" _cfg_san_flags)
+                if(NOT _cfg_san_flags MATCHES "(^|[ \t;>:])-fsanitize=")
+                    target_link_options(sluice PRIVATE "$<$<CONFIG:${_cfg}>:-Wl,--no-undefined>")
+                else()
+                    _sluice_extract_san_tokens("${_cfg_san_flags}" _cfg_san_toks)
+                    if(_cfg_san_toks)
+                        list(APPEND _sluice_c99_san_cfgs "${_cfg}")
+                        set(_sluice_c99_san_flags_${_cfg} "${_cfg_san_toks}")
+                        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+                           _cfg_san_flags MATCHES "(^|[ \t;>:])-fsanitize=[^ \t;>]*(undefined|function)")
+                            list(APPEND _sluice_c99_ubsan_cxx_cfgs "${_cfg}")
+                        endif()
                     endif()
-                endforeach()
+                endif()
+            endforeach()
+        else()
+            set(_sluice_san_flags "${_sluice_base_san_flags}")
+            set(_sluice_cur_cfg "${CMAKE_BUILD_TYPE}")
+            string(TOLOWER "${_sluice_cur_cfg}" _cfg_l)
+            if(_sluice_cur_cfg)
+                string(TOUPPER "${_sluice_cur_cfg}" _sluice_bt_upper)
+                string(APPEND _sluice_san_flags
+                    " ${CMAKE_C_FLAGS_${_sluice_bt_upper}} ${CMAKE_CXX_FLAGS_${_sluice_bt_upper}} ${CMAKE_SHARED_LINKER_FLAGS_${_sluice_bt_upper}}")
             endif()
-        endif()
-
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            _sluice_inspect_sanitizer_configs(
-                "${_sluice_raw_san_flags}"
-                "${_sluice_san_prefixes}"
-                "(^|[ \t;:])-fsanitize=[^ \t;>]*(undefined|function)"
-                _sluice_ubsan_uncond
-                _sluice_ubsan_cfgs)
-            if(_sluice_ubsan_uncond OR _sluice_ubsan_cfgs)
-                # libsluice.so is C++, so Clang UBSan emits C++ handler calls (e.g.
-                # __ubsan_handle_function_type_mismatch_v1_abort) defined in
-                # libclang_rt.{asan,ubsan_standalone}_cxx.a, which only clang++ links.
-                # Pure-C99 targets still compile strictly as -std=c99 -Werror.
-                set(_sluice_c99_use_cxx_linker ON)
+            _sluice_eval_opts_for_cfg(_sluice_dir_raw_opts "${_cfg_l}" _sluice_san_flags)
+            if(NOT _sluice_san_flags MATCHES "(^|[ \t;>:])-fsanitize=")
+                target_link_options(sluice PRIVATE "-Wl,--no-undefined")
+            else()
+                _sluice_extract_san_tokens("${_sluice_san_flags}" _sluice_c99_single_san_flags)
+                if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+                   _sluice_san_flags MATCHES "(^|[ \t;>:])-fsanitize=[^ \t;>]*(undefined|function)")
+                    set(_sluice_c99_single_needs_cxx_rt ON)
+                endif()
             endif()
         endif()
         set_target_properties(sluice PROPERTIES
@@ -270,36 +316,56 @@ option(SLUICE_CORO_WORKAROUND_CLANG_UBSAN
 
 function(sluice_apply_coro_ubsan_workaround target_name)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set(_ubsan_re "(^|[ \t;:])-fsanitize=[^ \t;>]*(undefined|function)")
+        set(_raw_opts "")
         get_directory_property(_dir_opts COMPILE_OPTIONS)
-        get_target_property(_tgt_opts ${target_name} COMPILE_OPTIONS)
-        if(NOT _tgt_opts)
-            set(_tgt_opts "")
+        if(_dir_opts)
+            list(APPEND _raw_opts ${_dir_opts})
         endif()
-        set(_raw_flags "${CMAKE_CXX_FLAGS} ${_dir_opts} ${_tgt_opts}")
+        get_target_property(_tgt_opts ${target_name} COMPILE_OPTIONS)
+        if(_tgt_opts)
+            list(APPEND _raw_opts ${_tgt_opts})
+        endif()
 
         if(SLUICE_CORO_WORKAROUND_CLANG_UBSAN)
-            set(_need_uncond TRUE)
-            set(_per_cfg_list "")
-        else()
-            _sluice_inspect_sanitizer_configs(
-                "${_raw_flags}"
-                "CMAKE_CXX_FLAGS"
-                "${_ubsan_re}"
-                _need_uncond
-                _per_cfg_list)
-        endif()
-
-        if(_need_uncond OR _per_cfg_list)
             check_cxx_compiler_flag("-fno-sanitize=function" SLUICE_HAS_NO_SANITIZE_FUNCTION)
             if(SLUICE_HAS_NO_SANITIZE_FUNCTION)
-                if(_need_uncond)
-                    target_compile_options(${target_name} PRIVATE -fno-sanitize=function)
-                else()
-                    foreach(_cfg IN LISTS _per_cfg_list)
-                        target_compile_options(${target_name} PRIVATE
-                            $<$<CONFIG:${_cfg}>:-fno-sanitize=function>)
+                target_compile_options(${target_name} PRIVATE -fno-sanitize=function)
+            endif()
+        elseif(CMAKE_CONFIGURATION_TYPES)
+            set(_matched_cfgs "")
+            foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+                string(TOUPPER "${_cfg}" _cfg_upper)
+                string(TOLOWER "${_cfg}" _cfg_l)
+                set(_cfg_san_flags "${CMAKE_CXX_FLAGS}")
+                if(DEFINED CMAKE_CXX_FLAGS_${_cfg_upper})
+                    string(APPEND _cfg_san_flags " ${CMAKE_CXX_FLAGS_${_cfg_upper}}")
+                endif()
+                _sluice_eval_opts_for_cfg(_raw_opts "${_cfg_l}" _cfg_san_flags)
+                if(_cfg_san_flags MATCHES "(^|[ \t;>:])-fsanitize=[^ \t;>]*(undefined|function)")
+                    list(APPEND _matched_cfgs "${_cfg}")
+                endif()
+            endforeach()
+            if(_matched_cfgs)
+                check_cxx_compiler_flag("-fno-sanitize=function" SLUICE_HAS_NO_SANITIZE_FUNCTION)
+                if(SLUICE_HAS_NO_SANITIZE_FUNCTION)
+                    foreach(_cfg IN LISTS _matched_cfgs)
+                        target_compile_options(${target_name} PRIVATE "$<$<CONFIG:${_cfg}>:-fno-sanitize=function>")
                     endforeach()
+                endif()
+            endif()
+        else()
+            set(_coro_san_flags "${CMAKE_CXX_FLAGS}")
+            set(_cur_cfg "${CMAKE_BUILD_TYPE}")
+            string(TOLOWER "${_cur_cfg}" _cfg_l)
+            if(_cur_cfg)
+                string(TOUPPER "${_cur_cfg}" _coro_bt_upper)
+                string(APPEND _coro_san_flags " ${CMAKE_CXX_FLAGS_${_coro_bt_upper}}")
+            endif()
+            _sluice_eval_opts_for_cfg(_raw_opts "${_cfg_l}" _coro_san_flags)
+            if(_coro_san_flags MATCHES "(^|[ \t;>:])-fsanitize=[^ \t;>]*(undefined|function)")
+                check_cxx_compiler_flag("-fno-sanitize=function" SLUICE_HAS_NO_SANITIZE_FUNCTION)
+                if(SLUICE_HAS_NO_SANITIZE_FUNCTION)
+                    target_compile_options(${target_name} PRIVATE -fno-sanitize=function)
                 endif()
             endif()
         endif()
@@ -399,10 +465,409 @@ target_link_libraries(sluice_cxx_coro INTERFACE sluice_cxx)
 target_compile_features(sluice_cxx_coro INTERFACE cxx_std_20)
 
 if(SLUICE_ENABLE_ASIO OR SLUICE_BUILD_ASIO_TESTS)
-    find_package(asio CONFIG REQUIRED)
+    set(_sluice_asio_ok FALSE)
+    set(_sluice_asio_err_msg "")
+    set(_sluice_asio_explicit_dir "")
+    set(_sluice_asio_link_target "")
+
+    if(DEFINED SLUICE_ASIO_INCLUDE_DIR AND NOT "${SLUICE_ASIO_INCLUDE_DIR}" STREQUAL "")
+        set(_sluice_asio_explicit_dir "${SLUICE_ASIO_INCLUDE_DIR}")
+    elseif(DEFINED ENV{SLUICE_ASIO_INCLUDE_DIR} AND NOT "$ENV{SLUICE_ASIO_INCLUDE_DIR}" STREQUAL "")
+        set(_sluice_asio_explicit_dir "$ENV{SLUICE_ASIO_INCLUDE_DIR}")
+    endif()
+
+    # Helper macro: validate literal directory contains asio/version.hpp with ASIO_VERSION >= 103802
+    macro(_sluice_validate_asio_dir _dir_in _out_ok _out_err)
+        set(${_out_ok} FALSE)
+        set(${_out_err} "")
+        if(NOT EXISTS "${_dir_in}/asio/version.hpp")
+            set(${_out_err} "Could not locate asio/version.hpp in directory: ${_dir_in}")
+        else()
+            file(STRINGS "${_dir_in}/asio/version.hpp" _ver_lines
+                 REGEX "^[ \t]*#[ \t]*define[ \t]+ASIO_VERSION[ \t]+[0-9]+")
+            set(_ver_val "")
+            foreach(_vl IN LISTS _ver_lines)
+                if(_vl MATCHES "^[ \t]*#[ \t]*define[ \t]+ASIO_VERSION[ \t]+([0-9]+)")
+                    set(_ver_val "${CMAKE_MATCH_1}")
+                    break()
+                endif()
+            endforeach()
+            if("${_ver_val}" STREQUAL "")
+                set(${_out_err} "Failed to parse ASIO_VERSION from ${_dir_in}/asio/version.hpp")
+            elseif(_ver_val LESS 103802)
+                set(${_out_err} "Found ASIO_VERSION=${_ver_val} in ${_dir_in}/asio/version.hpp, requires >= 103802 (Standalone Asio 1.38.2)")
+            else()
+                set(${_out_ok} TRUE)
+            endif()
+        endif()
+    endmacro()
+
+    # P2-R4-B01 + R5-P2-B01: Recursively collect ALL ordered INTERFACE_INCLUDE_DIRECTORIES
+    # (actual search paths) and GLOBAL INTERFACE_SYSTEM_INCLUDE_DIRECTORIES markers across the
+    # entire transitive closure first, then classify ordinary (-I) before system (-isystem) once
+    # traversal completes. Also detects IMPORTED sub-targets whose implicit SYSTEM semantics
+    # cannot be faithfully reconstructed for an ordinary root target.
+    function(_sluice_collect_transitive_includes _tgt _visited_var _out_all_inc_var _out_sys_markers_var _out_unres_var _out_imp_deps_var)
+        set(_visited "${${_visited_var}}")
+        get_target_property(_real ${_tgt} ALIASED_TARGET)
+        if(NOT _real)
+            set(_real "${_tgt}")
+        endif()
+        list(FIND _visited "${_real}" _idx)
+        if(NOT _idx EQUAL -1)
+            return()
+        endif()
+        list(APPEND _visited "${_real}")
+
+        set(_all_inc "${${_out_all_inc_var}}")
+        set(_sys_markers "${${_out_sys_markers_var}}")
+        set(_unres "${${_out_unres_var}}")
+        set(_imp_deps "${${_out_imp_deps_var}}")
+
+        get_target_property(_sub_imported "${_real}" IMPORTED)
+        if(_sub_imported)
+            list(APPEND _imp_deps "${_real}")
+            set(${_visited_var} "${_visited}" PARENT_SCOPE)
+            set(${_out_all_inc_var} "${_all_inc}" PARENT_SCOPE)
+            set(${_out_sys_markers_var} "${_sys_markers}" PARENT_SCOPE)
+            set(${_out_unres_var} "${_unres}" PARENT_SCOPE)
+            set(${_out_imp_deps_var} "${_imp_deps}" PARENT_SCOPE)
+            return()
+        endif()
+
+        get_target_property(_raw_sys "${_real}" INTERFACE_SYSTEM_INCLUDE_DIRECTORIES)
+        if(_raw_sys)
+            foreach(_d IN LISTS _raw_sys)
+                if(_d MATCHES "^\\$<INSTALL_INTERFACE:.*>$")
+                    continue()
+                elseif(_d MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+                    set(_inner "${CMAKE_MATCH_1}")
+                    if(_inner MATCHES "\\$<")
+                        list(APPEND _unres "${_d}")
+                    else()
+                        get_filename_component(_norm "${_inner}" REALPATH)
+                        list(APPEND _sys_markers "${_inner}" "${_norm}")
+                    endif()
+                elseif(_d MATCHES "\\$<")
+                    list(APPEND _unres "${_d}")
+                else()
+                    get_filename_component(_norm "${_d}" REALPATH)
+                    list(APPEND _sys_markers "${_d}" "${_norm}")
+                endif()
+            endforeach()
+        endif()
+
+        # R6-P2-B01: CMake 3.25+ target property SYSTEM=TRUE treats all of this target's
+        # INTERFACE_INCLUDE_DIRECTORIES as system (-isystem) directories for consumers.
+        get_target_property(_tgt_sys "${_real}" SYSTEM)
+        if(_tgt_sys MATCHES "\\$<")
+            list(APPEND _unres "SYSTEM=${_tgt_sys}")
+        endif()
+
+        get_target_property(_raw_inc "${_real}" INTERFACE_INCLUDE_DIRECTORIES)
+        if(_raw_inc)
+            foreach(_d IN LISTS _raw_inc)
+                if(_d MATCHES "^\\$<INSTALL_INTERFACE:.*>$")
+                    continue()
+                elseif(_d MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+                    set(_inner "${CMAKE_MATCH_1}")
+                    if(_inner MATCHES "\\$<")
+                        list(APPEND _unres "${_d}")
+                    else()
+                        list(APPEND _all_inc "${_inner}")
+                        if(_tgt_sys)
+                            get_filename_component(_norm "${_inner}" REALPATH)
+                            list(APPEND _sys_markers "${_inner}" "${_norm}")
+                        endif()
+                    endif()
+                elseif(_d MATCHES "\\$<")
+                    list(APPEND _unres "${_d}")
+                else()
+                    list(APPEND _all_inc "${_d}")
+                    if(_tgt_sys)
+                        get_filename_component(_norm "${_d}" REALPATH)
+                        list(APPEND _sys_markers "${_d}" "${_norm}")
+                    endif()
+                endif()
+            endforeach()
+        endif()
+
+        get_target_property(_links "${_real}" INTERFACE_LINK_LIBRARIES)
+        if(_links)
+            foreach(_dep IN LISTS _links)
+                if(_dep MATCHES "^\\$<INSTALL_INTERFACE:.*>$")
+                    continue()
+                elseif(_dep MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+                    set(_dep "${CMAKE_MATCH_1}")
+                endif()
+                if(_dep MATCHES "\\$<")
+                    list(APPEND _unres "${_dep}")
+                elseif(TARGET "${_dep}")
+                    _sluice_collect_transitive_includes(
+                        "${_dep}" _visited _all_inc _sys_markers _unres _imp_deps)
+                endif()
+            endforeach()
+        endif()
+
+        set(${_visited_var} "${_visited}" PARENT_SCOPE)
+        set(${_out_all_inc_var} "${_all_inc}" PARENT_SCOPE)
+        set(${_out_sys_markers_var} "${_sys_markers}" PARENT_SCOPE)
+        set(${_out_unres_var} "${_unres}" PARENT_SCOPE)
+        set(${_out_imp_deps_var} "${_imp_deps}" PARENT_SCOPE)
+    endfunction()
+
+    # Helper function: validate an existing/config TARGET asio::asio
+    # P2-R4-B01 / R5-P2-B01 / P2-R3-M01 / P2-R3-M02: dereference ALIASED_TARGET, preserve
+    # cross-target normal (-I) before system (-isystem) include precedence, reject SYSTEM-only
+    # targets with no INTERFACE_INCLUDE_DIRECTORIES and ordinary targets linking IMPORTED
+    # sub-targets with unfaithful implicit SYSTEM semantics, pass ${_real_tgt} for IMPORTED
+    # targets, and emit bracketed diagnostic markers.
+    function(_sluice_validate_asio_target _tgt_in _out_ok _out_err)
+        set(_ok FALSE)
+        set(_err "")
+        get_target_property(_real_tgt ${_tgt_in} ALIASED_TARGET)
+        if(NOT _real_tgt)
+            set(_real_tgt ${_tgt_in})
+        endif()
+        get_target_property(_is_imported ${_real_tgt} IMPORTED)
+
+        set(_visited "")
+        set(_all_inc_dirs "")
+        set(_sys_markers "")
+        set(_normal_inc_dirs "")
+        set(_sys_inc_dirs "")
+        set(_resolved_inc_dirs "")
+        set(_unresolvable_genex "")
+        set(_imported_deps "")
+        if(NOT _is_imported)
+            _sluice_collect_transitive_includes(
+                "${_real_tgt}" _visited _all_inc_dirs _sys_markers _unresolvable_genex _imported_deps)
+            if(_unresolvable_genex)
+                set(_err "Target ${_tgt_in} has unresolvable generator expressions (${_unresolvable_genex}); cannot verify ASIO_VERSION faithfully — please specify SLUICE_ASIO_INCLUDE_DIR")
+                set(${_out_ok} FALSE PARENT_SCOPE)
+                set(${_out_err} "${_err}" PARENT_SCOPE)
+                return()
+            endif()
+            if(_imported_deps)
+                set(_err "Target ${_tgt_in} transitively links IMPORTED sub-target(s) (${_imported_deps}) whose implicit SYSTEM include semantics cannot be faithfully reconstructed for an ordinary target — please specify SLUICE_ASIO_INCLUDE_DIR")
+                set(${_out_ok} FALSE PARENT_SCOPE)
+                set(${_out_err} "${_err}" PARENT_SCOPE)
+                return()
+            endif()
+            # Classify every search dir against the GLOBAL transitive _sys_markers set (R5-P2-B01).
+            foreach(_d IN LISTS _all_inc_dirs)
+                get_filename_component(_norm "${_d}" REALPATH)
+                list(FIND _sys_markers "${_d}" _sidx1)
+                list(FIND _sys_markers "${_norm}" _sidx2)
+                if(NOT _sidx1 EQUAL -1 OR NOT _sidx2 EQUAL -1)
+                    list(APPEND _sys_inc_dirs "${_d}")
+                else()
+                    list(APPEND _normal_inc_dirs "${_d}")
+                endif()
+            endforeach()
+            # Compiler searches all ordinary (-I) include dirs BEFORE any system (-isystem) dirs.
+            set(_resolved_inc_dirs ${_normal_inc_dirs} ${_sys_inc_dirs})
+            if(NOT _resolved_inc_dirs)
+                set(_err "Target ${_tgt_in} provides no verifiable include directories (including transitive INTERFACE_LINK_LIBRARIES; INTERFACE_SYSTEM_INCLUDE_DIRECTORIES alone does not add search paths); please specify SLUICE_ASIO_INCLUDE_DIR")
+                set(${_out_ok} FALSE PARENT_SCOPE)
+                set(${_out_err} "${_err}" PARENT_SCOPE)
+                return()
+            endif()
+            set(_lit_ver_file "")
+            foreach(_d IN LISTS _resolved_inc_dirs)
+                if(EXISTS "${_d}/asio/version.hpp")
+                    set(_lit_ver_file "${_d}/asio/version.hpp")
+                    break()
+                endif()
+            endforeach()
+            if(NOT "${_lit_ver_file}" STREQUAL "")
+                get_filename_component(_lit_dir "${_lit_ver_file}" DIRECTORY)
+                get_filename_component(_lit_root "${_lit_dir}" DIRECTORY)
+                _sluice_validate_asio_dir("${_lit_root}" _ok _err)
+                if(NOT _ok AND _err MATCHES "requires >= 103802")
+                    string(APPEND _err " [SLUICE_ASIO_PROBE_VERSION_TOO_OLD]")
+                endif()
+                set(${_out_ok} "${_ok}" PARENT_SCOPE)
+                set(${_out_err} "${_err}" PARENT_SCOPE)
+                return()
+            endif()
+        endif()
+
+        set(_probe_src "${CMAKE_CURRENT_BINARY_DIR}/sluice_asio_ver_probe.cc")
+        file(WRITE "${_probe_src}"
+            "#include <asio/version.hpp>\n"
+            "#if !defined(ASIO_VERSION)\n"
+            "#  error \"SLUICE_ASIO_PROBE_MISSING_MACRO: ASIO_VERSION not defined\"\n"
+            "#elif ASIO_VERSION < 103802\n"
+            "#  error \"SLUICE_ASIO_PROBE_VERSION_TOO_OLD: Standalone Asio >= 1.38.2 (ASIO_VERSION >= 103802) required\"\n"
+            "#endif\n"
+            "void sluice_asio_ver_probe_ok() {}\n")
+        set(_had_try_type FALSE)
+        if(DEFINED CMAKE_TRY_COMPILE_TARGET_TYPE)
+            set(_had_try_type TRUE)
+            set(_saved_try_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+        endif()
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+        unset(_sluice_asio_probe_ok CACHE)
+        set(_probe_out "")
+        if(_is_imported)
+            try_compile(_sluice_asio_probe_ok
+                "${CMAKE_CURRENT_BINARY_DIR}/sluice_asio_ver_probe_build"
+                SOURCES "${_probe_src}"
+                LINK_LIBRARIES ${_real_tgt}
+                CXX_STANDARD 17
+                CXX_STANDARD_REQUIRED ON
+                OUTPUT_VARIABLE _probe_out)
+        else()
+            try_compile(_sluice_asio_probe_ok
+                "${CMAKE_CURRENT_BINARY_DIR}/sluice_asio_ver_probe_build"
+                SOURCES "${_probe_src}"
+                CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${_resolved_inc_dirs}"
+                CXX_STANDARD 17
+                CXX_STANDARD_REQUIRED ON
+                OUTPUT_VARIABLE _probe_out)
+        endif()
+        set(_probe_result "${_sluice_asio_probe_ok}")
+        unset(_sluice_asio_probe_ok CACHE)
+        if(_had_try_type)
+            set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_saved_try_type}")
+        else()
+            unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+        endif()
+        if(_probe_result)
+            set(_ok TRUE)
+        else()
+            if(_probe_out MATCHES "SLUICE_ASIO_PROBE_VERSION_TOO_OLD")
+                set(_err "Target ${_tgt_in} failed version check [SLUICE_ASIO_PROBE_VERSION_TOO_OLD] (requires ASIO_VERSION >= 103802). Probe output:\n${_probe_out}")
+            elseif(_probe_out MATCHES "SLUICE_ASIO_PROBE_MISSING_MACRO")
+                set(_err "Target ${_tgt_in} header lacks ASIO_VERSION [SLUICE_ASIO_PROBE_MISSING_MACRO]. Probe output:\n${_probe_out}")
+            else()
+                set(_err "Target ${_tgt_in} failed to compile/include <asio/version.hpp> [SLUICE_ASIO_PROBE_COMPILE_ERROR]. Probe output:\n${_probe_out}")
+            endif()
+        endif()
+        set(${_out_ok} "${_ok}" PARENT_SCOPE)
+        set(${_out_err} "${_err}" PARENT_SCOPE)
+    endfunction()
+
+    set(_sluice_asio_backend_id "")
+
+    # 4-step Asio resolution order (P3-B1 / P3-B2 / P3-B3 / P2-R3-B02):
+    # Step 1: Explicit SLUICE_ASIO_INCLUDE_DIR (highest priority; never falls back on failure)
+    if(NOT "${_sluice_asio_explicit_dir}" STREQUAL "")
+        _sluice_validate_asio_dir("${_sluice_asio_explicit_dir}" _sluice_asio_ok _sluice_asio_err_msg)
+        if(_sluice_asio_ok)
+            get_filename_component(_sluice_asio_real_dir "${_sluice_asio_explicit_dir}" REALPATH)
+            set(_sluice_asio_backend_id "DIR:${_sluice_asio_real_dir}")
+            if(NOT TARGET asio::asio)
+                add_library(asio::asio INTERFACE IMPORTED)
+                set_target_properties(asio::asio PROPERTIES
+                    INTERFACE_INCLUDE_DIRECTORIES "${_sluice_asio_explicit_dir}"
+                    INTERFACE_COMPILE_DEFINITIONS "ASIO_STANDALONE"
+                    SLUICE_ASIO_BACKEND_ID "${_sluice_asio_backend_id}"
+                )
+                if(WIN32)
+                    set_target_properties(asio::asio PROPERTIES
+                        INTERFACE_LINK_LIBRARIES "Threads::Threads;ws2_32;mswsock"
+                    )
+                else()
+                    set_target_properties(asio::asio PROPERTIES
+                        INTERFACE_LINK_LIBRARIES "Threads::Threads"
+                    )
+                endif()
+                set(_sluice_asio_link_target asio::asio)
+            else()
+                # Existing parent asio::asio target: keep it untouched and bind Sluice::asio
+                # to an isolated explicit target so explicit SLUICE_ASIO_INCLUDE_DIR wins!
+                if(NOT TARGET sluice_asio_explicit_backend)
+                    add_library(sluice_asio_explicit_backend INTERFACE IMPORTED)
+                    set_target_properties(sluice_asio_explicit_backend PROPERTIES
+                        INTERFACE_INCLUDE_DIRECTORIES "${_sluice_asio_explicit_dir}"
+                        INTERFACE_COMPILE_DEFINITIONS "ASIO_STANDALONE"
+                        SLUICE_ASIO_BACKEND_ID "${_sluice_asio_backend_id}"
+                    )
+                    if(WIN32)
+                        set_target_properties(sluice_asio_explicit_backend PROPERTIES
+                            INTERFACE_LINK_LIBRARIES "Threads::Threads;ws2_32;mswsock"
+                        )
+                    else()
+                        set_target_properties(sluice_asio_explicit_backend PROPERTIES
+                            INTERFACE_LINK_LIBRARIES "Threads::Threads"
+                        )
+                    endif()
+                endif()
+                set(_sluice_asio_link_target sluice_asio_explicit_backend)
+            endif()
+        endif()
+    # Step 2: Existing TARGET asio::asio
+    elseif(TARGET asio::asio)
+        _sluice_validate_asio_target(asio::asio _sluice_asio_ok _sluice_asio_err_msg)
+        if(_sluice_asio_ok)
+            set(_sluice_asio_link_target asio::asio)
+            get_target_property(_sluice_existing_id asio::asio SLUICE_ASIO_BACKEND_ID)
+            if(_sluice_existing_id)
+                set(_sluice_asio_backend_id "${_sluice_existing_id}")
+            else()
+                set(_sluice_asio_backend_id "TARGET:asio::asio")
+            endif()
+        endif()
+    else()
+        # Step 3: find_package(asio CONFIG QUIET)
+        find_package(asio CONFIG QUIET)
+        if(TARGET asio::asio)
+            _sluice_validate_asio_target(asio::asio _sluice_asio_ok _sluice_asio_err_msg)
+            if(_sluice_asio_ok)
+                set(_sluice_asio_link_target asio::asio)
+                get_target_property(_sluice_existing_id asio::asio SLUICE_ASIO_BACKEND_ID)
+                if(_sluice_existing_id)
+                    set(_sluice_asio_backend_id "${_sluice_existing_id}")
+                else()
+                    set(_sluice_asio_backend_id "TARGET:asio::asio")
+                endif()
+            endif()
+        else()
+            # Step 4: find_path fallback for header-only Asio installs (P3-B3)
+            unset(_sluice_asio_found_dir CACHE)
+            find_path(_sluice_asio_found_dir
+                NAMES asio/version.hpp
+                PATH_SUFFIXES include)
+            if(_sluice_asio_found_dir)
+                _sluice_validate_asio_dir("${_sluice_asio_found_dir}" _sluice_asio_ok _sluice_asio_err_msg)
+                if(_sluice_asio_ok)
+                    get_filename_component(_sluice_asio_real_dir "${_sluice_asio_found_dir}" REALPATH)
+                    set(_sluice_asio_backend_id "DIR:${_sluice_asio_real_dir}")
+                    add_library(asio::asio INTERFACE IMPORTED)
+                    set_target_properties(asio::asio PROPERTIES
+                        INTERFACE_INCLUDE_DIRECTORIES "${_sluice_asio_found_dir}"
+                        INTERFACE_COMPILE_DEFINITIONS "ASIO_STANDALONE"
+                        SLUICE_ASIO_BACKEND_ID "${_sluice_asio_backend_id}"
+                    )
+                    if(WIN32)
+                        set_target_properties(asio::asio PROPERTIES
+                            INTERFACE_LINK_LIBRARIES "Threads::Threads;ws2_32;mswsock"
+                        )
+                    else()
+                        set_target_properties(asio::asio PROPERTIES
+                            INTERFACE_LINK_LIBRARIES "Threads::Threads"
+                        )
+                    endif()
+                    set(_sluice_asio_link_target asio::asio)
+                endif()
+            else()
+                set(_sluice_asio_err_msg
+                    "SLUICE_ENABLE_ASIO / SLUICE_BUILD_ASIO_TESTS requires Standalone Asio >= 1.38.2 (provide -DSLUICE_ASIO_INCLUDE_DIR=<dir>, target asio::asio, asio-config.cmake, or install asio/version.hpp in CMAKE_PREFIX_PATH)")
+            endif()
+            unset(_sluice_asio_found_dir CACHE)
+        endif()
+    endif()
+
+    if(NOT _sluice_asio_ok)
+        message(FATAL_ERROR "${_sluice_asio_err_msg}")
+    endif()
+
     add_library(sluice_asio INTERFACE)
     add_library(Sluice::asio ALIAS sluice_asio)
-    target_link_libraries(sluice_asio INTERFACE sluice_cxx asio::asio)
+    target_link_libraries(sluice_asio INTERFACE sluice_cxx ${_sluice_asio_link_target})
+    set_target_properties(sluice_asio PROPERTIES SLUICE_ASIO_BACKEND_ID "${_sluice_asio_backend_id}")
 endif()
 
 configure_package_config_file(
@@ -513,6 +978,54 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/sluice.pc"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
 
+# R5-P2-B03 + R6-P2-B03: Never GLOB_RECURSE / blind-pick libclang_rt.*_cxx*.a across architectures.
+# Pass the exact detected sanitizer link options per matching config (plus Clang's
+# -fsanitize-link-c++-runtime when supported by the C driver via check_linker_flag with
+# semicolon-separated CMake list and per-config+flags cache variable), keeping non-sanitizer
+# configs (e.g. Release) on pure C linking with zero sanitizer runtime.
+function(_sluice_apply_c99_ubsan_linker target_name)
+    if(_sluice_c99_san_cfgs)
+        foreach(_ucfg IN LISTS _sluice_c99_san_cfgs)
+            set(_cfg_flags "${_sluice_c99_san_flags_${_ucfg}}")
+            foreach(_sf IN LISTS _cfg_flags)
+                target_link_options(${target_name} PRIVATE "$<$<CONFIG:${_ucfg}>:${_sf}>")
+            endforeach()
+            list(FIND _sluice_c99_ubsan_cxx_cfgs "${_ucfg}" _needs_cxx_rt)
+            if(NOT _needs_cxx_rt EQUAL -1)
+                set(_probe_flags ${_cfg_flags} "-fsanitize-link-c++-runtime")
+                string(MD5 _probe_hash "${_ucfg};${_probe_flags}")
+                set(_cache_var "_sluice_c_san_cxx_rt_${_probe_hash}")
+                check_linker_flag(C "${_probe_flags}" "${_cache_var}")
+                if(${_cache_var})
+                    target_link_options(${target_name} PRIVATE "$<$<CONFIG:${_ucfg}>:-fsanitize-link-c++-runtime>")
+                else()
+                    message(FATAL_ERROR
+                        "Sluice: C driver '${CMAKE_C_COMPILER_ID}' does not support "
+                        "(${_probe_flags}) for Multi-Config UBSan config '${_ucfg}' on ${target_name}; "
+                        "cannot link C99 example with Clang C++ UBSan runtime cleanly.")
+                endif()
+            endif()
+        endforeach()
+    elseif(_sluice_c99_single_san_flags OR _sluice_c99_single_needs_cxx_rt)
+        if(_sluice_c99_single_needs_cxx_rt)
+            set(_probe_flags ${_sluice_c99_single_san_flags} "-fsanitize-link-c++-runtime")
+            string(MD5 _probe_hash "single;${CMAKE_BUILD_TYPE};${_probe_flags}")
+            set(_cache_var "_sluice_c_san_cxx_rt_${_probe_hash}")
+            check_linker_flag(C "${_probe_flags}" "${_cache_var}")
+            if(${_cache_var})
+                target_link_options(${target_name} PRIVATE ${_sluice_c99_single_san_flags} "-fsanitize-link-c++-runtime")
+            else()
+                set_target_properties(${target_name} PROPERTIES LINKER_LANGUAGE CXX)
+                if(_sluice_c99_single_san_flags)
+                    target_link_options(${target_name} PRIVATE ${_sluice_c99_single_san_flags})
+                endif()
+            endif()
+        else()
+            target_link_options(${target_name} PRIVATE ${_sluice_c99_single_san_flags})
+        endif()
+    endif()
+endfunction()
+
 if(SLUICE_BUILD_TESTS)
     enable_testing()
 
@@ -524,9 +1037,7 @@ if(SLUICE_BUILD_TESTS)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    if(_sluice_c99_use_cxx_linker)
-        set_target_properties(test_c_abi_compat PROPERTIES LINKER_LANGUAGE CXX)
-    endif()
+    _sluice_apply_c99_ubsan_linker(test_c_abi_compat)
     target_compile_options(test_c_abi_compat PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_c_abi_compat COMMAND test_c_abi_compat)
 
@@ -629,9 +1140,7 @@ if(SLUICE_BUILD_TESTS)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    if(_sluice_c99_use_cxx_linker)
-        set_target_properties(test_v03_c99_cq PROPERTIES LINKER_LANGUAGE CXX)
-    endif()
+    _sluice_apply_c99_ubsan_linker(test_v03_c99_cq)
     target_compile_options(test_v03_c99_cq PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_v03_c99_cq COMMAND test_v03_c99_cq)
 
@@ -1343,13 +1852,14 @@ if(SLUICE_BUILD_TESTS)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         add_executable(test_asio_executor_smoke tests/test_asio_executor_smoke.cc)
-        target_link_libraries(test_asio_executor_smoke PRIVATE sluice asio::asio Threads::Threads)
+        target_link_libraries(test_asio_executor_smoke PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
         set_target_properties(test_asio_executor_smoke PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
         target_compile_options(test_asio_executor_smoke PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_asio_executor_smoke)
         add_test(NAME test_asio_executor_smoke COMMAND test_asio_executor_smoke)
 
         # test_asio_l2_contract relies on dynamic symbol interposition for 7 local
@@ -1357,7 +1867,7 @@ if(SLUICE_BUILD_TESTS)
         # from libsluice, so it requires SLUICE_BUILD_SHARED=ON.
         if(SLUICE_BUILD_SHARED)
             add_executable(test_asio_l2_contract tests/test_asio_l2_contract.cc)
-            target_link_libraries(test_asio_l2_contract PRIVATE sluice asio::asio Threads::Threads)
+            target_link_libraries(test_asio_l2_contract PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
             set_target_properties(test_asio_l2_contract PROPERTIES
                 CXX_STANDARD 20
                 CXX_STANDARD_REQUIRED ON
@@ -1365,6 +1875,7 @@ if(SLUICE_BUILD_TESTS)
                 ENABLE_EXPORTS ON
             )
             target_compile_options(test_asio_l2_contract PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+            sluice_apply_coro_ubsan_workaround(test_asio_l2_contract)
             if(WIN32)
                 # Defines 7 local slc_* C API stubs while linking sluice for slc_engine_*;
                 # suppress dllimport on Windows shared builds so MSVC /WX accepts local definitions.
@@ -1376,7 +1887,7 @@ if(SLUICE_BUILD_TESTS)
             add_test(NAME test_asio_l2_contract COMMAND test_asio_l2_contract)
 
             add_executable(test_asio_l2_contract_cxx17 tests/test_asio_l2_contract.cc)
-            target_link_libraries(test_asio_l2_contract_cxx17 PRIVATE sluice asio::asio Threads::Threads)
+            target_link_libraries(test_asio_l2_contract_cxx17 PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
             set_target_properties(test_asio_l2_contract_cxx17 PROPERTIES
                 CXX_STANDARD 17
                 CXX_STANDARD_REQUIRED ON
@@ -1394,24 +1905,201 @@ if(SLUICE_BUILD_TESTS)
         endif()
 
         add_executable(test_asio_real_l0 tests/test_asio_real_l0.cc)
-        target_link_libraries(test_asio_real_l0 PRIVATE sluice asio::asio Threads::Threads)
+        target_link_libraries(test_asio_real_l0 PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
         set_target_properties(test_asio_real_l0 PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
         target_compile_options(test_asio_real_l0 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_asio_real_l0)
         add_test(NAME test_asio_real_l0 COMMAND test_asio_real_l0)
 
         add_executable(test_asio_chaos tests/test_asio_chaos.cc)
-        target_link_libraries(test_asio_chaos PRIVATE sluice asio::asio Threads::Threads)
+        target_link_libraries(test_asio_chaos PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
         set_target_properties(test_asio_chaos PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
         target_compile_options(test_asio_chaos PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_asio_chaos)
         add_test(NAME test_asio_chaos COMMAND test_asio_chaos)
+
+        add_executable(test_v05_asio_upgrade_cxx20
+            tests/test_v05_asio_upgrade.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(test_v05_asio_upgrade_cxx20 PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(test_v05_asio_upgrade_cxx20 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_v05_asio_upgrade_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_upgrade_cxx20)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_upgrade_cxx20 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_upgrade_cxx20 COMMAND test_v05_asio_upgrade_cxx20)
+
+        add_executable(test_v05_asio_upgrade_cxx17
+            tests/test_v05_asio_upgrade.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(test_v05_asio_upgrade_cxx17 PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(test_v05_asio_upgrade_cxx17 PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_v05_asio_upgrade_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_upgrade_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_upgrade_cxx17 COMMAND test_v05_asio_upgrade_cxx17)
+
+        add_executable(test_v05_asio_cq_bridge_chaos tests/test_v05_asio_cq_bridge_chaos.cc)
+        target_link_libraries(test_v05_asio_cq_bridge_chaos PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
+        set_target_properties(test_v05_asio_cq_bridge_chaos PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_v05_asio_cq_bridge_chaos PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_cq_bridge_chaos)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_cq_bridge_chaos PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_cq_bridge_chaos COMMAND test_v05_asio_cq_bridge_chaos)
+
+        add_executable(test_v05_asio_nortti tests/test_v05_asio_nortti.cc)
+        target_link_libraries(test_v05_asio_nortti PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
+        set_target_properties(test_v05_asio_nortti PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        if(MSVC)
+            target_compile_options(test_v05_asio_nortti PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} /GR-)
+        else()
+            target_compile_options(test_v05_asio_nortti PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} -fno-rtti)
+        endif()
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_nortti)
+        add_test(NAME test_v05_asio_nortti COMMAND test_v05_asio_nortti)
+    endif()
+
+    if(SLUICE_BUILD_ASIO_MOCK_TESTS)
+        add_library(sluice_asio_mock INTERFACE)
+        target_include_directories(sluice_asio_mock INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/asio_mock/include")
+        target_compile_definitions(sluice_asio_mock INTERFACE
+            ASIO_STANDALONE=1
+            SLUICE_ASIO_DISABLE_LEGACY_DEFERRED_ADAPTER=1
+        )
+        target_link_libraries(sluice_asio_mock INTERFACE sluice Threads::Threads)
+
+        add_executable(test_v05_asio_upgrade_mock_cxx20
+            tests/test_v05_asio_upgrade.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(test_v05_asio_upgrade_mock_cxx20 PRIVATE sluice_asio_mock ${CMAKE_DL_LIBS})
+        set_target_properties(test_v05_asio_upgrade_mock_cxx20 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_v05_asio_upgrade_mock_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_upgrade_mock_cxx20)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_upgrade_mock_cxx20 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_upgrade_mock_cxx20 COMMAND test_v05_asio_upgrade_mock_cxx20)
+
+        add_executable(test_v05_asio_upgrade_mock_cxx17
+            tests/test_v05_asio_upgrade.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(test_v05_asio_upgrade_mock_cxx17 PRIVATE sluice_asio_mock ${CMAKE_DL_LIBS})
+        set_target_properties(test_v05_asio_upgrade_mock_cxx17 PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(test_v05_asio_upgrade_mock_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_upgrade_mock_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_upgrade_mock_cxx17 COMMAND test_v05_asio_upgrade_mock_cxx17)
+
+        add_executable(test_v05_asio_cq_bridge_chaos_mock tests/test_v05_asio_cq_bridge_chaos.cc)
+        target_link_libraries(test_v05_asio_cq_bridge_chaos_mock PRIVATE sluice_asio_mock)
+        set_target_properties(test_v05_asio_cq_bridge_chaos_mock PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_v05_asio_cq_bridge_chaos_mock PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_cq_bridge_chaos_mock)
+        if(SLUICE_ENABLE_TEST_HOOKS)
+            target_compile_definitions(test_v05_asio_cq_bridge_chaos_mock PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+        endif()
+        add_test(NAME test_v05_asio_cq_bridge_chaos_mock COMMAND test_v05_asio_cq_bridge_chaos_mock)
+
+        add_executable(test_v05_asio_nortti_mock tests/test_v05_asio_nortti.cc)
+        target_link_libraries(test_v05_asio_nortti_mock PRIVATE sluice_asio_mock)
+        set_target_properties(test_v05_asio_nortti_mock PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        if(MSVC)
+            target_compile_options(test_v05_asio_nortti_mock PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} /GR-)
+        else()
+            target_compile_options(test_v05_asio_nortti_mock PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} -fno-rtti)
+        endif()
+        sluice_apply_coro_ubsan_workaround(test_v05_asio_nortti_mock)
+        add_test(NAME test_v05_asio_nortti_mock COMMAND test_v05_asio_nortti_mock)
+
+        if(SLUICE_BUILD_SHARED)
+            add_executable(test_asio_l2_contract_mock_cxx20 tests/test_asio_l2_contract.cc)
+            target_link_libraries(test_asio_l2_contract_mock_cxx20 PRIVATE sluice_asio_mock)
+            set_target_properties(test_asio_l2_contract_mock_cxx20 PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+                ENABLE_EXPORTS ON
+            )
+            target_compile_options(test_asio_l2_contract_mock_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+            sluice_apply_coro_ubsan_workaround(test_asio_l2_contract_mock_cxx20)
+            if(WIN32)
+                target_compile_definitions(test_asio_l2_contract_mock_cxx20 PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+            endif()
+            if(SLUICE_ENABLE_TEST_HOOKS)
+                target_compile_definitions(test_asio_l2_contract_mock_cxx20 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+            endif()
+            add_test(NAME test_asio_l2_contract_mock_cxx20 COMMAND test_asio_l2_contract_mock_cxx20)
+
+            add_executable(test_asio_l2_contract_mock_cxx17 tests/test_asio_l2_contract.cc)
+            target_link_libraries(test_asio_l2_contract_mock_cxx17 PRIVATE sluice_asio_mock)
+            set_target_properties(test_asio_l2_contract_mock_cxx17 PROPERTIES
+                CXX_STANDARD 17
+                CXX_STANDARD_REQUIRED ON
+                CXX_EXTENSIONS OFF
+                ENABLE_EXPORTS ON
+            )
+            target_compile_options(test_asio_l2_contract_mock_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+            if(WIN32)
+                target_compile_definitions(test_asio_l2_contract_mock_cxx17 PRIVATE SLUICE_STATIC=1 SLC_STATIC=1)
+            endif()
+            if(SLUICE_ENABLE_TEST_HOOKS)
+                target_compile_definitions(test_asio_l2_contract_mock_cxx17 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+            endif()
+            add_test(NAME test_asio_l2_contract_mock_cxx17 COMMAND test_asio_l2_contract_mock_cxx17)
+        endif()
     endif()
 endif()
 
@@ -1425,9 +2113,7 @@ if(SLUICE_BUILD_EXAMPLES)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    if(_sluice_c99_use_cxx_linker)
-        set_target_properties(example_c99_gate_lane_committer PROPERTIES LINKER_LANGUAGE CXX)
-    endif()
+    _sluice_apply_c99_ubsan_linker(example_c99_gate_lane_committer)
     target_compile_options(example_c99_gate_lane_committer PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME example_c99_gate_lane_committer COMMAND example_c99_gate_lane_committer)
 
@@ -1472,9 +2158,7 @@ if(SLUICE_BUILD_EXAMPLES)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    if(_sluice_c99_use_cxx_linker)
-        set_target_properties(example_c99_host_backpressure_cq PROPERTIES LINKER_LANGUAGE CXX)
-    endif()
+    _sluice_apply_c99_ubsan_linker(example_c99_host_backpressure_cq)
     target_compile_options(example_c99_host_backpressure_cq PRIVATE
         ${SLUICE_TEST_COMPILE_OPTIONS}
         $<$<BOOL:${MSVC}>:/WX>
@@ -1511,17 +2195,15 @@ if(SLUICE_BUILD_EXAMPLES)
     add_test(NAME example_cxx20_coro_pipeline COMMAND example_cxx20_coro_pipeline)
 
     if(SLUICE_BUILD_ASIO_TESTS)
-        if(NOT TARGET asio::asio)
-            find_package(asio CONFIG REQUIRED)
-        endif()
         add_executable(example_asio_coro_pipeline examples/asio_coro_pipeline.cc)
-        target_link_libraries(example_asio_coro_pipeline PRIVATE sluice asio::asio Threads::Threads)
+        target_link_libraries(example_asio_coro_pipeline PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)
         set_target_properties(example_asio_coro_pipeline PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
         target_compile_options(example_asio_coro_pipeline PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(example_asio_coro_pipeline)
         add_test(NAME example_asio_coro_pipeline COMMAND example_asio_coro_pipeline)
     endif()
 endif()

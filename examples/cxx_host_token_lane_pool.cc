@@ -36,25 +36,31 @@ struct UpstreamSlot {
 struct HostWaker {
     std::mutex mu;
     std::condition_variable cv;
-    bool signaled = false;
+    std::atomic<uint32_t> pending{0u};
 
     static void wake(void* ctx) noexcept {
         auto* self = static_cast<HostWaker*>(ctx);
         // Contract (sluice_c.h): wake_fn MUST NOT block on any lock held by the consumer.
+        // Publish pending=1 BEFORE try_lock. If try_lock contends with the consumer entering
+        // wait_for, wakeup may coalesce or be delayed up to the bounded wait timeout (bounded
+        // polling progress; callers always re-drain CQ upon return). Production event loops
+        // should use persistent non-blocking OS primitives (eventfd / self-pipe / IOCP).
+        self->pending.store(1u, std::memory_order_release);
         std::unique_lock<std::mutex> lk(self->mu, std::try_to_lock);
-        if (!lk.owns_lock()) {
-            return;
+        if (lk.owns_lock()) {
+            self->cv.notify_one();
         }
-        self->signaled = true;
-        self->cv.notify_one();
     }
 
     void wait_bounded_ms(uint32_t ms) noexcept {
         std::unique_lock<std::mutex> lk(mu);
-        if (!signaled) {
-            (void)cv.wait_for(lk, std::chrono::milliseconds(ms));
+        if (pending.exchange(0u, std::memory_order_acq_rel) == 0u) {
+            // Only clear pending when actually consuming it inside the predicate so a
+            // newly published wake flag is never unconditionally clobbered on timeout.
+            (void)cv.wait_for(lk, std::chrono::milliseconds(ms), [this]() noexcept {
+                return pending.exchange(0u, std::memory_order_acq_rel) != 0u;
+            });
         }
-        signaled = false;
     }
 };
 
@@ -280,7 +286,9 @@ int main() {
     EX_CHECK(admit_async_permit(lane, cq.ref(), reqs[5], 0x1005u, remaining).has_value());
 
     // Drain until req[4] completes (already complete if locally fast-rejected, else expires via 1ms ACTIVE timer)
+    // P2-R2-M07 / P2-R3-M08: both drain loops share a single 15s monotonic deadline, checked inside inner drain too.
     CqEvent ev_buf[16];
+    const auto overall_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (!reqs[4].completed) {
         for (;;) {
             auto res = cq.drain(Span<CqEvent>(ev_buf, 16u));
@@ -290,8 +298,16 @@ int main() {
             if (!res.has_more()) {
                 break;
             }
+            if (std::chrono::steady_clock::now() >= overall_deadline) {
+                std::fprintf(stderr, "EXAMPLE TIMEOUT in inner drain waiting for req[4] (remaining=%d)\n", remaining);
+                std::abort();
+            }
         }
         if (!reqs[4].completed) {
+            if (std::chrono::steady_clock::now() >= overall_deadline) {
+                std::fprintf(stderr, "EXAMPLE TIMEOUT waiting for req[4] completion (remaining=%d)\n", remaining);
+                std::abort();
+            }
             waker.wait_bounded_ms(5u);
         }
     }
@@ -316,8 +332,20 @@ int main() {
             if (!res.has_more()) {
                 break;
             }
+            if (std::chrono::steady_clock::now() >= overall_deadline) {
+                std::fprintf(stderr,
+                             "EXAMPLE TIMEOUT in inner main CQ drain loop (remaining=%d, in_flight_io=%d)\n",
+                             remaining, in_flight_io_count.load(std::memory_order_acquire));
+                std::abort();
+            }
         }
         if (remaining > 0 || in_flight_io_count.load(std::memory_order_acquire) > 0) {
+            if (std::chrono::steady_clock::now() >= overall_deadline) {
+                std::fprintf(stderr,
+                             "EXAMPLE TIMEOUT in main CQ drain loop (remaining=%d, in_flight_io=%d)\n",
+                             remaining, in_flight_io_count.load(std::memory_order_acquire));
+                std::abort();
+            }
             waker.wait_bounded_ms(10u);
         }
     }

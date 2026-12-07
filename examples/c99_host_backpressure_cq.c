@@ -35,17 +35,21 @@
         }                                                                       \
     } while (0)
 
-/* Simulated external event-loop waker (cross-platform bounded wait, zero sockets) */
+/* Simulated external event-loop waker (cross-platform bounded wait, zero sockets).
+ * Production event loops should use eventfd / self-pipe / IOCP for lock-free wakeups
+ * rather than increasing timeout_ms or switching to an unbounded blocking cond_wait. */
 typedef struct host_waker_s {
 #if defined(_WIN32)
     SRWLOCK            mu;
     CONDITION_VARIABLE cv;
+    volatile LONG      pending;
+    volatile LONG      wake_count;
 #else
     pthread_mutex_t    mu;
     pthread_cond_t     cv;
-#endif
-    int                signaled;
+    int                pending;
     int                wake_count;
+#endif
 } host_waker_t;
 
 static void host_waker_init(host_waker_t* w) {
@@ -70,33 +74,35 @@ static void host_waker_destroy(host_waker_t* w) {
 
 static void host_wake_fn(void* wake_ctx) {
     host_waker_t* w = (host_waker_t*)wake_ctx;
-    /* Contract (sluice_c.h): wake_fn MUST NOT block on any lock held by the consumer. */
+    /* Contract (sluice_c.h): wake_fn MUST NOT block on any lock held by the consumer.
+     * Publish pending=1 BEFORE trylock. If trylock contends with the consumer entering
+     * timedwait, notifications may coalesce or be delayed up to timeout_ms (bounded
+     * polling progress; callers always re-drain CQ upon return). Production hosts should
+     * use persistent non-blocking OS primitives (eventfd / self-pipe / IOCP). */
 #if defined(_WIN32)
-    if (!TryAcquireSRWLockExclusive(&w->mu)) {
-        return;
+    InterlockedExchange(&w->pending, 1);
+    InterlockedIncrement(&w->wake_count);
+    if (TryAcquireSRWLockExclusive(&w->mu)) {
+        WakeConditionVariable(&w->cv);
+        ReleaseSRWLockExclusive(&w->mu);
     }
-    w->signaled = 1;
-    w->wake_count += 1;
-    WakeConditionVariable(&w->cv);
-    ReleaseSRWLockExclusive(&w->mu);
 #else
-    if (pthread_mutex_trylock(&w->mu) != 0) {
-        return;
+    __atomic_store_n(&w->pending, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&w->wake_count, 1, __ATOMIC_RELAXED);
+    if (pthread_mutex_trylock(&w->mu) == 0) {
+        (void)pthread_cond_signal(&w->cv);
+        (void)pthread_mutex_unlock(&w->mu);
     }
-    w->signaled = 1;
-    w->wake_count += 1;
-    (void)pthread_cond_signal(&w->cv);
-    (void)pthread_mutex_unlock(&w->mu);
 #endif
 }
 
 static void host_waker_wait_bounded_ms(host_waker_t* w, uint32_t timeout_ms) {
 #if defined(_WIN32)
     AcquireSRWLockExclusive(&w->mu);
-    if (!w->signaled) {
+    if (InterlockedExchange(&w->pending, 0) == 0) {
         (void)SleepConditionVariableSRW(&w->cv, &w->mu, (DWORD)timeout_ms, 0);
+        /* Leave any freshly published pending flag intact for the caller's re-drain/next cycle. */
     }
-    w->signaled = 0;
     ReleaseSRWLockExclusive(&w->mu);
 #else
     struct timespec ts;
@@ -108,10 +114,10 @@ static void host_waker_wait_bounded_ms(host_waker_t* w, uint32_t timeout_ms) {
         ts.tv_nsec -= 1000000000L;
     }
     (void)pthread_mutex_lock(&w->mu);
-    if (!w->signaled) {
+    if (__atomic_exchange_n(&w->pending, 0, __ATOMIC_ACQ_REL) == 0) {
         (void)pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+        /* Leave any freshly published pending flag intact for the caller's re-drain/next cycle. */
     }
-    w->signaled = 0;
     (void)pthread_mutex_unlock(&w->mu);
 #endif
 }
@@ -341,6 +347,16 @@ static void dispatch_cq_event(
     }
 }
 
+static uint64_t host_monotonic_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    EX_CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
 static void run_main_event_loop(
     slc_engine_t eng,
     slc_gate_t gate,
@@ -350,6 +366,8 @@ static void run_main_event_loop(
     int target_done,
     int* stale_gate_released,
     int* stale_user_ignored) {
+    /* P2-R2-M07: bound total runtime with a monotonic deadline so missing terminal events fail safely. */
+    const uint64_t deadline_ms = host_monotonic_ms() + 15000u;
     while (*done_count < target_done) {
         slc_cq_event_t evs[8];
         uint32_t flags = 0u;
@@ -361,8 +379,18 @@ static void run_main_event_loop(
             if ((flags & SLC_CQ_FLAG_MORE) == 0u) {
                 break;
             }
+            if (host_monotonic_ms() >= deadline_ms) {
+                fprintf(stderr, "EXAMPLE TIMEOUT in run_main_event_loop (inner drain): done=%d target=%d\n",
+                        *done_count, target_done);
+                abort();
+            }
         }
         if (*done_count < target_done) {
+            if (host_monotonic_ms() >= deadline_ms) {
+                fprintf(stderr, "EXAMPLE TIMEOUT in run_main_event_loop: done=%d target=%d\n",
+                        *done_count, target_done);
+                abort();
+            }
             host_waker_wait_bounded_ms(waker, 10u);
         }
     }
@@ -660,6 +688,6 @@ int main(void) {
     EX_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
     host_waker_destroy(&waker);
 
-    printf("example_c99_host_backpressure_cq passed (wakes=%d)\n", waker.wake_count);
+    printf("example_c99_host_backpressure_cq passed (wakes=%d)\n", (int)waker.wake_count);
     return 0;
 }

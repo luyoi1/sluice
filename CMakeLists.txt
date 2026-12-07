@@ -1275,6 +1275,54 @@ if(SLUICE_BUILD_TESTS)
     target_compile_options(test_v06_abi_v14_compat PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
     add_test(NAME test_v06_abi_v14_compat COMMAND test_v06_abi_v14_compat)
 
+    add_executable(test_v06_cxx_noexcept_cxx17 tests/test_v06_cxx_noexcept.cc)
+    target_link_libraries(test_v06_cxx_noexcept_cxx17 PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(test_v06_cxx_noexcept_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v06_cxx_noexcept_cxx17 PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v06_cxx_noexcept_cxx17 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_v06_cxx_noexcept_cxx17 COMMAND test_v06_cxx_noexcept_cxx17)
+
+    add_executable(test_v06_cxx_noexcept_cxx20 tests/test_v06_cxx_noexcept.cc)
+    target_link_libraries(test_v06_cxx_noexcept_cxx20 PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v06_cxx_noexcept_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v06_cxx_noexcept_cxx20 PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v06_cxx_noexcept_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_v06_cxx_noexcept_cxx20)
+    add_test(NAME test_v06_cxx_noexcept_cxx20 COMMAND test_v06_cxx_noexcept_cxx20)
+
+    add_executable(test_v06_cxx_runtime
+        tests/test_v06_cxx_runtime.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v06_cxx_runtime PRIVATE Sluice::cxx_coro Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_v06_cxx_runtime PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v06_cxx_runtime PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v06_cxx_runtime)
+    add_test(NAME test_v06_cxx_runtime COMMAND test_v06_cxx_runtime)
+    set_tests_properties(test_v06_cxx_runtime PROPERTIES TIMEOUT 90)
+
     add_executable(test_v04_wave1_cxx_noexcept_cxx17 tests/test_v04_wave1_cxx_noexcept.cc)
     target_link_libraries(test_v04_wave1_cxx_noexcept_cxx17 PRIVATE Sluice::cxx Threads::Threads)
     set_target_properties(test_v04_wave1_cxx_noexcept_cxx17 PROPERTIES
@@ -2235,6 +2283,20 @@ if(SLUICE_BUILD_EXAMPLES)
     target_compile_definitions(example_cxx20_coro_pipeline PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
     sluice_apply_coro_ubsan_workaround(example_cxx20_coro_pipeline)
     add_test(NAME example_cxx20_coro_pipeline COMMAND example_cxx20_coro_pipeline)
+
+    add_executable(example_cxx_streaming_committer_resize examples/cxx_streaming_committer_resize.cc)
+    target_link_libraries(example_cxx_streaming_committer_resize PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(example_cxx_streaming_committer_resize PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx_streaming_committer_resize PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(example_cxx_streaming_committer_resize)
+    add_test(NAME example_cxx_streaming_committer_resize COMMAND example_cxx_streaming_committer_resize)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         add_executable(example_asio_coro_pipeline examples/asio_coro_pipeline.cc)

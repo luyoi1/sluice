@@ -131,6 +131,24 @@ public:
         return status_from_raw(slc_gate_shrink_lease(gate_, token_, new_bytes));
     }
 
+    /// @SLUICE_1.5 atomic in-place lease resize keeping current lane class (SLC_LANE_KEEP).
+    [[nodiscard]] Status try_resize(int64_t new_bytes) noexcept {
+        if (!valid()) {
+            return Error::invalid_arg;
+        }
+        return status_from_raw(
+            slc_gate_try_resize_lease(gate_, token_, SLC_LANE_KEEP, new_bytes));
+    }
+
+    /// @SLUICE_1.5 atomic in-place lease resize with optional FAST<->SLOW migration.
+    [[nodiscard]] Status try_resize(LaneClass new_cls, int64_t new_bytes) noexcept {
+        if (!valid()) {
+            return Error::invalid_arg;
+        }
+        return status_from_raw(slc_gate_try_resize_lease(
+            gate_, token_, static_cast<slc_lane_class_t>(new_cls), new_bytes));
+    }
+
 private:
     constexpr Lease(slc_gate_t gate, slc_lease_token_t token) noexcept
         : gate_(gate), token_(token) {}
@@ -531,6 +549,27 @@ public:
         return status_from_raw(slc_gate_shrink_lease(handle_, lease, new_bytes));
     }
 
+    /// @SLUICE_1.5 atomic in-place lease resize keeping current lane class (SLC_LANE_KEEP).
+    [[nodiscard]] Status try_resize_lease_raw(
+        slc_lease_token_t lease, int64_t new_bytes) const noexcept {
+        return status_from_raw(
+            slc_gate_try_resize_lease(handle_, lease, SLC_LANE_KEEP, new_bytes));
+    }
+
+    /// @SLUICE_1.5 atomic in-place lease resize with explicit lane class.
+    [[nodiscard]] Status try_resize_lease_raw(
+        slc_lease_token_t lease, LaneClass new_cls, int64_t new_bytes) const noexcept {
+        return status_from_raw(slc_gate_try_resize_lease(
+            handle_, lease, static_cast<slc_lane_class_t>(new_cls), new_bytes));
+    }
+
+    /// @SLUICE_1.5 dynamic runtime ByteGate budget reconfiguration.
+    [[nodiscard]] Status set_budget(
+        int64_t new_total_bytes, int64_t new_fast_reserve_bytes) const noexcept {
+        return status_from_raw(
+            slc_gate_set_budget(handle_, new_total_bytes, new_fast_reserve_bytes));
+    }
+
     [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {
         slc_gate_stats_t raw{};
         raw.struct_size = static_cast<uint32_t>(sizeof(raw));
@@ -825,6 +864,24 @@ public:
 
     [[nodiscard]] Status shrink_lease_raw(slc_lease_token_t lease, int64_t new_bytes) noexcept {
         return ref().shrink_lease_raw(lease, new_bytes);
+    }
+
+    /// @SLUICE_1.5 atomic in-place lease resize keeping current lane class (SLC_LANE_KEEP).
+    [[nodiscard]] Status try_resize_lease_raw(
+        slc_lease_token_t lease, int64_t new_bytes) noexcept {
+        return ref().try_resize_lease_raw(lease, new_bytes);
+    }
+
+    /// @SLUICE_1.5 atomic in-place lease resize with explicit lane class.
+    [[nodiscard]] Status try_resize_lease_raw(
+        slc_lease_token_t lease, LaneClass new_cls, int64_t new_bytes) noexcept {
+        return ref().try_resize_lease_raw(lease, new_cls, new_bytes);
+    }
+
+    /// @SLUICE_1.5 dynamic runtime ByteGate budget reconfiguration.
+    [[nodiscard]] Status set_budget(
+        int64_t new_total_bytes, int64_t new_fast_reserve_bytes) noexcept {
+        return ref().set_budget(new_total_bytes, new_fast_reserve_bytes);
     }
 
     [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {

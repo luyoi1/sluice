@@ -1532,7 +1532,173 @@ if ! grep -q 'slc_thread_context_flags@SLUICE_1\.5' "$WORK_DIR/v2_neg_1_5.log"; 
   cat "$WORK_DIR/v2_neg_1_5.log" >&2
   exit 1
 fi
-echo "Part 3b (<sluice/cxx.hpp> 1.0-only zero symbol-version creep) verified across C++17/20 & -O0/-O2: no-exception TU exact 38/38 @SLUICE_1.0, exception TU non-empty @SLUICE_1.0 subset (ZERO SLUICE_1.1/1.2/1.3/1.4/1.5; negative controls caught @SLUICE_1.2, @SLUICE_1.4 & @SLUICE_1.5)"
+
+# Wave D Part 3b + M10 + R2-M3: default coro::sync_wait (all 4 Task/ThrowingTask x no-disp/with-disp
+# overloads) MUST have ZERO @SLUICE_1.5 symbol-version creep even at -O0 -fno-inline (R3-M8/D-M13),
+# while each of the 8 individual (Task/ThrowingTask x no-disp/with-disp x sync_wait_checked/macro)
+# negative-control binaries MUST independently import UND slc_thread_context_flags@SLUICE_1.5.
+# Always capture readelf output and anchor version tokens to whitespace or end-of-line.
+check_dynsym_no_v15() {
+  local bin="$1"
+  local label="$2"
+  local out_file="$3"
+  if ! readelf -W --dyn-syms "$bin" > "$out_file" 2>&1; then
+    echo "[FAIL] readelf failed on $label ($bin)!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if ! grep -Eq 'UND[[:space:]]+slc_engine_create@SLUICE_1\.0([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label dynsym missing expected UND slc_engine_create@SLUICE_1.0!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if grep -Eq 'SLUICE_1\.5([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label at -O0 -fno-inline unexpectedly imported @SLUICE_1.5!" >&2
+    grep 'SLUICE_' "$out_file" >&2 || true
+    exit 1
+  fi
+}
+
+check_dynsym_has_v15_ctx() {
+  local bin="$1"
+  local label="$2"
+  local out_file="$3"
+  if ! readelf -W --dyn-syms "$bin" > "$out_file" 2>&1; then
+    echo "[FAIL] readelf failed on $label ($bin)!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if ! grep -Eq 'UND[[:space:]]+slc_thread_context_flags@SLUICE_1\.5([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label did not import UND slc_thread_context_flags@SLUICE_1.5!" >&2
+    grep 'SLUICE_' "$out_file" >&2 || true
+    exit 1
+  fi
+}
+
+cat > "$WORK_DIR/probe_coro_sync_wait_1_0.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    auto st1 = sluice::cxx::coro::sync_wait(*eng_r, trivial_task());
+    auto st2 = sluice::cxx::coro::sync_wait(*eng_r, trivial_task(), disp);
+    (void)disp.shutdown();
+    return (st1.has_value() && st2.has_value()) ? 0 : 3;
+}
+EOF
+"$CXX_BIN" -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+  -I"$REPO_ROOT/include" "$WORK_DIR/probe_coro_sync_wait_1_0.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$WORK_DIR/probe_coro_sync_wait_1_0"
+check_dynsym_no_v15 "$WORK_DIR/probe_coro_sync_wait_1_0" "coro::sync_wait(Task, no-disp/with-disp)" \
+  "$WORK_DIR/probe_coro_sync_wait_1_0.dynsym"
+
+cat > "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    const int r1 = sluice::cxx::coro::sync_wait(*eng_r, trivial_throwing());
+    const int r2 = sluice::cxx::coro::sync_wait(*eng_r, trivial_throwing(), disp);
+    (void)disp.shutdown();
+    return (r1 == 7 && r2 == 7) ? 0 : 3;
+}
+EOF
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+  -I"$REPO_ROOT/include" "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$WORK_DIR/probe_coro_throwing_sync_wait_1_0"
+check_dynsym_no_v15 "$WORK_DIR/probe_coro_throwing_sync_wait_1_0" "coro::sync_wait(ThrowingTask, no-disp/with-disp)" \
+  "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.dynsym"
+
+# R2-M3: 8 independent per-overload negative-control binaries (Task/ThrowingTask x no-disp/with-disp x
+# sync_wait_checked / SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1) so no overload can mask another!
+cat > "$WORK_DIR/probe_task_nodisp_base.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    auto st = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_task());
+    return st.has_value() ? 0 : 2;
+}
+EOF
+cat > "$WORK_DIR/probe_task_disp_base.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    auto st = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_task(), disp);
+    (void)disp.shutdown();
+    return st.has_value() ? 0 : 3;
+}
+EOF
+cat > "$WORK_DIR/probe_throwing_nodisp_base.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    const int r = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_throwing());
+    return (r == 7) ? 0 : 2;
+}
+EOF
+cat > "$WORK_DIR/probe_throwing_disp_base.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    const int r = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_throwing(), disp);
+    (void)disp.shutdown();
+    return (r == 7) ? 0 : 3;
+}
+EOF
+
+# 1-4: sync_wait_checked per overload (4 independent binaries)
+for spec in \
+  "task_nodisp:probe_task_nodisp_base.cc:-fno-exceptions -fno-rtti" \
+  "task_disp:probe_task_disp_base.cc:-fno-exceptions -fno-rtti" \
+  "throwing_nodisp:probe_throwing_nodisp_base.cc:" \
+  "throwing_disp:probe_throwing_disp_base.cc:"; do
+  IFS=':' read -r tag src extra_flags <<< "$spec"
+  # shellcheck disable=SC2086
+  "$CXX_BIN" -std=c++20 $extra_flags -DSYNC_WAIT_CALL=sync_wait_checked \
+    -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+    -I"$REPO_ROOT/include" "$WORK_DIR/$src" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/probe_${tag}_checked"
+  check_dynsym_has_v15_ctx "$WORK_DIR/probe_${tag}_checked" \
+    "coro::sync_wait_checked(${tag})" "$WORK_DIR/probe_${tag}_checked.dynsym"
+done
+
+# 5-8: SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 per overload (4 independent binaries)
+for spec in \
+  "task_nodisp:probe_task_nodisp_base.cc:-fno-exceptions -fno-rtti" \
+  "task_disp:probe_task_disp_base.cc:-fno-exceptions -fno-rtti" \
+  "throwing_nodisp:probe_throwing_nodisp_base.cc:" \
+  "throwing_disp:probe_throwing_disp_base.cc:"; do
+  IFS=':' read -r tag src extra_flags <<< "$spec"
+  # shellcheck disable=SC2086
+  "$CXX_BIN" -std=c++20 $extra_flags -DSYNC_WAIT_CALL=sync_wait -DSLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 \
+    -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+    -I"$REPO_ROOT/include" "$WORK_DIR/$src" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/probe_${tag}_v15_macro"
+  check_dynsym_has_v15_ctx "$WORK_DIR/probe_${tag}_v15_macro" \
+    "SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 (${tag})" "$WORK_DIR/probe_${tag}_v15_macro.dynsym"
+done
+
+echo "Part 3b (<sluice/cxx.hpp> 1.0-only zero symbol-version creep) verified across C++17/20 & -O0/-O2: no-exception TU exact 38/38 @SLUICE_1.0, exception TU non-empty @SLUICE_1.0 subset, 2 default coro::sync_wait + 8 isolated per-overload sync_wait_checked/v15-macro binaries verified at -O0 -fno-inline (negative controls caught @SLUICE_1.2, @SLUICE_1.4 & @SLUICE_1.5)"
 
 # ==============================================================================
 # Part 4: Frozen v0.2.0 header probe (tests/abi/v1_2/sluice/sluice_c.h)

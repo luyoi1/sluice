@@ -168,6 +168,42 @@ struct OpAttrs {
 
 static_assert(std::is_aggregate_v<OpAttrs>, "OpAttrs must remain an aggregate");
 
+/**
+ * Aggregate configuration for OrderedCommitter::create_ex / StreamingOrderedCommitter /
+ * TypedStreamingCommitter (SLUICE_1.5).
+ * Note (M4): `drain_mode` defaults to `CommitterDrainMode::engine_p0`.
+ * `CommitPullResult::ownership_taken()` (SLC_COMMIT_OWNERSHIP_TAKEN) is ONLY honored in
+ * `CommitterDrainMode::manual_pull`; under `engine_p0`, L0 still invokes the destroy callback.
+ */
+struct CommitterConfig {
+    uint64_t total_items = 0u;
+    uint32_t max_reorder_window = 0u;
+    CommitterDrainMode drain_mode = CommitterDrainMode::engine_p0;
+    CqRef ready_cq{};
+    slc_cq_node_t* ready_node = nullptr;
+    void* ready_user_ctx = nullptr;
+    uint64_t ready_user_tag = 0u;
+    uint32_t flags = 0u;
+
+    [[nodiscard]] Status to_raw(slc_committer_options_t& out) const noexcept {
+        const slc_err_t rc = slc_committer_options_init(&out, sizeof(out));
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        out.total_items = total_items;
+        out.max_reorder_window = max_reorder_window;
+        out.drain_mode = static_cast<uint32_t>(drain_mode);
+        out.ready_cq_or_null = ready_cq.native_handle();
+        out.ready_node_or_null = ready_node;
+        out.ready_user_ctx = ready_user_ctx;
+        out.ready_user_tag = ready_user_tag;
+        out.flags = flags;
+        return Status::ok();
+    }
+};
+
+static_assert(std::is_aggregate_v<CommitterConfig>, "CommitterConfig must remain an aggregate");
+
 class SlotWorkspaceOps;
 class LaneOps;
 

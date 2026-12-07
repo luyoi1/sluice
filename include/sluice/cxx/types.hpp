@@ -70,13 +70,94 @@ enum class GroupState : uint32_t {
 };
 
 enum class CqEventKind : uint32_t {
-    gate           = SLC_CQ_EVENT_GATE,
-    lane           = SLC_CQ_EVENT_LANE,
-    user_node      = SLC_CQ_EVENT_USER_NODE,
-    group_drained  = SLC_CQ_EVENT_GROUP_DRAINED,
-    committer_done = SLC_CQ_EVENT_COMMITTER_DONE,
-    lane_permit    = SLC_CQ_EVENT_LANE_PERMIT,
+    gate            = SLC_CQ_EVENT_GATE,
+    lane            = SLC_CQ_EVENT_LANE,
+    user_node       = SLC_CQ_EVENT_USER_NODE,
+    group_drained   = SLC_CQ_EVENT_GROUP_DRAINED,
+    committer_done  = SLC_CQ_EVENT_COMMITTER_DONE,
+    lane_permit     = SLC_CQ_EVENT_LANE_PERMIT,
+    committer_ready = SLC_CQ_EVENT_COMMITTER_READY,
 };
+
+enum class CommitterDrainMode : uint32_t {
+    engine_p0   = SLC_COMMITTER_DRAIN_ENGINE_P0,
+    manual_pull = SLC_COMMITTER_DRAIN_MANUAL_PULL,
+};
+
+/**
+ * Four-state return value for SLUICE_1.5 MANUAL_PULL streaming commit sinks.
+ * Eliminates raw magic integer 2 (SLC_COMMIT_OWNERSHIP_TAKEN) misuse.
+ */
+struct CommitPullResult {
+    constexpr CommitPullResult() noexcept = default;
+    constexpr explicit CommitPullResult(slc_err_t raw) noexcept : raw_(raw) {}
+
+    [[nodiscard]] static constexpr CommitPullResult ok() noexcept {
+        return CommitPullResult(SLC_OK);
+    }
+
+    [[nodiscard]] static constexpr CommitPullResult ownership_taken() noexcept {
+        return CommitPullResult(SLC_COMMIT_OWNERSHIP_TAKEN);
+    }
+
+    [[nodiscard]] static constexpr CommitPullResult busy() noexcept {
+        return CommitPullResult(SLC_ERR_BUSY);
+    }
+
+    [[nodiscard]] static constexpr CommitPullResult error(Error err) noexcept {
+        return CommitPullResult(to_raw(err));
+    }
+
+    [[nodiscard]] constexpr slc_err_t raw_code() const noexcept { return raw_; }
+    [[nodiscard]] constexpr bool is_ok() const noexcept { return raw_ == SLC_OK; }
+    [[nodiscard]] constexpr bool is_ownership_taken() const noexcept {
+        return raw_ == SLC_COMMIT_OWNERSHIP_TAKEN;
+    }
+    [[nodiscard]] constexpr bool is_busy() const noexcept { return raw_ == SLC_ERR_BUSY; }
+    [[nodiscard]] constexpr bool is_error() const noexcept {
+        return !is_ok() && !is_ownership_taken() && !is_busy();
+    }
+
+private:
+    slc_err_t raw_ = SLC_OK;
+};
+
+enum class ThreadContextFlags : uint32_t {
+    none            = 0u,
+    in_worker       = SLC_THREAD_CTX_IN_WORKER,
+    in_callback     = SLC_THREAD_CTX_IN_CALLBACK,
+    in_timer        = SLC_THREAD_CTX_IN_TIMER,
+    in_wake_fn      = SLC_THREAD_CTX_IN_WAKE_FN,
+    in_committer_cb = SLC_THREAD_CTX_IN_COMMITTER_CB,
+};
+
+[[nodiscard]] constexpr ThreadContextFlags operator|(
+    ThreadContextFlags lhs, ThreadContextFlags rhs) noexcept {
+    return static_cast<ThreadContextFlags>(
+        static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
+}
+
+[[nodiscard]] constexpr ThreadContextFlags operator&(
+    ThreadContextFlags lhs, ThreadContextFlags rhs) noexcept {
+    return static_cast<ThreadContextFlags>(
+        static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
+}
+
+constexpr ThreadContextFlags& operator|=(
+    ThreadContextFlags& lhs, ThreadContextFlags rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+
+[[nodiscard]] constexpr bool has_flag(
+    ThreadContextFlags value, ThreadContextFlags flag) noexcept {
+    return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+/// @SLUICE_1.5 read-only query of current thread's Sluice execution context.
+[[nodiscard]] inline ThreadContextFlags current_thread_context() noexcept {
+    return static_cast<ThreadContextFlags>(slc_thread_context_flags());
+}
 
 enum class CqDrainFlags : uint32_t {
     none            = 0u,
@@ -318,6 +399,74 @@ struct is_nothrow_typed_sink_ctx_impl
           is_nothrow_typed_sink_ref_ctx_impl<Fn, T, Ctx>,
           is_nothrow_typed_sink_ptr_ctx_impl<Fn, T, Ctx>> {};
 
+// R2-M1: Exact 64-bit ordinal probe preventing implicit uint64_t -> uint32_t (or other arithmetic)
+// narrowing in SLUICE_1.5 streaming sink traits; zero runtime overhead (unevaluated context only).
+struct ExactUint64Arg {
+    operator uint64_t() const noexcept;
+    template <typename U,
+              std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<U, uint64_t>, int> = 0>
+    operator U() const = delete;
+};
+
+template <typename Ret, typename Fn, typename... RestArgs>
+struct is_nothrow_streaming_invocable_exact_impl
+    : std::conjunction<
+          is_nothrow_invocable_exact_impl<Ret, Fn, uint64_t, RestArgs...>,
+          is_nothrow_invocable_exact_impl<Ret, Fn, ExactUint64Arg, RestArgs...>> {};
+
+// SLUICE_1.5 64-bit streaming committer sink traits (returning CommitPullResult, Status, or slc_err_t)
+template <typename Fn, typename T, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_streaming_sink_ref_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_streaming_sink_ref_impl<Fn, T, true>
+    : std::disjunction<
+          is_nothrow_streaming_invocable_exact_impl<CommitPullResult, Fn&, T&>,
+          is_nothrow_streaming_invocable_exact_impl<Status, Fn&, T&>,
+          is_nothrow_streaming_invocable_exact_impl<slc_err_t, Fn&, T&>> {};
+
+template <typename Fn, typename T, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_streaming_sink_ptr_impl : std::false_type {};
+
+template <typename Fn, typename T>
+struct is_nothrow_streaming_sink_ptr_impl<Fn, T, true>
+    : std::disjunction<
+          is_nothrow_streaming_invocable_exact_impl<CommitPullResult, Fn&, T*>,
+          is_nothrow_streaming_invocable_exact_impl<Status, Fn&, T*>,
+          is_nothrow_streaming_invocable_exact_impl<slc_err_t, Fn&, T*>> {};
+
+template <typename Fn, typename T>
+struct is_nothrow_streaming_sink_impl
+    : std::disjunction<
+          is_nothrow_streaming_sink_ref_impl<Fn, T>,
+          is_nothrow_streaming_sink_ptr_impl<Fn, T>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_streaming_sink_ref_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_streaming_sink_ref_ctx_impl<Fn, T, Ctx, true>
+    : std::disjunction<
+          is_nothrow_streaming_invocable_exact_impl<CommitPullResult, Fn&, T&, Ctx*>,
+          is_nothrow_streaming_invocable_exact_impl<Status, Fn&, T&, Ctx*>,
+          is_nothrow_streaming_invocable_exact_impl<slc_err_t, Fn&, T&, Ctx*>> {};
+
+template <typename Fn, typename T, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_streaming_sink_ptr_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_streaming_sink_ptr_ctx_impl<Fn, T, Ctx, true>
+    : std::disjunction<
+          is_nothrow_streaming_invocable_exact_impl<CommitPullResult, Fn&, T*, Ctx*>,
+          is_nothrow_streaming_invocable_exact_impl<Status, Fn&, T*, Ctx*>,
+          is_nothrow_streaming_invocable_exact_impl<slc_err_t, Fn&, T*, Ctx*>> {};
+
+template <typename Fn, typename T, typename Ctx>
+struct is_nothrow_streaming_sink_ctx_impl
+    : std::disjunction<
+          is_nothrow_streaming_sink_ref_ctx_impl<Fn, T, Ctx>,
+          is_nothrow_streaming_sink_ptr_ctx_impl<Fn, T, Ctx>> {};
+
 template <typename T>
 inline constexpr bool is_borrowable_slot_object_v =
     !std::is_void_v<T> && !std::is_reference_v<T> && !std::is_function_v<T>;
@@ -431,6 +580,19 @@ template <typename Fn, typename T>
 inline constexpr bool is_nothrow_typed_sink_v =
     detail::is_nothrow_typed_sink_impl<Fn, T>::value;
 
+// TypedStreamingCommitter 64-bit sink callables (noexcept, returning CommitPullResult, Status, or slc_err_t)
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_streaming_sink_ref_v =
+    detail::is_nothrow_streaming_sink_ref_impl<Fn, T>::value;
+
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_streaming_sink_ptr_v =
+    detail::is_nothrow_streaming_sink_ptr_impl<Fn, T>::value;
+
+template <typename Fn, typename T>
+inline constexpr bool is_nothrow_streaming_sink_v =
+    detail::is_nothrow_streaming_sink_impl<Fn, T>::value;
+
 template <typename Fn, typename PermitT>
 inline constexpr bool is_nothrow_typed_leaf_callable_v =
     detail::is_nothrow_typed_leaf_callable_impl<Fn, PermitT>::value;
@@ -448,6 +610,10 @@ inline constexpr bool is_nothrow_typed_sink_ptr_ctx_v =
 template <typename Fn, typename T, typename Ctx>
 inline constexpr bool is_nothrow_typed_sink_ctx_v =
     is_nothrow_typed_sink_ctx_impl<Fn, T, Ctx>::value;
+
+template <typename Fn, typename T, typename Ctx>
+inline constexpr bool is_nothrow_streaming_sink_ctx_v =
+    is_nothrow_streaming_sink_ctx_impl<Fn, T, Ctx>::value;
 
 template <typename Fn, typename PermitT, typename LeafCtx>
 inline constexpr bool is_nothrow_typed_leaf_ctx_v =
@@ -482,6 +648,9 @@ concept NothrowSlotCallable = is_nothrow_slot_callable_v<Fn, T>;
 
 template <typename Fn, typename T>
 concept NothrowTypedSink = is_nothrow_typed_sink_v<Fn, T>;
+
+template <typename Fn, typename T>
+concept NothrowStreamingSink = is_nothrow_streaming_sink_v<Fn, T>;
 
 template <typename Fn, typename T>
 concept NothrowValueSink = is_nothrow_typed_sink_ref_v<Fn, T>;

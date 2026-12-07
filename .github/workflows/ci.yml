@@ -68,18 +68,21 @@ jobs:
         run: |
           test_list="$(ctest --test-dir build -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat; do
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           if [[ "$HOOKS" == "OFF" ]]; then
             test "${count:-0}" -ge 37
-            for req in example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
+            for req in example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
               printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
             done
           else
             test "${count:-0}" -ge 30
           fi
           ctest --test-dir build --no-tests=error --timeout 120 --output-on-failure
+          if [[ "$HOOKS" == "OFF" ]]; then
+            SLUICE_TEST_REQUIRE_MEASURED=1 ./build/test_v06_cxx_runtime --require-measured
+          fi
 
       - name: Audit ELF ABI & Symbol Whitelist
         run: bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
@@ -172,7 +175,7 @@ jobs:
           test_list="$(ctest --test-dir build-san -E "^audit_symbols$" -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
           test "${count:-0}" -ge 36
-          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
+          for req in test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           setarch "$(uname -m)" -R ctest --test-dir build-san -E "^audit_symbols$" --no-tests=error --timeout 120 --repeat until-fail:5 --output-on-failure
@@ -405,11 +408,12 @@ jobs:
           cmake --build build-rel -j "$(sysctl -n hw.ncpu)"
           test_list="$(ctest --test-dir build-rel -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 31
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat; do
+          test "${count:-0}" -eq 34
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-rel --no-tests=error --timeout 120 --output-on-failure
+          SLUICE_TEST_REQUIRE_MEASURED=1 ./build-rel/test_v06_cxx_runtime --require-measured
 
       - name: Mach-O Gate Audit (Release dylib)
         run: |
@@ -498,8 +502,8 @@ jobs:
           cmake --build build-hooks -j "$(sysctl -n hw.ncpu)"
           test_list="$(ctest --test-dir build-hooks -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 31
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat; do
+          test "${count:-0}" -eq 34
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
@@ -546,10 +550,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 37) {
-            throw "Unexpected MSVC Release CTest count (expected 37):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 41) {
+            throw "Unexpected MSVC Release CTest count (expected 41):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
@@ -810,10 +814,10 @@ jobs:
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
           $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 30) {
-            throw "Unexpected MSVC Hooks CTest count (expected 30):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 33) {
+            throw "Unexpected MSVC Hooks CTest count (expected 33):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
@@ -863,8 +867,8 @@ jobs:
           cmake --build build-mingw -j 4
           test_list="$(ctest --test-dir build-mingw -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 36
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool; do
+          test "${count:-0}" -eq 40
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure

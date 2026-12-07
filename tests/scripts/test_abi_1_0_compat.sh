@@ -19,11 +19,219 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SO_PATH="${1:-}"
-INCLUDE_DIR="${2:-$REPO_ROOT/tests/abi/v1_0}"
+SO_PATH=""
+INCLUDE_DIR=""
+SLUICE_INCLUDE_DIR=""
+ASIO_INCLUDE_DIR=""
+ALLOW_MOCK_ASIO="OFF"
+REQUIRE_PART3C="OFF"
+SELF_TEST_ELF="OFF"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --self-test-elf-verifier)
+      SELF_TEST_ELF="ON"
+      shift
+      ;;
+    --asio-include)
+      ASIO_INCLUDE_DIR="$2"
+      shift 2
+      ;;
+    --sluice-include)
+      SLUICE_INCLUDE_DIR="$2"
+      shift 2
+      ;;
+    --allow-mock-asio)
+      ALLOW_MOCK_ASIO="ON"
+      shift
+      ;;
+    --require-part3c)
+      REQUIRE_PART3C="ON"
+      shift
+      ;;
+    *)
+      if [[ -z "$SO_PATH" ]]; then
+        SO_PATH="$1"
+      elif [[ -z "$INCLUDE_DIR" ]]; then
+        INCLUDE_DIR="$1"
+      else
+        echo "Unexpected argument: $1" >&2
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+
+INCLUDE_DIR="${INCLUDE_DIR:-$REPO_ROOT/tests/abi/v1_0}"
+SLUICE_INCLUDE_DIR="${SLUICE_INCLUDE_DIR:-$REPO_ROOT/include}"
+
+# P2-R3-B01: Single shared ELF bucket verifier helper (used by both offline self-test and Linux Part 3c).
+emit_elf_verifier_py() {
+  local out_py="$1"
+  cat > "$out_py" <<'PYEOF'
+import re
+import sys
+
+
+def parse_whitelist(wl_path: str) -> dict:
+    wl = {}
+    ver_re = re.compile(r"^@@(SLUICE_1\.[0-9]+)$")
+    with open(wl_path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            if len(parts) != 2:
+                raise ValueError(f"Malformed whitelist line {lineno}: {line!r}")
+            sym, raw_ver = parts
+            m = ver_re.match(raw_ver)
+            if not m:
+                raise ValueError(f"Invalid whitelist version token at line {lineno}: {raw_ver!r}")
+            if sym in wl:
+                raise ValueError(f"Duplicate whitelist symbol at line {lineno}: {sym}")
+            wl[sym] = m.group(1)
+    if not wl:
+        raise ValueError("Empty whitelist")
+    if len(wl) != 71:
+        raise ValueError(f"Expected 71 frozen symbols, got {len(wl)}")
+    return wl
+
+
+def check_elf_buckets(wl: dict, label: str, allowed_re: str, req_syms_s: str,
+                      dynsyms_out: str, verinfo_out: str) -> tuple:
+    allowed_pat = re.compile(f"^({allowed_re})$")
+    und_pairs = []
+    for line in dynsyms_out.splitlines():
+        cols = line.split()
+        if len(cols) >= 8 and cols[6] == "UND" and cols[7].startswith("slc_"):
+            symver = cols[7]
+            if "@" not in symver:
+                return False, f"[FAIL] {label}: unversioned UND symbol {symver}"
+            sym, ver = symver.split("@", 1)
+            ver = ver.lstrip("@")
+            und_pairs.append((sym, ver))
+
+    if not und_pairs:
+        return False, f"[FAIL] {label}: zero UND slc_* symbols found"
+
+    found_syms = {}
+    for sym, ver in und_pairs:
+        if sym not in wl:
+            return False, f"[FAIL] {label}: unknown non-whitelisted UND symbol {sym}@{ver}"
+        expected_ver = wl[sym]
+        if ver != expected_ver:
+            return False, (f"[FAIL] {label}: symbol {sym} bound to wrong bucket @{ver} "
+                           f"(frozen whitelist requires @{expected_ver})")
+        if not allowed_pat.match(ver):
+            return False, f"[FAIL] {label}: forbidden symbol version {sym}@{ver} (allowed: {allowed_re})"
+        found_syms[sym] = ver
+
+    in_sluice_provider = False
+    sluice_needs = set()
+    for line in verinfo_out.splitlines():
+        m_file = re.search(r"File:\s+(\S+)", line)
+        if m_file:
+            in_sluice_provider = (m_file.group(1) == "libsluice.so.0")
+            continue
+        if in_sluice_provider:
+            m_name = re.search(r"Name:\s+(\S+)", line)
+            if m_name:
+                sluice_needs.add(m_name.group(1))
+
+    if not sluice_needs:
+        return False, f"[FAIL] {label}: no libsluice.so.0 Version needs entries found in --version-info"
+
+    for v in sorted(sluice_needs):
+        if not allowed_pat.match(v):
+            return False, f"[FAIL] {label}: forbidden libsluice.so.0 version-need {v} (allowed: {allowed_re})"
+
+    needed_by_syms = set(found_syms.values())
+    if not needed_by_syms.issubset(sluice_needs):
+        return False, (f"[FAIL] {label}: version-needs {sluice_needs} missing symbol buckets "
+                       f"{needed_by_syms - sluice_needs}")
+
+    for req in req_syms_s.split():
+        if req not in found_syms:
+            return False, f"[FAIL] {label}: required symbol {req} missing from UND dyn-syms"
+
+    return True, "OK"
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+def run_self_test(wl_path: str) -> None:
+    wl = parse_whitelist(wl_path)
+    _require(len(wl) == 71, f"Expected 71 frozen symbols, got {len(wl)}")
+    _require(wl["slc_gate_try_acquire"] == "SLUICE_1.4", f"unexpected: {wl['slc_gate_try_acquire']}")
+    _require(wl["slc_engine_create"] == "SLUICE_1.0", f"unexpected: {wl['slc_engine_create']}")
+    _require(wl["slc_cq_create"] == "SLUICE_1.3", f"unexpected: {wl['slc_cq_create']}")
+
+    verinfo_ok = (
+        "Version needs section '.gnu.version_r' contains 1 entry:\n"
+        "  0x0000: Version: 1  File: libsluice.so.0  Cnt: 3\n"
+        "  0x0010:   Name: SLUICE_1.0  Flags: none  Version: 2\n"
+        "  0x0020:   Name: SLUICE_1.3  Flags: none  Version: 3\n"
+        "  0x0030:   Name: SLUICE_1.4  Flags: none  Version: 4\n"
+    )
+    dynsyms_pos = (
+        "   1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND slc_engine_create@SLUICE_1.0\n"
+        "   2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND slc_cq_create@SLUICE_1.3\n"
+        "   3: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND slc_gate_try_acquire@SLUICE_1.4\n"
+    )
+    ok, msg = check_elf_buckets(
+        wl, "selftest_pos", "SLUICE_1.0|SLUICE_1.3|SLUICE_1.4",
+        "slc_engine_create slc_cq_create slc_gate_try_acquire", dynsyms_pos, verinfo_ok)
+    _require(ok, f"Expected positive ELF self-test to pass, got: {msg}")
+
+    # Negative control: slc_gate_try_acquire bound to @SLUICE_1.3 (in allowed_re, but wrong bucket!)
+    dynsyms_neg = (
+        "   1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND slc_engine_create@SLUICE_1.0\n"
+        "   2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND slc_gate_try_acquire@SLUICE_1.3\n"
+    )
+    ok_neg, msg_neg = check_elf_buckets(
+        wl, "selftest_neg", "SLUICE_1.0|SLUICE_1.3|SLUICE_1.4",
+        "slc_engine_create slc_gate_try_acquire", dynsyms_neg, verinfo_ok)
+    _require((not ok_neg) and ("wrong bucket" in msg_neg),
+             f"Expected wrong-bucket rejection, got: {ok_neg}, {msg_neg}")
+
+    # Negative control 2: unexpected Name: token in libsluice.so.0 version-needs
+    verinfo_bad_need = verinfo_ok + "  0x0040:   Name: SLUICE_9.9  Flags: none  Version: 5\n"
+    ok_need, msg_need = check_elf_buckets(
+        wl, "selftest_bad_need", "SLUICE_1.0|SLUICE_1.3|SLUICE_1.4",
+        "slc_engine_create slc_cq_create slc_gate_try_acquire", dynsyms_pos, verinfo_bad_need)
+    _require((not ok_need) and ("forbidden libsluice.so.0 version-need" in msg_need),
+             f"got: {ok_need}, {msg_need}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        run_self_test(sys.argv[2])
+        sys.exit(0)
+    wl_path, label, allowed_re, req_syms_s, dynsyms_out, verinfo_out = sys.argv[1:7]
+    wl = parse_whitelist(wl_path)
+    ok, msg = check_elf_buckets(wl, label, allowed_re, req_syms_s, dynsyms_out, verinfo_out)
+    if not ok:
+        print(msg, file=sys.stderr)
+        sys.exit(1)
+PYEOF
+}
+
+if [[ "$SELF_TEST_ELF" == "ON" ]]; then
+  ST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sluice_elf_selftest.XXXXXX")"
+  trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
+  emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
+  python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (71 symbols, pos+neg controls)"
+  exit 0
+fi
 
 if [[ -z "$SO_PATH" || ! -f "$SO_PATH" ]]; then
-  echo "Usage: $0 <path/to/libsluice.so[.0[.x.y]]> [frozen_1_0_include_dir]" >&2
+  echo "Usage: $0 <path/to/libsluice.so[.0[.x.y]]> [frozen_1_0_include_dir] [--asio-include <dir>]" >&2
   exit 2
 fi
 
@@ -1711,3 +1919,340 @@ if grep -q 'SLUICE_1\.4' <<<"$VER_1_3_OUT"; then
 fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_3"
 echo "Frozen v0.3.0 header SLUICE_1.3 -> SLUICE_1.4 compatibility probe passed (${SLC_1_3_COUNT}/18 SLUICE_1.3 UND exports diff-verified, ZERO SLUICE_1.4, LD_BIND_NOW=1)"
+
+# Part 3c: include/sluice/asio.hpp ELF symbol-version creep gate (4 positive TUs + 7 negative controls).
+# Release gate requires --asio-include <real_asio_dir>; never silently falls back to mock.
+if [[ -n "$ASIO_INCLUDE_DIR" || "$ALLOW_MOCK_ASIO" == "ON" ]]; then
+  ASIO_PART3C_FLAGS=()
+  if [[ -n "$ASIO_INCLUDE_DIR" ]]; then
+    ASIO_INC_EFF="$ASIO_INCLUDE_DIR"
+  else
+    ASIO_INC_EFF="$REPO_ROOT/tests/asio_mock/include"
+    ASIO_PART3C_FLAGS+=("-DSLUICE_ASIO_DISABLE_LEGACY_DEFERRED_ADAPTER=1")
+    echo "[OFFLINE MOCK PRE-CHECK — NOT A RELEASE GATE]"
+  fi
+  if [[ ! -f "$ASIO_INC_EFF/asio/version.hpp" ]]; then
+    echo "[FAIL] Part 3c: asio/version.hpp not found under $ASIO_INC_EFF" >&2
+    exit 1
+  fi
+
+  # First run cross-platform .o whitelist bucket check (4 positive TUs x 4 configs + 7 negative controls)
+  if [[ -n "$ASIO_INCLUDE_DIR" ]]; then
+    CXX="$CXX_BIN" python3 "$SCRIPT_DIR/check_asio_1_0_symbols.py" \
+      --sluice-include "$SLUICE_INCLUDE_DIR" --asio-include "$ASIO_INC_EFF"
+  else
+    CXX="$CXX_BIN" python3 "$SCRIPT_DIR/check_asio_1_0_symbols.py" \
+      --sluice-include "$SLUICE_INCLUDE_DIR" --allow-mock-asio
+  fi
+
+  # Then verify linked Linux ELF dynamic symbols (@SLUICE_1.x) and --version-info for TU-1..TU-4
+  # P3-MC3: use real sluice.hpp 1.0 out-parameter Engine::create / ByteGate::create / ResourceLane::create
+  #         and explicit operator bool() on LeaseGuard; P3-F10: bounded deadline instead of infinite spin.
+  cat > "$WORK_DIR/part3c_tu1_1_0.cc" <<'EOF'
+#include <sluice/asio.hpp>
+#include <asio/bind_allocator.hpp>
+#include <asio/bind_cancellation_slot.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/cancellation_signal.hpp>
+#include <asio/deferred.hpp>
+#include <asio/io_context.hpp>
+#include <asio/strand.hpp>
+#if defined(ASIO_HAS_CO_AWAIT)
+#  include <asio/co_spawn.hpp>
+#  include <asio/use_awaitable.hpp>
+#endif
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+int main() {
+    sluice::EngineOptions eopts;
+    eopts.compute_threads(2u);
+    sluice::Engine eng;
+    if (sluice::Engine::create(eopts, eng) != SLC_OK) {
+        std::fprintf(stderr, "part3c_tu1_1_0: Engine::create failed\n");
+        return 1;
+    }
+    sluice::ByteGate gate;
+    if (sluice::ByteGate::create(eng, 1024, 256, true, gate) != SLC_OK) {
+        std::fprintf(stderr, "part3c_tu1_1_0: ByteGate::create failed\n");
+        return 1;
+    }
+    sluice::ResourceLane lane;
+    if (sluice::ResourceLane::create(eng, 2u, 1u, nullptr, lane) != SLC_OK) {
+        std::fprintf(stderr, "part3c_tu1_1_0: ResourceLane::create failed\n");
+        return 1;
+    }
+
+    auto ex = sluice::asio::make_executor(eng);
+    ::asio::any_io_executor nested(::asio::make_strand(::asio::any_io_executor(ex)));
+    ::asio::cancellation_signal sig;
+    std::atomic<int> done{0};
+    sluice::asio::async_acquire(
+        gate, nullptr, 0u, SLC_LANE_FAST, 64,
+        ::asio::bind_executor(
+            nested,
+            ::asio::bind_cancellation_slot(
+                sig.slot(),
+                [&done](slc_err_t ec, sluice::LeaseGuard l) {
+                    if (ec != SLC_OK || !l) std::abort();
+                    l.reset();
+                    done.fetch_add(1, std::memory_order_release);
+                })));
+    sluice::asio::async_with_permit(
+        lane, nullptr, 0u, SLC_LANE_FAST,
+        [](uint32_t, void*) noexcept -> slc_err_t { return SLC_OK; },
+        ::asio::bind_executor(
+            ex,
+            [&done](slc_err_t ec, slc_err_t lrc) {
+                if (ec != SLC_OK || lrc != SLC_OK) std::abort();
+                done.fetch_add(1, std::memory_order_release);
+            }));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (done.load(std::memory_order_acquire) < 2) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::fprintf(stderr, "part3c_tu1_1_0: timeout waiting for completions (done=%d)\n",
+                         done.load(std::memory_order_acquire));
+            std::abort();
+        }
+        std::this_thread::yield();
+    }
+    (void)lane.close();
+    (void)gate.close();
+    (void)eng.request_close();
+    (void)eng.close();
+    std::printf("part3c_tu1_1_0 passed\n");
+    return 0;
+}
+EOF
+
+  cat > "$WORK_DIR/part3c_tu2_1_3_cb.cc" <<'EOF'
+#include <sluice/asio.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/io_context.hpp>
+#include <cstdio>
+#include <cstdlib>
+
+int main() {
+    auto eng = sluice::cxx::Engine::create({});
+    if (!eng.has_value()) { std::fprintf(stderr, "part3c_tu2: Engine::create failed\n"); return 1; }
+    auto gate = sluice::cxx::ByteGate::create(*eng, 1024, 256, true);
+    if (!gate.has_value()) { std::fprintf(stderr, "part3c_tu2: ByteGate::create failed\n"); return 1; }
+    auto lane = sluice::cxx::ResourceLane::create(*eng, 2u, 1u);
+    if (!lane.has_value()) { std::fprintf(stderr, "part3c_tu2: ResourceLane::create failed\n"); return 1; }
+    ::asio::io_context ioc;
+    sluice::asio::AcquireExOptions ao{};
+    bool gok = false, lok = false;
+    sluice::asio::async_acquire_ex(
+        *gate, sluice::cxx::LaneClass::fast, 64, ao,
+        ::asio::bind_executor(ioc.get_executor(), [&](std::error_code ec, sluice::cxx::Lease l) {
+            if (ec || !l.valid()) std::abort();
+            (void)l.reset();
+            gok = true;
+        }));
+    sluice::asio::LaneExOptions lo{};
+    sluice::asio::async_with_permit_ex(
+        *lane, sluice::cxx::LaneClass::fast, lo,
+        [](uint32_t, void*) noexcept -> sluice::cxx::Status { return sluice::cxx::Status::ok(); },
+        ::asio::bind_executor(ioc.get_executor(), [&](std::error_code ec, slc_err_t lrc) {
+            if (ec || lrc != SLC_OK) std::abort();
+            lok = true;
+        }));
+    ioc.run();
+    if (!gok || !lok) {
+        std::fprintf(stderr, "part3c_tu2: incomplete gok=%d lok=%d\n", (int)gok, (int)lok);
+        return 1;
+    }
+    (void)lane->close();
+    (void)gate->close();
+    (void)eng->request_close();
+    (void)eng->close();
+    std::printf("part3c_tu2_1_3_cb passed\n");
+    return 0;
+}
+EOF
+
+  cat > "$WORK_DIR/part3c_tu3_1_3_cq.cc" <<'EOF'
+#include <sluice/asio.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/io_context.hpp>
+#include <cstdio>
+#include <cstdlib>
+
+int main() {
+    auto eng = sluice::cxx::Engine::create({});
+    if (!eng.has_value()) { std::fprintf(stderr, "part3c_tu3: Engine::create failed\n"); return 1; }
+    auto gate = sluice::cxx::ByteGate::create(*eng, 1024, 256, true);
+    if (!gate.has_value()) { std::fprintf(stderr, "part3c_tu3: ByteGate::create failed\n"); return 1; }
+    ::asio::io_context ioc;
+    auto br = sluice::asio::make_cq_bridge(ioc);
+    if (!br.has_value()) { std::fprintf(stderr, "part3c_tu3: make_cq_bridge failed\n"); return 1; }
+    bool ok = false;
+    sluice::asio::AcquireExOptions ao{};
+    sluice::asio::async_acquire_ex(
+        *gate, *br, sluice::cxx::LaneClass::fast, 64, ao,
+        ::asio::bind_executor(ioc.get_executor(), [&](std::error_code ec, sluice::cxx::Lease l) {
+            if (ec || !l.valid()) std::abort();
+            (void)l.reset();
+            ok = true;
+        }));
+    ioc.run();
+    if (!ok) { std::fprintf(stderr, "part3c_tu3: acquire not completed\n"); return 1; }
+    ioc.restart();
+    bool shut = false;
+    br->async_shutdown([&](std::error_code ec) {
+        if (ec) std::abort();
+        shut = true;
+    });
+    ioc.run();
+    if (!shut) { std::fprintf(stderr, "part3c_tu3: shutdown not completed\n"); return 1; }
+    (void)gate->close();
+    (void)eng->request_close();
+    (void)eng->close();
+    std::printf("part3c_tu3_1_3_cq passed\n");
+    return 0;
+}
+EOF
+
+  cat > "$WORK_DIR/part3c_tu4_1_4.cc" <<'EOF'
+#include <sluice/asio.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/io_context.hpp>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+int main() {
+    auto eng = sluice::cxx::Engine::create({});
+    if (!eng.has_value()) { std::fprintf(stderr, "part3c_tu4: Engine::create failed\n"); return 1; }
+    auto gate = sluice::cxx::ByteGate::create(*eng, 1024, 256, true);
+    if (!gate.has_value()) { std::fprintf(stderr, "part3c_tu4: ByteGate::create failed\n"); return 1; }
+    sluice::cxx::LaneConfig tcfg{};
+    tcfg.capacity_k = 2u;
+    tcfg.fast_reserve_k = 1u;
+    auto tlane = sluice::cxx::TokenResourceLane::create_ex(*eng, tcfg);
+    if (!tlane.has_value()) { std::fprintf(stderr, "part3c_tu4: TokenResourceLane::create failed\n"); return 1; }
+
+    auto tr = sluice::asio::try_acquire(*gate, sluice::cxx::LaneClass::fast, 64);
+    if (!tr.has_value() || !tr->valid()) { std::fprintf(stderr, "part3c_tu4: try_acquire failed\n"); return 1; }
+    (void)tr->reset();
+
+    std::atomic<bool> exec_done{false};
+    sluice::asio::make_intrusive_executor(*eng).execute([&]() noexcept {
+        exec_done.store(true, std::memory_order_release);
+    });
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!exec_done.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() > dl) {
+            std::fprintf(stderr, "part3c_tu4: intrusive_executor timeout\n");
+            std::abort();
+        }
+        std::this_thread::yield();
+    }
+
+    ::asio::io_context ioc;
+    auto br = sluice::asio::make_cq_bridge(ioc);
+    if (!br.has_value()) { std::fprintf(stderr, "part3c_tu4: make_cq_bridge failed\n"); return 1; }
+    bool perm_ok = false;
+    sluice::asio::PermitAcquireOptions po{};
+    sluice::asio::async_acquire_permit(
+        *tlane, *br, sluice::cxx::LaneClass::fast, po,
+        ::asio::bind_executor(ioc.get_executor(), [&](std::error_code ec, sluice::cxx::PermitGuard pg) {
+            if (ec || !pg.valid()) std::abort();
+            (void)pg.reset();
+            perm_ok = true;
+        }));
+    ioc.run();
+    if (!perm_ok) { std::fprintf(stderr, "part3c_tu4: async_acquire_permit not completed\n"); return 1; }
+    ioc.restart();
+    bool shut = false;
+    br->async_shutdown([&](std::error_code ec) {
+        if (ec) std::abort();
+        shut = true;
+    });
+    ioc.run();
+    if (!shut) { std::fprintf(stderr, "part3c_tu4: shutdown not completed\n"); return 1; }
+    (void)tlane->close();
+    (void)gate->close();
+    (void)eng->request_close();
+    (void)eng->close();
+    std::printf("part3c_tu4_1_4 passed\n");
+    return 0;
+}
+EOF
+
+  # P3-B4 / P3-F2 / P2-R2-B03 / P2-R3-B01: strict ELF dyn-syms + version-info checker
+  # using the single shared emit_elf_verifier_py() implementation.
+  ELF_VERIFIER_PY="$WORK_DIR/verify_elf_buckets.py"
+  emit_elf_verifier_py "$ELF_VERIFIER_PY"
+
+  verify_elf_buckets() {
+    local bin="$1"
+    local label="$2"
+    local allowed_re="$3"
+    local req_syms="$4"
+    local dynsyms_out verinfo_out
+    if ! dynsyms_out="$(readelf -W --dyn-syms "$bin")"; then
+      echo "[FAIL] $label: readelf --dyn-syms failed on $bin" >&2
+      return 1
+    fi
+    if ! verinfo_out="$(readelf -W --version-info "$bin")"; then
+      echo "[FAIL] $label: readelf --version-info failed on $bin" >&2
+      return 1
+    fi
+    python3 "$ELF_VERIFIER_PY" "$REPO_ROOT/cmake/exports_whitelist.txt" \
+      "$label" "$allowed_re" "$req_syms" "$dynsyms_out" "$verinfo_out"
+  }
+
+  # Run shared verifier self-test (positive + wrong-bucket negative control) against real whitelist!
+  if ! python3 "$ELF_VERIFIER_PY" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"; then
+    echo "[FAIL] Part 3c verifier positive/negative self-test failed" >&2
+    exit 1
+  fi
+
+  for cxx_std in c++17 c++20; do
+    for opt_lvl in -O0 -O2; do
+      tag="${cxx_std}_${opt_lvl#-}"
+      b1="$WORK_DIR/part3c_tu1_${tag}"
+      b2="$WORK_DIR/part3c_tu2_${tag}"
+      b3="$WORK_DIR/part3c_tu3_${tag}"
+      b4="$WORK_DIR/part3c_tu4_${tag}"
+      "$CXX_BIN" -std="$cxx_std" "$opt_lvl" -Wall -Wextra -Wpedantic -Werror -DASIO_STANDALONE=1 \
+        "${ASIO_PART3C_FLAGS[@]}" -I"$SLUICE_INCLUDE_DIR" -I"$ASIO_INC_EFF" \
+        "$WORK_DIR/part3c_tu1_1_0.cc" -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$b1"
+      "$CXX_BIN" -std="$cxx_std" "$opt_lvl" -Wall -Wextra -Wpedantic -Werror -DASIO_STANDALONE=1 \
+        "${ASIO_PART3C_FLAGS[@]}" -I"$SLUICE_INCLUDE_DIR" -I"$ASIO_INC_EFF" \
+        "$WORK_DIR/part3c_tu2_1_3_cb.cc" -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$b2"
+      "$CXX_BIN" -std="$cxx_std" "$opt_lvl" -Wall -Wextra -Wpedantic -Werror -DASIO_STANDALONE=1 \
+        "${ASIO_PART3C_FLAGS[@]}" -I"$SLUICE_INCLUDE_DIR" -I"$ASIO_INC_EFF" \
+        "$WORK_DIR/part3c_tu3_1_3_cq.cc" -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$b3"
+      "$CXX_BIN" -std="$cxx_std" "$opt_lvl" -Wall -Wextra -Wpedantic -Werror -DASIO_STANDALONE=1 \
+        "${ASIO_PART3C_FLAGS[@]}" -I"$SLUICE_INCLUDE_DIR" -I"$ASIO_INC_EFF" \
+        "$WORK_DIR/part3c_tu4_1_4.cc" -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$b4"
+
+      verify_elf_buckets "$b1" "Part 3c TU-1 ($tag)" 'SLUICE_1\.0' \
+        "slc_engine_post slc_gate_acquire_async slc_lane_run_async slc_op_cancel"
+      verify_elf_buckets "$b2" "Part 3c TU-2 ($tag)" 'SLUICE_1\.0|SLUICE_1\.3' \
+        "slc_op_attrs_init slc_gate_acquire_async_ex slc_lane_run_async_ex"
+      verify_elf_buckets "$b3" "Part 3c TU-3 ($tag)" 'SLUICE_1\.0|SLUICE_1\.3' \
+        "slc_cq_create slc_cq_drain slc_gate_acquire_async_ex"
+      verify_elf_buckets "$b4" "Part 3c TU-4 ($tag)" 'SLUICE_1\.0|SLUICE_1\.3|SLUICE_1\.4' \
+        "slc_gate_try_acquire slc_task_node_init slc_engine_post_node slc_lane_acquire_permit_async slc_lane_release_permit"
+
+      timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$b1"
+      timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$b2"
+      timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$b3"
+      timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$b4"
+    done
+  done
+  echo "Part 3c Asio ELF symbol-version creep gate passed (TU-1 1.0, TU-2 1.3-cb, TU-3 1.3-cq, TU-4 1.4 x C++17/20 x -O0/-O2, headers=$SLUICE_INCLUDE_DIR)"
+elif [[ "$REQUIRE_PART3C" == "ON" ]]; then
+  echo "[FAIL] --require-part3c was set, but neither --asio-include nor --allow-mock-asio was provided!" >&2
+  exit 1
+else
+  echo "Part 3c SKIPPED (neither --asio-include nor --allow-mock-asio provided)"
+fi

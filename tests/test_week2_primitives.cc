@@ -2282,9 +2282,9 @@ void test_callback_reentrant_get_stats() {
 
         slc_committer_stats_t cs{};
         cs.struct_size = static_cast<uint32_t>(sizeof(cs));
-        cs.abi_version = SLC_ABI_VERSION_1_1;
+        cs.abi_version = SLC_COMMITTER_STATS_ABI_VERSION;
         SLC_CHECK(slc_committer_get_stats(st->comm, &cs) == SLC_OK);
-        SLC_CHECK(cs.abi_version == SLC_ABI_VERSION_1_1);
+        SLC_CHECK(cs.abi_version == SLC_COMMITTER_STATS_ABI_VERSION);
         SLC_CHECK(cs.total_items == kItems);
         SLC_CHECK(cs.window_size == kItems);
         SLC_CHECK(cs.next_commit_ord == ord);
@@ -2359,9 +2359,9 @@ void test_callback_reentrant_get_stats() {
         slc_err_t sub_rc = grp.submit(ord, SLC_PRIO_P1_COMPUTE, [&, ord, cls]() noexcept {
             slc_group_stats_t grs{};
             grs.struct_size = static_cast<uint32_t>(sizeof(grs));
-            grs.abi_version = SLC_ABI_VERSION_1_1;
+            grs.abi_version = SLC_GROUP_STATS_ABI_VERSION;
             SLC_CHECK(slc_group_get_stats(grp.native_handle(), &grs) == SLC_OK);
-            SLC_CHECK(grs.abi_version == SLC_ABI_VERSION_1_1);
+            SLC_CHECK(grs.abi_version == SLC_GROUP_STATS_ABI_VERSION);
             SLC_CHECK(grs.active_tickets >= 1u);
 
             slc_engine_stats_t es{};

@@ -62,9 +62,9 @@ int main(void) {
     slc_group_stats_t grs;
     memset(&grs, 0, sizeof(grs));
     grs.struct_size = sizeof(grs);
-    grs.abi_version = SLC_STATS_ABI_VERSION;
+    grs.abi_version = SLC_GROUP_STATS_ABI_VERSION;
     CONS_CHECK(slc_group_get_stats(grp, &grs) == SLC_OK);
-    CONS_CHECK(grs.abi_version == SLC_STATS_ABI_VERSION);
+    CONS_CHECK(grs.abi_version == SLC_GROUP_STATS_ABI_VERSION);
     CONS_CHECK(grs.state == 2);
     CONS_CHECK(grs.completed_tasks == 1);
 

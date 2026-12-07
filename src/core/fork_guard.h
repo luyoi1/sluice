@@ -6,7 +6,7 @@
 namespace sluice {
 namespace core {
 
-void fork_guard_ensure_registered() noexcept;
+[[nodiscard]] bool fork_guard_ensure_registered() noexcept;
 uint64_t fork_guard_generation() noexcept;
 
 } // namespace core

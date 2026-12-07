@@ -236,6 +236,7 @@ audit_one_so() {
   local max_cxxabi="${9:-}"
   local max_gcc="${10:-}"
   local expect_static_cpp="${11:-0}"
+  local reject_sanitizers="${12:-0}"
 
   local tmp_dir
   tmp_dir="$(mktemp -d)"
@@ -274,14 +275,19 @@ audit_one_so() {
     failed=1
   fi
 
-  # 2. Verify DT_NEEDED contains only anchored system/sanitizer libraries (zero third-party libs)
+  # 2. Verify DT_NEEDED contains only anchored system/sanitizer libraries (zero third-party libs;
+  # reject libasan/libtsan/libubsan when --release-profile is explicitly set)
   local bad_needed
-  bad_needed="$(printf '%s\n' "$dyn_info" | awk -v static_cpp="$expect_static_cpp" '
+  bad_needed="$(printf '%s\n' "$dyn_info" | awk -v static_cpp="$expect_static_cpp" -v reject_san="$reject_sanitizers" '
     /\(NEEDED\)/ {
       line = $0
       sub(/.*\[/, "", line)
       sub(/\].*/, "", line)
       if (static_cpp == 1 && (line == "libstdc++.so.6" || line == "libgcc_s.so.1")) {
+        print line
+        next
+      }
+      if (reject_san == 1 && line ~ /^(libasan\.so\.[0-9]+|libtsan\.so\.[0-9]+|libubsan\.so\.[0-9]+)$/) {
         print line
         next
       }
@@ -535,8 +541,12 @@ if [[ "$CHECK_VER_NEEDS" -eq 1 ]]; then
 else
   echo "[1/2] Auditing target shared library: $SO_PATH [SKIP] version-needs check (non-release mode)"
 fi
+REJECT_SANITIZERS=0
+if [[ -n "$RELEASE_PROFILE" ]]; then
+  REJECT_SANITIZERS=1
+fi
 audit_one_so "$SO_PATH" "$WHITELIST" "pass" "@@SLUICE_1.0" "libsluice.so.0" \
-  "$CHECK_VER_NEEDS" "$MAX_GLIBC" "$MAX_GLIBCXX" "$MAX_CXXABI" "$MAX_GCC" "$EXPECT_STATIC_CPP"
+  "$CHECK_VER_NEEDS" "$MAX_GLIBC" "$MAX_GLIBCXX" "$MAX_CXXABI" "$MAX_GCC" "$EXPECT_STATIC_CPP" "$REJECT_SANITIZERS"
 echo "  [PASS] Primary symbol (@@SLUICE_1.0/1.1/1.2/1.3), DT_SONAME, DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
 
 echo "[2/2] Running named negative-control libraries and version-needs self-tests..."

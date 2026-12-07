@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -55,7 +56,7 @@ public:
     slc_err_t destroy() noexcept;
 
     bool try_begin_task(uint32_t ordinal) noexcept;
-    [[nodiscard]] bool finish_task() noexcept;
+    [[nodiscard]] bool finish_task(bool was_executed) noexcept;
 
     /* Hooks for Gate/Lane/TimerHeap/EngineCore respecting GroupCore::mu_ -> Gate::mu_/Lane::mu_ */
     void lock_mutex() noexcept { mu_.lock(); }
@@ -68,12 +69,21 @@ public:
     void on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noexcept;
     void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
 
-    uint64_t cancel_watermark(std::memory_order order = std::memory_order_acquire) const noexcept {
-        return cancel_watermark_.load(order);
-    }
-    slc_err_t cancel_reason_hint() const noexcept {
-        const int32_t r = cancel_reason_.load(std::memory_order_acquire);
-        return (r < 0) ? static_cast<slc_err_t>(r) : SLC_ERR_CANCELLED;
+    /* D-M7: Single 64-bit atomic (watermark, reason) snapshot — tear-free, impossible to mix
+     * watermark from one cancel with reason from another. Packed value 0 == not cancelled. */
+    void load_cancel_snapshot(uint64_t& out_wm, slc_err_t& out_reason,
+                              std::memory_order order = std::memory_order_acquire) const noexcept {
+        const uint64_t packed = cancel_snapshot_.load(order);
+        if (packed == 0u) {
+            out_wm = UINT64_MAX;
+            out_reason = SLC_ERR_CANCELLED;
+            return;
+        }
+        const uint32_t lo = static_cast<uint32_t>(packed & UINT64_C(0xFFFFFFFF));
+        slc_err_t r = SLC_ERR_CANCELLED;
+        std::memcpy(&r, &lo, sizeof(r));
+        out_wm = static_cast<uint64_t>(packed >> 32);
+        out_reason = (r < 0) ? r : SLC_ERR_CANCELLED;
     }
 
     EngineCore* engine() const noexcept { return engine_; }
@@ -125,16 +135,21 @@ private:
     bool      has_task_err_ = false;
     uint32_t  min_err_ord_ = UINT32_MAX;
     slc_err_t min_err_ = SLC_OK;
+    uint32_t  first_err_ord_ = 0u;
+    slc_err_t first_err_ = SLC_OK;
 
-    /* Independent external termination reason (TIMEOUT > CANCELLED / ENGINE_CLOSING) */
+    /* Independent external termination reason (TIMEOUT > CANCELLED / ENGINE_CLOSING).
+     * term_ord_ preserves F-08 min-external-cancel ordinal semantics for min_error();
+     * stat_term_ord_ tracks the from_ordinal of the winning term_reason_ for SLUICE_1.5 stats. */
     bool      has_term_reason_ = false;
     uint32_t  term_ord_ = UINT32_MAX;
+    uint32_t  stat_term_ord_ = UINT32_MAX;
     slc_err_t term_reason_ = SLC_OK;
 
-    /* Lock-free suffix cancellation watermark published before Pass 1 scan so Gate/Lane
-     * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_. */
-    std::atomic<uint64_t> cancel_watermark_{UINT64_MAX};
-    std::atomic<int32_t>  cancel_reason_{SLC_ERR_CANCELLED};
+    /* Lock-free packed (watermark, reason) snapshot published before Pass 1 scan so Gate/Lane
+     * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_.
+     * 0 = uncancelled; non-zero = [63:32]=uint32_t(watermark), [31:0]=uint32_t(slc_err_t reason < 0). */
+    std::atomic<uint64_t> cancel_snapshot_{0u};
 
     /* Lock-free observation mirrors updated under mu_ */
     std::atomic<uint32_t> stat_state_{static_cast<uint32_t>(State::Open)};
@@ -145,6 +160,12 @@ private:
     std::atomic<uint64_t> stat_pending_ops_{0};
     std::atomic<uint64_t> stat_submitted_tasks_{0};
     std::atomic<uint64_t> stat_completed_tasks_{0};
+    /* SLUICE_1.5 lock-free mirrors: each (err, ord) packed into one atomic<uint64_t> */
+    std::atomic<uint64_t> stat_reported_error_count_{0u};
+    std::atomic<uint64_t> stat_skipped_cancelled_tasks_{0u};
+    std::atomic<uint64_t> stat_min_err_pair_{0u};   /* [63:32]=ord, [31:0]=uint32_t(err) */
+    std::atomic<uint64_t> stat_first_err_pair_{0u}; /* [63:32]=ord, [31:0]=uint32_t(err) */
+    std::atomic<uint64_t> stat_term_pair_{0u};      /* [63:32]=ord, [31:0]=uint32_t(err) */
 };
 
 /*
@@ -249,8 +270,7 @@ struct GroupCancelSnapshotTable {
             for (size_t probe = 0; probe < cap; ++probe) {
                 Slot& s = slots[idx];
                 if (s.gen != cur_gen) {
-                    wm = op->group->cancel_watermark();
-                    reason = op->group->cancel_reason_hint();
+                    op->group->load_cancel_snapshot(wm, reason);
                     s.gen = cur_gen;
                     s.group = op->group;
                     s.watermark = wm;
@@ -285,8 +305,7 @@ struct GroupCancelSnapshotTable {
                 }
             }
             if (!resolved) {
-                wm = op->group->cancel_watermark();
-                reason = op->group->cancel_reason_hint();
+                op->group->load_cancel_snapshot(wm, reason);
                 op->payload.lane.mode.token.snap_watermark = wm;
                 op->payload.lane.rc_or_snap.snap_cancel_reason = static_cast<int32_t>(reason);
                 op->payload.lane.mode.token.snap_next = overflow_head;
@@ -301,8 +320,7 @@ struct GroupCancelSnapshotTable {
             }
         }
         if (!resolved) {
-            wm = op->group->cancel_watermark();
-            reason = op->group->cancel_reason_hint();
+            op->group->load_cancel_snapshot(wm, reason);
         }
         if (static_cast<uint64_t>(op->ordinal) >= wm) {
             if (out_reason != nullptr) {

@@ -53,6 +53,7 @@ public:
                                    slc_op_t* out_op) noexcept;
 
     slc_err_t release_permit(slc_permit_token_t token) noexcept;
+    slc_err_t set_limit(uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept;
 
     slc_err_t destroy() noexcept;
 
@@ -131,7 +132,8 @@ private:
 
     EngineCore* const    engine_;
     const uint32_t       capacity_k_;
-    const uint32_t       fast_reserve_k_;
+    uint32_t             active_limit_k_;  /* Guarded by mu_ (updated by set_limit) */
+    uint32_t             fast_reserve_k_;  /* Guarded by mu_ (updated by set_limit) */
     const uint32_t       max_waiters_total_;
     const uint32_t       max_waiters_slow_;
     const uint32_t       deadline_mode_;
@@ -167,6 +169,7 @@ private:
 
     std::atomic<uint32_t> pending_ops_{0};
 
+    std::atomic<uint64_t> stat_limit_pair_{0u}; /* [63:32]=fast_reserve_k, [31:0]=active_limit_k */
     std::atomic<uint32_t> stat_active_permits_{0};
     std::atomic<uint64_t> stat_queued_fast_{0};
     std::atomic<uint64_t> stat_queued_slow_{0};

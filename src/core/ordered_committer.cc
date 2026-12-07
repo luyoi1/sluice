@@ -1,34 +1,95 @@
 #include "core/ordered_committer.h"
 
+#include "core/abi_utils.h"
 #include "core/priority_pool.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
 #include "core/worker_slot.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_before_post, (void))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_wait_enter, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_drain_ready_before_sink, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_after_arm_before_post, (void))
 #endif
 
 namespace sluice {
 namespace core {
 
-OrderedCommitterCore::OrderedCommitterCore(EngineCore* engine, uint32_t total_items,
-                                           uint32_t window_size, slc_commit_sink_fn_t sink_fn,
-                                           void (*destroy_artifact)(void*), void* sink_ctx) noexcept
+namespace {
+
+inline uint32_t saturate_u32(uint64_t v) noexcept {
+    return (v > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(v);
+}
+
+constexpr size_t kCommitterOptsBoundaries[] = {
+    offsetof(slc_committer_options_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_committer_options_t, total_items) + sizeof(uint64_t),
+    offsetof(slc_committer_options_t, max_reorder_window) + sizeof(uint32_t),
+    offsetof(slc_committer_options_t, drain_mode) + sizeof(uint32_t),
+    offsetof(slc_committer_options_t, sink_fn) + sizeof(slc_commit_sink64_fn_t),
+    offsetof(slc_committer_options_t, destroy_artifact) + sizeof(void (*)(void*)),
+    offsetof(slc_committer_options_t, sink_ctx) + sizeof(void*),
+    offsetof(slc_committer_options_t, ready_cq_or_null) + sizeof(slc_cq_t),
+    offsetof(slc_committer_options_t, ready_node_or_null) + sizeof(slc_cq_node_t*),
+    offsetof(slc_committer_options_t, ready_user_ctx) + sizeof(void*),
+    offsetof(slc_committer_options_t, ready_user_tag) + sizeof(uint64_t),
+    offsetof(slc_committer_options_t, flags) + sizeof(uint32_t),
+    sizeof(slc_committer_options_t),
+};
+
+} // namespace
+
+OrderedCommitterCore::OrderedCommitterCore(
+    EngineCore* engine, uint64_t total_items, uint32_t window_size,
+    uint32_t drain_mode, bool unbounded,
+    slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
+    void (*destroy_artifact)(void*), void* sink_ctx,
+    CompletionQueueCore* ready_cq, slc_cq_node_t* ready_node_raw,
+    void* ready_user_ctx, uint64_t ready_user_tag) noexcept
     : engine_(engine),
-      total_items_(total_items),
       window_size_(window_size),
-      sink_fn_(sink_fn),
+      drain_mode_(drain_mode),
+      unbounded_(unbounded),
+      sink_fn32_(sink_fn32),
+      sink_fn64_(sink_fn64),
       destroy_artifact_(destroy_artifact),
-      sink_ctx_(sink_ctx) {}
+      sink_ctx_(sink_ctx),
+      ready_cq_(ready_cq),
+      ready_node_raw_(ready_node_raw),
+      ready_user_ctx_(ready_user_ctx),
+      ready_user_tag_(ready_user_tag),
+      total_items_(total_items),
+      finished_(!unbounded) {
+    stat_total_items_64_.store(total_items_, std::memory_order_relaxed);
+    stat_finished_.store(finished_ ? 1u : 0u, std::memory_order_release);
+}
 
 OrderedCommitterCore::~OrderedCommitterCore() noexcept {
     delete[] slots_;
     slots_ = nullptr;
+}
+
+slc_err_t OrderedCommitterCore::publish_to_engine_and_out(
+    EngineCore* engine, OrderedCommitterCore* comm,
+    CompletionQueueCore* ready_cq, OrderedCommitterCore** out) noexcept {
+    engine->add_child_handle();
+    const slc_err_t reg_rc = engine->register_committer(comm);
+    if (reg_rc != SLC_OK) {
+        engine->release_child_handle();
+        if (ready_cq != nullptr) {
+            ready_cq->release_binding();
+        }
+        delete comm;
+        return reg_rc;
+    }
+    *out = comm;
+    return SLC_OK;
 }
 
 slc_err_t OrderedCommitterCore::create(EngineCore* engine, uint32_t total_items,
@@ -51,7 +112,10 @@ slc_err_t OrderedCommitterCore::create(EngineCore* engine, uint32_t total_items,
 
     const uint32_t win = std::min(total_items, max_reorder_window);
     auto* comm = new (std::nothrow) OrderedCommitterCore(
-        engine, total_items, win, sink_fn, destroy_artifact, sink_ctx);
+        engine, static_cast<uint64_t>(total_items), win,
+        SLC_COMMITTER_DRAIN_ENGINE_P0, /*unbounded=*/false,
+        sink_fn, nullptr, destroy_artifact, sink_ctx,
+        nullptr, nullptr, nullptr, 0u);
     if (comm == nullptr) {
         return SLC_ERR_NO_MEM;
     }
@@ -60,23 +124,116 @@ slc_err_t OrderedCommitterCore::create(EngineCore* engine, uint32_t total_items,
         delete comm;
         return SLC_ERR_NO_MEM;
     }
-
-    engine->add_child_handle();
-    const slc_err_t reg_rc = engine->register_committer(comm);
-    if (reg_rc != SLC_OK) {
-        engine->release_child_handle();
+    const slc_err_t init_rc = EngineCore::task_node_init(
+        &comm->drain_task_node_, sizeof(comm->drain_task_node_));
+    if (init_rc != SLC_OK) {
         delete comm;
-        return reg_rc;
+        return init_rc;
     }
-    *out = comm;
-    return SLC_OK;
+    return publish_to_engine_and_out(engine, comm, nullptr, out);
+}
+
+slc_err_t OrderedCommitterCore::create_ex(EngineCore* engine,
+                                          const slc_committer_options_t* opts,
+                                          OrderedCommitterCore** out) noexcept {
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+    if (engine == nullptr || opts == nullptr || out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    slc_committer_options_t local_opts{};
+    local_opts.struct_size = static_cast<uint32_t>(sizeof(local_opts));
+    local_opts.abi_version = SLC_ABI_VERSION_1_5;
+    if (!copy_versioned_input_struct(opts, local_opts, kCommitterOptsBoundaries)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    if (local_opts.max_reorder_window == 0u || local_opts.sink_fn == nullptr ||
+        local_opts.drain_mode > SLC_COMMITTER_DRAIN_MANUAL_PULL ||
+        local_opts.flags != 0u || local_opts.reserved0 != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if ((local_opts.ready_cq_or_null == nullptr) != (local_opts.ready_node_or_null == nullptr)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (local_opts.ready_cq_or_null == nullptr &&
+        (local_opts.ready_user_ctx != nullptr || local_opts.ready_user_tag != 0u)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (local_opts.drain_mode == SLC_COMMITTER_DRAIN_ENGINE_P0 &&
+        local_opts.ready_cq_or_null != nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    auto* const ready_cq = reinterpret_cast<CompletionQueueCore*>(local_opts.ready_cq_or_null);
+    if (engine->is_fork_poisoned() || (ready_cq != nullptr && ready_cq->is_fork_poisoned())) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (ready_cq != nullptr) {
+        if ((reinterpret_cast<uintptr_t>(local_opts.ready_node_or_null) % alignof(CqNode)) != 0u) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        auto* const rn = std::launder(reinterpret_cast<CqNode*>(local_opts.ready_node_or_null->storage));
+        const uint32_t st = rn->link.state.load(std::memory_order_acquire);
+        if (st == CompletionQueueCore::kArmed) {
+            return SLC_ERR_BUSY;
+        }
+        if (st != CompletionQueueCore::kIdle) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        if (ready_cq->is_closed()) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+    }
+    if (engine->is_closing()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    const bool unbounded = (local_opts.total_items == 0u);
+    const uint32_t win = unbounded
+        ? local_opts.max_reorder_window
+        : static_cast<uint32_t>(std::min<uint64_t>(local_opts.total_items, local_opts.max_reorder_window));
+    if (static_cast<size_t>(win) > SIZE_MAX / sizeof(Slot)) {
+        return SLC_ERR_NO_MEM;
+    }
+
+    auto* comm = new (std::nothrow) OrderedCommitterCore(
+        engine, local_opts.total_items, win, local_opts.drain_mode, unbounded,
+        nullptr, local_opts.sink_fn, local_opts.destroy_artifact, local_opts.sink_ctx,
+        ready_cq, local_opts.ready_node_or_null,
+        local_opts.ready_user_ctx, local_opts.ready_user_tag);
+    if (comm == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    comm->slots_ = new (std::nothrow) Slot[win];
+    if (comm->slots_ == nullptr) {
+        delete comm;
+        return SLC_ERR_NO_MEM;
+    }
+    if (local_opts.drain_mode == SLC_COMMITTER_DRAIN_ENGINE_P0) {
+        const slc_err_t init_rc = EngineCore::task_node_init(
+            &comm->drain_task_node_, sizeof(comm->drain_task_node_));
+        if (init_rc != SLC_OK) {
+            delete comm;
+            return init_rc;
+        }
+    }
+    if (ready_cq != nullptr && !ready_cq->try_add_binding()) {
+        delete comm;
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    return publish_to_engine_and_out(engine, comm, ready_cq, out);
+}
+
+bool OrderedCommitterCore::is_stream_complete_locked() const noexcept {
+    return finished_ && next_commit_ord_ >= total_items_;
 }
 
 slc_err_t OrderedCommitterCore::compute_done_ec_locked() const noexcept {
     if (failed_) {
         return err_;
     }
-    if (closing_ && next_commit_ord_ < total_items_) {
+    if (closing_ && !is_stream_complete_locked()) {
         return SLC_ERR_ENGINE_CLOSING;
     }
     return SLC_OK;
@@ -104,119 +261,402 @@ CqNode* OrderedCommitterCore::take_notify_if_done_locked(CompletionQueueCore** o
     return nullptr;
 }
 
+CqNode* OrderedCommitterCore::try_arm_ready_notify_locked(CompletionQueueCore** out_cq) noexcept {
+    if (ready_cq_ == nullptr || ready_node_raw_ == nullptr || failed_ || closing_ || done_) {
+        return nullptr;
+    }
+    CqNode* n = nullptr;
+    if (CompletionQueueCore::arm_cq_node(ready_node_raw_, &n) != SLC_OK) {
+        return nullptr;
+    }
+    if (!ready_cq_->try_add_binding()) {
+        n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
+        return nullptr;
+    }
+    n->link.kind = SLC_CQ_EVENT_COMMITTER_READY;
+    n->op_ec = static_cast<int32_t>(SLC_OK);
+    n->leaf_rc = static_cast<int32_t>(SLC_OK);
+    n->user_ctx = ready_user_ctx_;
+    n->user_tag = ready_user_tag_;
+    n->aux_ptr = nullptr;
+    *out_cq = ready_cq_;
+    return n;
+}
+
 slc_err_t OrderedCommitterCore::submit(uint32_t ordinal, void* artifact) noexcept {
+    return submit_impl(static_cast<uint64_t>(ordinal), artifact, /*allow_wait=*/true);
+}
+
+slc_err_t OrderedCommitterCore::try_submit(uint64_t ordinal, void* artifact) noexcept {
+    return submit_impl(ordinal, artifact, /*allow_wait=*/false);
+}
+
+slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool allow_wait) noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    if (ordinal >= total_items_) {
+    if (ord64 == UINT64_MAX) {
         return SLC_ERR_INVALID_ARG;
+    }
+    if (allow_wait && tls_in_any_sluice_callback()) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+
+    CqNode* ready_node = nullptr;
+    CompletionQueueCore* ready_cq = nullptr;
+    {
+        UniqueLock lk(mu_);
+        if (allow_wait) {
+            const bool on_drain_cb_thread =
+                drain_cb_active_ && platform_thread_id_equal(platform_current_thread_id(), drain_tid_);
+            /* Always pass requires_p0=true (BOTH ENGINE_P0 and MANUAL_PULL) so a full-window
+             * blocking submit() NEVER parks the last unblocked worker of its Engine. */
+            BlockedWorkerScope block_scope(EngineCore::current_worker_engine(), true);
+            while (!failed_ && !closing_ &&
+                   (!finished_ || ord64 < total_items_) &&
+                   ord64 >= next_commit_ord_ &&
+                   (ord64 - next_commit_ord_) >= window_size_) {
+                if (on_drain_cb_thread) {
+                    return SLC_ERR_WOULD_DEADLOCK;
+                }
+                if (EngineCore::in_any_worker_thread() && !engine_->in_worker_thread()) {
+                    return SLC_ERR_WOULD_DEADLOCK;
+                }
+                if (!block_scope.enter_if_needed()) {
+                    return SLC_ERR_WOULD_DEADLOCK;
+                }
+                ++waiters_;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
+                    fn();
+                }
+#endif
+                cv_.wait(mu_);
+                --waiters_;
+                if (waiters_ == 0u && (closing_ || destroying_)) {
+                    cv_.notify_all();
+                }
+            }
+        }
+
+        auto check_admit_locked = [&]() noexcept -> slc_err_t {
+            if (failed_) {
+                /* On try_submit() pre-commit rejection (0 ownership transfer), map a cached
+                 * sink_fn error == SLC_ERR_FORK_POISONED to SLC_ERR_INTERNAL so try_submit()
+                 * returns SLC_ERR_FORK_POISONED iff the process actually forked. */
+                if (!allow_wait && err_ == SLC_ERR_FORK_POISONED) {
+                    return SLC_ERR_INTERNAL;
+                }
+                return err_;
+            }
+            if (closing_ || engine_->is_closing()) {
+                return SLC_ERR_ENGINE_CLOSING;
+            }
+            if (finished_ && ord64 >= total_items_) {
+                return SLC_ERR_INVALID_ARG;
+            }
+            if (ord64 < next_commit_ord_ || (in_flight_ && ord64 == in_flight_ord_)) {
+                return SLC_ERR_INVALID_ARG;
+            }
+            if ((ord64 - next_commit_ord_) >= window_size_) {
+                return SLC_ERR_BUSY;
+            }
+            const uint32_t idx = static_cast<uint32_t>(ord64 % window_size_);
+            if (slots_[idx].present) {
+                return SLC_ERR_INVALID_ARG;
+            }
+            return SLC_OK;
+        };
+
+        slc_err_t admit_rc = check_admit_locked();
+        if (admit_rc != SLC_OK) {
+            return admit_rc;
+        }
+
+        if (drain_mode_ == SLC_COMMITTER_DRAIN_ENGINE_P0 &&
+            ord64 == next_commit_ord_ && !drain_scheduled_) {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_before_post); fn != nullptr) {
+                mu_.unlock();
+                fn();
+                mu_.lock();
+                admit_rc = check_admit_locked();
+                if (admit_rc != SLC_OK) {
+                    return admit_rc;
+                }
+            }
+#endif
+            if (ord64 == next_commit_ord_ && !drain_scheduled_) {
+                TaskNode* tn = nullptr;
+                const slc_err_t arm_rc = EngineCore::arm_task_node(&drain_task_node_, &tn);
+                if (arm_rc != SLC_OK || tn == nullptr) {
+                    return SLC_ERR_INTERNAL;
+                }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_after_arm_before_post);
+                    fn != nullptr) {
+                    fn();
+                }
+#endif
+                const slc_err_t post_rc = engine_->post_armed_node(
+                    tn, SLC_PRIO_P0_EGRESS, SLC_LANE_FAST,
+                    &OrderedCommitterCore::drain_entry, this, nullptr, nullptr, 0u,
+                    true, false, nullptr, 0u);
+                if (post_rc != SLC_OK) {
+                    return post_rc;
+                }
+                drain_scheduled_ = true;
+            }
+        }
+
+        const uint32_t slot_idx = static_cast<uint32_t>(ord64 % window_size_);
+        slots_[slot_idx].present = true;
+        slots_[slot_idx].artifact = artifact;
+        ++buffered_items_;
+        stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
+        if (ord64 + 1u > max_accepted_total_) {
+            max_accepted_total_ = ord64 + 1u;
+        }
+
+        if (drain_mode_ == SLC_COMMITTER_DRAIN_MANUAL_PULL &&
+            ord64 == next_commit_ord_ && !drain_active_) {
+            ready_node = try_arm_ready_notify_locked(&ready_cq);
+        }
+    }
+
+    if (ready_node != nullptr) {
+        assert(ready_cq != nullptr);
+        if (!ready_cq->enqueue_link(&ready_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return SLC_OK;
+}
+
+slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (!unbounded_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    CqNode* done_node = nullptr;
+    CompletionQueueCore* done_cq = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (failed_) {
+            return err_;
+        }
+        if (finished_) {
+            return (final_total_items == total_items_) ? SLC_OK : SLC_ERR_INVALID_ARG;
+        }
+        if (closing_ || engine_->is_closing()) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        if (final_total_items < max_accepted_total_) {
+            return SLC_ERR_INVALID_ARG;
+        }
+
+        total_items_ = final_total_items;
+        finished_ = true;
+        stat_total_items_64_.store(total_items_, std::memory_order_release);
+        stat_finished_.store(1u, std::memory_order_release);
+
+        if (!in_flight_ && !drain_scheduled_ && !drain_active_ && is_stream_complete_locked()) {
+            done_ = true;
+            stat_done_.store(1u, std::memory_order_relaxed);
+            done_node = take_notify_if_done_locked(&done_cq);
+        }
+        cv_.notify_all();
+    }
+    if (done_node != nullptr) {
+        assert(done_cq != nullptr);
+        done_node->aux_ptr = nullptr;
+        if (!done_cq->enqueue_link(&done_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return SLC_OK;
+}
+
+slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_drained) noexcept {
+    if (out_drained != nullptr) {
+        *out_drained = 0u;
+    }
+    if (max_items == 0u || drain_mode_ != SLC_COMMITTER_DRAIN_MANUAL_PULL) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
     }
     if (tls_in_any_sluice_callback()) {
         return SLC_ERR_WOULD_DEADLOCK;
     }
 
-    bool need_schedule = false;
-    uint32_t slot_idx = 0;
+    uint32_t drained = 0u;
+    slc_err_t ret_rc = SLC_OK;
+    CqNode* done_node = nullptr;
+    CompletionQueueCore* done_cq = nullptr;
+    CqNode* ready_node = nullptr;
+    CompletionQueueCore* ready_cq = nullptr;
 
-    {
-        LockGuard lk(mu_);
-        const bool on_drain_cb_thread =
-            drain_cb_active_ && platform_thread_id_equal(platform_current_thread_id(), drain_tid_);
-        BlockedWorkerScope block_scope(EngineCore::current_worker_engine(), true);
-        while (!failed_ && !closing_ && ordinal >= next_commit_ord_ &&
-               (ordinal - next_commit_ord_) >= window_size_) {
-            if (on_drain_cb_thread) {
-                return SLC_ERR_WOULD_DEADLOCK;
-            }
-            if (EngineCore::in_any_worker_thread() && !engine_->in_worker_thread()) {
-                return SLC_ERR_WOULD_DEADLOCK;
-            }
-            if (!block_scope.enter_if_needed()) {
-                return SLC_ERR_WOULD_DEADLOCK;
-            }
-            ++waiters_;
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
-                fn();
-            }
-#endif
-            cv_.wait(mu_);
-            --waiters_;
-            if (waiters_ == 0u && closing_) {
-                cv_.notify_all();
-            }
-        }
-
-        if (failed_) {
-            return err_;
-        }
-        if (closing_ || engine_->is_closing()) {
-            return SLC_ERR_ENGINE_CLOSING;
-        }
-        if (ordinal < next_commit_ord_ || (in_flight_ && ordinal == in_flight_ord_)) {
-            return SLC_ERR_INVALID_ARG;
-        }
-
-        slot_idx = ordinal % window_size_;
-        if (slots_[slot_idx].present) {
-            return SLC_ERR_INVALID_ARG;
-        }
-
-        slots_[slot_idx].present = true;
-        slots_[slot_idx].artifact = artifact;
-        ++buffered_items_;
-        stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
-
-        if (ordinal == next_commit_ord_ && !drain_scheduled_) {
-            drain_scheduled_ = true;
-            need_schedule = true;
-        }
+    mu_.lock();
+    if (drain_active_) {
+        mu_.unlock();
+        return SLC_ERR_BUSY;
+    }
+    if (failed_) {
+        const slc_err_t rc = err_;
+        mu_.unlock();
+        return rc;
+    }
+    if (closing_ || engine_->is_closing()) {
+        const slc_err_t rc = is_stream_complete_locked() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
+        mu_.unlock();
+        return rc;
+    }
+    if (done_ || is_stream_complete_locked()) {
+        mu_.unlock();
+        return SLC_OK;
     }
 
-    if (need_schedule) {
+    drain_active_ = true;
+    drain_tid_ = platform_current_thread_id();
+
+    while (drained < max_items) {
+        if (failed_) {
+            ret_rc = err_;
+            break;
+        }
+        if (closing_ || is_stream_complete_locked()) {
+            if (closing_ && !is_stream_complete_locked()) {
+                ret_rc = SLC_ERR_ENGINE_CLOSING;
+            }
+            break;
+        }
+        const uint32_t idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
+        if (!slots_[idx].present) {
+            break;
+        }
+
+        const uint64_t ord = next_commit_ord_;
+        void* const art = slots_[idx].artifact;
+        slots_[idx].present = false;
+        slots_[idx].artifact = nullptr;
+        if (buffered_items_ > 0u) {
+            --buffered_items_;
+        }
+        stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
+        in_flight_ = true;
+        in_flight_ord_ = ord;
+        drain_cb_active_ = true;
+        mu_.unlock();
+
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_before_post); fn != nullptr) {
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_drain_ready_before_sink);
+            fn != nullptr) {
             fn();
         }
 #endif
-        const slc_err_t post_rc = engine_->post(
-            SLC_PRIO_P0_EGRESS, SLC_LANE_FAST, &OrderedCommitterCore::drain_entry,
-            this, nullptr, nullptr, 0u, true, false);
-        if (post_rc != SLC_OK) {
-            CqNode* fire_node = nullptr;
-            CompletionQueueCore* fire_cq = nullptr;
-            mu_.lock();
-            slots_[slot_idx].present = false;
-            slots_[slot_idx].artifact = nullptr;
-            if (buffered_items_ > 0u) {
-                --buffered_items_;
+
+        slc_err_t sink_rc = SLC_OK;
+        {
+            TlsCallbackScope cb_scope(SLC_THREAD_CTX_IN_COMMITTER_CB);
+            sink_rc = sink_fn64_(ord, art, sink_ctx_);
+            if (engine_->is_fork_poisoned()) {
+                return SLC_ERR_FORK_POISONED;
             }
-            stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
-            if (closing_ && next_commit_ord_ < total_items_) {
-                closing_cleanup_active_ = true;
-                closing_cleanup_tid_ = platform_current_thread_id();
-                if (!destroy_remaining_slots_locked()) {
+            if (sink_rc == SLC_OK && destroy_artifact_ != nullptr) {
+                destroy_artifact_(art);
+                if (engine_->is_fork_poisoned()) {
                     return SLC_ERR_FORK_POISONED;
                 }
-                done_ = true;
-                stat_done_.store(1u, std::memory_order_relaxed);
-                fire_node = take_notify_if_done_locked(&fire_cq);
-                closing_cleanup_active_ = false;
+            } else if (sink_rc != SLC_OK && sink_rc != SLC_COMMIT_OWNERSHIP_TAKEN &&
+                       sink_rc != SLC_ERR_BUSY && destroy_artifact_ != nullptr) {
+                destroy_artifact_(art);
+                if (engine_->is_fork_poisoned()) {
+                    return SLC_ERR_FORK_POISONED;
+                }
             }
-            drain_scheduled_ = false;
+        }
+
+        mu_.lock();
+        drain_cb_active_ = false;
+        in_flight_ = false;
+        if (!closing_ && engine_->is_closing()) {
+            closing_ = true;
+        }
+
+        if (sink_rc == SLC_OK || sink_rc == SLC_COMMIT_OWNERSHIP_TAKEN) {
+            ++next_commit_ord_;
+            stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
+            ++drained;
             cv_.notify_all();
-            mu_.unlock();
-            if (fire_node != nullptr) {
-                fire_node->aux_ptr = nullptr;
-                if (!fire_cq->enqueue_link(&fire_node->link)) {
-                    return SLC_ERR_FORK_POISONED;
-                }
+            continue;
+        }
+
+        if (sink_rc == SLC_ERR_BUSY) {
+            assert(!slots_[idx].present);
+            slots_[idx].present = true;
+            slots_[idx].artifact = art;
+            ++buffered_items_;
+            stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
+            ret_rc = closing_ ? SLC_ERR_ENGINE_CLOSING : SLC_ERR_BUSY;
+            break;
+        }
+
+        failed_ = true;
+        stat_failed_.store(1u, std::memory_order_relaxed);
+        err_ord_ = ord;
+        err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
+        ret_rc = err_;
+        break;
+    }
+
+    if (ret_rc == SLC_OK && closing_ && !is_stream_complete_locked()) {
+        ret_rc = SLC_ERR_ENGINE_CLOSING;
+    }
+    if (failed_ || (closing_ && !is_stream_complete_locked())) {
+        if (!destroy_remaining_slots_locked()) {
+            if (out_drained != nullptr) {
+                *out_drained = drained;
             }
-            return post_rc;
+            return SLC_ERR_FORK_POISONED;
         }
     }
 
-    return SLC_OK;
+    drain_active_ = false;
+    const bool reached_terminal = failed_ || closing_ || is_stream_complete_locked();
+    if (reached_terminal && !done_) {
+        done_ = true;
+        stat_done_.store(1u, std::memory_order_relaxed);
+        done_node = take_notify_if_done_locked(&done_cq);
+    } else if (ret_rc == SLC_OK && drained == max_items && !reached_terminal) {
+        const uint32_t next_idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
+        if (slots_[next_idx].present) {
+            ready_node = try_arm_ready_notify_locked(&ready_cq);
+        }
+    }
+    cv_.notify_all();
+    mu_.unlock();
+
+    if (out_drained != nullptr) {
+        *out_drained = drained;
+    }
+    if (done_node != nullptr) {
+        assert(done_cq != nullptr);
+        done_node->aux_ptr = nullptr;
+        if (!done_cq->enqueue_link(&done_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    if (ready_node != nullptr) {
+        assert(ready_cq != nullptr);
+        if (!ready_cq->enqueue_link(&ready_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return ret_rc;
 }
 
 bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
@@ -235,7 +675,7 @@ bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
             if (destroy_artifact_ != nullptr) {
                 mu_.unlock();
                 {
-                    TlsCallbackScope cb_scope;
+                    TlsCallbackScope cb_scope(SLC_THREAD_CTX_IN_COMMITTER_CB);
                     destroy_artifact_(art);
                 }
                 if (engine_->is_fork_poisoned()) {
@@ -257,15 +697,15 @@ void OrderedCommitterCore::drain_loop() noexcept {
     CompletionQueueCore* fire_cq = nullptr;
     mu_.lock();
     for (;;) {
-        if (failed_ || closing_ || next_commit_ord_ >= total_items_) {
+        if (failed_ || closing_ || is_stream_complete_locked()) {
             break;
         }
-        const uint32_t idx = next_commit_ord_ % window_size_;
+        const uint32_t idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
         if (!slots_[idx].present) {
             break;
         }
 
-        const uint32_t ord = next_commit_ord_;
+        const uint64_t ord = next_commit_ord_;
         void* const art = slots_[idx].artifact;
         slots_[idx].present = false;
         slots_[idx].artifact = nullptr;
@@ -281,11 +721,11 @@ void OrderedCommitterCore::drain_loop() noexcept {
         mu_.unlock();
         slc_err_t sink_rc = SLC_OK;
         {
-            TlsCallbackScope cb_scope;
-            sink_rc = sink_fn_(ord, art, sink_ctx_);
+            TlsCallbackScope cb_scope(SLC_THREAD_CTX_IN_COMMITTER_CB);
+            sink_rc = (sink_fn64_ != nullptr)
+                ? sink_fn64_(ord, art, sink_ctx_)
+                : sink_fn32_(static_cast<uint32_t>(ord), art, sink_ctx_);
             if (engine_->is_fork_poisoned()) {
-                /* Child process after fork() inside sink_fn_: exit immediately without
-                 * running destroy_artifact_ or touching inherited Committer locks/state. */
                 return;
             }
             if (destroy_artifact_ != nullptr) {
@@ -300,27 +740,26 @@ void OrderedCommitterCore::drain_loop() noexcept {
         in_flight_ = false;
 
         if (sink_rc != SLC_OK) {
+            /* ENGINE_P0 normalizes any positive code (including OWNERSHIP_TAKEN) to SLC_ERR_INTERNAL */
             failed_ = true;
             stat_failed_.store(1u, std::memory_order_relaxed);
             err_ord_ = ord;
-            /* Normalize unsupported positive status codes (e.g. SLC_PENDING) to a negative
-             * error so subsequent submit() never returns a positive code implying transfer. */
             err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
             break;
         }
 
         ++next_commit_ord_;
-        stat_next_commit_ord_.store(next_commit_ord_, std::memory_order_relaxed);
+        stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
         cv_.notify_all();
     }
 
-    if (failed_ || closing_) {
+    if (failed_ || (closing_ && !is_stream_complete_locked())) {
         if (!destroy_remaining_slots_locked()) {
             return;
         }
     }
     drain_scheduled_ = false;
-    if (next_commit_ord_ >= total_items_ || failed_ || closing_) {
+    if (is_stream_complete_locked() || failed_ || closing_) {
         done_ = true;
         stat_done_.store(1u, std::memory_order_relaxed);
         fire_node = take_notify_if_done_locked(&fire_cq);
@@ -339,11 +778,14 @@ slc_err_t OrderedCommitterCore::notify_on_done(CompletionQueueCore* cq, slc_cq_n
     if (cq == nullptr || raw_node == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
+    if (ready_node_raw_ != nullptr && raw_node == ready_node_raw_) {
+        return SLC_ERR_INVALID_ARG;
+    }
     if (engine_->is_fork_poisoned() || cq->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
     CqNode* n = nullptr;
-    slc_err_t rc = CompletionQueueCore::arm_cq_node(raw_node, &n);
+    const slc_err_t rc = CompletionQueueCore::arm_cq_node(raw_node, &n);
     if (rc != SLC_OK) {
         return rc;
     }
@@ -421,16 +863,16 @@ slc_err_t OrderedCommitterCore::wait_all(uint32_t* out_err_ord, slc_err_t* out_e
 
     if (failed_) {
         if (out_err_ord != nullptr) {
-            *out_err_ord = err_ord_;
+            *out_err_ord = saturate_u32(err_ord_);
         }
         if (out_err != nullptr) {
             *out_err = err_;
         }
         return err_;
     }
-    if (closing_ && next_commit_ord_ < total_items_) {
+    if (closing_ && !is_stream_complete_locked()) {
         if (out_err_ord != nullptr) {
-            *out_err_ord = next_commit_ord_;
+            *out_err_ord = saturate_u32(next_commit_ord_);
         }
         if (out_err != nullptr) {
             *out_err = SLC_ERR_ENGINE_CLOSING;
@@ -447,7 +889,7 @@ bool OrderedCommitterCore::try_claim_closing_cleanup() noexcept {
     }
     closing_ = true;
     cv_.notify_all();
-    if (!drain_scheduled_) {
+    if (!drain_scheduled_ && !drain_active_) {
         closing_cleanup_active_ = true;
         closing_cleanup_tid_ = platform_current_thread_id();
         closing_next_ = nullptr;
@@ -507,13 +949,12 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             return SLC_ERR_WOULD_DEADLOCK;
         }
 
-        /* Claim unique final-destruction ownership before waiting. */
         destroying_ = true;
         destroyer_tid_ = platform_current_thread_id();
         closing_ = true;
-        cv_.notify_all(); /* Wake any blocked submit() waiters */
+        cv_.notify_all();
 
-        while (drain_scheduled_ || closing_cleanup_active_) {
+        while (drain_scheduled_ || drain_active_ || closing_cleanup_active_) {
             cv_.wait(mu_);
         }
 
@@ -521,7 +962,6 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             closing_cleanup_active_ = true;
             closing_cleanup_tid_ = platform_current_thread_id();
             if (!destroy_remaining_slots_locked()) {
-                /* Child process after fork() inside destroy_artifact_: mu_ is NOT held. */
                 lk.release();
                 return SLC_ERR_FORK_POISONED;
             }
@@ -530,7 +970,7 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             stat_done_.store(1u, std::memory_order_relaxed);
             fire_node = take_notify_if_done_locked(&fire_cq);
             closing_cleanup_active_ = false;
-            cv_.notify_all(); /* Wake any wait_all() waiters after artifacts are destroyed */
+            cv_.notify_all();
         }
 
         while (waiters_ > 0u) {
@@ -539,10 +979,14 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
     }
 
     if (fire_node != nullptr) {
+        assert(fire_cq != nullptr);
         fire_node->aux_ptr = nullptr;
         if (!fire_cq->enqueue_link(&fire_node->link)) {
             return SLC_ERR_FORK_POISONED;
         }
+    }
+    if (ready_cq_ != nullptr) {
+        ready_cq_->release_binding();
     }
 
     engine_->unregister_committer(this);
@@ -555,12 +999,18 @@ slc_err_t OrderedCommitterCore::get_stats(slc_committer_stats_t& out) const noex
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    out.total_items = total_items_;
+    const uint64_t t64 = stat_total_items_64_.load(std::memory_order_acquire);
+    const uint64_t n64 = stat_next_commit_ord_64_.load(std::memory_order_acquire);
+    out.total_items = saturate_u32(t64);
     out.window_size = window_size_;
-    out.next_commit_ord = stat_next_commit_ord_.load(std::memory_order_relaxed);
+    out.next_commit_ord = saturate_u32(n64);
     out.buffered_items = stat_buffered_items_.load(std::memory_order_relaxed);
     out.failed = stat_failed_.load(std::memory_order_relaxed);
     out.done = stat_done_.load(std::memory_order_relaxed);
+    out.total_items_64 = t64;
+    out.next_commit_ord_64 = n64;
+    out.finished = stat_finished_.load(std::memory_order_acquire);
+    out.drain_mode = drain_mode_;
     return SLC_OK;
 }
 

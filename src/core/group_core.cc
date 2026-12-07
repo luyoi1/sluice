@@ -10,12 +10,14 @@
 #include "core/test_hooks.h"
 
 #include <algorithm>
+#include <cstring>
 #include <new>
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_pass1_step, (void))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_cancel_watermark_published, (void* grp, uint64_t watermark))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_destroy_wait_enter, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_finish_between_counters, (void))
 #endif
 
 namespace sluice {
@@ -25,6 +27,20 @@ namespace {
 
 inline uint64_t saturating_add_ms(uint64_t now_ms, uint64_t delta_ms) noexcept {
     return (delta_ms > UINT64_MAX - now_ms) ? UINT64_MAX : (now_ms + delta_ms);
+}
+
+inline uint64_t pack_err_ord(slc_err_t err, uint32_t ord) noexcept {
+    static_assert(sizeof(slc_err_t) == sizeof(int32_t) && sizeof(slc_err_t) == 4u,
+                  "pack_err_ord requires 4-byte slc_err_t");
+    uint32_t lo = 0u;
+    std::memcpy(&lo, &err, sizeof(lo));
+    return (static_cast<uint64_t>(ord) << 32) | static_cast<uint64_t>(lo);
+}
+
+inline void unpack_err_ord(uint64_t packed, slc_err_t& out_err, uint32_t& out_ord) noexcept {
+    const uint32_t lo = static_cast<uint32_t>(packed & UINT64_C(0xFFFFFFFF));
+    std::memcpy(&out_err, &lo, sizeof(out_err));
+    out_ord = static_cast<uint32_t>(packed >> 32);
 }
 
 } // namespace
@@ -88,27 +104,35 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
     }
     const slc_err_t effective_reason =
         (has_term_reason_ && term_reason_ < 0) ? term_reason_ : reason;
-    cancel_reason_.store(static_cast<int32_t>(effective_reason), std::memory_order_release);
 
-    const uint64_t new_ord = static_cast<uint64_t>(from_ordinal);
-    uint64_t cur = cancel_watermark_.load(std::memory_order_relaxed);
-    bool updated = false;
-    while (new_ord < cur) {
-        if (cancel_watermark_.compare_exchange_weak(
-                cur, new_ord, std::memory_order_release, std::memory_order_relaxed)) {
-            updated = true;
-            break;
+    /* D-M7: Publish (watermark, effective_reason) atomically in one 64-bit store under mu_. */
+    const uint64_t cur = cancel_snapshot_.load(std::memory_order_relaxed);
+    uint32_t next_ord = from_ordinal;
+    bool wm_tightened = false;
+    if (cur == 0u) {
+        wm_tightened = true;
+    } else {
+        const uint32_t cur_ord = static_cast<uint32_t>(cur >> 32);
+        if (from_ordinal < cur_ord) {
+            next_ord = from_ordinal;
+            wm_tightened = true;
+        } else {
+            next_ord = cur_ord;
         }
     }
+    const uint64_t next_packed = pack_err_ord(effective_reason, next_ord);
+    if (next_packed != cur) {
+        cancel_snapshot_.store(next_packed, std::memory_order_release);
+    }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (updated) {
+    if (wm_tightened) {
         if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_watermark_published);
             fn != nullptr) {
-            fn(this, new_ord);
+            fn(this, static_cast<uint64_t>(next_ord));
         }
     }
 #else
-    (void)updated;
+    (void)wm_tightened;
 #endif
 }
 
@@ -117,15 +141,40 @@ void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) no
     cancel_from_ordinal_ = std::min(cancel_from_ordinal_, from_ordinal);
     stat_cancel_active_.store(1u, std::memory_order_relaxed);
     stat_cancel_from_ordinal_.store(cancel_from_ordinal_, std::memory_order_relaxed);
+
+    /* Explicit external termination priority:
+     *   SLC_ERR_TIMEOUT > all other external reasons (CANCELLED / ENGINE_CLOSING / poll_fn < 0).
+     * Equal-priority: first recorded wins.
+     * - F-08 term_ord_ (for min_error()): tracks minimum from_ordinal across external cancels
+     *   (never polluted by report_error).
+     * - SLUICE_1.5 stat_term_ord_ (for stat_term_pair_): tracks the from_ordinal of the winning
+     *   term_reason_ only (updated when a higher-priority reason wins or the same winning reason
+     *   arrives with a strictly smaller from_ordinal). */
+    bool stat_term_updated = false;
     if (!has_term_reason_) {
         has_term_reason_ = true;
-        term_ord_ = cancel_from_ordinal_;
         term_reason_ = reason;
+        term_ord_ = from_ordinal;
+        stat_term_ord_ = from_ordinal;
+        stat_term_updated = true;
+    } else if (reason == SLC_ERR_TIMEOUT && term_reason_ != SLC_ERR_TIMEOUT) {
+        term_reason_ = SLC_ERR_TIMEOUT;
+        term_ord_ = (from_ordinal < term_ord_) ? from_ordinal : term_ord_;
+        stat_term_ord_ = from_ordinal;
+        stat_term_updated = true;
     } else {
-        term_ord_ = cancel_from_ordinal_;
-        if (reason == SLC_ERR_TIMEOUT && term_reason_ != SLC_ERR_TIMEOUT) {
-            term_reason_ = SLC_ERR_TIMEOUT;
+        if (from_ordinal < term_ord_) {
+            /* Preserve F-08: subsequent external cancel at smaller from_ordinal tightens term_ord_
+             * while keeping the first-recorded winning term_reason_ (never polluted by report_error). */
+            term_ord_ = from_ordinal;
         }
+        if (reason == term_reason_ && from_ordinal < stat_term_ord_) {
+            stat_term_ord_ = from_ordinal;
+            stat_term_updated = true;
+        }
+    }
+    if (stat_term_updated) {
+        stat_term_pair_.store(pack_err_ord(term_reason_, stat_term_ord_), std::memory_order_release);
     }
     publish_cancel_watermark_locked(from_ordinal, reason);
 }
@@ -369,7 +418,7 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
             stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
             if (state_ == State::Sealed && active_tickets_ == 0u) {
                 state_ = State::Drained;
-                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
             }
@@ -441,7 +490,7 @@ slc_err_t GroupCore::submit_node(slc_task_node_t* raw_node, uint32_t ordinal, sl
             stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
             if (state_ == State::Sealed && active_tickets_ == 0u) {
                 state_ = State::Drained;
-                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
             }
@@ -471,7 +520,7 @@ slc_err_t GroupCore::seal() noexcept {
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
             if (active_tickets_ == 0u) {
                 state_ = State::Drained;
-                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
             }
@@ -495,7 +544,7 @@ bool GroupCore::try_begin_task(uint32_t ordinal) noexcept {
     return true;
 }
 
-bool GroupCore::finish_task() noexcept {
+bool GroupCore::finish_task(bool was_executed) noexcept {
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
     {
@@ -504,10 +553,23 @@ bool GroupCore::finish_task() noexcept {
             --active_tickets_;
             stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
         }
+        /* Increment completed FIRST, then release-increment skipped so concurrent get_stats()
+         * always observes skipped_cancelled_tasks <= completed_tasks. */
         stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        if (!was_executed) {
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_finish_between_counters);
+                fn != nullptr) {
+                fn();
+            }
+        }
+#endif
+        if (!was_executed) {
+            stat_skipped_cancelled_tasks_.fetch_add(1u, std::memory_order_release);
+        }
         if (state_ == State::Sealed && active_tickets_ == 0u) {
             state_ = State::Drained;
-            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
             drained_cv_.notify_all();
             fire_node = take_notify_if_ready_locked(&fire_cq);
         }
@@ -591,7 +653,7 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
             if (active_tickets_ == 0u) {
                 state_ = State::Drained;
-                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
+                stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
             }
@@ -694,11 +756,22 @@ slc_err_t GroupCore::report_error(uint32_t failing_ordinal, slc_err_t err) noexc
     OpState* batch_tail = nullptr;
     {
         LockGuard lk(mu_);
-        if (!has_task_err_ || failing_ordinal < min_err_ord_) {
+        stat_reported_error_count_.fetch_add(1u, std::memory_order_relaxed);
+        if (!has_task_err_) {
             has_task_err_ = true;
             stat_has_task_err_.store(1u, std::memory_order_relaxed);
+            first_err_ord_ = failing_ordinal;
+            first_err_ = err;
             min_err_ord_ = failing_ordinal;
             min_err_ = err;
+            const uint64_t pair = pack_err_ord(err, failing_ordinal);
+            stat_first_err_pair_.store(pair, std::memory_order_release);
+            stat_min_err_pair_.store(pair, std::memory_order_release);
+        } else if (failing_ordinal < min_err_ord_) {
+            /* Strict <: concurrent reports for the SAME ordinal keep the first mu_ winner */
+            min_err_ord_ = failing_ordinal;
+            min_err_ = err;
+            stat_min_err_pair_.store(pack_err_ord(err, failing_ordinal), std::memory_order_release);
         }
         if (failing_ordinal < UINT32_MAX) {
             cancel_active_ = true;
@@ -810,6 +883,7 @@ slc_err_t GroupCore::get_stats(slc_group_stats_t& out) const noexcept {
                   "SLC_GROUP_STATE_SEALED mismatch");
     static_assert(static_cast<uint32_t>(State::Drained) == SLC_GROUP_STATE_DRAINED,
                   "SLC_GROUP_STATE_DRAINED mismatch");
+    static_assert(sizeof(slc_err_t) == 4u, "slc_err_t must be 4 bytes");
     static_assert(std::atomic<uint32_t>::is_always_lock_free,
                   "uint32_t stats atomic must be lock-free");
     static_assert(std::atomic<uint64_t>::is_always_lock_free,
@@ -817,14 +891,30 @@ slc_err_t GroupCore::get_stats(slc_group_stats_t& out) const noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    out.state = stat_state_.load(std::memory_order_relaxed);
+    /* Acquire-load state FIRST, then acquire-load skipped, then load completed. */
+    const uint32_t state = stat_state_.load(std::memory_order_acquire);
+    const uint64_t skipped = stat_skipped_cancelled_tasks_.load(std::memory_order_acquire);
+    const uint64_t completed = stat_completed_tasks_.load(std::memory_order_relaxed);
+
+    /* Populate ALL 56B legacy prefix fields (offsets [8, 56)) */
+    out.state = state;
     out.cancel_active = stat_cancel_active_.load(std::memory_order_relaxed);
     out.cancel_from_ordinal = stat_cancel_from_ordinal_.load(std::memory_order_relaxed);
     out.has_task_err = stat_has_task_err_.load(std::memory_order_relaxed);
     out.active_tickets = stat_active_tickets_.load(std::memory_order_relaxed);
     out.pending_ops = stat_pending_ops_.load(std::memory_order_relaxed);
-    out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
     out.submitted_tasks = stat_submitted_tasks_.load(std::memory_order_relaxed);
+    out.completed_tasks = completed;
+
+    /* SLUICE_1.5 tail extensions (offsets [56, 96)) */
+    out.reported_error_count = stat_reported_error_count_.load(std::memory_order_relaxed);
+    out.skipped_cancelled_tasks = skipped;
+    unpack_err_ord(stat_min_err_pair_.load(std::memory_order_acquire),
+                   out.min_task_err, out.min_task_err_ord);
+    unpack_err_ord(stat_first_err_pair_.load(std::memory_order_acquire),
+                   out.first_task_err, out.first_task_err_ord);
+    unpack_err_ord(stat_term_pair_.load(std::memory_order_acquire),
+                   out.term_reason, out.term_ord);
     return SLC_OK;
 }
 

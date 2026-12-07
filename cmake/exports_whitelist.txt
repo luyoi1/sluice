@@ -1,9 +1,14 @@
 slc_abi_version @@SLUICE_1.0
 slc_committer_create @@SLUICE_1.0
+slc_committer_create_ex @@SLUICE_1.5
 slc_committer_destroy @@SLUICE_1.0
+slc_committer_drain_ready @@SLUICE_1.5
+slc_committer_finish @@SLUICE_1.5
 slc_committer_get_stats @@SLUICE_1.1
 slc_committer_notify_on_done @@SLUICE_1.3
+slc_committer_options_init @@SLUICE_1.5
 slc_committer_submit @@SLUICE_1.0
+slc_committer_try_submit @@SLUICE_1.5
 slc_committer_wait_all @@SLUICE_1.0
 slc_cq_close @@SLUICE_1.3
 slc_cq_create @@SLUICE_1.3
@@ -35,8 +40,10 @@ slc_gate_get_latency @@SLUICE_1.3
 slc_gate_get_stats @@SLUICE_1.1
 slc_gate_options_init @@SLUICE_1.3
 slc_gate_release @@SLUICE_1.0
+slc_gate_set_budget @@SLUICE_1.5
 slc_gate_shrink_lease @@SLUICE_1.2
 slc_gate_try_acquire @@SLUICE_1.4
+slc_gate_try_resize_lease @@SLUICE_1.5
 slc_group_create @@SLUICE_1.0
 slc_group_destroy @@SLUICE_1.0
 slc_group_get_stats @@SLUICE_1.1
@@ -62,6 +69,7 @@ slc_lane_run_async_ex @@SLUICE_1.3
 slc_lane_run_async_prio @@SLUICE_1.2
 slc_lane_run_sync @@SLUICE_1.0
 slc_lane_run_sync_prio @@SLUICE_1.2
+slc_lane_set_limit @@SLUICE_1.5
 slc_lane_try_acquire_permit @@SLUICE_1.4
 slc_op_attrs_init @@SLUICE_1.3
 slc_op_cancel @@SLUICE_1.0
@@ -69,3 +77,4 @@ slc_slot_borrow @@SLUICE_1.0
 slc_slot_unborrow @@SLUICE_1.0
 slc_slot_workspace_ops_init @@SLUICE_1.0
 slc_task_node_init @@SLUICE_1.4
+slc_thread_context_flags @@SLUICE_1.5

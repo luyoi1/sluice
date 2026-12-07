@@ -18,6 +18,7 @@
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(int, sluice_test_should_fail_thread_start, (uint32_t slot_id))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_quiesce_wait_enter, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_before_post, (void))
 #endif
 
 namespace sluice {
@@ -66,7 +67,9 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         }
     }
 
-    fork_guard_ensure_registered();
+    if (!fork_guard_ensure_registered()) {
+        return SLC_ERR_NO_MEM;
+    }
 
     uint32_t n_threads = opts.compute_threads;
     if (n_threads == 0) {
@@ -413,6 +416,12 @@ slc_err_t EngineCore::request_close() noexcept {
         closing_ = true;
         quiesce_cv_.notify_all();
     }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_before_post);
+        fn != nullptr) {
+        fn();
+    }
+#endif
     if (!broadcast_closing_to_children()) {
         return SLC_ERR_FORK_POISONED;
     }
@@ -985,7 +994,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         }
 
         if (grp != nullptr) {
-            if (!grp->finish_task()) {
+            if (!grp->finish_task(should_run)) {
                 break;
             }
         }

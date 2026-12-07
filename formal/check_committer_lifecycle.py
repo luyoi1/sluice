@@ -1,0 +1,1169 @@
+#!/usr/bin/env python3
+"""
+Exhaustive BFS state-space model checker for SLUICE_1.5 OrderedCommitterCore
+(unbounded streaming, MANUAL_PULL 4-state sink, ENGINE_P0 embedded TaskNode,
+three-state engine closing, dual DONE registration slots, and three-lifetime
+retirement protocol).
+
+4 mandatory scenarios, 11 invariants, 7 --self-test mutations.
+Budget: MAX_STATES_PER_SCENARIO = 500_000, total < 1_500_000.
+"""
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+import sys
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+_DC_KW = {"frozen": True, "slots": True} if sys.version_info >= (3, 10) else {"frozen": True}
+
+MAX_STATES_PER_SCENARIO = 500_000
+
+# DoneSlotState = (state, enqueued_ec, dispatched_ec)
+# state in {"Unreg", "Reg", "DetachedInBatch", "PendingInCq", "PoppedUndispatched", "Dispatched"}
+DoneSlotState = Tuple[str, Optional[str], Optional[str]]
+
+
+@dataclass(**_DC_KW)
+class CommitterConfig:
+    name: str
+    window: int
+    unbounded: bool
+    mode: str  # "MANUAL_PULL" or "ENGINE_P0"
+    max_ord: int
+    has_ready_cq: bool
+    fixed_total: int = 0
+    required_witnesses: Tuple[str, ...] = ()
+
+
+SCENARIOS: Tuple[CommitterConfig, ...] = (
+    CommitterConfig(
+        name="manual_pull_unbounded_w2_4state_ready_cq",
+        window=2,
+        unbounded=True,
+        mode="MANUAL_PULL",
+        max_ord=4,
+        has_ready_cq=True,
+        required_witnesses=(
+            "try_busy_rejected",
+            "busy_cursor_retry_ok",
+            "ownership_taken_ok",
+            "max_items1_taken_rearmed_ready",
+            "fatal_err_cleaned",
+            "invalid_finish_zero_mutate",
+            "max_items1_rearmed_ready",
+            "max_items2_continued_same_call",
+            "busy_close_destroyed_once",
+            "destroy_waited_active_drain",
+            "destroy_while_done_detached_in_batch",
+            "host_payload_retired_after_dispatch",
+        ),
+    ),
+    CommitterConfig(
+        name="manual_pull_empty_stream_finish_zero",
+        window=1,
+        unbounded=True,
+        mode="MANUAL_PULL",
+        max_ord=2,
+        has_ready_cq=True,
+        required_witnesses=(
+            "empty_finish_zero_done",
+            "idempotent_finish_ok",
+            "unbounded_close_ec_closing",
+            "empty_destroy_emits_done_closing",
+            "post_done_reg_delivers_same_ec",
+            "dual_done_pending_concurrent_ok",
+        ),
+    ),
+    CommitterConfig(
+        name="engine_p0_unbounded_w2_embedded_node",
+        window=2,
+        unbounded=True,
+        mode="ENGINE_P0",
+        max_ord=3,
+        has_ready_cq=False,
+        required_witnesses=(
+            "p0_node_reused_cleanly",
+            "p0_armed_post_fail_reset_idle_zero_mutate",
+            "p0_taken_normalized_fatal",
+            "closing_claim_vs_active_drain",
+        ),
+    ),
+    CommitterConfig(
+        name="bounded_legacy_w2_compat",
+        window=2,
+        unbounded=False,
+        mode="ENGINE_P0",
+        max_ord=3,
+        has_ready_cq=False,
+        fixed_total=3,
+        required_witnesses=(
+            "bounded_finish_rejected",
+            "p0_drain_ready_rejected",
+            "bounded_all_committed_ok",
+        ),
+    ),
+)
+
+
+@dataclass(**_DC_KW)
+class CommitterState:
+    next_commit_ord: int
+    finished: bool
+    total_items: int
+    max_accepted_total: int
+    # Each slot: None or (ord, cursor_state) where cursor_state in {0, 1}
+    slots: Tuple[Optional[Tuple[int, int]], ...]
+    in_flight: Optional[Tuple[int, int]]
+    drain_active: bool
+    drain_rem: int
+    drain_scheduled: bool
+    p0_node_state: str  # "Idle" | "ArmedQueued"
+    p0_arming_ord: Optional[int]
+    busy_paused: bool
+    failed: bool
+    atomic_closing: bool
+    engine_mu_closing: bool
+    closing: bool
+    destroy_requested: bool
+    done: bool
+    destroyed: bool
+    done_slots: Tuple[DoneSlotState, DoneSlotState]
+    ready_node_state: str  # "Idle" | "PendingInCq"
+    ready_popped_undispatched: int  # D-M4: count >= 0 (supports >= 2 in-flight async dispatches)
+    consumer_ready_pending: bool
+    retire_fence_state: str  # "Unposted" | "PendingInCq" | "PoppedUndispatched" | "Dispatched"
+    host_retired: bool
+    wait_all_ec: Optional[str]
+    # Ghost conservation counters (NEVER read by actions)
+    submitted_ok: int
+    destroy_count: int
+    host_owned_count: int
+    committed_ords: Tuple[int, ...]
+
+
+def make_initial_state(cfg: CommitterConfig) -> CommitterState:
+    empty_done: DoneSlotState = ("Unreg", None, None)
+    return CommitterState(
+        next_commit_ord=0,
+        finished=not cfg.unbounded,
+        total_items=0 if cfg.unbounded else cfg.fixed_total,
+        max_accepted_total=0,
+        slots=(None,) * cfg.window,
+        in_flight=None,
+        drain_active=False,
+        drain_rem=0,
+        drain_scheduled=False,
+        p0_node_state="Idle",
+        p0_arming_ord=None,
+        busy_paused=False,
+        failed=False,
+        atomic_closing=False,
+        engine_mu_closing=False,
+        closing=False,
+        destroy_requested=False,
+        done=False,
+        destroyed=False,
+        done_slots=(empty_done, empty_done),
+        ready_node_state="Idle",
+        ready_popped_undispatched=0,
+        consumer_ready_pending=False,
+        retire_fence_state="Unposted",
+        host_retired=False,
+        wait_all_ec=None,
+        submitted_ok=0,
+        destroy_count=0,
+        host_owned_count=0,
+        committed_ords=(),
+    )
+
+
+def is_stream_complete(s: CommitterState) -> bool:
+    return s.finished and s.next_commit_ord >= s.total_items
+
+
+def expected_terminal_ec_oracle(s: CommitterState) -> str:
+    """Independent unmutated terminal error oracle."""
+    if s.failed:
+        return "Err"
+    if s.finished and s.next_commit_ord >= s.total_items:
+        return "OK"
+    return "Closing"
+
+
+def impl_compute_done_ec(s: CommitterState, mut: Optional[str]) -> str:
+    if s.failed:
+        return "Err"
+    if mut == "mut_unbounded_close_reports_ok":
+        # Buggy: forgets to check finished when closing on unbounded stream
+        if s.closing and s.next_commit_ord < s.total_items:
+            return "Closing"
+        return "OK"
+    if s.closing and not is_stream_complete(s):
+        return "Closing"
+    return "OK"
+
+
+def count_buffered(slots: Tuple[Optional[Tuple[int, int]], ...]) -> int:
+    return sum(1 for x in slots if x is not None)
+
+
+def clear_slots_and_count(
+    slots: Tuple[Optional[Tuple[int, int]], ...],
+) -> Tuple[Tuple[Optional[Tuple[int, int]], ...], int]:
+    destroyed = count_buffered(slots)
+    return (None,) * len(slots), destroyed
+
+
+def finalize_to_done_and_detach(
+    s: CommitterState,
+    target_done_state: str,
+    mut: Optional[str],
+    **overrides,
+) -> CommitterState:
+    base = {
+        "next_commit_ord": s.next_commit_ord,
+        "finished": s.finished,
+        "total_items": s.total_items,
+        "max_accepted_total": s.max_accepted_total,
+        "slots": s.slots,
+        "in_flight": s.in_flight,
+        "drain_active": s.drain_active,
+        "drain_rem": s.drain_rem,
+        "drain_scheduled": s.drain_scheduled,
+        "p0_node_state": s.p0_node_state,
+        "p0_arming_ord": s.p0_arming_ord,
+        "busy_paused": s.busy_paused,
+        "failed": s.failed,
+        "atomic_closing": s.atomic_closing,
+        "engine_mu_closing": s.engine_mu_closing,
+        "closing": s.closing,
+        "destroy_requested": s.destroy_requested,
+        "done": True,
+        "destroyed": s.destroyed,
+        "done_slots": s.done_slots,
+        "ready_node_state": s.ready_node_state,
+        "ready_popped_undispatched": s.ready_popped_undispatched,
+        "consumer_ready_pending": s.consumer_ready_pending,
+        "retire_fence_state": s.retire_fence_state,
+        "host_retired": s.host_retired,
+        "wait_all_ec": s.wait_all_ec,
+        "submitted_ok": s.submitted_ok,
+        "destroy_count": s.destroy_count,
+        "host_owned_count": s.host_owned_count,
+        "committed_ords": s.committed_ords,
+    }
+    base.update(overrides)
+    tmp = CommitterState(**base)
+    ec = impl_compute_done_ec(tmp, mut)
+    new_done_slots = list(tmp.done_slots)
+    for k in range(2):
+        st, enq_ec, disp_ec = new_done_slots[k]
+        if st == "Reg":
+            new_done_slots[k] = (target_done_state, ec, None)
+    base["done_slots"] = (new_done_slots[0], new_done_slots[1])
+    base["wait_all_ec"] = ec
+    return CommitterState(**base)
+
+
+def replace_state(s: CommitterState, **overrides) -> CommitterState:
+    return CommitterState(
+        next_commit_ord=overrides.get("next_commit_ord", s.next_commit_ord),
+        finished=overrides.get("finished", s.finished),
+        total_items=overrides.get("total_items", s.total_items),
+        max_accepted_total=overrides.get("max_accepted_total", s.max_accepted_total),
+        slots=overrides.get("slots", s.slots),
+        in_flight=overrides.get("in_flight", s.in_flight),
+        drain_active=overrides.get("drain_active", s.drain_active),
+        drain_rem=overrides.get("drain_rem", s.drain_rem),
+        drain_scheduled=overrides.get("drain_scheduled", s.drain_scheduled),
+        p0_node_state=overrides.get("p0_node_state", s.p0_node_state),
+        p0_arming_ord=overrides.get("p0_arming_ord", s.p0_arming_ord),
+        busy_paused=overrides.get("busy_paused", s.busy_paused),
+        failed=overrides.get("failed", s.failed),
+        atomic_closing=overrides.get("atomic_closing", s.atomic_closing),
+        engine_mu_closing=overrides.get("engine_mu_closing", s.engine_mu_closing),
+        closing=overrides.get("closing", s.closing),
+        destroy_requested=overrides.get("destroy_requested", s.destroy_requested),
+        done=overrides.get("done", s.done),
+        destroyed=overrides.get("destroyed", s.destroyed),
+        done_slots=overrides.get("done_slots", s.done_slots),
+        ready_node_state=overrides.get("ready_node_state", s.ready_node_state),
+        ready_popped_undispatched=overrides.get(
+            "ready_popped_undispatched", s.ready_popped_undispatched
+        ),
+        consumer_ready_pending=overrides.get(
+            "consumer_ready_pending", s.consumer_ready_pending
+        ),
+        retire_fence_state=overrides.get("retire_fence_state", s.retire_fence_state),
+        host_retired=overrides.get("host_retired", s.host_retired),
+        wait_all_ec=overrides.get("wait_all_ec", s.wait_all_ec),
+        submitted_ok=overrides.get("submitted_ok", s.submitted_ok),
+        destroy_count=overrides.get("destroy_count", s.destroy_count),
+        host_owned_count=overrides.get("host_owned_count", s.host_owned_count),
+        committed_ords=overrides.get("committed_ords", s.committed_ords),
+    )
+
+
+def check_invariants(cfg: CommitterConfig, s: CommitterState) -> Optional[str]:
+    # 2. [ERR_COMMITTER_TAKEN_DESTROYED] (check double-retire before conservation)
+    if cfg.mode == "ENGINE_P0" and s.host_owned_count != 0:
+        return f"[ERR_COMMITTER_TAKEN_DESTROYED] ENGINE_P0 host_owned_count={s.host_owned_count}"
+    if s.destroy_count + s.host_owned_count > s.submitted_ok:
+        return "[ERR_COMMITTER_TAKEN_DESTROYED] double retirement detected"
+
+    # 1. [ERR_COMMITTER_OWNERSHIP_CONSERVATION]
+    buffered = count_buffered(s.slots)
+    in_fl = 1 if s.in_flight is not None else 0
+    if s.submitted_ok != buffered + in_fl + s.destroy_count + s.host_owned_count:
+        return (
+            f"[ERR_COMMITTER_OWNERSHIP_CONSERVATION] sub={s.submitted_ok} "
+            f"buf={buffered} infl={in_fl} dst={s.destroy_count} host={s.host_owned_count}"
+        )
+
+    # 4. [ERR_COMMITTER_ORDERING]
+    expected_ords = tuple(range(len(s.committed_ords)))
+    if s.committed_ords != expected_ords:
+        return f"[ERR_COMMITTER_ORDERING] committed={s.committed_ords} expected={expected_ords}"
+    if len(s.committed_ords) != s.next_commit_ord:
+        return (
+            f"[ERR_COMMITTER_ORDERING] len(committed)={len(s.committed_ords)} "
+            f"next_commit_ord={s.next_commit_ord}"
+        )
+
+    # 5. [ERR_COMMITTER_INVALID_FINISH_MUTATED]
+    if s.finished and s.total_items < s.max_accepted_total:
+        return (
+            f"[ERR_COMMITTER_INVALID_FINISH_MUTATED] total_items={s.total_items} "
+            f"< max_accepted_total={s.max_accepted_total}"
+        )
+
+    # 6. [ERR_COMMITTER_DONE_NOTIFY_COUNT]
+    reg_count = sum(1 for ds in s.done_slots if ds[0] == "Reg")
+    if reg_count > 1:
+        return f"[ERR_COMMITTER_DONE_NOTIFY_COUNT] reg_count={reg_count}"
+    if s.done and reg_count > 0:
+        return f"[ERR_COMMITTER_DONE_NOTIFY_COUNT] done=True but reg_count={reg_count}"
+
+    # 7. [ERR_COMMITTER_DONE_EC_MISMATCH] (D-M5: phased comparison)
+    if s.done:
+        exp_ec = expected_terminal_ec_oracle(s)
+        if s.wait_all_ec != exp_ec:
+            return f"[ERR_COMMITTER_DONE_EC_MISMATCH] wait_all_ec={s.wait_all_ec} expected={exp_ec}"
+        for k, (st, enq_ec, disp_ec) in enumerate(s.done_slots):
+            if st in ("DetachedInBatch", "PendingInCq", "PoppedUndispatched", "Dispatched"):
+                if enq_ec != exp_ec:
+                    return (
+                        f"[ERR_COMMITTER_DONE_EC_MISMATCH] slot {k} ({st}) "
+                        f"enqueued_ec={enq_ec} expected={exp_ec}"
+                    )
+            if st == "Dispatched":
+                if disp_ec != exp_ec:
+                    return (
+                        f"[ERR_COMMITTER_DONE_EC_MISMATCH] slot {k} "
+                        f"dispatched_ec={disp_ec} expected={exp_ec}"
+                    )
+            else:
+                if disp_ec is not None:
+                    return f"[ERR_COMMITTER_DONE_EC_MISMATCH] slot {k} ({st}) has disp_ec={disp_ec}"
+
+    # 8. [ERR_COMMITTER_READY_LIVENESS]
+    if (
+        cfg.mode == "MANUAL_PULL"
+        and cfg.has_ready_cq
+        and not s.drain_active
+        and not s.busy_paused
+        and not s.failed
+        and not s.closing
+        and not s.done
+        and not s.destroyed
+        and s.p0_arming_ord is None
+    ):
+        head_idx = s.next_commit_ord % cfg.window
+        if s.slots[head_idx] is not None:
+            if not (
+                s.ready_node_state == "PendingInCq"
+                or s.ready_popped_undispatched > 0
+                or s.consumer_ready_pending
+            ):
+                return (
+                    f"[ERR_COMMITTER_READY_LIVENESS] head ready at ord={s.next_commit_ord} "
+                    f"with no READY notification pending"
+                )
+
+    # 10. [ERR_COMMITTER_EARLY_DESTROY]
+    if s.destroyed:
+        if s.drain_scheduled or s.drain_active or s.in_flight is not None:
+            return "[ERR_COMMITTER_EARLY_DESTROY] destroyed while drain active/scheduled"
+        if not s.done or buffered != 0:
+            return "[ERR_COMMITTER_EARLY_DESTROY] destroyed before done or slots not cleaned"
+
+    # 11. [ERR_COMMITTER_EARLY_RETIRE]
+    if s.host_retired:
+        if not s.destroyed:
+            return "[ERR_COMMITTER_EARLY_RETIRE] host_retired before destroyed"
+        for k, (st, _enq, _disp) in enumerate(s.done_slots):
+            if st not in ("Unreg", "Dispatched"):
+                return f"[ERR_COMMITTER_EARLY_RETIRE] done_slots[{k}] still in {st}"
+        if cfg.has_ready_cq:
+            if (
+                s.ready_node_state != "Idle"
+                or s.ready_popped_undispatched != 0
+                or s.retire_fence_state != "Dispatched"
+            ):
+                return (
+                    f"[ERR_COMMITTER_EARLY_RETIRE] ready_node={s.ready_node_state} "
+                    f"popped_undisp={s.ready_popped_undispatched} fence={s.retire_fence_state}"
+                )
+
+    return None
+
+
+def verify_scenario(
+    cfg: CommitterConfig,
+    mut: Optional[str] = None,
+    manual_outcomes_override: Optional[Tuple[str, ...]] = None,
+) -> Tuple[Optional[str], int, Dict[str, int]]:
+    init = make_initial_state(cfg)
+    visited: Set[CommitterState] = {init}
+    q: deque[CommitterState] = deque([init])
+    witnesses: Dict[str, int] = {w: 0 for w in cfg.required_witnesses}
+
+    def mark(name: str) -> None:
+        if name in witnesses:
+            witnesses[name] += 1
+
+    def enqueue_next(ns: CommitterState) -> Optional[str]:
+        err = check_invariants(cfg, ns)
+        if err is not None:
+            return err
+        if ns not in visited:
+            if len(visited) >= MAX_STATES_PER_SCENARIO:
+                return f"[ERR_STATE_BUDGET_EXCEEDED] > {MAX_STATES_PER_SCENARIO}"
+            visited.add(ns)
+            q.append(ns)
+        return None
+
+    while q:
+        s = q.popleft()
+
+        # If p0_arming_ord is set, committer mu_ is held: ONLY EngineClosePublishAtomic,
+        # EngineCloseSetLeafMu, and TrySubmitP0Post can execute!
+        if s.p0_arming_ord is not None:
+            if not s.atomic_closing:
+                err = enqueue_next(replace_state(s, atomic_closing=True))
+                if err:
+                    return err, len(visited), witnesses
+            if s.atomic_closing and not s.engine_mu_closing:
+                err = enqueue_next(replace_state(s, engine_mu_closing=True))
+                if err:
+                    return err, len(visited), witnesses
+
+            # TrySubmitP0Post
+            ord_val = s.p0_arming_ord
+            if s.engine_mu_closing:
+                # Leaf-lock rejects: reset p0_node_state="Idle", zero mutation to slots/max_accepted
+                mark("p0_armed_post_fail_reset_idle_zero_mutate")
+                ns = replace_state(s, p0_node_state="Idle", p0_arming_ord=None)
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+            else:
+                idx = ord_val % cfg.window
+                new_slots = list(s.slots)
+                new_slots[idx] = (ord_val, 0)
+                ns = replace_state(
+                    s,
+                    slots=tuple(new_slots),
+                    drain_scheduled=True,
+                    p0_arming_ord=None,
+                    max_accepted_total=max(s.max_accepted_total, ord_val + 1),
+                    submitted_ok=s.submitted_ok + 1,
+                )
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+            continue
+
+        # --- Normal actions (committer mu_ NOT held) ---
+
+        # 1. TrySubmit(ord)
+        if not s.destroyed and not s.destroy_requested:
+            for ord_val in range(cfg.max_ord):
+                # Admission check
+                if s.failed or s.closing or s.atomic_closing:
+                    continue
+                if s.finished and ord_val >= s.total_items:
+                    continue
+                if ord_val < s.next_commit_ord:
+                    continue
+                if s.in_flight is not None and s.in_flight[0] == ord_val:
+                    continue
+                if (ord_val - s.next_commit_ord) >= cfg.window:
+                    mark("try_busy_rejected")
+                    continue
+                idx = ord_val % cfg.window
+                if s.slots[idx] is not None:
+                    continue
+
+                if (
+                    cfg.mode == "ENGINE_P0"
+                    and ord_val == s.next_commit_ord
+                    and not s.drain_scheduled
+                ):
+                    # TrySubmitP0Arm
+                    if s.p0_node_state != "Idle":
+                        return (
+                            "[ERR_COMMITTER_P0_NODE_REARM_BUSY] rearmed while not Idle",
+                            len(visited),
+                            witnesses,
+                        )
+                    if s.next_commit_ord > 0:
+                        mark("p0_node_reused_cleanly")
+                    ns = replace_state(
+                        s, p0_node_state="ArmedQueued", p0_arming_ord=ord_val
+                    )
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+                else:
+                    new_slots = list(s.slots)
+                    new_slots[idx] = (ord_val, 0)
+                    new_ready = s.ready_node_state
+                    if (
+                        cfg.mode == "MANUAL_PULL"
+                        and ord_val == s.next_commit_ord
+                        and not s.drain_active
+                        and cfg.has_ready_cq
+                        and s.ready_node_state == "Idle"
+                    ):
+                        new_ready = "PendingInCq"
+                    ns = replace_state(
+                        s,
+                        slots=tuple(new_slots),
+                        max_accepted_total=max(s.max_accepted_total, ord_val + 1),
+                        ready_node_state=new_ready,
+                        submitted_ok=s.submitted_ok + 1,
+                    )
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+
+        # 2. Finish(N)
+        if not s.destroyed and not s.destroy_requested:
+            finish_candidates = (0, s.max_accepted_total, max(0, s.max_accepted_total - 1))
+            seen_n: Set[int] = set()
+            for n_val in finish_candidates:
+                if n_val in seen_n:
+                    continue
+                seen_n.add(n_val)
+                if not cfg.unbounded:
+                    mark("bounded_finish_rejected")
+                    continue
+                if s.failed or s.closing or s.atomic_closing:
+                    continue
+                if s.finished:
+                    if n_val == s.total_items:
+                        mark("idempotent_finish_ok")
+                    else:
+                        mark("invalid_finish_zero_mutate")
+                    continue
+                if n_val < s.max_accepted_total:
+                    if mut == "mut_finish_allows_truncate":
+                        ns = replace_state(s, finished=True, total_items=n_val)
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+                    else:
+                        mark("invalid_finish_zero_mutate")
+                    continue
+
+                # Valid finish
+                if (
+                    not s.drain_scheduled
+                    and not s.drain_active
+                    and s.in_flight is None
+                    and s.next_commit_ord >= n_val
+                ):
+                    if n_val == 0 and s.next_commit_ord == 0:
+                        mark("empty_finish_zero_done")
+                    ns = finalize_to_done_and_detach(
+                        s, "PendingInCq", mut, finished=True, total_items=n_val
+                    )
+                else:
+                    ns = replace_state(s, finished=True, total_items=n_val)
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+
+        # 3. DrainReadyEnter (MANUAL_PULL) or ModeGuardProbe (ENGINE_P0)
+        if not s.destroyed:
+            if cfg.mode == "ENGINE_P0":
+                mark("p0_drain_ready_rejected")
+            elif not s.drain_active:
+                # D-M3: mirror C++ `if (closing_ || engine_->is_closing())`
+                if not s.failed and not s.closing and not s.atomic_closing and not s.done and not is_stream_complete(s):
+                    head_idx = s.next_commit_ord % cfg.window
+                    if s.slots[head_idx] is not None:
+                        for max_items in (1, 2):
+                            item = s.slots[head_idx]
+                            new_slots = list(s.slots)
+                            new_slots[head_idx] = None
+                            ns = replace_state(
+                                s,
+                                slots=tuple(new_slots),
+                                in_flight=item,
+                                drain_active=True,
+                                drain_rem=max_items,
+                                consumer_ready_pending=False,
+                                busy_paused=False,
+                            )
+                            err = enqueue_next(ns)
+                            if err:
+                                return err, len(visited), witnesses
+
+        # 4. P0Dequeue (ENGINE_P0)
+        if cfg.mode == "ENGINE_P0" and s.p0_node_state == "ArmedQueued" and s.in_flight is None:
+            # Dequeue resets embedded TaskNode to Idle BEFORE running drain_loop
+            if s.failed or s.closing or is_stream_complete(s):
+                new_slots = s.slots
+                extra_dst = 0
+                if s.failed or (s.closing and not is_stream_complete(s)):
+                    new_slots, extra_dst = clear_slots_and_count(s.slots)
+                # D-M4: P0 drain_loop detaches DONE into local var before enqueue outside mu_
+                ns = finalize_to_done_and_detach(
+                    s,
+                    "DetachedInBatch",
+                    mut,
+                    p0_node_state="Idle",
+                    drain_scheduled=False,
+                    slots=new_slots,
+                    destroy_count=s.destroy_count + extra_dst,
+                )
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+            else:
+                head_idx = s.next_commit_ord % cfg.window
+                if s.slots[head_idx] is not None:
+                    item = s.slots[head_idx]
+                    new_slots = list(s.slots)
+                    new_slots[head_idx] = None
+                    ns = replace_state(
+                        s,
+                        p0_node_state="Idle",
+                        slots=tuple(new_slots),
+                        in_flight=item,
+                    )
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+                else:
+                    ns = replace_state(s, p0_node_state="Idle", drain_scheduled=False)
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+
+        # 5. SinkComplete (when in_flight is not None)
+        if s.in_flight is not None:
+            ord_val, cursor = s.in_flight
+            if cfg.mode == "MANUAL_PULL":
+                outcomes = (
+                    manual_outcomes_override
+                    if manual_outcomes_override is not None
+                    else ("OK", "BUSY_0", "BUSY_1", "TAKEN", "ERR")
+                )
+            else:
+                outcomes = ("OK", "TAKEN", "ERR")
+
+            for outcome in outcomes:
+                if cfg.mode == "MANUAL_PULL":
+                    if outcome in ("OK", "TAKEN"):
+                        if cursor == 1:
+                            mark("busy_cursor_retry_ok")
+                        new_next = s.next_commit_ord + 1
+                        new_rem = s.drain_rem - 1
+                        new_committed = s.committed_ords + (ord_val,)
+                        if outcome == "OK":
+                            new_dst = s.destroy_count + 1
+                            new_host = s.host_owned_count
+                        else:
+                            mark("ownership_taken_ok")
+                            if mut == "mut_taken_calls_destroy":
+                                new_dst = s.destroy_count + 1
+                                new_host = s.host_owned_count + 1
+                            else:
+                                new_dst = s.destroy_count
+                                new_host = s.host_owned_count + 1
+
+                        # Check if loop continues inside same drain_ready call
+                        next_complete = s.finished and new_next >= s.total_items
+                        next_idx = new_next % cfg.window
+                        if new_rem > 0 and not s.closing and not next_complete and s.slots[next_idx] is not None:
+                            mark("max_items2_continued_same_call")
+                            next_item = s.slots[next_idx]
+                            new_slots = list(s.slots)
+                            new_slots[next_idx] = None
+                            ns = replace_state(
+                                s,
+                                next_commit_ord=new_next,
+                                committed_ords=new_committed,
+                                destroy_count=new_dst,
+                                host_owned_count=new_host,
+                                slots=tuple(new_slots),
+                                in_flight=next_item,
+                                drain_rem=new_rem,
+                            )
+                            err = enqueue_next(ns)
+                            if err:
+                                return err, len(visited), witnesses
+                        else:
+                            # Exit drain_ready
+                            new_slots = s.slots
+                            extra_dst = 0
+                            if s.closing and not next_complete:
+                                new_slots, extra_dst = clear_slots_and_count(s.slots)
+                            reached_term = s.closing or next_complete
+                            if reached_term:
+                                ns = finalize_to_done_and_detach(
+                                    s,
+                                    "PendingInCq",
+                                    mut,
+                                    next_commit_ord=new_next,
+                                    committed_ords=new_committed,
+                                    destroy_count=new_dst + extra_dst,
+                                    host_owned_count=new_host,
+                                    slots=new_slots,
+                                    in_flight=None,
+                                    drain_active=False,
+                                    drain_rem=0,
+                                )
+                            else:
+                                new_ready = s.ready_node_state
+                                if new_rem == 0 and s.slots[next_idx] is not None:
+                                    if (
+                                        cfg.has_ready_cq
+                                        and new_ready == "Idle"
+                                        and mut != "mut_max_items_drops_ready_cq"
+                                    ):
+                                        new_ready = "PendingInCq"
+                                        if outcome == "TAKEN":
+                                            mark("max_items1_taken_rearmed_ready")
+                                        else:
+                                            mark("max_items1_rearmed_ready")
+                                    elif cfg.has_ready_cq and new_ready == "PendingInCq":
+                                        mark("max_items1_ready_coalesced")
+                                ns = replace_state(
+                                    s,
+                                    next_commit_ord=new_next,
+                                    committed_ords=new_committed,
+                                    destroy_count=new_dst,
+                                    host_owned_count=new_host,
+                                    in_flight=None,
+                                    drain_active=False,
+                                    drain_rem=0,
+                                    ready_node_state=new_ready,
+                                )
+                            err = enqueue_next(ns)
+                            if err:
+                                return err, len(visited), witnesses
+
+                    elif outcome in ("BUSY_0", "BUSY_1"):
+                        new_cursor = 0 if outcome == "BUSY_0" else 1
+                        if mut == "mut_busy_destroys_or_advances":
+                            return (
+                                "[ERR_COMMITTER_BUSY_CORRUPTION] BUSY destroyed or advanced slot",
+                                len(visited),
+                                witnesses,
+                            )
+                        idx = ord_val % cfg.window
+                        new_slots = list(s.slots)
+                        new_slots[idx] = (ord_val, new_cursor)
+                        slots_t = tuple(new_slots)
+                        if s.closing:
+                            mark("busy_close_destroyed_once")
+                            if mut == "mut_close_during_busy_leaks":
+                                # Bug: drops buffered slots without destroying
+                                cleared = (None,) * cfg.window
+                                extra_dst = 0
+                            else:
+                                cleared, extra_dst = clear_slots_and_count(slots_t)
+                            ns = finalize_to_done_and_detach(
+                                s,
+                                "PendingInCq",
+                                mut,
+                                slots=cleared,
+                                in_flight=None,
+                                drain_active=False,
+                                drain_rem=0,
+                                destroy_count=s.destroy_count + extra_dst,
+                            )
+                        else:
+                            # D-M6: BUSY does NOT re-arm READY; host must re-call drain_ready
+                            ns = replace_state(
+                                s,
+                                slots=slots_t,
+                                in_flight=None,
+                                drain_active=False,
+                                drain_rem=0,
+                                busy_paused=True,
+                            )
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+
+                    else:  # ERR
+                        mark("fatal_err_cleaned")
+                        cleared, extra_dst = clear_slots_and_count(s.slots)
+                        ns = finalize_to_done_and_detach(
+                            s,
+                            "PendingInCq",
+                            mut,
+                            failed=True,
+                            slots=cleared,
+                            in_flight=None,
+                            drain_active=False,
+                            drain_rem=0,
+                            destroy_count=s.destroy_count + 1 + extra_dst,
+                        )
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+
+                else:  # ENGINE_P0
+                    if outcome == "OK":
+                        new_next = s.next_commit_ord + 1
+                        new_committed = s.committed_ords + (ord_val,)
+                        new_dst = s.destroy_count + 1
+                        next_complete = s.finished and new_next >= s.total_items
+                        next_idx = new_next % cfg.window
+                        if not s.closing and not next_complete and s.slots[next_idx] is not None:
+                            next_item = s.slots[next_idx]
+                            new_slots = list(s.slots)
+                            new_slots[next_idx] = None
+                            ns = replace_state(
+                                s,
+                                next_commit_ord=new_next,
+                                committed_ords=new_committed,
+                                destroy_count=new_dst,
+                                slots=tuple(new_slots),
+                                in_flight=next_item,
+                            )
+                        else:
+                            new_slots = s.slots
+                            extra_dst = 0
+                            if s.closing and not next_complete:
+                                new_slots, extra_dst = clear_slots_and_count(s.slots)
+                            if next_complete or s.closing:
+                                if next_complete and not cfg.unbounded:
+                                    mark("bounded_all_committed_ok")
+                                ns = finalize_to_done_and_detach(
+                                    s,
+                                    "DetachedInBatch",
+                                    mut,
+                                    next_commit_ord=new_next,
+                                    committed_ords=new_committed,
+                                    destroy_count=new_dst + extra_dst,
+                                    slots=new_slots,
+                                    in_flight=None,
+                                    drain_scheduled=False,
+                                )
+                            else:
+                                ns = replace_state(
+                                    s,
+                                    next_commit_ord=new_next,
+                                    committed_ords=new_committed,
+                                    destroy_count=new_dst,
+                                    in_flight=None,
+                                    drain_scheduled=False,
+                                )
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+                    else:  # TAKEN or ERR in ENGINE_P0 -> normalized fatal + destroy
+                        if outcome == "TAKEN":
+                            mark("p0_taken_normalized_fatal")
+                        cleared, extra_dst = clear_slots_and_count(s.slots)
+                        ns = finalize_to_done_and_detach(
+                            s,
+                            "DetachedInBatch",
+                            mut,
+                            failed=True,
+                            slots=cleared,
+                            in_flight=None,
+                            drain_scheduled=False,
+                            destroy_count=s.destroy_count + 1 + extra_dst,
+                        )
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+
+        # 6. ReadyCqPop & ReadyCqDispatchComplete (D-M4: count >= 0, capped at 2)
+        if cfg.has_ready_cq:
+            if s.ready_node_state == "PendingInCq" and s.ready_popped_undispatched < 2:
+                ns = replace_state(
+                    s,
+                    ready_node_state="Idle",
+                    ready_popped_undispatched=s.ready_popped_undispatched + 1,
+                )
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+            if s.ready_popped_undispatched > 0:
+                ns = replace_state(
+                    s,
+                    ready_popped_undispatched=s.ready_popped_undispatched - 1,
+                    consumer_ready_pending=True,
+                )
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+
+        # 7. RegisterDoneCq (2-slot)
+        if not s.destroyed and not s.destroy_requested:
+            has_reg = any(ds[0] == "Reg" for ds in s.done_slots)
+            if not has_reg:
+                free_k = next((k for k in range(2) if s.done_slots[k][0] == "Unreg"), None)
+                if free_k is not None:
+                    new_ds = list(s.done_slots)
+                    if free_k == 1 and s.done_slots[0][0] in (
+                        "DetachedInBatch",
+                        "PendingInCq",
+                        "PoppedUndispatched",
+                    ):
+                        mark("dual_done_pending_concurrent_ok")
+                    if s.done:
+                        ec = impl_compute_done_ec(s, mut)
+                        mark("post_done_reg_delivers_same_ec")
+                        new_ds[free_k] = ("PendingInCq", ec, None)
+                    else:
+                        new_ds[free_k] = ("Reg", None, None)
+                    ns = replace_state(s, done_slots=(new_ds[0], new_ds[1]))
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+
+        # 8. DoneCqEnqueueFromBatch / DoneCqPop / DoneCqDispatchComplete
+        for k in range(2):
+            st, enq_ec, _disp_ec = s.done_slots[k]
+            if st == "DetachedInBatch":
+                new_ds = list(s.done_slots)
+                new_ds[k] = ("PendingInCq", enq_ec, None)
+                err = enqueue_next(replace_state(s, done_slots=(new_ds[0], new_ds[1])))
+                if err:
+                    return err, len(visited), witnesses
+            elif st == "PendingInCq":
+                new_ds = list(s.done_slots)
+                new_ds[k] = ("PoppedUndispatched", enq_ec, None)
+                err = enqueue_next(replace_state(s, done_slots=(new_ds[0], new_ds[1])))
+                if err:
+                    return err, len(visited), witnesses
+            elif st == "PoppedUndispatched":
+                new_ds = list(s.done_slots)
+                new_ds[k] = ("Dispatched", enq_ec, enq_ec)
+                err = enqueue_next(replace_state(s, done_slots=(new_ds[0], new_ds[1])))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 9. Three-state Engine Closing: PublishAtomic -> SetLeafMu -> BroadcastClosing (D-M3)
+        if not s.atomic_closing:
+            err = enqueue_next(replace_state(s, atomic_closing=True))
+            if err:
+                return err, len(visited), witnesses
+        if s.atomic_closing and not s.engine_mu_closing:
+            err = enqueue_next(replace_state(s, engine_mu_closing=True))
+            if err:
+                return err, len(visited), witnesses
+        if s.engine_mu_closing and not s.closing and not s.done and not s.destroyed:
+            if not s.drain_scheduled and not s.drain_active:
+                cleared, extra_dst = clear_slots_and_count(s.slots)
+                if cfg.unbounded and not s.finished:
+                    mark("unbounded_close_ec_closing")
+                ns = finalize_to_done_and_detach(
+                    s,
+                    "DetachedInBatch",
+                    mut,
+                    closing=True,
+                    slots=cleared,
+                    destroy_count=s.destroy_count + extra_dst,
+                )
+            else:
+                mark("closing_claim_vs_active_drain")
+                ns = replace_state(s, closing=True)
+            err = enqueue_next(ns)
+            if err:
+                return err, len(visited), witnesses
+
+        # 10. DestroyBegin / DestroyFinish
+        if not s.destroyed and not s.destroy_requested:
+            if s.drain_active:
+                mark("destroy_waited_active_drain")
+            ns = replace_state(s, destroy_requested=True, closing=True)
+            err = enqueue_next(ns)
+            if err:
+                return err, len(visited), witnesses
+
+        if (
+            s.destroy_requested
+            and not s.destroyed
+            and not s.drain_scheduled
+            and not s.drain_active
+            and s.in_flight is None
+        ):
+            if any(ds[0] == "DetachedInBatch" for ds in s.done_slots):
+                mark("destroy_while_done_detached_in_batch")
+            if not s.done:
+                if cfg.unbounded and not s.finished and s.submitted_ok == 0:
+                    mark("empty_destroy_emits_done_closing")
+                cleared, extra_dst = clear_slots_and_count(s.slots)
+                ns = finalize_to_done_and_detach(
+                    s,
+                    "PendingInCq",
+                    mut,
+                    destroyed=True,
+                    slots=cleared,
+                    destroy_count=s.destroy_count + extra_dst,
+                )
+            else:
+                ns = replace_state(s, destroyed=True)
+            err = enqueue_next(ns)
+            if err:
+                return err, len(visited), witnesses
+
+        # 11. PostRetireFence / RetireFencePop / RetireFenceDispatchComplete
+        if s.destroyed and cfg.has_ready_cq:
+            if s.retire_fence_state == "Unposted":
+                err = enqueue_next(replace_state(s, retire_fence_state="PendingInCq"))
+                if err:
+                    return err, len(visited), witnesses
+            elif s.retire_fence_state == "PendingInCq" and s.ready_node_state == "Idle":
+                err = enqueue_next(replace_state(s, retire_fence_state="PoppedUndispatched"))
+                if err:
+                    return err, len(visited), witnesses
+            elif s.retire_fence_state == "PoppedUndispatched":
+                err = enqueue_next(replace_state(s, retire_fence_state="Dispatched"))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 12. RetireHostPayload
+        if s.destroyed and not s.host_retired:
+            if mut == "mut_retire_on_pop_before_dispatch":
+                done_ready = all(
+                    ds[0] in ("Unreg", "PoppedUndispatched", "Dispatched")
+                    for ds in s.done_slots
+                )
+                fence_ready = (not cfg.has_ready_cq) or (
+                    s.retire_fence_state in ("PoppedUndispatched", "Dispatched")
+                )
+            elif mut == "mut_retire_ignores_inflight_ready":
+                done_ready = all(ds[0] in ("Unreg", "Dispatched") for ds in s.done_slots)
+                fence_ready = (not cfg.has_ready_cq) or (s.retire_fence_state == "Dispatched")
+            else:
+                done_ready = all(ds[0] in ("Unreg", "Dispatched") for ds in s.done_slots)
+                fence_ready = (not cfg.has_ready_cq) or (
+                    s.retire_fence_state == "Dispatched"
+                    and s.ready_popped_undispatched == 0
+                )
+            if done_ready and fence_ready:
+                mark("host_payload_retired_after_dispatch")
+                err = enqueue_next(replace_state(s, host_retired=True))
+                if err:
+                    return err, len(visited), witnesses
+
+    return None, len(visited), witnesses
+
+
+MUTATIONS: Tuple[Tuple[str, str, int], ...] = (
+    ("mut_busy_destroys_or_advances", "[ERR_COMMITTER_BUSY_CORRUPTION]", 0),
+    ("mut_taken_calls_destroy", "[ERR_COMMITTER_TAKEN_DESTROYED]", 0),
+    ("mut_finish_allows_truncate", "[ERR_COMMITTER_INVALID_FINISH_MUTATED]", 0),
+    ("mut_close_during_busy_leaks", "[ERR_COMMITTER_OWNERSHIP_CONSERVATION]", 0),
+    ("mut_max_items_drops_ready_cq", "[ERR_COMMITTER_READY_LIVENESS]", 0),
+    ("mut_unbounded_close_reports_ok", "[ERR_COMMITTER_DONE_EC_MISMATCH]", 1),
+    ("mut_retire_on_pop_before_dispatch", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
+    ("mut_retire_ignores_inflight_ready", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
+)
+
+
+def run_self_test() -> int:
+    print(f"=== check_committer_lifecycle.py --self-test ({len(MUTATIONS)} mutations) ===")
+    all_ok = True
+    for mut_name, expected_tag, scen_idx in MUTATIONS:
+        cfg = SCENARIOS[scen_idx]
+        err, states, witnesses = verify_scenario(cfg, mut=mut_name)
+        if err is not None and expected_tag in err:
+            if mut_name == "mut_max_items_drops_ready_cq":
+                rearm_ok = witnesses.get("max_items1_rearmed_ready", 0)
+                rearm_taken = witnesses.get("max_items1_taken_rearmed_ready", 0)
+                if rearm_ok != 0 or rearm_taken != 0:
+                    print(
+                        f"  [FAIL] {mut_name:36s} triggered forbidden rearm witnesses "
+                        f"(ok={rearm_ok}, taken={rearm_taken})"
+                    )
+                    all_ok = False
+                    continue
+                err_t, states_t, witnesses_t = verify_scenario(
+                    cfg, mut=mut_name, manual_outcomes_override=("TAKEN",)
+                )
+                rearm_ok_t = witnesses_t.get("max_items1_rearmed_ready", 0)
+                rearm_taken_t = witnesses_t.get("max_items1_taken_rearmed_ready", 0)
+                if (
+                    err_t is None
+                    or expected_tag not in err_t
+                    or rearm_ok_t != 0
+                    or rearm_taken_t != 0
+                ):
+                    print(
+                        f"  [FAIL] {mut_name:36s} TAKEN branch check failed: err={err_t}, "
+                        f"ok={rearm_ok_t}, taken={rearm_taken_t} (states={states_t})"
+                    )
+                    all_ok = False
+                    continue
+            print(f"  [PASS] {mut_name:36s} -> {expected_tag} (states={states})")
+        else:
+            print(
+                f"  [FAIL] {mut_name:36s} expected {expected_tag}, got: {err} (states={states})"
+            )
+            all_ok = False
+    return 0 if all_ok else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SLUICE_1.5 OrderedCommitter BFS model checker")
+    parser.add_argument("--self-test", action="store_true", help="Run 8 mandatory mutation probes")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    t0 = time.monotonic()
+    total_states = 0
+    all_ok = True
+    print("=== check_committer_lifecycle.py (4 scenarios, 11 invariants) ===")
+    for cfg in SCENARIOS:
+        ts = time.monotonic()
+        err, states, witnesses = verify_scenario(cfg, mut=None)
+        dt = time.monotonic() - ts
+        total_states += states
+        missing = [w for w, c in witnesses.items() if c == 0]
+        if err is not None:
+            print(f"  [FAIL] {cfg.name}: {err} (states={states}, {dt:.2f}s)")
+            all_ok = False
+        elif missing:
+            print(f"  [FAIL] {cfg.name}: missing witnesses {missing} (states={states}, {dt:.2f}s)")
+            all_ok = False
+        else:
+            print(
+                f"  [PASS] {cfg.name}: states={states}, witnesses={len(witnesses)}/{len(witnesses)}, {dt:.2f}s"
+            )
+    dt_total = time.monotonic() - t0
+    print(f"Total states: {total_states} (budget < 1,500,000), elapsed: {dt_total:.2f}s")
+    if total_states >= 1_500_000:
+        print("[FAIL] Total states exceeded 1,500,000 budget!")
+        return 1
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

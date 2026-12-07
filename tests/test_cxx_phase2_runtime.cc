@@ -906,6 +906,7 @@ void test_alloc_interpose_and_negatives() {
         std::atomic<bool> release_worker{false};
         InPlaceTaskStorage<64> blocker_slot;
         std::array<InPlaceTaskStorage<64>, kQueuedTasks> queue_slots;
+        InPlaceTaskStorage<64> extra_post_slot;
         ValueSlot<SmallVal> extra_vslot;
         auto exhaust_comm = or_throw(
             ValueOrderedCommitter<SmallVal>::create<&zero_alloc_val_sink>(ex_eng, 1u, 1u));
@@ -926,14 +927,19 @@ void test_alloc_interpose_and_negatives() {
             or_throw(ex_eng.post_in_place(queue_slots[i], Priority::p1_compute, LaneClass::fast,
                                           []() noexcept {}));
         }
-        // Sample baseline after the 15 prewarmed queued tasks (16 total nodes consumed)
-        // so delta_malloc isolates the 17th TaskNode allocation inside DSO.
+        // Sample baseline after the 15 prewarmed queued tasks (16 total nodes consumed).
         const uint64_t mb = sluice_test_malloc_calls();
         RT_CHECK((mb - m_pre_queue) == 0u);
-        // 17th TaskNode via ValueOrderedCommitter::submit_in_place -> OrderedCommitterCore P0 drain post
+        // SLUICE_1.5 positive check: ValueOrderedCommitter::submit_in_place uses embedded
+        // intrusive drain_task_node_ (zero DSO allocation even when prewarm pool is exhausted).
         or_throw(exhaust_comm.submit_in_place(extra_vslot, 0u, SmallVal{7u, 8u}));
+        const uint64_t m_after_comm = sluice_test_malloc_calls();
+        RT_CHECK((m_after_comm - mb) == 0u);
+        // 17th Engine TaskNode via post_in_place triggers new(nothrow) TaskNode inside DSO.
+        or_throw(ex_eng.post_in_place(extra_post_slot, Priority::p1_compute, LaneClass::fast,
+                                      []() noexcept {}));
         const uint64_t ma = sluice_test_malloc_calls();
-        dm_node_exhaust = ma - mb;
+        dm_node_exhaust = ma - m_after_comm;
         RT_CHECK(dm_node_exhaust > 0u);
 
         release_worker.store(true, std::memory_order_release);
@@ -946,6 +952,9 @@ void test_alloc_interpose_and_negatives() {
             while (!queue_slots[i].is_retired()) {
                 std::this_thread::yield();
             }
+        }
+        while (!extra_post_slot.is_retired()) {
+            std::this_thread::yield();
         }
         or_throw(ex_eng.close());
         std::printf("Phase 2 negative control (17th TaskNode prewarm exhaustion DSO alloc): delta_malloc=%llu\n",

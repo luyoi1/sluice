@@ -8,6 +8,9 @@
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/as_tuple.hpp>
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/redirect_error.hpp>
 #  include <asio/use_awaitable.hpp>
 #endif
@@ -30,8 +33,11 @@ static_assert(SLUICE_ASIO_CAN_USE_TYPEID == 0,
 
 struct NonForwardingWrapper {
     ::asio::io_context::executor_type inner;
+    NonForwardingWrapper require(::asio::execution::blocking_t::never_t) const noexcept {
+        return {inner};
+    }
     template <typename F>
-    void execute(F&& f) const { inner.execute(std::forward<F>(f)); }
+    void execute(F&& f) const { ::asio::post(inner, std::forward<F>(f)); }
     friend bool operator==(const NonForwardingWrapper& a, const NonForwardingWrapper& b) noexcept {
         return a.inner == b.inner;
     }

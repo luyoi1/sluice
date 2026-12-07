@@ -12,9 +12,16 @@
 #include <asio/io_context.hpp>
 #include <asio/strand.hpp>
 #include <asio/use_future.hpp>
+#if (defined(SLUICE_REQUIRE_CO_AWAIT) || (defined(__cplusplus) && __cplusplus >= 202002L)) && \
+    !defined(ASIO_HAS_CO_AWAIT)
+#  error "C++20 test_v05_asio_upgrade build requires ASIO_HAS_CO_AWAIT"
+#endif
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/as_tuple.hpp>
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/redirect_error.hpp>
 #  include <asio/use_awaitable.hpp>
 #endif
@@ -185,7 +192,8 @@ struct SplitConstLvalueConvertAlloc {
     bool operator!=(const SplitConstLvalueConvertAlloc<U>&) const noexcept { return false; }
 };
 
-// R4 MAJOR #6 static negative control 2: fancy pointer allocator -> must smoothly fall back (!kUseAssocAlloc).
+// R4 MAJOR #6 + v0.5.1: fancy pointer allocator -> PayloadOwner uses HandlerAlloc via
+// to_raw_address, while Asio internal post closure falls back to std::allocator<void>.
 template <typename T>
 struct FancyPtr {
     T* raw = nullptr;
@@ -743,11 +751,17 @@ void test_b5_rvalue_throwing_ex_and_coro_matrix() {
 
     // 4a. Callback path rejects both ThrowingMoveEx and RvalueThrowingTrackedEx with INVALID_ARG
     {
+        struct ThrowingExBoundHandler {
+            using executor_type = ThrowingMoveEx;
+            ThrowingMoveEx ex;
+            executor_type get_executor() const { return ex; }
+            void operator()(std::error_code, Lease) {}
+        };
         bool threw1 = false;
         try {
             sluice::asio::async_acquire_ex(
                 gate, LaneClass::fast, 64, ext_opts,
-                ::asio::bind_executor(throw_ex, [](std::error_code, Lease) {}));
+                ThrowingExBoundHandler{throw_ex});
         } catch (const ::asio::system_error& ex) {
             U_CHECK(sluice::asio::to_slc_err(ex.code()) == SLC_ERR_INVALID_ARG);
             threw1 = true;
@@ -1109,6 +1123,7 @@ void test_m5_zero_alloc_and_backlog_controls() {
 
         auto run_backlog = [&](bool use_intrusive) -> uint64_t {
             std::atomic<int> pinned{0};
+            std::atomic<int> unpinned{0};
             std::atomic<bool> release_workers{false};
             std::atomic<std::size_t> completed{0u};
 
@@ -1120,6 +1135,7 @@ void test_m5_zero_alloc_and_backlog_controls() {
                     while (!release_workers.load(std::memory_order_acquire)) {
                         std::this_thread::yield();
                     }
+                    unpinned.fetch_add(1, std::memory_order_acq_rel);
                 });
             }
             while (pinned.load(std::memory_order_acquire) < 2) {
@@ -1146,7 +1162,8 @@ void test_m5_zero_alloc_and_backlog_controls() {
             }
             const uint64_t dm = sluice_test_malloc_calls() - m0;
             release_workers.store(true, std::memory_order_release);
-            while (completed.load(std::memory_order_acquire) < kBacklog) {
+            while (unpinned.load(std::memory_order_acquire) < 2 ||
+                   completed.load(std::memory_order_acquire) < kBacklog) {
                 std::this_thread::yield();
             }
             return dm;
@@ -1598,6 +1615,9 @@ struct L0ObserveExecutor {
     auto query(::asio::execution::outstanding_work_t) const noexcept {
         return ::asio::execution::outstanding_work.tracked;
     }
+    L0ObserveExecutor require(::asio::execution::blocking_t::never_t) const noexcept {
+        return *this;
+    }
     L0ObserveExecutor prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
         return *this;
     }
@@ -1630,16 +1650,22 @@ struct ThrowingPostExecutor {
     auto query(::asio::execution::outstanding_work_t) const noexcept {
         return ::asio::execution::outstanding_work.tracked;
     }
+    ThrowingPostExecutor require(::asio::execution::blocking_t::never_t) const noexcept {
+        return *this;
+    }
     ThrowingPostExecutor prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
         return *this;
     }
 };
 
 struct MinimalErasedExecutor {
+    struct VTable {
+        std::function<void(std::function<void()>)> exec_fn;
+        std::function<MinimalErasedExecutor()> norm_alloc_fn;
+    };
     std::shared_ptr<void> obj;
     const std::type_info* ti = &typeid(void);
-    std::function<void(std::function<void()>)> exec_fn;
-    std::function<MinimalErasedExecutor()> norm_alloc_fn;
+    std::shared_ptr<VTable> vt;
 
     MinimalErasedExecutor() noexcept = default;
 
@@ -1650,11 +1676,12 @@ struct MinimalErasedExecutor {
         auto sp = std::make_shared<D>(std::move(ex));
         obj = sp;
         ti = &typeid(D);
-        exec_fn = [sp](std::function<void()> fn) {
+        vt = std::make_shared<VTable>();
+        vt->exec_fn = [sp](std::function<void()> fn) {
             ::asio::post(*sp, std::move(fn));
         };
         if constexpr (::asio::can_prefer_v<const D&, ::asio::execution::allocator_t<void>>) {
-            norm_alloc_fn = [sp]() -> MinimalErasedExecutor {
+            vt->norm_alloc_fn = [sp]() -> MinimalErasedExecutor {
                 return MinimalErasedExecutor(::asio::prefer(*sp, ::asio::execution::allocator));
             };
         }
@@ -1672,7 +1699,7 @@ struct MinimalErasedExecutor {
     template <typename F>
     void execute(F&& f) const {
         auto sp_f = std::make_shared<std::decay_t<F>>(std::forward<F>(f));
-        exec_fn([sp_f = std::move(sp_f)]() mutable { (*sp_f)(); });
+        vt->exec_fn([sp_f = std::move(sp_f)]() mutable { (*sp_f)(); });
     }
 
     ::asio::execution_context& context() const noexcept {
@@ -1680,15 +1707,19 @@ struct MinimalErasedExecutor {
         return dummy_ctx;
     }
 
+    MinimalErasedExecutor require(::asio::execution::blocking_t::never_t) const noexcept {
+        return *this;
+    }
+
     MinimalErasedExecutor prefer(::asio::execution::allocator_t<void>) const {
-        return norm_alloc_fn ? norm_alloc_fn() : MinimalErasedExecutor{};
+        return (vt && vt->norm_alloc_fn) ? vt->norm_alloc_fn() : MinimalErasedExecutor{};
     }
 };
 
 struct NonForwardingMinimalErasedExecutor {
     std::shared_ptr<void> obj;
     const std::type_info* ti = &typeid(void);
-    std::function<void(std::function<void()>)> exec_fn;
+    std::shared_ptr<std::function<void(std::function<void()>)>> exec_fn;
 
     NonForwardingMinimalErasedExecutor() noexcept = default;
 
@@ -1699,9 +1730,8 @@ struct NonForwardingMinimalErasedExecutor {
         auto sp = std::make_shared<D>(std::move(ex));
         obj = sp;
         ti = &typeid(D);
-        exec_fn = [sp](std::function<void()> fn) {
-            ::asio::post(*sp, std::move(fn));
-        };
+        exec_fn = std::make_shared<std::function<void(std::function<void()>)>>(
+            [sp](std::function<void()> fn) { ::asio::post(*sp, std::move(fn)); });
     }
 
     explicit operator bool() const noexcept { return static_cast<bool>(obj); }
@@ -1718,10 +1748,14 @@ struct NonForwardingMinimalErasedExecutor {
         return dummy_ctx;
     }
 
+    NonForwardingMinimalErasedExecutor require(::asio::execution::blocking_t::never_t) const noexcept {
+        return *this;
+    }
+
     template <typename F>
     void execute(F&& f) const {
         auto sp_f = std::make_shared<std::decay_t<F>>(std::forward<F>(f));
-        exec_fn([sp_f = std::move(sp_f)]() mutable { (*sp_f)(); });
+        (*exec_fn)([sp_f = std::move(sp_f)]() mutable { (*sp_f)(); });
     }
 };
 
@@ -2210,9 +2244,11 @@ void test_r2_p1_and_integ_regressions() {
     //     assume_external accept.
     {
         static_assert(sluice::asio::detail::is_erased_asio_executor<MinimalErasedExecutor>::value);
-        static_assert(!::asio::can_query_v<const MinimalErasedExecutor&, ::asio::execution::outstanding_work_t>);
         static_assert(sluice::asio::detail::is_erased_asio_executor<NonForwardingMinimalErasedExecutor>::value);
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
+        static_assert(!::asio::can_query_v<const MinimalErasedExecutor&, ::asio::execution::outstanding_work_t>);
         static_assert(!::asio::can_query_v<const NonForwardingMinimalErasedExecutor&, ::asio::execution::outstanding_work_t>);
+#endif
 
         auto slc_base = sluice::asio::make_executor(eng);
         auto slc_custom_tracked = ::asio::require(
@@ -2352,6 +2388,9 @@ struct PreferBlockingNeverThrowExecutor {
     PreferBlockingNeverThrowExecutor prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
         return *this;
     }
+    PreferBlockingNeverThrowExecutor require(::asio::execution::blocking_t::never_t) const {
+        throw std::bad_alloc();
+    }
     PreferBlockingNeverThrowExecutor prefer(::asio::execution::blocking_t::never_t) const {
         throw std::bad_alloc();
     }
@@ -2376,6 +2415,7 @@ void test_r5_p1_block_regressions() {
     U_CHECK(eng_r.has_value());
     Engine eng = std::move(*eng_r);
 
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
     // p1-B1: Idle gate (immediate path) + executor that silently drops ONLY the 1st submission
     // MUST NOT silently return success; it MUST report an explicit synchronous failure, clear
     // owned cancel slot, invoke handler 0 times, and return the full acquired gate quota!
@@ -2409,6 +2449,7 @@ void test_r5_p1_block_regressions() {
         U_CHECK(probe->reset().has_value());
         U_CHECK(gate.close().has_value());
     }
+#endif
 
     // p1-B2: Executor whose prefer(blocking.never) throws MUST propagate the exception cleanly
     // (NEVER std::terminate through a noexcept OpControl constructor) and leave op_pool at baseline!
@@ -2452,6 +2493,7 @@ void test_r5_p1_block_regressions() {
         U_CHECK(gate.close().has_value());
     }
 
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
     // p1-B3: Mock steady_timer StrandDispatchBase::execute_erased() throwing AFTER impl->push(node)
     // and BEFORE DrainInvoker enqueues MUST NOT dereference a moved-from shared_ptr, MUST destroy
     // the failed node cleanly, MUST NOT drop concurrently accepted strand tasks, and MUST leave
@@ -2505,6 +2547,7 @@ void test_r5_p1_block_regressions() {
         g_b3_strand = nullptr;
         g_b3_concurrent_ran = nullptr;
     }
+#endif
 
     // p1-F1: Mock strand handler throwing an exception MUST NOT leave running=true wedged!
     // (a) With an already-queued 2nd task before exception + newly posted 3rd task after exception -> BOTH execute.
@@ -2553,6 +2596,285 @@ void test_r5_p1_block_regressions() {
     std::printf("[PASS] test_r5_p1_block_regressions\n");
 }
 
+struct PreferOnlyInlineExecutor {
+    std::atomic<int>* inline_calls = nullptr;
+    PreferOnlyInlineExecutor prefer(::asio::execution::blocking_t::never_t) const noexcept { return *this; }
+    PreferOnlyInlineExecutor prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept { return *this; }
+    template <typename F>
+    void execute(F&& f) const {
+        if (inline_calls != nullptr) {
+            inline_calls->fetch_add(1, std::memory_order_relaxed);
+        }
+        std::forward<F>(f)();
+    }
+    [[maybe_unused]] friend bool operator==(const PreferOnlyInlineExecutor& a, const PreferOnlyInlineExecutor& b) noexcept {
+        return a.inline_calls == b.inline_calls;
+    }
+    [[maybe_unused]] friend bool operator!=(const PreferOnlyInlineExecutor& a, const PreferOnlyInlineExecutor& b) noexcept {
+        return !(a == b);
+    }
+};
+
+// R2 P1-F2 negative control: non-TS type with a fake .post(...) member MUST NOT bypass the gate!
+struct FakeNonTsPostExecutor {
+    void post(void (*f)(), std::allocator<void>) const { f(); }
+    [[maybe_unused]] friend bool operator==(const FakeNonTsPostExecutor&, const FakeNonTsPostExecutor&) noexcept {
+        return true;
+    }
+    [[maybe_unused]] friend bool operator!=(const FakeNonTsPostExecutor&, const FakeNonTsPostExecutor&) noexcept {
+        return false;
+    }
+};
+
+// R2 P1-F3 positive control: E -> Q distinct type on require(blocking.never), where Q has
+// execute() but intentionally does NOT expose require(blocking.never) a second time!
+struct DistinctBlockingNeverQ {
+    ::asio::io_context* ioc = nullptr;
+    template <typename F>
+    void execute(F&& f) const {
+        ::asio::post(ioc->get_executor(), std::forward<F>(f));
+    }
+    [[maybe_unused]] friend bool operator==(const DistinctBlockingNeverQ& a, const DistinctBlockingNeverQ& b) noexcept {
+        return a.ioc == b.ioc;
+    }
+    [[maybe_unused]] friend bool operator!=(const DistinctBlockingNeverQ& a, const DistinctBlockingNeverQ& b) noexcept {
+        return a.ioc != b.ioc;
+    }
+};
+
+struct DistinctRequireNeverExec {
+    ::asio::io_context* ioc = nullptr;
+    DistinctBlockingNeverQ require(::asio::execution::blocking_t::never_t) const noexcept {
+        return DistinctBlockingNeverQ{ioc};
+    }
+    DistinctRequireNeverExec prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
+        return *this;
+    }
+    template <typename F>
+    void execute(F&& f) const {
+        ::asio::post(ioc->get_executor(), std::forward<F>(f));
+    }
+    [[maybe_unused]] friend bool operator==(const DistinctRequireNeverExec& a, const DistinctRequireNeverExec& b) noexcept {
+        return a.ioc == b.ioc;
+    }
+    [[maybe_unused]] friend bool operator!=(const DistinctRequireNeverExec& a, const DistinctRequireNeverExec& b) noexcept {
+        return a.ioc != b.ioc;
+    }
+};
+
+#if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+// R2 P1-F2 positive control: genuine Networking TS legacy executor (asio::is_executor == true,
+// no P0443 execute/require).
+struct GenuineLegacyTsExecutor {
+    ::asio::io_context* ioc = nullptr;
+    ::asio::execution_context& context() const noexcept { return *ioc; }
+    void on_work_started() const noexcept {}
+    void on_work_finished() const noexcept {}
+    template <typename F, typename Alloc>
+    void dispatch(F&& f, const Alloc&) const {
+        ::asio::post(ioc->get_executor(), std::forward<F>(f));
+    }
+    template <typename F, typename Alloc>
+    void post(F&& f, const Alloc&) const {
+        ::asio::post(ioc->get_executor(), std::forward<F>(f));
+    }
+    template <typename F, typename Alloc>
+    void defer(F&& f, const Alloc&) const {
+        ::asio::post(ioc->get_executor(), std::forward<F>(f));
+    }
+    [[maybe_unused]] friend bool operator==(const GenuineLegacyTsExecutor& a, const GenuineLegacyTsExecutor& b) noexcept {
+        return a.ioc == b.ioc;
+    }
+    [[maybe_unused]] friend bool operator!=(const GenuineLegacyTsExecutor& a, const GenuineLegacyTsExecutor& b) noexcept {
+        return a.ioc != b.ioc;
+    }
+};
+
+// R2 P1-F1 negative control: handler with uses_executor=true whose (executor_arg_t, Ex&, T&&)
+// constructor is potentially throwing while its plain move constructor is noexcept!
+struct UsesExecThrowingHandler {
+    UsesExecThrowingHandler() noexcept = default;
+    UsesExecThrowingHandler(UsesExecThrowingHandler&&) noexcept = default;
+    UsesExecThrowingHandler(const UsesExecThrowingHandler&) noexcept = default;
+    template <typename Ex>
+    UsesExecThrowingHandler(::asio::executor_arg_t, Ex&, UsesExecThrowingHandler&&) noexcept(false) {}
+    void operator()(std::error_code, Lease) {}
+};
+#endif
+
+template <typename Ex, typename Fn, typename = void>
+struct can_sluice_post_or_execute : std::false_type {};
+
+template <typename Ex, typename Fn>
+struct can_sluice_post_or_execute<
+    Ex, Fn,
+    std::void_t<decltype(sluice::asio::detail::post_or_execute(std::declval<Ex>(), std::declval<Fn>()))>>
+    : std::true_type {};
+
+} // namespace
+
+#if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+namespace asio {
+template <typename Ex>
+struct uses_executor<UsesExecThrowingHandler, Ex> : std::true_type {};
+} // namespace asio
+#endif
+
+namespace {
+
+void test_v051_r1_b1_b4_regressions() {
+    // B4 + R2 P1-F2 compile-time negative controls: prefer-only inline executor & fake non-TS .post
+    // MUST be rejected!
+    static_assert(!sluice::asio::detail::is_non_inline_postable_executor_v<PreferOnlyInlineExecutor>,
+                  "B4: prefer-only inline executor must NOT satisfy is_non_inline_postable_executor_v");
+    static_assert(!can_sluice_post_or_execute<PreferOnlyInlineExecutor, void (*)()>::value,
+                  "B4: post_or_execute must reject prefer-only inline executor at compile time");
+    static_assert(!sluice::asio::detail::is_non_inline_postable_executor_v<FakeNonTsPostExecutor, void (*)()>,
+                  "P1-F2: non-TS type with fake .post() must NOT satisfy is_non_inline_postable_executor_v");
+    static_assert(!can_sluice_post_or_execute<FakeNonTsPostExecutor, void (*)()>::value,
+                  "P1-F2: post_or_execute must reject non-TS type with fake .post()");
+    static_assert(sluice::asio::detail::is_non_inline_postable_executor_v<MinimalErasedExecutor>,
+                  "B4: MinimalErasedExecutor with require(blocking.never) must be accepted");
+    static_assert(sluice::asio::detail::is_non_inline_postable_executor_v<NonForwardingMinimalErasedExecutor>,
+                  "B4: NonForwardingMinimalErasedExecutor with require(blocking.never) must be accepted");
+    static_assert(sluice::asio::detail::is_non_inline_postable_executor_v<DistinctRequireNeverExec>,
+                  "P1-F3: DistinctRequireNeverExec must be accepted");
+    static_assert(!::asio::can_require_v<const DistinctBlockingNeverQ&, ::asio::execution::blocking_t::never_t>,
+                  "P1-F3: Q must NOT itself expose require(blocking.never)");
+
+#if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+    // R2 P1-F1 negative control: executor_binder with uses_executor=true and throwing
+    // T(executor_arg_t, Ex&, T&&) MUST fall back to pinned path (!kUseAssocAlloc)!
+    {
+        using BoundThrowingH =
+            ::asio::executor_binder<UsesExecThrowingHandler, ::asio::io_context::executor_type>;
+        static_assert(!sluice::asio::detail::is_effectively_nothrow_move_constructible<BoundThrowingH>::value,
+                      "P1-F1: uses_executor throwing ctor must NOT be treated as nothrow movable");
+        using ThrowingOwner = sluice::asio::detail::PayloadOwner<
+            BoundThrowingH, ::asio::io_context::executor_type, std::allocator<void>>;
+        static_assert(!ThrowingOwner::kUseAssocAlloc,
+                      "P1-F1: throwing uses_executor binder must fall back to pinned path (!kUseAssocAlloc)");
+    }
+    // R2 P1-F2 positive control: genuine Networking TS executor satisfies is_executor & gate
+    static_assert(::asio::is_executor<GenuineLegacyTsExecutor>::value,
+                  "P1-F2: GenuineLegacyTsExecutor must satisfy asio::is_executor");
+    static_assert(sluice::asio::detail::is_non_inline_postable_executor_v<GenuineLegacyTsExecutor, void (*)()>,
+                  "P1-F2: GenuineLegacyTsExecutor must satisfy is_non_inline_postable_executor_v");
+#endif
+
+    EngineConfig ecfg{};
+    ecfg.compute_threads = 2u;
+    auto eng_r = Engine::create(ecfg);
+    U_CHECK(eng_r.has_value());
+    Engine eng = std::move(*eng_r);
+    auto gate_r = ByteGate::create(eng, 1024, 256, true);
+    U_CHECK(gate_r.has_value());
+    ByteGate gate = std::move(*gate_r);
+
+    // B1: verify_tracked_sluice_work + public callback & awaitable paths MUST accept
+    // NonForwardingMinimalErasedExecutor wrapping a tracked sluice::asio::executor
+    // even when real Asio's outstanding_work_t::static_query defaults to untracked!
+    {
+        auto slc_tracked = ::asio::require(
+            sluice::asio::make_executor(eng),
+            ::asio::execution::outstanding_work.tracked);
+        NonForwardingMinimalErasedExecutor erased_tracked(slc_tracked);
+        U_CHECK(sluice::asio::detail::is_tracked_sluice_executor(erased_tracked));
+        U_CHECK(sluice::asio::detail::verify_tracked_sluice_work(erased_tracked, eng.native_handle(), true));
+        U_CHECK(!sluice::asio::detail::verify_tracked_sluice_work(erased_tracked, eng.native_handle(), false));
+
+        // Public callback path + non-reentrant verification (callback must NOT run inline on caller stack)
+        const std::thread::id caller_tid = std::this_thread::get_id();
+        std::atomic<bool> in_init_call{true};
+        std::atomic<bool> ran_inline{false};
+        std::atomic<bool> cb_done{false};
+        sluice::asio::AcquireExOptions opts{};
+        opts.target_engine = eng.native_handle();
+        sluice::asio::async_acquire_ex(
+            gate, LaneClass::fast, 64, opts,
+            ::asio::bind_executor(erased_tracked, [&](std::error_code ec, Lease l) {
+                if (std::this_thread::get_id() == caller_tid &&
+                    in_init_call.load(std::memory_order_acquire)) {
+                    ran_inline.store(true, std::memory_order_release);
+                }
+                U_CHECK(!ec && l.valid());
+                U_CHECK(l.reset().has_value());
+                cb_done.store(true, std::memory_order_release);
+            }));
+        in_init_call.store(false, std::memory_order_release);
+        const auto cb_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!cb_done.load(std::memory_order_acquire)) {
+            U_CHECK(std::chrono::steady_clock::now() < cb_deadline);
+            std::this_thread::yield();
+        }
+        U_CHECK(!ran_inline.load(std::memory_order_acquire));
+
+#if defined(ASIO_HAS_CO_AWAIT)
+        // Public awaitable path via co_spawn on NonForwardingMinimalErasedExecutor
+        std::atomic<bool> coro_done{false};
+        auto coro_fn = [&]() -> ::asio::awaitable<void, NonForwardingMinimalErasedExecutor> {
+            sluice::asio::AcquireExOptions copts{};
+            copts.target_engine = eng.native_handle();
+            auto [ec, lease] = co_await sluice::asio::async_acquire_ex(
+                gate, LaneClass::fast, 64, copts,
+                ::asio::as_tuple(::asio::use_awaitable_t<NonForwardingMinimalErasedExecutor>{}));
+            U_CHECK(!ec && lease.valid());
+            U_CHECK(lease.reset().has_value());
+            coro_done.store(true, std::memory_order_release);
+        };
+        ::asio::co_spawn(erased_tracked, coro_fn(), ::asio::detached);
+        const auto coro_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!coro_done.load(std::memory_order_acquire)) {
+            U_CHECK(std::chrono::steady_clock::now() < coro_deadline);
+            std::this_thread::yield();
+        }
+#endif
+    }
+
+    // R2 P1-F3 runtime positive control: E -> Q distinct type on require(blocking.never)
+    {
+        ::asio::io_context ioc;
+        DistinctRequireNeverExec ex{&ioc};
+        sluice::asio::AcquireExOptions ext_opts{};
+        ext_opts.assume_external_executor = true;
+        bool ok = false;
+        sluice::asio::async_acquire_ex(
+            gate, LaneClass::fast, 64, ext_opts,
+            ::asio::bind_executor(ex, [&](std::error_code ec, Lease l) {
+                U_CHECK(!ec && l.valid());
+                U_CHECK(l.reset().has_value());
+                ok = true;
+            }));
+        ioc.run();
+        U_CHECK(ok);
+    }
+
+#if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+    // R2 P1-F2 runtime positive control: genuine legacy TS executor via async_acquire_ex
+    {
+        ::asio::io_context ioc;
+        GenuineLegacyTsExecutor ts_ex{&ioc};
+        sluice::asio::AcquireExOptions ext_opts{};
+        ext_opts.assume_external_executor = true;
+        bool ok = false;
+        sluice::asio::async_acquire_ex(
+            gate, LaneClass::fast, 64, ext_opts,
+            ::asio::bind_executor(ts_ex, [&](std::error_code ec, Lease l) {
+                U_CHECK(!ec && l.valid());
+                U_CHECK(l.reset().has_value());
+                ok = true;
+            }));
+        ioc.run();
+        U_CHECK(ok);
+    }
+#endif
+
+    U_CHECK(gate.close().has_value());
+    U_CHECK(eng.request_close().has_value());
+    U_CHECK(eng.close().has_value());
+    std::printf("[PASS] test_v051_r1_b1_b4_regressions\n");
+}
+
 } // namespace
 
 int main() {
@@ -2565,6 +2887,7 @@ int main() {
     test_r1_p1_block_regressions();
     test_r2_p1_and_integ_regressions();
     test_r5_p1_block_regressions();
+    test_v051_r1_b1_b4_regressions();
     std::printf("ALL test_v05_asio_upgrade checks passed!\n");
     return 0;
 }

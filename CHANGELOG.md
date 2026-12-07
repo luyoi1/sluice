@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **`SLUICE_1.5` C99 ABI (+9 symbols, 80 total exports; `MACHO_CURRENT_VERSION 1.5.0`; Wave C #29 & Wave D #30)**:
+  - **Streaming & `MANUAL_PULL` `OrderedCommitter`**: `slc_committer_options_init`, `slc_committer_create_ex`, `slc_committer_try_submit`, `slc_committer_finish`, and `slc_committer_drain_ready` supporting unbounded 64-bit ordinal streams (`total_items == 0`), `SLC_COMMIT_OWNERSHIP_TAKEN` sink ownership handoff, `SLC_COMMITTER_DRAIN_MANUAL_PULL` host-driven draining, and persistent `SLC_CQ_EVENT_COMMITTER_READY` wakeups on a bound `CompletionQueue`.
+  - **Online `ByteGate` & `ResourceLane` capacity resizing**: `slc_gate_set_budget` (F-3 atomic lease-pool migration + F-4 shrink/debt drain with zero leaked leases), `slc_gate_try_resize_lease` (in-place lease grow/shrink), and `slc_lane_set_limit` (dynamic `capacity_k` / `fast_reserve_k` adjustment for both callback and Token Mode lanes).
+  - **Thread context introspection**: `slc_thread_context_flags` (`SLC_THREAD_CTX_IN_WORKER`, `SLC_THREAD_CTX_IN_CALLBACK`, `SLC_THREAD_CTX_IN_TIMER`) for lock-free caller-context checks.
+  - **Versioned `SLUICE_1.5` stats tail extensions**: Extended `slc_gate_stats_t`, `slc_lane_stats_t`, and `slc_committer_stats_t` with alignment-safe `memcpy` writeback and `struct_size` negotiation, preserving 100% binary compatibility for `SLUICE_1.0`..`1.4` callers.
+- **First-class C++17/20 & C++20 coroutine bindings for `SLUICE_1.5` (`<sluice/cxx/*.hpp>`, `<sluice/cxx/coro.hpp>`)**:
+  - Added `CommitPullResult`, `ThreadContextFlags` + `thread_context_flags()`, `CommitterConfig`, `StreamingOrderedCommitter`, `TypedStreamingCommitter` (with exact 64-bit ordinal anti-narrowing traits and dispatchers), `ByteGate`/`ByteGateRef::set_budget`, and `ResourceLane`/`TokenResourceLane`/`LaneRef`/`TokenLaneRef::set_limit`.
+  - Added `CommitterReadyWaitState`, `coro::wait_committer_ready`, zero-allocation cooperative `coro::yield_on`, and zero-`SLUICE_1.5`-symbol-creep `coro::sync_wait` / `coro::sync_wait_checked` in `<sluice/cxx/coro.hpp>`.
+  - Added `examples/cxx_streaming_committer_resize.cc` (`example_cxx_streaming_committer_resize`) and full C++17/20 runtime/noexcept/ABI test suites (`test_v06_sluice15_core`, `test_v06_abi_v14_compat`, `test_v06_cxx_noexcept_{cxx17,cxx20}`, `test_v06_cxx_runtime` with `--require-measured` cross-DSO zero-allocation verification).
+- **Formal verification & `SLUICE_1.4 -> 1.5` ABI compatibility**:
+  - Added two exhaustive BFS model checkers: `formal/check_committer_lifecycle.py` (`--self-test` 8/8) and `formal/check_resize_lifecycle.py` (`--self-test` 10/10), alongside unchanged `formal/check_op_lifecycle.py`.
+  - Froze `tests/abi/v1_4/sluice/sluice_c.h` (`test_v06_abi_v14_compat`) and expanded `tests/scripts/test_abi_1_0_compat.sh` with Part 6 (`SLUICE_1.4 -> 1.5`) drop-in ABI compatibility and 80-symbol ELF bucket verification.
+
+## [0.5.1] - 2026-12-07
+
+### Fixed
+- **Linux GCC 12 / Clang 14 & real Standalone Asio 1.39.0 compatibility (Issue #31; 0 C ABI / symbol changes, `SLUICE_1.4` 71 exports & `MACHO_CURRENT_VERSION 1.4.0` unchanged)**:
+  - **C++20 coroutines (`<sluice/cxx/coro.hpp>`, `<sluice/cxx/coro_exceptions.hpp>`)**: Added zero-allocation `ImmovableAwaiterProxy` in `TaskPromise::await_transform` and `ThrowingTaskPromise::await_transform` to fix GCC 12 compilation failures when `co_await`-ing immovable awaiters while preserving `-fno-exceptions -fno-rtti` and exact `noexcept`/destruction semantics.
+  - **Standalone Asio adapter (`<sluice/asio.hpp>`)**:
+    - Automatically define `ASIO_NO_TYPEID 1` before `<asio/version.hpp>` when RTTI is disabled (`-fno-rtti`).
+    - Added `is_effectively_nothrow_move_constructible` unwrapping real Asio `executor_binder` / `allocator_binder` / `cancellation_slot_binder` so `PayloadOwner::kUseAssocAlloc` remains active against real Standalone Asio 1.39.0.
+    - Bound `CqAsioBridge::BridgeState::fallback_timer_` to `asio::basic_waitable_timer<..., strand_type>` (non-mock builds), eliminating the 96-byte `any_io_executor` heap allocation on timer emplacement.
+    - Fixed `is_tracked_sluice_executor` so erased executors still inspect `target<...>()` when real Asio's `outstanding_work_t::static_query` returns `untracked`.
+    - Added `asio_post_alloc_t` / `to_asio_post_alloc` for fancy-pointer allocators (`FancyPointerAlloc`), minimal P0443 executor SFINAE fallbacks (`post_or_execute`, `prefer_tracked_or_identity`), empty-allocator `copy_alloc_safe()`, and `[[maybe_unused]]` local typedef annotations for GCC 12 / Clang 14 `-O3 -Werror`.
+  - **Tests & packaging**: Fixed missing `<asio/detached.hpp>` includes in real-Asio tests/packaging checks (`consumer_asio_inc.cc`, `check_asio_1_0_symbols.py`, `test_v05_asio_*`), fixed Linux `test_v02_alloc_interpose.cc` syntax and `-Werror=nonnull-compare`, fixed `test_v04_wave1_cxx_noexcept.cc` `-Werror=address`, fixed `test_v05_asio_upgrade.cc` `run_backlog` `unpinned` worker barrier and libstdc++ `MinimalErasedExecutor` `noexcept` move, guarded GCC ASan symmetric-transfer stack depth (`GCC Bug 100897`) and `-O3` `aligned_alloc` elision, and gated mock-only silent-drop tests under `SLUICE_INTERNAL_ASIO_MOCK`.
+
+### Added
+- **CI Linux GCC 12 / Clang 14 + real Standalone Asio 1.39.0 gate (`.github/workflows/ci.yml`)**: Added `linux-asio-139-compat` matrix job (`gcc-12`, `clang-14`) pinned to official `asio-1-39-0` (`190a8d8daf1cc62909b4e0c72ff491ba264ca98e`), running full Release CTest, TSan chaos 5-round repeats (`test_asio_chaos`, `test_v05_asio_cq_bridge_chaos`), and `test_install_package.sh --asio-prefix`.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

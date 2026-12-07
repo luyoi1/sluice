@@ -1003,10 +1003,31 @@ function(_sluice_apply_c99_ubsan_linker target_name)
                 if(${_cache_var})
                     target_link_options(${target_name} PRIVATE "$<$<CONFIG:${_ucfg}>:-fsanitize-link-c++-runtime>")
                 else()
-                    message(FATAL_ERROR
-                        "Sluice: C driver '${CMAKE_C_COMPILER_ID}' does not support "
-                        "(${_probe_flags}) for Multi-Config UBSan config '${_ucfg}' on ${target_name}; "
-                        "cannot link C99 example with Clang C++ UBSan runtime cleanly.")
+                    # Linux Clang <= 14 C driver requires explicit C++ stdlib when linking
+                    # UBSan's C++ runtime archive into a C99 target; probe per-config so
+                    # non-UBSan configs (e.g. Release) remain zero-C++-dependency.
+                    set(_matched_cxx_stdlib "")
+                    foreach(_cxx_stdlib IN ITEMS "-lstdc++" "-lc++")
+                        set(_fb_probe_flags ${_cfg_flags} "-fsanitize-link-c++-runtime" "${_cxx_stdlib}")
+                        string(MD5 _fb_probe_hash "${_ucfg};${_fb_probe_flags}")
+                        set(_fb_cache_var "_sluice_c_san_cxx_rt_${_fb_probe_hash}")
+                        check_linker_flag(C "${_fb_probe_flags}" "${_fb_cache_var}")
+                        if(${_fb_cache_var})
+                            set(_matched_cxx_stdlib "${_cxx_stdlib}")
+                            break()
+                        endif()
+                    endforeach()
+                    if(_matched_cxx_stdlib)
+                        target_link_options(${target_name} PRIVATE
+                            "$<$<CONFIG:${_ucfg}>:-fsanitize-link-c++-runtime>"
+                            "$<$<CONFIG:${_ucfg}>:${_matched_cxx_stdlib}>"
+                        )
+                    else()
+                        message(FATAL_ERROR
+                            "Sluice: C driver '${CMAKE_C_COMPILER_ID}' does not support "
+                            "(${_probe_flags}) or -lstdc++/-lc++ fallbacks for Multi-Config UBSan config '${_ucfg}' on ${target_name}; "
+                            "cannot link C99 example with Clang C++ UBSan runtime cleanly.")
+                    endif()
                 endif()
             endif()
         endforeach()

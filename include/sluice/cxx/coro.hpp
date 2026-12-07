@@ -1118,6 +1118,42 @@ private:
     CompletionMode          mode_ = CompletionMode::none;
 };
 
+template <typename A, typename = void>
+struct HasMemberCoAwait : std::false_type {};
+
+template <typename A>
+struct HasMemberCoAwait<A, std::void_t<decltype(std::declval<A>().operator co_await())>>
+    : std::true_type {};
+
+template <typename A, typename = void>
+struct HasAdlCoAwait : std::false_type {};
+
+template <typename A>
+struct HasAdlCoAwait<A, std::void_t<decltype(operator co_await(std::declval<A>()))>>
+    : std::true_type {};
+
+template <typename A>
+inline constexpr bool kNeedsImmovableAwaiterProxy =
+    !std::is_move_constructible_v<std::remove_reference_t<A>> &&
+    !std::is_copy_constructible_v<std::remove_reference_t<A>> &&
+    !HasMemberCoAwait<A&&>::value &&
+    !HasAdlCoAwait<A&&>::value;
+
+template <typename Aw>
+struct ImmovableAwaiterProxy {
+    Aw* ptr;
+    [[nodiscard]] decltype(auto) await_ready() noexcept(noexcept(ptr->await_ready())) {
+        return ptr->await_ready();
+    }
+    template <typename H>
+    decltype(auto) await_suspend(H&& h) noexcept(noexcept(ptr->await_suspend(std::forward<H>(h)))) {
+        return ptr->await_suspend(std::forward<H>(h));
+    }
+    decltype(auto) await_resume() noexcept(noexcept(ptr->await_resume())) {
+        return ptr->await_resume();
+    }
+};
+
 template <typename R, typename ExpT, typename = void>
 struct IsUnwrapCompatible : std::false_type {};
 
@@ -1189,7 +1225,12 @@ struct TaskPromise : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 
 private:
@@ -1223,7 +1264,12 @@ struct TaskPromise<void> : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 };
 
@@ -5171,11 +5217,13 @@ public:
         // done_cancel_src_ destructor also enforces zero remaining CancelCallbackNode/active callbacks.
     }
 
-    // R2-B1: `cfg.ready_user_ctx` is bound exclusively to this CommitterReadyWaitState's
-    // persistent record and routed by exact `(user_ctx, SLC_CQ_EVENT_COMMITTER_READY, ready_tag)`.
-    // If a caller copies `cfg` to create another committer on the same shared CQ, the caller MUST
-    // either bind the copy with its own CommitterReadyWaitState or replace `ready_node` and
-    // `(ready_user_ctx, ready_user_tag)` so routing keys remain unique per committer.
+    // R2-B1 / F4: The persistent READY record is routed by the exact tuple
+    // `(ready_user_ctx, SLC_CQ_EVENT_COMMITTER_READY, ready_user_tag)`.
+    // `bind_config` binds this CommitterReadyWaitState's routing key `(ready_user_ctx, ready_user_tag)`
+    // exclusively to this instance. If a caller copies `cfg` to create another committer on the
+    // same shared CQ, the caller MUST either bind the copy with its own CommitterReadyWaitState or
+    // replace `ready_node` and `(ready_user_ctx, ready_user_tag)` so no two committers share the
+    // same `(ready_user_ctx, ready_user_tag)` pair.
     [[nodiscard]] Status bind_config(CommitterConfig& cfg, CoroCqDispatcher& ready_disp,
                                      uint64_t ready_tag = 0u) noexcept {
         {
@@ -5221,10 +5269,10 @@ public:
         return Status::ok();
     }
 
-    // D-M10 + M3: Call if create_ex() failed before publishing committer handle.
+    // D-M10 + M3 + F4: Call if create_ex() failed before publishing committer handle.
     // Restores the 4 READY fields of `cfg` ONLY when `cfg` matches this binding (ready_cq,
-    // ready_node, and ready_user_ctx); returns Error::invalid_arg on mismatch WITHOUT
-    // mutating `cfg`, unregistering ready_rec_, or releasing ready_disp_guard_.
+    // ready_node, ready_user_ctx, and ready_user_tag); returns Error::invalid_arg on mismatch
+    // WITHOUT mutating `cfg`, unregistering ready_rec_, or releasing ready_disp_guard_.
     [[nodiscard]] Status abort_bind_before_create(CommitterConfig& cfg) noexcept {
         CoroCqDispatcher* disp = nullptr;
         {

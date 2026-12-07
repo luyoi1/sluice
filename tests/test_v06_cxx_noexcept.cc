@@ -545,6 +545,38 @@ int main() {
         V06_NOEX_CHECK(nttp_ctx_tramp(kHiOrd, static_cast<void*>(&hi), static_cast<void*>(&hctx)) == SLC_OK);
         V06_NOEX_CHECK(hctx.last_ord == kHiOrd);
 
+        // 4. F1 (R3-BLOCK): Mixed-overload functor providing BOTH narrowing (uint32_t, DemoItem&)
+        // and exact 64-bit (uint64_t, DemoItem*) MUST satisfy the 64-bit trait via the pointer
+        // overload AND dispatch through lvalue_sink_trampoline to the 64-bit pointer overload
+        // receiving full UINT64_C(1) << 32 without 32-bit truncation.
+        struct MixedOverloadSink {
+            uint32_t narrow_hits = 0u;
+            uint32_t wide_ptr_hits = 0u;
+            uint64_t last_ord = 0u;
+            slc_err_t operator()(uint32_t, DemoItem&) noexcept {
+                narrow_hits += 1u;
+                return SLC_OK;
+            }
+            CommitPullResult operator()(uint64_t ord, DemoItem* item) noexcept {
+                wide_ptr_hits += 1u;
+                last_ord = ord;
+                return (item != nullptr && item->ord == ord)
+                    ? CommitPullResult::ok()
+                    : CommitPullResult::error(Error::internal);
+            }
+        };
+        static_assert(is_nothrow_streaming_sink_v<MixedOverloadSink, DemoItem>,
+                      "F1: MixedOverloadSink must satisfy 64-bit streaming sink trait via pointer overload");
+        MixedOverloadSink msink{};
+        slc_commit_sink64_fn_t mixed_lval_tramp =
+            sluice::cxx::detail::TypedStreamingCommitterTestAccess::lvalue_trampoline<
+                DemoItem, NoopDeleter<DemoItem>, MixedOverloadSink>();
+        V06_NOEX_CHECK(
+            mixed_lval_tramp(kHiOrd, static_cast<void*>(&hi), static_cast<void*>(&msink)) == SLC_OK);
+        V06_NOEX_CHECK(msink.narrow_hits == 0u);
+        V06_NOEX_CHECK(msink.wide_ptr_hits == 1u);
+        V06_NOEX_CHECK(msink.last_ord == kHiOrd);
+
         CommitterConfig ccfg{};
         ccfg.total_items = 0u;
         ccfg.max_reorder_window = 4u;

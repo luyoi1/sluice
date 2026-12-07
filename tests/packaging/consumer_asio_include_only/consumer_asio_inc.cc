@@ -1,4 +1,5 @@
 #include <sluice/asio.hpp>
+#include <asio/detached.hpp>
 #include <sluice/cxx.hpp>
 
 #include <asio/io_context.hpp>

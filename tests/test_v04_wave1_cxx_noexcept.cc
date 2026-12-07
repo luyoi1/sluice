@@ -174,7 +174,8 @@ static_assert(!can_arrow<Expected<TypedPermitAcquireOutcome<DemoPermit>, Error>&
 static_assert(can_arrow<Expected<DemoPermit, Error>&&>::value, "legacy Expected<Other>::operator-> on rvalue must remain allowed");
 constexpr auto kLegacyArrowMut = static_cast<int* (Expected<int>::*)() noexcept>(&Expected<int>::operator->);
 constexpr auto kLegacyArrowConst = static_cast<const int* (Expected<int>::*)() const noexcept>(&Expected<int>::operator->);
-static_assert(kLegacyArrowMut != nullptr && kLegacyArrowConst != nullptr,
+static_assert(std::is_same_v<decltype(kLegacyArrowMut), int* (Expected<int>::* const)() noexcept> &&
+                  std::is_same_v<decltype(kLegacyArrowConst), const int* (Expected<int>::* const)() const noexcept>,
               "M02: Expected<int>::operator-> must preserve exact legacy member pointer signatures");
 static_assert(std::is_trivially_copyable_v<Expected<int>>,
               "M02: Expected<int> must remain trivially copyable");

@@ -4,6 +4,16 @@
 #include <sluice/sluice.hpp>
 #include <sluice/cxx.hpp>
 
+#if !defined(ASIO_NO_TYPEID)
+#  if defined(__clang__) && defined(__has_feature)
+#    if !__has_feature(cxx_rtti)
+#      define ASIO_NO_TYPEID 1
+#    endif
+#  elif (defined(__GNUC__) && !defined(__GXX_RTTI)) || (defined(_MSC_VER) && !defined(_CPPRTTI)) || (!defined(__cpp_rtti) && !defined(__GXX_RTTI) && !defined(_CPPRTTI))
+#    define ASIO_NO_TYPEID 1
+#  endif
+#endif
+
 #include <asio/version.hpp>
 #if !defined(ASIO_VERSION) || ASIO_VERSION < 103802
 #  error "sluice/asio.hpp (v0.5) requires Standalone Asio >= 1.38.2 (ASIO_VERSION >= 103802)"
@@ -564,31 +574,39 @@ public:
         return engine_;
     }
 
+    Allocator copy_alloc_safe() const noexcept {
+        if constexpr (std::is_empty_v<Allocator> && std::is_default_constructible_v<Allocator>) {
+            return Allocator{};
+        } else {
+            return alloc_;
+        }
+    }
+
     derived_type require(::asio::execution::blocking_t::never_t) const noexcept {
-        return make_transformed(prio_, lane_, flags_ | flag_blocking_never, alloc_);
+        return make_transformed(prio_, lane_, flags_ | flag_blocking_never, copy_alloc_safe());
     }
 
     derived_type require(::asio::execution::blocking_t::possibly_t) const noexcept {
-        return make_transformed(prio_, lane_, flags_ & ~flag_blocking_never, alloc_);
+        return make_transformed(prio_, lane_, flags_ & ~flag_blocking_never, copy_alloc_safe());
     }
 
     derived_type require(::asio::execution::relationship_t::fork_t) const noexcept {
-        return make_transformed(prio_, lane_, flags_ & ~flag_relationship_continuation, alloc_);
+        return make_transformed(prio_, lane_, flags_ & ~flag_relationship_continuation, copy_alloc_safe());
     }
 
     derived_type require(::asio::execution::relationship_t::continuation_t) const noexcept {
-        return make_transformed(prio_, lane_, flags_ | flag_relationship_continuation, alloc_);
+        return make_transformed(prio_, lane_, flags_ | flag_relationship_continuation, copy_alloc_safe());
     }
 
     derived_type require(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
         if (tracked_held_) {
-            return derived_type(CloneTag{}, engine_, prio_, lane_, ctx_, flags_ | flag_tracked, alloc_);
+            return derived_type(CloneTag{}, engine_, prio_, lane_, ctx_, flags_ | flag_tracked, copy_alloc_safe());
         }
-        return derived_type(engine_, prio_, lane_, ctx_, flags_ | flag_tracked, alloc_);
+        return derived_type(engine_, prio_, lane_, ctx_, flags_ | flag_tracked, copy_alloc_safe());
     }
 
     derived_type require(::asio::execution::outstanding_work_t::untracked_t) const noexcept {
-        return derived_type(engine_, prio_, lane_, ctx_, flags_ & ~flag_tracked, alloc_);
+        return derived_type(engine_, prio_, lane_, ctx_, flags_ & ~flag_tracked, copy_alloc_safe());
     }
 
     derived_type prefer(::asio::execution::outstanding_work_t::tracked_t) const noexcept {
@@ -1560,6 +1578,142 @@ constexpr bool is_alloc_deallocate_nothrow() noexcept {
     }
 }
 
+template <typename T>
+struct is_effectively_nothrow_move_constructible
+    : std::bool_constant<std::is_nothrow_move_constructible_v<T>> {};
+
+template <typename T, typename Executor>
+struct is_effectively_nothrow_move_constructible<::asio::executor_binder<T, Executor>>
+    : std::bool_constant<
+          std::is_nothrow_move_constructible_v<Executor> &&
+#if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+          (::asio::uses_executor<T, Executor>::value
+               ? std::is_nothrow_constructible_v<T, ::asio::executor_arg_t, Executor&, T&&>
+               : is_effectively_nothrow_move_constructible<T>::value)
+#else
+          is_effectively_nothrow_move_constructible<T>::value
+#endif
+      > {};
+
+template <typename T, typename Allocator>
+struct is_effectively_nothrow_move_constructible<::asio::allocator_binder<T, Allocator>>
+    : std::bool_constant<std::is_nothrow_move_constructible_v<Allocator> &&
+                         is_effectively_nothrow_move_constructible<T>::value> {};
+
+template <typename T, typename CancellationSlot>
+struct is_effectively_nothrow_move_constructible<::asio::cancellation_slot_binder<T, CancellationSlot>>
+    : std::bool_constant<std::is_nothrow_move_constructible_v<CancellationSlot> &&
+                         is_effectively_nothrow_move_constructible<T>::value> {};
+
+template <typename Ex, typename Fn, typename = void>
+struct can_legacy_ts_post : std::false_type {};
+
+template <typename Ex, typename Fn>
+struct can_legacy_ts_post<
+    Ex, Fn,
+    std::enable_if_t<
+        ::asio::is_executor<std::decay_t<Ex>>::value &&
+        !::asio::can_require_v<const std::decay_t<Ex>&, ::asio::execution::blocking_t::never_t>,
+        std::void_t<decltype(std::declval<Ex>().post(
+            std::declval<Fn>(),
+            ::asio::get_associated_allocator(std::declval<const std::decay_t<Fn>&>())))>>>
+    : std::true_type {};
+
+template <typename Ex, typename Fn = void (*)()>
+struct is_non_inline_postable_executor
+    : std::bool_constant<
+          ::asio::can_require_v<const std::decay_t<Ex>&, ::asio::execution::blocking_t::never_t> ||
+          can_legacy_ts_post<Ex, Fn>::value> {};
+
+template <typename Ex, typename Fn = void (*)()>
+inline constexpr bool is_non_inline_postable_executor_v =
+    is_non_inline_postable_executor<Ex, Fn>::value;
+
+// Zero-overhead tag distinguishing an executor already resolved to blocking.never (or legacy TS)
+// by pre_resolve_post_ex(E) -> ResolvedPostEx<Q, IsP0443>, avoiding a redundant second
+// require(blocking.never) on Q when E::require(blocking.never) returns a distinct type Q (R2 P1-F3).
+template <typename Ex, bool IsP0443>
+struct ResolvedPostEx {
+    static constexpr bool kIsP0443 = IsP0443;
+    Ex ex;
+
+    explicit ResolvedPostEx(Ex e) noexcept(std::is_nothrow_move_constructible_v<Ex>)
+        : ex(std::move(e)) {}
+    ResolvedPostEx(ResolvedPostEx&&) noexcept(std::is_nothrow_move_constructible_v<Ex>) = default;
+    ResolvedPostEx(const ResolvedPostEx&) noexcept(std::is_nothrow_copy_constructible_v<Ex>) = default;
+    ResolvedPostEx& operator=(ResolvedPostEx&&) noexcept(std::is_nothrow_move_assignable_v<Ex>) = default;
+    ResolvedPostEx& operator=(const ResolvedPostEx&) noexcept(std::is_nothrow_copy_assignable_v<Ex>) = default;
+};
+
+template <typename Ex, typename Fn>
+void execute_resolved_non_inline(Ex&& nb_ex, Fn&& fn, std::true_type /*is_p0443_blocking_never*/) {
+    auto alloc = ::asio::get_associated_allocator(fn);
+    if constexpr (::asio::can_prefer_v<decltype(nb_ex)&, ::asio::execution::relationship_t::fork_t>) {
+        auto fork_ex = ::asio::prefer(std::forward<Ex>(nb_ex), ::asio::execution::relationship.fork);
+        if constexpr (::asio::can_prefer_v<decltype(fork_ex)&, ::asio::execution::allocator_t<decltype(alloc)>>) {
+            ::asio::prefer(std::move(fork_ex), ::asio::execution::allocator(alloc)).execute(std::forward<Fn>(fn));
+        } else {
+            fork_ex.execute(std::forward<Fn>(fn));
+        }
+    } else if constexpr (::asio::can_prefer_v<decltype(nb_ex)&, ::asio::execution::allocator_t<decltype(alloc)>>) {
+        ::asio::prefer(std::forward<Ex>(nb_ex), ::asio::execution::allocator(alloc)).execute(std::forward<Fn>(fn));
+    } else {
+        std::forward<Ex>(nb_ex).execute(std::forward<Fn>(fn));
+    }
+}
+
+template <typename Ex, typename Fn>
+void execute_resolved_non_inline(Ex&& ex, Fn&& fn, std::false_type /*is_legacy_ts*/) {
+    auto alloc = ::asio::get_associated_allocator(fn);
+    std::forward<Ex>(ex).post(std::forward<Fn>(fn), alloc);
+}
+
+template <typename Ex, bool IsP0443, typename Fn>
+void post_resolved_ex(ResolvedPostEx<Ex, IsP0443>&& rex, Fn&& fn) {
+    execute_resolved_non_inline(std::move(rex.ex), std::forward<Fn>(fn), std::bool_constant<IsP0443>{});
+}
+
+template <typename Ex, bool IsP0443, typename Fn>
+void post_resolved_ex(const ResolvedPostEx<Ex, IsP0443>& rex, Fn&& fn) {
+    execute_resolved_non_inline(rex.ex, std::forward<Fn>(fn), std::bool_constant<IsP0443>{});
+}
+
+// Strong non-inline post contract (v0.5.1 R1 B4 + R2 P1-F2/P1-F3):
+// Never falls back to ignorable `asio::prefer(ex, blocking.never).execute(...)`.
+// Only accepts executors that satisfy `asio::require(ex, blocking.never)` (P0443 hard
+// non-inline guarantee) or genuine Networking TS `asio::is_executor<Ex>` with `.post(fn, alloc)`.
+template <typename Ex, typename Fn,
+          std::enable_if_t<is_non_inline_postable_executor_v<Ex, Fn>, int> = 0>
+void post_or_execute(Ex&& ex, Fn&& fn) {
+    using ExD = std::decay_t<Ex>;
+    if constexpr (::asio::can_require_v<const ExD&, ::asio::execution::blocking_t::never_t>) {
+        auto nb_ex = ::asio::require(std::forward<Ex>(ex), ::asio::execution::blocking.never);
+        execute_resolved_non_inline(std::move(nb_ex), std::forward<Fn>(fn), std::true_type{});
+    } else {
+        execute_resolved_non_inline(std::forward<Ex>(ex), std::forward<Fn>(fn), std::false_type{});
+    }
+}
+
+template <typename AllocT>
+using is_raw_pointer_allocator = std::is_pointer<
+    typename std::allocator_traits<AllocT>::pointer>;
+
+template <typename AllocT>
+using asio_post_alloc_t = std::conditional_t<
+    is_raw_pointer_allocator<AllocT>::value,
+    AllocT,
+    std::allocator<void>>;
+
+template <typename AllocT>
+asio_post_alloc_t<AllocT> to_asio_post_alloc(const AllocT& a) noexcept {
+    if constexpr (is_raw_pointer_allocator<AllocT>::value) {
+        return a;
+    } else {
+        (void)a;
+        return std::allocator<void>{};
+    }
+}
+
 template <typename HandlerT, typename TrackedEx, typename HandlerAlloc>
 class PayloadOwner {
 public:
@@ -1608,7 +1762,7 @@ public:
                std::is_constructible_v<bool, const AssocPtr&> &&
                noexcept(static_cast<bool>(std::declval<const AssocPtr&>())) &&
                noexcept(to_raw_address(std::declval<const AssocPtr&>())) &&
-               std::is_nothrow_move_constructible_v<HandlerT> &&
+               is_effectively_nothrow_move_constructible<HandlerT>::value &&
                std::is_nothrow_destructible_v<HandlerT> &&
                std::is_nothrow_move_constructible_v<TrackedEx> &&
                std::is_nothrow_destructible_v<TrackedEx> &&
@@ -1773,10 +1927,16 @@ inline void cpu_relax() noexcept {
 
 template <typename Ex>
 inline auto pre_resolve_post_ex(const Ex& ex) {
-    if constexpr (::asio::can_prefer_v<const Ex&, ::asio::execution::blocking_t::never_t>) {
-        return ::asio::prefer(ex, ::asio::execution::blocking.never);
+    static_assert(
+        is_non_inline_postable_executor_v<Ex>,
+        "sluice::asio requires a non-inline postable executor "
+        "(supporting asio::require(ex, asio::execution::blocking.never) or legacy Networking TS asio::is_executor<Ex>::post)");
+    if constexpr (::asio::can_require_v<const Ex&, ::asio::execution::blocking_t::never_t>) {
+        auto nb_ex = ::asio::require(ex, ::asio::execution::blocking.never);
+        using Q = std::decay_t<decltype(nb_ex)>;
+        return ResolvedPostEx<Q, true>(std::move(nb_ex));
     } else {
-        return ex;
+        return ResolvedPostEx<Ex, false>(ex);
     }
 }
 
@@ -1999,7 +2159,7 @@ inline void clear_owned_cancel_slot(Op* op) noexcept {
 
 template <typename Op, typename DispatchFn>
 struct InlineCompletionDispatch {
-    using allocator_type = typename Op::HandlerAllocType;
+    using allocator_type = asio_post_alloc_t<typename Op::HandlerAllocType>;
 
     allocator_type alloc;
     OpRef<Op> ctrl_ref;
@@ -2008,16 +2168,22 @@ struct InlineCompletionDispatch {
     DispatchFn fn;
     typename Op::HandlerType handler;
 
-    InlineCompletionDispatch(allocator_type a, OpRef<Op> r, typename Op::TrackedExType tex,
+    InlineCompletionDispatch(const typename Op::HandlerAllocType& a, OpRef<Op> r, typename Op::TrackedExType tex,
                              TrackedOpGuard g, DispatchFn f, typename Op::HandlerType h) noexcept
-        : alloc(std::move(a)),
+        : alloc(to_asio_post_alloc(a)),
           ctrl_ref(std::move(r)),
           tracked_ex(std::move(tex)),
           op_guard(std::move(g)),
           fn(std::move(f)),
           handler(std::move(h)) {}
 
-    InlineCompletionDispatch(InlineCompletionDispatch&&) noexcept = default;
+    InlineCompletionDispatch(InlineCompletionDispatch&& other) noexcept
+        : alloc(std::move(other.alloc)),
+          ctrl_ref(std::move(other.ctrl_ref)),
+          tracked_ex(std::move(other.tracked_ex)),
+          op_guard(std::move(other.op_guard)),
+          fn(std::move(other.fn)),
+          handler(std::move(other.handler)) {}
     InlineCompletionDispatch(const InlineCompletionDispatch&) = delete;
     InlineCompletionDispatch& operator=(const InlineCompletionDispatch&) = delete;
     InlineCompletionDispatch& operator=(InlineCompletionDispatch&&) = delete;
@@ -2108,13 +2274,13 @@ struct ImmediatePayloadDispatch {
 //   execution domains (p1a-B05); slot.clear() runs ONLY inside operator() on the target domain.
 template <typename Op, typename AllocT = std::allocator<void>>
 struct DeferredHandoffDispatch {
-    using allocator_type = AllocT;
+    using allocator_type = asio_post_alloc_t<AllocT>;
 
     OpRef<Op> ctrl_ref;
     allocator_type alloc;
 
-    explicit DeferredHandoffDispatch(OpRef<Op> r, allocator_type a = allocator_type{}) noexcept
-        : ctrl_ref(std::move(r)), alloc(std::move(a)) {}
+    explicit DeferredHandoffDispatch(OpRef<Op> r, const AllocT& a = AllocT{}) noexcept
+        : ctrl_ref(std::move(r)), alloc(to_asio_post_alloc(a)) {}
     DeferredHandoffDispatch(DeferredHandoffDispatch&&) noexcept = default;
     DeferredHandoffDispatch(const DeferredHandoffDispatch&) = delete;
     DeferredHandoffDispatch& operator=(const DeferredHandoffDispatch&) = delete;
@@ -2184,7 +2350,7 @@ void post_completion_immediate(OpRef<Op> ref, DispatchFn&& dispatch_fn) {
                           "sluice::asio internal invariant: DispatchFn must be nothrow movable and destructible "
                           "when PayloadOwner::kUseAssocAlloc is true");
             auto extracted = payload.release_into_stack();
-            ::asio::post(
+            ::sluice::asio::detail::post_resolved_ex(
                 std::move(ex),
                 InlineCompletionDispatch<Op, DecayFn>(
                     std::move(extracted.alloc),
@@ -2194,7 +2360,7 @@ void post_completion_immediate(OpRef<Op> ref, DispatchFn&& dispatch_fn) {
                     std::forward<DispatchFn>(dispatch_fn),
                     std::move(extracted.handler)));
         } else {
-            ::asio::post(
+            ::sluice::asio::detail::post_resolved_ex(
                 std::move(ex),
                 ImmediatePayloadDispatch<Op, DecayFn>(
                     std::move(ref),
@@ -2260,12 +2426,12 @@ void post_completion_from_handoff(Op* op) noexcept {
 #endif
             if constexpr (Op::PayloadHandle::kUseAssocAlloc) {
                 auto h_alloc = op->payload.get()->alloc;
-                ::asio::post(
+                ::sluice::asio::detail::post_resolved_ex(
                     ex,
                     DeferredHandoffDispatch<Op, typename Op::HandlerAllocType>(
                         std::move(ref), std::move(h_alloc)));
             } else {
-                ::asio::post(
+                ::sluice::asio::detail::post_resolved_ex(
                     ex,
                     DeferredHandoffDispatch<Op, std::allocator<void>>(std::move(ref)));
             }
@@ -2290,13 +2456,14 @@ void post_completion_from_handoff(Op* op) noexcept {
     {
         ScopedPostRollback rb_scope2(static_cast<void*>(failed_ref.ptr), &retry_rolled_back);
         try {
-            if constexpr (::asio::can_prefer_v<const decltype(ex)&, ::asio::execution::allocator_t<void>>) {
-                auto ex_default = ::asio::prefer(ex, ::asio::execution::allocator);
-                ::asio::post(
+            if constexpr (::asio::can_prefer_v<const decltype(ex.ex)&, ::asio::execution::allocator_t<void>>) {
+                auto ex_default = ::asio::prefer(ex.ex, ::asio::execution::allocator);
+                ::sluice::asio::detail::execute_resolved_non_inline(
                     std::move(ex_default),
-                    DeferredHandoffDispatch<Op, std::allocator<void>>(std::move(failed_ref)));
+                    DeferredHandoffDispatch<Op, std::allocator<void>>(std::move(failed_ref)),
+                    std::bool_constant<decltype(ex)::kIsP0443>{});
             } else {
-                ::asio::post(
+                ::sluice::asio::detail::post_resolved_ex(
                     std::move(ex),
                     DeferredHandoffDispatch<Op, std::allocator<void>>(std::move(failed_ref)));
             }
@@ -2373,15 +2540,22 @@ inline bool is_tracked_sluice_executor(const Ex& ex) noexcept {
         return ex.is_tracked();
     } else if constexpr (is_asio_strand<Ex>::value) {
         return is_tracked_sluice_executor(ex.get_inner_executor());
-    } else if constexpr (::asio::can_query_v<const Ex&, ::asio::execution::outstanding_work_t>) {
-        if constexpr (is_erased_asio_executor<Ex>::value) {
-            if (!ex) {
-                return false;
+    } else {
+        if constexpr (::asio::can_query_v<const Ex&, ::asio::execution::outstanding_work_t>) {
+            if constexpr (is_erased_asio_executor<Ex>::value) {
+                if (!ex) {
+                    return false;
+                }
+            }
+            if (::asio::query(ex, ::asio::execution::outstanding_work) ==
+                ::asio::execution::outstanding_work.tracked) {
+                return true;
             }
         }
-        return ::asio::query(ex, ::asio::execution::outstanding_work) ==
-               ::asio::execution::outstanding_work.tracked;
-    } else if constexpr (is_erased_asio_executor<Ex>::value) {
+        // In real Standalone Asio, P0443 outstanding_work_t::static_query provides a default
+        // `untracked` fallback for all valid standard executors (even erased wrappers that do not
+        // forward query(outstanding_work_t)), so inspect erased targets whenever query != tracked.
+        if constexpr (is_erased_asio_executor<Ex>::value) {
         if (!ex) {
             return false;
         }
@@ -2429,9 +2603,18 @@ inline bool is_tracked_sluice_executor(const Ex& ex) noexcept {
             } catch (...) {
             }
         }
+            return false;
+        }
         return false;
+    }
+}
+
+template <typename Ex>
+auto prefer_tracked_or_identity(Ex&& ex) {
+    if constexpr (::asio::can_prefer_v<Ex, ::asio::execution::outstanding_work_t::tracked_t>) {
+        return ::asio::prefer(std::forward<Ex>(ex), ::asio::execution::outstanding_work.tracked);
     } else {
-        return false;
+        return typename std::decay<Ex>::type(std::forward<Ex>(ex));
     }
 }
 
@@ -2469,22 +2652,20 @@ auto make_tracked_ex(AssocEx&& assoc_ex, slc_engine_t target_eng, bool* out_clon
                 // never instantiate intrusive_executor::execute() (@SLUICE_1.4); erased
                 // intrusive_executor goes through ScopedActiveClone + asio::prefer below.
             }
-            auto res = ::asio::prefer(
-                std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+            auto res = ::sluice::asio::detail::prefer_tracked_or_identity(std::forward<AssocEx>(assoc_ex));
             if (out_cloned != nullptr) {
                 *out_cloned = clone_scope.cloned;
             }
             return res;
         } else {
-            auto res = ::asio::prefer(
-                std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+            auto res = ::sluice::asio::detail::prefer_tracked_or_identity(std::forward<AssocEx>(assoc_ex));
             if (out_cloned != nullptr) {
                 *out_cloned = clone_scope.cloned;
             }
             return res;
         }
     }
-    return ::asio::prefer(std::forward<AssocEx>(assoc_ex), ::asio::execution::outstanding_work.tracked);
+    return ::sluice::asio::detail::prefer_tracked_or_identity(std::forward<AssocEx>(assoc_ex));
 }
 
 template <typename TrackedEx>
@@ -2497,13 +2678,13 @@ inline bool verify_tracked_sluice_work(const TrackedEx& tracked_ex,
     if (!cloned) {
         return false;
     }
-    if constexpr (::asio::can_query_v<const TrackedEx&, ::asio::execution::outstanding_work_t>) {
+    if constexpr (is_sluice_executor<TrackedEx>::value ||
+                  is_asio_strand<TrackedEx>::value ||
+                  is_erased_asio_executor<TrackedEx>::value) {
+        return is_tracked_sluice_executor(tracked_ex);
+    } else if constexpr (::asio::can_query_v<const TrackedEx&, ::asio::execution::outstanding_work_t>) {
         return ::asio::query(tracked_ex, ::asio::execution::outstanding_work) ==
                ::asio::execution::outstanding_work.tracked;
-    } else if constexpr (is_sluice_executor<TrackedEx>::value ||
-                         is_asio_strand<TrackedEx>::value ||
-                         is_erased_asio_executor<TrackedEx>::value) {
-        return is_tracked_sluice_executor(tracked_ex);
     } else {
         (void)tracked_ex;
         return true;
@@ -2557,7 +2738,7 @@ template <typename HandlerT, typename TrackedEx, typename HandlerAlloc, typename
 void post_direct_error(HandlerT&& handler, TrackedEx&& tracked_ex, TrackedOpGuard&& op_guard,
                        const HandlerAlloc& h_alloc, DispatchFn&& dispatch_fn) {
     struct DirectOp : OpControlBase<DirectOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<DirectOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<DirectOp, HandlerT, TrackedEx, HandlerAlloc>;
         DirectOp(typename Base::PayloadHandle pl, typename Base::PostExType pex, typename Base::CancSlot s)
             noexcept(std::is_nothrow_move_constructible_v<typename Base::PostExType>)
             : Base(std::move(pl), std::move(pex), std::move(s), OpControlAllocator{}) {}
@@ -2583,7 +2764,7 @@ void run_acquire_1_0(Handler&& handler, TrackedEx tracked_ex, TrackedOpGuard op_
     using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
 
     struct AsyncAcquireOp : OpControlBase<AsyncAcquireOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncAcquireOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncAcquireOp, HandlerT, TrackedEx, HandlerAlloc>;
         slc_gate_t gate = nullptr;
         slc_err_t res_ec = SLC_OK;
         slc_lease_token_t res_tok = 0u;
@@ -2751,7 +2932,7 @@ void run_lane_1_0(Handler&& handler, TrackedEx tracked_ex, TrackedOpGuard op_gua
     using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
 
     struct AsyncLaneOp : OpControlBase<AsyncLaneOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncLaneOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncLaneOp, HandlerT, TrackedEx, HandlerAlloc>;
         std::optional<DecayFn> leaf;
         slc_err_t res_op_ec = SLC_OK;
         slc_err_t res_leaf_rc = SLC_OK;
@@ -3314,7 +3495,7 @@ struct ImmediateRejectionInitiation<void(std::error_code, ExtraArgs...), Fallbac
     template <typename Handler>
     void operator()(Handler&& handler) const {
         using HandlerT = std::decay_t<Handler>;
-        auto alloc = ::asio::get_associated_allocator(handler);
+        auto alloc = to_asio_post_alloc(::asio::get_associated_allocator(handler));
         struct RejClosure {
             using allocator_type = decltype(alloc);
             std::error_code ec;
@@ -3327,7 +3508,8 @@ struct ImmediateRejectionInitiation<void(std::error_code, ExtraArgs...), Fallbac
         };
         if (use_bound_ex) {
             using BoundEx = ::asio::associated_executor_t<HandlerT, NoBoundExecutorTag>;
-            if constexpr (!std::is_same_v<BoundEx, NoBoundExecutorTag>) {
+            if constexpr (!std::is_same_v<BoundEx, NoBoundExecutorTag> &&
+                          is_non_inline_postable_executor_v<BoundEx, RejClosure>) {
                 auto bound_ex = ::asio::get_associated_executor(handler, NoBoundExecutorTag{});
                 bool bound_valid = true;
                 if constexpr (std::is_constructible_v<bool, const BoundEx&>) {
@@ -3338,14 +3520,14 @@ struct ImmediateRejectionInitiation<void(std::error_code, ExtraArgs...), Fallbac
                     bound_valid = (dom.rc == SLC_OK);
                 }
                 if (bound_valid) {
-                    ::asio::post(
+                    ::sluice::asio::detail::post_or_execute(
                         std::move(bound_ex),
                         RejClosure{ec, std::forward<Handler>(handler), std::move(alloc)});
                     return;
                 }
             }
         }
-        ::asio::post(
+        ::sluice::asio::detail::post_or_execute(
             fallback_ex,
             RejClosure{ec, std::forward<Handler>(handler), std::move(alloc)});
     }
@@ -3468,8 +3650,7 @@ InitRet awaitable_ex_coro(slc_err_t precheck_rc,
                 }
             }
         } else {
-            using VerifiedEx = std::decay_t<decltype(::asio::prefer(
-                std::move(final_ex), ::asio::execution::outstanding_work.tracked))>;
+            using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(final_ex)))>;
             if constexpr (!std::is_nothrow_move_constructible_v<FinalEx> ||
                           !std::is_nothrow_move_constructible_v<VerifiedEx>) {
                 auto rej_aw = reject_invalid_ex(SLC_ERR_INVALID_ARG, std::move(safe_rej_ex));
@@ -3482,8 +3663,7 @@ InitRet awaitable_ex_coro(slc_err_t precheck_rc,
                 }
             } else {
                 TrackedOpGuard pre_guard{};
-                VerifiedEx verified_tracked_ex = ::asio::prefer(
-                    std::move(final_ex), ::asio::execution::outstanding_work.tracked);
+                VerifiedEx verified_tracked_ex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(final_ex));
                 auto aw = [&]() {
                     return ::asio::async_initiate<Token, Signature>(
                         make_one_shot(std::move(pre_guard), std::move(verified_tracked_ex)), tok);
@@ -4063,7 +4243,15 @@ private:
         std::atomic<uint64_t> close_delivery_failures_{0u};
 
         std::mutex timer_mu_;
-        std::optional<::asio::steady_timer> fallback_timer_;
+#if defined(SLUICE_INTERNAL_ASIO_MOCK)
+        using fallback_timer_type = ::asio::steady_timer;
+#else
+        using fallback_timer_type = ::asio::basic_waitable_timer<
+            std::chrono::steady_clock,
+            ::asio::wait_traits<std::chrono::steady_clock>,
+            strand_type>;
+#endif
+        std::optional<fallback_timer_type> fallback_timer_;
         bool timer_armed_ = false;
         uint64_t timer_gen_ = 0u;
         detail::TimerSlotPool<4u, 512u> timer_pool_{};
@@ -4492,7 +4680,7 @@ private:
                                     throw std::bad_alloc();
                                 }
 #endif
-                                ::asio::post(
+                                ::sluice::asio::detail::post_or_execute(
                                     *strand_opt,
                                     RecoveryClosure(
                                         this->shared_from_this(),
@@ -4645,14 +4833,14 @@ private:
                            std::shared_ptr<BridgeState> st,
                            StagedBatchPtr batch) noexcept override {
             struct DeliveryClosure {
-                using allocator_type = HandlerAlloc;
+                using allocator_type = detail::asio_post_alloc_t<HandlerAlloc>;
 
                 BatchDeliveryGuard guard;
                 WaiterPtr waiter;
-                HandlerAlloc alloc;
+                allocator_type alloc;
 
-                DeliveryClosure(BatchDeliveryGuard g, WaiterPtr w, HandlerAlloc a) noexcept
-                    : guard(std::move(g)), waiter(std::move(w)), alloc(std::move(a)) {}
+                DeliveryClosure(BatchDeliveryGuard g, WaiterPtr w, const HandlerAlloc& a) noexcept
+                    : guard(std::move(g)), waiter(std::move(w)), alloc(detail::to_asio_post_alloc(a)) {}
                 DeliveryClosure(DeliveryClosure&&) noexcept = default;
                 DeliveryClosure(const DeliveryClosure&) = delete;
                 DeliveryClosure& operator=(const DeliveryClosure&) = delete;
@@ -4717,7 +4905,7 @@ private:
 #endif
                     auto ex = tracked_ex;
                     auto alloc_copy = h_alloc;
-                    ::asio::post(
+                    ::sluice::asio::detail::post_or_execute(
                         std::move(ex),
                         DeliveryClosure(
                             std::move(guard),
@@ -4740,14 +4928,14 @@ private:
 
         void deliver_error(WaiterPtr self, const std::error_code& ec) noexcept override {
             struct ErrClosure {
-                using allocator_type = HandlerAlloc;
+                using allocator_type = detail::asio_post_alloc_t<HandlerAlloc>;
 
                 std::error_code ec;
                 WaiterPtr waiter;
-                HandlerAlloc alloc;
+                allocator_type alloc;
 
-                ErrClosure(std::error_code e, WaiterPtr w, HandlerAlloc a) noexcept
-                    : ec(e), waiter(std::move(w)), alloc(std::move(a)) {}
+                ErrClosure(std::error_code e, WaiterPtr w, const HandlerAlloc& a) noexcept
+                    : ec(e), waiter(std::move(w)), alloc(detail::to_asio_post_alloc(a)) {}
                 ErrClosure(ErrClosure&&) noexcept = default;
                 ErrClosure(const ErrClosure&) = delete;
                 ErrClosure& operator=(const ErrClosure&) = delete;
@@ -4821,7 +5009,7 @@ private:
                 try {
                     auto ex = tracked_ex;
                     auto alloc_copy = h_alloc;
-                    ::asio::post(
+                    ::sluice::asio::detail::post_or_execute(
                         std::move(ex),
                         ErrClosure(ec, std::move(self), std::move(alloc_copy)));
                     posted = true;
@@ -4849,12 +5037,12 @@ private:
                 try {
                     if constexpr (::asio::can_prefer_v<const TrackedEx&, ::asio::execution::allocator_t<void>>) {
                         auto ex_default = ::asio::prefer(tracked_ex, ::asio::execution::allocator);
-                        ::asio::post(
+                        ::sluice::asio::detail::post_or_execute(
                             std::move(ex_default),
                             ErrClosureDefaultAlloc(ec, std::move(retry_w)));
                     } else {
                         auto ex_copy = tracked_ex;
-                        ::asio::post(
+                        ::sluice::asio::detail::post_or_execute(
                             std::move(ex_copy),
                             ErrClosureDefaultAlloc(ec, std::move(retry_w)));
                     }
@@ -5107,7 +5295,7 @@ public:
         void* pump_rb = nullptr;
         try {
             detail::ScopedPostRollback rb_scope(static_cast<void*>(st.get()), &pump_rb);
-            ::asio::post(
+            ::sluice::asio::detail::post_or_execute(
                 *strand_opt,
                 PumpClosure(st, detail::TimerSlotAlloc<char, 4u, 512u>(&st->timer_pool_, 2u)));
         } catch (...) {
@@ -5530,7 +5718,7 @@ private:
                         }
 #endif
                         auto st_for_flag = local_st;
-                        ::asio::post(*strand_opt, [st = std::move(local_st), wgen = local_wgen]() {
+                        ::sluice::asio::detail::post_or_execute(*strand_opt, [st = std::move(local_st), wgen = local_wgen]() {
                             st->ever_armed_or_posted_.store(true, std::memory_order_seq_cst);
                             if (st->pending_batch_waiter_.has_value() &&
                                 (*st->pending_batch_waiter_)->waiter_gen == wgen) {
@@ -5696,7 +5884,7 @@ private:
         void* reg_rb = nullptr;
         {
             detail::ScopedPostRollback rb_scope(static_cast<void*>(st.get()), &reg_rb);
-            ::asio::post(*strand_opt, RegisterClosure(st, std::move(waiter_ptr), reg_alloc));
+            ::sluice::asio::detail::post_or_execute(*strand_opt, RegisterClosure(st, std::move(waiter_ptr), reg_alloc));
         }
         if (reg_rb != nullptr) {
             throw ::asio::system_error(
@@ -5751,15 +5939,13 @@ private:
                             st, out_buf, std::forward<Handler>(handler), std::move(tex), std::move(guard));
                     }
                 } else {
-                    using VerifiedEx = std::decay_t<decltype(::asio::prefer(
-                        std::move(assoc_ex), ::asio::execution::outstanding_work.tracked))>;
+                    using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex)))>;
                     if constexpr (!std::is_nothrow_move_constructible_v<BoundEx> ||
                                   !std::is_nothrow_move_constructible_v<VerifiedEx>) {
                         throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                                                    "sluice::asio: executor must be nothrow movable");
                     } else {
-                        VerifiedEx tex = ::asio::prefer(
-                            std::move(assoc_ex), ::asio::execution::outstanding_work.tracked);
+                        VerifiedEx tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex));
                         run_wait_batch<OutElem, ResultT>(
                             st, out_buf, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
                     }
@@ -5770,7 +5956,7 @@ private:
                     throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_ENGINE_CLOSING),
                                                "sluice::asio::basic_cq_asio_bridge: bridge destroyed");
                 }
-                auto tex = ::asio::prefer(std::move(*ex_opt), ::asio::execution::outstanding_work.tracked);
+                auto tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(*ex_opt));
                 run_wait_batch<OutElem, ResultT>(
                     st, out_buf, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
             }
@@ -5878,7 +6064,7 @@ private:
             std::move(h_alloc), std::forward<Handler>(handler));
 
         struct CloseDone {
-            using allocator_type = HandlerAlloc;
+            using allocator_type = detail::asio_post_alloc_t<HandlerAlloc>;
             std::shared_ptr<CloseCompletionState> cs;
             std::error_code ec;
             CloseDone(std::shared_ptr<CloseCompletionState> c, std::error_code e) noexcept
@@ -5894,7 +6080,7 @@ private:
                     *(detail::tls_post_rollback_slot()) = static_cast<void*>(cs.get());
                 }
             }
-            allocator_type get_allocator() const noexcept { return cs->alloc; }
+            allocator_type get_allocator() const noexcept { return detail::to_asio_post_alloc(cs->alloc); }
             void operator()() {
                 auto local_cs = std::move(cs);
                 auto ltex = std::move(local_cs->tex);
@@ -5922,7 +6108,7 @@ private:
                 }
 #endif
                 auto ex = cstate->tex;
-                ::asio::post(std::move(ex), CloseDone{cstate, ec});
+                ::sluice::asio::detail::post_or_execute(std::move(ex), CloseDone{cstate, ec});
             }
             if (rb != nullptr) {
                 throw ::asio::system_error(
@@ -6008,7 +6194,7 @@ private:
                     }
 #endif
                     auto ex = cstate->tex;
-                    ::asio::post(std::move(ex), CloseDone{cstate, ec});
+                    ::sluice::asio::detail::post_or_execute(std::move(ex), CloseDone{cstate, ec});
                     posted = true;
                 } catch (...) {
                     posted = false;
@@ -6031,10 +6217,10 @@ private:
 #endif
                     if constexpr (::asio::can_prefer_v<const TrackedEx&, ::asio::execution::allocator_t<void>>) {
                         auto ex_def = ::asio::prefer(cstate->tex, ::asio::execution::allocator);
-                        ::asio::post(std::move(ex_def), CloseDoneDefaultAlloc{cstate, ec});
+                        ::sluice::asio::detail::post_or_execute(std::move(ex_def), CloseDoneDefaultAlloc{cstate, ec});
                     } else {
                         auto ex2 = cstate->tex;
-                        ::asio::post(std::move(ex2), CloseDoneDefaultAlloc{cstate, ec});
+                        ::sluice::asio::detail::post_or_execute(std::move(ex2), CloseDoneDefaultAlloc{cstate, ec});
                     }
                     retry_posted = true;
                 } catch (...) {
@@ -6234,7 +6420,7 @@ private:
         void* hop_rb = nullptr;
         {
             detail::ScopedPostRollback hop_scope(static_cast<void*>(st.get()), &hop_rb);
-            ::asio::post(*strand_opt, CloseHopClosure(static_cast<void*>(st.get()), std::move(close_body)));
+            ::sluice::asio::detail::post_or_execute(*strand_opt, CloseHopClosure(static_cast<void*>(st.get()), std::move(close_body)));
         }
         if (hop_rb != nullptr) {
             // integ-B3: bridge strand silently rejected close first-hop post -> do NOT mark
@@ -6288,15 +6474,13 @@ private:
                             st, do_finalize, std::forward<Handler>(handler), std::move(tex), std::move(guard));
                     }
                 } else {
-                    using VerifiedEx = std::decay_t<decltype(::asio::prefer(
-                        std::move(assoc_ex), ::asio::execution::outstanding_work.tracked))>;
+                    using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex)))>;
                     if constexpr (!std::is_nothrow_move_constructible_v<BoundEx> ||
                                   !std::is_nothrow_move_constructible_v<VerifiedEx>) {
                         throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                                                    "sluice::asio: executor must be nothrow movable");
                     } else {
-                        VerifiedEx tex = ::asio::prefer(
-                            std::move(assoc_ex), ::asio::execution::outstanding_work.tracked);
+                        VerifiedEx tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex));
                         run_close_and_quiesce(
                             st, do_finalize, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
                     }
@@ -6316,7 +6500,7 @@ private:
                         ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                         "sluice::asio::basic_cq_asio_bridge: async_close_and_quiesce/async_shutdown on destroyed bridge requires a bound executor");
                 }
-                auto tex = ::asio::prefer(std::move(*ex_opt), ::asio::execution::outstanding_work.tracked);
+                auto tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(*ex_opt));
                 run_close_and_quiesce(
                     st, do_finalize, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
             }
@@ -6607,16 +6791,14 @@ void preflight_ex_and_run(Handler&& handler,
                 std::forward<Handler>(handler), std::move(tex), std::move(guard));
         }
     } else {
-        using VerifiedEx = std::decay_t<decltype(::asio::prefer(
-            std::move(assoc_ex), ::asio::execution::outstanding_work.tracked))>;
+        using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex)))>;
         if constexpr (!std::is_nothrow_move_constructible_v<FinalEx> ||
                       !std::is_nothrow_move_constructible_v<VerifiedEx>) {
             throw ::asio::system_error(
                 ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                 "sluice::asio: executor must be nothrow movable");
         } else {
-            VerifiedEx tex = ::asio::prefer(
-                std::move(assoc_ex), ::asio::execution::outstanding_work.tracked);
+            VerifiedEx tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex));
             std::forward<RunFn>(run_fn)(
                 std::forward<Handler>(handler), std::move(tex), TrackedOpGuard{});
         }
@@ -6636,7 +6818,7 @@ void run_acquire_ex_cb(Handler&& handler,
     using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
 
     struct AsyncAcquireExOp : OpControlBase<AsyncAcquireExOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncAcquireExOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncAcquireExOp, HandlerT, TrackedEx, HandlerAlloc>;
         slc_gate_t gate = nullptr;
         slc_err_t res_ec = SLC_OK;
         slc_lease_token_t res_tok = 0u;
@@ -6809,7 +6991,7 @@ void run_acquire_ex_cq(Handler&& handler,
 
     struct AsyncAcquireCqOp : CqOpHeader,
                               OpControlBase<AsyncAcquireCqOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncAcquireCqOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncAcquireCqOp, HandlerT, TrackedEx, HandlerAlloc>;
         slc_gate_t gate = nullptr;
         std::shared_ptr<BridgeState> bridge_st;
         slc_err_t res_ec = SLC_OK;
@@ -6996,7 +7178,7 @@ void run_lane_ex(Handler&& handler,
     using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
 
     struct AsyncLaneExOp : OpControlBase<AsyncLaneExOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncLaneExOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncLaneExOp, HandlerT, TrackedEx, HandlerAlloc>;
         std::optional<DecayFn> leaf;
         slc_err_t res_op_ec = SLC_OK;
         slc_err_t res_leaf_rc = SLC_OK;
@@ -7202,7 +7384,7 @@ void run_acquire_permit(Handler&& handler,
 
     struct AsyncPermitOp : CqOpHeader,
                            OpControlBase<AsyncPermitOp, HandlerT, TrackedEx, HandlerAlloc> {
-        using Base = OpControlBase<AsyncPermitOp, HandlerT, TrackedEx, HandlerAlloc>;
+        using Base [[maybe_unused]] = OpControlBase<AsyncPermitOp, HandlerT, TrackedEx, HandlerAlloc>;
         slc_lane_t lane = nullptr;
         std::shared_ptr<BridgeState> bridge_st;
         slc_err_t res_ec = SLC_OK;

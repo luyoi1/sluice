@@ -322,6 +322,165 @@ jobs:
       - name: Packaging Consumer Test with Standalone Asio
         run: bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_prefix"
 
+  linux-asio-139-compat:
+    name: Linux ${{ matrix.compiler }} Standalone Asio 1.39.0 (Release / ASan+UBSan / TSan / Packaging)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc-12, clang-14]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install compiler & build tools
+        env:
+          COMP: ${{ matrix.compiler }}
+        run: |
+          sudo apt-get update
+          if [[ "$COMP" == "gcc-12" ]]; then
+            sudo apt-get install -y gcc-12 g++-12 cmake ninja-build binutils git python3 pkg-config
+          else
+            sudo apt-get install -y clang-14 cmake ninja-build binutils git python3 pkg-config
+          fi
+
+      - name: Install pinned Standalone Asio 1.39.0 (asio-1-39-0)
+        run: |
+          ASIO_SRC="${{ runner.temp }}/asio_139_src"
+          ASIO_PREFIX="${{ runner.temp }}/asio_139_prefix"
+          git clone --depth 1 --branch asio-1-39-0 https://github.com/chriskohlhoff/asio.git "$ASIO_SRC"
+          ACTUAL_SHA="$(git -C "$ASIO_SRC" rev-parse HEAD)"
+          test "$ACTUAL_SHA" = "190a8d8daf1cc62909b4e0c72ff491ba264ca98e"
+          grep -qE '#define[[:space:]]+ASIO_VERSION[[:space:]]+103900' "$ASIO_SRC/asio/include/asio/version.hpp"
+          mkdir -p "$ASIO_PREFIX/include" "$ASIO_PREFIX/share/asio"
+          cp -r "$ASIO_SRC/asio/include/." "$ASIO_PREFIX/include/"
+          cat > "$ASIO_PREFIX/share/asio/asio-config.cmake" <<'EOF'
+          find_package(Threads REQUIRED)
+          if(NOT TARGET asio::asio)
+            get_filename_component(_ASIO_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+            add_library(asio::asio INTERFACE IMPORTED)
+            set_target_properties(asio::asio PROPERTIES
+              INTERFACE_INCLUDE_DIRECTORIES "${_ASIO_PREFIX}/include"
+              INTERFACE_LINK_LIBRARIES "Threads::Threads"
+            )
+          endif()
+          if(NOT TARGET asio)
+            add_library(asio ALIAS asio::asio)
+          endif()
+          EOF
+
+      - name: Build & Run Full CTest with Asio 1.39.0 (Release)
+        env:
+          COMP: ${{ matrix.compiler }}
+        run: |
+          if [[ "$COMP" == "gcc-12" ]]; then
+            CC_BIN=gcc-12
+            CXX_BIN=g++-12
+          else
+            CC_BIN=clang-14
+            CXX_BIN=clang++-14
+          fi
+          ASIO_PREFIX="${{ runner.temp }}/asio_139_prefix"
+          cmake -S . -B build-asio139-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_ASIO_TESTS=ON \
+            -DSLUICE_ASIO_INCLUDE_DIR="$ASIO_PREFIX/include" \
+            -DSLUICE_BUILD_EXAMPLES=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-asio139-rel -j "$(nproc)"
+          ctest --test-dir build-asio139-rel --no-tests=error --timeout 180 --output-on-failure
+
+      - name: Build & Run ASan+UBSan Full CTest with Asio 1.39.0
+        env:
+          COMP: ${{ matrix.compiler }}
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          if [[ "$COMP" == "gcc-12" ]]; then
+            CC_BIN=gcc-12
+            CXX_BIN=g++-12
+            SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1 -g"
+          else
+            CC_BIN=clang-14
+            CXX_BIN=clang++-14
+            SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1 -g -shared-libasan"
+            ASAN_RT_PATH="$("$CC_BIN" -print-file-name="libclang_rt.asan-$(uname -m).so")"
+            ASAN_RT_DIR="$(dirname "$ASAN_RT_PATH")"
+            export LD_LIBRARY_PATH="$ASAN_RT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          ASIO_PREFIX="${{ runner.temp }}/asio_139_prefix"
+          cmake -S . -B build-asio139-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DCMAKE_C_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_ASIO_TESTS=ON \
+            -DSLUICE_ASIO_INCLUDE_DIR="$ASIO_PREFIX/include" \
+            -DSLUICE_ENABLE_ASSERTS=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+          cmake --build build-asio139-asan -j "$(nproc)"
+          # Exclude only audit_symbols here because ASan+UBSan DSOs intentionally link
+          # sanitizer runtimes; release ELF ABI/DT_NEEDED is audited on the same commit.
+          setarch "$(uname -m)" -R ctest --test-dir build-asio139-asan \
+            -E "^audit_symbols$" --no-tests=error --timeout 180 --output-on-failure
+
+      - name: Build & Run Chaos TSan x5 with Asio 1.39.0
+        env:
+          COMP: ${{ matrix.compiler }}
+          TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+        run: |
+          if [[ "$COMP" == "gcc-12" ]]; then
+            CC_BIN=gcc-12
+            CXX_BIN=g++-12
+          else
+            CC_BIN=clang-14
+            CXX_BIN=clang++-14
+          fi
+          ASIO_PREFIX="${{ runner.temp }}/asio_139_prefix"
+          cmake -S . -B build-asio139-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1 -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1 -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_ASIO_TESTS=ON \
+            -DSLUICE_ASIO_INCLUDE_DIR="$ASIO_PREFIX/include" \
+            -DSLUICE_ENABLE_TEST_HOOKS=ON
+          cmake --build build-asio139-tsan -j "$(nproc)"
+          setarch "$(uname -m)" -R ctest --test-dir build-asio139-tsan \
+            -R '^test_asio_chaos$' \
+            --repeat until-fail:5 --no-tests=error --timeout 180 --output-on-failure
+          setarch "$(uname -m)" -R ctest --test-dir build-asio139-tsan \
+            -R '^test_v05_asio_cq_bridge_chaos$' \
+            --repeat until-fail:5 --no-tests=error --timeout 180 --output-on-failure
+
+      - name: Packaging & Install Verification with Asio 1.39.0
+        env:
+          COMP: ${{ matrix.compiler }}
+        run: |
+          if [[ "$COMP" == "gcc-12" ]]; then
+            export CC=gcc-12
+            export CXX=g++-12
+          else
+            export CC=clang-14
+            export CXX=clang++-14
+          fi
+          bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_139_prefix"
+
   linux-abi-compat:
     name: Linux ABI Drop-In Compat (SLUICE_1.0 / 1.1 / 1.2 / 1.3 / 1.4 / 1.5)
     # Runs standard ELF symbol & drop-in compat checks on ubuntu-24.04;

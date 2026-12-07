@@ -974,18 +974,22 @@ namespace detail {
 template <typename Fn, typename T>
 inline slc_err_t dispatch_streaming_sink(Fn&& fn, uint64_t ordinal, T* ptr) noexcept {
     using F = std::remove_reference_t<Fn>;
-    if constexpr (is_nothrow_invocable_exact_v<CommitPullResult, F&, uint64_t, T&>) {
+    if constexpr (is_nothrow_streaming_invocable_exact_impl<CommitPullResult, F&, T&>::value) {
         return fn(uint64_t{ordinal}, *ptr).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint64_t, T&>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<Status, F&, T&>::value) {
         return fn(uint64_t{ordinal}, *ptr).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, F&, uint64_t, T&>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<slc_err_t, F&, T&>::value) {
         return fn(uint64_t{ordinal}, *ptr);
-    } else if constexpr (is_nothrow_invocable_exact_v<CommitPullResult, F&, uint64_t, T*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<CommitPullResult, F&, T*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr)).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint64_t, T*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<Status, F&, T*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr)).raw_code();
-    } else {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<slc_err_t, F&, T*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr));
+    } else {
+        static_assert(!std::is_same_v<F, F>,
+                      "dispatch_streaming_sink requires an exact 64-bit streaming sink");
+        return SLC_ERR_INVALID_ARG;
     }
 }
 
@@ -993,18 +997,22 @@ template <typename Fn, typename T, typename Ctx>
 inline slc_err_t dispatch_streaming_sink_ctx(
     Fn&& fn, uint64_t ordinal, T* ptr, Ctx* ctx) noexcept {
     using F = std::remove_reference_t<Fn>;
-    if constexpr (is_nothrow_invocable_exact_v<CommitPullResult, F&, uint64_t, T&, Ctx*>) {
+    if constexpr (is_nothrow_streaming_invocable_exact_impl<CommitPullResult, F&, T&, Ctx*>::value) {
         return fn(uint64_t{ordinal}, *ptr, static_cast<Ctx*>(ctx)).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint64_t, T&, Ctx*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<Status, F&, T&, Ctx*>::value) {
         return fn(uint64_t{ordinal}, *ptr, static_cast<Ctx*>(ctx)).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, F&, uint64_t, T&, Ctx*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<slc_err_t, F&, T&, Ctx*>::value) {
         return fn(uint64_t{ordinal}, *ptr, static_cast<Ctx*>(ctx));
-    } else if constexpr (is_nothrow_invocable_exact_v<CommitPullResult, F&, uint64_t, T*, Ctx*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<CommitPullResult, F&, T*, Ctx*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr), static_cast<Ctx*>(ctx)).raw_code();
-    } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint64_t, T*, Ctx*>) {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<Status, F&, T*, Ctx*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr), static_cast<Ctx*>(ctx)).raw_code();
-    } else {
+    } else if constexpr (is_nothrow_streaming_invocable_exact_impl<slc_err_t, F&, T*, Ctx*>::value) {
         return fn(uint64_t{ordinal}, static_cast<T*>(ptr), static_cast<Ctx*>(ctx));
+    } else {
+        static_assert(!std::is_same_v<F, F>,
+                      "dispatch_streaming_sink_ctx requires an exact 64-bit streaming ctx sink");
+        return SLC_ERR_INVALID_ARG;
     }
 }
 

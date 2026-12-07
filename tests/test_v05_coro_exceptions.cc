@@ -258,6 +258,32 @@ static ThrowingTask<int> cq_parent_catches(Engine& eng, CoroCqDispatcher& disp) 
     co_return 888;
 }
 
+struct ThrowingBoolFlag {
+    operator bool() const { throw std::runtime_error("await_ready_bool_boom"); }
+};
+
+struct ThrowingBoolImmovableAwaiter {
+    ThrowingBoolImmovableAwaiter() noexcept = default;
+    ThrowingBoolImmovableAwaiter(const ThrowingBoolImmovableAwaiter&) = delete;
+    ThrowingBoolImmovableAwaiter(ThrowingBoolImmovableAwaiter&&) = delete;
+    void operator&() const = delete;
+    ThrowingBoolFlag await_ready() const noexcept { return ThrowingBoolFlag{}; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return 42; }
+};
+
+coro::ThrowingTask<int> test_v051_b3_throwing_bool_coro() {
+    try {
+        int v = co_await ThrowingBoolImmovableAwaiter{};
+        co_return v;
+    } catch (const std::runtime_error& ex) {
+        if (std::strcmp(ex.what(), "await_ready_bool_boom") == 0) {
+            co_return 999;
+        }
+        throw;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -374,6 +400,12 @@ int main() {
     {
         coro::sync_wait(eng, reentrant_cq_throwing(eng, disp), disp);
         CHECK(coro::sync_wait(eng, cq_parent_catches(eng, disp), disp) == 888);
+    }
+
+    // 7. v0.5.1 R1 B3: ImmovableAwaiterProxy::await_ready() decltype(auto) must NOT terminate
+    //    when awaiting a noexcept await_ready() returning a type with throwing operator bool().
+    {
+        CHECK(coro::sync_wait(test_v051_b3_throwing_bool_coro()) == 999);
     }
 
     or_throw(disp.shutdown());

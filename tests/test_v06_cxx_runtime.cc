@@ -143,14 +143,20 @@ private:
 // plus subscribable/unsubscribable host writable notification sharing won_ + 2-ticket pending_.
 class HostWritableAwaiter {
 public:
+    using AfterExtRegHook = void (*)(void*) noexcept;
+
     HostWritableAwaiter(Engine* eng,
                         HostWritableChannel* writable_ch,
                         CancelToken ext_cancel,
-                        CancelToken done_token) noexcept
+                        CancelToken done_token,
+                        AfterExtRegHook after_ext_reg_hook = nullptr,
+                        void* after_ext_reg_ctx = nullptr) noexcept
         : eng_(eng),
           writable_ch_(writable_ch),
           ext_cancel_(ext_cancel),
-          done_token_(done_token) {}
+          done_token_(done_token),
+          after_ext_reg_hook_(after_ext_reg_hook),
+          after_ext_reg_ctx_(after_ext_reg_ctx) {}
 
     HostWritableAwaiter(const HostWritableAwaiter&) = delete;
     HostWritableAwaiter& operator=(const HostWritableAwaiter&) = delete;
@@ -184,6 +190,8 @@ public:
             if (!ext_reg_.try_register(ext_cancel_, &HostWritableAwaiter::on_ext_cancel, this)) {
                 on_winner(ext_cancel_.reason());
                 early_won = true;
+            } else if (after_ext_reg_hook_ != nullptr) {
+                after_ext_reg_hook_(after_ext_reg_ctx_);
             }
         }
         if (!early_won && done_token_.valid()) {
@@ -264,6 +272,8 @@ private:
     HostWritableChannel*    writable_ch_ = nullptr;
     CancelToken             ext_cancel_{};
     CancelToken             done_token_{};
+    AfterExtRegHook         after_ext_reg_hook_ = nullptr;
+    void*                   after_ext_reg_ctx_ = nullptr;
     CancelCallbackNode      ext_reg_{};
     CancelCallbackNode      done_reg_{};
     TaskNode                resume_node_{};
@@ -1046,7 +1056,7 @@ void test_shared_cq_user_node_colliding_with_ready_ctx(Engine& eng) {
     ccfg.total_items = 0u;
     ccfg.max_reorder_window = 8u;
     ccfg.drain_mode = CommitterDrainMode::manual_pull;
-    V06_RT_CHECK(wait_state.bind_config(ccfg, disp).has_value());
+    V06_RT_CHECK(wait_state.bind_config(ccfg, disp, 0x5555u).has_value());
     void* const ready_ctx_addr = ccfg.ready_user_ctx;
     V06_RT_CHECK(ready_ctx_addr != nullptr);
 
@@ -1092,7 +1102,8 @@ void test_shared_cq_user_node_colliding_with_ready_ctx(Engine& eng) {
     mc.resume();
     V06_RT_CHECK(!mc.done());
 
-    // Post a host USER_NODE with user_ctx == ready_ctx_addr (colliding address, wrong kind).
+    // Post a host USER_NODE with user_ctx == ready_ctx_addr AND user_tag == 0x5555u
+    // (same ctx, same tag, wrong event kind) to independently verify kind discrimination.
     CqNode host_node{};
     V06_RT_CHECK(slc_cq_post(
                      cq.native_handle(), host_node.raw(), ready_ctx_addr, 0x5555u, SLC_OK) == SLC_OK);
@@ -1299,6 +1310,41 @@ void test_host_writable_dual_cancel_reason_race(Engine& eng) {
         }
         racer.join();
         V06_RT_CHECK(!st && (st.error() == Error::timeout || st.error() == Error::cancelled));
+    }
+
+    // F2 (R3-MAJOR): Deterministic interleaving via after_ext_reg_hook_:
+    // After ext_reg_ registers cleanly, ext_src wins with Error::timeout and done_src is
+    // pre-cancelled with Error::cancelled so done_reg_.try_register() takes its failure branch.
+    // The earlier winner (Error::timeout) MUST be preserved and the coroutine MUST resume once.
+    {
+        HostWritableChannel ch{};
+        ch.set_writable(false);
+        CancelSource ext_src{};
+        CancelSource done_src{};
+        struct HookCtx {
+            CancelSource* ext_src = nullptr;
+            CancelSource* done_src = nullptr;
+            uint32_t hook_calls = 0u;
+        } hctx{&ext_src, &done_src, 0u};
+
+        auto hook = [](void* raw) noexcept {
+            auto* c = static_cast<HookCtx*>(raw);
+            c->hook_calls += 1u;
+            (void)c->ext_src->request_cancel(Error::timeout);
+            (void)c->done_src->request_cancel(Error::cancelled);
+        };
+
+        std::atomic<uint32_t> resume_count{0u};
+        auto det_coro = [&]() -> StatusTask {
+            Status st = co_await HostWritableAwaiter(
+                &eng, &ch, ext_src.token(), done_src.token(), hook, &hctx);
+            resume_count.fetch_add(1u, std::memory_order_acq_rel);
+            co_return st;
+        };
+        Status det_st = coro::sync_wait_checked(eng, det_coro());
+        V06_RT_CHECK(hctx.hook_calls == 1u);
+        V06_RT_CHECK(resume_count.load(std::memory_order_acquire) == 1u);
+        V06_RT_CHECK(!det_st && det_st.error() == Error::timeout);
     }
 }
 

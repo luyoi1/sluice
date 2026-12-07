@@ -37,6 +37,93 @@ set(SLUICE_CORE_SOURCES
 )
 
 set(_sluice_c99_use_cxx_linker OFF)
+
+# Shared helper (P3-M2 + P3-m1): Inspect raw flags/options and per-config
+# CMAKE_<LANG>_FLAGS_<CFG> without stripping $<$<CONFIG:...>:...> conditions into
+# unconditional flags, and iterate actual CMAKE_CONFIGURATION_TYPES when Multi-Config.
+function(_sluice_inspect_sanitizer_configs raw_flags prefixes san_re out_uncond out_cfgs)
+    set(_uncond_scan "${raw_flags}")
+    set(_cfg_genex_pairs "")
+    set(_genex_cfg_re "\\$<\\$<CONFIG:([^<>]*)>:([^<>]*)>")
+    while(_uncond_scan MATCHES "${_genex_cfg_re}")
+        set(_matched_full "${CMAKE_MATCH_0}")
+        set(_matched_cfgs "${CMAKE_MATCH_1}")
+        set(_matched_body "${CMAKE_MATCH_2}")
+        if(_matched_body MATCHES "${san_re}")
+            string(REPLACE "," ";" _split_cfgs "${_matched_cfgs}")
+            foreach(_gc IN LISTS _split_cfgs)
+                string(STRIP "${_gc}" _gc_trimmed)
+                if(_gc_trimmed)
+                    string(TOUPPER "${_gc_trimmed}" _gc_upper)
+                    list(APPEND _cfg_genex_pairs "${_gc_trimmed}|${_gc_upper}")
+                endif()
+            endforeach()
+        endif()
+        string(REPLACE "${_matched_full}" " " _uncond_scan "${_uncond_scan}")
+    endwhile()
+
+    set(_genex_and_re "\\$<\\$<AND:(\\$<[^<>]*>|[^<>])*\\$<CONFIG:([^<>]*)>(\\$<[^<>]*>|[^<>])*>:([^<>]*)>")
+    while(_uncond_scan MATCHES "${_genex_and_re}")
+        set(_matched_full "${CMAKE_MATCH_0}")
+        set(_matched_cfgs "${CMAKE_MATCH_2}")
+        set(_matched_body "${CMAKE_MATCH_4}")
+        if(_matched_body MATCHES "${san_re}")
+            string(REPLACE "," ";" _split_cfgs "${_matched_cfgs}")
+            foreach(_gc IN LISTS _split_cfgs)
+                string(STRIP "${_gc}" _gc_trimmed)
+                if(_gc_trimmed)
+                    string(TOUPPER "${_gc_trimmed}" _gc_upper)
+                    list(APPEND _cfg_genex_pairs "${_gc_trimmed}|${_gc_upper}")
+                endif()
+            endforeach()
+        endif()
+        string(REPLACE "${_matched_full}" " " _uncond_scan "${_uncond_scan}")
+    endwhile()
+
+    if(_uncond_scan MATCHES "${san_re}")
+        set(${out_uncond} TRUE PARENT_SCOPE)
+        set(${out_cfgs} "" PARENT_SCOPE)
+        return()
+    endif()
+
+    set(_active_cfgs "")
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(_active_cfgs "${CMAKE_CONFIGURATION_TYPES}")
+    elseif(CMAKE_BUILD_TYPE)
+        set(_active_cfgs "${CMAKE_BUILD_TYPE}")
+    endif()
+
+    set(_matched_list "")
+    foreach(_cfg IN LISTS _active_cfgs)
+        string(TOUPPER "${_cfg}" _cfg_upper)
+        set(_cfg_flags "")
+        foreach(_pfx IN LISTS prefixes)
+            if(DEFINED ${_pfx}_${_cfg_upper})
+                string(APPEND _cfg_flags " ${${_pfx}_${_cfg_upper}}")
+            endif()
+        endforeach()
+        set(_cfg_hit FALSE)
+        if(_cfg_flags MATCHES "${san_re}")
+            set(_cfg_hit TRUE)
+        endif()
+        if(NOT _cfg_hit)
+            foreach(_pair IN LISTS _cfg_genex_pairs)
+                string(REPLACE "|" ";" _parts "${_pair}")
+                list(GET _parts 1 _pair_upper)
+                if(_pair_upper STREQUAL "${_cfg_upper}")
+                    set(_cfg_hit TRUE)
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(_cfg_hit)
+            list(APPEND _matched_list "${_cfg}")
+        endif()
+    endforeach()
+
+    set(${out_uncond} FALSE PARENT_SCOPE)
+    set(${out_cfgs} "${_matched_list}" PARENT_SCOPE)
+endfunction()
 if(SLUICE_BUILD_SHARED)
     add_library(sluice SHARED ${SLUICE_CORE_SOURCES})
     target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1 SLUICE_BUILDING_DLL=1)
@@ -51,22 +138,54 @@ if(SLUICE_BUILD_SHARED)
         )
         # Sanitizer runtimes (e.g. Clang ASan/UBSan/TSan static runtimes) are linked into
         # the final executable rather than shared libraries unless -shared-libasan is used,
-        # so skip -Wl,--no-undefined when any -fsanitize= instrumentation is active.
-        set(_sluice_san_flags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
-        if(CMAKE_BUILD_TYPE)
-            string(TOUPPER "${CMAKE_BUILD_TYPE}" _sluice_bt_upper)
-            string(APPEND _sluice_san_flags
-                " ${CMAKE_C_FLAGS_${_sluice_bt_upper}} ${CMAKE_CXX_FLAGS_${_sluice_bt_upper}} ${CMAKE_SHARED_LINKER_FLAGS_${_sluice_bt_upper}}")
+        # so skip -Wl,--no-undefined for configurations where -fsanitize= is active.
+        get_directory_property(_sluice_dir_comp_opts COMPILE_OPTIONS)
+        get_directory_property(_sluice_dir_link_opts LINK_OPTIONS)
+        get_target_property(_sluice_tgt_comp_opts sluice COMPILE_OPTIONS)
+        get_target_property(_sluice_tgt_link_opts sluice LINK_OPTIONS)
+        if(NOT _sluice_tgt_comp_opts)
+            set(_sluice_tgt_comp_opts "")
         endif()
-        if(NOT _sluice_san_flags MATCHES "(^|[ \t;])-fsanitize=")
-            target_link_options(sluice PRIVATE "-Wl,--no-undefined")
-        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
-               _sluice_san_flags MATCHES "(^|[ \t;])-fsanitize=[^ \t;]*(undefined|function)")
-            # libsluice.so is C++, so Clang UBSan emits C++ handler calls (e.g.
-            # __ubsan_handle_function_type_mismatch_v1_abort) defined in
-            # libclang_rt.{asan,ubsan_standalone}_cxx.a, which only clang++ links.
-            # Pure-C99 targets still compile strictly as -std=c99 -Werror.
-            set(_sluice_c99_use_cxx_linker ON)
+        if(NOT _sluice_tgt_link_opts)
+            set(_sluice_tgt_link_opts "")
+        endif()
+        set(_sluice_raw_san_flags
+            "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS} ${_sluice_dir_comp_opts} ${_sluice_dir_link_opts} ${_sluice_tgt_comp_opts} ${_sluice_tgt_link_opts}")
+        set(_sluice_san_prefixes "CMAKE_C_FLAGS;CMAKE_CXX_FLAGS;CMAKE_SHARED_LINKER_FLAGS")
+
+        _sluice_inspect_sanitizer_configs(
+            "${_sluice_raw_san_flags}"
+            "${_sluice_san_prefixes}"
+            "(^|[ \t;:])-fsanitize="
+            _sluice_any_san_uncond
+            _sluice_any_san_cfgs)
+
+        if(NOT _sluice_any_san_uncond)
+            if(NOT _sluice_any_san_cfgs)
+                target_link_options(sluice PRIVATE "-Wl,--no-undefined")
+            elseif(CMAKE_CONFIGURATION_TYPES)
+                foreach(_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+                    if(NOT _cfg IN_LIST _sluice_any_san_cfgs)
+                        target_link_options(sluice PRIVATE $<$<CONFIG:${_cfg}>:-Wl,--no-undefined>)
+                    endif()
+                endforeach()
+            endif()
+        endif()
+
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            _sluice_inspect_sanitizer_configs(
+                "${_sluice_raw_san_flags}"
+                "${_sluice_san_prefixes}"
+                "(^|[ \t;:])-fsanitize=[^ \t;>]*(undefined|function)"
+                _sluice_ubsan_uncond
+                _sluice_ubsan_cfgs)
+            if(_sluice_ubsan_uncond OR _sluice_ubsan_cfgs)
+                # libsluice.so is C++, so Clang UBSan emits C++ handler calls (e.g.
+                # __ubsan_handle_function_type_mismatch_v1_abort) defined in
+                # libclang_rt.{asan,ubsan_standalone}_cxx.a, which only clang++ links.
+                # Pure-C99 targets still compile strictly as -std=c99 -Werror.
+                set(_sluice_c99_use_cxx_linker ON)
+            endif()
         endif()
         set_target_properties(sluice PROPERTIES
             LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice.lds"
@@ -137,7 +256,55 @@ endif()
 add_library(Sluice::sluice ALIAS sluice)
 
 include(CMakePackageConfigHelpers)
+include(CheckCXXCompilerFlag)
 include(GNUInstallDirs)
+
+# Clang 14/15 Linux x86_64 UBSan (-fsanitize=function) fails to lower C++20 coroutine frames
+# with "error: Cannot represent a difference across sections". Apply -fno-sanitize=function
+# to C++20 coroutine targets when UBSan/function sanitizer is active on Clang.
+# P3-05: Covers global CMAKE_CXX_FLAGS, single-config CMAKE_BUILD_TYPE, Multi-Config per-config
+# flags via generator expressions, directory/target COMPILE_OPTIONS, and explicit cache override.
+option(SLUICE_CORO_WORKAROUND_CLANG_UBSAN
+    "Force -fno-sanitize=function on Clang C++20 coroutine targets (Clang 14/15 UBSan workaround)"
+    OFF)
+
+function(sluice_apply_coro_ubsan_workaround target_name)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(_ubsan_re "(^|[ \t;:])-fsanitize=[^ \t;>]*(undefined|function)")
+        get_directory_property(_dir_opts COMPILE_OPTIONS)
+        get_target_property(_tgt_opts ${target_name} COMPILE_OPTIONS)
+        if(NOT _tgt_opts)
+            set(_tgt_opts "")
+        endif()
+        set(_raw_flags "${CMAKE_CXX_FLAGS} ${_dir_opts} ${_tgt_opts}")
+
+        if(SLUICE_CORO_WORKAROUND_CLANG_UBSAN)
+            set(_need_uncond TRUE)
+            set(_per_cfg_list "")
+        else()
+            _sluice_inspect_sanitizer_configs(
+                "${_raw_flags}"
+                "CMAKE_CXX_FLAGS"
+                "${_ubsan_re}"
+                _need_uncond
+                _per_cfg_list)
+        endif()
+
+        if(_need_uncond OR _per_cfg_list)
+            check_cxx_compiler_flag("-fno-sanitize=function" SLUICE_HAS_NO_SANITIZE_FUNCTION)
+            if(SLUICE_HAS_NO_SANITIZE_FUNCTION)
+                if(_need_uncond)
+                    target_compile_options(${target_name} PRIVATE -fno-sanitize=function)
+                else()
+                    foreach(_cfg IN LISTS _per_cfg_list)
+                        target_compile_options(${target_name} PRIVATE
+                            $<$<CONFIG:${_cfg}>:-fno-sanitize=function>)
+                    endforeach()
+                endif()
+            endif()
+        endif()
+    endif()
+endfunction()
 
 target_include_directories(sluice
     PUBLIC
@@ -225,6 +392,12 @@ set_target_properties(sluice_cxx PROPERTIES EXPORT_NAME cxx)
 target_link_libraries(sluice_cxx INTERFACE sluice)
 target_compile_features(sluice_cxx INTERFACE cxx_std_17)
 
+add_library(sluice_cxx_coro INTERFACE)
+add_library(Sluice::cxx_coro ALIAS sluice_cxx_coro)
+set_target_properties(sluice_cxx_coro PROPERTIES EXPORT_NAME cxx_coro)
+target_link_libraries(sluice_cxx_coro INTERFACE sluice_cxx)
+target_compile_features(sluice_cxx_coro INTERFACE cxx_std_20)
+
 if(SLUICE_ENABLE_ASIO OR SLUICE_BUILD_ASIO_TESTS)
     find_package(asio CONFIG REQUIRED)
     add_library(sluice_asio INTERFACE)
@@ -244,7 +417,7 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-install(TARGETS sluice sluice_c sluice_cxx
+install(TARGETS sluice sluice_c sluice_cxx sluice_cxx_coro
     EXPORT SluiceTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -648,8 +821,9 @@ if(SLUICE_BUILD_TESTS)
         tests/test_cxx_standalone_cq.cc
         tests/test_cxx_standalone_committer.cc
         tests/test_cxx_standalone_group.cc
+        tests/test_cxx_standalone_coro.cc
     )
-    target_link_libraries(sluice_cxx_standalone_cxx20_objs PRIVATE Sluice::cxx)
+    target_link_libraries(sluice_cxx_standalone_cxx20_objs PRIVATE Sluice::cxx_coro)
     set_target_properties(sluice_cxx_standalone_cxx20_objs PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -657,6 +831,7 @@ if(SLUICE_BUILD_TESTS)
     )
     target_compile_options(sluice_cxx_standalone_cxx20_objs PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
     target_compile_definitions(sluice_cxx_standalone_cxx20_objs PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(sluice_cxx_standalone_cxx20_objs)
 
     add_executable(test_cxx_header_standalone_cxx20
         tests/test_cxx_header_standalone.cc
@@ -670,6 +845,7 @@ if(SLUICE_BUILD_TESTS)
     )
     target_compile_options(test_cxx_header_standalone_cxx20 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
     target_compile_definitions(test_cxx_header_standalone_cxx20 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_cxx_header_standalone_cxx20)
     add_test(NAME test_cxx_header_standalone_cxx20 COMMAND test_cxx_header_standalone_cxx20)
 
     add_executable(test_cxx_noexcept_nortti_cxx17 tests/test_cxx_noexcept_nortti.cc)
@@ -810,6 +986,340 @@ if(SLUICE_BUILD_TESTS)
                 "-DTARGET_NAME=sluice_cxx_exceptions_noexcept_neg"
                 "-DCONFIG=$<CONFIG>"
                 "-DEXPECTED_SUBSTR=requires C++ exceptions to be enabled"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    # v0.5.0 Wave A (Issue #23): Native C++20 Coroutines tests & negative compile guards
+    add_executable(test_v05_coro_noexcept tests/test_v05_coro_noexcept.cc)
+    target_link_libraries(test_v05_coro_noexcept PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v05_coro_noexcept PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v05_coro_noexcept PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v05_coro_noexcept PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_v05_coro_noexcept)
+    add_test(NAME test_v05_coro_noexcept COMMAND test_v05_coro_noexcept)
+    set_tests_properties(test_v05_coro_noexcept PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v05_coro_runtime
+        tests/test_v05_coro_runtime.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    if(UNIX)
+        # Integ-F4: Separate test-only DSO (zero SLUICE_1.x ABI impact) that issues aligned
+        # allocations from inside a shared library for cross-DSO interposition verification.
+        add_library(sluice_test_aligned_dso_probe SHARED tests/test_v05_coro_runtime.cc)
+        set_target_properties(sluice_test_aligned_dso_probe PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_definitions(sluice_test_aligned_dso_probe PRIVATE
+            SLUICE_TEST_ALIGNED_DSO_PROBE=1
+        )
+        target_link_libraries(test_v05_coro_runtime PRIVATE
+            Sluice::cxx_coro sluice_test_aligned_dso_probe Threads::Threads ${CMAKE_DL_LIBS}
+        )
+        target_compile_definitions(test_v05_coro_runtime PRIVATE
+            SLUICE_TEST_HAS_ALIGNED_DSO_PROBE=1
+        )
+    else()
+        target_link_libraries(test_v05_coro_runtime PRIVATE Sluice::cxx_coro Threads::Threads ${CMAKE_DL_LIBS})
+        target_compile_definitions(test_v05_coro_runtime PRIVATE
+            SLUICE_TEST_HAS_ALIGNED_DSO_PROBE=0
+        )
+    endif()
+    set_target_properties(test_v05_coro_runtime PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v05_coro_runtime PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v05_coro_runtime PRIVATE
+        SLUICE_TEST_SHARED_BUILD=$<IF:$<BOOL:${SLUICE_BUILD_SHARED}>,1,0>
+        SLUICE_CXX_IS_RELEASE_CONFIG=$<IF:$<CONFIG:Release>,1,0>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v05_coro_runtime)
+    add_test(NAME test_v05_coro_runtime COMMAND test_v05_coro_runtime)
+    set_tests_properties(test_v05_coro_runtime PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v05_coro_exceptions tests/test_v05_coro_exceptions.cc)
+    target_link_libraries(test_v05_coro_exceptions PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v05_coro_exceptions PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v05_coro_exceptions PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v05_coro_exceptions)
+    add_test(NAME test_v05_coro_exceptions COMMAND test_v05_coro_exceptions)
+    set_tests_properties(test_v05_coro_exceptions PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v05_coro_chaos tests/test_v05_coro_chaos.cc)
+    target_link_libraries(test_v05_coro_chaos PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v05_coro_chaos PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v05_coro_chaos PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v05_coro_chaos)
+    add_test(NAME test_v05_coro_chaos COMMAND test_v05_coro_chaos)
+    set_tests_properties(test_v05_coro_chaos PROPERTIES TIMEOUT 120)
+
+    # Negative compile guards for coro.hpp / coro_exceptions.hpp
+    add_library(sluice_cxx_coro_cxx17_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_cxx17_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_cxx17_neg PRIVATE Sluice::cxx)
+    set_target_properties(sluice_cxx_coro_cxx17_neg PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_cxx17_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_cxx17_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_cxx17_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=requires C++20 coroutines"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_exceptions_noexcept_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_exceptions_noexcept_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_exceptions_noexcept_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_exceptions_noexcept_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_exceptions_noexcept_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_exceptions_noexcept_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_exceptions_noexcept_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=requires C++ exceptions to be enabled"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_align128_pool_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_align128_pool_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_align128_pool_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_align128_pool_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_align128_pool_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_coro_align128_pool_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_cxx_coro_align128_pool_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_align128_pool_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=exceeds kMaxFrameAlignment"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_align128_heap_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_align128_heap_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_align128_heap_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_align128_heap_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_align128_heap_neg PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_align128_heap_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_align128_heap_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=exceeds kMaxFrameAlignment"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_align128_throwing_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_align128_throwing_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_align128_throwing_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_align128_throwing_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_align128_throwing_neg PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_align128_throwing_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_align128_throwing_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=exceeds kMaxFrameAlignment"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_b05_force_enable_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_b05_force_enable_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_b05_force_enable_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_b05_force_enable_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_b05_force_enable_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_coro_b05_force_enable_neg PRIVATE SLUICE_CXX_HAS_LOCKFREE_WAKE_NOTIFY=1)
+    add_test(
+        NAME test_cxx_coro_b05_force_enable_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_b05_force_enable_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=Do not predefine SLUICE_CXX_HAS_LOCKFREE_WAKE_NOTIFY"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_throw_in_task_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_throw_in_task_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_throw_in_task_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_throw_in_task_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_throw_in_task_neg PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_throw_in_task_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_throw_in_task_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=await_ready"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_forbid_heap_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_forbid_heap_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_forbid_heap_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_forbid_heap_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_forbid_heap_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_coro_forbid_heap_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_cxx_coro_forbid_heap_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_forbid_heap_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=Default heap allocation"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    # P3-02: ThrowingTask forbid-heap negative & positive control (exceptions enabled + FORBID_HEAP_ALLOC=1)
+    add_library(sluice_cxx_coro_forbid_heap_throwing_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_forbid_heap_throwing_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_forbid_heap_throwing_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_forbid_heap_throwing_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_forbid_heap_throwing_neg PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_cxx_coro_forbid_heap_throwing_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_cxx_coro_forbid_heap_throwing_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_forbid_heap_throwing_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=Default heap allocation for sluice::cxx::coro::ThrowingTask"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_executable(test_cxx_coro_forbid_heap_throwing_pos
+        tests/test_cxx_coro_forbid_heap_throwing_pos.cc
+    )
+    target_link_libraries(test_cxx_coro_forbid_heap_throwing_pos PRIVATE Sluice::cxx_coro)
+    set_target_properties(test_cxx_coro_forbid_heap_throwing_pos PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_cxx_coro_forbid_heap_throwing_pos PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    target_compile_definitions(test_cxx_coro_forbid_heap_throwing_pos PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_cxx_coro_forbid_heap_throwing_pos)
+    add_test(NAME test_cxx_coro_forbid_heap_throwing_pos COMMAND test_cxx_coro_forbid_heap_throwing_pos)
+
+    # P1-B2: Reject by-value Arena and Arena&& in std::coroutine_traits (even when heap is enabled)
+    add_library(sluice_cxx_coro_arena_by_value_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_arena_by_value_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_arena_by_value_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_arena_by_value_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_arena_by_value_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_arena_by_value_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_arena_by_value_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=non-const lvalue reference"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+
+    add_library(sluice_cxx_coro_arena_rvalue_neg OBJECT EXCLUDE_FROM_ALL
+        tests/test_cxx_coro_arena_rvalue_neg.cc
+    )
+    target_link_libraries(sluice_cxx_coro_arena_rvalue_neg PRIVATE Sluice::cxx_coro)
+    set_target_properties(sluice_cxx_coro_arena_rvalue_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_cxx_coro_arena_rvalue_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_cxx_coro_arena_rvalue_guard
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_cxx_coro_arena_rvalue_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=non-const lvalue reference"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
     )
 
@@ -984,6 +1494,21 @@ if(SLUICE_BUILD_EXAMPLES)
     )
     target_compile_definitions(example_cxx_host_token_lane_pool PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
     add_test(NAME example_cxx_host_token_lane_pool COMMAND example_cxx_host_token_lane_pool)
+
+    add_executable(example_cxx20_coro_pipeline examples/cxx20_coro_pipeline.cc)
+    target_link_libraries(example_cxx20_coro_pipeline PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(example_cxx20_coro_pipeline PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx20_coro_pipeline PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(example_cxx20_coro_pipeline PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(example_cxx20_coro_pipeline)
+    add_test(NAME example_cxx20_coro_pipeline COMMAND example_cxx20_coro_pipeline)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         if(NOT TARGET asio::asio)

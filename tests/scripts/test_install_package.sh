@@ -111,6 +111,10 @@ run_pkg_config_check() {
   "$cxx_bin" -std=c++17 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti \
     -DSLUICE_CXX_FORBID_HEAP_ALLOC=1 \
     $pc_cflags "$CONSUMER_DIR/consumer_cxx_v2.cc" $pc_libs -o "$pc_out/pc_cxx17"
+  # 3. First-class C++20 coroutine (-fno-exceptions -fno-rtti) consumer via pkg-config
+  "$cxx_bin" -std=c++20 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti \
+    -DSLUICE_CXX_FORBID_HEAP_ALLOC=1 \
+    $pc_cflags "$CONSUMER_DIR/consumer_cxx20_coro.cc" $pc_libs -o "$pc_out/pc_cxx20_coro"
 
   if [[ "$shared_flag" == "ON" ]]; then
     LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
@@ -119,6 +123,9 @@ run_pkg_config_check() {
     LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
       "$pc_out/pc_cxx17"
+    LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+      "$pc_out/pc_cxx20_coro"
 
     if [[ "$(uname -s)" == "Darwin" ]]; then
       "$cc_bin" -std=c99 -Wall -Wextra -Wpedantic -Werror \
@@ -129,6 +136,7 @@ run_pkg_config_check() {
   else
     "$pc_out/pc_c99"
     "$pc_out/pc_cxx17"
+    "$pc_out/pc_cxx20_coro"
 
     # Static mode must also pass with --static and must not depend on a shared libsluice
     local pc_static_libs
@@ -185,7 +193,7 @@ verify_consumers_against_prefix() {
   cmake --build "$c_only_bld" -j"$JOBS"
 
   local lib_path="$prefix_dir/lib:$prefix_dir/lib64"
-  for bin_name in consumer_c99 consumer_cxx17 consumer_target_c consumer_target_cxx17 consumer_target_cxx20 consumer_target_cxx_exceptions; do
+  for bin_name in consumer_c99 consumer_cxx17 consumer_target_c consumer_target_cxx17 consumer_target_cxx20 consumer_target_cxx_exceptions consumer_cxx20_coro consumer_cxx20_coro_exceptions; do
     LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
       "$cons_bld/$bin_name"
@@ -198,6 +206,8 @@ verify_consumers_against_prefix() {
   if [[ "$shared_flag" == "ON" ]] && [[ "$(uname -s)" == "Darwin" ]]; then
     env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_target_cxx17"
     env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_target_cxx_exceptions"
+    env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_cxx20_coro"
+    env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$cons_bld/consumer_cxx20_coro_exceptions"
     env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH "$c_only_bld/consumer_c_only"
   fi
 

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-07
+
+### Added
+- **Zero-overhead native C++20 coroutines (`<sluice/cxx/coro.hpp>` & `<sluice/cxx/coro_exceptions.hpp>`; PR #25 / Issue #23)**:
+  - **Two-tier header split (0 new C99 ABI symbols; `SLUICE_1.4` 71 exports unchanged)**:
+    - Core exception-free/RTTI-free `<sluice/cxx/coro.hpp>` (`Sluice::cxx_coro`): `Task<T>` / `ExpectedTask<T>`, inline `slc_op_storage_t` zero-allocation awaiters, `CoroFrameArena`, `CoroCqDispatcher`, structured `CoroScope` concurrency (with lock-free `<atomic>` `spawn`/`join` coordination and zero `<mutex>`), `SLUICE_CXX_HAS_LOCKFREE_WAKE_NOTIFY` platform split macro, and GCC 12.2 coroutine temporary-lifetime guardrails (0 `co_return co_await`, 0 nested `co_await`).
+    - Independent opt-in `<sluice/cxx/coro_exceptions.hpp>`: `ThrowingTask<T>` and throwing convenience layer strictly isolated from `-fno-exceptions` core builds.
+  - **Verification, packaging & example**: 12 compile-fail negative controls, `test_v05_coro_{runtime,noexcept,exceptions,chaos}`, cross-DSO zero-allocation interposition (`delta_malloc=0 / delta_free=0` + dual negative controls), `examples/cxx20_coro_pipeline.cc`, Clang UBSan `-fno-sanitize=function` coroutine target workaround, and `check_cxx_includes.py` expanded to **16/16** headers (14 core + 2 opt-in exception).
+- **Standalone Asio adapter upgrade to `SLUICE_1.3`/`1.4` (`<sluice/asio.hpp>`; PR #26 / Issue #24)**:
+  - **Zero `SLUICE_1.0` symbol creep**: Legacy `SLUICE_1.0` Asio paths remain strictly bound to `@SLUICE_1.0` symbols with zero unintended `1.1`–`1.4` symbol pulls, verified by `tests/scripts/check_asio_1_0_symbols.py` across Mach-O and MinGW-w64 COFF (4 positive TUs × 4 configs + 7 negative controls) and `tests/scripts/test_abi_1_0_compat.sh --self-test-elf-verifier` (71-symbol ELF bucket verifier).
+  - **Token Mode & `basic_cq_asio_bridge` (`SLUICE_1.4`)**: External `io_context`/`strand` single-consumer CQ bridge using pure atomic wake flags, unified atomic `phase_word_` linearization (`kDestroying` / `kExposedBit`), zero hidden background threads, zero `asio::system_executor`, end-to-end zero-allocation hot path (`dm_full==0 && df_full==0`), and documented operational boundaries in `KNOWN_LIMITATIONS.md` (§7–§9).
+  - **CMake & packaging hardening**: 4-step Asio discovery/validation in `CMakeLists.txt` and `cmake/SluiceConfig.cmake.in` with transitive ordinary-vs-`SYSTEM` include ordering, bracket-depth-aware multi-config generator-expression sanitizer evaluation (`CONFIG`/`NOT`/`OR`), per-config C99 UBSan linker support, and dual-mode `tests/scripts/test_install_package.sh` with real `mv` install-tree relocation verification.
+
+### Fixed
+- **PR #26** (`81098e5`): Fixed GCC 12.2 coroutine temporary-lifetime `heap-use-after-free` in `include/sluice/asio.hpp` (`awaitable_*_coro` adapters via non-coroutine IIFE), fixed `trylock` lost-wakeup and inner-loop deadline checks in `examples/c99_host_backpressure_cq.c` and `examples/cxx_host_token_lane_pool.cc`, and expanded `.github/workflows/ci.yml` with Asio ASan/UBSan/TSan and chaos repeat checks.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

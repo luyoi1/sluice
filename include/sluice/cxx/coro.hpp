@@ -1118,6 +1118,42 @@ private:
     CompletionMode          mode_ = CompletionMode::none;
 };
 
+template <typename A, typename = void>
+struct HasMemberCoAwait : std::false_type {};
+
+template <typename A>
+struct HasMemberCoAwait<A, std::void_t<decltype(std::declval<A>().operator co_await())>>
+    : std::true_type {};
+
+template <typename A, typename = void>
+struct HasAdlCoAwait : std::false_type {};
+
+template <typename A>
+struct HasAdlCoAwait<A, std::void_t<decltype(operator co_await(std::declval<A>()))>>
+    : std::true_type {};
+
+template <typename A>
+inline constexpr bool kNeedsImmovableAwaiterProxy =
+    !std::is_move_constructible_v<std::remove_reference_t<A>> &&
+    !std::is_copy_constructible_v<std::remove_reference_t<A>> &&
+    !HasMemberCoAwait<A&&>::value &&
+    !HasAdlCoAwait<A&&>::value;
+
+template <typename Aw>
+struct ImmovableAwaiterProxy {
+    Aw* ptr;
+    [[nodiscard]] decltype(auto) await_ready() noexcept(noexcept(ptr->await_ready())) {
+        return ptr->await_ready();
+    }
+    template <typename H>
+    decltype(auto) await_suspend(H&& h) noexcept(noexcept(ptr->await_suspend(std::forward<H>(h)))) {
+        return ptr->await_suspend(std::forward<H>(h));
+    }
+    decltype(auto) await_resume() noexcept(noexcept(ptr->await_resume())) {
+        return ptr->await_resume();
+    }
+};
+
 template <typename R, typename ExpT, typename = void>
 struct IsUnwrapCompatible : std::false_type {};
 
@@ -1189,7 +1225,12 @@ struct TaskPromise : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 
 private:
@@ -1223,7 +1264,12 @@ struct TaskPromise<void> : TaskPromiseBase {
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
-        return std::forward<A>(a);
+        using D = std::remove_reference_t<A>;
+        if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
+            return ImmovableAwaiterProxy<D>{std::addressof(a)};
+        } else {
+            return std::forward<A>(a);
+        }
     }
 };
 

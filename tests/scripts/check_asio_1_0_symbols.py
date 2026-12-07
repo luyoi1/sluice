@@ -128,6 +128,9 @@ TU_1_0_BODY = r"""
 #include <asio/strand.hpp>
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/use_awaitable.hpp>
 #endif
 #include <memory>
@@ -207,6 +210,9 @@ TU_1_3_CB_BODY = r"""
 #include <asio/strand.hpp>
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/use_awaitable.hpp>
 #endif
 #include <memory>
@@ -261,6 +267,9 @@ TU_1_3_CQ_BODY = r"""
 #include <asio/io_context.hpp>
 #if defined(ASIO_HAS_CO_AWAIT)
 #  include <asio/co_spawn.hpp>
+#  if !defined(SLUICE_INTERNAL_ASIO_MOCK)
+#    include <asio/detached.hpp>
+#  endif
 #  include <asio/use_awaitable.hpp>
 #endif
 

@@ -26,6 +26,16 @@ struct GroupStats {
     uint64_t pending_ops = 0u;
     uint64_t submitted_tasks = 0u;
     uint64_t completed_tasks = 0u;
+    // SLUICE_1.5 tail extensions (valid when has_v15_details == true)
+    bool has_v15_details = false;
+    uint64_t reported_error_count = 0u;
+    uint64_t skipped_cancelled_tasks = 0u;
+    Status min_task_status = Status::ok();
+    uint32_t min_task_err_ord = 0u;
+    Status first_task_status = Status::ok();
+    uint32_t first_task_err_ord = 0u;
+    Status term_status = Status::ok();
+    uint32_t term_ord = 0u;
 };
 
 /**
@@ -504,6 +514,20 @@ public:
         out.pending_ops = raw.pending_ops;
         out.submitted_tasks = raw.submitted_tasks;
         out.completed_tasks = raw.completed_tasks;
+        if (raw.abi_version >= SLC_ABI_VERSION_1_5) {
+            out.has_v15_details = true;
+            out.reported_error_count = raw.reported_error_count;
+            out.skipped_cancelled_tasks = raw.skipped_cancelled_tasks;
+            out.min_task_status = status_from_raw(raw.min_task_err);
+            out.min_task_err_ord = raw.min_task_err_ord;
+            out.first_task_status = status_from_raw(raw.first_task_err);
+            out.first_task_err_ord = raw.first_task_err_ord;
+            out.term_status = status_from_raw(raw.term_reason);
+            out.term_ord = raw.term_ord;
+        } else {
+            // Legacy 1.1/1.3/1.4 DSO wrote 56B prefix & SLC_ABI_VERSION_1_1
+            out.has_v15_details = false;
+        }
         return out;
     }
 

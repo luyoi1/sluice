@@ -90,3 +90,16 @@ SLUICE_1.4 {
     slc_lane_try_acquire_permit;
     slc_task_node_init;
 } SLUICE_1.3;
+
+SLUICE_1.5 {
+  global:
+    slc_committer_create_ex;
+    slc_committer_drain_ready;
+    slc_committer_finish;
+    slc_committer_options_init;
+    slc_committer_try_submit;
+    slc_gate_set_budget;
+    slc_gate_try_resize_lease;
+    slc_lane_set_limit;
+    slc_thread_context_flags;
+} SLUICE_1.4;

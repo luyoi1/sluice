@@ -94,8 +94,8 @@ def parse_whitelist(wl_path: str) -> dict:
             wl[sym] = m.group(1)
     if not wl:
         raise ValueError("Empty whitelist")
-    if len(wl) != 71:
-        raise ValueError(f"Expected 71 frozen symbols, got {len(wl)}")
+    if len(wl) != 80:
+        raise ValueError(f"Expected 80 frozen symbols, got {len(wl)}")
     return wl
 
 
@@ -166,7 +166,7 @@ def _require(cond: bool, msg: str) -> None:
 
 def run_self_test(wl_path: str) -> None:
     wl = parse_whitelist(wl_path)
-    _require(len(wl) == 71, f"Expected 71 frozen symbols, got {len(wl)}")
+    _require(len(wl) == 80, f"Expected 80 frozen symbols, got {len(wl)}")
     _require(wl["slc_gate_try_acquire"] == "SLUICE_1.4", f"unexpected: {wl['slc_gate_try_acquire']}")
     _require(wl["slc_engine_create"] == "SLUICE_1.0", f"unexpected: {wl['slc_engine_create']}")
     _require(wl["slc_cq_create"] == "SLUICE_1.3", f"unexpected: {wl['slc_cq_create']}")
@@ -226,7 +226,7 @@ if [[ "$SELF_TEST_ELF" == "ON" ]]; then
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
   emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
   python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
-  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (71 symbols, pos+neg controls)"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (80-symbol whitelist, 3-symbol pos + 2 neg controls)"
   exit 0
 fi
 
@@ -274,6 +274,11 @@ fi
 V14_COUNT="$(grep -Ec '@@SLUICE_1\.4($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
 if [[ "$V14_COUNT" -ne 7 ]]; then
   echo "[FAIL] Target library expected 7 @@SLUICE_1.4 symbols, found $V14_COUNT: $TARGET_REAL" >&2
+  exit 1
+fi
+V15_COUNT="$(grep -Ec '@@SLUICE_1\.5($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+if [[ "$V15_COUNT" -ne 9 ]]; then
+  echo "[FAIL] Target library expected 9 @@SLUICE_1.5 symbols, found $V15_COUNT: $TARGET_REAL" >&2
   exit 1
 fi
 
@@ -703,6 +708,10 @@ if grep -q 'SLUICE_1\.4' <<<"$VER_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.4 version requirement found in consumer_1_0" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.5' <<<"$VER_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_0" >&2
+  exit 1
+fi
 
 # Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.3 shared library symlink
 if command -v timeout >/dev/null 2>&1; then
@@ -929,6 +938,10 @@ if grep -q 'SLUICE_1\.4' <<<"$VER_1_1_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.4 version requirement found in consumer_1_1" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.5' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_1" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1" > "$WORK_DIR/consumer_1_1.log" 2>&1
 cat "$WORK_DIR/consumer_1_1.log"
 OBSERVED_ABI_HEX="$(grep -oE '0x[0-9a-fA-F]+' "$WORK_DIR/consumer_1_1.log" | head -n1 || true)"
@@ -959,6 +972,10 @@ if grep -q 'SLUICE_1\.3' <<<"$ORIG_VER_OUT"; then
 fi
 if grep -q 'SLUICE_1\.4' <<<"$ORIG_VER_OUT"; then
   echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.4" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.5' <<<"$ORIG_VER_OUT"; then
+  echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.5" >&2
   exit 1
 fi
 set +e
@@ -1029,6 +1046,10 @@ verify_elf_1_0_version_only() {
   fi
   if grep -q 'SLUICE_1\.4' <<<"$ver_out"; then
     echo "[FAIL] $bin unexpectedly requires SLUICE_1.4!" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.5' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.5!" >&2
     return 1
   fi
   return 0
@@ -1494,7 +1515,190 @@ if ! grep -q 'slc_gate_try_acquire@SLUICE_1\.4' "$WORK_DIR/v2_neg_1_4.log"; then
   cat "$WORK_DIR/v2_neg_1_4.log" >&2
   exit 1
 fi
-echo "Part 3b (<sluice/cxx.hpp> 1.0-only zero symbol-version creep) verified across C++17/20 & -O0/-O2: no-exception TU exact 38/38 @SLUICE_1.0, exception TU non-empty @SLUICE_1.0 subset (ZERO SLUICE_1.1/1.2/1.3/1.4; negative controls caught @SLUICE_1.2 & @SLUICE_1.4)"
+# Wave C Part 3b negative control: importing a single @SLUICE_1.5 C symbol MUST be caught
+sed 's/V2_CHECK(gref\.release_raw(lease\.detach())\.has_value());/volatile uint32_t ctx_f = slc_thread_context_flags(); (void)ctx_f; V2_CHECK(gref.release_raw(lease.detach()).has_value());/' \
+  "$WORK_DIR/consumer_cxx_v2_1_0_only.cc" > "$WORK_DIR/consumer_cxx_v2_neg_1_5.cc"
+"$CXX_BIN" -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$REPO_ROOT/include" -c "$WORK_DIR/consumer_cxx_v2_neg_1_5.cc" \
+  -o "$WORK_DIR/consumer_cxx_v2_neg_1_5.o"
+"$CXX_BIN" "$WORK_DIR/consumer_cxx_v2_neg_1_5.o" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$WORK_DIR/consumer_cxx_v2_neg_1_5"
+if verify_cxx_legacy_1_0_only "$WORK_DIR/consumer_cxx_v2_neg_1_5" > "$WORK_DIR/v2_neg_1_5.log" 2>&1; then
+  echo "[FAIL] Part 3b negative control (importing @SLUICE_1.5) unexpectedly passed!" >&2
+  exit 1
+fi
+if ! grep -q 'slc_thread_context_flags@SLUICE_1\.5' "$WORK_DIR/v2_neg_1_5.log"; then
+  echo "[FAIL] Part 3b 1.5 negative control failed for unexpected reason:" >&2
+  cat "$WORK_DIR/v2_neg_1_5.log" >&2
+  exit 1
+fi
+
+# Wave D Part 3b + M10 + R2-M3: default coro::sync_wait (all 4 Task/ThrowingTask x no-disp/with-disp
+# overloads) MUST have ZERO @SLUICE_1.5 symbol-version creep even at -O0 -fno-inline (R3-M8/D-M13),
+# while each of the 8 individual (Task/ThrowingTask x no-disp/with-disp x sync_wait_checked/macro)
+# negative-control binaries MUST independently import UND slc_thread_context_flags@SLUICE_1.5.
+# Always capture readelf output and anchor version tokens to whitespace or end-of-line.
+check_dynsym_no_v15() {
+  local bin="$1"
+  local label="$2"
+  local out_file="$3"
+  if ! readelf -W --dyn-syms "$bin" > "$out_file" 2>&1; then
+    echo "[FAIL] readelf failed on $label ($bin)!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if ! grep -Eq 'UND[[:space:]]+slc_engine_create@SLUICE_1\.0([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label dynsym missing expected UND slc_engine_create@SLUICE_1.0!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if grep -Eq 'SLUICE_1\.5([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label at -O0 -fno-inline unexpectedly imported @SLUICE_1.5!" >&2
+    grep 'SLUICE_' "$out_file" >&2 || true
+    exit 1
+  fi
+}
+
+check_dynsym_has_v15_ctx() {
+  local bin="$1"
+  local label="$2"
+  local out_file="$3"
+  if ! readelf -W --dyn-syms "$bin" > "$out_file" 2>&1; then
+    echo "[FAIL] readelf failed on $label ($bin)!" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+  if ! grep -Eq 'UND[[:space:]]+slc_thread_context_flags@SLUICE_1\.5([[:space:]]|$)' "$out_file"; then
+    echo "[FAIL] $label did not import UND slc_thread_context_flags@SLUICE_1.5!" >&2
+    grep 'SLUICE_' "$out_file" >&2 || true
+    exit 1
+  fi
+}
+
+cat > "$WORK_DIR/probe_coro_sync_wait_1_0.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    auto st1 = sluice::cxx::coro::sync_wait(*eng_r, trivial_task());
+    auto st2 = sluice::cxx::coro::sync_wait(*eng_r, trivial_task(), disp);
+    (void)disp.shutdown();
+    return (st1.has_value() && st2.has_value()) ? 0 : 3;
+}
+EOF
+"$CXX_BIN" -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+  -I"$REPO_ROOT/include" "$WORK_DIR/probe_coro_sync_wait_1_0.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$WORK_DIR/probe_coro_sync_wait_1_0"
+check_dynsym_no_v15 "$WORK_DIR/probe_coro_sync_wait_1_0" "coro::sync_wait(Task, no-disp/with-disp)" \
+  "$WORK_DIR/probe_coro_sync_wait_1_0.dynsym"
+
+cat > "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    const int r1 = sluice::cxx::coro::sync_wait(*eng_r, trivial_throwing());
+    const int r2 = sluice::cxx::coro::sync_wait(*eng_r, trivial_throwing(), disp);
+    (void)disp.shutdown();
+    return (r1 == 7 && r2 == 7) ? 0 : 3;
+}
+EOF
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+  -I"$REPO_ROOT/include" "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.cc" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread -o "$WORK_DIR/probe_coro_throwing_sync_wait_1_0"
+check_dynsym_no_v15 "$WORK_DIR/probe_coro_throwing_sync_wait_1_0" "coro::sync_wait(ThrowingTask, no-disp/with-disp)" \
+  "$WORK_DIR/probe_coro_throwing_sync_wait_1_0.dynsym"
+
+# R2-M3: 8 independent per-overload negative-control binaries (Task/ThrowingTask x no-disp/with-disp x
+# sync_wait_checked / SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1) so no overload can mask another!
+cat > "$WORK_DIR/probe_task_nodisp_base.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    auto st = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_task());
+    return st.has_value() ? 0 : 2;
+}
+EOF
+cat > "$WORK_DIR/probe_task_disp_base.cc" <<'EOF'
+#include <sluice/cxx/coro.hpp>
+static sluice::cxx::coro::StatusTask trivial_task() { co_return sluice::cxx::Status::ok(); }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    auto st = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_task(), disp);
+    (void)disp.shutdown();
+    return st.has_value() ? 0 : 3;
+}
+EOF
+cat > "$WORK_DIR/probe_throwing_nodisp_base.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    const int r = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_throwing());
+    return (r == 7) ? 0 : 2;
+}
+EOF
+cat > "$WORK_DIR/probe_throwing_disp_base.cc" <<'EOF'
+#include <sluice/cxx/coro_exceptions.hpp>
+static sluice::cxx::coro::ThrowingTask<int> trivial_throwing() { co_return 7; }
+int main() {
+    auto eng_r = sluice::cxx::Engine::create({1u});
+    if (!eng_r) return 1;
+    sluice::cxx::coro::CoroCqDispatcher disp;
+    if (!disp.init()) return 2;
+    const int r = sluice::cxx::coro::SYNC_WAIT_CALL(*eng_r, trivial_throwing(), disp);
+    (void)disp.shutdown();
+    return (r == 7) ? 0 : 3;
+}
+EOF
+
+# 1-4: sync_wait_checked per overload (4 independent binaries)
+for spec in \
+  "task_nodisp:probe_task_nodisp_base.cc:-fno-exceptions -fno-rtti" \
+  "task_disp:probe_task_disp_base.cc:-fno-exceptions -fno-rtti" \
+  "throwing_nodisp:probe_throwing_nodisp_base.cc:" \
+  "throwing_disp:probe_throwing_disp_base.cc:"; do
+  IFS=':' read -r tag src extra_flags <<< "$spec"
+  # shellcheck disable=SC2086
+  "$CXX_BIN" -std=c++20 $extra_flags -DSYNC_WAIT_CALL=sync_wait_checked \
+    -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+    -I"$REPO_ROOT/include" "$WORK_DIR/$src" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/probe_${tag}_checked"
+  check_dynsym_has_v15_ctx "$WORK_DIR/probe_${tag}_checked" \
+    "coro::sync_wait_checked(${tag})" "$WORK_DIR/probe_${tag}_checked.dynsym"
+done
+
+# 5-8: SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 per overload (4 independent binaries)
+for spec in \
+  "task_nodisp:probe_task_nodisp_base.cc:-fno-exceptions -fno-rtti" \
+  "task_disp:probe_task_disp_base.cc:-fno-exceptions -fno-rtti" \
+  "throwing_nodisp:probe_throwing_nodisp_base.cc:" \
+  "throwing_disp:probe_throwing_disp_base.cc:"; do
+  IFS=':' read -r tag src extra_flags <<< "$spec"
+  # shellcheck disable=SC2086
+  "$CXX_BIN" -std=c++20 $extra_flags -DSYNC_WAIT_CALL=sync_wait -DSLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 \
+    -Wall -Wextra -Wpedantic -Werror -O0 -fno-inline \
+    -I"$REPO_ROOT/include" "$WORK_DIR/$src" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/probe_${tag}_v15_macro"
+  check_dynsym_has_v15_ctx "$WORK_DIR/probe_${tag}_v15_macro" \
+    "SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT=1 (${tag})" "$WORK_DIR/probe_${tag}_v15_macro.dynsym"
+done
+
+echo "Part 3b (<sluice/cxx.hpp> 1.0-only zero symbol-version creep) verified across C++17/20 & -O0/-O2: no-exception TU exact 38/38 @SLUICE_1.0, exception TU non-empty @SLUICE_1.0 subset, 2 default coro::sync_wait + 8 isolated per-overload sync_wait_checked/v15-macro binaries verified at -O0 -fno-inline (negative controls caught @SLUICE_1.2, @SLUICE_1.4 & @SLUICE_1.5)"
 
 # ==============================================================================
 # Part 4: Frozen v0.2.0 header probe (tests/abi/v1_2/sluice/sluice_c.h)
@@ -1714,8 +1918,12 @@ if grep -q 'SLUICE_1\.4' <<<"$VER_1_2_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.4 version requirement found in consumer_1_2" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.5' <<<"$VER_1_2_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_2" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_2"
-echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.4 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3/1.4, LD_BIND_NOW=1)"
+echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.5 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3/1.4/1.5, LD_BIND_NOW=1)"
 
 # ==============================================================================
 # Part 5: Frozen v0.3.0 (SLUICE_1.3) 56B slc_gate_options_t header probe
@@ -1917,8 +2125,407 @@ if grep -q 'SLUICE_1\.4' <<<"$VER_1_3_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.4 version requirement found in consumer_1_3" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.5' <<<"$VER_1_3_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_3" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_3"
-echo "Frozen v0.3.0 header SLUICE_1.3 -> SLUICE_1.4 compatibility probe passed (${SLC_1_3_COUNT}/18 SLUICE_1.3 UND exports diff-verified, ZERO SLUICE_1.4, LD_BIND_NOW=1)"
+echo "Frozen v0.3.0 header SLUICE_1.3 -> SLUICE_1.5 compatibility probe passed (${SLC_1_3_COUNT}/18 SLUICE_1.3 UND exports diff-verified, ZERO SLUICE_1.4/1.5, LD_BIND_NOW=1)"
+
+# ==============================================================================
+# Part 6: Frozen v0.4.0 (SLUICE_1.4) 71-symbol header probe
+#         (tests/abi/v1_4/sluice/sluice_c.h -> SLUICE_1.5 DSO, ZERO SLUICE_1.5 refs,
+#          deterministic 4-mod-8 32B & independent 36B/40B partial-prefix probes)
+# ==============================================================================
+INCLUDE_1_4_DIR="$REPO_ROOT/tests/abi/v1_4"
+if [[ ! -f "$INCLUDE_1_4_DIR/sluice/sluice_c.h" ]]; then
+  echo "[FAIL] Missing frozen v1.4 header snapshot: $INCLUDE_1_4_DIR/sluice/sluice_c.h" >&2
+  exit 1
+fi
+V14_HDR_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$INCLUDE_1_4_DIR/sluice/sluice_c.h")"
+if [[ "$V14_HDR_SHA" != "c453aa173796b40db66da7c7e4a1bcc87e0982228ac2f3f6b814c491fde24eb0" ]]; then
+  echo "[FAIL] Frozen v1.4 header SHA-256 mismatch: $V14_HDR_SHA" >&2
+  exit 1
+fi
+
+STUB_1_4_DIR="$WORK_DIR/stub_1_4"
+mkdir -p "$STUB_1_4_DIR"
+python3 - "$STUB_1_4_DIR/stub_1_4.c" "$STUB_1_4_DIR/stub_1_4.lds" \
+  "$WORK_DIR/expected_v14_71_exports.txt" "$WORK_DIR/expected_v14_71_names.txt" <<'PYEOF'
+import sys
+
+c_path, lds_path, exp_exports_path, exp_names_path = sys.argv[1:5]
+
+# Frozen v0.4.0 (SLUICE_1.4) independent 71-symbol name@version manifest
+# (never derived dynamically from current cmake/exports_whitelist.txt).
+FROZEN_V14_SYMBOLS = [
+    ("slc_abi_version", "SLUICE_1.0"),
+    ("slc_committer_create", "SLUICE_1.0"),
+    ("slc_committer_destroy", "SLUICE_1.0"),
+    ("slc_committer_get_stats", "SLUICE_1.1"),
+    ("slc_committer_notify_on_done", "SLUICE_1.3"),
+    ("slc_committer_submit", "SLUICE_1.0"),
+    ("slc_committer_wait_all", "SLUICE_1.0"),
+    ("slc_cq_close", "SLUICE_1.3"),
+    ("slc_cq_create", "SLUICE_1.3"),
+    ("slc_cq_destroy", "SLUICE_1.3"),
+    ("slc_cq_drain", "SLUICE_1.3"),
+    ("slc_cq_node_init", "SLUICE_1.3"),
+    ("slc_cq_options_init", "SLUICE_1.3"),
+    ("slc_cq_post", "SLUICE_1.3"),
+    ("slc_engine_create", "SLUICE_1.0"),
+    ("slc_engine_destroy", "SLUICE_1.0"),
+    ("slc_engine_get_stats", "SLUICE_1.1"),
+    ("slc_engine_in_worker_thread", "SLUICE_1.0"),
+    ("slc_engine_options_init", "SLUICE_1.0"),
+    ("slc_engine_post", "SLUICE_1.0"),
+    ("slc_engine_post_node", "SLUICE_1.4"),
+    ("slc_engine_request_close", "SLUICE_1.0"),
+    ("slc_engine_track_op_begin", "SLUICE_1.0"),
+    ("slc_engine_track_op_clone", "SLUICE_1.0"),
+    ("slc_engine_track_op_end", "SLUICE_1.0"),
+    ("slc_engine_worker_count", "SLUICE_1.0"),
+    ("slc_err_str", "SLUICE_1.0"),
+    ("slc_gate_acquire_async", "SLUICE_1.0"),
+    ("slc_gate_acquire_async_ex", "SLUICE_1.3"),
+    ("slc_gate_acquire_sync", "SLUICE_1.0"),
+    ("slc_gate_create", "SLUICE_1.0"),
+    ("slc_gate_create_ex", "SLUICE_1.3"),
+    ("slc_gate_destroy", "SLUICE_1.0"),
+    ("slc_gate_get_latency", "SLUICE_1.3"),
+    ("slc_gate_get_stats", "SLUICE_1.1"),
+    ("slc_gate_options_init", "SLUICE_1.3"),
+    ("slc_gate_release", "SLUICE_1.0"),
+    ("slc_gate_shrink_lease", "SLUICE_1.2"),
+    ("slc_gate_try_acquire", "SLUICE_1.4"),
+    ("slc_group_create", "SLUICE_1.0"),
+    ("slc_group_destroy", "SLUICE_1.0"),
+    ("slc_group_get_stats", "SLUICE_1.1"),
+    ("slc_group_min_error", "SLUICE_1.0"),
+    ("slc_group_notify_on_drained", "SLUICE_1.3"),
+    ("slc_group_report_error", "SLUICE_1.0"),
+    ("slc_group_request_cancel", "SLUICE_1.0"),
+    ("slc_group_seal", "SLUICE_1.0"),
+    ("slc_group_submit", "SLUICE_1.0"),
+    ("slc_group_submit_node", "SLUICE_1.4"),
+    ("slc_group_wait_sync", "SLUICE_1.0"),
+    ("slc_lane_acquire_permit_async", "SLUICE_1.4"),
+    ("slc_lane_create", "SLUICE_1.0"),
+    ("slc_lane_create_ex", "SLUICE_1.3"),
+    ("slc_lane_destroy", "SLUICE_1.0"),
+    ("slc_lane_get_latency", "SLUICE_1.3"),
+    ("slc_lane_get_stats", "SLUICE_1.1"),
+    ("slc_lane_ops_init", "SLUICE_1.0"),
+    ("slc_lane_options_init", "SLUICE_1.3"),
+    ("slc_lane_release_permit", "SLUICE_1.4"),
+    ("slc_lane_run_async", "SLUICE_1.0"),
+    ("slc_lane_run_async_ex", "SLUICE_1.3"),
+    ("slc_lane_run_async_prio", "SLUICE_1.2"),
+    ("slc_lane_run_sync", "SLUICE_1.0"),
+    ("slc_lane_run_sync_prio", "SLUICE_1.2"),
+    ("slc_lane_try_acquire_permit", "SLUICE_1.4"),
+    ("slc_op_attrs_init", "SLUICE_1.3"),
+    ("slc_op_cancel", "SLUICE_1.0"),
+    ("slc_slot_borrow", "SLUICE_1.0"),
+    ("slc_slot_unborrow", "SLUICE_1.0"),
+    ("slc_slot_workspace_ops_init", "SLUICE_1.0"),
+    ("slc_task_node_init", "SLUICE_1.4"),
+]
+
+groups = {v: [] for v in ("SLUICE_1.0", "SLUICE_1.1", "SLUICE_1.2", "SLUICE_1.3", "SLUICE_1.4")}
+for sym, ver in FROZEN_V14_SYMBOLS:
+    groups[ver].append(sym)
+total = sum(len(v) for v in groups.values())
+assert total == 71, f"Expected 71 frozen v1.4 symbols, got {total}"
+with open(c_path, "w", encoding="utf-8") as fc:
+    for ver in ("SLUICE_1.0", "SLUICE_1.1", "SLUICE_1.2", "SLUICE_1.3", "SLUICE_1.4"):
+        for sym in groups[ver]:
+            fc.write(f"void {sym}(void) {{}}\n")
+with open(lds_path, "w", encoding="utf-8") as fl:
+    prev = None
+    for ver in ("SLUICE_1.0", "SLUICE_1.1", "SLUICE_1.2", "SLUICE_1.3", "SLUICE_1.4"):
+        fl.write(f"{ver} {{\n  global:\n")
+        for sym in groups[ver]:
+            fl.write(f"    {sym};\n")
+        if prev is None:
+            fl.write("  local:\n    *;\n};\n")
+        else:
+            fl.write(f"}} {prev};\n")
+        prev = ver
+with open(exp_exports_path, "w", encoding="utf-8") as fe:
+    for sym, ver in sorted(FROZEN_V14_SYMBOLS):
+        fe.write(f"{sym}@@{ver}\n")
+with open(exp_names_path, "w", encoding="utf-8") as fn:
+    for sym, _ in sorted(FROZEN_V14_SYMBOLS):
+        fn.write(f"{sym}\n")
+PYEOF
+
+"$CC_BIN" -shared -fPIC "$STUB_1_4_DIR/stub_1_4.c" \
+  -Wl,--soname,libsluice.so.0 \
+  -Wl,--version-script="$STUB_1_4_DIR/stub_1_4.lds" \
+  -o "$STUB_1_4_DIR/libsluice.so.0"
+ln -sf libsluice.so.0 "$STUB_1_4_DIR/libsluice.so"
+
+cat > "$WORK_DIR/consumer_1_4.c" <<'CEOF'
+#define _POSIX_C_SOURCE 200809L
+#include <sluice/sluice_c.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TEST_ABI_VERSION_1_5 UINT32_C(0x00010500)
+typedef struct v14_comm_align_probe_s { char c; slc_committer_stats_t x; } v14_comm_align_probe_t;
+typedef char pin_v14_comm_sz[(sizeof(slc_committer_stats_t) == 32u) ? 1 : -1];
+typedef char pin_v14_comm_al[(offsetof(v14_comm_align_probe_t, x) == 4u) ? 1 : -1];
+typedef char pin_v14_grp_sz[(sizeof(slc_group_stats_t) == 56u) ? 1 : -1];
+typedef char pin_v14_lane_sz[(sizeof(slc_lane_stats_t) == 72u) ? 1 : -1];
+
+#define P6_CHECK(c) do { if (!(c)) { fprintf(stderr, "Part6 FAIL L%d: %s\n", __LINE__, #c); exit(1); } } while (0)
+
+typedef struct v14_comm_wrap_s {
+    uint64_t pad_head;
+    uint32_t pad4;
+    slc_committer_stats_t st;
+    uint8_t guard[32];
+} v14_comm_wrap_t;
+typedef char pin_wrap_off[(offsetof(v14_comm_wrap_t, st) == 12u) ? 1 : -1];
+
+static slc_err_t dummy_sink(uint32_t ord, void* art, void* ctx) {
+    (void)ord; (void)art; (void)ctx; return SLC_OK;
+}
+static void dummy_work(uint32_t sid, void* ws, void* ctx) {
+    (void)sid; (void)ws; (void)ctx;
+}
+
+static void check_prefix(slc_committer_t comm, uint8_t* ptr, uint32_t sz, uint32_t exp_ver, uint64_t exp_t64) {
+    uint32_t in_ver = TEST_ABI_VERSION_1_5, out_sz = 0u, out_ver = 0u;
+    size_t i;
+    memset(ptr, 0x55, 64u);
+    memcpy(ptr + 0u, &sz, 4u);
+    memcpy(ptr + 4u, &in_ver, 4u);
+    P6_CHECK(slc_committer_get_stats(comm, (slc_committer_stats_t*)ptr) == SLC_OK);
+    memcpy(&out_sz, ptr + 0u, 4u);
+    memcpy(&out_ver, ptr + 4u, 4u);
+    P6_CHECK(out_sz == sz && out_ver == exp_ver);
+    if (sz < 40u) {
+        for (i = 32u; i < 64u; ++i) P6_CHECK(ptr[i] == 0x55u);
+    } else {
+        uint64_t t64 = 0u;
+        memcpy(&t64, ptr + 32u, 8u);
+        P6_CHECK(t64 == exp_t64);
+        for (i = 40u; i < 64u; ++i) P6_CHECK(ptr[i] == 0x55u);
+    }
+}
+
+int main(void) {
+    slc_engine_options_t eopts;
+    slc_engine_t eng = NULL;
+    slc_gate_t gate = NULL;
+    slc_lane_options_t lopts;
+    slc_lane_t lane = NULL;
+    slc_group_t grp = NULL;
+    slc_committer_t comm = NULL;
+    slc_cq_t cq = NULL;
+    slc_task_node_t tnode1, tnode2;
+    slc_lease_token_t lease = 0u;
+    slc_lane_permit_t perm1, perm2;
+    slc_op_attrs_t attrs;
+    slc_op_storage_t st;
+    slc_op_t op = NULL;
+
+    P6_CHECK(slc_abi_version() == TEST_ABI_VERSION_1_5);
+    P6_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+    eopts.compute_threads = 2u;
+    P6_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+    /* Exercise ALL 7 @SLUICE_1.4 exports */
+    P6_CHECK(slc_task_node_init(&tnode1, sizeof(tnode1)) == SLC_OK);
+    P6_CHECK(slc_engine_post_node(eng, &tnode1, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST, dummy_work, NULL, NULL) == SLC_OK);
+
+    P6_CHECK(slc_gate_create(eng, 1024, 256, false, &gate) == SLC_OK);
+    P6_CHECK(slc_gate_try_acquire(gate, NULL, 0u, SLC_LANE_FAST, 64, &lease) == SLC_OK);
+    P6_CHECK(slc_gate_release(gate, lease) == SLC_OK);
+
+    P6_CHECK(slc_group_create(eng, SLC_LANE_FAST, 0u, &grp) == SLC_OK);
+    P6_CHECK(slc_task_node_init(&tnode2, sizeof(tnode2)) == SLC_OK);
+    P6_CHECK(slc_group_submit_node(grp, &tnode2, 0u, SLC_PRIO_P1_COMPUTE, NULL, 0u, dummy_work, NULL, NULL) == SLC_OK);
+    P6_CHECK(slc_group_seal(grp) == SLC_OK);
+    P6_CHECK(slc_group_wait_sync(grp, NULL, NULL) == SLC_OK);
+
+    P6_CHECK(slc_cq_create(NULL, &cq) == SLC_OK);
+    P6_CHECK(slc_lane_options_init(&lopts, sizeof(lopts)) == SLC_OK);
+    lopts.capacity_k = 2u;
+    lopts.fast_reserve_k = 1u;
+    lopts.flags = SLC_LANE_FLAG_PERMIT_TOKEN;
+    P6_CHECK(slc_lane_create_ex(eng, &lopts, &lane) == SLC_OK);
+    P6_CHECK(slc_lane_try_acquire_permit(lane, NULL, 0u, SLC_LANE_FAST, &perm1) == SLC_OK);
+    P6_CHECK(slc_op_attrs_init(&attrs, sizeof(attrs)) == SLC_OK);
+    attrs.cq_or_null = cq;
+    P6_CHECK(slc_lane_acquire_permit_async(lane, NULL, 1u, SLC_LANE_FAST, &attrs, &st, NULL, &perm2, &op) == SLC_OK);
+    P6_CHECK(slc_lane_release_permit(lane, perm1.token) == SLC_OK);
+    P6_CHECK(slc_lane_release_permit(lane, perm2.token) == SLC_OK);
+
+    /* Deterministic 4-mod-8 32B + independent 36B/40B probes at p40_base & p40_base+4 */
+    P6_CHECK(slc_committer_create(eng, 2u, 2u, dummy_sink, NULL, NULL, &comm) == SLC_OK);
+    P6_CHECK(slc_committer_submit(comm, 0u, NULL) == SLC_OK);
+    P6_CHECK(slc_committer_submit(comm, 1u, NULL) == SLC_OK);
+    P6_CHECK(slc_committer_wait_all(comm, NULL, NULL) == SLC_OK);
+
+    {
+        uint8_t* raw_buf = (uint8_t*)malloc(sizeof(v14_comm_wrap_t) + 7u);
+        uintptr_t aligned8;
+        v14_comm_wrap_t* wrap;
+        size_t i;
+        P6_CHECK(raw_buf != NULL);
+        aligned8 = ((uintptr_t)raw_buf + 7u) & ~(uintptr_t)7u;
+        wrap = (v14_comm_wrap_t*)aligned8;
+        P6_CHECK((((uintptr_t)&wrap->st) % 8u) == 4u);
+        memset(&wrap->st, 0, sizeof(wrap->st));
+        memset(wrap->guard, 0x55, sizeof(wrap->guard));
+        wrap->st.struct_size = (uint32_t)sizeof(wrap->st);
+        wrap->st.abi_version = SLC_ABI_VERSION_1_1;
+        P6_CHECK(slc_committer_get_stats(comm, &wrap->st) == SLC_OK);
+        P6_CHECK(wrap->st.abi_version == SLC_ABI_VERSION_1_1);
+        for (i = 0; i < sizeof(wrap->guard); ++i) P6_CHECK(wrap->guard[i] == 0x55u);
+        free(raw_buf);
+    }
+    {
+        uint8_t* raw_p40 = (uint8_t*)malloc(72u + 7u);
+        uint8_t* p40_base;
+        P6_CHECK(raw_p40 != NULL);
+        p40_base = (uint8_t*)(((uintptr_t)raw_p40 + 7u) & ~(uintptr_t)7u);
+        check_prefix(comm, p40_base, 36u, SLC_ABI_VERSION_1_1, 2u);
+        check_prefix(comm, p40_base + 4u, 36u, SLC_ABI_VERSION_1_1, 2u);
+        check_prefix(comm, p40_base, 40u, TEST_ABI_VERSION_1_5, 2u);
+        check_prefix(comm, p40_base + 4u, 40u, TEST_ABI_VERSION_1_5, 2u);
+        free(raw_p40);
+    }
+
+    P6_CHECK(slc_committer_destroy(comm) == SLC_OK);
+    P6_CHECK(slc_lane_destroy(lane) == SLC_OK);
+    P6_CHECK(slc_cq_close(cq) == SLC_OK);
+    P6_CHECK(slc_cq_destroy(cq) == SLC_OK);
+    P6_CHECK(slc_group_destroy(grp) == SLC_OK);
+    P6_CHECK(slc_gate_destroy(gate) == SLC_OK);
+    P6_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+    return 0;
+}
+CEOF
+
+"$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$INCLUDE_1_4_DIR" "$WORK_DIR/consumer_1_4.c" \
+  -L"$STUB_1_4_DIR" -Wl,--no-as-needed -lsluice -o "$WORK_DIR/consumer_1_4"
+cleanup_dir "$STUB_1_4_DIR"
+
+SYMS_1_4_OUT="$(readelf --dyn-syms -W "$WORK_DIR/consumer_1_4")"
+ACTUAL_1_4_SYMS="$WORK_DIR/actual_1_4_syms.txt"
+EXPECTED_1_4_SYMS="$WORK_DIR/expected_1_4_syms.txt"
+printf '%s\n' "$SYMS_1_4_OUT" | awk '
+  $7 == "UND" {
+    for (i = 1; i <= NF; ++i) {
+      if ($i ~ /^slc_[a-z0-9_]+@SLUICE_1\.4$/) {
+        print $i
+      }
+    }
+  }
+' | sort -u > "$ACTUAL_1_4_SYMS"
+cat > "$EXPECTED_1_4_SYMS" <<'EOF'
+slc_engine_post_node@SLUICE_1.4
+slc_gate_try_acquire@SLUICE_1.4
+slc_group_submit_node@SLUICE_1.4
+slc_lane_acquire_permit_async@SLUICE_1.4
+slc_lane_release_permit@SLUICE_1.4
+slc_lane_try_acquire_permit@SLUICE_1.4
+slc_task_node_init@SLUICE_1.4
+EOF
+if ! diff -u "$EXPECTED_1_4_SYMS" "$ACTUAL_1_4_SYMS"; then
+  echo "[FAIL] Part 6 consumer_1_4 UND @SLUICE_1.4 symbol set mismatch against exact 7-symbol list" >&2
+  exit 1
+fi
+SLC_1_4_COUNT="$(wc -l < "$ACTUAL_1_4_SYMS" | tr -d ' ')"
+if [[ "$SLC_1_4_COUNT" -ne 7 ]]; then
+  echo "[FAIL] Part 6 consumer_1_4 expected 7 @SLUICE_1.4 UND symbols, found $SLC_1_4_COUNT" >&2
+  exit 1
+fi
+BAD_1_5_SYMS="$(printf '%s\n' "$SYMS_1_4_OUT" | awk '
+  {
+    for (i = 1; i <= NF; ++i) {
+      if ($i ~ /^slc_[a-z0-9_]+@SLUICE_1\.5$/) {
+        print $i
+      }
+    }
+  }
+')"
+if [[ -n "$BAD_1_5_SYMS" ]]; then
+  echo "[FAIL] Forbidden @SLUICE_1.5 symbol references in consumer_1_4:" >&2
+  printf '%s\n' "$BAD_1_5_SYMS" >&2
+  exit 1
+fi
+VER_1_4_OUT="$(readelf -W --version-info "$WORK_DIR/consumer_1_4")"
+if ! grep -q 'Name: SLUICE_1\.4' <<<"$VER_1_4_OUT"; then
+  echo "[FAIL] SLUICE_1.4 version requirement missing from consumer_1_4" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.5' <<<"$VER_1_4_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_4" >&2
+  exit 1
+fi
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4"
+
+# Also link frozen v1.4 consumer directly against TARGET_REAL to verify ZERO SLUICE_1.5 version creep
+"$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$INCLUDE_1_4_DIR" "$WORK_DIR/consumer_1_4.c" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$WORK_DIR/consumer_1_4_direct"
+SYMS_1_4_DIRECT_OUT="$(readelf --dyn-syms -W "$WORK_DIR/consumer_1_4_direct")"
+ACTUAL_1_4_DIRECT_SYMS="$WORK_DIR/actual_1_4_direct_syms.txt"
+printf '%s\n' "$SYMS_1_4_DIRECT_OUT" | awk '
+  $7 == "UND" {
+    for (i = 1; i <= NF; ++i) {
+      if ($i ~ /^slc_[a-z0-9_]+@SLUICE_1\.4$/) {
+        print $i
+      }
+    }
+  }
+' | sort -u > "$ACTUAL_1_4_DIRECT_SYMS"
+if ! diff -u "$EXPECTED_1_4_SYMS" "$ACTUAL_1_4_DIRECT_SYMS"; then
+  echo "[FAIL] Part 6 consumer_1_4_direct UND @SLUICE_1.4 symbol set mismatch" >&2
+  exit 1
+fi
+VER_1_4_DIRECT_OUT="$(readelf -W --version-info "$WORK_DIR/consumer_1_4_direct")"
+if grep -q 'SLUICE_1\.5' <<<"$VER_1_4_DIRECT_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.5 version creep found in consumer_1_4_direct (linked against TARGET_REAL)" >&2
+  exit 1
+fi
+env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4_direct"
+
+# R2-M5: Verify TARGET_REAL exports all 71 frozen v1.4 symbols with exact default name@@version (no version drift)
+ACTUAL_V14_71_EXPORTS="$WORK_DIR/actual_v14_71_exports.txt"
+readelf --dyn-syms -W "$TARGET_REAL" | awk '
+  NR == FNR { want[$1] = 1; next }
+  $7 != "UND" {
+    for (i = 1; i <= NF; ++i) {
+      if ($i ~ /^slc_[a-z0-9_]+@@?SLUICE_/) {
+        sym = $i
+        sub(/@@?SLUICE_.*$/, "", sym)
+        if (sym in want) {
+          print $i
+        }
+      }
+    }
+  }
+' "$WORK_DIR/expected_v14_71_names.txt" - | sort -u > "$ACTUAL_V14_71_EXPORTS"
+if ! diff -u "$WORK_DIR/expected_v14_71_exports.txt" "$ACTUAL_V14_71_EXPORTS"; then
+  echo "[FAIL] Part 6 TARGET_REAL defined 71 frozen v1.4 symbol name@@version mismatch" >&2
+  exit 1
+fi
+V14_71_COUNT="$(wc -l < "$ACTUAL_V14_71_EXPORTS" | tr -d ' ')"
+if [[ "$V14_71_COUNT" -ne 71 ]]; then
+  echo "[FAIL] Part 6 TARGET_REAL expected 71 frozen v1.4 defined exports, found $V14_71_COUNT" >&2
+  exit 1
+fi
+echo "Frozen v0.4.0 header SLUICE_1.4 -> SLUICE_1.5 compatibility probe passed (${SLC_1_4_COUNT}/7 SLUICE_1.4 UND exports + ${V14_71_COUNT}/71 TARGET_REAL name@@version diff-verified, direct TARGET_REAL link ZERO SLUICE_1.5 creep, deterministic 4-mod-8 & 36B/40B probes, LD_BIND_NOW=1)"
 
 # Part 3c: include/sluice/asio.hpp ELF symbol-version creep gate (4 positive TUs + 7 negative controls).
 # Release gate requires --asio-include <real_asio_dir>; never silently falls back to mock.

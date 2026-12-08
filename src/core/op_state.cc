@@ -157,7 +157,8 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
             c = next;
         }
 
-        /* 1b-wake: Wake non-blocking sync waiters BEFORE any user leaf_fn or user callback runs */
+        /* 1b-wake: Wake internal library SyncGateWaiter/SyncLaneWaiter condvars (never user callbacks)
+         * BEFORE any user leaf_fn (1c) or Pass-2 user callback runs */
         c = sync_rnd_head;
         while (c != nullptr) {
             OpState* next = c->next;
@@ -170,7 +171,13 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 const slc_err_t ec = static_cast<slc_err_t>(c->result_code);
                 const slc_lease_token_t tok = c->payload.gate.lease_token;
                 /* NEVER access `c` after waking sync waiter! */
-                cb(ctx, ec, tok);
+                {
+                    TlsCallbackScope cb_scope;
+                    cb(ctx, ec, tok);
+                }
+                if (fork_guard_generation() != saved_fork_gen) {
+                    return false;
+                }
             } else if (c->owner_kind == OpOwnerKind::ResourceLane) {
                 const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
                 const uint32_t permit_id = c->payload.lane.permit_id;
@@ -181,7 +188,13 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 if (op_ec == SLC_OK) {
                     ResourceLaneCore::complete_sync_handoff(done_ctx, permit_id, permit_ctx);
                 } else {
-                    done_cb(done_ctx, op_ec, SLC_OK);
+                    {
+                        TlsCallbackScope cb_scope;
+                        done_cb(done_ctx, op_ec, SLC_OK);
+                    }
+                    if (fork_guard_generation() != saved_fork_gen) {
+                        return false;
+                    }
                 }
             }
 

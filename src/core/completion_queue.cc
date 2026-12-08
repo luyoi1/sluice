@@ -92,7 +92,9 @@ slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
         return SLC_ERR_INVALID_ARG;
     }
 
-    fork_guard_ensure_registered();
+    if (!fork_guard_ensure_registered()) {
+        return SLC_ERR_NO_MEM;
+    }
     const uint64_t gen = fork_guard_generation();
 
     auto* cq = new (std::nothrow) CompletionQueueCore(gen, local_opts.wake_fn, local_opts.wake_ctx);
@@ -120,7 +122,7 @@ bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
     if (wake_fn_ != nullptr) {
         if (!wp_.exchange(true, std::memory_order_seq_cst)) { /* P3 */
             {
-                TlsCallbackScope cb_scope;
+                TlsCallbackScope cb_scope(SLC_THREAD_CTX_IN_WAKE_FN);
                 wake_fn_(wake_ctx_);
             }
             if (fork_guard_generation() != saved_fork_gen) {
@@ -183,6 +185,7 @@ void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out
         out_ev.user_tag = op->cq_user_tag;
         /* Zero writes to OpState */
     } else {
+        /* USER_NODE, GROUP_DRAINED, COMMITTER_DONE, and SLUICE_1.5 COMMITTER_READY CqNode events */
         auto* node = reinterpret_cast<CqNode*>(pop);
         out_ev.op_ec = static_cast<slc_err_t>(node->op_ec);
         out_ev.leaf_rc = static_cast<slc_err_t>(node->leaf_rc);

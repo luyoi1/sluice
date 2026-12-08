@@ -108,6 +108,9 @@ public:
 
     slc_err_t release(slc_lease_token_t lease) noexcept;
     slc_err_t shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept;
+    slc_err_t try_resize_lease(slc_lease_token_t lease, slc_lane_class_t new_cls,
+                               int64_t new_bytes) noexcept;
+    slc_err_t set_budget(int64_t new_total_bytes, int64_t new_fast_reserve_bytes) noexcept;
     slc_err_t destroy() noexcept;
 
     bool cancel_op_from_api(OpState* op) noexcept;
@@ -155,16 +158,21 @@ private:
     void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
     void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
                            bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
+    void drain_fifo_with_gen_locked(uint64_t drain_gen,
+                                    OpState*& batch_head, OpState*& batch_tail,
+                                    bool has_now_snapshot = false,
+                                    uint64_t now_snapshot_ms = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                  OpState*& batch_head, OpState*& batch_tail,
-                                 bool is_deadline_expire = false) noexcept;
+                                 bool is_deadline_expire = false,
+                                 bool count_cancellation = true) noexcept;
 
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
 
     EngineCore* const engine_;
-    const int64_t     total_bytes_;
-    const int64_t     fast_reserve_bytes_;
+    int64_t           total_bytes_;        /* Guarded by mu_ (updated by set_budget) */
+    int64_t           fast_reserve_bytes_; /* Guarded by mu_ (updated by set_budget) */
     const bool        clamp_oversized_;
     const uint32_t    max_waiters_total_;
     const uint32_t    max_waiters_slow_;
@@ -201,6 +209,14 @@ private:
     uint32_t   free_head_ = UINT32_MAX;
 
     std::atomic<uint32_t> pending_ops_{0};
+
+    struct BudgetSnapshotSlot {
+        std::atomic<int64_t> total_bytes{0};
+        std::atomic<int64_t> fast_reserve_bytes{0};
+    };
+    BudgetSnapshotSlot    stat_budget_slots_[2];
+    std::atomic<uint64_t> stat_budget_ver_{0u};
+    std::atomic<int64_t>  stat_total_bytes_{0}; /* Standalone acquire mirror for admission early-reject */
 
     std::atomic<int64_t>  stat_used_bytes_{0};
     std::atomic<int64_t>  stat_used_slow_bytes_{0};

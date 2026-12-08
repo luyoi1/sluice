@@ -7,15 +7,20 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SLUICE_EXPECTED_ABI_VERSION 0x00010400u
+#define SLUICE_EXPECTED_ABI_VERSION 0x00010500u
 
-static const char* const kExpectedExports[71] = {
+static const char* const kExpectedExports[80] = {
     "slc_abi_version",
     "slc_committer_create",
+    "slc_committer_create_ex",
     "slc_committer_destroy",
+    "slc_committer_drain_ready",
+    "slc_committer_finish",
     "slc_committer_get_stats",
     "slc_committer_notify_on_done",
+    "slc_committer_options_init",
     "slc_committer_submit",
+    "slc_committer_try_submit",
     "slc_committer_wait_all",
     "slc_cq_close",
     "slc_cq_create",
@@ -47,8 +52,10 @@ static const char* const kExpectedExports[71] = {
     "slc_gate_get_stats",
     "slc_gate_options_init",
     "slc_gate_release",
+    "slc_gate_set_budget",
     "slc_gate_shrink_lease",
     "slc_gate_try_acquire",
+    "slc_gate_try_resize_lease",
     "slc_group_create",
     "slc_group_destroy",
     "slc_group_get_stats",
@@ -74,6 +81,7 @@ static const char* const kExpectedExports[71] = {
     "slc_lane_run_async_prio",
     "slc_lane_run_sync",
     "slc_lane_run_sync_prio",
+    "slc_lane_set_limit",
     "slc_lane_try_acquire_permit",
     "slc_op_attrs_init",
     "slc_op_cancel",
@@ -81,6 +89,7 @@ static const char* const kExpectedExports[71] = {
     "slc_slot_unborrow",
     "slc_slot_workspace_ops_init",
     "slc_task_node_init",
+    "slc_thread_context_flags",
 };
 
 int wmain(int argc, wchar_t** argv) {
@@ -130,7 +139,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: %zu/71 symbols resolved, abi=0x%08x\n",
+    printf("Windows LoadLibraryW smoke passed: %zu/80 symbols resolved, abi=0x%08x\n",
            total, (unsigned)ver);
     return 0;
 }

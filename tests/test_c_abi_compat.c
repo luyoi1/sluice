@@ -144,15 +144,63 @@ typedef char slc_pin_gate_opts_size[(sizeof(slc_gate_options_t) == 64u) ? 1 : -1
 typedef char slc_pin_gate_opts_prealloc_off[(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u) ? 1 : -1];
 typedef char slc_pin_gate_opts_res1_off[(offsetof(slc_gate_options_t, reserved1) == 60u) ? 1 : -1];
 
+/* SLUICE_1.5 C99 compile-time layout assertions (Hunk 7) */
+#define SLC_C99_STATIC_ASSERT(name, cond) typedef char slc_c99_sa_##name[(cond) ? 1 : -1]
+typedef struct slc_err_align_probe_s {
+    char c;
+    slc_err_t x;
+} slc_err_align_probe_t;
+SLC_C99_STATIC_ASSERT(err_t_size, sizeof(slc_err_t) == 4u && sizeof(slc_err_t) == sizeof(int32_t));
+SLC_C99_STATIC_ASSERT(err_t_align, offsetof(slc_err_align_probe_t, x) == 4u);
+SLC_C99_STATIC_ASSERT(comm_opts_total_off, offsetof(slc_committer_options_t, total_items) == 8u);
+SLC_C99_STATIC_ASSERT(comm_opts_win_off, offsetof(slc_committer_options_t, max_reorder_window) == 16u);
+SLC_C99_STATIC_ASSERT(comm_opts_mode_off, offsetof(slc_committer_options_t, drain_mode) == 20u);
+SLC_C99_STATIC_ASSERT(comm_opts_sink_off, offsetof(slc_committer_options_t, sink_fn) == 24u);
+SLC_C99_STATIC_ASSERT(comm_opts_size_zero_pad,
+    (sizeof(void*) == 8u && sizeof(slc_committer_options_t) == 88u &&
+     offsetof(slc_committer_options_t, ready_user_ctx) == 64u &&
+     offsetof(slc_committer_options_t, ready_user_tag) == 72u &&
+     offsetof(slc_committer_options_t, flags) == 80u &&
+     offsetof(slc_committer_options_t, reserved0) == 84u) ||
+    (sizeof(void*) == 4u && sizeof(slc_committer_options_t) == 64u &&
+     offsetof(slc_committer_options_t, ready_user_ctx) == 44u &&
+     offsetof(slc_committer_options_t, ready_user_tag) == 48u &&
+     offsetof(slc_committer_options_t, flags) == 56u &&
+     offsetof(slc_committer_options_t, reserved0) == 60u));
+SLC_C99_STATIC_ASSERT(comm_stats_v11_prefix, offsetof(slc_committer_stats_t, done) + sizeof(uint32_t) == 32u);
+SLC_C99_STATIC_ASSERT(comm_stats_total64, offsetof(slc_committer_stats_t, total_items_64) == 32u);
+SLC_C99_STATIC_ASSERT(comm_stats_next64, offsetof(slc_committer_stats_t, next_commit_ord_64) == 40u);
+SLC_C99_STATIC_ASSERT(comm_stats_finished, offsetof(slc_committer_stats_t, finished) == 48u);
+SLC_C99_STATIC_ASSERT(comm_stats_mode, offsetof(slc_committer_stats_t, drain_mode) == 52u);
+SLC_C99_STATIC_ASSERT(comm_stats_size, sizeof(slc_committer_stats_t) == 56u);
+SLC_C99_STATIC_ASSERT(grp_stats_v11_prefix, offsetof(slc_group_stats_t, completed_tasks) + sizeof(uint64_t) == 56u);
+SLC_C99_STATIC_ASSERT(grp_stats_rep_err, offsetof(slc_group_stats_t, reported_error_count) == 56u);
+SLC_C99_STATIC_ASSERT(grp_stats_skipped, offsetof(slc_group_stats_t, skipped_cancelled_tasks) == 64u);
+SLC_C99_STATIC_ASSERT(grp_stats_min_err, offsetof(slc_group_stats_t, min_task_err) == 72u);
+SLC_C99_STATIC_ASSERT(grp_stats_min_ord, offsetof(slc_group_stats_t, min_task_err_ord) == 76u);
+SLC_C99_STATIC_ASSERT(grp_stats_first_err, offsetof(slc_group_stats_t, first_task_err) == 80u);
+SLC_C99_STATIC_ASSERT(grp_stats_first_ord, offsetof(slc_group_stats_t, first_task_err_ord) == 84u);
+SLC_C99_STATIC_ASSERT(grp_stats_term_reason, offsetof(slc_group_stats_t, term_reason) == 88u);
+SLC_C99_STATIC_ASSERT(grp_stats_term_ord, offsetof(slc_group_stats_t, term_ord) == 92u);
+SLC_C99_STATIC_ASSERT(grp_stats_size, sizeof(slc_group_stats_t) == 96u);
+SLC_C99_STATIC_ASSERT(lane_stats_v13_prefix, offsetof(slc_lane_stats_t, total_deadline_expired) + sizeof(uint64_t) == 72u);
+SLC_C99_STATIC_ASSERT(lane_stats_active_lim, offsetof(slc_lane_stats_t, active_limit_k) == 72u);
+SLC_C99_STATIC_ASSERT(lane_stats_res1, offsetof(slc_lane_stats_t, reserved1) == 76u);
+SLC_C99_STATIC_ASSERT(lane_stats_size, sizeof(slc_lane_stats_t) == 80u);
+
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_4);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_5);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
+    SLC_CHECK(SLC_COMMITTER_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);
+    SLC_CHECK(SLC_GROUP_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);
     SLC_CHECK(SLC_GATE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_3);
-    SLC_CHECK(SLC_LANE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_3);
+    SLC_CHECK(SLC_LANE_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);
     SLC_CHECK(SLC_LATENCY_HIST_ABI_VERSION == SLC_ABI_VERSION_1_3);
+    SLC_CHECK(SLC_COMMIT_OWNERSHIP_TAKEN == 2);
+    SLC_CHECK(strcmp(slc_err_str(SLC_COMMIT_OWNERSHIP_TAKEN), "SLC_COMMIT_OWNERSHIP_TAKEN") == 0);
     SLC_CHECK(SLC_LANE_PRIO_DEFAULT == UINT64_C(0x7FFFFFFFFFFFFFFF));
     SLC_CHECK(strcmp(slc_err_str(SLC_OK), "SLC_OK") == 0);
     SLC_CHECK(strcmp(slc_err_str(SLC_ERR_SELF_DESTROY), "SLC_ERR_SELF_DESTROY") == 0);

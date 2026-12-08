@@ -2,6 +2,7 @@
 
 #include "core/abi_utils.h"
 #include "core/completion_queue.h"
+#include "core/fork_guard.h"
 #include "core/group_core.h"
 #include "core/priority_pool.h"
 #include "core/timer_heap.h"
@@ -103,6 +104,10 @@ void sync_lane_done_cb(void* ctx, slc_err_t op_ec, slc_err_t leaf_rc) noexcept {
     w->cv.notify_one();
 }
 
+inline uint64_t pack_lane_limits(uint32_t active_limit, uint32_t fast_reserve) noexcept {
+    return (static_cast<uint64_t>(fast_reserve) << 32) | static_cast<uint64_t>(active_limit);
+}
+
 } // namespace
 
 void ResourceLaneCore::complete_sync_handoff(void* waiter_ctx,
@@ -122,6 +127,7 @@ ResourceLaneCore::ResourceLaneCore(EngineCore* engine, const slc_lane_options_t&
                                    uint32_t lane_tag) noexcept
     : engine_(engine),
       capacity_k_(opts.capacity_k),
+      active_limit_k_(opts.capacity_k),
       fast_reserve_k_(opts.fast_reserve_k),
       max_waiters_total_(opts.max_waiters_total),
       max_waiters_slow_(opts.max_waiters_slow),
@@ -130,7 +136,10 @@ ResourceLaneCore::ResourceLaneCore(EngineCore* engine, const slc_lane_options_t&
       token_mode_((opts.flags & SLC_LANE_FLAG_PERMIT_TOKEN) != 0u),
       lane_tag_(lane_tag),
       has_ops_(has_ops),
-      ops_(ops) {}
+      ops_(ops) {
+    stat_limit_pair_.store(pack_lane_limits(active_limit_k_, fast_reserve_k_),
+                           std::memory_order_release);
+}
 
 ResourceLaneCore::~ResourceLaneCore() noexcept {
     delete[] permits_;
@@ -306,14 +315,15 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
 }
 
 bool ResourceLaneCore::can_grant_fast_locked() const noexcept {
-    return active_permits_ < capacity_k_;
+    return active_permits_ < active_limit_k_;
 }
 
 bool ResourceLaneCore::can_grant_slow_locked() const noexcept {
-    if (active_permits_ < (capacity_k_ - fast_reserve_k_)) {
+    const uint32_t slow_limit = active_limit_k_ - fast_reserve_k_;
+    if (active_permits_ < slow_limit) {
         return true;
     }
-    if (fast_reserve_k_ == capacity_k_ && active_permits_ == 0u) {
+    if (fast_reserve_k_ == active_limit_k_ && active_permits_ == 0u) {
         if (fast_q_.empty() || fast_skip_count_ >= kMaxFastSkips) {
             return true;
         }
@@ -322,10 +332,10 @@ bool ResourceLaneCore::can_grant_slow_locked() const noexcept {
 }
 
 bool ResourceLaneCore::slow_quota_saturated_locked() const noexcept {
-    if (fast_reserve_k_ == capacity_k_) {
+    if (fast_reserve_k_ == active_limit_k_) {
         return active_slow_permits_ > 0u;
     }
-    return active_slow_permits_ >= (capacity_k_ - fast_reserve_k_);
+    return active_slow_permits_ >= (active_limit_k_ - fast_reserve_k_);
 }
 
 uint32_t ResourceLaneCore::alloc_permit_locked(slc_lane_class_t cls, uint64_t now_ns) noexcept {
@@ -709,6 +719,7 @@ bool ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept 
     if (engine_->is_fork_poisoned()) {
         return false;
     }
+    const uint64_t entry_fork_gen = fork_guard_generation();
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
     {
@@ -716,12 +727,13 @@ bool ResourceLaneCore::release_permit_and_dispatch(uint32_t permit_id) noexcept 
         free_permit_locked(permit_id);
         drain_fifo_locked(batch_head, batch_tail);
     }
+    /* WC-MC1 / P1-F1: NEVER dereference `this` or `this->engine_` after unlocking mu_ / dispatching callbacks. */
     if (batch_head != nullptr) {
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return false;
         }
     }
-    return !engine_->is_fork_poisoned();
+    return fork_guard_generation() == entry_fork_gen;
 }
 
 slc_err_t ResourceLaneCore::run_async(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -784,6 +796,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     if (engine_->is_fork_poisoned() || (cq != nullptr && cq->is_fork_poisoned())) {
         return SLC_ERR_FORK_POISONED;
     }
+    const uint64_t entry_fork_gen = fork_guard_generation();
     if (grp != nullptr && grp->engine() != engine_) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -830,7 +843,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             TlsCallbackScope cb_scope;
             leaf_rc = leaf_fn(pid, pctx, leaf_ctx);
         }
-        if (engine_->is_fork_poisoned()) {
+        if (fork_guard_generation() != entry_fork_gen) {
             return SLC_ERR_FORK_POISONED;
         }
         if (track_latency_) {
@@ -849,7 +862,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
                 return SLC_ERR_FORK_POISONED;
             }
         }
-        if (engine_->is_fork_poisoned()) {
+        if (fork_guard_generation() != entry_fork_gen) {
             return SLC_ERR_FORK_POISONED;
         }
 
@@ -888,6 +901,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
         return SLC_ERR_ENGINE_CLOSING;
     }
     if (sync_block_scope != nullptr && !sync_block_scope->enter_if_needed()) {
+        if (cq != nullptr) {
+            cq->release_binding();
+        }
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1080,6 +1096,7 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    const uint64_t entry_fork_gen = fork_guard_generation();
     if (!token_mode_ || token == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1104,12 +1121,13 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
         drain_fifo_locked(batch_head, batch_tail);
     }
 
+    /* WC-MC1 / MC-D5: NEVER dereference `this` or `this->engine_` after unlocking mu_ / dispatching callbacks. */
     if (batch_head != nullptr) {
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
     }
-    return engine_->is_fork_poisoned() ? SLC_ERR_FORK_POISONED : SLC_OK;
+    return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
 }
 
 slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -1127,6 +1145,7 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    const uint64_t entry_fork_gen = fork_guard_generation();
     if (tls_in_any_sluice_callback()) {
         return SLC_ERR_WOULD_DEADLOCK;
     }
@@ -1166,7 +1185,7 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
         TlsCallbackScope cb_scope;
         leaf_rc = leaf_fn(waiter.permit_id, waiter.permit_ctx, leaf_ctx);
     }
-    if (engine_->is_fork_poisoned()) {
+    if (fork_guard_generation() != entry_fork_gen) {
         return SLC_ERR_FORK_POISONED;
     }
     if (track_latency_) {
@@ -1349,12 +1368,54 @@ slc_err_t ResourceLaneCore::destroy() noexcept {
     return SLC_OK;
 }
 
+slc_err_t ResourceLaneCore::set_limit(uint32_t new_active_limit,
+                                      uint32_t new_fast_reserve_k) noexcept {
+    if (new_active_limit == 0u || new_active_limit > capacity_k_ ||
+        new_fast_reserve_k > new_active_limit) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    EngineCore* const eng = engine_;
+    if (eng->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    const uint64_t entry_fork_gen = fork_guard_generation();
+
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (closing_ || eng->is_closing()) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        if (new_active_limit == active_limit_k_ &&
+            new_fast_reserve_k == fast_reserve_k_) {
+            return SLC_OK;
+        }
+        active_limit_k_ = new_active_limit;
+        fast_reserve_k_ = new_fast_reserve_k;
+        stat_limit_pair_.store(pack_lane_limits(active_limit_k_, fast_reserve_k_),
+                               std::memory_order_release);
+        drain_fifo_locked(batch_head, batch_tail);
+    }
+
+    /* WC-MC1 / MC-D5: NEVER dereference `this` or `eng` after unlocking mu_ / dispatching callbacks. */
+    if (batch_head != nullptr) {
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+}
+
 slc_err_t ResourceLaneCore::get_stats(slc_lane_stats_t& out) const noexcept {
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    const uint64_t lim_pair = stat_limit_pair_.load(std::memory_order_acquire);
     out.capacity_k = capacity_k_;
-    out.fast_reserve_k = fast_reserve_k_;
+    out.active_limit_k = static_cast<uint32_t>(lim_pair & UINT64_C(0xFFFFFFFF));
+    out.fast_reserve_k = static_cast<uint32_t>(lim_pair >> 32);
+    out.reserved1 = 0u;
     out.active_permits = stat_active_permits_.load(std::memory_order_relaxed);
     out.reserved0 = 0u;
     out.queued_fast = stat_queued_fast_.load(std::memory_order_relaxed);

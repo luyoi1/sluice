@@ -597,11 +597,11 @@ inline ThrowingTaskAwaiter<U> ThrowingTaskPromise<void>::await_transform(
     return std::move(child).operator co_await();
 }
 
-template <typename T>
+template <typename T, bool UseV15Check = (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>
 inline T run_sync_wait_throwing(slc_engine_t eng_or_null,
                                 ThrowingTask<T>&& task,
                                 CoroCqDispatcher* disp_or_null) {
-    if (!check_sync_wait_context(eng_or_null)) {
+    if (!check_sync_wait_context_dispatch<UseV15Check>(eng_or_null)) {
         throw SluiceError(Error::would_deadlock);
     }
     if (disp_or_null != nullptr) {
@@ -714,26 +714,52 @@ template <typename PinnedAwaiter,
           std::enable_if_t<detail::is_non_task_expected_awaiter_v<PinnedAwaiter>, int> = 0>
 void or_throw(PinnedAwaiter&&, const char* = nullptr) = delete;
 
-// --- 4 sync_wait(ThrowingTask<T>&&, ...) overloads ---
+// --- 4 sync_wait(ThrowingTask<T>&&, ...) overloads (0 @SLUICE_1.5 creep when macro == 0) ---
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(ThrowingTask<T>&& task) {
-    return detail::run_sync_wait_throwing<T>(nullptr, std::move(task), nullptr);
+    return detail::run_sync_wait_throwing<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        nullptr, std::move(task), nullptr);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(Engine& eng, ThrowingTask<T>&& task) {
-    return detail::run_sync_wait_throwing<T>(eng.native_handle(), std::move(task), nullptr);
+    return detail::run_sync_wait_throwing<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        eng.native_handle(), std::move(task), nullptr);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(ThrowingTask<T>&& task, CoroCqDispatcher& disp) {
-    return detail::run_sync_wait_throwing<T>(nullptr, std::move(task), &disp);
+    return detail::run_sync_wait_throwing<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        nullptr, std::move(task), &disp);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(Engine& eng, ThrowingTask<T>&& task, CoroCqDispatcher& disp) {
-    return detail::run_sync_wait_throwing<T>(eng.native_handle(), std::move(task), &disp);
+    return detail::run_sync_wait_throwing<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        eng.native_handle(), std::move(task), &disp);
+}
+
+// --- Explicit SLUICE_1.5 4 sync_wait_checked(ThrowingTask<T>&&, ...) overloads ---
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(ThrowingTask<T>&& task) {
+    return detail::run_sync_wait_throwing<T, true>(nullptr, std::move(task), nullptr);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Engine& eng, ThrowingTask<T>&& task) {
+    return detail::run_sync_wait_throwing<T, true>(eng.native_handle(), std::move(task), nullptr);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(ThrowingTask<T>&& task, CoroCqDispatcher& disp) {
+    return detail::run_sync_wait_throwing<T, true>(nullptr, std::move(task), &disp);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Engine& eng, ThrowingTask<T>&& task, CoroCqDispatcher& disp) {
+    return detail::run_sync_wait_throwing<T, true>(eng.native_handle(), std::move(task), &disp);
 }
 
 } // namespace coro

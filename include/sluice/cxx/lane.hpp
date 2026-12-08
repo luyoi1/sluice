@@ -76,6 +76,7 @@ struct LaneStats {
     uint64_t total_cancellations = 0u;
     uint64_t total_overloaded = 0u;
     uint64_t total_deadline_expired = 0u;
+    uint32_t active_limit_k = 0u;
 };
 
 struct LaneLatency {
@@ -572,6 +573,13 @@ public:
         return finish_run_outcome(rc, leaf_rc, op);
     }
 
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) const noexcept {
+        return status_from_raw(
+            slc_lane_set_limit(handle_, new_active_limit, new_fast_reserve_k));
+    }
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
         slc_lane_stats_t raw{};
         raw.struct_size = static_cast<uint32_t>(sizeof(raw));
@@ -589,8 +597,12 @@ public:
         out.queued_slow = raw.queued_slow;
         out.total_runs = raw.total_runs;
         out.total_cancellations = raw.total_cancellations;
-        out.total_overloaded = raw.total_overloaded;
-        out.total_deadline_expired = raw.total_deadline_expired;
+        out.total_overloaded =
+            (raw.abi_version >= SLC_ABI_VERSION_1_3) ? raw.total_overloaded : 0u;
+        out.total_deadline_expired =
+            (raw.abi_version >= SLC_ABI_VERSION_1_3) ? raw.total_deadline_expired : 0u;
+        out.active_limit_k =
+            (raw.abi_version >= SLC_ABI_VERSION_1_5) ? raw.active_limit_k : raw.capacity_k;
         return out;
     }
 
@@ -672,6 +684,12 @@ public:
     [[nodiscard]] constexpr slc_lane_t native_handle() const noexcept { return untyped_.native_handle(); }
     [[nodiscard]] constexpr bool valid() const noexcept { return untyped_.valid(); }
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return untyped_.valid(); }
+
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) const noexcept {
+        return untyped_.set_limit(new_active_limit, new_fast_reserve_k);
+    }
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
         return untyped_.stats();
@@ -1562,6 +1580,12 @@ public:
             cls, attrs, storage, leaf_fn, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept {
+        return ref().set_limit(new_active_limit, new_fast_reserve_k);
+    }
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
         return ref().stats();
     }
@@ -2058,6 +2082,12 @@ public:
             cls, attrs, storage, leaf_ctx, done_cb, done_ctx, ordinal, group);
     }
 
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept {
+        return ref().set_limit(new_active_limit, new_fast_reserve_k);
+    }
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return ref().latency(); }
     [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept { return ref().wait_latency(); }
@@ -2542,6 +2572,13 @@ public:
         return status_from_raw(slc_lane_release_permit(handle_, token));
     }
 
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) const noexcept {
+        return status_from_raw(
+            slc_lane_set_limit(handle_, new_active_limit, new_fast_reserve_k));
+    }
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
         return LaneRef::from_native(handle_).stats();
     }
@@ -2663,6 +2700,12 @@ public:
             return Error::type_mismatch;
         }
         return TypedPermitAcquireOutcome<PermitT>::make_granted(std::move(typed_guard));
+    }
+
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) const noexcept {
+        return untyped_.set_limit(new_active_limit, new_fast_reserve_k);
     }
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return untyped_.stats(); }
@@ -2792,6 +2835,12 @@ public:
         return ref().release_permit_raw(token);
     }
 
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept {
+        return ref().set_limit(new_active_limit, new_fast_reserve_k);
+    }
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return ref().latency(); }
     [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
@@ -2899,6 +2948,12 @@ public:
         LaneClass cls, const OpAttrs& attrs, CheckedOpStorage& storage,
         void* cq_ctx = nullptr, uint32_t ordinal = 0u, GroupRef group = {}) const noexcept {
         return ref().acquire_permit_async(cls, attrs, storage, cq_ctx, ordinal, group);
+    }
+
+    /// @SLUICE_1.5 dynamic soft concurrency limit within fixed capacity_k.
+    [[nodiscard]] Status set_limit(
+        uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept {
+        return ref().set_limit(new_active_limit, new_fast_reserve_k);
     }
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }

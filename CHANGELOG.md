@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-07
+
+### Added
+- **`SLUICE_1.5` C99 ABI (+9 symbols, 80 total exports; `MACHO_CURRENT_VERSION 1.5.0`; Wave C #29 & Wave D #30)**:
+  - **Streaming & `MANUAL_PULL` `OrderedCommitter`**: `slc_committer_options_init`, `slc_committer_create_ex`, `slc_committer_try_submit`, `slc_committer_finish`, and `slc_committer_drain_ready` supporting unbounded 64-bit ordinal streams (`total_items == 0`), `SLC_COMMIT_OWNERSHIP_TAKEN` sink ownership handoff, `SLC_COMMITTER_DRAIN_MANUAL_PULL` host-driven draining, and persistent `SLC_CQ_EVENT_COMMITTER_READY` wakeups on a bound `CompletionQueue`.
+  - **Online `ByteGate` & `ResourceLane` capacity resizing**: `slc_gate_set_budget` (F-3 atomic lease-pool migration + F-4 shrink/debt drain with zero leaked leases), `slc_gate_try_resize_lease` (in-place lease grow/shrink), and `slc_lane_set_limit` (dynamic `capacity_k` / `fast_reserve_k` adjustment for both callback and Token Mode lanes).
+  - **Thread context introspection**: `slc_thread_context_flags` (`SLC_THREAD_CTX_IN_WORKER`, `SLC_THREAD_CTX_IN_CALLBACK`, `SLC_THREAD_CTX_IN_TIMER`) for lock-free caller-context checks.
+  - **Versioned `SLUICE_1.5` stats tail extensions**: Extended `slc_gate_stats_t`, `slc_lane_stats_t`, and `slc_committer_stats_t` with alignment-safe `memcpy` writeback and `struct_size` negotiation, preserving 100% binary compatibility for `SLUICE_1.0`..`1.4` callers.
+- **First-class C++17/20 & C++20 coroutine bindings for `SLUICE_1.5` (`<sluice/cxx/*.hpp>`, `<sluice/cxx/coro.hpp>`)**:
+  - Added `CommitPullResult`, `ThreadContextFlags` + `thread_context_flags()`, `CommitterConfig`, `StreamingOrderedCommitter`, `TypedStreamingCommitter` (with exact 64-bit ordinal anti-narrowing traits and dispatchers), `ByteGate`/`ByteGateRef::set_budget`, and `ResourceLane`/`TokenResourceLane`/`LaneRef`/`TokenLaneRef::set_limit`.
+  - Added `CommitterReadyWaitState`, `coro::wait_committer_ready`, zero-allocation cooperative `coro::yield_on`, and zero-`SLUICE_1.5`-symbol-creep `coro::sync_wait` / `coro::sync_wait_checked` in `<sluice/cxx/coro.hpp>`.
+  - Added `examples/cxx_streaming_committer_resize.cc` (`example_cxx_streaming_committer_resize`) and full C++17/20 runtime/noexcept/ABI test suites (`test_v06_sluice15_core`, `test_v06_abi_v14_compat`, `test_v06_cxx_noexcept_{cxx17,cxx20}`, `test_v06_cxx_runtime` with `--require-measured` cross-DSO zero-allocation verification).
+- **Formal verification & `SLUICE_1.4 -> 1.5` ABI compatibility**:
+  - Added two exhaustive BFS model checkers: `formal/check_committer_lifecycle.py` (`--self-test` 8/8) and `formal/check_resize_lifecycle.py` (`--self-test` 10/10), alongside unchanged `formal/check_op_lifecycle.py`.
+  - Froze `tests/abi/v1_4/sluice/sluice_c.h` (`test_v06_abi_v14_compat`) and expanded `tests/scripts/test_abi_1_0_compat.sh` with Part 6 (`SLUICE_1.4 -> 1.5`) drop-in ABI compatibility and 80-symbol ELF bucket verification.
+
 ## [0.5.1] - 2026-12-07
 
 ### Fixed

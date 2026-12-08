@@ -1568,6 +1568,8 @@ struct SyncWaitHelper;
 struct CoroCqRecord {
     using DispatchFn = void (*)(CoroCqRecord* self, const slc_cq_event_t* ev_or_null) noexcept;
     static constexpr std::uintptr_t kUnregisteredTag = 1u;
+    static constexpr std::uintptr_t kPersistentBit   = 2u;
+    static constexpr std::uintptr_t kTagMask         = 3u;
 
     DispatchFn    dispatch_fn   = nullptr;
     CoroCqRecord* next_deferred = nullptr;
@@ -1576,6 +1578,19 @@ struct CoroCqRecord {
     [[nodiscard]] bool is_active_registered() const noexcept {
         return reinterpret_cast<std::uintptr_t>(next_active) != kUnregisteredTag;
     }
+    [[nodiscard]] bool is_persistent_registered() const noexcept {
+        const std::uintptr_t v = reinterpret_cast<std::uintptr_t>(next_active);
+        return (v != kUnregisteredTag) && ((v & kPersistentBit) != 0u);
+    }
+    [[nodiscard]] CoroCqRecord* next_active_ptr() const noexcept {
+        return reinterpret_cast<CoroCqRecord*>(
+            reinterpret_cast<std::uintptr_t>(next_active) & ~kTagMask);
+    }
+    void set_next_active(CoroCqRecord* next, bool persistent) noexcept {
+        const std::uintptr_t raw = reinterpret_cast<std::uintptr_t>(next);
+        assert((raw & kTagMask) == 0u);
+        next_active = reinterpret_cast<CoroCqRecord*>(raw | (persistent ? kPersistentBit : 0u));
+    }
     void mark_unregistered() noexcept {
         next_active = reinterpret_cast<CoroCqRecord*>(kUnregisteredTag);
     }
@@ -1583,11 +1598,23 @@ struct CoroCqRecord {
 
 static_assert(sizeof(CoroCqRecord) == 24u || sizeof(void*) != 8u,
               "CoroCqRecord must be 24B on 64-bit platforms");
+static_assert(alignof(CoroCqRecord) >= 4u,
+              "CoroCqRecord alignment must leave low 2 bits free for active/persistent tags");
 
 namespace detail {
 
 template <typename Owner>
 struct OwnedCqRecord : CoroCqRecord {
+    Owner* owner = nullptr;
+};
+
+// R2-B1: Persistent READY record carries expected_tag WITHOUT growing CoroCqRecord (stays 24B).
+struct PersistentCqRecord : CoroCqRecord {
+    uint64_t expected_tag = 0u;
+};
+
+template <typename Owner>
+struct OwnedPersistentCqRecord : PersistentCqRecord {
     Owner* owner = nullptr;
 };
 
@@ -1750,9 +1777,10 @@ public:
                         poke_armed_.store(false, std::memory_order_seq_cst);
                         continue;
                     }
-                    // P1-B1: Match ev.user_ctx by pointer identity against active registered
+                    // P1-B1 + B3 + R2-B1: Match ev.user_ctx by pointer identity (plus event kind and
+                    // bound expected_tag for persistent READY records) against active registered
                     // CoroCqRecord entries WITHOUT dereferencing unknown host pointers.
-                    CoroCqRecord* const rec = take_active_cq_record(ev.user_ctx);
+                    CoroCqRecord* const rec = take_active_cq_record(ev.user_ctx, ev.kind, ev.user_tag);
                     if (rec != nullptr) {
                         if (rec->dispatch_fn != nullptr) {
                             rec->dispatch_fn(rec, &ev);
@@ -1953,6 +1981,9 @@ private:
     friend class LaneRunAwaiter;
     friend class GroupDrainAwaiter;
     friend class CommitterDoneAwaiter;
+    friend class CommitterReadyWaitState;
+    friend class CommitterReadyAwaiter;
+    friend class YieldOnCqAwaiter;
 
     static constexpr uint64_t    kClosingBit = uint64_t{1} << 63;
     static constexpr std::size_t kActiveBuckets = 16u;
@@ -1962,17 +1993,25 @@ private:
         return static_cast<std::size_t>((addr >> 4) ^ (addr >> 12)) & (kActiveBuckets - 1u);
     }
 
-    // P1-B1 + P3-M1: Intrusive O(1) active-record registry (never called inside L0 callbacks).
-    // Restricted to built-in CQ awaiters holding CoroCqUsageGuard so active_buckets_ is
-    // guaranteed empty once is_quiesced() holds.
+    // P1-B1 + P3-M1 + R3-B1 + R2-B1: Intrusive O(1) active-record registry (never called inside L0 callbacks).
+    // One-shot records are unlinked on dispatch; persistent records (MANUAL_PULL READY edge) MUST
+    // register via register_persistent_cq_record(detail::PersistentCqRecord*) so expected_tag is guaranteed.
     void register_cq_record(CoroCqRecord* rec) noexcept {
+        register_cq_record_impl(rec, false);
+    }
+
+    void register_persistent_cq_record(detail::PersistentCqRecord* rec) noexcept {
+        register_cq_record_impl(rec, true);
+    }
+
+    void register_cq_record_impl(CoroCqRecord* rec, bool persistent) noexcept {
         if (rec == nullptr) {
             return;
         }
         const std::size_t b = active_bucket_index(rec);
         detail::SpinLockGuard lk(active_lock_);
         assert(!rec->is_active_registered() && "CoroCqRecord registered twice");
-        rec->next_active = active_buckets_[b];
+        rec->set_next_active(active_buckets_[b], persistent);
         active_buckets_[b] = rec;
     }
 
@@ -1985,14 +2024,21 @@ private:
         if (!rec->is_active_registered()) {
             return;
         }
-        CoroCqRecord** pp = &active_buckets_[b];
-        while (*pp != nullptr) {
-            if (*pp == rec) {
-                *pp = rec->next_active;
+        CoroCqRecord* prev = nullptr;
+        CoroCqRecord* cur = active_buckets_[b];
+        while (cur != nullptr) {
+            CoroCqRecord* const next = cur->next_active_ptr();
+            if (cur == rec) {
+                if (prev != nullptr) {
+                    prev->set_next_active(next, prev->is_persistent_registered());
+                } else {
+                    active_buckets_[b] = next;
+                }
                 rec->mark_unregistered();
                 return;
             }
-            pp = &(*pp)->next_active;
+            prev = cur;
+            cur = next;
         }
         rec->mark_unregistered();
     }
@@ -2006,21 +2052,39 @@ private:
         }
     }
 
-    CoroCqRecord* take_active_cq_record(void* raw_ctx) noexcept {
+    CoroCqRecord* take_active_cq_record(void* raw_ctx, uint32_t event_kind, uint64_t event_tag) noexcept {
         if (raw_ctx == nullptr) {
             return nullptr;
         }
         const std::size_t b = active_bucket_index(raw_ctx);
         detail::SpinLockGuard lk(active_lock_);
-        CoroCqRecord** pp = &active_buckets_[b];
-        while (*pp != nullptr) {
-            CoroCqRecord* const cur = *pp;
+        CoroCqRecord* prev = nullptr;
+        CoroCqRecord* cur = active_buckets_[b];
+        while (cur != nullptr) {
+            CoroCqRecord* const next = cur->next_active_ptr();
             if (static_cast<void*>(cur) == raw_ctx) {
-                *pp = cur->next_active;
+                if (cur->is_persistent_registered()) {
+                    // B3 + R2-B1: Persistent records belong exclusively to SLC_CQ_EVENT_COMMITTER_READY
+                    // AND must match the bound expected_tag. If a host shares the CQ and posts a
+                    // USER_NODE or a second committer's READY event carrying the same user_ctx address
+                    // with a different user_tag, keep the persistent record registered and fall through
+                    // to external_event_fn_.
+                    if (event_kind != SLC_CQ_EVENT_COMMITTER_READY ||
+                        static_cast<const detail::PersistentCqRecord*>(cur)->expected_tag != event_tag) {
+                        return nullptr;
+                    }
+                    return cur;
+                }
+                if (prev != nullptr) {
+                    prev->set_next_active(next, prev->is_persistent_registered());
+                } else {
+                    active_buckets_[b] = next;
+                }
                 cur->mark_unregistered();
                 return cur;
             }
-            pp = &cur->next_active;
+            prev = cur;
+            cur = next;
         }
         return nullptr;
     }
@@ -2136,10 +2200,19 @@ static_assert(sizeof(CoroCqUsageGuard) == sizeof(void*),
               "CoroCqUsageGuard must be pointer-sized");
 
 // ============================================================================
-// 6. Zero-Heavy-Header sync_wait (B02 + B05 + M06 + M06-R2-01 + A6)
+// 6. Zero-Heavy-Header sync_wait (B02 + B05 + M06 + M06-R2-01 + A6 + SLUICE_1.5)
 // ============================================================================
 
-// Single extension seam for v0.6.0 SLUICE_1.5 slc_thread_context_flags().
+// Program-wide opt-in macro for default coro::sync_wait() overloads (default 0 preserves
+// zero @SLUICE_1.5 symbol-version creep even under -O0 -fno-inline!).
+// ODR CONTRACT (D-M13): SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT MUST have the exact same value
+// (0 or 1) across ALL translation units linked into a program. For per-callsite / per-TU
+// opt-in without changing this macro, call coro::sync_wait_checked(...) directly.
+#ifndef SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT
+#  define SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT 0
+#endif
+
+// Legacy SLUICE_1.0-only context check (imported by default sync_wait when macro == 0).
 // P1-B5: Rejects reentrant sync_wait from ANY active CoroCqDispatcher::drain_once() stack on
 // this thread (covering all sync_wait overloads, with or without an explicit dispatcher arg),
 // and checks slc_engine_in_worker_thread(eng_or_null) when an Engine handle is supplied.
@@ -2153,11 +2226,35 @@ static_assert(sizeof(CoroCqUsageGuard) == sizeof(void*),
     return Status::ok();
 }
 
+// Explicit SLUICE_1.5 universal context check (instantiated ONLY when UseV15Check == true).
+[[nodiscard]] inline Status check_sync_wait_context_v15() noexcept {
+    if (in_any_cq_drain_on_this_thread()) {
+        return Error::would_deadlock;
+    }
+    const uint32_t f = slc_thread_context_flags(); // @SLUICE_1.5
+    if ((f & (SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER)) != 0u) {
+        return Error::would_deadlock;
+    }
+    return Status::ok();
+}
+
+// R3-M8: Compile-time dispatch via `if constexpr` guarantees that UseV15Check == false NEVER
+// ODR-uses `check_sync_wait_context_v15()` / `slc_thread_context_flags@SLUICE_1.5` even at -O0 -fno-inline!
+template <bool UseV15Check>
+[[nodiscard]] inline Status check_sync_wait_context_dispatch(slc_engine_t eng_or_null) noexcept {
+    if constexpr (UseV15Check) {
+        (void)eng_or_null;
+        return check_sync_wait_context_v15();
+    } else {
+        return check_sync_wait_context(eng_or_null);
+    }
+}
+
 struct SyncWaitHelper {
-    template <typename T>
-    static T run(slc_engine_t eng_or_null, Task<T>&& task, CoroCqDispatcher* disp_or_null) noexcept(
+    template <typename T, bool UseV15Check = (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>
+    static T run_impl(slc_engine_t eng_or_null, Task<T>&& task, CoroCqDispatcher* disp_or_null) noexcept(
         std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
-        if (!check_sync_wait_context(eng_or_null)) {
+        if (!check_sync_wait_context_dispatch<UseV15Check>(eng_or_null)) {
             return return_coro_lib_error<T>("sync_wait", Error::would_deadlock);
         }
         if (disp_or_null != nullptr) {
@@ -2225,6 +2322,13 @@ struct SyncWaitHelper {
         }
     }
 
+    template <typename T>
+    static T run(slc_engine_t eng_or_null, Task<T>&& task, CoroCqDispatcher* disp_or_null) noexcept(
+        std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+        return run_impl<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+            eng_or_null, std::move(task), disp_or_null);
+    }
+
     static std::atomic<uint32_t>* wake_epoch_ptr(CoroCqDispatcher* disp) noexcept {
         return (disp != nullptr) ? &disp->wake_epoch_ : nullptr;
     }
@@ -2232,28 +2336,58 @@ struct SyncWaitHelper {
 
 } // namespace detail
 
+// Default 4 sync_wait(Task<T>&&, ...) overloads: 0 @SLUICE_1.5 creep when macro == 0 (even -O0 -fno-inline).
 template <typename T>
 [[nodiscard]] inline T sync_wait(Task<T>&& task) noexcept(
     std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
-    return detail::SyncWaitHelper::run<T>(nullptr, std::move(task), nullptr);
+    return detail::SyncWaitHelper::run_impl<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        nullptr, std::move(task), nullptr);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(Engine& eng, Task<T>&& task) noexcept(
     std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
-    return detail::SyncWaitHelper::run<T>(eng.native_handle(), std::move(task), nullptr);
+    return detail::SyncWaitHelper::run_impl<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        eng.native_handle(), std::move(task), nullptr);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(Task<T>&& task, CoroCqDispatcher& disp) noexcept(
     std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
-    return detail::SyncWaitHelper::run<T>(nullptr, std::move(task), &disp);
+    return detail::SyncWaitHelper::run_impl<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        nullptr, std::move(task), &disp);
 }
 
 template <typename T>
 [[nodiscard]] inline T sync_wait(Engine& eng, Task<T>&& task, CoroCqDispatcher& disp) noexcept(
     std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
-    return detail::SyncWaitHelper::run<T>(eng.native_handle(), std::move(task), &disp);
+    return detail::SyncWaitHelper::run_impl<T, (SLUICE_CXX_SYNC_WAIT_USE_V15_CONTEXT != 0)>(
+        eng.native_handle(), std::move(task), &disp);
+}
+
+// Explicit SLUICE_1.5 4 sync_wait_checked(Task<T>&&, ...) overloads: always checks slc_thread_context_flags().
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Task<T>&& task) noexcept(
+    std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+    return detail::SyncWaitHelper::run_impl<T, true>(nullptr, std::move(task), nullptr);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Engine& eng, Task<T>&& task) noexcept(
+    std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+    return detail::SyncWaitHelper::run_impl<T, true>(eng.native_handle(), std::move(task), nullptr);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Task<T>&& task, CoroCqDispatcher& disp) noexcept(
+    std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+    return detail::SyncWaitHelper::run_impl<T, true>(nullptr, std::move(task), &disp);
+}
+
+template <typename T>
+[[nodiscard]] inline T sync_wait_checked(Engine& eng, Task<T>&& task, CoroCqDispatcher& disp) noexcept(
+    std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+    return detail::SyncWaitHelper::run_impl<T, true>(eng.native_handle(), std::move(task), &disp);
 }
 
 // ============================================================================
@@ -5026,6 +5160,664 @@ private:
     std::atomic<uint32_t>       remaining_{0u};
     detail::TwoTierErrorTracker err_tracker_{};
 };
+
+// ============================================================================
+// 11. SLUICE_1.5 MANUAL_PULL CommitterReadyWaitState, CommitterReadyAwaiter &
+//     Zero-Alloc Cooperative YieldOnCqAwaiter (R3-B1 / R3-M9 / R3-M10 / R3-m1 / MC-D8)
+// ============================================================================
+
+struct CommitterWakeResult {
+    bool   is_done = false;
+    Status done_status = Status::ok();
+};
+
+class CommitterReadyAwaiter;
+
+/**
+ * Non-movable long-lived wait/retirement state block for SLUICE_1.5 MANUAL_PULL OrderedCommitter.
+ * Supports same OR distinct ready_disp / done_disp (arbitrary thread concurrency via SpinLockGuard).
+ *
+ * Lifecycle ownership contract (M8):
+ *   Setup/teardown methods (bind_config, abort_bind_before_create, register_done, begin_retire)
+ *   are intended to be called serially by a single lifecycle owner (and handed off before retire);
+ *   their state checks and in-progress reservations are additionally guarded by lock_.
+ *
+ * Safe destruction condition (enforced in ~CommitterReadyWaitState):
+ *   1. All concurrent committer calls, pump coroutines, every CommitterReadyAwaiter, AND every
+ *      host awaiter borrowing done_token() (e.g. wait_host_writable) MUST have completed their
+ *      CancelCallbackNode::unregister() and exited/joined BEFORE calling begin_retire()
+ *      (active_awaiters_ == 0 && !reg_in_progress_ && 0 remaining callbacks in done_cancel_src_);
+ *   2. comm.close() returned Status::ok() (releases persistent ready_cq binding; Lifetime A/B boundary);
+ *   3. begin_retire() was called BEFORE slc_cq_close(ready_cq) and returned Status::ok() (posts FIFO
+ *      retire_fence_node_ registered as one-shot in ready_disp; on error, failure is latched in
+ *      retire_post_rc_ with kRetireFailed so repeated calls never mask it);
+ *   4. ready_disp and done_disp have been drained (each by its own single consumer) until
+ *      is_retired() == true:
+ *      (a) retire_state_ == kRetireStarted && active_awaiters_ == 0;
+ *      (b) on_retire_fence_dispatch ran -> unregistered persistent ready_rec_, released
+ *          ready_disp_guard_, and stored ready_fenced_ = true;
+ *      (c) on_done_dispatch ran (if done_registered_) -> ran done_cancel_src_.request_cancel(),
+ *          released done_disp_guard_, and stored done_dispatched_ = true.
+ */
+class CommitterReadyWaitState {
+public:
+    CommitterReadyWaitState() noexcept = default;
+    CommitterReadyWaitState(const CommitterReadyWaitState&) = delete;
+    CommitterReadyWaitState& operator=(const CommitterReadyWaitState&) = delete;
+    CommitterReadyWaitState(CommitterReadyWaitState&&) = delete;
+    CommitterReadyWaitState& operator=(CommitterReadyWaitState&&) = delete;
+
+    ~CommitterReadyWaitState() noexcept {
+        if ((ready_bound_ || done_registered_) && !is_retired()) {
+            ::sluice::cxx::detail::fatal_dtor_error("CommitterReadyWaitState", Error::busy);
+        }
+        if (active_awaiters_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("CommitterReadyWaitState", Error::busy);
+        }
+        // done_cancel_src_ destructor also enforces zero remaining CancelCallbackNode/active callbacks.
+    }
+
+    // R2-B1 / F4: The persistent READY record is routed by the exact tuple
+    // `(ready_user_ctx, SLC_CQ_EVENT_COMMITTER_READY, ready_user_tag)`.
+    // `bind_config` binds this CommitterReadyWaitState's routing key `(ready_user_ctx, ready_user_tag)`
+    // exclusively to this instance. If a caller copies `cfg` to create another committer on the
+    // same shared CQ, the caller MUST either bind the copy with its own CommitterReadyWaitState or
+    // replace `ready_node` and `(ready_user_ctx, ready_user_tag)` so no two committers share the
+    // same `(ready_user_ctx, ready_user_tag)` pair.
+    [[nodiscard]] Status bind_config(CommitterConfig& cfg, CoroCqDispatcher& ready_disp,
+                                     uint64_t ready_tag = 0u) noexcept {
+        {
+            detail::SpinLockGuard lk(lock_);
+            if (ready_bound_ || bind_in_progress_ ||
+                retire_state_.load(std::memory_order_relaxed) != kRetireIdle) {
+                return Error::busy;
+            }
+            bind_in_progress_ = true;
+        }
+        // MC-D8 (MC7): Acquire dispatcher user guard BEFORE inspecting ready_disp.valid() / cq_ref().
+        if (!ready_disp_guard_.try_acquire(&ready_disp)) {
+            detail::SpinLockGuard lk(lock_);
+            bind_in_progress_ = false;
+            return Error::engine_closing;
+        }
+        if (!ready_disp.valid()) {
+            ready_disp_guard_.release();
+            detail::SpinLockGuard lk(lock_);
+            bind_in_progress_ = false;
+            return Error::invalid_arg;
+        }
+        saved_ready_cq_ = cfg.ready_cq;
+        saved_ready_node_ = cfg.ready_node;
+        saved_ready_user_ctx_ = cfg.ready_user_ctx;
+        saved_ready_user_tag_ = cfg.ready_user_tag;
+
+        ready_disp_ = &ready_disp;
+        ready_rec_.owner = this;
+        ready_rec_.dispatch_fn = &CommitterReadyWaitState::on_ready_dispatch;
+        ready_rec_.expected_tag = ready_tag;
+        // R3-B1 + R2-B1: Register persistent READY record BEFORE exposing cfg.ready_user_ctx!
+        ready_disp.register_persistent_cq_record(&ready_rec_);
+        cfg.ready_cq = ready_disp.cq_ref();
+        cfg.ready_node = ready_node_.raw();
+        cfg.ready_user_ctx = static_cast<CoroCqRecord*>(&ready_rec_);
+        cfg.ready_user_tag = ready_tag;
+        {
+            detail::SpinLockGuard lk(lock_);
+            ready_bound_ = true;
+            bind_in_progress_ = false;
+        }
+        return Status::ok();
+    }
+
+    // D-M10 + M3 + F4: Call if create_ex() failed before publishing committer handle.
+    // Restores the 4 READY fields of `cfg` ONLY when `cfg` matches this binding (ready_cq,
+    // ready_node, ready_user_ctx, and ready_user_tag); returns Error::invalid_arg on mismatch
+    // WITHOUT mutating `cfg`, unregistering ready_rec_, or releasing ready_disp_guard_.
+    [[nodiscard]] Status abort_bind_before_create(CommitterConfig& cfg) noexcept {
+        CoroCqDispatcher* disp = nullptr;
+        {
+            detail::SpinLockGuard lk(lock_);
+            if (bind_in_progress_ || done_registered_ || done_reg_in_progress_ ||
+                retire_state_.load(std::memory_order_relaxed) != kRetireIdle) {
+                return Error::busy;
+            }
+            if (!ready_bound_) {
+                return Error::invalid_arg;
+            }
+            if (cfg.ready_user_ctx != static_cast<CoroCqRecord*>(&ready_rec_) ||
+                cfg.ready_node != ready_node_.raw() ||
+                cfg.ready_cq != ready_disp_->cq_ref() ||
+                cfg.ready_user_tag != ready_rec_.expected_tag) {
+                return Error::invalid_arg;
+            }
+            cfg.ready_cq = saved_ready_cq_;
+            cfg.ready_node = saved_ready_node_;
+            cfg.ready_user_ctx = saved_ready_user_ctx_;
+            cfg.ready_user_tag = saved_ready_user_tag_;
+            saved_ready_cq_ = CqRef{};
+            saved_ready_node_ = nullptr;
+            saved_ready_user_ctx_ = nullptr;
+            saved_ready_user_tag_ = 0u;
+            disp = ready_disp_;
+            ready_bound_ = false;
+            ready_disp_ = nullptr;
+            bind_in_progress_ = true;
+        }
+        disp->unregister_cq_record(&ready_rec_); // R3-B1 rollback
+        ready_disp_guard_.release();
+        {
+            detail::SpinLockGuard lk(lock_);
+            bind_in_progress_ = false;
+        }
+        return Status::ok();
+    }
+
+    [[nodiscard]] Status register_done(slc_committer_t comm, CoroCqDispatcher& done_disp,
+                                       uint64_t done_tag = 0u) noexcept {
+        if (comm == nullptr) {
+            return Error::invalid_arg;
+        }
+        {
+            detail::SpinLockGuard lk(lock_);
+            if (done_registered_ || done_reg_in_progress_ ||
+                retire_state_.load(std::memory_order_relaxed) != kRetireIdle) {
+                return Error::busy;
+            }
+            done_reg_in_progress_ = true;
+        }
+        // MC-D8 (MC7): Acquire dispatcher user guard BEFORE inspecting done_disp.valid() / cq_ref().
+        if (!done_disp_guard_.try_acquire(&done_disp)) {
+            detail::SpinLockGuard lk(lock_);
+            done_reg_in_progress_ = false;
+            return Error::engine_closing;
+        }
+        if (!done_disp.valid()) {
+            done_disp_guard_.release();
+            detail::SpinLockGuard lk(lock_);
+            done_reg_in_progress_ = false;
+            return Error::invalid_arg;
+        }
+        done_disp_ = &done_disp;
+        done_rec_.owner = this;
+        done_rec_.dispatch_fn = &CommitterReadyWaitState::on_done_dispatch;
+        // R3-B1: Register one-shot DONE record BEFORE slc_committer_notify_on_done so a concurrent
+        // consumer draining an immediate DONE event always matches &done_rec_ in active_buckets_!
+        done_disp.register_cq_record(&done_rec_);
+
+        // A4: Extra registration ref keeps done_disp alive until slc_committer_notify_on_done returns.
+        detail::CoroCqUsageGuard reg_guard;
+        reg_guard.acquire_additional_unchecked(&done_disp);
+        const slc_err_t rc = slc_committer_notify_on_done(
+            comm, done_disp.cq_ref().native_handle(), done_node_.raw(), &done_rec_, done_tag);
+        if (rc != SLC_OK) {
+            if (rc != SLC_ERR_FORK_POISONED) {
+                done_disp.unregister_cq_record(&done_rec_); // R3-B1 rollback on non-fork error
+            }
+            done_disp_ = nullptr;
+            reg_guard.release();
+            done_disp_guard_.release();
+            detail::SpinLockGuard lk(lock_);
+            done_reg_in_progress_ = false;
+            return from_raw_error(rc);
+        }
+        {
+            detail::SpinLockGuard lk(lock_);
+            done_registered_ = true;
+            done_reg_in_progress_ = false;
+        }
+        return Status::ok();
+    }
+
+    // Step 3 initiator: call ONLY AFTER all committer calls, pump coroutines, and host awaiters
+    // borrowing done_token() have exited AND comm.close()==ok, and BEFORE slc_cq_close(ready_cq).
+    // Rejects Error::busy if any awaiter is still active/unregistering (R3-M9).
+    // Latches any slc_cq_post failure so repeated begin_retire() calls re-report it (R3-m1).
+    [[nodiscard]] Status begin_retire() noexcept {
+        bool post_fence = false;
+        {
+            detail::SpinLockGuard lk(lock_);
+            if (waiter_ != nullptr || reg_in_progress_ ||
+                bind_in_progress_ || done_reg_in_progress_ ||
+                active_awaiters_.load(std::memory_order_acquire) != 0u) {
+                return Error::busy;
+            }
+            const uint8_t st = retire_state_.load(std::memory_order_relaxed);
+            if (st == kRetireStarted) {
+                return Status::ok();
+            }
+            if (st == kRetireFailed) {
+                return from_raw_error(retire_post_rc_);
+            }
+            if (st == kRetirePosting) {
+                return Error::busy;
+            }
+            post_fence = ready_bound_;
+            retire_state_.store(kRetirePosting, std::memory_order_release);
+        }
+        if (!post_fence) {
+            // M5: Publish kRetireStarted AFTER releasing lock_ so it is the strict last access to `this`.
+            retire_state_.store(kRetireStarted, std::memory_order_release);
+            return Status::ok();
+        }
+        retire_fence_rec_.owner = this;
+        retire_fence_rec_.dispatch_fn = &CommitterReadyWaitState::on_retire_fence_dispatch;
+        // R3-B1: Register one-shot fence record BEFORE slc_cq_post!
+        ready_disp_->register_cq_record(&retire_fence_rec_);
+        // B2: Hold a local dispatcher usage guard across slc_cq_post() (and any rollback) so a
+        // concurrent consumer handling the fence and releasing ready_disp_guard_ cannot allow
+        // ready_disp_->shutdown() to quiesce and destroy the CQ before slc_cq_post() returns.
+        detail::CoroCqUsageGuard post_guard;
+        post_guard.acquire_additional_unchecked(ready_disp_);
+        const slc_err_t rc = slc_cq_post(
+            ready_disp_->cq_ref().native_handle(), retire_fence_node_.raw(),
+            &retire_fence_rec_, 0u, SLC_OK);
+        if (rc != SLC_OK) {
+            if (rc != SLC_ERR_FORK_POISONED) {
+                ready_disp_->unregister_cq_record(&retire_fence_rec_);
+            }
+            post_guard.release();
+            detail::SpinLockGuard lk(lock_);
+            retire_post_rc_ = rc;
+            retire_state_.store(kRetireFailed, std::memory_order_release);
+            return from_raw_error(rc);
+        }
+        post_guard.release();
+        // Hard rule: retire_state_.store(kRetireStarted, release) MUST be the last access to `this`
+        // so a concurrent consumer finishing on_retire_fence_dispatch cannot observe is_retired()==true
+        // and destroy `this` before begin_retire() finishes!
+        retire_state_.store(kRetireStarted, std::memory_order_release);
+        return Status::ok();
+    }
+
+    [[nodiscard]] bool is_retired() const noexcept {
+        if (retire_state_.load(std::memory_order_acquire) != kRetireStarted) {
+            return false;
+        }
+        if (active_awaiters_.load(std::memory_order_acquire) != 0u) {
+            return false;
+        }
+        if (ready_bound_ && !ready_fenced_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (done_registered_ && !done_dispatched_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool is_done() const noexcept {
+        detail::SpinLockGuard lk(lock_);
+        return done_received_;
+    }
+
+    [[nodiscard]] Status done_status() const noexcept {
+        detail::SpinLockGuard lk(lock_);
+        return status_from_raw(done_ec_);
+    }
+
+    [[nodiscard]] CancelToken done_token() noexcept { return done_cancel_src_.token(); }
+
+private:
+    friend class CommitterReadyAwaiter;
+
+    static constexpr uint8_t kRetireIdle    = 0u;
+    static constexpr uint8_t kRetirePosting = 1u;
+    static constexpr uint8_t kRetireStarted = 2u;
+    static constexpr uint8_t kRetireFailed  = 3u;
+
+    static void on_ready_dispatch(CoroCqRecord* rec, const slc_cq_event_t* ev) noexcept;
+    static void on_done_dispatch(CoroCqRecord* rec, const slc_cq_event_t* ev) noexcept;
+    static void on_retire_fence_dispatch(CoroCqRecord* rec, const slc_cq_event_t* /*ev*/) noexcept {
+        auto* self = static_cast<detail::OwnedCqRecord<CommitterReadyWaitState>*>(rec)->owner;
+        // R3-B1: retire_fence_rec_ was one-shot (already unlinked by take_active_cq_record);
+        // unregister persistent ready_rec_ safely while ready_disp_guard_ is held!
+        self->ready_disp_->unregister_cq_record(&self->ready_rec_);
+        self->ready_disp_guard_.release();
+        // Hard rule: ready_fenced_.store(true, release) MUST be the last access to `self`!
+        self->ready_fenced_.store(true, std::memory_order_release);
+    }
+
+    mutable std::atomic_flag                           lock_ = ATOMIC_FLAG_INIT;
+    CqNode                                             ready_node_{};
+    CqNode                                             done_node_{};
+    CqNode                                             retire_fence_node_{};
+    detail::OwnedPersistentCqRecord<CommitterReadyWaitState> ready_rec_{};
+    detail::OwnedCqRecord<CommitterReadyWaitState>     done_rec_{};
+    detail::OwnedCqRecord<CommitterReadyWaitState>     retire_fence_rec_{};
+    CoroCqDispatcher*                                  ready_disp_ = nullptr;
+    CoroCqDispatcher*                                  done_disp_ = nullptr;
+    detail::CoroCqUsageGuard                           ready_disp_guard_{};
+    detail::CoroCqUsageGuard                           done_disp_guard_{};
+    CancelSource                                       done_cancel_src_{};
+    CqRef                                              saved_ready_cq_{};
+    slc_cq_node_t*                                     saved_ready_node_ = nullptr;
+    void*                                              saved_ready_user_ctx_ = nullptr;
+    uint64_t                                           saved_ready_user_tag_ = 0u;
+    CommitterReadyAwaiter*                             waiter_ = nullptr;
+    bool                                               reg_in_progress_ = false;
+    bool                                               bind_in_progress_ = false;
+    bool                                               done_reg_in_progress_ = false;
+    bool                                               ready_bound_ = false;
+    bool                                               done_registered_ = false;
+    bool                                               ready_pending_ = false;
+    bool                                               done_received_ = false;
+    slc_err_t                                          done_ec_ = SLC_OK;
+    slc_err_t                                          retire_post_rc_ = SLC_OK;
+    std::atomic<uint32_t>                              active_awaiters_{0u};
+    std::atomic<uint8_t>                               retire_state_{kRetireIdle};
+    std::atomic<bool>                                  ready_fenced_{false};
+    std::atomic<bool>                                  done_dispatched_{false};
+};
+
+class [[nodiscard]] CommitterReadyAwaiter {
+public:
+    CommitterReadyAwaiter(CoroCqDispatcher* resume_disp,
+                          CommitterReadyWaitState* state,
+                          CancelToken cancel) noexcept
+        : resume_disp_(resume_disp), state_(state), cancel_(cancel) {}
+
+    CommitterReadyAwaiter(const CommitterReadyAwaiter&) = delete;
+    CommitterReadyAwaiter& operator=(const CommitterReadyAwaiter&) = delete;
+    CommitterReadyAwaiter(CommitterReadyAwaiter&&) = delete;
+    CommitterReadyAwaiter& operator=(CommitterReadyAwaiter&&) = delete;
+
+    ~CommitterReadyAwaiter() noexcept {
+        if (in_flight_.load(std::memory_order_acquire) != 0u || awaiter_pinned_) {
+            ::sluice::cxx::detail::fatal_dtor_error("CommitterReadyAwaiter", Error::busy);
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (resume_disp_ == nullptr || state_ == nullptr) {
+            result_ = Unexpected<Error>(Error::invalid_arg);
+            return true;
+        }
+        // MC-D8 (MC7): Acquire dispatcher user guard BEFORE reading resume_disp_->valid() / CQ!
+        if (!cq_usage_.try_acquire(resume_disp_)) {
+            result_ = Unexpected<Error>(Error::engine_closing);
+            return true;
+        }
+        if (!resume_disp_->valid()) {
+            cq_usage_.release();
+            result_ = Unexpected<Error>(Error::invalid_arg);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        coro_ = caller;
+        resume_rec_.owner = this;
+        resume_rec_.dispatch_fn = &CommitterReadyAwaiter::resume_dispatch_trampoline;
+
+        // R3-M9 Step 0: Pin `state_` under state_->lock_ BEFORE touching cancel_reg_!
+        // Rejects retiring/busy states immediately and prevents begin_retire()/destruction until
+        // this awaiter finishes cancel_reg_.unregister() and calls release_state_pin()!
+        {
+            detail::SpinLockGuard lk(state_->lock_);
+            if (state_->done_received_) {
+                result_ = CommitterWakeResult{true, status_from_raw(state_->done_ec_)};
+                cq_usage_.release();
+                return false;
+            }
+            if (state_->retire_state_.load(std::memory_order_relaxed) !=
+                    CommitterReadyWaitState::kRetireIdle ||
+                state_->waiter_ != nullptr || state_->reg_in_progress_) {
+                result_ = Unexpected<Error>(Error::busy);
+                cq_usage_.release();
+                return false;
+            }
+            state_->reg_in_progress_ = true;
+            state_->active_awaiters_.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        awaiter_pinned_ = true;
+        in_flight_.store(1u, std::memory_order_release);
+
+        // Step 1: Register cancel callback while `state_` is pinned (0 UAF against begin_retire!).
+        if (cancel_.valid()) {
+            if (!cancel_reg_.try_register(cancel_, &CommitterReadyAwaiter::on_cancel_trampoline, this)) {
+                {
+                    detail::SpinLockGuard lk(state_->lock_);
+                    state_->reg_in_progress_ = false;
+                    if (state_->done_received_) {
+                        result_ = CommitterWakeResult{true, status_from_raw(state_->done_ec_)};
+                    } else {
+                        result_ = Unexpected<Error>(cancel_.reason());
+                    }
+                }
+                in_flight_.store(0u, std::memory_order_release);
+                release_state_pin(); // LAST access to state_!
+                cq_usage_.release();
+                return false;
+            }
+        }
+
+        // Step 2: Re-acquire state_->lock_, clear reg_in_progress_, and check DONE / early_cancelled_ / READY!
+        bool suspend = false;
+        {
+            detail::SpinLockGuard lk(state_->lock_);
+            state_->reg_in_progress_ = false;
+            if (state_->done_received_) {
+                result_ = CommitterWakeResult{true, status_from_raw(state_->done_ec_)};
+            } else if (early_cancelled_) {
+                result_ = Unexpected<Error>(early_cancel_err_);
+            } else if (state_->ready_pending_) {
+                state_->ready_pending_ = false;
+                result_ = CommitterWakeResult{false, Status::ok()};
+            } else if (state_->retire_state_.load(std::memory_order_relaxed) !=
+                           CommitterReadyWaitState::kRetireIdle ||
+                       state_->waiter_ != nullptr) {
+                result_ = Unexpected<Error>(Error::busy);
+            } else {
+                armed_in_state_ = true;
+                state_->waiter_ = this;
+                suspend = true;
+            }
+        }
+        if (suspend) {
+            return true; // Suspended; NEVER access `this` after unlocking state_->lock_!
+        }
+        // Synchronous return path: wait for any concurrent on_cancel_trampoline FIRST!
+        cancel_reg_.unregister();
+        in_flight_.store(0u, std::memory_order_release);
+        release_state_pin(); // LAST access to state_!
+        cq_usage_.release();
+        return false;
+    }
+
+    [[nodiscard]] Expected<CommitterWakeResult, Error> await_resume() noexcept {
+        // R3-M9: Synchronizes with any in-flight on_cancel_trampoline BEFORE releasing state_ pin,
+        // clearing in_flight_, and returning to pop the coroutine frame!
+        cancel_reg_.unregister();
+        in_flight_.store(0u, std::memory_order_release);
+        release_state_pin(); // No-op if already released on sync return path
+        return std::move(result_);
+    }
+
+private:
+    friend class CommitterReadyWaitState;
+
+    void release_state_pin() noexcept {
+        if (awaiter_pinned_) {
+            awaiter_pinned_ = false;
+            state_->active_awaiters_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    static void on_cancel_trampoline(void* ctx) noexcept {
+        auto* self = static_cast<CommitterReadyAwaiter*>(ctx);
+        bool won = false;
+        {
+            // Safe because active_awaiters_ >= 1 until cancel_reg_.unregister() completes!
+            detail::SpinLockGuard lk(self->state_->lock_);
+            if (!self->armed_in_state_) {
+                self->early_cancelled_ = true;
+                self->early_cancel_err_ = self->cancel_.reason();
+                return; // await_suspend Step 2 will observe early_cancelled_ and return false
+            }
+            if (self->state_->waiter_ == self) {
+                self->state_->waiter_ = nullptr;
+                self->result_ = Unexpected<Error>(self->cancel_.reason());
+                won = true;
+            }
+        }
+        if (won) {
+            self->resume_disp_->enqueue_deferred(&self->resume_rec_);
+        }
+    }
+
+    static void resume_dispatch_trampoline(CoroCqRecord* rec, const slc_cq_event_t* /*ev*/) noexcept {
+        auto* self = static_cast<detail::OwnedCqRecord<CommitterReadyAwaiter>*>(rec)->owner;
+        const std::coroutine_handle<> h = self->coro_;
+        // Mirrors Wave A: release cq_usage_ before h.resume(); in_flight_ &
+        // state_ pin remain active until await_resume() completes cancel_reg_.unregister()!
+        self->cq_usage_.release();
+        h.resume();
+    }
+
+    CoroCqDispatcher*                              resume_disp_ = nullptr;
+    CommitterReadyWaitState*                       state_ = nullptr;
+    CancelToken                                    cancel_{};
+    CancelCallbackNode                             cancel_reg_{};
+    detail::OwnedCqRecord<CommitterReadyAwaiter>   resume_rec_{};
+    detail::CoroCqUsageGuard                       cq_usage_{};
+    std::coroutine_handle<>                        coro_{};
+    Expected<CommitterWakeResult, Error>           result_{CommitterWakeResult{}};
+    bool                                           armed_in_state_ = false;
+    bool                                           early_cancelled_ = false;
+    bool                                           awaiter_pinned_ = false;
+    Error                                          early_cancel_err_ = Error::cancelled;
+    std::atomic<uint8_t>                           in_flight_{0u};
+};
+
+[[nodiscard]] inline CommitterReadyAwaiter wait_committer_ready(
+    CoroCqDispatcher& resume_disp,
+    CommitterReadyWaitState& state,
+    CancelToken cancel = {}) noexcept {
+    return CommitterReadyAwaiter(&resume_disp, &state, cancel);
+}
+
+// R3-M10 + m4: Zero-allocation cooperative yield onto CoroCqDispatcher's deferred queue (does NOT
+// wait on a new READY edge). Each drain_once() takes a single deferred_head_ snapshot in Step 2
+// after Step 1 C-level CQ events (COMMITTER_DONE / cancel / host I/O); an enqueue before that
+// exchange may resume in the same drain_once() turn, and never spins endlessly within one snapshot.
+class [[nodiscard]] YieldOnCqAwaiter {
+public:
+    explicit YieldOnCqAwaiter(CoroCqDispatcher* disp) noexcept : disp_(disp) {}
+    YieldOnCqAwaiter(const YieldOnCqAwaiter&) = delete;
+    YieldOnCqAwaiter& operator=(const YieldOnCqAwaiter&) = delete;
+    YieldOnCqAwaiter(YieldOnCqAwaiter&&) = delete;
+    YieldOnCqAwaiter& operator=(YieldOnCqAwaiter&&) = delete;
+
+    ~YieldOnCqAwaiter() noexcept {
+        if (in_flight_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("YieldOnCqAwaiter", Error::busy);
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (disp_ == nullptr) {
+            result_ = Error::invalid_arg;
+            return true;
+        }
+        // MC-D8 (MC7): Acquire dispatcher user guard BEFORE reading disp_->valid() / CQ!
+        if (!cq_usage_.try_acquire(disp_)) {
+            result_ = Error::engine_closing;
+            return true;
+        }
+        if (!disp_->valid()) {
+            cq_usage_.release();
+            result_ = Error::invalid_arg;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        coro_ = caller;
+        rec_.owner = this;
+        rec_.dispatch_fn = &YieldOnCqAwaiter::resume_dispatch;
+        in_flight_.store(1u, std::memory_order_release);
+        disp_->enqueue_deferred(&rec_);
+        return true; // Never touch `this` after enqueue_deferred!
+    }
+
+    [[nodiscard]] Status await_resume() noexcept {
+        in_flight_.store(0u, std::memory_order_release);
+        return result_;
+    }
+
+private:
+    static void resume_dispatch(CoroCqRecord* rec, const slc_cq_event_t* /*ev*/) noexcept {
+        auto* self = static_cast<detail::OwnedCqRecord<YieldOnCqAwaiter>*>(rec)->owner;
+        const std::coroutine_handle<> h = self->coro_;
+        self->cq_usage_.release();
+        h.resume();
+    }
+
+    CoroCqDispatcher*                        disp_ = nullptr;
+    detail::OwnedCqRecord<YieldOnCqAwaiter>  rec_{};
+    detail::CoroCqUsageGuard                 cq_usage_{};
+    std::coroutine_handle<>                  coro_{};
+    Status                                   result_ = Status::ok();
+    std::atomic<uint8_t>                     in_flight_{0u};
+};
+
+[[nodiscard]] inline YieldOnCqAwaiter yield_on(CoroCqDispatcher& disp) noexcept {
+    return YieldOnCqAwaiter(&disp);
+}
+
+inline void CommitterReadyWaitState::on_ready_dispatch(
+    CoroCqRecord* rec, const slc_cq_event_t* ev) noexcept {
+    auto* prec = static_cast<detail::OwnedPersistentCqRecord<CommitterReadyWaitState>*>(rec);
+    auto* self = prec->owner;
+    assert(ev != nullptr && ev->kind == SLC_CQ_EVENT_COMMITTER_READY &&
+           ev->user_tag == prec->expected_tag);
+    (void)ev;
+    CommitterReadyAwaiter* w = nullptr;
+    {
+        detail::SpinLockGuard lk(self->lock_);
+        if (self->done_received_) {
+            return; // Authoritative DONE already won
+        }
+        if (self->waiter_ != nullptr) {
+            w = self->waiter_;
+            self->waiter_ = nullptr;
+            w->result_ = CommitterWakeResult{false, Status::ok()};
+        } else {
+            self->ready_pending_ = true;
+        }
+    }
+    if (w != nullptr) {
+        w->resume_disp_->enqueue_deferred(&w->resume_rec_);
+    }
+}
+
+inline void CommitterReadyWaitState::on_done_dispatch(
+    CoroCqRecord* rec, const slc_cq_event_t* ev) noexcept {
+    auto* self = static_cast<detail::OwnedCqRecord<CommitterReadyWaitState>*>(rec)->owner;
+    assert(ev != nullptr && ev->kind == SLC_CQ_EVENT_COMMITTER_DONE);
+    const slc_err_t ec = ev->op_ec;
+    CommitterReadyAwaiter* w = nullptr;
+    {
+        detail::SpinLockGuard lk(self->lock_);
+        self->done_received_ = true;
+        self->done_ec_ = ec;
+        if (self->waiter_ != nullptr) {
+            w = self->waiter_;
+            self->waiter_ = nullptr;
+            w->result_ = CommitterWakeResult{true, status_from_raw(ec)};
+        }
+    }
+    if (w != nullptr) {
+        w->resume_disp_->enqueue_deferred(&w->resume_rec_);
+    }
+    const Error cancel_reason = (ec < 0) ? from_raw_error(ec) : Error::cancelled;
+    (void)self->done_cancel_src_.request_cancel(cancel_reason);
+    self->done_disp_guard_.release();
+    // Hard rule: done_dispatched_.store(true, release) MUST be the last access to `self`!
+    self->done_dispatched_.store(true, std::memory_order_release);
+}
 
 } // namespace coro
 } // namespace cxx

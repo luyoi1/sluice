@@ -3,9 +3,9 @@
 Cross-platform object-file (.o) symbol-version creep gate for include/sluice/asio.hpp.
 
 Verifies 4 positive-control TUs and 7 negative-control TUs across {c++17, c++20} x {-O0, -O2}:
-  - TU-1 (1.0-only): UND slc_* subset of {SLUICE_1.0} (0 SLUICE_1.1..1.4)
-  - TU-2 (1.3 callback-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4)
-  - TU-3 (1.3 CQ-bridge-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4)
+  - TU-1 (1.0-only): UND slc_* subset of {SLUICE_1.0} (0 SLUICE_1.1..1.5)
+  - TU-2 (1.3 callback-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5)
+  - TU-3 (1.3 CQ-bridge-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5)
   - TU-4 (1.4 consumer): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3, SLUICE_1.4}, verifying
     real 1.4 symbols (try_acquire, intrusive_executor, async_acquire_permit)
   - 7 negative controls: verify each expected violating symbol (including 1.1 & 1.2) is caught
@@ -44,8 +44,8 @@ def parse_whitelist(wl_path: Path):
             if sym in buckets:
                 raise ValueError(f"Duplicate whitelist symbol at line {lineno}: {sym}")
             buckets[sym] = m.group(1)
-    if len(buckets) != 71:
-        raise ValueError(f"Expected 71 frozen symbols in whitelist, got {len(buckets)}")
+    if len(buckets) != 80:
+        raise ValueError(f"Expected 80 frozen symbols in whitelist, got {len(buckets)}")
     return buckets
 
 

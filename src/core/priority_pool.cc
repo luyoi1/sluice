@@ -9,6 +9,7 @@
 #include "core/resource_lane.h"
 
 #include <algorithm>
+#include <cassert>
 #include "core/test_hooks.h"
 
 #include <cstdio>
@@ -47,6 +48,12 @@ EngineCore::~EngineCore() noexcept {
                   offsetof(EngineCore, mu_) + kCacheLineBytes &&
                   (offsetof(EngineCore, work_cv_) % kCacheLineBytes) == 0u,
                   "EngineCore Zone 2 (work_cv_) must be isolated from Zone 1");
+    static_assert(offsetof(EngineCore, idle_workers_) >= offsetof(EngineCore, mu_) &&
+                  offsetof(EngineCore, pending_wakeups_) < offsetof(EngineCore, work_cv_),
+                  "EngineCore wakeup gating counters must reside in Zone 1");
+    static_assert(offsetof(EngineCore, active_notifiers_) >= offsetof(EngineCore, work_cv_) &&
+                  offsetof(EngineCore, active_notifiers_) < offsetof(EngineCore, stat_active_tasks_),
+                  "EngineCore active_notifiers_ must reside in Zone 2");
     static_assert(offsetof(EngineCore, stat_active_tasks_) >=
                   offsetof(EngineCore, work_cv_) + kCacheLineBytes &&
                   (offsetof(EngineCore, stat_active_tasks_) % kCacheLineBytes) == 0u,
@@ -501,6 +508,16 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
 
         stop_workers_ = true;
         work_cv_.notify_all();
+
+        /* Phase 2 destruction fence: stop_workers_ == true guarantees no future post /
+         * post_armed_node will increment active_notifiers_. Wait until all in-flight off-lock
+         * work_cv_.notify_one() callers have completed and released their notifier count. */
+        if ((active_notifiers_.load(std::memory_order_acquire) & ~kNotifierWait) != 0u) {
+            active_notifiers_.fetch_or(kNotifierWait, std::memory_order_acq_rel);
+            while ((active_notifiers_.load(std::memory_order_acquire) & ~kNotifierWait) != 0u) {
+                quiesce_cv_.wait(mu_);
+            }
+        }
     }
 
     const bool timer_joined = timer_heap_.shutdown();
@@ -570,6 +587,58 @@ slc_err_t EngineCore::track_op_end() noexcept {
     return SLC_OK;
 }
 
+bool EngineCore::enqueue_task_locked(TaskNode* node,
+                                     slc_priority_t prio,
+                                     slc_lane_class_t lane_cls) noexcept {
+    node->enqueue_seq = ++enqueue_seq_;
+    ++active_tasks_;
+    stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
+    if (prio == SLC_PRIO_P0_EGRESS) {
+        q_p0_.push(node);
+        stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
+    } else if (prio == SLC_PRIO_P1_COMPUTE) {
+        if (lane_cls == SLC_LANE_FAST) {
+            q_p1_fast_.push(node);
+            stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
+        } else {
+            q_p1_slow_.push(node);
+            stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
+        }
+    } else {
+        if (lane_cls == SLC_LANE_FAST) {
+            q_p2_fast_.push(node);
+            stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
+        } else {
+            q_p2_slow_.push(node);
+            stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
+        }
+    }
+    if (idle_workers_ > pending_wakeups_) {
+        ++pending_wakeups_;
+        active_notifiers_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+void EngineCore::finish_notify_offlock() noexcept {
+    work_cv_.notify_one();
+    uint32_t c = active_notifiers_.load(std::memory_order_relaxed);
+    for (;;) {
+        if ((c & kNotifierWait) != 0u) {
+            LockGuard lk(mu_);
+            if ((active_notifiers_.fetch_sub(1u, std::memory_order_acq_rel) & ~kNotifierWait) == 1u) {
+                quiesce_cv_.notify_all();
+            }
+            break;
+        }
+        if (active_notifiers_.compare_exchange_weak(
+                c, c - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
 slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
                            slc_work_fn_t fn, void* task_ctx,
                            void (*destroy_ctx)(void*),
@@ -588,20 +657,52 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
         return SLC_ERR_FORK_POISONED;
     }
 
+    /* Lifetime contract (sluice_c.h):
+     * 1) Regular callers (allow_during_drain == false) must not race with slc_engine_destroy().
+     * 2) Completion-drain callers (allow_during_drain == true) may run concurrently with destroy()
+     *    Phase 1 Quiesce ONLY while holding tracked_ops_ > 0 (TrackedOpGuard), which keeps
+     *    destroy() blocked in Phase 1 Quiesce across any off-lock TaskNode allocation window.
+     *    Once enqueued and mu_ is unlocked, any off-lock work_cv_.notify_one() is fenced by
+     *    active_notifiers_ against Phase 2 teardown. */
     TaskNode* node = nullptr;
+    bool need_notify = false;
     {
         LockGuard lk(mu_);
         if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
             return SLC_ERR_ENGINE_CLOSING;
         }
         node = free_nodes_.pop();
+        if (node != nullptr) {
+            /* Cache-hit single-lock fast path */
+            node->next = nullptr;
+            node->prio = prio;
+            node->lane_cls = lane_cls;
+            node->pass_raw_slot_ws = pass_raw_slot_ws;
+            node->is_intrusive = false;
+            node->fn = fn;
+            node->task_ctx = task_ctx;
+            node->destroy_ctx = destroy_ctx;
+            node->group = group;
+            node->ordinal = ordinal;
+            node->release_gate = release_gate;
+            node->release_lease = release_lease;
+            need_notify = enqueue_task_locked(node, prio, lane_cls);
+        } else {
+            assert(!closing_ || !allow_during_drain || tracked_ops_ > 0u);
+        }
     }
 
-    if (node == nullptr) {
-        node = new (std::nothrow) TaskNode();
-        if (node == nullptr) {
-            return SLC_ERR_NO_MEM;
+    if (node != nullptr) {
+        if (need_notify) {
+            finish_notify_offlock();
         }
+        return SLC_OK;
+    }
+
+    /* Cache-miss slow path: allocate and initialize TaskNode outside mu_ */
+    node = new (std::nothrow) TaskNode();
+    if (node == nullptr) {
+        return SLC_ERR_NO_MEM;
     }
 
     node->next = nullptr;
@@ -617,42 +718,33 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
     node->release_gate = release_gate;
     node->release_lease = release_lease;
 
+    bool rejected = false;
+    TaskNode* reject_to_delete = nullptr;
     {
         LockGuard lk(mu_);
         if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+            rejected = true;
             if (free_nodes_.count < kMaxCachedNodes) {
+                node->fn = nullptr;
+                node->task_ctx = nullptr;
+                node->destroy_ctx = nullptr;
+                node->group = nullptr;
                 node->release_gate = nullptr;
-                node->release_lease = 0;
+                node->release_lease = 0u;
                 free_nodes_.push(node);
             } else {
-                delete node;
-            }
-            return SLC_ERR_ENGINE_CLOSING;
-        }
-        node->enqueue_seq = ++enqueue_seq_;
-        ++active_tasks_;
-        stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
-        if (prio == SLC_PRIO_P0_EGRESS) {
-            q_p0_.push(node);
-            stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
-        } else if (prio == SLC_PRIO_P1_COMPUTE) {
-            if (lane_cls == SLC_LANE_FAST) {
-                q_p1_fast_.push(node);
-                stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
-            } else {
-                q_p1_slow_.push(node);
-                stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
+                reject_to_delete = node;
             }
         } else {
-            if (lane_cls == SLC_LANE_FAST) {
-                q_p2_fast_.push(node);
-                stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
-            } else {
-                q_p2_slow_.push(node);
-                stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
-            }
+            need_notify = enqueue_task_locked(node, prio, lane_cls);
         }
-        work_cv_.notify_one();
+    }
+    if (rejected) {
+        delete reject_to_delete;
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    if (need_notify) {
+        finish_notify_offlock();
     }
     return SLC_OK;
 }
@@ -719,6 +811,7 @@ slc_err_t EngineCore::post_armed_node(TaskNode* node, slc_priority_t prio, slc_l
     node->release_gate = release_gate;
     node->release_lease = release_lease;
 
+    bool need_notify = false;
     {
         LockGuard lk(mu_);
         if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
@@ -731,30 +824,10 @@ slc_err_t EngineCore::post_armed_node(TaskNode* node, slc_priority_t prio, slc_l
             node->state.store(TaskNode::kStateIdle, std::memory_order_release);
             return SLC_ERR_ENGINE_CLOSING;
         }
-        node->enqueue_seq = ++enqueue_seq_;
-        ++active_tasks_;
-        stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
-        if (prio == SLC_PRIO_P0_EGRESS) {
-            q_p0_.push(node);
-            stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
-        } else if (prio == SLC_PRIO_P1_COMPUTE) {
-            if (lane_cls == SLC_LANE_FAST) {
-                q_p1_fast_.push(node);
-                stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
-            } else {
-                q_p1_slow_.push(node);
-                stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
-            }
-        } else {
-            if (lane_cls == SLC_LANE_FAST) {
-                q_p2_fast_.push(node);
-                stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
-            } else {
-                q_p2_slow_.push(node);
-                stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
-            }
-        }
-        work_cv_.notify_one();
+        need_notify = enqueue_task_locked(node, prio, lane_cls);
+    }
+    if (need_notify) {
+        finish_notify_offlock();
     }
     return SLC_OK;
 }
@@ -897,24 +970,59 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         bool              pass_raw_slot_ws = true;
     };
 
+    bool has_pending_completion = false;
+    TaskNode* prev_pooled = nullptr;
+
     for (;;) {
         bool have_task = false;
+        bool defer_sleep_for_delete = false;
         TaskNode* pooled_to_recycle = nullptr;
+        TaskNode* overflow_to_delete = nullptr;
         ExecTask exec{};
         {
             LockGuard lk(mu_);
+            if (has_pending_completion) {
+                has_pending_completion = false;
+                if (prev_pooled != nullptr) {
+                    if (free_nodes_.count < kMaxCachedNodes) {
+                        prev_pooled->fn = nullptr;
+                        prev_pooled->task_ctx = nullptr;
+                        prev_pooled->destroy_ctx = nullptr;
+                        prev_pooled->group = nullptr;
+                        prev_pooled->release_gate = nullptr;
+                        prev_pooled->release_lease = 0u;
+                        free_nodes_.push(prev_pooled);
+                    } else {
+                        overflow_to_delete = prev_pooled;
+                    }
+                    prev_pooled = nullptr;
+                }
+                --active_tasks_;
+                stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
+                inc_stat_locked(stat_completed_tasks_);
+                if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+                    quiesce_cv_.notify_all();
+                }
+            }
+
             for (;;) {
                 TaskNode* popped = pop_next_locked();
                 if (popped != nullptr) {
                     if (popped->prio == SLC_PRIO_P0_EGRESS) {
                         stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
+                    } else if (popped->prio == SLC_PRIO_P1_COMPUTE) {
+                        if (popped->lane_cls == SLC_LANE_FAST) {
+                            stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
+                        } else {
+                            stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
+                        }
                     } else {
-                        stat_queued_p0_.store(q_p0_.count, std::memory_order_relaxed);
+                        if (popped->lane_cls == SLC_LANE_FAST) {
+                            stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
+                        } else {
+                            stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
+                        }
                     }
-                    stat_queued_p1_fast_.store(q_p1_fast_.count, std::memory_order_relaxed);
-                    stat_queued_p1_slow_.store(q_p1_slow_.count, std::memory_order_relaxed);
-                    stat_queued_p2_fast_.store(q_p2_fast_.count, std::memory_order_relaxed);
-                    stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
 
                     exec.fn               = popped->fn;
                     exec.task_ctx         = popped->task_ctx;
@@ -939,8 +1047,27 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 if (stop_workers_) {
                     break;
                 }
+                if (overflow_to_delete != nullptr) {
+                    defer_sleep_for_delete = true;
+                    break;
+                }
+                ++idle_workers_;
                 work_cv_.wait(mu_);
+                --idle_workers_;
+                if (pending_wakeups_ > 0u) {
+                    --pending_wakeups_;
+                }
+                if (pending_wakeups_ > idle_workers_) {
+                    pending_wakeups_ = idle_workers_;
+                }
             }
+        }
+        if (overflow_to_delete != nullptr) {
+            delete overflow_to_delete;
+            overflow_to_delete = nullptr;
+        }
+        if (defer_sleep_for_delete) {
+            continue;
         }
 
         if (!have_task) {
@@ -991,6 +1118,13 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             }
         }
 
+        if (grp == nullptr) {
+            has_pending_completion = true;
+            prev_pooled = pooled_to_recycle;
+            continue;
+        }
+
+        TaskNode* grp_overflow_to_delete = nullptr;
         {
             LockGuard lk(mu_);
             if (pooled_to_recycle != nullptr) {
@@ -1003,7 +1137,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                     pooled_to_recycle->release_lease = 0u;
                     free_nodes_.push(pooled_to_recycle);
                 } else {
-                    delete pooled_to_recycle;
+                    grp_overflow_to_delete = pooled_to_recycle;
                 }
             }
             --active_tasks_;
@@ -1013,11 +1147,10 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 quiesce_cv_.notify_all();
             }
         }
+        delete grp_overflow_to_delete;
 
-        if (grp != nullptr) {
-            if (!grp->finish_task(should_run)) {
-                break;
-            }
+        if (!grp->finish_task(should_run)) {
+            break;
         }
     }
 

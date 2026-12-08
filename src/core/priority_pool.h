@@ -286,6 +286,10 @@ private:
 
     static void worker_entry(void* raw) noexcept;
     void worker_loop(uint32_t slot_id) noexcept;
+    bool enqueue_task_locked(TaskNode* node,
+                             slc_priority_t prio,
+                             slc_lane_class_t lane_cls) noexcept;
+    void finish_notify_offlock() noexcept;
     TaskNode* pop_next_locked() noexcept;
     TaskNode* pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
                                    IntrusiveTaskQueue& q_slow,
@@ -304,6 +308,8 @@ private:
     alignas(kCacheLineBytes) mutable Mutex mu_;
     bool               closing_ = false;
     bool               stop_workers_ = false;
+    uint32_t           idle_workers_ = 0;
+    uint32_t           pending_wakeups_ = 0;
     uint64_t           active_tasks_ = 0;
     uint64_t           enqueue_seq_ = 0;
     IntrusiveTaskQueue q_p1_fast_;
@@ -319,9 +325,13 @@ private:
     uint32_t           p2_fast_burst_ = 0;
     uint32_t           p1_dispatch_streak_ = 0;
 
-    /* Zone 2: Condition variables */
+    /* Zone 2: Condition variables and off-lock wakeup destruction fence */
+    static constexpr uint32_t kNotifierWait = uint32_t{1} << 31;
     alignas(kCacheLineBytes) CondVar work_cv_;
     CondVar                          quiesce_cv_;
+    std::atomic<uint32_t>            active_notifiers_{0};
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "EngineCore::active_notifiers_ must be lock-free");
 
     /* Zone 3: Lock-free stats mirrors (8 x 8B = 64B) */
     alignas(kCacheLineBytes) std::atomic<uint64_t> stat_active_tasks_{0};

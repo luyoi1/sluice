@@ -1313,6 +1313,21 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v07_opt1_opt4 COMMAND test_v07_opt1_opt4)
     set_tests_properties(test_v07_opt1_opt4 PROPERTIES TIMEOUT 90)
 
+    # v0.7.0 PR-3 (#36 Opt-3) EngineCore wakeup gating, active_notifiers_ quiesce fence & fusion tests
+    add_executable(test_v07_opt3_engine_wakeup
+        tests/test_v07_opt3_engine_wakeup.cc
+    )
+    target_link_libraries(test_v07_opt3_engine_wakeup PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt3_engine_wakeup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt3_engine_wakeup PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v07_opt3_engine_wakeup PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v07_opt3_engine_wakeup COMMAND test_v07_opt3_engine_wakeup)
+    set_tests_properties(test_v07_opt3_engine_wakeup PROPERTIES TIMEOUT 90)
+
     add_executable(test_v06_abi_v14_compat
         tests/test_v06_abi_v14_compat.c
         tests/test_v02_alloc_interpose.cc

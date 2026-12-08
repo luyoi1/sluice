@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.6.0 LANGUAGES C CXX)
+project(sluice VERSION 0.7.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)

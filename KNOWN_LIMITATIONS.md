@@ -1,4 +1,4 @@
-# Known Limitations (v0.6)
+# Known Limitations (v0.7)
 
 1. **Custom third-party forwarding executors erased inside `asio::any_io_executor` (`R6-01`)**
    - Standard C++ RTTI (and `-fno-rtti` builds) still cannot inspect arbitrary unknown third-party wrapper types erased inside `asio::any_io_executor` without modifying Asio itself.
@@ -59,3 +59,8 @@
 
 12. **Platform Cold-TLS First-Touch Allocation in `slc_thread_context_flags()` (`SLUICE_1.5`)**
     - `slc_thread_context_flags()` performs zero library heap allocations and acquires zero library locks. On platforms with lazy dynamic TLS initialization (such as Darwin Mach-O TLV), the very first touch of `__thread g_tls_slot` on a brand-new non-Sluice thread may trigger one-time platform runtime TLS initialization (measured as `+32` bytes on Darwin). Once TLS is initialized on that thread (after explicitly calling `slc_thread_context_flags()` once on that same thread before entering the hot path, and always on Sluice worker and `TimerHeap` threads), all subsequent calls are strictly 0-allocation and lock-free.
+
+13. **Zero-Allocation `GroupCancelSnapshotTable` Overflow-Chain Linear Scan Boundary (`ByteGate` / Token-Mode `ResourceLane`, `OBS-1`)**
+    - Under `v0.7.0` Opt-2, `ByteGateCore::create_ex()` and `ResourceLaneCore::create_ex()` pre-allocate `GroupCancelSnapshotTable` at creation time for `prealloc_groups = (max_waiters_total > 0) ? min(max_waiters_total, 4096) : 32` distinct concurrent `TaskGroup`s (power-of-two open-addressing capacity `>= 2 * prealloc_groups`, i.e., `64` slots by default and up to `8192` slots when `max_waiters_total >= 4096`), and `ByteGate` / Token-Mode `ResourceLane` never reallocate the table during `acquire` or `drain_fifo_locked()`.
+    - If concurrent distinct `TaskGroup`s queued on the same `ByteGate` or Token-Mode `ResourceLane` exceed the pre-allocated table's capacity during a single drain pass, excess groups fall back to the zero-allocation intrusive single-linked `overflow_head` chain on `OpState` (`OpState::GateFields` for `ByteGate`; `OpState::LaneFields::mode.token` for Token-Mode `ResourceLane`). Because `GroupCancelSnapshotTable::is_op_cancelled_locked()` scans `overflow_head` linearly under `mu_`, draining `G` excess distinct groups beyond the table limit can incur `O(G^2)` lookup complexity over a single drain pass.
+    - **Configuration guidance**: When queuing many distinct `TaskGroup`s on a single `ByteGate` or Token-Mode `ResourceLane`, configure `slc_gate_options_t::max_waiters_total` / `slc_lane_options_t::max_waiters_total` (or C++ `GateConfig` / `LaneConfig`) >= the expected peak distinct concurrent groups (up to the `4096` pre-allocation ceiling, yielding `8192` table slots), or shard high group-fan-out workloads across multiple `ByteGate` / `ResourceLane` instances if peak concurrent distinct groups exceed `4096`.

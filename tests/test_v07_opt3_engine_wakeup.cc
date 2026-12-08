@@ -361,8 +361,47 @@ void test_idle_zero_busy_wait() {
     std::printf("[PASS] test_idle_zero_busy_wait (idle_cpu=%lld us over 100ms x 4w)\n",
                 static_cast<long long>(cpu_us));
 #else
-    std::printf("[PASS] test_idle_zero_busy_wait (skipped on Win32)\n");
+    std::printf("[SKIP] test_idle_zero_busy_wait (skipped on Win32)\n");
 #endif
+}
+
+/* --------------------------------------------------------------------------
+ * Test 6: Deterministic TaskNode cache overflow (>kMaxCachedNodes=1024)
+ *         verifying off-lock overflow_to_delete and defer_sleep_for_delete
+ * -------------------------------------------------------------------------- */
+struct GateBarrierCtx {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+};
+
+void gate_barrier_fn(uint32_t, void*, void* arg) noexcept {
+    auto* ctx = static_cast<GateBarrierCtx*>(arg);
+    ctx->entered.store(true, std::memory_order_release);
+    while (!ctx->release.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+}
+
+void test_node_cache_overflow_delete_offlock() {
+    slc_engine_t eng = make_engine(1u);
+    GateBarrierCtx gate;
+    REQ_OK(slc_engine_post(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                           &gate_barrier_fn, &gate, nullptr));
+    while (!gate.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    constexpr uint64_t kBacklog = 1060u; /* > kMaxCachedNodes (1024) */
+    std::atomic<uint64_t> done{0u};
+    for (uint64_t i = 0; i < kBacklog; ++i) {
+        REQ_OK(slc_engine_post(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                               &inc_counter_fn, &done, nullptr));
+    }
+    gate.release.store(true, std::memory_order_release);
+    wait_completed(eng, kBacklog + 1u);
+    REQ(done.load(std::memory_order_acquire) == kBacklog);
+    REQ_OK(slc_engine_destroy(eng, 5000u));
+    std::printf("[PASS] test_node_cache_overflow_delete_offlock (backlog=%llu)\n",
+                static_cast<unsigned long long>(kBacklog));
 }
 
 } // namespace
@@ -373,6 +412,7 @@ int main() {
     test_exact_queue_stats();
     test_group_drained_ordering();
     test_idle_zero_busy_wait();
+    test_node_cache_overflow_delete_offlock();
     std::printf("ALL test_v07_opt3_engine_wakeup PASSED\n");
     return 0;
 }

@@ -310,8 +310,11 @@ struct GroupCancelSnapshotTable {
         bool resolved = false;
         if (cap > 0u) {
             const size_t mask = cap - 1u;
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(op->group);
-            size_t idx = static_cast<size_t>(((addr >> 4) * 11400714819323198485ULL)) & mask;
+            uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(op->group));
+            h ^= (h >> 33);
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= (h >> 33);
+            size_t idx = static_cast<size_t>(h) & mask;
             for (size_t probe = 0; probe < cap; ++probe) {
                 Slot& s = slots[idx];
                 if (s.gen != cur_gen) {

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-08
+
+### Performance
+- **Strict 0-ABI internal microarchitecture release (`SLUICE_1.5` 80 exports & `MACHO_CURRENT_VERSION 1.5.0` unchanged; zero modifications to `include/` and `cmake/exports_whitelist.txt`/`sluice.lds`/`sluice.def`)**:
+  - **PR-1 (`#34` / Opt-2): Creation-time `GroupCancelSnapshotTable` preallocation & zero-alloc `OpState` overflow chaining**:
+    - Extended `OpState::GateFields` from `24 B` to `48 B` (`snap_watermark`, `snap_next`, `snap_cancel_reason`), preserving `sizeof(GateFields) <= sizeof(LaneFields)` (`80 B`) and `sizeof(OpState) == 232 B` on 64-bit targets.
+    - Introduced strong-typed `OverflowSlotKind` (`None`, `Gate`, `TokenLane`) and top-level non-nested `DrainScope` (with `!NDEBUG` `drain_active` nesting guards and per-node cleanup prior to unlocking `mu_`).
+    - Pre-allocated `GroupCancelSnapshotTable` in `ByteGateCore::create_ex` and `ResourceLaneCore::create_ex` for `min(max_waiters_total, 4096)` distinct groups (default `32` -> `64` slots), removing hot-path table growth from `ByteGateCore::acquire_async_impl` and handling excess concurrent groups on `ByteGate` and Token-Mode `ResourceLane` via zero-allocation intrusive `OpState` overflow chaining (while keeping `> cap / 2` fallback growth on legacy `ResourceLane`).
+    - Added `tests/test_v07_opt2_cancel_table.cc` (`test_v07_opt2_cancel_table`, including `--require-measured` / `SLUICE_TEST_REQUIRE_MEASURED=1` fail-closed cross-DSO zero-allocation verification).
+  - **PR-2 (`#35` / Opt-1 + Opt-4 + `OrderedCommitter`/`GroupCore` partitioning)**:
+    - Added `src/core/cacheline.h` (`kCacheLineBytes = 128` on Apple `arm64`/`powerpc64`/`s390x`, `64` elsewhere; `inc_stat_locked()` mutex-serialized counter updates eliminating redundant RMW atomics) and cache-line partitioned `ByteGateCore` (5 zones), `ResourceLaneCore` (6 zones), `EngineCore` (5 zones), `CompletionQueueCore` (5 zones with `stub_` moved out of consumer-exclusive Zone 3 `tail_`), `OrderedCommitterCore` (4 zones), and `GroupCore` (4 zones), verified via `std::is_standard_layout` and `offsetof` compile-time `static_assert`s.
+    - Added `queued_ops_ == 0u` empty-queue short-circuiting in `ByteGateCore` and `ResourceLaneCore`.
+    - Replaced `OrderedCommitterCore` 64-bit `% window_size_` indexing with power-of-two `slot_cap_`/`slot_mask_` masking while preserving exact logical `window_size_` capacity bounds and logical-window destruction order.
+    - Upgraded `LatencyHistogram` (`record_zero_locked`, `record_us_locked`, underflow-guarded `record_ns_diff_locked`, `accumulate_into`) and added per-permit-sharded `ExecHistShard` (`min(capacity_k_, 16)` cache-line-aligned shards allocated once in `ResourceLaneCore::create_ex`, never reallocated on `set_limit`, and aggregated in `get_latency` without clearing struct headers).
+    - Added `tests/test_v07_opt1_opt4.cc` (`test_v07_opt1_opt4`).
+  - **PR-3 (`#36` / Opt-3): `EngineCore` targeted wakeup gating, Phase 2 Quiesce barrier & single-lock fast paths**:
+    - Added Zone 1 `idle_workers_` / `pending_wakeups_` wakeup gating and Zone 2 `active_notifiers_` / `kNotifierWait` off-lock `work_cv_.notify_one()` barrier in `EngineCore` (`EngineCore::destroy()` waits for `active_notifiers_ == 0` in Phase 2 before joining workers / `delete this`), preserving pure blocking `work_cv_.wait` with zero spinning.
+    - Fused `worker_loop()` task completion and next-task dequeue under a single `mu_` lock when `grp == nullptr`, moved `overflow_to_delete` / rejected-node `delete` off-lock (with `defer_sleep_for_delete`), updated only the single popped queue's `stat_queued_*` counter (retaining `seq_cst` on `stat_queued_p0_`), and converted `EngineCore::post()` `free_nodes_` hits into a single-lock fast path with off-lock `TaskNode` allocation on miss.
+    - Added `tests/test_v07_opt3_engine_wakeup.cc` (`test_v07_opt3_engine_wakeup`).
+
+### Added
+- **Fourth Formal BFS Model Checker**: Added `formal/check_engine_wakeup_quiesce.py` (4 scenarios, `2,097` reachable states, `0` violations; `--self-test` `8/8` mutation checks) and integrated it into `.github/workflows/ci.yml` alongside the existing 3 formal BFS suites (`check_op_lifecycle.py`, `check_committer_lifecycle.py`, `check_resize_lifecycle.py`).
+
+### Documentation
+- Updated `README.md` and `KNOWN_LIMITATIONS.md` for `v0.7.0`, including the `OBS-1` `GroupCancelSnapshotTable` overflow-chain linear scan boundary (`ByteGate` / Token-Mode `ResourceLane` above pre-allocated table limits).
+
 ## [0.6.0] - 2026-12-07
 
 ### Added

@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""
+Exhaustive BFS state-space model checker for v0.7.0 Opt-3 EngineCore:
+  1. idle_workers_ / pending_wakeups_ wakeup gating + spurious wakeup clamping
+  2. Off-lock work_cv_.notify_one() + active_notifiers_ / kNotifierWait destruction fence
+  3. Phase 1 Quiesce with concurrent COMPLETION_DRAIN (TrackedOpGuard) submission
+  4. worker_loop() single-lock completion+pop fusion (has_pending_completion)
+
+3 mandatory scenarios, 5 invariants, 8 --self-test mutations.
+Budget: MAX_STATES_PER_SCENARIO = 500_000, total < 1_000_000.
+"""
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+import sys
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+_DC_KW = {"frozen": True, "slots": True} if sys.version_info >= (3, 10) else {"frozen": True}
+
+MAX_STATES_PER_SCENARIO = 500_000
+
+
+@dataclass(**_DC_KW)
+class ScenarioConfig:
+    name: str
+    num_workers: int
+    num_normal_producers: int
+    num_drain_producers: int
+    max_normal_tasks: int
+    max_drain_tasks: int
+    allow_spurious: bool
+    required_witnesses: Tuple[str, ...] = ()
+
+
+SCENARIOS: Tuple[ScenarioConfig, ...] = (
+    ScenarioConfig(
+        name="wakeup_2w_2p_spurious_fusion",
+        num_workers=2,
+        num_normal_producers=2,
+        num_drain_producers=0,
+        max_normal_tasks=3,
+        max_drain_tasks=0,
+        allow_spurious=True,
+        required_witnesses=(
+            "offlock_notify_sent",
+            "gating_suppressed_notify",
+            "spurious_wakeup_clamped_or_handled",
+            "fusion_settled_and_popped",
+            "destroy_completed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="quiesce_drain_uaf_2w_1n_1d",
+        num_workers=2,
+        num_normal_producers=1,
+        num_drain_producers=1,
+        max_normal_tasks=1,
+        max_drain_tasks=1,
+        allow_spurious=True,
+        required_witnesses=(
+            "drain_post_during_closing",
+            "destroy_waited_phase1_quiesce",
+            "destroy_waited_active_notifiers",
+            "notifier_slow_path_signaled_quiesce",
+            "destroy_completed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="quiesce_2drain_notifiers_race",
+        num_workers=2,
+        num_normal_producers=0,
+        num_drain_producers=2,
+        max_normal_tasks=0,
+        max_drain_tasks=2,
+        allow_spurious=False,
+        required_witnesses=(
+            "destroy_waited_active_notifiers",
+            "notifier_fast_cas_completed",
+            "notifier_slow_path_signaled_quiesce",
+            "destroy_completed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="wakeup_1w_1p_single_worker",
+        num_workers=1,
+        num_normal_producers=1,
+        num_drain_producers=0,
+        max_normal_tasks=2,
+        max_drain_tasks=0,
+        allow_spurious=True,
+        required_witnesses=(
+            "offlock_notify_sent",
+            "gating_suppressed_notify",
+            "fusion_settled_and_popped",
+            "destroy_completed_cleanly",
+        ),
+    ),
+)
+
+
+# Worker states:
+#   "IDLE_SLEEP"   - sleeping in work_cv_.wait(mu_) (counted in idle_workers_)
+#   "WOKEN"        - signaled or spuriously woken, waiting to reacquire mu_
+#   "RUN_NORMAL"   - executing a normal task (grp == nullptr)
+#   "RUN_DRAIN_OP" - executing a drain task that holds tracked_ops_
+#   "PENDING_COMP" - finished execution, has_pending_completion=True, about to acquire mu_
+#   "EXITED"       - exited worker_loop()
+#
+# Producer states:
+#   "READY_N"       - normal producer ready to post (does not race with destroy() after closing_)
+#   "READY_D"       - drain producer holding TrackedOpGuard (tracked_ops_ += 1), allowed during Phase 1
+#   "NEED_NOTIFY"   - unlocked mu_ with active_notifiers_++, about to call work_cv_.notify_one()
+#   "NOTIFY_CAS"    - finished work_cv_.notify_one(), about to run active_notifiers_ CAS/check
+#   "WAIT_MU_DEC"   - observed kNotifierWait, about to lock mu_, fetch_sub(1), maybe notify quiesce_cv_
+#   "DONE"          - done
+#
+# Destroyer states:
+#   "INIT"          - not started
+#   "P1_CHECK"      - holding mu_ (or ready to recheck) Phase 1 quiesce
+#   "P1_WAIT"       - sleeping in quiesce_cv_.wait(mu_) for active_tasks==0 && tracked_ops==0
+#   "P2_WAIT"       - set stop_workers_=True, set kNotifierWait, sleeping in quiesce_cv_.wait(mu_)
+#   "P2_CHECK"      - woken from P2_WAIT, ready to recheck active_notifiers_ == 0
+#   "JOINING"       - unlocked mu_, joining all worker threads
+#   "FREED"         - delete this completed
+
+@dataclass(**_DC_KW)
+class EngineState:
+    workers: Tuple[str, ...]
+    producers: Tuple[str, ...]
+    destroyer: str
+    q_normal: int
+    q_drain: int
+    active_tasks: int
+    tracked_ops: int
+    closing: bool
+    stop_workers: bool
+    idle_workers: int
+    pending_wakeups: int
+    active_notifiers: int
+    notifier_wait: bool
+    posted_normal: int
+    posted_drain: int
+    completed: int
+
+
+def make_initial_state(cfg: ScenarioConfig) -> EngineState:
+    workers = tuple(["IDLE_SLEEP"] * cfg.num_workers)
+    producers = tuple(
+        sorted(["READY_N"] * cfg.num_normal_producers + ["READY_D"] * cfg.num_drain_producers)
+    )
+    return EngineState(
+        workers=workers,
+        producers=producers,
+        destroyer="INIT",
+        q_normal=0,
+        q_drain=0,
+        active_tasks=0,
+        tracked_ops=cfg.num_drain_producers,
+        closing=False,
+        stop_workers=False,
+        idle_workers=cfg.num_workers,
+        pending_wakeups=0,
+        active_notifiers=0,
+        notifier_wait=False,
+        posted_normal=0,
+        posted_drain=0,
+        completed=0,
+    )
+
+
+def canonical(
+    workers: List[str],
+    producers: List[str],
+    destroyer: str,
+    q_normal: int,
+    q_drain: int,
+    active_tasks: int,
+    tracked_ops: int,
+    closing: bool,
+    stop_workers: bool,
+    idle_workers: int,
+    pending_wakeups: int,
+    active_notifiers: int,
+    notifier_wait: bool,
+    posted_normal: int,
+    posted_drain: int,
+    completed: int,
+) -> EngineState:
+    return EngineState(
+        workers=tuple(sorted(workers)),
+        producers=tuple(sorted(producers)),
+        destroyer=destroyer,
+        q_normal=q_normal,
+        q_drain=q_drain,
+        active_tasks=active_tasks,
+        tracked_ops=tracked_ops,
+        closing=closing,
+        stop_workers=stop_workers,
+        idle_workers=idle_workers,
+        pending_wakeups=pending_wakeups,
+        active_notifiers=active_notifiers,
+        notifier_wait=notifier_wait,
+        posted_normal=posted_normal,
+        posted_drain=posted_drain,
+        completed=completed,
+    )
+
+
+def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[str]) -> Optional[str]:
+    # INV-1: Zero Destruction UAF
+    if st.destroyer == "FREED":
+        if any(w != "EXITED" for w in st.workers):
+            return f"UAF: EngineCore freed while workers still active: {st.workers}"
+        if any(p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC") for p in st.producers):
+            return f"UAF: EngineCore freed while off-lock notifiers active: {st.producers}"
+        if st.active_notifiers != 0:
+            return f"UAF: EngineCore freed with active_notifiers={st.active_notifiers}"
+        if st.active_tasks != 0 or st.tracked_ops != 0 or st.q_normal != 0 or st.q_drain != 0:
+            return (
+                f"PREMATURE_FREE: freed with active_tasks={st.active_tasks}, "
+                f"tracked_ops={st.tracked_ops}, q=({st.q_normal},{st.q_drain})"
+            )
+
+    # INV-2: Zero Lost Wakeup
+    total_q = st.q_normal + st.q_drain
+    if not st.stop_workers and total_q > 0:
+        all_sleeping = all(w == "IDLE_SLEEP" for w in st.workers)
+        any_notify_in_flight = any(p == "NEED_NOTIFY" for p in st.producers)
+        if all_sleeping and not any_notify_in_flight:
+            return (
+                f"LOST_WAKEUP: queue={total_q} > 0, all workers IDLE_SLEEP, "
+                f"no NEED_NOTIFY in flight (idle={st.idle_workers}, pending={st.pending_wakeups})"
+            )
+
+    # INV-3: Counter consistency
+    expected_idle = sum(1 for w in st.workers if w in ("IDLE_SLEEP", "WOKEN"))
+    if st.idle_workers != expected_idle:
+        return f"COUNTER_MISMATCH: idle_workers={st.idle_workers} != expected={expected_idle}"
+    if st.pending_wakeups < 0 or st.pending_wakeups > st.idle_workers:
+        return (
+            f"PENDING_BOUNDS: pending_wakeups={st.pending_wakeups} "
+            f"out of [0, idle_workers={st.idle_workers}]"
+        )
+    expected_notifiers = sum(
+        1 for p in st.producers if p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC")
+    )
+    if st.active_notifiers != expected_notifiers:
+        return (
+            f"NOTIFIER_MISMATCH: active_notifiers={st.active_notifiers} "
+            f"!= expected={expected_notifiers}"
+        )
+    running_or_pending = sum(
+        1 for w in st.workers if w in ("RUN_NORMAL", "RUN_DRAIN_OP", "PENDING_COMP")
+    )
+    if st.active_tasks != total_q + running_or_pending:
+        return (
+            f"ACTIVE_TASKS_MISMATCH: active_tasks={st.active_tasks} "
+            f"!= q({total_q}) + running({running_or_pending})"
+        )
+    if st.tracked_ops < 0:
+        return f"NEGATIVE_TRACKED_OPS: tracked_ops={st.tracked_ops}"
+
+    return None
+
+
+def step_transitions(
+    st: EngineState, cfg: ScenarioConfig, mutation: Optional[str]
+) -> Tuple[List[Tuple[str, EngineState, Optional[str]]], bool]:
+    """
+    Returns (list of (action_label, next_state, witness_tag), has_non_spurious_progress).
+    """
+    out: List[Tuple[str, EngineState, Optional[str]]] = []
+    non_spurious = False
+
+    if st.destroyer == "FREED":
+        return out, False
+
+    def wake_quiesce(dest: str) -> str:
+        if dest == "P1_WAIT":
+            return "P1_CHECK"
+        if dest == "P2_WAIT":
+            return "P2_CHECK"
+        return dest
+
+    # 1. Producer transitions (deduplicate by producer state)
+    seen_p_states: Set[str] = set()
+    for idx, ps in enumerate(st.producers):
+        if ps in seen_p_states:
+            continue
+        seen_p_states.add(ps)
+
+        if ps == "READY_N":
+            # Normal producer can post (only while not closing_, per sluice_c.h contract)
+            # or finish if it has already posted at least once or closing_ is set.
+            if not st.closing and st.posted_normal < cfg.max_normal_tasks:
+                w_list = list(st.workers)
+                p_list = list(st.producers)
+                if mutation == "wrong_gating_strict_gt_1":
+                    need_notify = st.idle_workers > (st.pending_wakeups + 1)
+                else:
+                    need_notify = st.idle_workers > st.pending_wakeups
+
+                if need_notify:
+                    p_list[idx] = "NEED_NOTIFY"
+                    next_pending = st.pending_wakeups + 1
+                    next_an = st.active_notifiers + 1
+                    wit = "offlock_notify_sent"
+                else:
+                    p_list[idx] = "READY_N" if (st.posted_normal + 1 < cfg.max_normal_tasks) else "DONE"
+                    next_pending = st.pending_wakeups
+                    next_an = st.active_notifiers
+                    wit = "gating_suppressed_notify"
+
+                nxt = canonical(
+                    w_list, p_list, st.destroyer,
+                    st.q_normal + 1, st.q_drain,
+                    st.active_tasks + 1, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, next_pending,
+                    next_an, st.notifier_wait,
+                    st.posted_normal + 1, st.posted_drain, st.completed,
+                )
+                out.append(("prod_post_normal", nxt, wit))
+                non_spurious = True
+
+            # Producer can also retire early (e.g. when closing_ or done posting)
+            if st.closing or st.posted_normal >= cfg.max_normal_tasks:
+                p_list = list(st.producers)
+                p_list[idx] = "DONE"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_normal_done", nxt, None))
+                non_spurious = True
+
+        elif ps == "READY_D":
+            # Drain producer holds TrackedOpGuard (tracked_ops_ > 0) and posts a
+            # COMPLETION_DRAIN task (allowed even when closing_ == True during Phase 1!).
+            if not st.stop_workers and st.posted_drain < cfg.max_drain_tasks:
+                p_list = list(st.producers)
+                if mutation == "wrong_gating_strict_gt_1":
+                    need_notify = st.idle_workers > (st.pending_wakeups + 1)
+                else:
+                    need_notify = st.idle_workers > st.pending_wakeups
+
+                if need_notify:
+                    p_list[idx] = "NEED_NOTIFY"
+                    next_pending = st.pending_wakeups + 1
+                    next_an = st.active_notifiers + 1
+                else:
+                    p_list[idx] = "DONE"
+                    next_pending = st.pending_wakeups
+                    next_an = st.active_notifiers
+
+                wit = "drain_post_during_closing" if st.closing else "offlock_notify_sent"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain + 1,
+                    st.active_tasks + 1, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, next_pending,
+                    next_an, st.notifier_wait,
+                    st.posted_normal, st.posted_drain + 1, st.completed,
+                )
+                out.append(("prod_post_drain", nxt, wit))
+                non_spurious = True
+
+        elif ps == "NEED_NOTIFY":
+            # Off-lock work_cv_.notify_one(): wakes at most 1 IDLE_SLEEP worker (or no-op if none)
+            p_list = list(st.producers)
+            p_list[idx] = "NOTIFY_CAS"
+            w_list = list(st.workers)
+            for wi, ws in enumerate(w_list):
+                if ws == "IDLE_SLEEP":
+                    w_list[wi] = "WOKEN"
+                    break
+            nxt = canonical(
+                w_list, p_list, st.destroyer,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("prod_notify_one", nxt, "offlock_notify_sent"))
+            non_spurious = True
+
+        elif ps == "NOTIFY_CAS":
+            # Check kNotifierWait bit in active_notifiers_
+            p_list = list(st.producers)
+            if st.notifier_wait:
+                p_list[idx] = "WAIT_MU_DEC"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_see_kwait", nxt, None))
+                non_spurious = True
+            else:
+                # Fast-path CAS decrement (lock-free)
+                can_post_more = (
+                    cfg.num_normal_producers > 0
+                    and st.posted_normal < cfg.max_normal_tasks
+                    and not st.closing
+                    and cfg.num_drain_producers == 0
+                )
+                p_list[idx] = "READY_N" if can_post_more else "DONE"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers - 1, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_fast_cas_dec", nxt, "notifier_fast_cas_completed"))
+                non_spurious = True
+
+        elif ps == "WAIT_MU_DEC":
+            # Slow path under mu_: fetch_sub(1), if 1->0 notify quiesce_cv_
+            p_list = list(st.producers)
+            p_list[idx] = "DONE"
+            next_an = st.active_notifiers - 1
+            next_dest = st.destroyer
+            wit = None
+            if next_an == 0:
+                if mutation != "notifier_slow_path_no_quiesce_notify":
+                    next_dest = wake_quiesce(st.destroyer)
+                    wit = "notifier_slow_path_signaled_quiesce"
+            nxt = canonical(
+                list(st.workers), p_list, next_dest,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                next_an, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("prod_slow_mu_dec", nxt, wit))
+            non_spurious = True
+
+    # 2. Worker transitions (deduplicate by worker state)
+    seen_w_states: Set[str] = set()
+    for idx, ws in enumerate(st.workers):
+        if ws in seen_w_states:
+            continue
+        seen_w_states.add(ws)
+
+        if ws == "IDLE_SLEEP":
+            # Spurious wakeup (bounded to when queue non-empty or pending_wakeups > 0 to avoid
+            # pointless infinite self-loops when completely idle, while still covering all races)
+            if cfg.allow_spurious and (st.q_normal > 0 or st.q_drain > 0 or st.pending_wakeups > 0):
+                w_list = list(st.workers)
+                w_list[idx] = "WOKEN"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_spurious_wake", nxt, "spurious_wakeup_clamped_or_handled"))
+                # Note: spurious wakeup is NOT counted as non_spurious progress
+
+        elif ws == "WOKEN":
+            # Worker re-acquires mu_ after work_cv_.wait(mu_)
+            w_list = list(st.workers)
+            next_idle = st.idle_workers - 1
+            next_pending = st.pending_wakeups
+            if mutation != "stale_pending_no_dec_or_clamp":
+                if next_pending > 0:
+                    next_pending -= 1
+            if mutation not in ("no_pending_clamp_on_spurious", "stale_pending_no_dec_or_clamp"):
+                if next_pending > next_idle:
+                    next_pending = next_idle
+
+            # Pop next task or exit or go back to sleep
+            if st.q_drain > 0:
+                w_list[idx] = "RUN_DRAIN_OP"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain - 1,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    next_idle, next_pending,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_wake_pop_drain", nxt, None))
+                non_spurious = True
+            elif st.q_normal > 0:
+                w_list[idx] = "RUN_NORMAL"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal - 1, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    next_idle, next_pending,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_wake_pop_normal", nxt, None))
+                non_spurious = True
+            elif st.stop_workers:
+                w_list[idx] = "EXITED"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    next_idle, next_pending,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_wake_exit", nxt, None))
+                non_spurious = True
+            else:
+                # Queue empty & not stopping: go back to sleep (++idle_workers_)
+                w_list[idx] = "IDLE_SLEEP"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    next_idle + 1, next_pending,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_wake_resleep", nxt, "spurious_wakeup_clamped_or_handled"))
+                non_spurious = True
+
+        elif ws == "RUN_NORMAL":
+            # Finishes task execution, enters single-lock fusion (has_pending_completion = True)
+            w_list = list(st.workers)
+            w_list[idx] = "PENDING_COMP"
+            nxt = canonical(
+                w_list, list(st.producers), st.destroyer,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("worker_finish_normal", nxt, None))
+            non_spurious = True
+
+        elif ws == "RUN_DRAIN_OP":
+            # Task exec.fn calls track_op_end() (tracked_ops_--) under mu_, then enters PENDING_COMP
+            w_list = list(st.workers)
+            w_list[idx] = "PENDING_COMP"
+            next_tracked = st.tracked_ops - 1
+            next_dest = st.destroyer
+            if st.active_tasks == 0 and next_tracked == 0 and st.closing:
+                next_dest = wake_quiesce(st.destroyer)
+            nxt = canonical(
+                w_list, list(st.producers), next_dest,
+                st.q_normal, st.q_drain,
+                st.active_tasks, next_tracked,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("worker_finish_drain_op", nxt, None))
+            non_spurious = True
+
+        elif ws == "PENDING_COMP":
+            # Single-lock fusion: settle previous completion (--active_tasks_, quiesce_cv_.notify_all)
+            # AND pop next task / check stop_workers_ / sleep in a single mu_ acquisition!
+            w_list = list(st.workers)
+
+            if mutation == "fusion_settle_after_wait" and st.q_normal == 0 and st.q_drain == 0:
+                # Buggy mutation: enters work_cv_.wait(mu_) BEFORE settling has_pending_completion!
+                # active_tasks_ stays > 0 while worker sleeps -> Phase 1 Quiesce hangs forever.
+                w_list[idx] = "IDLE_SLEEP"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers + 1, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("worker_fusion_bug_sleep_before_settle", nxt, None))
+                non_spurious = True
+                continue
+
+            next_active = st.active_tasks - 1
+            next_completed = st.completed + 1
+            next_dest = st.destroyer
+            if next_active == 0 and st.tracked_ops == 0 and st.closing:
+                if mutation != "fusion_miss_quiesce_notify":
+                    next_dest = wake_quiesce(st.destroyer)
+
+            if st.q_drain > 0:
+                w_list[idx] = "RUN_DRAIN_OP"
+                nxt = canonical(
+                    w_list, list(st.producers), next_dest,
+                    st.q_normal, st.q_drain - 1,
+                    next_active, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, next_completed,
+                )
+                out.append(("worker_fusion_settle_pop_drain", nxt, "fusion_settled_and_popped"))
+                non_spurious = True
+            elif st.q_normal > 0:
+                w_list[idx] = "RUN_NORMAL"
+                nxt = canonical(
+                    w_list, list(st.producers), next_dest,
+                    st.q_normal - 1, st.q_drain,
+                    next_active, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, next_completed,
+                )
+                out.append(("worker_fusion_settle_pop_normal", nxt, "fusion_settled_and_popped"))
+                non_spurious = True
+            elif st.stop_workers:
+                w_list[idx] = "EXITED"
+                nxt = canonical(
+                    w_list, list(st.producers), next_dest,
+                    st.q_normal, st.q_drain,
+                    next_active, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, next_completed,
+                )
+                out.append(("worker_fusion_settle_exit", nxt, None))
+                non_spurious = True
+            else:
+                w_list[idx] = "IDLE_SLEEP"
+                nxt = canonical(
+                    w_list, list(st.producers), next_dest,
+                    st.q_normal, st.q_drain,
+                    next_active, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers + 1, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, next_completed,
+                )
+                out.append(("worker_fusion_settle_sleep", nxt, None))
+                non_spurious = True
+
+    # 3. Destroyer transitions
+    if st.destroyer == "INIT":
+        # Per sluice_c.h: regular (non-drain) producers must have finished calling post()
+        # before slc_engine_destroy() begins, OR we allow destroy() once normal producers are
+        # not in READY_N (or after they finished posting). Drain producers (READY_D) ARE allowed
+        # to race concurrently with destroy() Phase 1 Quiesce!
+        normal_producers_still_posting = any(p == "READY_N" for p in st.producers)
+        if not normal_producers_still_posting or st.posted_normal >= cfg.max_normal_tasks:
+            # Transition into Phase 1 (closing_ = true)
+            p_list = ["DONE" if p == "READY_N" else p for p in st.producers]
+            nxt = canonical(
+                list(st.workers), p_list, "P1_CHECK",
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                True, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("destroy_begin", nxt, None))
+            non_spurious = True
+
+    elif st.destroyer == "P1_CHECK":
+        if (st.active_tasks > 0 or st.tracked_ops > 0) and mutation != "destroy_no_quiesce_wait":
+            nxt = canonical(
+                list(st.workers), list(st.producers), "P1_WAIT",
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("destroy_p1_wait", nxt, "destroy_waited_phase1_quiesce"))
+            non_spurious = True
+        else:
+            # Phase 1 complete: stop_workers_ = true, work_cv_.notify_all()
+            w_list = ["WOKEN" if w == "IDLE_SLEEP" else w for w in st.workers]
+            if st.active_notifiers > 0 and mutation != "no_active_notifiers_fence":
+                next_kwait = (mutation != "no_kwait_bit_in_destroy")
+                nxt = canonical(
+                    w_list, list(st.producers), "P2_WAIT",
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, True,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, next_kwait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("destroy_p2_wait_notifiers", nxt, "destroy_waited_active_notifiers"))
+                non_spurious = True
+            else:
+                nxt = canonical(
+                    w_list, list(st.producers), "JOINING",
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, True,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("destroy_enter_joining", nxt, None))
+                non_spurious = True
+
+    elif st.destroyer == "P2_CHECK":
+        if st.active_notifiers > 0:
+            nxt = canonical(
+                list(st.workers), list(st.producers), "P2_WAIT",
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("destroy_p2_rewait", nxt, None))
+            non_spurious = True
+        else:
+            nxt = canonical(
+                list(st.workers), list(st.producers), "JOINING",
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("destroy_p2_done_joining", nxt, None))
+            non_spurious = True
+
+    elif st.destroyer == "JOINING":
+        if all(w == "EXITED" for w in st.workers):
+            nxt = canonical(
+                list(st.workers), list(st.producers), "FREED",
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("destroy_delete_this", nxt, "destroy_completed_cleanly"))
+            non_spurious = True
+
+    return out, non_spurious
+
+
+def run_scenario(
+    cfg: ScenarioConfig, mutation: Optional[str] = None
+) -> Tuple[bool, int, Set[str], Optional[str]]:
+    init = make_initial_state(cfg)
+    visited: Set[EngineState] = {init}
+    q: deque = deque([init])
+    witnesses: Set[str] = set()
+
+    while q:
+        st = q.popleft()
+        err = check_invariants(st, cfg, mutation)
+        if err is not None:
+            return False, len(visited), witnesses, err
+
+        transitions, non_spurious = step_transitions(st, cfg, mutation)
+        if st.destroyer != "FREED" and not non_spurious:
+            return (
+                False,
+                len(visited),
+                witnesses,
+                f"QUIESCE_DEADLOCK: terminal non-FREED state: "
+                f"destroyer={st.destroyer}, workers={st.workers}, producers={st.producers}, "
+                f"q=({st.q_normal},{st.q_drain}), active={st.active_tasks}, "
+                f"tracked={st.tracked_ops}, an={st.active_notifiers}, kwait={st.notifier_wait}",
+            )
+
+        for _label, nxt, wit in transitions:
+            if wit is not None:
+                witnesses.add(wit)
+            if nxt not in visited:
+                visited.add(nxt)
+                if len(visited) > MAX_STATES_PER_SCENARIO:
+                    return (
+                        False,
+                        len(visited),
+                        witnesses,
+                        f"STATE_BUDGET_EXCEEDED: > {MAX_STATES_PER_SCENARIO}",
+                    )
+                q.append(nxt)
+
+    if mutation is None:
+        missing = [w for w in cfg.required_witnesses if w not in witnesses]
+        if missing:
+            return False, len(visited), witnesses, f"MISSING_WITNESSES: {missing}"
+
+    return True, len(visited), witnesses, None
+
+
+MUTATIONS: Tuple[Tuple[str, str], ...] = (
+    ("no_active_notifiers_fence", "quiesce_drain_uaf_2w_1n_1d"),
+    ("stale_pending_no_dec_or_clamp", "wakeup_2w_2p_spurious_fusion"),
+    ("fusion_miss_quiesce_notify", "quiesce_drain_uaf_2w_1n_1d"),
+    ("wrong_gating_strict_gt_1", "wakeup_1w_1p_single_worker"),
+    ("fusion_settle_after_wait", "quiesce_drain_uaf_2w_1n_1d"),
+    ("no_kwait_bit_in_destroy", "quiesce_drain_uaf_2w_1n_1d"),
+    ("notifier_slow_path_no_quiesce_notify", "quiesce_drain_uaf_2w_1n_1d"),
+    ("destroy_no_quiesce_wait", "quiesce_drain_uaf_2w_1n_1d"),
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="BFS model checker for EngineCore Opt-3 wakeup gating & quiesce fence"
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run mutation self-tests (assert all injected bugs are caught)",
+    )
+    args = parser.parse_args()
+
+    t0 = time.monotonic()
+    scenario_map: Dict[str, ScenarioConfig] = {s.name: s for s in SCENARIOS}
+
+    if not args.self_test:
+        total_states = 0
+        for cfg in SCENARIOS:
+            ok, n_states, wits, err = run_scenario(cfg, mutation=None)
+            total_states += n_states
+            if not ok:
+                print(f"FAIL [{cfg.name}]: {err} (states={n_states})", file=sys.stderr)
+                return 1
+            print(
+                f"PASS [{cfg.name}]: {n_states:,} states, "
+                f"{len(cfg.required_witnesses)}/{len(cfg.required_witnesses)} witnesses"
+            )
+        dt = time.monotonic() - t0
+        print(f"ALL {len(SCENARIOS)} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
+        return 0
+
+    # Mutation self-test mode
+    caught = 0
+    for mut_name, sc_name in MUTATIONS:
+        cfg = scenario_map[sc_name]
+        ok, n_states, _wits, err = run_scenario(cfg, mutation=mut_name)
+        if ok:
+            print(
+                f"SELF-TEST FAIL: mutation '{mut_name}' on '{sc_name}' was NOT caught! "
+                f"(states={n_states})",
+                file=sys.stderr,
+            )
+            return 1
+        caught += 1
+        print(f"CAUGHT [{mut_name}] on [{sc_name}] ({n_states:,} states): {err}")
+
+    dt = time.monotonic() - t0
+    print(f"ALL {caught}/{len(MUTATIONS)} MUTATIONS CAUGHT in {dt:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

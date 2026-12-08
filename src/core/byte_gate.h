@@ -1,6 +1,7 @@
 #ifndef SLUICE_CORE_BYTE_GATE_H
 #define SLUICE_CORE_BYTE_GATE_H
 
+#include "core/cacheline.h"
 #include "core/group_core.h"
 #include "core/latency_hist.h"
 #include "core/op_state.h"
@@ -170,66 +171,74 @@ private:
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
 
-    EngineCore* const engine_;
-    int64_t           total_bytes_;        /* Guarded by mu_ (updated by set_budget) */
-    int64_t           fast_reserve_bytes_; /* Guarded by mu_ (updated by set_budget) */
-    const bool        clamp_oversized_;
-    const uint32_t    max_waiters_total_;
-    const uint32_t    max_waiters_slow_;
-    const uint32_t    deadline_mode_;
-    const int64_t     max_queued_bytes_;
-    const bool        track_latency_;
-    const uint32_t    gate_salt_;
-    const uint32_t    gate_tag_;
-
-    mutable Mutex mu_;
-    bool          closing_ = false;
-    bool          destroying_ = false;
-    PlatformThreadId destroyer_tid_{};
-    bool          group_drain_pending_ = false;
-    int64_t       used_bytes_ = 0;
-    int64_t       used_slow_bytes_ = 0;
-    size_t        active_leases_ = 0;
-    size_t        queued_ops_ = 0;
-    U128          queued_bytes_{};
-    size_t        active_deadline_ops_ = 0;
-    uint64_t      armed_timer_deadline_ms_ = 0;
-    uint32_t      fast_skip_count_ = 0;
-    uint32_t      slow_skip_count_ = 0;
-
-    IntrusiveOpQueue fast_q_;
-    IntrusiveOpQueue slow_q_;
-    DeadlineRbTree   dl_tree_;
-    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
-    size_t           timer_heap_idx_ = kInvalidTimerHeapIndex;
-    GroupCancelSnapshotTable cancel_table_;
-
-    LeaseSlot* slots_ = nullptr;
-    size_t     slots_cap_ = 0;
-    uint32_t   free_head_ = UINT32_MAX;
-
-    std::atomic<uint32_t> pending_ops_{0};
-
     struct BudgetSnapshotSlot {
         std::atomic<int64_t> total_bytes{0};
         std::atomic<int64_t> fast_reserve_bytes{0};
     };
-    BudgetSnapshotSlot    stat_budget_slots_[2];
-    std::atomic<uint64_t> stat_budget_ver_{0u};
-    std::atomic<int64_t>  stat_total_bytes_{0}; /* Standalone acquire mirror for admission early-reject */
 
-    std::atomic<int64_t>  stat_used_bytes_{0};
+    /* Zone 0: Read-only / rare-write (set_budget) configuration line */
+    EngineCore* const     engine_;
+    std::atomic<int64_t>  stat_total_bytes_{0}; /* Standalone acquire mirror for admission early-reject */
+    const uint32_t        gate_tag_;
+    const uint32_t        gate_salt_;
+    const bool            clamp_oversized_;
+    const bool            track_latency_;
+    const uint32_t        deadline_mode_;
+    const uint32_t        max_waiters_total_;
+    const uint32_t        max_waiters_slow_;
+    const int64_t         max_queued_bytes_;
+    std::atomic<uint64_t> stat_budget_ver_{0u};
+    BudgetSnapshotSlot    stat_budget_slots_[2];
+
+    /* Zone 1: mu_-protected hot fast-path state */
+    alignas(kCacheLineBytes) mutable Mutex mu_;
+    int64_t    used_bytes_ = 0;
+    size_t     active_leases_ = 0;
+    size_t     queued_ops_ = 0;
+    LeaseSlot* slots_ = nullptr;
+    size_t     slots_cap_ = 0;
+    int64_t    total_bytes_;        /* Guarded by mu_ (updated by set_budget) */
+    uint32_t   free_head_ = UINT32_MAX;
+    bool       closing_ = false;
+    bool       destroying_ = false;
+    bool       group_drain_pending_ = false;
+    int64_t    used_slow_bytes_ = 0;
+
+    /* Zone 1b: mu_-protected slow-path queues / deadlines / cancel snapshot table */
+    int64_t                  fast_reserve_bytes_; /* Guarded by mu_ (updated by set_budget) */
+    uint32_t                 fast_skip_count_ = 0;
+    uint32_t                 slow_skip_count_ = 0;
+    IntrusiveOpQueue         fast_q_;
+    IntrusiveOpQueue         slow_q_;
+    U128                     queued_bytes_{};
+    size_t                   active_deadline_ops_ = 0;
+    uint64_t                 armed_timer_deadline_ms_ = 0;
+    DeadlineRbTree           dl_tree_;
+    GroupCancelSnapshotTable cancel_table_;
+
+    /* Zone 2a: Lock-free retired-op counter (written outside mu_) */
+    alignas(kCacheLineBytes) std::atomic<uint32_t> pending_ops_{0};
+
+    /* Zone 2b: Cross-lock metadata (TimerHeap::mu_ / destroyer thread id) */
+    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
+    alignas(kCacheLineBytes) size_t timer_heap_idx_ = kInvalidTimerHeapIndex;
+    PlatformThreadId                destroyer_tid_{};
+
+    /* Zone 3: Lock-free stats mirrors (hot 4 fast-path counters first) */
+    alignas(kCacheLineBytes) std::atomic<int64_t> stat_used_bytes_{0};
+    std::atomic<uint64_t> stat_active_leases_{0};
+    std::atomic<uint64_t> stat_total_grants_{0};
     std::atomic<int64_t>  stat_used_slow_bytes_{0};
     std::atomic<int64_t>  stat_queued_bytes_{0};
-    std::atomic<uint64_t> stat_active_leases_{0};
     std::atomic<uint64_t> stat_queued_fast_{0};
     std::atomic<uint64_t> stat_queued_slow_{0};
-    std::atomic<uint64_t> stat_total_grants_{0};
     std::atomic<uint64_t> stat_total_cancellations_{0};
     std::atomic<uint64_t> stat_fast_skips_observed_{0};
     std::atomic<uint64_t> stat_total_overloaded_{0};
     std::atomic<uint64_t> stat_total_deadline_expired_{0};
-    LatencyHistogram      wait_hist_;
+
+    /* Zone 4: Isolated wait latency histogram */
+    alignas(kCacheLineBytes) LatencyHistogram wait_hist_;
 
     static_assert(std::atomic<int64_t>::is_always_lock_free &&
                   std::atomic<uint64_t>::is_always_lock_free,

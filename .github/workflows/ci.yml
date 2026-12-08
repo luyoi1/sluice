@@ -537,6 +537,12 @@ jobs:
       - name: Run SLUICE_1.5 Resize/Budget/Limit Mutation Self-Tests (10/10)
         run: python3 formal/check_resize_lifecycle.py --self-test
 
+      - name: Run EngineCore Wakeup/Quiesce BFS Checker (4 scenarios)
+        run: python3 formal/check_engine_wakeup_quiesce.py
+
+      - name: Run EngineCore Wakeup/Quiesce Mutation Self-Tests (8/8)
+        run: python3 formal/check_engine_wakeup_quiesce.py --self-test
+
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 

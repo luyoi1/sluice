@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.6.0 LANGUAGES C CXX)
+project(sluice VERSION 0.7.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
@@ -1277,6 +1277,56 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_v06_sluice15_core COMMAND test_v06_sluice15_core)
     set_tests_properties(test_v06_sluice15_core PROPERTIES TIMEOUT 90)
+
+    # v0.7.0 PR-1 (#34 Opt-2) cancel snapshot table zero-alloc & overflow chain tests
+    add_executable(test_v07_opt2_cancel_table
+        tests/test_v07_opt2_cancel_table.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v07_opt2_cancel_table PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt2_cancel_table PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt2_cancel_table PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v07_opt2_cancel_table PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_v07_opt2_cancel_table PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_v07_opt2_cancel_table COMMAND test_v07_opt2_cancel_table)
+    set_tests_properties(test_v07_opt2_cancel_table PROPERTIES TIMEOUT 90)
+
+    # v0.7.0 PR-2 (#35 Opt-1 + Opt-4) cacheline layout, RMW removal, short-circuit, sharded hist tests
+    add_executable(test_v07_opt1_opt4
+        tests/test_v07_opt1_opt4.cc
+    )
+    target_link_libraries(test_v07_opt1_opt4 PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt1_opt4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt1_opt4 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v07_opt1_opt4 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v07_opt1_opt4 COMMAND test_v07_opt1_opt4)
+    set_tests_properties(test_v07_opt1_opt4 PROPERTIES TIMEOUT 90)
+
+    # v0.7.0 PR-3 (#36 Opt-3) EngineCore wakeup gating, active_notifiers_ quiesce fence & fusion tests
+    add_executable(test_v07_opt3_engine_wakeup
+        tests/test_v07_opt3_engine_wakeup.cc
+    )
+    target_link_libraries(test_v07_opt3_engine_wakeup PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt3_engine_wakeup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt3_engine_wakeup PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v07_opt3_engine_wakeup PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v07_opt3_engine_wakeup COMMAND test_v07_opt3_engine_wakeup)
+    set_tests_properties(test_v07_opt3_engine_wakeup PROPERTIES TIMEOUT 90)
 
     add_executable(test_v06_abi_v14_compat
         tests/test_v06_abi_v14_compat.c

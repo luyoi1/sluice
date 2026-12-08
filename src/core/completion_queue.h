@@ -1,6 +1,7 @@
 #ifndef SLUICE_CORE_COMPLETION_QUEUE_H
 #define SLUICE_CORE_COMPLETION_QUEUE_H
 
+#include "core/cacheline.h"
 #include "core/fork_guard.h"
 #include "core/platform_thread.h"
 
@@ -110,22 +111,29 @@ private:
 
     static void fill_event_and_detach(CqLink* pop, slc_cq_event_t& out_ev) noexcept;
 
+    /* Z0: Read-only configuration */
     const uint64_t         create_fork_gen_;
     const slc_cq_wake_fn_t wake_fn_;
     void* const            wake_ctx_;
 
-    alignas(64) std::atomic<CqLink*> head_{&stub_};
-    alignas(64) CqLink*              tail_{&stub_};
-    CqLink                           stub_{};
+    /* Z1: Producer hot-write line */
+    alignas(kCacheLineBytes) std::atomic<CqLink*> head_{&stub_};
+    std::atomic<uint64_t>                         ww_{0};
 
-    std::atomic<uint64_t> bs_{0};
-    std::atomic<bool>     wp_{false};
-    std::atomic<uint64_t> ww_{0};
-    Mutex                 dmu_;
-    CondVar               dcv_;
+    /* Z2: Producer/consumer shared line (F-02: stub_.next is written by producer on empty-queue push) */
+    alignas(kCacheLineBytes) std::atomic<uint64_t> bs_{0};
+    std::atomic<bool>                              wp_{false};
+    CqLink                                         stub_{};
+
+    /* Z3: Consumer-exclusive line */
+    alignas(kCacheLineBytes) CqLink* tail_{&stub_};
 #if !defined(NDEBUG)
     std::atomic<bool> draining_guard_{false};
 #endif
+
+    /* Z4: Cold destroy synchronization */
+    alignas(kCacheLineBytes) Mutex dmu_;
+    CondVar                        dcv_;
 };
 
 } // namespace core

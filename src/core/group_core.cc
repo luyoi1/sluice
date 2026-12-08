@@ -49,7 +49,25 @@ GroupCore::GroupCore(EngineCore* engine, slc_lane_class_t cls, uint64_t soft_dea
     : engine_(engine),
       lane_cls_(cls),
       soft_deadline_ms_(soft_deadline_ms),
-      deadline_abs_ms_(soft_deadline_ms > 0 ? saturating_add_ms(monotonic_now_ms(), soft_deadline_ms) : 0) {}
+      deadline_abs_ms_(soft_deadline_ms > 0 ? saturating_add_ms(monotonic_now_ms(), soft_deadline_ms) : 0) {
+    static_assert(std::is_standard_layout<GroupCore>::value,
+                  "GroupCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(GroupCore) >= kCacheLineBytes,
+                  "GroupCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(GroupCore, cancel_snapshot_) < offsetof(GroupCore, mu_),
+                  "GroupCore cancel_snapshot_ must reside in Zone 0 before mu_");
+    static_assert(offsetof(GroupCore, mu_) >= kCacheLineBytes &&
+                  (offsetof(GroupCore, mu_) % kCacheLineBytes) == 0u,
+                  "GroupCore Zone 1 (mu_) must be isolated from Zone 0 (cancel_snapshot_)");
+    static_assert(offsetof(GroupCore, timer_heap_idx_) >=
+                  offsetof(GroupCore, mu_) + kCacheLineBytes &&
+                  (offsetof(GroupCore, timer_heap_idx_) % kCacheLineBytes) == 0u,
+                  "GroupCore Zone 2 (timer_heap_idx_) must be isolated from Zone 1");
+    static_assert(offsetof(GroupCore, stat_state_) >=
+                  offsetof(GroupCore, timer_heap_idx_) + kCacheLineBytes &&
+                  (offsetof(GroupCore, stat_state_) % kCacheLineBytes) == 0u,
+                  "GroupCore Zone 3 (stat_*) must be isolated from Zone 2 and cancel_snapshot_");
+}
 
 slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
                             uint64_t soft_deadline_ms, GroupCore** out) noexcept {

@@ -72,6 +72,27 @@ slc_err_t CompletionQueueCore::arm_cq_node(slc_cq_node_t* raw, CqNode** out) noe
 
 slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
                                       CompletionQueueCore** out) noexcept {
+    static_assert(std::is_standard_layout<CompletionQueueCore>::value,
+                  "CompletionQueueCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(CompletionQueueCore) >= kCacheLineBytes,
+                  "CompletionQueueCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(CompletionQueueCore, head_) >= kCacheLineBytes &&
+                  (offsetof(CompletionQueueCore, head_) % kCacheLineBytes) == 0u,
+                  "CompletionQueueCore Z1 (head_) must be isolated from Z0");
+    static_assert(offsetof(CompletionQueueCore, bs_) >=
+                  offsetof(CompletionQueueCore, head_) + kCacheLineBytes &&
+                  (offsetof(CompletionQueueCore, bs_) % kCacheLineBytes) == 0u,
+                  "CompletionQueueCore Z2 (bs_/wp_/stub_) must be isolated from Z1");
+    static_assert(offsetof(CompletionQueueCore, tail_) >=
+                  offsetof(CompletionQueueCore, stub_) + sizeof(CqLink) &&
+                  offsetof(CompletionQueueCore, tail_) >=
+                  offsetof(CompletionQueueCore, bs_) + kCacheLineBytes &&
+                  (offsetof(CompletionQueueCore, tail_) % kCacheLineBytes) == 0u,
+                  "CompletionQueueCore Z3 (tail_) must be isolated from Z2 (incl. stub_)");
+    static_assert(offsetof(CompletionQueueCore, dmu_) >=
+                  offsetof(CompletionQueueCore, tail_) + kCacheLineBytes &&
+                  (offsetof(CompletionQueueCore, dmu_) % kCacheLineBytes) == 0u,
+                  "CompletionQueueCore Z4 (dmu_/dcv_) must be isolated from Z3");
     if (out != nullptr) {
         *out = nullptr;
     }

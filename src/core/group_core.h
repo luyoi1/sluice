@@ -1,6 +1,7 @@
 #ifndef SLUICE_CORE_GROUP_CORE_H
 #define SLUICE_CORE_GROUP_CORE_H
 
+#include "core/cacheline.h"
 #include "core/op_state.h"
 #include "core/platform_thread.h"
 #include "core/test_hooks.h"
@@ -101,15 +102,18 @@ private:
     slc_err_t compute_min_error_locked() const noexcept;
     CqNode* take_notify_if_ready_locked(CompletionQueueCore** out_cq) noexcept;
 
+    /* Zone 0: Read-only config + hot-read / rare-write lock-free cancel_snapshot_ */
     EngineCore* const      engine_;
     const slc_lane_class_t lane_cls_;
     const uint64_t         soft_deadline_ms_;
     const uint64_t         deadline_abs_ms_;
-    uint64_t               timer_id_ = 0;
-    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
-    size_t                 timer_heap_idx_ = kInvalidTimerHeapIndex;
+    /* Lock-free packed (watermark, reason) snapshot published before Pass 1 scan so Gate/Lane
+     * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_.
+     * 0 = uncancelled; non-zero = [63:32]=uint32_t(watermark), [31:0]=uint32_t(slc_err_t reason < 0). */
+    std::atomic<uint64_t>  cancel_snapshot_{0u};
 
-    mutable Mutex mu_;
+    /* Zone 1: mu_-protected lifecycle, pending ops list, and cancellation/error state */
+    alignas(kCacheLineBytes) mutable Mutex mu_;
     CondVar       drained_cv_;
 
     State    state_ = State::Open;
@@ -145,14 +149,14 @@ private:
     uint32_t  term_ord_ = UINT32_MAX;
     uint32_t  stat_term_ord_ = UINT32_MAX;
     slc_err_t term_reason_ = SLC_OK;
+    uint64_t  timer_id_ = 0;
 
-    /* Lock-free packed (watermark, reason) snapshot published before Pass 1 scan so Gate/Lane
-     * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_.
-     * 0 = uncancelled; non-zero = [63:32]=uint32_t(watermark), [31:0]=uint32_t(slc_err_t reason < 0). */
-    std::atomic<uint64_t> cancel_snapshot_{0u};
+    /* Zone 2: Cross-lock metadata (TimerHeap::mu_ only) */
+    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
+    alignas(kCacheLineBytes) size_t timer_heap_idx_ = kInvalidTimerHeapIndex;
 
-    /* Lock-free observation mirrors updated under mu_ */
-    std::atomic<uint32_t> stat_state_{static_cast<uint32_t>(State::Open)};
+    /* Zone 3: Lock-free observation mirrors (isolated from cancel_snapshot_ & mu_) */
+    alignas(kCacheLineBytes) std::atomic<uint32_t> stat_state_{static_cast<uint32_t>(State::Open)};
     std::atomic<uint32_t> stat_cancel_active_{0};
     std::atomic<uint32_t> stat_cancel_from_ordinal_{UINT32_MAX};
     std::atomic<uint32_t> stat_has_task_err_{0};

@@ -107,16 +107,16 @@ void sync_gate_complete_cb(void* ctx, slc_err_t ec, slc_lease_token_t lease) noe
 
 ByteGateCore::ByteGateCore(EngineCore* engine, const slc_gate_options_t& opts, uint32_t salt) noexcept
     : engine_(engine),
-      total_bytes_(opts.total_bytes),
-      fast_reserve_bytes_(opts.fast_reserve_bytes),
+      gate_tag_(compute_gate_tag(salt)),
+      gate_salt_(salt == 0u ? 1u : salt),
       clamp_oversized_(opts.clamp_oversized != 0u),
+      track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
+      deadline_mode_(opts.deadline_mode),
       max_waiters_total_(opts.max_waiters_total),
       max_waiters_slow_(opts.max_waiters_slow),
-      deadline_mode_(opts.deadline_mode),
       max_queued_bytes_(opts.max_queued_bytes),
-      track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
-      gate_salt_(salt == 0u ? 1u : salt),
-      gate_tag_(compute_gate_tag(salt)) {
+      total_bytes_(opts.total_bytes),
+      fast_reserve_bytes_(opts.fast_reserve_bytes) {
     stat_budget_slots_[0].total_bytes.store(total_bytes_, std::memory_order_relaxed);
     stat_budget_slots_[0].fast_reserve_bytes.store(fast_reserve_bytes_, std::memory_order_relaxed);
     stat_budget_slots_[1].total_bytes.store(total_bytes_, std::memory_order_relaxed);
@@ -126,6 +126,29 @@ ByteGateCore::ByteGateCore(EngineCore* engine, const slc_gate_options_t& opts, u
 }
 
 ByteGateCore::~ByteGateCore() noexcept {
+    static_assert(std::is_standard_layout<ByteGateCore>::value,
+                  "ByteGateCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(ByteGateCore) >= kCacheLineBytes,
+                  "ByteGateCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(ByteGateCore, mu_) >= kCacheLineBytes &&
+                  (offsetof(ByteGateCore, mu_) % kCacheLineBytes) == 0u,
+                  "ByteGateCore Zone 1 (mu_) must start on a fresh cache line after Zone 0");
+    static_assert(offsetof(ByteGateCore, pending_ops_) >=
+                  offsetof(ByteGateCore, mu_) + kCacheLineBytes &&
+                  (offsetof(ByteGateCore, pending_ops_) % kCacheLineBytes) == 0u,
+                  "ByteGateCore Zone 2a (pending_ops_) must be isolated from Zone 1");
+    static_assert(offsetof(ByteGateCore, timer_heap_idx_) >=
+                  offsetof(ByteGateCore, pending_ops_) + kCacheLineBytes &&
+                  (offsetof(ByteGateCore, timer_heap_idx_) % kCacheLineBytes) == 0u,
+                  "ByteGateCore Zone 2b (timer_heap_idx_) must be isolated from pending_ops_");
+    static_assert(offsetof(ByteGateCore, stat_used_bytes_) >=
+                  offsetof(ByteGateCore, timer_heap_idx_) + kCacheLineBytes &&
+                  (offsetof(ByteGateCore, stat_used_bytes_) % kCacheLineBytes) == 0u,
+                  "ByteGateCore Zone 3 (stat_*) must be isolated from Zone 2b");
+    static_assert(offsetof(ByteGateCore, wait_hist_) >=
+                  offsetof(ByteGateCore, stat_used_bytes_) + kCacheLineBytes &&
+                  (offsetof(ByteGateCore, wait_hist_) % kCacheLineBytes) == 0u,
+                  "ByteGateCore Zone 4 (wait_hist_) must be isolated from Zone 3");
     delete[] slots_;
     slots_ = nullptr;
     slots_cap_ = 0;
@@ -343,12 +366,12 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
         --active_deadline_ops_;
     }
     if ((op->op_flags & OpState::kFlagTrackLatency) != 0u) {
-        wait_hist_.record_ns_diff(op->enqueue_ts_ns, monotonic_now_ns());
+        wait_hist_.record_ns_diff_locked(op->enqueue_ts_ns, monotonic_now_ns());
     }
     used_bytes_ += op->payload.gate.eff_bytes;
     stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
     op->payload.gate.lease_token = alloc_lease_locked(op->payload.gate.eff_bytes, op->lane_cls);
-    stat_total_grants_.fetch_add(1u, std::memory_order_relaxed);
+    inc_stat_locked(stat_total_grants_);
     op->result_code = SLC_OK;
     append_batch_node(batch_head, batch_tail, op);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -360,7 +383,7 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
 
 void ByteGateCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
                                      bool has_now_snapshot, uint64_t now_snapshot_ms) noexcept {
-    if (closing_ || engine_->is_closing()) {
+    if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
@@ -372,7 +395,7 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                                               OpState*& batch_head, OpState*& batch_tail,
                                               bool has_now_snapshot,
                                               uint64_t now_snapshot_ms) noexcept {
-    if (closing_ || engine_->is_closing()) {
+    if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     bool has_now = has_now_snapshot;
@@ -463,7 +486,7 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 if (fast_skip_count_ < UINT32_MAX) {
                     ++fast_skip_count_;
                 }
-                stat_fast_skips_observed_.fetch_add(1u, std::memory_order_relaxed);
+                inc_stat_locked(stat_fast_skips_observed_);
             } else {
                 fast_skip_count_ = 0;
             }
@@ -517,9 +540,9 @@ void ByteGateCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         --active_deadline_ops_;
     }
     if (is_deadline_expire) {
-        stat_total_deadline_expired_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_deadline_expired_);
     } else if (count_cancellation) {
-        stat_total_cancellations_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_cancellations_);
     }
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     op->payload.gate.lease_token = 0;
@@ -602,7 +625,11 @@ slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_c
 
     /* Read-only fairness check (identical to acquire_async_impl; 0 mutation on failure) */
     bool can_grant_now = false;
-    if (cls == SLC_LANE_FAST) {
+    if (queued_ops_ == 0u) {
+        can_grant_now = (cls == SLC_LANE_FAST)
+            ? can_grant_fast_locked(eff_bytes)
+            : can_grant_slow_locked(eff_bytes);
+    } else if (cls == SLC_LANE_FAST) {
         const bool bypass =
             !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
             is_slow_head_blocked_by_slow_locked(slow_q_.head->payload.gate.eff_bytes);
@@ -636,30 +663,34 @@ slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_c
     assert(free_head_ != UINT32_MAX);
 
     /* Infallible fast-path commit */
-    if (cls == SLC_LANE_FAST) {
-        slow_skip_count_ = 0u;
-        if (!slow_q_.empty()) {
-            if (fast_skip_count_ < UINT32_MAX) {
-                ++fast_skip_count_;
+    if (queued_ops_ > 0u) {
+        if (cls == SLC_LANE_FAST) {
+            slow_skip_count_ = 0u;
+            if (!slow_q_.empty()) {
+                if (fast_skip_count_ < UINT32_MAX) {
+                    ++fast_skip_count_;
+                }
+                inc_stat_locked(stat_fast_skips_observed_);
+            } else {
+                fast_skip_count_ = 0u;
             }
-            stat_fast_skips_observed_.fetch_add(1u, std::memory_order_relaxed);
         } else {
             fast_skip_count_ = 0u;
+            if (!fast_q_.empty()) {
+                ++slow_skip_count_;
+            } else {
+                slow_skip_count_ = 0u;
+            }
         }
     } else {
-        fast_skip_count_ = 0u;
-        if (!fast_q_.empty()) {
-            ++slow_skip_count_;
-        } else {
-            slow_skip_count_ = 0u;
-        }
+        assert(fast_skip_count_ == 0u && slow_skip_count_ == 0u);
     }
     used_bytes_ += eff_bytes;
     stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
     const slc_lease_token_t lease = alloc_lease_locked(eff_bytes, cls);
-    stat_total_grants_.fetch_add(1u, std::memory_order_relaxed);
+    inc_stat_locked(stat_total_grants_);
     if (track_latency_) {
-        wait_hist_.record_us(0u);
+        wait_hist_.record_zero_locked();
     }
     mu_.unlock();
     if (grp != nullptr) {
@@ -745,7 +776,11 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
 
     /* Read-only fast-path check (zero mutation to skip counters until committed) */
     bool fast_path = false;
-    if (cls == SLC_LANE_FAST) {
+    if (queued_ops_ == 0u) {
+        fast_path = (cls == SLC_LANE_FAST)
+            ? can_grant_fast_locked(eff_bytes)
+            : can_grant_slow_locked(eff_bytes);
+    } else if (cls == SLC_LANE_FAST) {
         const bool bypass =
             !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
             is_slow_head_blocked_by_slow_locked(slow_q_.head->payload.gate.eff_bytes);
@@ -772,30 +807,34 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
             }
             return SLC_ERR_NO_MEM;
         }
-        if (cls == SLC_LANE_FAST) {
-            slow_skip_count_ = 0;
-            if (!slow_q_.empty()) {
-                if (fast_skip_count_ < UINT32_MAX) {
-                    ++fast_skip_count_;
+        if (queued_ops_ > 0u) {
+            if (cls == SLC_LANE_FAST) {
+                slow_skip_count_ = 0;
+                if (!slow_q_.empty()) {
+                    if (fast_skip_count_ < UINT32_MAX) {
+                        ++fast_skip_count_;
+                    }
+                    inc_stat_locked(stat_fast_skips_observed_);
+                } else {
+                    fast_skip_count_ = 0;
                 }
-                stat_fast_skips_observed_.fetch_add(1u, std::memory_order_relaxed);
             } else {
                 fast_skip_count_ = 0;
+                if (!fast_q_.empty()) {
+                    ++slow_skip_count_;
+                } else {
+                    slow_skip_count_ = 0;
+                }
             }
         } else {
-            fast_skip_count_ = 0;
-            if (!fast_q_.empty()) {
-                ++slow_skip_count_;
-            } else {
-                slow_skip_count_ = 0;
-            }
+            assert(fast_skip_count_ == 0u && slow_skip_count_ == 0u);
         }
         used_bytes_ += eff_bytes;
         stat_used_bytes_.store(used_bytes_, std::memory_order_relaxed);
         const slc_lease_token_t lease = alloc_lease_locked(eff_bytes, cls);
-        stat_total_grants_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_grants_);
         if (track_latency_) {
-            wait_hist_.record_us(0u);
+            wait_hist_.record_zero_locked();
         }
         mu_.unlock();
         if (grp != nullptr) {
@@ -814,7 +853,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
         (max_queued_bytes_ > 0 &&
          queued_bytes_.exceeds_budget(static_cast<uint64_t>(eff_bytes), max_queued_bytes_));
     if (overloaded) {
-        stat_total_overloaded_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_overloaded_);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1343,7 +1382,7 @@ slc_err_t ByteGateCore::try_resize_lease(slc_lease_token_t lease,
                     if (fast_skip_count_ < UINT32_MAX) {
                         ++fast_skip_count_;
                     }
-                    stat_fast_skips_observed_.fetch_add(1u, std::memory_order_relaxed);
+                    inc_stat_locked(stat_fast_skips_observed_);
                 } else {
                     fast_skip_count_ = 0u;
                 }

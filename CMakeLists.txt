@@ -1298,6 +1298,21 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v07_opt2_cancel_table COMMAND test_v07_opt2_cancel_table)
     set_tests_properties(test_v07_opt2_cancel_table PROPERTIES TIMEOUT 90)
 
+    # v0.7.0 PR-2 (#35 Opt-1 + Opt-4) cacheline layout, RMW removal, short-circuit, sharded hist tests
+    add_executable(test_v07_opt1_opt4
+        tests/test_v07_opt1_opt4.cc
+    )
+    target_link_libraries(test_v07_opt1_opt4 PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt1_opt4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt1_opt4 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v07_opt1_opt4 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v07_opt1_opt4 COMMAND test_v07_opt1_opt4)
+    set_tests_properties(test_v07_opt1_opt4 PROPERTIES TIMEOUT 90)
+
     add_executable(test_v06_abi_v14_compat
         tests/test_v06_abi_v14_compat.c
         tests/test_v02_alloc_interpose.cc

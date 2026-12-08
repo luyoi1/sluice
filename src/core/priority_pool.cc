@@ -34,6 +34,27 @@ constexpr size_t   kPrewarmNodesPerWorker = 16;
 } // namespace
 
 EngineCore::~EngineCore() noexcept {
+    static_assert(std::is_standard_layout<EngineCore>::value,
+                  "EngineCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(EngineCore) >= kCacheLineBytes,
+                  "EngineCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(EngineCore, mu_) >= kCacheLineBytes &&
+                  (offsetof(EngineCore, mu_) % kCacheLineBytes) == 0u,
+                  "EngineCore Zone 1 (mu_) must start on a fresh cache line after Zone 0");
+    static_assert(offsetof(EngineCore, atomic_closing_) < offsetof(EngineCore, mu_),
+                  "EngineCore atomic_closing_ must reside in Zone 0 before mu_");
+    static_assert(offsetof(EngineCore, work_cv_) >=
+                  offsetof(EngineCore, mu_) + kCacheLineBytes &&
+                  (offsetof(EngineCore, work_cv_) % kCacheLineBytes) == 0u,
+                  "EngineCore Zone 2 (work_cv_) must be isolated from Zone 1");
+    static_assert(offsetof(EngineCore, stat_active_tasks_) >=
+                  offsetof(EngineCore, work_cv_) + kCacheLineBytes &&
+                  (offsetof(EngineCore, stat_active_tasks_) % kCacheLineBytes) == 0u,
+                  "EngineCore Zone 3 (stat_*) must be isolated from Zone 2");
+    static_assert(offsetof(EngineCore, worker_block_state_) >=
+                  offsetof(EngineCore, stat_active_tasks_) + kCacheLineBytes &&
+                  (offsetof(EngineCore, worker_block_state_) % kCacheLineBytes) == 0u,
+                  "EngineCore Zone 4 (cold governance) must be isolated from Zone 3");
     while (TaskNode* n = free_nodes_.pop()) {
         delete n;
     }
@@ -987,7 +1008,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             }
             --active_tasks_;
             stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
-            stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
+            inc_stat_locked(stat_completed_tasks_);
             if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
                 quiesce_cv_.notify_all();
             }

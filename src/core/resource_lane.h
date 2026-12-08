@@ -1,6 +1,7 @@
 #ifndef SLUICE_CORE_RESOURCE_LANE_H
 #define SLUICE_CORE_RESOURCE_LANE_H
 
+#include "core/cacheline.h"
 #include "core/group_core.h"
 #include "core/latency_hist.h"
 #include "core/op_state.h"
@@ -70,8 +71,19 @@ public:
     [[nodiscard]] bool release_permit_and_dispatch(uint32_t permit_id) noexcept;
     static void complete_sync_handoff(void* waiter_ctx, uint32_t permit_id, void* permit_ctx) noexcept;
 
-    void record_exec_latency_ns(uint64_t start_ns, uint64_t end_ns) noexcept {
-        exec_hist_.record_ns_diff(start_ns, end_ns);
+    void record_exec_latency_ns(uint32_t permit_id, uint64_t start_ns, uint64_t end_ns) noexcept {
+        if (exec_hist_shards_ != nullptr) {
+            if (capacity_k_ <= exec_hist_shard_count_) {
+                exec_hist_shards_[permit_id].hist.record_ns_diff_locked(start_ns, end_ns);
+            } else {
+                exec_hist_shards_[permit_id & (exec_hist_shard_count_ - 1u)].hist.record_ns_diff(
+                    start_ns, end_ns);
+            }
+        } else if (!token_mode_ && capacity_k_ == 1u) {
+            exec_hist_.record_ns_diff_locked(start_ns, end_ns);
+        } else {
+            exec_hist_.record_ns_diff(start_ns, end_ns);
+        }
     }
 
     void on_op_retired() noexcept {
@@ -134,55 +146,67 @@ private:
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
 
-    EngineCore* const    engine_;
-    const uint32_t       capacity_k_;
-    uint32_t             active_limit_k_;  /* Guarded by mu_ (updated by set_limit) */
-    uint32_t             fast_reserve_k_;  /* Guarded by mu_ (updated by set_limit) */
-    const uint32_t       max_waiters_total_;
-    const uint32_t       max_waiters_slow_;
-    const uint32_t       deadline_mode_;
-    const bool           track_latency_;
-    const bool           token_mode_;
-    const uint32_t       lane_tag_;
-    const bool           has_ops_;
-    const slc_lane_ops_t ops_;
+    /* Zone 0: Read-only / rare-write (set_limit) configuration + immutable shard pointer */
+    EngineCore* const     engine_;
+    const uint32_t        capacity_k_;
+    const uint32_t        lane_tag_;
+    const bool            token_mode_;
+    const bool            track_latency_;
+    const bool            has_ops_;
+    const uint32_t        deadline_mode_;
+    const uint32_t        max_waiters_total_;
+    const uint32_t        max_waiters_slow_;
+    std::atomic<uint64_t> stat_limit_pair_{0u}; /* [63:32]=fast_reserve_k, [31:0]=active_limit_k */
+    ExecHistShard*        exec_hist_shards_ = nullptr;
+    uint32_t              exec_hist_shard_count_ = 0u;
+    const slc_lane_ops_t  ops_;
 
-    mutable Mutex mu_;
-    bool          closing_ = false;
-    bool          destroying_ = false;
-    PlatformThreadId destroyer_tid_{};
-    bool          group_drain_pending_ = false;
-    uint32_t      active_permits_ = 0;
-    uint32_t      active_slow_permits_ = 0;
-    size_t        queued_ops_ = 0;
-    size_t        active_deadline_ops_ = 0;
-    uint64_t      armed_timer_deadline_ms_ = 0;
-    uint32_t      fast_skip_count_ = 0;
-    uint32_t      slow_skip_count_ = 0;
-    uint64_t      next_enq_seq_ = 1u;
-
-    PermitSlot* permits_ = nullptr;
+    /* Zone 1: mu_-protected hot fast-path state */
+    alignas(kCacheLineBytes) mutable Mutex mu_;
+    uint32_t    active_limit_k_;  /* Guarded by mu_ (updated by set_limit) */
+    uint32_t    fast_reserve_k_;  /* Guarded by mu_ (updated by set_limit) */
+    uint32_t    active_permits_ = 0;
+    uint32_t    active_slow_permits_ = 0;
     uint32_t    free_head_ = UINT32_MAX;
+    bool        closing_ = false;
+    bool        destroying_ = false;
+    bool        group_drain_pending_ = false;
+    PermitSlot* permits_ = nullptr;
+    size_t      queued_ops_ = 0;
 
-    PriorityOpQueue fast_q_;
-    PriorityOpQueue slow_q_;
-    DeadlineRbTree  dl_tree_;
-    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
-    size_t          timer_heap_idx_ = kInvalidTimerHeapIndex;
+    /* Zone 1b: mu_-protected slow-path priority queues / deadlines / cancel snapshot table */
+    uint32_t                 fast_skip_count_ = 0;
+    uint32_t                 slow_skip_count_ = 0;
+    uint64_t                 next_enq_seq_ = 1u;
+    size_t                   active_deadline_ops_ = 0;
+    uint64_t                 armed_timer_deadline_ms_ = 0;
+    PriorityOpQueue          fast_q_;
+    PriorityOpQueue          slow_q_;
+    DeadlineRbTree           dl_tree_;
     GroupCancelSnapshotTable cancel_table_;
 
-    std::atomic<uint32_t> pending_ops_{0};
+    /* Zone 2a: Lock-free retired-op counter (written outside mu_) */
+    alignas(kCacheLineBytes) std::atomic<uint32_t> pending_ops_{0};
 
-    std::atomic<uint64_t> stat_limit_pair_{0u}; /* [63:32]=fast_reserve_k, [31:0]=active_limit_k */
-    std::atomic<uint32_t> stat_active_permits_{0};
+    /* Zone 2b: Cross-lock metadata (TimerHeap::mu_ / destroyer thread id) */
+    /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
+    alignas(kCacheLineBytes) size_t timer_heap_idx_ = kInvalidTimerHeapIndex;
+    PlatformThreadId                destroyer_tid_{};
+
+    /* Zone 3: Lock-free stats mirrors */
+    alignas(kCacheLineBytes) std::atomic<uint32_t> stat_active_permits_{0};
+    std::atomic<uint64_t> stat_total_runs_{0};
     std::atomic<uint64_t> stat_queued_fast_{0};
     std::atomic<uint64_t> stat_queued_slow_{0};
-    std::atomic<uint64_t> stat_total_runs_{0};
     std::atomic<uint64_t> stat_total_cancellations_{0};
     std::atomic<uint64_t> stat_total_overloaded_{0};
     std::atomic<uint64_t> stat_total_deadline_expired_{0};
-    LatencyHistogram      wait_hist_;
-    LatencyHistogram      exec_hist_;
+
+    /* Zone 4: Isolated wait latency histogram */
+    alignas(kCacheLineBytes) LatencyHistogram wait_hist_;
+
+    /* Zone 5: Isolated exec latency histogram (Token mode & K==1 Legacy) */
+    alignas(kCacheLineBytes) LatencyHistogram exec_hist_;
 
     static_assert(std::atomic<uint32_t>::is_always_lock_free &&
                   std::atomic<uint64_t>::is_always_lock_free,

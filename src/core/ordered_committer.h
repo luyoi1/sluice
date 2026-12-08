@@ -1,6 +1,7 @@
 #ifndef SLUICE_CORE_ORDERED_COMMITTER_H
 #define SLUICE_CORE_ORDERED_COMMITTER_H
 
+#include "core/cacheline.h"
 #include "core/completion_queue.h"
 #include "core/platform_thread.h"
 
@@ -40,23 +41,25 @@ public:
     [[nodiscard]] bool finish_claimed_closing_cleanup(CqNode*& cq_batch_head,
                                                       CqNode*& cq_batch_tail) noexcept;
 
-    OrderedCommitterCore* closing_next_ = nullptr;
-
     slc_err_t get_stats(slc_committer_stats_t& out) const noexcept;
 
 private:
+    friend class EngineCore;
+
     struct Slot {
         bool  present = false;
         void* artifact = nullptr;
     };
 
     OrderedCommitterCore(EngineCore* engine, uint64_t total_items, uint32_t window_size,
-                         uint32_t drain_mode, bool unbounded,
+                         size_t slot_cap, uint32_t drain_mode, bool unbounded,
                          slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
                          void (*destroy_artifact)(void*), void* sink_ctx,
                          CompletionQueueCore* ready_cq, slc_cq_node_t* ready_node_raw,
                          void* ready_user_ctx, uint64_t ready_user_tag) noexcept;
     ~OrderedCommitterCore() noexcept;
+
+    static size_t compute_slot_cap(uint32_t window_size) noexcept;
 
     static slc_err_t publish_to_engine_and_out(EngineCore* engine, OrderedCommitterCore* comm,
                                                CompletionQueueCore* ready_cq,
@@ -70,9 +73,12 @@ private:
     CqNode* take_notify_if_done_locked(CompletionQueueCore** out_cq) noexcept;
     CqNode* try_arm_ready_notify_locked(CompletionQueueCore** out_cq) noexcept;
 
-    /* Immutable creation config */
+    /* Zone 0: Read-only immutable creation config + ring buffer pointer & power-of-2 mask */
     EngineCore* const            engine_;
-    const uint32_t               window_size_;
+    Slot*                        slots_ = nullptr;
+    const size_t                 slot_cap_;          /* Power-of-2 physical capacity >= window_size_ */
+    const uint64_t               slot_mask_;         /* slot_cap_ - 1u (replaces 64-bit idiv %) */
+    const uint32_t               window_size_;       /* Exact logical reorder window (0-ABI) */
     const uint32_t               drain_mode_;        /* ENGINE_P0 or MANUAL_PULL */
     const bool                   unbounded_;         /* true iff created with total_items == 0 */
     const slc_commit_sink_fn_t   sink_fn32_;         /* Legacy 1.0 create() */
@@ -84,48 +90,49 @@ private:
     void* const                  ready_user_ctx_;
     const uint64_t               ready_user_tag_;
 
-    /* Embedded zero-alloc intrusive P0 drain task node (initialized in create/create_ex for ENGINE_P0) */
-    slc_task_node_t              drain_task_node_{};
-
-    mutable Mutex mu_;
-    CondVar       cv_;
-
-    Slot*            slots_ = nullptr;
-    uint64_t         total_items_ = 0u;         /* Exact bound when finished_ == true */
-    bool             finished_ = false;         /* true immediately for bounded; set by finish() */
-    uint64_t         max_accepted_total_ = 0u;  /* max(ord + 1) over all accepted items */
+    /* Zone 1: mu_-protected hot reorder & lifecycle state */
+    alignas(kCacheLineBytes) mutable Mutex mu_;
     uint64_t         next_commit_ord_ = 0u;
+    uint64_t         total_items_ = 0u;         /* Exact bound when finished_ == true */
+    uint64_t         max_accepted_total_ = 0u;  /* max(ord + 1) over all accepted items */
     uint64_t         in_flight_ord_ = 0u;
+    uint32_t         buffered_items_ = 0u;
+    uint32_t         waiters_ = 0u;
+    bool             finished_ = false;         /* true immediately for bounded; set by finish() */
     bool             in_flight_ = false;
     bool             drain_scheduled_ = false;
     bool             drain_active_ = false;     /* MANUAL_PULL single-consumer active flag */
     bool             failed_ = false;
-    uint64_t         err_ord_ = 0u;
-    slc_err_t        err_ = SLC_OK;
     bool             closing_ = false;
     bool             done_ = false;
     bool             drain_cb_active_ = false;
-    PlatformThreadId drain_tid_{};
     bool             closing_cleanup_active_ = false;
-    PlatformThreadId closing_cleanup_tid_{};
     bool             destroying_ = false;
+    uint64_t         err_ord_ = 0u;
+    slc_err_t        err_ = SLC_OK;
+    CondVar          cv_;
+    PlatformThreadId drain_tid_{};
+    PlatformThreadId closing_cleanup_tid_{};
     PlatformThreadId destroyer_tid_{};
-    uint32_t         buffered_items_ = 0u;
-    uint32_t         waiters_ = 0u;
 
     /* Single-slot non-blocking COMMITTER_DONE CQ notification */
-    CompletionQueueCore* notify_cq_ = nullptr;
-    CqNode*              notify_node_ = nullptr;
-    void*                notify_ctx_ = nullptr;
-    uint64_t             notify_tag_ = 0u;
+    CompletionQueueCore*  notify_cq_ = nullptr;
+    CqNode*               notify_node_ = nullptr;
+    void*                 notify_ctx_ = nullptr;
+    uint64_t              notify_tag_ = 0u;
+    OrderedCommitterCore* closing_next_ = nullptr;
 
-    /* Lock-free observation mirrors */
-    std::atomic<uint64_t> stat_total_items_64_{0u};
+    /* Zone 2: Lock-free observation mirrors */
+    alignas(kCacheLineBytes) std::atomic<uint64_t> stat_total_items_64_{0u};
     std::atomic<uint64_t> stat_next_commit_ord_64_{0u};
     std::atomic<uint32_t> stat_buffered_items_{0u};
     std::atomic<uint32_t> stat_failed_{0u};
     std::atomic<uint32_t> stat_done_{0u};
     std::atomic<uint32_t> stat_finished_{0u};
+
+    /* Zone 3: Embedded zero-alloc intrusive P0 drain task node (initialized in create/create_ex for ENGINE_P0) */
+    alignas(kCacheLineBytes) slc_task_node_t drain_task_node_{};
+
     static_assert(std::atomic<uint32_t>::is_always_lock_free,
                   "OrderedCommitterCore 32-bit stats atomics must be lock-free");
     static_assert(std::atomic<uint64_t>::is_always_lock_free,

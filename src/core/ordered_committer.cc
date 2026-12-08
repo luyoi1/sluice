@@ -45,14 +45,34 @@ constexpr size_t kCommitterOptsBoundaries[] = {
 
 } // namespace
 
+size_t OrderedCommitterCore::compute_slot_cap(uint32_t window_size) noexcept {
+    if (window_size == 0u) {
+        return 0u;
+    }
+    const size_t target = static_cast<size_t>(window_size);
+    size_t cap = 1u;
+    while (cap < target) {
+        if (cap > (SIZE_MAX / 2u)) {
+            return 0u;
+        }
+        cap <<= 1u;
+    }
+    if (cap > (SIZE_MAX / sizeof(Slot))) {
+        return 0u;
+    }
+    return cap;
+}
+
 OrderedCommitterCore::OrderedCommitterCore(
     EngineCore* engine, uint64_t total_items, uint32_t window_size,
-    uint32_t drain_mode, bool unbounded,
+    size_t slot_cap, uint32_t drain_mode, bool unbounded,
     slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
     void (*destroy_artifact)(void*), void* sink_ctx,
     CompletionQueueCore* ready_cq, slc_cq_node_t* ready_node_raw,
     void* ready_user_ctx, uint64_t ready_user_tag) noexcept
     : engine_(engine),
+      slot_cap_(slot_cap),
+      slot_mask_(static_cast<uint64_t>(slot_cap - 1u)),
       window_size_(window_size),
       drain_mode_(drain_mode),
       unbounded_(unbounded),
@@ -66,11 +86,28 @@ OrderedCommitterCore::OrderedCommitterCore(
       ready_user_tag_(ready_user_tag),
       total_items_(total_items),
       finished_(!unbounded) {
+    assert(slot_cap_ >= static_cast<size_t>(window_size_) &&
+           (slot_cap_ & (slot_cap_ - 1u)) == 0u);
     stat_total_items_64_.store(total_items_, std::memory_order_relaxed);
     stat_finished_.store(finished_ ? 1u : 0u, std::memory_order_release);
 }
 
 OrderedCommitterCore::~OrderedCommitterCore() noexcept {
+    static_assert(std::is_standard_layout<OrderedCommitterCore>::value,
+                  "OrderedCommitterCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(OrderedCommitterCore) >= kCacheLineBytes,
+                  "OrderedCommitterCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(OrderedCommitterCore, mu_) >= kCacheLineBytes &&
+                  (offsetof(OrderedCommitterCore, mu_) % kCacheLineBytes) == 0u,
+                  "OrderedCommitterCore Zone 1 (mu_) must be isolated from Zone 0");
+    static_assert(offsetof(OrderedCommitterCore, stat_total_items_64_) >=
+                  offsetof(OrderedCommitterCore, mu_) + kCacheLineBytes &&
+                  (offsetof(OrderedCommitterCore, stat_total_items_64_) % kCacheLineBytes) == 0u,
+                  "OrderedCommitterCore Zone 2 (stat_*) must be isolated from Zone 1");
+    static_assert(offsetof(OrderedCommitterCore, drain_task_node_) >=
+                  offsetof(OrderedCommitterCore, stat_total_items_64_) + kCacheLineBytes &&
+                  (offsetof(OrderedCommitterCore, drain_task_node_) % kCacheLineBytes) == 0u,
+                  "OrderedCommitterCore Zone 3 (drain_task_node_) must be isolated from Zone 2");
     delete[] slots_;
     slots_ = nullptr;
 }
@@ -111,15 +148,19 @@ slc_err_t OrderedCommitterCore::create(EngineCore* engine, uint32_t total_items,
     }
 
     const uint32_t win = std::min(total_items, max_reorder_window);
+    const size_t slot_cap = compute_slot_cap(win);
+    if (slot_cap == 0u) {
+        return SLC_ERR_NO_MEM;
+    }
     auto* comm = new (std::nothrow) OrderedCommitterCore(
-        engine, static_cast<uint64_t>(total_items), win,
+        engine, static_cast<uint64_t>(total_items), win, slot_cap,
         SLC_COMMITTER_DRAIN_ENGINE_P0, /*unbounded=*/false,
         sink_fn, nullptr, destroy_artifact, sink_ctx,
         nullptr, nullptr, nullptr, 0u);
     if (comm == nullptr) {
         return SLC_ERR_NO_MEM;
     }
-    comm->slots_ = new (std::nothrow) Slot[win];
+    comm->slots_ = new (std::nothrow) Slot[slot_cap];
     if (comm->slots_ == nullptr) {
         delete comm;
         return SLC_ERR_NO_MEM;
@@ -193,19 +234,20 @@ slc_err_t OrderedCommitterCore::create_ex(EngineCore* engine,
     const uint32_t win = unbounded
         ? local_opts.max_reorder_window
         : static_cast<uint32_t>(std::min<uint64_t>(local_opts.total_items, local_opts.max_reorder_window));
-    if (static_cast<size_t>(win) > SIZE_MAX / sizeof(Slot)) {
+    const size_t slot_cap = compute_slot_cap(win);
+    if (slot_cap == 0u) {
         return SLC_ERR_NO_MEM;
     }
 
     auto* comm = new (std::nothrow) OrderedCommitterCore(
-        engine, local_opts.total_items, win, local_opts.drain_mode, unbounded,
+        engine, local_opts.total_items, win, slot_cap, local_opts.drain_mode, unbounded,
         nullptr, local_opts.sink_fn, local_opts.destroy_artifact, local_opts.sink_ctx,
         ready_cq, local_opts.ready_node_or_null,
         local_opts.ready_user_ctx, local_opts.ready_user_tag);
     if (comm == nullptr) {
         return SLC_ERR_NO_MEM;
     }
-    comm->slots_ = new (std::nothrow) Slot[win];
+    comm->slots_ = new (std::nothrow) Slot[slot_cap];
     if (comm->slots_ == nullptr) {
         delete comm;
         return SLC_ERR_NO_MEM;
@@ -361,7 +403,7 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
             if ((ord64 - next_commit_ord_) >= window_size_) {
                 return SLC_ERR_BUSY;
             }
-            const uint32_t idx = static_cast<uint32_t>(ord64 % window_size_);
+            const size_t idx = static_cast<size_t>(ord64 & slot_mask_);
             if (slots_[idx].present) {
                 return SLC_ERR_INVALID_ARG;
             }
@@ -409,7 +451,7 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
             }
         }
 
-        const uint32_t slot_idx = static_cast<uint32_t>(ord64 % window_size_);
+        const size_t slot_idx = static_cast<size_t>(ord64 & slot_mask_);
         slots_[slot_idx].present = true;
         slots_[slot_idx].artifact = artifact;
         ++buffered_items_;
@@ -534,7 +576,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
             }
             break;
         }
-        const uint32_t idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
+        const size_t idx = static_cast<size_t>(next_commit_ord_ & slot_mask_);
         if (!slots_[idx].present) {
             break;
         }
@@ -632,7 +674,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         stat_done_.store(1u, std::memory_order_relaxed);
         done_node = take_notify_if_done_locked(&done_cq);
     } else if (ret_rc == SLC_OK && drained == max_items && !reached_terminal) {
-        const uint32_t next_idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
+        const size_t next_idx = static_cast<size_t>(next_commit_ord_ & slot_mask_);
         if (slots_[next_idx].present) {
             ready_node = try_arm_ready_notify_locked(&ready_cq);
         }
@@ -663,7 +705,7 @@ bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
     if (slots_ == nullptr) {
         return true;
     }
-    for (uint32_t i = 0u; i < window_size_; ++i) {
+    for (size_t i = 0u; i < slot_cap_; ++i) {
         if (slots_[i].present) {
             void* const art = slots_[i].artifact;
             slots_[i].present = false;
@@ -700,7 +742,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
         if (failed_ || closing_ || is_stream_complete_locked()) {
             break;
         }
-        const uint32_t idx = static_cast<uint32_t>(next_commit_ord_ % window_size_);
+        const size_t idx = static_cast<size_t>(next_commit_ord_ & slot_mask_);
         if (!slots_[idx].present) {
             break;
         }

@@ -127,21 +127,51 @@ ResourceLaneCore::ResourceLaneCore(EngineCore* engine, const slc_lane_options_t&
                                    uint32_t lane_tag) noexcept
     : engine_(engine),
       capacity_k_(opts.capacity_k),
-      active_limit_k_(opts.capacity_k),
-      fast_reserve_k_(opts.fast_reserve_k),
+      lane_tag_(lane_tag),
+      token_mode_((opts.flags & SLC_LANE_FLAG_PERMIT_TOKEN) != 0u),
+      track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
+      has_ops_(has_ops),
+      deadline_mode_(opts.deadline_mode),
       max_waiters_total_(opts.max_waiters_total),
       max_waiters_slow_(opts.max_waiters_slow),
-      deadline_mode_(opts.deadline_mode),
-      track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
-      token_mode_((opts.flags & SLC_LANE_FLAG_PERMIT_TOKEN) != 0u),
-      lane_tag_(lane_tag),
-      has_ops_(has_ops),
-      ops_(ops) {
+      ops_(ops),
+      active_limit_k_(opts.capacity_k),
+      fast_reserve_k_(opts.fast_reserve_k) {
     stat_limit_pair_.store(pack_lane_limits(active_limit_k_, fast_reserve_k_),
                            std::memory_order_release);
 }
 
 ResourceLaneCore::~ResourceLaneCore() noexcept {
+    static_assert(std::is_standard_layout<ResourceLaneCore>::value,
+                  "ResourceLaneCore must remain standard-layout for offsetof layout verification");
+    static_assert(alignof(ResourceLaneCore) >= kCacheLineBytes,
+                  "ResourceLaneCore must be aligned to kCacheLineBytes");
+    static_assert(offsetof(ResourceLaneCore, mu_) >= kCacheLineBytes &&
+                  (offsetof(ResourceLaneCore, mu_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 1 (mu_) must start on a fresh cache line after Zone 0");
+    static_assert(offsetof(ResourceLaneCore, pending_ops_) >=
+                  offsetof(ResourceLaneCore, mu_) + kCacheLineBytes &&
+                  (offsetof(ResourceLaneCore, pending_ops_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 2a (pending_ops_) must be isolated from Zone 1");
+    static_assert(offsetof(ResourceLaneCore, timer_heap_idx_) >=
+                  offsetof(ResourceLaneCore, pending_ops_) + kCacheLineBytes &&
+                  (offsetof(ResourceLaneCore, timer_heap_idx_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 2b (timer_heap_idx_) must be isolated from pending_ops_");
+    static_assert(offsetof(ResourceLaneCore, stat_active_permits_) >=
+                  offsetof(ResourceLaneCore, timer_heap_idx_) + kCacheLineBytes &&
+                  (offsetof(ResourceLaneCore, stat_active_permits_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 3 (stat_*) must be isolated from Zone 2b");
+    static_assert(offsetof(ResourceLaneCore, wait_hist_) >=
+                  offsetof(ResourceLaneCore, stat_active_permits_) + kCacheLineBytes &&
+                  (offsetof(ResourceLaneCore, wait_hist_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 4 (wait_hist_) must be isolated from Zone 3");
+    static_assert(offsetof(ResourceLaneCore, exec_hist_) >=
+                  offsetof(ResourceLaneCore, wait_hist_) + sizeof(LatencyHistogram) &&
+                  (offsetof(ResourceLaneCore, exec_hist_) % kCacheLineBytes) == 0u,
+                  "ResourceLaneCore Zone 5 (exec_hist_) must be isolated from wait_hist_");
+    delete[] exec_hist_shards_;
+    exec_hist_shards_ = nullptr;
+    exec_hist_shard_count_ = 0u;
     delete[] permits_;
     permits_ = nullptr;
 }
@@ -248,6 +278,19 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
         }
         delete lane;
         return SLC_ERR_NO_MEM;
+    }
+
+    if (lane->track_latency_ && !lane->token_mode_ && lane->capacity_k_ > 1u) {
+        const uint32_t shard_count = std::min<uint32_t>(lane->capacity_k_, 16u);
+        lane->exec_hist_shards_ = new (std::nothrow) ExecHistShard[shard_count];
+        if (lane->exec_hist_shards_ == nullptr) {
+            if (reserved_timer_slot) {
+                engine->timer_heap().release_slot();
+            }
+            delete lane;
+            return SLC_ERR_NO_MEM;
+        }
+        lane->exec_hist_shard_count_ = shard_count;
     }
 
     /* Hold a parent child handle BEFORE invoking any user init_permit / destroy_permit
@@ -368,6 +411,9 @@ void ResourceLaneCore::free_permit_locked(uint32_t permit_id) noexcept {
 }
 
 bool ResourceLaneCore::can_grant_fast_path_locked(slc_lane_class_t cls) const noexcept {
+    if (queued_ops_ == 0u) {
+        return (cls == SLC_LANE_FAST) ? can_grant_fast_locked() : can_grant_slow_locked();
+    }
     if (cls == SLC_LANE_FAST) {
         const bool throttled = !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
                                !slow_quota_saturated_locked();
@@ -380,6 +426,10 @@ bool ResourceLaneCore::can_grant_fast_path_locked(slc_lane_class_t cls) const no
 }
 
 void ResourceLaneCore::advance_fast_path_skips_locked(slc_lane_class_t cls) noexcept {
+    if (queued_ops_ == 0u) {
+        assert(fast_skip_count_ == 0u && slow_skip_count_ == 0u);
+        return;
+    }
     if (cls == SLC_LANE_FAST) {
         slow_skip_count_ = 0u;
         if (!slow_q_.empty()) {
@@ -404,9 +454,9 @@ slc_lane_permit_t ResourceLaneCore::snapshot_fast_grant_locked(slc_lane_class_t 
     const uint32_t pid = alloc_permit_locked(cls, now_ns);
     const slc_permit_token_t tok = make_permit_token(lane_tag_, pid, permits_[pid].gen);
     assert(tok != 0u);
-    stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
+    inc_stat_locked(stat_total_runs_);
     if (track_latency_) {
-        wait_hist_.record_us(0u);
+        wait_hist_.record_zero_locked();
     }
     slc_lane_permit_t out{};
     out.token = tok;
@@ -520,7 +570,7 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
     /* Replaces ONLY baseline src/core/resource_lane.cc:312-320 */
     const uint64_t now_ns = track_latency_ ? monotonic_now_ns() : 0u;
     if ((op->op_flags & OpState::kFlagTrackLatency) != 0u) {
-        wait_hist_.record_ns_diff(op->enqueue_ts_ns, now_ns);
+        wait_hist_.record_ns_diff_locked(op->enqueue_ts_ns, now_ns);
     }
     const uint32_t pid = alloc_permit_locked(op->lane_cls, now_ns);
     op->payload.lane.permit_id = pid;
@@ -531,7 +581,7 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
         op->payload.lane.mode.token.permit_token = tok;
     }
     op->result_code = SLC_OK;
-    stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
+    inc_stat_locked(stat_total_runs_);
     append_batch_node(batch_head, batch_tail, op);
 
     /* Preserved verbatim from baseline src/core/resource_lane.cc:321-325 */
@@ -544,7 +594,7 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
 
 void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
                                          bool has_now_snapshot, uint64_t now_snapshot_ms) noexcept {
-    if (closing_ || engine_->is_closing()) {
+    if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     const OverflowSlotKind overflow_kind =
@@ -558,7 +608,7 @@ void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                                                   OpState*& batch_head, OpState*& batch_tail,
                                                   bool has_now_snapshot,
                                                   uint64_t now_snapshot_ms) noexcept {
-    if (closing_ || engine_->is_closing()) {
+    if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     const OverflowSlotKind overflow_kind =
@@ -694,9 +744,9 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         --active_deadline_ops_;
     }
     if (is_deadline_expire) {
-        stat_total_deadline_expired_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_deadline_expired_);
     } else {
-        stat_total_cancellations_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_cancellations_);
     }
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     if (token_mode_) {
@@ -841,9 +891,9 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     if (can_grant_fast_path_locked(cls)) {
         advance_fast_path_skips_locked(cls);
         const uint32_t pid = alloc_permit_locked(cls);
-        stat_total_runs_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_runs_);
         if (track_latency_) {
-            wait_hist_.record_us(0u);
+            wait_hist_.record_zero_locked();
         }
         void* const pctx = permits_[pid].ctx;
         mu_.unlock();
@@ -861,7 +911,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             return SLC_ERR_FORK_POISONED;
         }
         if (track_latency_) {
-            exec_hist_.record_ns_diff(t0, monotonic_now_ns());
+            record_exec_latency_ns(pid, t0, monotonic_now_ns());
         }
 
         OpState* batch_head = nullptr;
@@ -891,7 +941,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
         (cls == SLC_LANE_SLOW && max_waiters_slow_ > 0u &&
          slow_q_.count() >= static_cast<size_t>(max_waiters_slow_));
     if (overloaded) {
-        stat_total_overloaded_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_overloaded_);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1077,7 +1127,7 @@ slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordina
         (cls == SLC_LANE_SLOW && max_waiters_slow_ > 0u &&
          slow_q_.count() >= static_cast<size_t>(max_waiters_slow_));
     if (overloaded) {
-        stat_total_overloaded_.fetch_add(1u, std::memory_order_relaxed);
+        inc_stat_locked(stat_total_overloaded_);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1130,7 +1180,7 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
             return SLC_ERR_INVALID_ARG;
         }
         if (track_latency_) {
-            exec_hist_.record_ns_diff(permits_[pid].acquire_ts_ns, monotonic_now_ns());
+            exec_hist_.record_ns_diff_locked(permits_[pid].acquire_ts_ns, monotonic_now_ns());
         }
         free_permit_locked(pid);
         drain_fifo_locked(batch_head, batch_tail);
@@ -1204,7 +1254,7 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
         return SLC_ERR_FORK_POISONED;
     }
     if (track_latency_) {
-        exec_hist_.record_ns_diff(t0, monotonic_now_ns());
+        record_exec_latency_ns(waiter.permit_id, t0, monotonic_now_ns());
     }
     if (!release_permit_and_dispatch(waiter.permit_id)) {
         return SLC_ERR_FORK_POISONED;
@@ -1454,7 +1504,14 @@ slc_err_t ResourceLaneCore::get_latency(slc_latency_hist_t* out_wait,
             wait_hist_.snapshot(*out_wait);
         }
         if (out_exec != nullptr) {
-            exec_hist_.snapshot(*out_exec);
+            if (exec_hist_shards_ != nullptr) {
+                std::memset(out_exec, 0, sizeof(*out_exec));
+                for (uint32_t i = 0u; i < exec_hist_shard_count_; ++i) {
+                    exec_hist_shards_[i].hist.accumulate_into(*out_exec);
+                }
+            } else {
+                exec_hist_.snapshot(*out_exec);
+            }
         }
     }
     return SLC_OK;

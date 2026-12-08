@@ -233,7 +233,7 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 }
                 if (track_lat) {
                     const uint64_t t1 = monotonic_now_ns();
-                    lane->record_exec_latency_ns(t0, t1);
+                    lane->record_exec_latency_ns(permit_id, t0, t1);
                 }
                 lane->release_permit_and_append_batch(permit_id, nx_head, nx_tail);
             }

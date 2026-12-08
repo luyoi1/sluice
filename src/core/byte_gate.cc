@@ -8,6 +8,7 @@
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <new>
@@ -209,6 +210,17 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
         return SLC_ERR_NO_MEM;
     }
 
+    const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
+        ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
+        : 32u;
+    if (!gate->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
+        if (reserved_timer_slot) {
+            engine->timer_heap().release_slot();
+        }
+        delete gate;
+        return SLC_ERR_NO_MEM;
+    }
+
     engine->add_child_handle();
     const slc_err_t reg_rc = engine->register_gate(gate);
     if (reg_rc != SLC_OK) {
@@ -351,8 +363,8 @@ void ByteGateCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
     if (closing_ || engine_->is_closing()) {
         return;
     }
-    const uint64_t drain_gen = cancel_table_.begin_drain_locked();
-    drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail,
+    GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
+    drain_fifo_with_gen_locked(snap_scope.gen, batch_head, batch_tail,
                                has_now_snapshot, now_snapshot_ms);
 }
 
@@ -381,7 +393,8 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 fn(fast_q_.head->group, fast_q_.head->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_q_.head, &cancel_reason)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_q_.head, &cancel_reason,
+                                                     OverflowSlotKind::Gate)) {
                 cancel_queued_op_locked(fast_q_.head, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -399,7 +412,8 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 fn(slow_q_.head->group, slow_q_.head->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_q_.head, &cancel_reason)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_q_.head, &cancel_reason,
+                                                     OverflowSlotKind::Gate)) {
                 cancel_queued_op_locked(slow_q_.head, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -817,12 +831,8 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
         return SLC_ERR_NO_MEM;
     }
 
-    /* Slow path (c): Ensure cancel_table capacity */
-    if (grp != nullptr && !cancel_table_.ensure_capacity_for_locked(queued_ops_ + 1u)) {
-        mu_.unlock();
-        grp->unlock_mutex();
-        return SLC_ERR_NO_MEM;
-    }
+    /* Slow path (c): Zero-alloc guarantee — cancel_table_ preallocated in create_ex();
+     * overflow beyond cap uses OpState::GateFields under mu_ */
 
     /* Slow path (d): Last failable step — bind CQ or reserve caller worker block slot */
     if (cq != nullptr && !cq->try_add_binding()) {
@@ -863,7 +873,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
     op->ordinal = ordinal;
     op->lane_cls = cls;
     op->op_flags = flags;
-    op->payload.gate = OpState::GateFields{eff_bytes, 0u, cb_or_null};
+    op->payload.gate = OpState::GateFields{eff_bytes, 0u, cb_or_null, 0u, nullptr, 0};
     op->cb_ctx = cb_or_cq_ctx;
     op->enqueue_ts_ns = track_latency_ ? monotonic_now_ns() : 0u;
     op->deadline_abs_ms = has_deadline
@@ -1134,27 +1144,32 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
         return;
     }
 
-    const uint64_t drain_gen = cancel_table_.begin_drain_locked();
     const uint64_t now_ms = monotonic_now_ms();
     bool removed_any = false;
 
-    /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
-    while (OpState* op = dl_tree_.min()) {
-        if (now_ms < op->deadline_abs_ms) {
-            break;
-        }
-        slc_err_t reason = SLC_OK;
-        if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason)) {
-            cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
-        } else {
-            cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
-                                    batch_head, batch_tail, true);
-        }
-        removed_any = true;
-    }
+    {
+        GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
+        const uint64_t drain_gen = snap_scope.gen;
 
-    if (removed_any) {
-        drain_fifo_locked(batch_head, batch_tail, true, now_ms);
+        /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
+        while (OpState* op = dl_tree_.min()) {
+            if (now_ms < op->deadline_abs_ms) {
+                break;
+            }
+            slc_err_t reason = SLC_OK;
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason,
+                                                     OverflowSlotKind::Gate)) {
+                cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
+            } else {
+                cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
+                                        batch_head, batch_tail, true);
+            }
+            removed_any = true;
+        }
+
+        if (removed_any) {
+            drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail, true, now_ms);
+        }
     }
 
     OpState* const next_op = dl_tree_.min();
@@ -1409,7 +1424,8 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
 #endif
 
         /* Single group-cancel snapshot generation shared by F-4 eviction AND FIFO drain */
-        const uint64_t drain_gen = cancel_table_.begin_drain_locked();
+        GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
+        const uint64_t drain_gen = snap_scope.gen;
 
         if (new_total_bytes < old_total && queued_ops_ > 0u) {
             if (!clamp_oversized_) {
@@ -1421,7 +1437,8 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
                             slc_err_t reason = SLC_ERR_OVER_BUDGET;
                             slc_err_t grp_reason = SLC_OK;
                             const bool grp_cancelled =
-                                cancel_table_.is_op_cancelled_locked(drain_gen, cur, &grp_reason);
+                                cancel_table_.is_op_cancelled_locked(drain_gen, cur, &grp_reason,
+                                                                     OverflowSlotKind::Gate);
                             if (grp_cancelled) {
                                 reason = grp_reason;
                             }

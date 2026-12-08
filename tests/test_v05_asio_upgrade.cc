@@ -959,7 +959,7 @@ void test_m5_zero_alloc_and_backlog_controls() {
             }
         }
 
-        // Negative control 2: within lease capacity (64), un-warmed GroupRef queued op grows cancel_table_ -> delta_malloc > 0
+        // v0.7.0 Opt-2: within lease capacity (64), un-warmed GroupRef queued op uses preallocated cancel_table_ -> delta_malloc == 0
         {
             auto grp_r = TaskGroup::create(eng, LaneClass::fast);
             U_CHECK(grp_r.has_value());
@@ -975,7 +975,7 @@ void test_m5_zero_alloc_and_backlog_controls() {
             U_CHECK(out.has_value() && out->is_pending());
             const uint64_t m_ct1 = sluice_test_malloc_calls();
             if (interpose_on) {
-                U_CHECK(m_ct1 > m_ct0);
+                U_CHECK(m_ct1 == m_ct0);
             }
             (void)out->op().cancel();
             U_CHECK(hold_all->reset().has_value());

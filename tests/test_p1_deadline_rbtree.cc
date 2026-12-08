@@ -151,7 +151,7 @@ void test_op_state_layout_and_union_isolation() {
     op.dl_rb_left = nullptr;
     op.dl_rb_right = nullptr;
 
-    op.payload.gate = OpState::GateFields{4096, 0x12345678ULL, nullptr};
+    op.payload.gate = OpState::GateFields{4096, 0x12345678ULL, nullptr, 0u, nullptr, 0};
     P1_CHECK(op.payload.gate.eff_bytes == 4096);
     P1_CHECK(op.payload.gate.lease_token == 0x12345678ULL);
     P1_CHECK(op.dl_rb_parent == &op);

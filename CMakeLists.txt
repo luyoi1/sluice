@@ -1278,6 +1278,26 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v06_sluice15_core COMMAND test_v06_sluice15_core)
     set_tests_properties(test_v06_sluice15_core PROPERTIES TIMEOUT 90)
 
+    # v0.7.0 PR-1 (#34 Opt-2) cancel snapshot table zero-alloc & overflow chain tests
+    add_executable(test_v07_opt2_cancel_table
+        tests/test_v07_opt2_cancel_table.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v07_opt2_cancel_table PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(test_v07_opt2_cancel_table PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(test_v07_opt2_cancel_table PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v07_opt2_cancel_table PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_ENABLE_TEST_HOOKS)
+        target_compile_definitions(test_v07_opt2_cancel_table PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+    endif()
+    add_test(NAME test_v07_opt2_cancel_table COMMAND test_v07_opt2_cancel_table)
+    set_tests_properties(test_v07_opt2_cancel_table PROPERTIES TIMEOUT 90)
+
     add_executable(test_v06_abi_v14_compat
         tests/test_v06_abi_v14_compat.c
         tests/test_v02_alloc_interpose.cc

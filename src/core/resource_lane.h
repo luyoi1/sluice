@@ -123,6 +123,10 @@ private:
     void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
     void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
                            bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
+    void drain_fifo_with_gen_locked(uint64_t drain_gen,
+                                    OpState*& batch_head, OpState*& batch_tail,
+                                    bool has_now_snapshot = false,
+                                    uint64_t now_snapshot_ms = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                  OpState*& batch_head, OpState*& batch_tail,
                                  bool is_deadline_expire = false) noexcept;

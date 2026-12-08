@@ -48,9 +48,12 @@ struct OpState {
     static constexpr uint8_t kFlagDlRbRed         = 1u << 5;
 
     struct GateFields {
-        int64_t                eff_bytes;
-        slc_lease_token_t      lease_token;
-        slc_gate_complete_fn_t gate_cb;
+        int64_t                eff_bytes;          /* +0  (8B) */
+        slc_lease_token_t      lease_token;        /* +8  (8B) */
+        slc_gate_complete_fn_t gate_cb;            /* +16 (8B) */
+        uint64_t               snap_watermark;     /* +24 (8B): per-drain overflow snapshot watermark (under mu_ only) */
+        OpState*               snap_next;          /* +32 (8B): per-drain overflow chain link (cleared before unlock) */
+        int32_t                snap_cancel_reason; /* +40 (4B): per-drain overflow cancel reason (under mu_ only) */
     };
 
     struct LaneFields {
@@ -85,7 +88,7 @@ struct OpState {
     };
 
     /* Standard-layout union of mutually exclusive ByteGate / ResourceLane fields.
-     * LaneFields is listed first (80B >= 24B) so value-initialization zeroes the full union. */
+     * LaneFields is listed first (80B >= 48B) so value-initialization zeroes the full union. */
     union KindPayload {
         LaneFields lane;
         GateFields gate;
@@ -136,12 +139,18 @@ struct OpState {
 static_assert(offsetof(OpState, cq_link) == 0u,
               "OpState::cq_link must be at offset 0 for C++17 pointer-interconvertibility");
 
+static_assert(sizeof(OpState::GateFields) == 48u || sizeof(void*) != 8u,
+              "GateFields must be 48 bytes on 64-bit platforms");
+static_assert(sizeof(OpState::GateFields) <= sizeof(OpState::LaneFields),
+              "GateFields must not exceed LaneFields (zero OpState bloat)");
 static_assert(sizeof(OpState::LaneFields::LeafRcOrSnapReason) == 4u,
               "LeafRcOrSnapReason must be 4 bytes");
 static_assert(sizeof(OpState::LaneFields::ModeData) == 24u || sizeof(void*) != 8u,
               "ModeData must be 24 bytes on 64-bit platforms");
 static_assert(sizeof(OpState::LaneFields) == 80u || sizeof(void*) != 8u,
               "LaneFields must remain 80 bytes on 64-bit platforms");
+static_assert(sizeof(void*) != 8u || sizeof(OpState) == 232u,
+              "OpState must remain 232 bytes on 64-bit platforms");
 static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),

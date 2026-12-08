@@ -176,6 +176,12 @@ private:
  * - begin_drain_locked() advances drain_gen in O(1) so every drain_fifo_locked() takes at most
  *   one acquire snapshot per distinct GroupCore* regardless of group count (unbounded).
  */
+enum class OverflowSlotKind : uint8_t {
+    None = 0,
+    Gate = 1,
+    TokenLane = 2,
+};
+
 struct GroupCancelSnapshotTable {
     struct Slot {
         uint64_t         gen = 0;
@@ -188,14 +194,18 @@ struct GroupCancelSnapshotTable {
     size_t   cap = 0;
     uint64_t drain_gen = 0;
     OpState* overflow_head = nullptr;
+#if !defined(NDEBUG)
+    bool     drain_active = false;
+#endif
 
     struct DrainScope {
         GroupCancelSnapshotTable& table;
+        OverflowSlotKind          overflow_kind;
         uint64_t                  gen;
 
-        explicit DrainScope(GroupCancelSnapshotTable& t) noexcept
-            : table(t), gen(t.begin_drain_locked()) {}
-        ~DrainScope() noexcept { table.end_drain_locked(); }
+        DrainScope(GroupCancelSnapshotTable& t, OverflowSlotKind kind) noexcept
+            : table(t), overflow_kind(kind), gen(t.begin_drain_locked()) {}
+        ~DrainScope() noexcept { table.end_drain_locked(overflow_kind); }
 
         DrainScope(const DrainScope&) = delete;
         DrainScope& operator=(const DrainScope&) = delete;
@@ -234,6 +244,10 @@ struct GroupCancelSnapshotTable {
     }
 
     uint64_t begin_drain_locked() noexcept {
+#if !defined(NDEBUG)
+        assert(!drain_active);
+        drain_active = true;
+#endif
         assert(overflow_head == nullptr);
         if (++drain_gen == 0u) {
             for (size_t i = 0; i < cap; ++i) {
@@ -244,19 +258,46 @@ struct GroupCancelSnapshotTable {
         return drain_gen;
     }
 
-    void end_drain_locked() noexcept {
+    void end_drain_locked(OverflowSlotKind overflow_kind) noexcept {
+#if !defined(NDEBUG)
+        assert(drain_active);
+        drain_active = false;
+#endif
         OpState* cur = overflow_head;
         overflow_head = nullptr;
-        while (cur != nullptr) {
-            OpState* next = cur->payload.lane.mode.token.snap_next;
-            cur->payload.lane.mode.token.snap_next = nullptr;
-            cur = next;
+        if (cur == nullptr) {
+            return;
+        }
+        assert(overflow_kind == OverflowSlotKind::Gate ||
+               overflow_kind == OverflowSlotKind::TokenLane);
+        if (overflow_kind == OverflowSlotKind::Gate) {
+            while (cur != nullptr) {
+                assert(cur->owner_kind == OpOwnerKind::ByteGate);
+                OpState* next = cur->payload.gate.snap_next;
+                cur->payload.gate.snap_next = nullptr;
+                cur->payload.gate.snap_watermark = 0u;
+                cur->payload.gate.snap_cancel_reason = 0;
+                cur = next;
+            }
+        } else if (overflow_kind == OverflowSlotKind::TokenLane) {
+            while (cur != nullptr) {
+                assert(cur->owner_kind == OpOwnerKind::ResourceLane);
+                assert((cur->op_flags & OpState::kFlagLanePermitToken) != 0u);
+                OpState* next = cur->payload.lane.mode.token.snap_next;
+                cur->payload.lane.mode.token.snap_next = nullptr;
+                cur->payload.lane.mode.token.snap_watermark = 0u;
+                cur->payload.lane.rc_or_snap.snap_cancel_reason = 0;
+                cur = next;
+            }
         }
     }
 
     bool is_op_cancelled_locked(uint64_t cur_gen, OpState* op,
                                 slc_err_t* out_reason,
-                                bool allow_token_overflow = false) noexcept {
+                                OverflowSlotKind overflow_kind) noexcept {
+#if !defined(NDEBUG)
+        assert(drain_active);
+#endif
         if (op->group == nullptr) {
             return false;
         }
@@ -287,10 +328,46 @@ struct GroupCancelSnapshotTable {
                 idx = (idx + 1u) & mask;
             }
         }
-        if (!resolved && allow_token_overflow) {
+        if (!resolved && overflow_kind == OverflowSlotKind::Gate) {
+            assert(op->owner_kind == OpOwnerKind::ByteGate);
+            for (OpState* cur = overflow_head; cur != nullptr;
+                 cur = cur->payload.gate.snap_next) {
+                assert(cur->owner_kind == OpOwnerKind::ByteGate);
+                if (cur->group == op->group) {
+                    wm = cur->payload.gate.snap_watermark;
+                    reason = static_cast<slc_err_t>(cur->payload.gate.snap_cancel_reason);
+                    resolved = true;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
+                        fn != nullptr) {
+                        fn(cur_gen, true);
+                    }
+#endif
+                    break;
+                }
+            }
+            if (!resolved) {
+                assert(op->payload.gate.snap_next == nullptr);
+                op->group->load_cancel_snapshot(wm, reason);
+                op->payload.gate.snap_watermark = wm;
+                op->payload.gate.snap_cancel_reason = static_cast<int32_t>(reason);
+                op->payload.gate.snap_next = overflow_head;
+                overflow_head = op;
+                resolved = true;
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
+                    fn != nullptr) {
+                    fn(cur_gen, false);
+                }
+#endif
+            }
+        } else if (!resolved && overflow_kind == OverflowSlotKind::TokenLane) {
+            assert(op->owner_kind == OpOwnerKind::ResourceLane);
             assert((op->op_flags & OpState::kFlagLanePermitToken) != 0u);
             for (OpState* cur = overflow_head; cur != nullptr;
                  cur = cur->payload.lane.mode.token.snap_next) {
+                assert(cur->owner_kind == OpOwnerKind::ResourceLane);
+                assert((cur->op_flags & OpState::kFlagLanePermitToken) != 0u);
                 if (cur->group == op->group) {
                     wm = cur->payload.lane.mode.token.snap_watermark;
                     reason = static_cast<slc_err_t>(cur->payload.lane.rc_or_snap.snap_cancel_reason);
@@ -305,6 +382,7 @@ struct GroupCancelSnapshotTable {
                 }
             }
             if (!resolved) {
+                assert(op->payload.lane.mode.token.snap_next == nullptr);
                 op->group->load_cancel_snapshot(wm, reason);
                 op->payload.lane.mode.token.snap_watermark = wm;
                 op->payload.lane.rc_or_snap.snap_cancel_reason = static_cast<int32_t>(reason);

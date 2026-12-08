@@ -239,17 +239,15 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
     }
     lane->free_head_ = 0u;
 
-    if (token_mode) {
-        const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
-            ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
-            : 32u;
-        if (!lane->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
-            if (reserved_timer_slot) {
-                engine->timer_heap().release_slot();
-            }
-            delete lane;
-            return SLC_ERR_NO_MEM;
+    const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
+        ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
+        : 32u;
+    if (!lane->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
+        if (reserved_timer_slot) {
+            engine->timer_heap().release_slot();
         }
+        delete lane;
+        return SLC_ERR_NO_MEM;
     }
 
     /* Hold a parent child handle BEFORE invoking any user init_permit / destroy_permit
@@ -549,8 +547,22 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
     if (closing_ || engine_->is_closing()) {
         return;
     }
-    GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_);
-    const uint64_t drain_gen = snap_scope.gen;
+    const OverflowSlotKind overflow_kind =
+        token_mode_ ? OverflowSlotKind::TokenLane : OverflowSlotKind::None;
+    GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, overflow_kind);
+    drain_fifo_with_gen_locked(snap_scope.gen, batch_head, batch_tail,
+                               has_now_snapshot, now_snapshot_ms);
+}
+
+void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
+                                                  OpState*& batch_head, OpState*& batch_tail,
+                                                  bool has_now_snapshot,
+                                                  uint64_t now_snapshot_ms) noexcept {
+    if (closing_ || engine_->is_closing()) {
+        return;
+    }
+    const OverflowSlotKind overflow_kind =
+        token_mode_ ? OverflowSlotKind::TokenLane : OverflowSlotKind::None;
     bool has_now = has_now_snapshot;
     uint64_t now_ms = now_snapshot_ms;
     auto get_now_ms = [&]() noexcept -> uint64_t {
@@ -569,7 +581,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
                 fn(fast_cand->group, fast_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason, token_mode_)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason,
+                                                     overflow_kind)) {
                 cancel_queued_op_locked(fast_cand, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -587,7 +600,8 @@ void ResourceLaneCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_t
                 fn(slow_cand->group, slow_cand->ordinal);
             }
 #endif
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason, token_mode_)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason,
+                                                     overflow_kind)) {
                 cancel_queued_op_locked(slow_cand, cancel_reason, batch_head, batch_tail, false);
                 continue;
             }
@@ -885,7 +899,8 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
         return SLC_ERR_OVERLOADED;
     }
 
-    /* Slow path (c): cancel_table capacity */
+    /* Slow path (c): Plan 2B — cancel_table_ is preallocated in create_ex() (zero-alloc for <=cap/2);
+     * only grow in Legacy mode when queued_ops_ + 1 > cap / 2. */
     if (grp != nullptr && !cancel_table_.ensure_capacity_for_locked(queued_ops_ + 1u)) {
         mu_.unlock();
         grp->unlock_mutex();
@@ -1271,9 +1286,11 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
 
     const uint64_t now_ms = monotonic_now_ms();
     bool removed_any = false;
+    const OverflowSlotKind overflow_kind =
+        token_mode_ ? OverflowSlotKind::TokenLane : OverflowSlotKind::None;
 
     {
-        GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_);
+        GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, overflow_kind);
         const uint64_t drain_gen = snap_scope.gen;
 
         /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
@@ -1282,7 +1299,7 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
                 break;
             }
             slc_err_t reason = SLC_OK;
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason, token_mode_)) {
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason, overflow_kind)) {
                 cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
             } else {
                 cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
@@ -1290,10 +1307,10 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
             }
             removed_any = true;
         }
-    }
 
-    if (removed_any) {
-        drain_fifo_locked(batch_head, batch_tail, true, now_ms);
+        if (removed_any) {
+            drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail, true, now_ms);
+        }
     }
 
     OpState* const next_op = dl_tree_.min();

@@ -222,8 +222,8 @@ static void test_byte_gate_zero_alloc_and_overflow() {
     }
     OPT2_CHECK(slc_gate_destroy(gate) == SLC_OK);
     OPT2_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
-    std::printf("[PASS] test_byte_gate_zero_alloc_and_overflow (interpose=%d)\n",
-                interpose_on ? 1 : 0);
+    std::printf("[PASS] test_byte_gate_zero_alloc_and_overflow (interpose=%d, zero_alloc=%s)\n",
+                interpose_on ? 1 : 0, interpose_on ? "MEASURED" : "SKIPPED_NO_INTERPOSE");
 }
 
 /*
@@ -540,8 +540,8 @@ static void test_legacy_lane_plan2b_zero_alloc_and_fallback() {
 
     OPT2_CHECK(slc_lane_destroy(lane) == SLC_OK);
     OPT2_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
-    std::printf("[PASS] test_legacy_lane_plan2b_zero_alloc_and_fallback (interpose=%d)\n",
-                interpose_on ? 1 : 0);
+    std::printf("[PASS] test_legacy_lane_plan2b_zero_alloc_and_fallback (interpose=%d, zero_alloc=%s)\n",
+                interpose_on ? 1 : 0, interpose_on ? "MEASURED" : "SKIPPED_NO_INTERPOSE");
 }
 
 /*
@@ -656,17 +656,35 @@ static void test_token_lane_overflow_zero_alloc() {
     OPT2_CHECK(slc_cq_destroy(cq) == SLC_OK);
     OPT2_CHECK(slc_lane_destroy(lane) == SLC_OK);
     OPT2_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
-    std::printf("[PASS] test_token_lane_overflow_zero_alloc (interpose=%d)\n",
-                interpose_on ? 1 : 0);
+    std::printf("[PASS] test_token_lane_overflow_zero_alloc (interpose=%d, zero_alloc=%s)\n",
+                interpose_on ? 1 : 0, interpose_on ? "MEASURED" : "SKIPPED_NO_INTERPOSE");
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool require_measured = false;
+    const char* env_req = std::getenv("SLUICE_TEST_REQUIRE_MEASURED");
+    if (env_req != nullptr && std::strcmp(env_req, "1") == 0) {
+        require_measured = true;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--require-measured") == 0) {
+            require_measured = true;
+        }
+    }
+    const bool interpose_on = (sluice_test_alloc_interpose_active() != 0);
+    if (require_measured && !interpose_on) {
+        std::fprintf(stderr,
+                     "[FAIL] --require-measured / SLUICE_TEST_REQUIRE_MEASURED=1 set, "
+                     "but alloc interposition is inactive (interpose=0)\n");
+        return 1;
+    }
     test_byte_gate_zero_alloc_and_overflow();
     test_byte_gate_budget_deadline_overflow_stress();
     test_legacy_lane_plan2b_zero_alloc_and_fallback();
     test_token_lane_overflow_zero_alloc();
-    std::printf("ALL v0.7.0 Opt-2 cancel_table tests PASSED.\n");
+    std::printf("ALL v0.7.0 Opt-2 cancel_table tests PASSED (alloc_interpose=%d, zero_alloc=%s).\n",
+                interpose_on ? 1 : 0, interpose_on ? "MEASURED" : "SKIPPED_NO_INTERPOSE");
     return 0;
 }

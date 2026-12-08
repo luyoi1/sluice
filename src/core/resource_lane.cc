@@ -1504,9 +1504,9 @@ slc_err_t ResourceLaneCore::get_latency(slc_latency_hist_t* out_wait,
             wait_hist_.snapshot(*out_wait);
         }
         if (out_exec != nullptr) {
-            if (exec_hist_shards_ != nullptr) {
-                std::memset(out_exec, 0, sizeof(*out_exec));
-                for (uint32_t i = 0u; i < exec_hist_shard_count_; ++i) {
+            if (exec_hist_shards_ != nullptr && exec_hist_shard_count_ > 0u) {
+                exec_hist_shards_[0].hist.snapshot(*out_exec);
+                for (uint32_t i = 1u; i < exec_hist_shard_count_; ++i) {
                     exec_hist_shards_[i].hist.accumulate_into(*out_exec);
                 }
             } else {

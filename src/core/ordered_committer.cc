@@ -705,11 +705,13 @@ bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
     if (slots_ == nullptr) {
         return true;
     }
-    for (size_t i = 0u; i < slot_cap_; ++i) {
-        if (slots_[i].present) {
-            void* const art = slots_[i].artifact;
-            slots_[i].present = false;
-            slots_[i].artifact = nullptr;
+    const uint64_t base_ord = next_commit_ord_;
+    for (uint64_t k = 0u; k < static_cast<uint64_t>(window_size_); ++k) {
+        const size_t idx = static_cast<size_t>((base_ord + k) & slot_mask_);
+        if (slots_[idx].present) {
+            void* const art = slots_[idx].artifact;
+            slots_[idx].present = false;
+            slots_[idx].artifact = nullptr;
             if (buffered_items_ > 0u) {
                 --buffered_items_;
             }
@@ -727,6 +729,11 @@ bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
             }
         }
     }
+#if !defined(NDEBUG)
+    for (size_t i = 0u; i < slot_cap_; ++i) {
+        assert(!slots_[i].present && slots_[i].artifact == nullptr);
+    }
+#endif
     return true;
 }
 

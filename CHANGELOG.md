@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-19
+
+### Added
+- **`SLUICE_1.7` C99 ABI (+10 symbols, 93 total exports; `MACHO_CURRENT_VERSION 1.7.0`, `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`)**:
+  - **Public `TimerCore` & Nanosecond `TimerHeap` (`src/core/timer_core.{h,cc}`, `src/core/timer_heap.{h,cc}`, `src/core/platform_thread.{h,cc}`)**: Added `slc_monotonic_now_ns`, `slc_timer_options_init`, `slc_timer_create`, `slc_timer_arm_after_ms`, `slc_timer_arm_at_ns`, `slc_timer_cancel`, `slc_timer_destroy`, `slc_timer_arm_op` (`OpOwnerKind::UserTimer` keeping `sizeof(OpState) == 248 B` and honoring `slc_op_cancel`), and `SLC_CQ_EVENT_TIMER = 8u`. Upgraded `TimerHeap` entry keys to `uint64_t deadline_ns` with `CondVar::wait_until_ns()` (native `timespec` ns on POSIX/Darwin, ceil-ms on Win32) and preserved `sluice_test_monotonic_now_ms` hook compatibility.
+  - **Lock-Free `CompletionQueue` Stats (`src/core/completion_queue.{h,cc}`)**: Added `slc_cq_stats_t` and `slc_cq_get_stats` with ARM64 acquire/release `posted >= popped` ordering alongside batched `bs_.fetch_sub`, reporting `posted_events`, `popped_events`, `wake_count`, `transient_empty_count`, `active_bindings`, and `closed`.
+  - **Opt-in `Engine` Latency Histograms (`src/core/priority_pool.{h,cc}`)**: Added 8-byte `SLUICE_1.7` tail (`flags`, `reserved0`) on `slc_engine_options_t` (preserving `reserved_flags`), `SLC_FLAG_LATENCY_HIST`, and `slc_engine_get_latency` backed by per-worker `ExecHistShard` shards (zero allocation and zero overhead when disabled; `TaskNode::enqueue_ts_ns` inside existing 120 B storage).
+  - **Frozen `v1.6` ABI & Tests**: Froze `tests/abi/v1_6/sluice/sluice_c.h`, expanded `cmake/{exports_whitelist.txt,sluice.lds,sluice.def}`, `tests/win32_loadlibrary_smoke.c`, `tests/scripts/test_abi_1_0_compat.sh` (Part 8 `SLUICE_1.6 -> 1.7` + 93-symbol ELF verifier), `tests/scripts/check_asio_1_0_symbols.py`, and `.github/workflows/ci.yml` to 93 exports. Added `tests/test_v09_sluice17_core.cc`, `tests/test_v09_c99_timer_stats.c`, and `tests/test_v09_abi_v16_compat.c`.
+- **First-Class C++17/20 & C++20 Coroutine/Execution Wrappers (`include/sluice/cxx/timer.hpp`, `include/sluice/cxx/{cq,config,engine,types,coro}.hpp`, `include/sluice/execution.hpp`)**:
+  - Added `sluice::cxx::monotonic_now_ns()`, move-only RAII `Timer`, `TimerRef`, `TimerConfig`, `CqEventKind::timer`, `CqStats` / `CompletionQueue::stats()` / `CqRef::stats()`, `EngineConfig::enable_latency_hist`, `EngineLatencyStats` / `Engine::latency()` / `EngineRef::latency()`.
+  - Added `TimerBackendTraits<Engine>`, `TimerBackendTraits<EngineRef>`, `TimerBackendTraits<Timer>`, ergonomic `sleep_for` and `with_timeout` overloads (resuming strictly via `slc_engine_post_node` or `CoroCqDispatcher`, never inline on `slc-timer`), and zero-alloc `execution::schedule_after` / `execution::schedule_at` P2300 Timer Senders.
+  - Expanded `tests/scripts/check_cxx_includes.py` to **18** headers (16 core + 2 opt-in exception) and added `tests/test_v09_cxx_timer_coro.cc` (`test_v09_cxx_timer_coro` zero-alloc + `test_v09_cxx_timer_coro_exc`).
+- **Roadmap & Architecture Docs (`docs/`)**:
+  - Added non-normative pre-research roadmap `docs/research/v1_0_and_beyond_roadmap.md` and `docs/architecture_and_abi_stability.md`.
+
+### Fixed
+- **Test Arena Sizing (`tests/test_v082_coro_modern.cc`)**: Bumped `TestPool` from `8 KiB` to `32 KiB` so unoptimized `-O0` Debug+UBSan builds pass `coro_when_all_suite` cleanly.
+
 ## [0.8.2] - 2026-12-19
 
 ### Added

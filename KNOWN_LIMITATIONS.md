@@ -1,4 +1,4 @@
-# Known Limitations (v0.8)
+# Known Limitations (v0.9)
 
 1. **Custom third-party forwarding executors erased inside `asio::any_io_executor` (`R6-01`)**
    - Standard C++ RTTI (and `-fno-rtti` builds) still cannot inspect arbitrary unknown third-party wrapper types erased inside `asio::any_io_executor` without modifying Asio itself.
@@ -75,3 +75,8 @@
 15. **`ManualPullSession` Pinned Address & Three-Lifetime Retirement Contract (`include/sluice/cxx/committer.hpp`, `v0.8.0`)**
     - `ManualPullSession<T, Deleter>` / `RawManualPullSession` and `ScopedCqCloser<Handler>` embed persistent CQ notification nodes / callback state and are strictly pinned (non-copyable and non-movable).
     - Destroy/reuse of a `ManualPullSession` (or its backing storage / `user_ctx`) MUST follow the `begin_retire()` -> `retired` three-lifetime protocol (on shared CQs, wait for the retirement fence and all handed-off handlers; on dedicated CQs, call `mark_dedicated_cq_destroyed()` only after `slc_cq_close()` + `slc_cq_destroy()` returns `SLC_OK`). Calling `reset_if_retired()` is valid only after `retired` is observed.
+
+16. **`SLUICE_1.7` Public `Timer`, `slc_cq_get_stats`, and `slc_engine_get_latency` Contracts (`v0.9.0`)**
+    - **`Timer` one-shot, Callback Law & `destroy()` `BUSY`**: `slc_timer_t` / `sluice::cxx::Timer` is one-shot per arm (re-arming inside its own callback is supported via `arm_gen_` ABA guarding). Under the Non-Blocking Callback Law, `slc_timer_destroy()` returns `SLC_ERR_BUSY` while a callback is in flight or a CQ event remains unconsumed, auto-disarms pending heap entries when idle, and never invokes coroutine `.resume()` inline on the `slc-timer` thread. In forked children, all timer APIs return `SLC_ERR_FORK_POISONED`.
+    - **`slc_cq_get_stats()` eventual consistency**: Statistics are read lock-free without quiescing producers or consumers. Acquire/release pairing guarantees `posted_events >= popped_events` for any single snapshot, while independent counters (`wake_count`, `transient_empty_count`, `active_bindings`, `closed`) are eventually consistent point-in-time observations.
+    - **`slc_engine_get_latency()` opt-in shard contract**: Per-worker `ExecHistShard` queue-wait and execution histograms are allocated and recorded only when `SLC_FLAG_LATENCY_HIST` (`EngineConfig::enable_latency_hist = true`) is set in the 8-byte `SLUICE_1.7` tail of `slc_engine_options_t`. When disabled (the default and for legacy `64 B`/`72 B` callers), zero shard memory is allocated and zero timestamps are captured on the task hot path.

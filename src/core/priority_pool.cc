@@ -1,5 +1,6 @@
 #include "core/priority_pool.h"
 
+#include "core/abi_utils.h"
 #include "core/byte_gate.h"
 #include "core/cgroup_topology.h"
 #include "core/fork_guard.h"
@@ -7,6 +8,7 @@
 #include "core/op_state.h"
 #include "core/ordered_committer.h"
 #include "core/resource_lane.h"
+#include "core/timer_core.h"
 
 #include <algorithm>
 #include <cassert>
@@ -32,6 +34,15 @@ constexpr uint32_t kDefaultAgingSeq = 64;
 constexpr size_t   kMaxCachedNodes = 1024;
 constexpr size_t   kPrewarmNodesPerWorker = 16;
 
+constexpr size_t kOpAttrsBoundaries[] = {
+    offsetof(slc_op_attrs_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_op_attrs_t, priority_key) + sizeof(uint64_t),
+    offsetof(slc_op_attrs_t, queue_deadline_ms) + sizeof(uint64_t),
+    offsetof(slc_op_attrs_t, cq_or_null) + sizeof(slc_cq_t),
+    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t),
+    sizeof(slc_op_attrs_t),
+};
+
 } // namespace
 
 EngineCore::~EngineCore() noexcept {
@@ -45,8 +56,11 @@ EngineCore::~EngineCore() noexcept {
     static_assert(offsetof(EngineCore, atomic_closing_) < offsetof(EngineCore, mu_),
                   "EngineCore atomic_closing_ must reside in Zone 0 before mu_");
     static_assert(offsetof(EngineCore, trace_mask_) < offsetof(EngineCore, mu_) &&
-                  offsetof(EngineCore, trace_ring_) < offsetof(EngineCore, mu_),
-                  "EngineCore trace_mask_ and trace_ring_ must reside in Zone 0 before mu_");
+                  offsetof(EngineCore, trace_ring_) < offsetof(EngineCore, mu_) &&
+                  offsetof(EngineCore, track_latency_) < offsetof(EngineCore, mu_) &&
+                  offsetof(EngineCore, queue_wait_shards_) < offsetof(EngineCore, mu_) &&
+                  offsetof(EngineCore, exec_shards_) < offsetof(EngineCore, mu_),
+                  "EngineCore trace and latency fields must reside in Zone 0 before mu_");
     static_assert(offsetof(EngineCore, work_cv_) >=
                   offsetof(EngineCore, mu_) + kCacheLineBytes &&
                   (offsetof(EngineCore, work_cv_) % kCacheLineBytes) == 0u,
@@ -83,6 +97,20 @@ EngineCore::~EngineCore() noexcept {
     pin_cpus_ = nullptr;
     delete trace_ring_;
     trace_ring_ = nullptr;
+    if (queue_wait_shards_ != nullptr) {
+        for (uint32_t i = num_threads_; i > 0u; --i) {
+            queue_wait_shards_[i - 1u].~ExecHistShard();
+        }
+        ::operator delete(queue_wait_shards_, std::align_val_t(kCacheLineBytes));
+        queue_wait_shards_ = nullptr;
+    }
+    if (exec_shards_ != nullptr) {
+        for (uint32_t i = num_threads_; i > 0u; --i) {
+            exec_shards_[i - 1u].~ExecHistShard();
+        }
+        ::operator delete(exec_shards_, std::align_val_t(kCacheLineBytes));
+        exec_shards_ = nullptr;
+    }
 }
 
 struct EngineCore::StartupLatch {
@@ -112,7 +140,9 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
 
     if ((opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
         !is_valid_trace_ring_capacity(opts.trace_ring_capacity) ||
-        (opts.trace_ring_capacity == 0u && opts.trace_init_mask != 0u)) {
+        (opts.trace_ring_capacity == 0u && opts.trace_init_mask != 0u) ||
+        (opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u ||
+        opts.reserved0 != 0u) {
         return SLC_ERR_INVALID_ARG;
     }
 
@@ -140,6 +170,35 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         eng->trace_mask_.store(opts.trace_init_mask, std::memory_order_release);
     }
     eng->num_threads_ = n_threads;
+    if ((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u) {
+        if constexpr (SIZE_MAX / sizeof(ExecHistShard) < UINT32_MAX) {
+            if (static_cast<size_t>(n_threads) > SIZE_MAX / sizeof(ExecHistShard)) {
+                delete eng;
+                return SLC_ERR_NO_MEM;
+            }
+        }
+        void* raw_qw = ::operator new(sizeof(ExecHistShard) * n_threads,
+                                      std::align_val_t(kCacheLineBytes), std::nothrow);
+        void* raw_ex = ::operator new(sizeof(ExecHistShard) * n_threads,
+                                      std::align_val_t(kCacheLineBytes), std::nothrow);
+        if (raw_qw == nullptr || raw_ex == nullptr) {
+            if (raw_qw != nullptr) {
+                ::operator delete(raw_qw, std::align_val_t(kCacheLineBytes));
+            }
+            if (raw_ex != nullptr) {
+                ::operator delete(raw_ex, std::align_val_t(kCacheLineBytes));
+            }
+            delete eng;
+            return SLC_ERR_NO_MEM;
+        }
+        eng->queue_wait_shards_ = static_cast<ExecHistShard*>(raw_qw);
+        eng->exec_shards_ = static_cast<ExecHistShard*>(raw_ex);
+        for (uint32_t i = 0u; i < n_threads; ++i) {
+            new (&eng->queue_wait_shards_[i]) ExecHistShard();
+            new (&eng->exec_shards_[i]) ExecHistShard();
+        }
+        eng->track_latency_ = true;
+    }
     eng->fast_slow_weight_ratio_ = (opts.fast_slow_weight_ratio == 0)
         ? kDefaultFastSlowRatio
         : opts.fast_slow_weight_ratio;
@@ -362,6 +421,244 @@ void EngineCore::unregister_committer(OrderedCommitterCore* c) noexcept {
     committers_.remove(c);
 }
 
+slc_err_t EngineCore::register_timer(TimerCore* t) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    LockGuard lk(registry_mu_);
+    if (is_closing()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    return timers_.add(t) ? SLC_OK : SLC_ERR_NO_MEM;
+}
+
+void EngineCore::unregister_timer(TimerCore* t) noexcept {
+    LockGuard lk(registry_mu_);
+    timers_.remove(t);
+}
+
+void EngineCore::cancel_all_timer_ops_on_closing(OpState*& batch_head,
+                                                 OpState*& batch_tail) noexcept {
+    LockGuard lk(timer_op_mu_);
+    timer_op_closing_ = true;
+    while (!timer_op_tree_.empty()) {
+        OpState* op = timer_op_tree_.min();
+        timer_op_tree_.erase(op);
+        op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
+        op->result_code = SLC_ERR_ENGINE_CLOSING;
+        append_batch_node(batch_head, batch_tail, op);
+    }
+    timer_heap_.disarm_target(this, TimerTargetKind::UserTimerOp, &timer_op_heap_idx_);
+}
+
+slc_err_t EngineCore::timer_arm_op(uint64_t delay_ms_or_abs_ns,
+                                   uint32_t arm_mode,
+                                   const slc_op_attrs_t* attrs_or_null,
+                                   slc_op_storage_t* storage,
+                                   slc_timer_fire_fn_t cb_or_null,
+                                   void* cb_or_cq_ctx,
+                                   slc_op_t* out_op) noexcept {
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if (storage == nullptr ||
+        (reinterpret_cast<uintptr_t>(storage) % alignof(OpState)) != 0u ||
+        (arm_mode != SLC_TIMER_ARM_RELATIVE_MS && arm_mode != SLC_TIMER_ARM_ABSOLUTE_NS)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
+    slc_op_attrs_t local_attrs{};
+    local_attrs.struct_size = static_cast<uint32_t>(sizeof(local_attrs));
+    local_attrs.abi_version = SLC_ABI_VERSION_1_6;
+    local_attrs.priority_key = SLC_LANE_PRIO_DEFAULT;
+    if (attrs_or_null != nullptr) {
+        if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kOpAttrsBoundaries)) {
+            return SLC_ERR_ABI_MISMATCH;
+        }
+    }
+
+    auto* cq = reinterpret_cast<CompletionQueueCore*>(local_attrs.cq_or_null);
+    const bool has_cb = (cb_or_null != nullptr);
+    const bool has_cq = (cq != nullptr);
+    if (has_cb == has_cq) {
+        /* cb_or_null and attrs->cq_or_null are mutually exclusive, and one must be supplied. */
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (is_closing()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    if (cq != nullptr) {
+        if (cq->is_fork_poisoned()) {
+            return SLC_ERR_FORK_POISONED;
+        }
+        if (!cq->try_add_binding()) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+    }
+
+    bool need_slot = false;
+    {
+        LockGuard lk(timer_op_mu_);
+        if (timer_op_closing_) {
+            if (cq != nullptr) {
+                cq->release_binding();
+            }
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        need_slot = !timer_op_slot_reserved_;
+    }
+    if (need_slot) {
+        const slc_err_t rc = timer_heap_.reserve_slot();
+        if (rc != SLC_OK) {
+            if (cq != nullptr) {
+                cq->release_binding();
+            }
+            return rc;
+        }
+        bool release_extra = false;
+        bool closing_now = false;
+        {
+            LockGuard lk(timer_op_mu_);
+            if (timer_op_closing_) {
+                release_extra = true;
+                closing_now = true;
+            } else if (!timer_op_slot_reserved_) {
+                timer_op_slot_reserved_ = true;
+            } else {
+                release_extra = true;
+            }
+        }
+        if (release_extra) {
+            timer_heap_.release_slot();
+        }
+        if (closing_now) {
+            if (cq != nullptr) {
+                cq->release_binding();
+            }
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+    }
+
+    uint64_t deadline_ns = delay_ms_or_abs_ns;
+    if (arm_mode == SLC_TIMER_ARM_RELATIVE_MS) {
+        const uint64_t now_ns = timer_now_ns();
+        const uint64_t delta_ns = ms_to_ns_sat(delay_ms_or_abs_ns);
+        deadline_ns = (delta_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + delta_ns);
+    }
+
+    {
+        LockGuard lk(timer_op_mu_);
+        if (timer_op_closing_ || !timer_op_slot_reserved_) {
+            if (cq != nullptr) {
+                cq->release_binding();
+            }
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        {
+            LockGuard lk_mu(mu_);
+            if (closing_ || stop_workers_) {
+                if (cq != nullptr) {
+                    cq->release_binding();
+                }
+                return SLC_ERR_ENGINE_CLOSING;
+            }
+            ++pending_timer_ops_;
+        }
+
+        auto* op = ::new (static_cast<void*>(storage)) OpState();
+        op->owner = this;
+        op->owner_kind = OpOwnerKind::UserTimer;
+        op->payload.timer.cb = cb_or_null;
+        op->payload.timer.deadline_ns = deadline_ns;
+        op->cb_ctx = cb_or_cq_ctx;
+        op->cq = cq;
+        op->cq_user_tag = local_attrs.user_tag;
+        if (cq != nullptr) {
+            op->op_flags |= OpState::kFlagHasCq;
+        }
+        op->sync_word.store(OpState::kPhaseQueued, std::memory_order_release);
+        if (out_op != nullptr) {
+            *out_op = reinterpret_cast<slc_op_t>(op);
+        }
+        timer_op_tree_.insert(op);
+        timer_heap_.upsert_target_ns_nonblocking(
+            this, TimerTargetKind::UserTimerOp,
+            timer_op_tree_.min()->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+    }
+
+    return SLC_PENDING;
+}
+
+bool EngineCore::cancel_timer_op_from_api(OpState* op) noexcept {
+    if (is_fork_poisoned()) {
+        op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
+        return false;
+    }
+
+    bool cancelled = false;
+    {
+        LockGuard lk(timer_op_mu_);
+        if ((op->sync_word.load(std::memory_order_acquire) & OpState::kPhaseMask) ==
+            OpState::kPhaseQueued) {
+            op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
+            op->result_code = SLC_ERR_CANCELLED;
+            timer_op_tree_.erase(op);
+            if (timer_op_tree_.empty()) {
+                timer_heap_.disarm_target(this, TimerTargetKind::UserTimerOp, &timer_op_heap_idx_);
+            } else {
+                timer_heap_.upsert_target_ns_nonblocking(
+                    this, TimerTargetKind::UserTimerOp,
+                    timer_op_tree_.min()->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+            }
+            cancelled = true;
+        }
+    }
+
+    op->sync_word.fetch_sub(OpState::kCancelStep, std::memory_order_acq_rel);
+
+    if (cancelled) {
+        if (!dispatch_op_batch(op, op)) {
+            return false;
+        }
+    }
+    return cancelled;
+}
+
+void EngineCore::on_timer_op_deadline(OpState*& batch_head, OpState*& batch_tail) noexcept {
+    LockGuard lk(timer_op_mu_);
+    const uint64_t now_ns = timer_now_ns();
+    while (!timer_op_tree_.empty() &&
+           timer_op_tree_.min()->payload.timer.deadline_ns <= now_ns) {
+        OpState* op = timer_op_tree_.min();
+        timer_op_tree_.erase(op);
+        op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
+        op->result_code = SLC_OK;
+        append_batch_node(batch_head, batch_tail, op);
+    }
+    if (!timer_op_tree_.empty()) {
+        timer_heap_.upsert_target_ns_nonblocking(
+            this, TimerTargetKind::UserTimerOp,
+            timer_op_tree_.min()->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+    }
+}
+
+void EngineCore::on_timer_op_retired() noexcept {
+    LockGuard lk(mu_);
+    assert(pending_timer_ops_ > 0u);
+    if (pending_timer_ops_ > 0u) {
+        --pending_timer_ops_;
+    }
+    if (active_tasks_ == 0u && tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
+        quiesce_cv_.notify_all();
+    }
+}
+
 bool EngineCore::broadcast_closing_to_children() noexcept {
     /* Phase 1: Prevent timer re-arming and drop all pending entries before notifying children */
     timer_heap_.begin_closing();
@@ -385,6 +682,8 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
     }
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
+    TimerCore* claimed_timers_head = nullptr;
+    TimerCore* claimed_timers_tail = nullptr;
     OrderedCommitterCore* claimed_head = nullptr;
     OrderedCommitterCore* claimed_tail = nullptr;
     {
@@ -407,6 +706,10 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
         for (size_t i = 0u; i < lanes_.count; ++i) {
             lanes_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
+        for (size_t i = 0u; i < timers_.count; ++i) {
+            timers_.items[i]->on_engine_closing(claimed_timers_head, claimed_timers_tail);
+        }
+        cancel_all_timer_ops_on_closing(batch_head, batch_tail);
         for (size_t i = 0u; i < groups_.count; ++i) {
             groups_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
@@ -428,7 +731,7 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
     CqNode* cq_batch_tail = nullptr;
     {
         /* Universal Non-Blocking Callback Law: mark broadcast_closing_to_children() dispatch
-         * so no Step 1/Step 2 callback can block on another Engine/Committer/Group/Gate/Lane. */
+         * so no Step 1/Step 2 callback can block on another Engine/Committer/Group/Gate/Lane/Timer. */
         TlsCallbackScope cb_scope;
 
         /* Step 1: Dispatch all cancelled ops so Group undelivered_group_ops_ reaches 0 */
@@ -436,6 +739,17 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
             if (!dispatch_op_batch(batch_head, batch_tail) || is_fork_poisoned()) {
                 return false;
             }
+        }
+
+        /* Step 1b: Dispatch claimed UserTimer closing notifications outside registry_mu_ */
+        TimerCore* cur_t = claimed_timers_head;
+        while (cur_t != nullptr) {
+            TimerCore* next_t = cur_t->closing_next_;
+            cur_t->closing_next_ = nullptr;
+            if (!cur_t->finish_claimed_closing_dispatch(cq_batch_head, cq_batch_tail)) {
+                return false;
+            }
+            cur_t = next_t;
         }
 
         /* Step 2: Destroy claimed Committer artifacts outside registry_mu_ and collect CQ notifications */
@@ -528,7 +842,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
         LockGuard lk(mu_);
         closing_ = true;
 
-        if (active_tasks_ > 0 || tracked_ops_ > 0) {
+        if (active_tasks_ > 0 || tracked_ops_ > 0 || pending_timer_ops_ > 0) {
             if (quiesce_timeout_ms == 0) {
                 return SLC_ERR_BUSY;
             }
@@ -536,7 +850,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
             const uint64_t deadline = (quiesce_timeout_ms > UINT64_MAX - now0)
                 ? UINT64_MAX
                 : (now0 + quiesce_timeout_ms);
-            while (active_tasks_ > 0 || tracked_ops_ > 0) {
+            while (active_tasks_ > 0 || tracked_ops_ > 0 || pending_timer_ops_ > 0) {
                 const uint64_t now = monotonic_now_ms();
                 if (now >= deadline) {
                     return SLC_ERR_BUSY;
@@ -570,6 +884,13 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
     }
 
     const bool timer_joined = timer_heap_.shutdown();
+    {
+        LockGuard lk(timer_op_mu_);
+        if (timer_op_slot_reserved_) {
+            timer_heap_.release_slot();
+            timer_op_slot_reserved_ = false;
+        }
+    }
 
     bool all_joined = true;
     for (uint32_t i = 0; i < num_threads_; ++i) {
@@ -630,7 +951,7 @@ slc_err_t EngineCore::track_op_end() noexcept {
     }
     --tracked_ops_;
     stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
-    if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+    if (active_tasks_ == 0 && tracked_ops_ == 0 && pending_timer_ops_ == 0 && closing_) {
         quiesce_cv_.notify_all();
     }
     return SLC_OK;
@@ -640,6 +961,9 @@ bool EngineCore::enqueue_task_locked(TaskNode* node,
                                      slc_priority_t prio,
                                      slc_lane_class_t lane_cls) noexcept {
     node->enqueue_seq = ++enqueue_seq_;
+    if (SLUICE_UNLIKELY(track_latency_)) {
+        node->enqueue_ts_ns = monotonic_now_ns();
+    }
     if (trace_enabled(SLC_TRACE_MASK_ENGINE)) {
         const uint64_t tid = trace_next_ticket_id();
         node->trace_ticket_id = tid;
@@ -1055,6 +1379,7 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         ByteGateCore*     release_gate = nullptr;
         slc_lease_token_t release_lease = 0u;
         uint64_t          trace_ticket_id = 0u;
+        uint64_t          enqueue_ts_ns = 0u;
         slc_priority_t    prio = SLC_PRIO_P1_COMPUTE;
         slc_lane_class_t  lane_cls = SLC_LANE_FAST;
         bool              pass_raw_slot_ws = true;
@@ -1122,6 +1447,9 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                     exec.release_gate     = popped->release_gate;
                     exec.release_lease    = popped->release_lease;
                     exec.trace_ticket_id  = popped->trace_ticket_id;
+                    if (SLUICE_UNLIKELY(track_latency_)) {
+                        exec.enqueue_ts_ns = popped->enqueue_ts_ns;
+                    }
                     exec.prio             = popped->prio;
                     exec.lane_cls         = popped->lane_cls;
                     exec.pass_raw_slot_ws = popped->pass_raw_slot_ws;
@@ -1208,11 +1536,19 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 break;
             }
             void* ws_arg = pass_raw ? slots_[slot_id].workspace : nullptr;
+            uint64_t exec_t_start = 0u;
+            if (SLUICE_UNLIKELY(track_latency_)) {
+                exec_t_start = monotonic_now_ns();
+                queue_wait_shards_[slot_id].hist.record_ns_diff_locked(exec.enqueue_ts_ns, exec_t_start);
+            }
             exec.fn(slot_id, ws_arg, exec.task_ctx);
             if (is_fork_poisoned()) {
                 /* Child process after fork() inside worker callback: exit loop immediately without
                  * touching inherited mutexes, queues, or shared Engine/Group state. */
                 break;
+            }
+            if (SLUICE_UNLIKELY(track_latency_)) {
+                exec_shards_[slot_id].hist.record_ns_diff_locked(exec_t_start, monotonic_now_ns());
             }
             if (trace_enabled(SLC_TRACE_MASK_ENGINE) && exec.trace_ticket_id != 0u) {
                 slc_trace_event_t ev{};
@@ -1336,6 +1672,30 @@ slc_err_t EngineCore::get_stats(slc_engine_stats_t& out) const noexcept {
     out.queued_p2_fast = stat_queued_p2_fast_.load(std::memory_order_relaxed);
     out.queued_p2_slow = stat_queued_p2_slow_.load(std::memory_order_relaxed);
     out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::get_latency(slc_latency_hist_t* out_qw,
+                                  slc_latency_hist_t* out_ex) const noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if (out_qw != nullptr) {
+        *out_qw = slc_latency_hist_t{};
+    }
+    if (out_ex != nullptr) {
+        *out_ex = slc_latency_hist_t{};
+    }
+    if (track_latency_) {
+        for (uint32_t i = 0u; i < num_threads_; ++i) {
+            if (out_qw != nullptr) {
+                queue_wait_shards_[i].hist.accumulate_into(*out_qw);
+            }
+            if (out_ex != nullptr) {
+                exec_shards_[i].hist.accumulate_into(*out_ex);
+            }
+        }
+    }
     return SLC_OK;
 }
 

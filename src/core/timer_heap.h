@@ -16,9 +16,11 @@ class GroupCore;
 static constexpr size_t kInvalidTimerHeapIndex = SIZE_MAX;
 
 enum class TimerTargetKind : uint8_t {
-    Group = 0,
-    Gate  = 1,
-    Lane  = 2,
+    Group       = 0,
+    Gate        = 1,
+    Lane        = 2,
+    UserTimer   = 3,
+    UserTimerOp = 4,
 };
 
 /*
@@ -47,6 +49,9 @@ public:
     void release_slot() noexcept;
     void upsert_target_nonblocking(void* target, TimerTargetKind kind,
                                    uint64_t deadline_abs_ms, size_t* back_idx) noexcept;
+    void upsert_target_ns_nonblocking(void* target, TimerTargetKind kind,
+                                      uint64_t deadline_abs_ns, uint64_t timer_id,
+                                      size_t* back_idx) noexcept;
     void disarm_target(void* target, TimerTargetKind kind, size_t* back_idx) noexcept;
     void cancel_target_sync(void* target, TimerTargetKind kind, size_t* back_idx) noexcept;
 
@@ -57,7 +62,7 @@ public:
 
 private:
     struct Entry {
-        uint64_t        deadline_ms = 0;
+        uint64_t        deadline_ns = 0;
         uint64_t        timer_id = 0;
         void*           target = nullptr;
         size_t*         back_idx = nullptr;

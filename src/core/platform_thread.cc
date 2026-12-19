@@ -170,6 +170,43 @@ bool CondVar::wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
     return raw_monotonic_now_ms() < abs_monotonic_ms;
 }
 
+bool CondVar::wait_until_ns_impl(Mutex& m, uint64_t abs_monotonic_ns,
+                                 uint64_t max_rel_ns, uint32_t* out_chunks) noexcept {
+    const uint64_t effective_max_rel_ns = (max_rel_ns == 0u) ? UINT64_C(1000000) : max_rel_ns;
+    const uint64_t raw_now = raw_monotonic_now_ns();
+    if (abs_monotonic_ns <= raw_now) {
+        if (out_chunks != nullptr) {
+            *out_chunks = 0u;
+        }
+        return false;
+    }
+    const uint64_t diff_ns = abs_monotonic_ns - raw_now;
+    const uint64_t chunk_ns = (diff_ns < effective_max_rel_ns) ? diff_ns : effective_max_rel_ns;
+    constexpr uint64_t kNsPerMs = UINT64_C(1000000);
+    uint64_t chunk_ms = (chunk_ns > UINT64_MAX - (kNsPerMs - 1u))
+        ? (UINT64_MAX / kNsPerMs)
+        : ((chunk_ns + (kNsPerMs - 1u)) / kNsPerMs);
+    if (chunk_ms == 0u) {
+        chunk_ms = 1u;
+    }
+    constexpr uint64_t kMaxWin32ChunkMs = UINT64_C(0x7FFFFFFF);
+    if (chunk_ms > kMaxWin32ChunkMs) {
+        chunk_ms = kMaxWin32ChunkMs;
+    }
+    if (out_chunks != nullptr) {
+        *out_chunks = 1u;
+    }
+    const BOOL ok = ::SleepConditionVariableSRW(
+        reinterpret_cast<CONDITION_VARIABLE*>(&cv_),
+        reinterpret_cast<SRWLOCK*>(m.native_handle()),
+        static_cast<DWORD>(chunk_ms),
+        0);
+    if (ok != 0 || ::GetLastError() != ERROR_TIMEOUT) {
+        return true;
+    }
+    return raw_monotonic_now_ns() < abs_monotonic_ns;
+}
+
 uint64_t raw_monotonic_now_ms() noexcept {
     const uint64_t freq = query_qpc_frequency();
     LARGE_INTEGER counter{};
@@ -387,6 +424,48 @@ bool CondVar::wait_until_ms_impl(Mutex& m, uint64_t abs_monotonic_ms,
     return raw_monotonic_now_ms() < abs_monotonic_ms;
 }
 
+bool CondVar::wait_until_ns_impl(Mutex& m, uint64_t abs_monotonic_ns,
+                                 uint64_t max_rel_ns, uint32_t* out_chunks) noexcept {
+    const uint64_t effective_max_rel = (max_rel_ns == 0u) ? UINT64_C(1) : max_rel_ns;
+    const uint64_t raw_now = raw_monotonic_now_ns();
+    if (abs_monotonic_ns <= raw_now) {
+        if (out_chunks != nullptr) {
+            *out_chunks = 0u;
+        }
+        return false;
+    }
+    const uint64_t diff = abs_monotonic_ns - raw_now;
+    const uint64_t chunk = (diff < effective_max_rel) ? diff : effective_max_rel;
+    if (out_chunks != nullptr) {
+        *out_chunks = 1u;
+    }
+    constexpr uint64_t kNsPerSec = UINT64_C(1000000000);
+#if defined(__APPLE__)
+    struct timespec rel{};
+    rel.tv_sec = static_cast<time_t>(chunk / kNsPerSec);
+    rel.tv_nsec = static_cast<long>(chunk % kNsPerSec);
+    const int rc = ::pthread_cond_timedwait_relative_np(&cv_, m.native_handle(), &rel);
+#else
+    constexpr uint64_t kMaxAbsSec = 4000000000ULL;
+    const uint64_t chunk_abs =
+        (raw_now <= UINT64_MAX - chunk) ? (raw_now + chunk) : UINT64_MAX;
+    const uint64_t raw_sec = chunk_abs / kNsPerSec;
+    struct timespec ts{};
+    if (raw_sec > kMaxAbsSec) {
+        ts.tv_sec = static_cast<time_t>(kMaxAbsSec);
+        ts.tv_nsec = 0;
+    } else {
+        ts.tv_sec = static_cast<time_t>(raw_sec);
+        ts.tv_nsec = static_cast<long>(chunk_abs % kNsPerSec);
+    }
+    const int rc = ::pthread_cond_timedwait(&cv_, m.native_handle(), &ts);
+#endif
+    if (rc != ETIMEDOUT) {
+        return true;
+    }
+    return raw_monotonic_now_ns() < abs_monotonic_ns;
+}
+
 uint64_t raw_monotonic_now_ms() noexcept {
     struct timespec ts{};
 #if defined(__APPLE__)
@@ -521,6 +600,11 @@ bool CondVar::wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept {
     return wait_until_ms_impl(m, abs_monotonic_ms, kMaxRelMs, nullptr);
 }
 
+bool CondVar::wait_until_ns(Mutex& m, uint64_t abs_monotonic_ns) noexcept {
+    constexpr uint64_t kMaxRelNs = UINT64_C(86400000000000); /* 24h chunk cap */
+    return wait_until_ns_impl(m, abs_monotonic_ns, kMaxRelNs, nullptr);
+}
+
 uint64_t monotonic_now_ms() noexcept {
     const uint64_t real_now = raw_monotonic_now_ms();
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -541,9 +625,26 @@ uint64_t monotonic_now_ns() noexcept {
     return real_now;
 }
 
+uint64_t timer_now_ns() noexcept {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (auto fn_ns = SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ns); fn_ns != nullptr) {
+        return fn_ns(raw_monotonic_now_ns());
+    }
+    if (auto fn_ms = SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ms); fn_ms != nullptr) {
+        return ms_to_ns_sat(fn_ms(raw_monotonic_now_ms()));
+    }
+#endif
+    return raw_monotonic_now_ns();
+}
+
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 bool is_monotonic_clock_hooked() noexcept {
     return SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ms) != nullptr;
+}
+
+bool is_monotonic_clock_ns_hooked() noexcept {
+    return SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ns) != nullptr ||
+           SLUICE_GET_TEST_HOOK(sluice_test_monotonic_now_ms) != nullptr;
 }
 #endif
 

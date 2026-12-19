@@ -17,9 +17,10 @@ namespace core {
 class GroupCore;
 
 enum class OpOwnerKind : uint8_t {
-    None = 0,
-    ByteGate = 1,
+    None         = 0,
+    ByteGate     = 1,
     ResourceLane = 2,
+    UserTimer    = 3,
 };
 
 /*
@@ -87,11 +88,17 @@ struct OpState {
         OpState*           lane_rb_right;  /* +72 (8B) */
     };
 
-    /* Standard-layout union of mutually exclusive ByteGate / ResourceLane fields.
-     * LaneFields is listed first (80B >= 48B) so value-initialization zeroes the full union. */
+    struct TimerFields {
+        slc_timer_fire_fn_t cb;          /* +0  (8B/4B): NULL in CQ mode */
+        uint64_t            deadline_ns; /* +8  (8B): absolute monotonic deadline (ns) */
+    };
+
+    /* Standard-layout union of mutually exclusive ByteGate / ResourceLane / UserTimer fields.
+     * LaneFields is listed first (80B >= 48B >= 16B) so value-initialization zeroes the full union. */
     union KindPayload {
-        LaneFields lane;
-        GateFields gate;
+        LaneFields  lane;
+        GateFields  gate;
+        TimerFields timer;
     };
 
     /* Placed at offset 0 for strict C++17 standard-layout pointer-interconvertibility with CqLink* */
@@ -147,6 +154,8 @@ static_assert(sizeof(OpState::GateFields) == 48u || sizeof(void*) != 8u,
               "GateFields must be 48 bytes on 64-bit platforms");
 static_assert(sizeof(OpState::GateFields) <= sizeof(OpState::LaneFields),
               "GateFields must not exceed LaneFields (zero OpState bloat)");
+static_assert(sizeof(OpState::TimerFields) <= sizeof(OpState::LaneFields),
+              "TimerFields must not exceed LaneFields (zero OpState bloat)");
 static_assert(sizeof(OpState::LaneFields::LeafRcOrSnapReason) == 4u,
               "LeafRcOrSnapReason must be 4 bytes");
 static_assert(sizeof(OpState::LaneFields::ModeData) == 24u || sizeof(void*) != 8u,
@@ -280,6 +289,37 @@ struct DeadlineRbTraits {
     static bool less(const OpState* a, const OpState* b) noexcept {
         if (a->deadline_abs_ms != b->deadline_abs_ms) {
             return a->deadline_abs_ms < b->deadline_abs_ms;
+        }
+        return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
+    }
+};
+
+/*
+ * Link-Traits for EngineCore UserTimer deadline RB-Tree ordered strictly by
+ * (payload.timer.deadline_ns, op_ptr). Reuses dl_rb_{parent,left,right} and kFlagDlRbRed.
+ */
+struct UserTimerDeadlineRbTraits {
+    static OpState*& parent(OpState* n) noexcept { return n->dl_rb_parent; }
+    static OpState*  parent(const OpState* n) noexcept { return n->dl_rb_parent; }
+    static OpState*& left(OpState* n) noexcept { return n->dl_rb_left; }
+    static OpState*  left(const OpState* n) noexcept { return n->dl_rb_left; }
+    static OpState*& right(OpState* n) noexcept { return n->dl_rb_right; }
+    static OpState*  right(const OpState* n) noexcept { return n->dl_rb_right; }
+
+    static bool is_red(const OpState* n) noexcept {
+        return n != nullptr && (n->op_flags & OpState::kFlagDlRbRed) != 0u;
+    }
+    static void set_red(OpState* n, bool red) noexcept {
+        if (red) {
+            n->op_flags |= OpState::kFlagDlRbRed;
+        } else {
+            n->op_flags &= static_cast<uint8_t>(~OpState::kFlagDlRbRed);
+        }
+    }
+
+    static bool less(const OpState* a, const OpState* b) noexcept {
+        if (a->payload.timer.deadline_ns != b->payload.timer.deadline_ns) {
+            return a->payload.timer.deadline_ns < b->payload.timer.deadline_ns;
         }
         return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
     }
@@ -607,8 +647,9 @@ struct IntrusiveRbTree {
     size_t count() const noexcept { return count_; }
 };
 
-using IntrusiveOpRbTree = IntrusiveRbTree<LanePrioRbTraits>;
-using DeadlineRbTree    = IntrusiveRbTree<DeadlineRbTraits>;
+using IntrusiveOpRbTree     = IntrusiveRbTree<LanePrioRbTraits>;
+using DeadlineRbTree        = IntrusiveRbTree<DeadlineRbTraits>;
+using UserTimerDeadlineTree = IntrusiveRbTree<UserTimerDeadlineRbTraits>;
 
 /*
  * Dual-view intrusive priority queue for ResourceLane (FIFO arrival view + RB-Tree priority view).

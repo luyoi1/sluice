@@ -2,6 +2,8 @@
 #define SLUICE_CORE_PRIORITY_POOL_H
 
 #include "core/cacheline.h"
+#include "core/latency_hist.h"
+#include "core/op_state.h"
 #include "core/platform_thread.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
@@ -27,6 +29,7 @@ class ByteGateCore;
 class GroupCore;
 class OrderedCommitterCore;
 class ResourceLaneCore;
+class TimerCore;
 
 struct TaskNode {
     static constexpr uint32_t kStatePooled = 0x534C5450u; /* "SLTP" */
@@ -48,8 +51,9 @@ struct TaskNode {
     uint32_t              reserved_pad = 0;
     ByteGateCore*         release_gate = nullptr;
     slc_lease_token_t     release_lease = 0;
-    /* SLUICE_1.6 trace ticket ID (88B / 120B) */
+    /* SLUICE_1.6 trace ticket ID (88B) + SLUICE_1.7 enqueue timestamp (96B / 120B) */
     uint64_t              trace_ticket_id = 0u;
+    uint64_t              enqueue_ts_ns = 0u;
 };
 
 static constexpr uint64_t kTaskNodeInitMagic = UINT64_C(0x534C544E494E4954); /* "SLTNINIT" */
@@ -58,8 +62,8 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(std::atomic<u
               "TaskNode::state must be a 4-byte lock-free atomic");
 static_assert(sizeof(TaskNode) <= sizeof(slc_task_node_t::opaque_storage),
               "TaskNode must fit inside 120-byte slc_task_node_t::opaque_storage");
-static_assert(sizeof(TaskNode) == 88u || sizeof(void*) != 8u,
-              "LP64/LLP64 TaskNode must remain 88 bytes with zero bloat");
+static_assert(sizeof(TaskNode) == 96u || sizeof(void*) != 8u,
+              "LP64/LLP64 TaskNode must remain 96 bytes (fits inside 120B opaque_storage)");
 static_assert(alignof(TaskNode) <= alignof(slc_task_node_t),
               "TaskNode alignment must not exceed slc_task_node_t");
 static_assert((offsetof(slc_task_node_t, opaque_storage) % alignof(TaskNode)) == 0u,
@@ -211,6 +215,7 @@ public:
     static constexpr uint32_t kEngineObjId = 1u;
 
     slc_err_t get_stats(slc_engine_stats_t& out) const noexcept;
+    slc_err_t get_latency(slc_latency_hist_t* out_qw, slc_latency_hist_t* out_ex) const noexcept;
     slc_err_t set_trace_mask(uint32_t mask) noexcept;
     slc_err_t get_trace_mask(uint32_t* out_mask) const noexcept;
     slc_err_t drain_trace(slc_trace_event_t* out_events,
@@ -318,6 +323,20 @@ public:
     void unregister_lane(ResourceLaneCore* l) noexcept;
     slc_err_t register_committer(OrderedCommitterCore* c) noexcept;
     void unregister_committer(OrderedCommitterCore* c) noexcept;
+    slc_err_t register_timer(TimerCore* t) noexcept;
+    void unregister_timer(TimerCore* t) noexcept;
+
+    /* SLUICE_1.7 zero-alloc inline timer op (reuses single TimerHeap slot + DeadlineRbTree) */
+    slc_err_t timer_arm_op(uint64_t delay_ms_or_abs_ns,
+                           uint32_t arm_mode,
+                           const slc_op_attrs_t* attrs_or_null,
+                           slc_op_storage_t* storage,
+                           slc_timer_fire_fn_t cb_or_null,
+                           void* cb_or_cq_ctx,
+                           slc_op_t* out_op) noexcept;
+    bool cancel_timer_op_from_api(OpState* op) noexcept;
+    void on_timer_op_deadline(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_timer_op_retired() noexcept;
 
 private:
     struct StartupLatch;
@@ -338,16 +357,20 @@ private:
                                    IntrusiveTaskQueue& q_slow,
                                    uint32_t& fast_burst) noexcept;
     [[nodiscard]] bool broadcast_closing_to_children() noexcept;
+    void cancel_all_timer_ops_on_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
 
-    /* Zone 0: Read-only + write-once closing flag (shared S-state across all cores) */
-    uint64_t          create_fork_gen_ = 0;
-    WorkerSlot*       slots_ = nullptr;
-    uint32_t          num_threads_ = 0;
-    uint32_t          fast_slow_weight_ratio_ = 3;
-    uint32_t          aging_threshold_seq_ = 64;
+    /* Zone 0: Read-only + write-once closing flag (64B, shared S-state across all cores) */
+    uint64_t              create_fork_gen_ = 0;
+    WorkerSlot*           slots_ = nullptr;
+    uint32_t              num_threads_ = 0;
+    uint32_t              fast_slow_weight_ratio_ = 3;
+    uint32_t              aging_threshold_seq_ = 64;
     std::atomic<bool>     atomic_closing_{false};
+    bool                  track_latency_ = false;
     std::atomic<uint32_t> trace_mask_{0u};
     TraceRing*            trace_ring_ = nullptr;
+    ExecHistShard*        queue_wait_shards_ = nullptr;
+    ExecHistShard*        exec_shards_ = nullptr;
 
     /* Zone 1: Hot pool mutex and primary P1-FAST scheduling state */
     alignas(kCacheLineBytes) mutable Mutex mu_;
@@ -369,6 +392,7 @@ private:
     uint32_t           p1_fast_burst_ = 0;
     uint32_t           p2_fast_burst_ = 0;
     uint32_t           p1_dispatch_streak_ = 0;
+    uint64_t           pending_timer_ops_ = 0u;
 
     /* Zone 2: Condition variables and off-lock wakeup destruction fence */
     static constexpr uint32_t kNotifierWait = uint32_t{1} << 31;
@@ -405,6 +429,12 @@ private:
     RawPtrList<ByteGateCore>         gates_;
     RawPtrList<ResourceLaneCore>     lanes_;
     RawPtrList<OrderedCommitterCore> committers_;
+    RawPtrList<TimerCore>            timers_;
+    Mutex                            timer_op_mu_;
+    bool                             timer_op_closing_ = false;
+    bool                             timer_op_slot_reserved_ = false;
+    size_t                           timer_op_heap_idx_ = kInvalidTimerHeapIndex;
+    UserTimerDeadlineTree            timer_op_tree_;
     PlatformThread*                  threads_ = nullptr;
     WorkerStartArg*                  start_args_ = nullptr;
     int32_t*                         pin_cpus_ = nullptr;

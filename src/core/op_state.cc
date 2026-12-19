@@ -70,16 +70,19 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
 
             const bool has_cq = (c->op_flags & OpState::kFlagHasCq) != 0u;
             const bool is_lane = (c->owner_kind == OpOwnerKind::ResourceLane);
+            const bool is_timer = (c->owner_kind == OpOwnerKind::UserTimer);
             const bool is_lane_token = (c->op_flags & OpState::kFlagLanePermitToken) != 0u;
             const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
 
-            if (has_cq && (is_lane_token || !(is_lane && op_ec == SLC_OK))) {
+            if (has_cq && (is_timer || is_lane_token || !(is_lane && op_ec == SLC_OK))) {
                 GroupCore* const g = unlink_group_op(c);
                 void* const owner = c->owner;
                 CompletionQueueCore* const cq = c->cq;
 
                 retire_op_to_done(c);
-                if (is_lane_token) {
+                if (is_timer) {
+                    c->cq_link.kind = SLC_CQ_EVENT_TIMER;
+                } else if (is_lane_token) {
                     c->cq_link.kind = SLC_CQ_EVENT_LANE_PERMIT;
                 } else {
                     c->cq_link.kind = is_lane ? SLC_CQ_EVENT_LANE : SLC_CQ_EVENT_GATE;
@@ -92,6 +95,8 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                     static_cast<ResourceLaneCore*>(owner)->on_op_retired();
                 } else if (c->owner_kind == OpOwnerKind::ByteGate) {
                     static_cast<ByteGateCore*>(owner)->on_op_retired();
+                } else if (is_timer) {
+                    static_cast<EngineCore*>(owner)->on_timer_op_retired();
                 }
                 /* NEVER access `owner` after on_op_retired()! */
 
@@ -142,6 +147,8 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 static_cast<ByteGateCore*>(owner)->on_op_retired();
             } else if (kind == OpOwnerKind::ResourceLane) {
                 static_cast<ResourceLaneCore*>(owner)->on_op_retired();
+            } else if (kind == OpOwnerKind::UserTimer) {
+                static_cast<EngineCore*>(owner)->on_timer_op_retired();
             }
             /* NEVER access `owner` after on_op_retired()! */
 
@@ -330,6 +337,16 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 void* const done_ctx = c->cb_ctx;
                 /* L0 storage contract: NEVER access `c` after invoking callback! */
                 done_cb(done_ctx, op_ec, leaf_rc);
+                if (fork_guard_generation() != saved_fork_gen) {
+                    return false;
+                }
+            } else if (c->owner_kind == OpOwnerKind::UserTimer) {
+                const slc_timer_fire_fn_t cb = c->payload.timer.cb;
+                void* const ctx = c->cb_ctx;
+                const slc_err_t ec = static_cast<slc_err_t>(c->result_code);
+                const uint64_t tag = c->cq_user_tag;
+                /* L0 storage contract: NEVER access `c` after invoking callback! */
+                cb(ctx, ec, tag);
                 if (fork_guard_generation() != saved_fork_gen) {
                     return false;
                 }

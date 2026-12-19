@@ -99,6 +99,7 @@ public:
 
     slc_err_t post(slc_cq_node_t* raw, void* user_ctx, uint64_t user_tag, slc_err_t op_ec) noexcept;
     size_t    drain(slc_cq_event_t* out_events, size_t max_events, uint32_t* out_flags) noexcept;
+    slc_err_t get_stats(slc_cq_stats_t& out) const noexcept;
     slc_err_t close() noexcept;
     slc_err_t destroy() noexcept;
 
@@ -116,17 +117,21 @@ private:
     const slc_cq_wake_fn_t wake_fn_;
     void* const            wake_ctx_;
 
-    /* Z1: Producer hot-write line */
+    /* Z1: Producer hot-write line (32B <= 64B) */
     alignas(kCacheLineBytes) std::atomic<CqLink*> head_{&stub_};
     std::atomic<uint64_t>                         ww_{0};
+    std::atomic<uint64_t>                         stat_posted_events_{0};
+    std::atomic<uint64_t>                         stat_wake_count_{0};
 
     /* Z2: Producer/consumer shared line (F-02: stub_.next is written by producer on empty-queue push) */
     alignas(kCacheLineBytes) std::atomic<uint64_t> bs_{0};
     std::atomic<bool>                              wp_{false};
     CqLink                                         stub_{};
 
-    /* Z3: Consumer-exclusive line */
+    /* Z3: Consumer-exclusive line (25B <= 64B) */
     alignas(kCacheLineBytes) CqLink* tail_{&stub_};
+    std::atomic<uint64_t>            stat_popped_events_{0};
+    std::atomic<uint64_t>            stat_transient_empty_count_{0};
 #if !defined(NDEBUG)
     std::atomic<bool> draining_guard_{false};
 #endif

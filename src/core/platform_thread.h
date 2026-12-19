@@ -104,6 +104,15 @@ public:
     bool wait_until_ms(Mutex& m, uint64_t abs_monotonic_ms) noexcept;
 
     /*
+     * Nanosecond-resolution variant of wait_until_ms() (native timespec ns on POSIX/Darwin;
+     * ceiling milliseconds on Win32).
+     */
+    bool wait_until_ns(Mutex& m, uint64_t abs_monotonic_ns) noexcept;
+
+    bool wait_until_ns_impl(Mutex& m, uint64_t abs_monotonic_ns,
+                            uint64_t max_rel_ns, uint32_t* out_chunks = nullptr) noexcept;
+
+    /*
      * Internal single-chunk wait helper (max_rel_ms caps this call's wait duration;
      * out_chunks is set to 0 if already expired or 1 if a timed wait was issued).
      * Intermediate chunk ETIMEDOUT returns true so the caller re-checks its predicate.
@@ -128,9 +137,34 @@ uint64_t raw_monotonic_now_ms() noexcept;
 uint64_t monotonic_now_ms() noexcept;
 uint64_t raw_monotonic_now_ns() noexcept;
 uint64_t monotonic_now_ns() noexcept;
+uint64_t timer_now_ns() noexcept;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 bool is_monotonic_clock_hooked() noexcept;
+bool is_monotonic_clock_ns_hooked() noexcept;
 #endif
+
+inline uint64_t ms_to_ns_sat(uint64_t ms) noexcept {
+    constexpr uint64_t kNsPerMs = UINT64_C(1000000);
+    return (ms > UINT64_MAX / kNsPerMs) ? UINT64_MAX : (ms * kNsPerMs);
+}
+
+inline uint64_t to_raw_wait_deadline_ns(uint64_t now_ns, uint64_t deadline_ns) noexcept {
+    if (deadline_ns <= now_ns) {
+        return raw_monotonic_now_ns();
+    }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (is_monotonic_clock_ns_hooked()) {
+        uint64_t wait_ns = deadline_ns - now_ns;
+        constexpr uint64_t kMaxHookWaitNs = UINT64_C(2000000); /* 2ms */
+        if (wait_ns > kMaxHookWaitNs) {
+            wait_ns = kMaxHookWaitNs;
+        }
+        const uint64_t raw_now = raw_monotonic_now_ns();
+        return (wait_ns > UINT64_MAX - raw_now) ? UINT64_MAX : (raw_now + wait_ns);
+    }
+#endif
+    return deadline_ns;
+}
 
 /* Convert a logical monotonic_now_ms()-based deadline into a raw_monotonic_now_ms() deadline
  * suitable for CondVar::wait_until_ms(). Under Hooks virtual clock, caps each wait chunk to 2ms

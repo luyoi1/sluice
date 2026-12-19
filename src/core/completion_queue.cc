@@ -140,12 +140,16 @@ bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
         fn();
     }
 #endif
+    /* Increment posted count BEFORE publishing prev->next so observer loading
+     * popped(acquire) -> posted(relaxed) always sees posted >= popped (incl. ARM64). */
+    stat_posted_events_.fetch_add(1u, std::memory_order_relaxed);
     prev->next.store(n, (wake_fn_ != nullptr)
                             ? std::memory_order_seq_cst
                             : std::memory_order_release); /* P2 */
 
     if (wake_fn_ != nullptr) {
         if (!wp_.exchange(true, std::memory_order_seq_cst)) { /* P3 */
+            stat_wake_count_.fetch_add(1u, std::memory_order_relaxed);
             {
                 TlsCallbackScope cb_scope(SLC_THREAD_CTX_IN_WAKE_FN);
                 wake_fn_(wake_ctx_);
@@ -181,8 +185,12 @@ void CompletionQueueCore::fill_event_and_detach(CqLink* pop, slc_cq_event_t& out
     out_ev = {};
     const uint32_t kind = pop->kind;
     out_ev.kind = kind;
+    /* OpState-backed SLC_CQ_EVENT_TIMER (slc_timer_arm_op) keeps cq_link.state == 0,
+     * while CqNode-backed SLC_CQ_EVENT_TIMER (slc_timer_t) carries state == kArmed. */
+    const bool is_op_timer =
+        (kind == SLC_CQ_EVENT_TIMER && pop->state.load(std::memory_order_relaxed) != kArmed);
     if (kind == SLC_CQ_EVENT_GATE || kind == SLC_CQ_EVENT_LANE ||
-        kind == SLC_CQ_EVENT_LANE_PERMIT) {
+        kind == SLC_CQ_EVENT_LANE_PERMIT || is_op_timer) {
         auto* op = reinterpret_cast<OpState*>(pop);
         out_ev.op_ec = static_cast<slc_err_t>(op->result_code);
         if (kind == SLC_CQ_EVENT_LANE_PERMIT) {
@@ -327,6 +335,9 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
             ++batch_popped;
         }
         if (batch_popped != 0u) {
+            const uint64_t prev_popped = stat_popped_events_.load(std::memory_order_relaxed);
+            stat_popped_events_.store(prev_popped + static_cast<uint64_t>(batch_popped),
+                                      std::memory_order_release);
             bs_.fetch_sub(batch_popped, std::memory_order_acq_rel);
         }
 
@@ -357,6 +368,8 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
         }
         if (tr || head_.load(std::memory_order_acquire) != tail_) {
             fl = SLC_CQ_FLAG_TRANSIENT_EMPTY;
+            const uint64_t prev_tr = stat_transient_empty_count_.load(std::memory_order_relaxed);
+            stat_transient_empty_count_.store(prev_tr + 1u, std::memory_order_relaxed);
         }
         break;
     }
@@ -365,6 +378,25 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
         *out_flags = fl;
     }
     return cnt;
+}
+
+slc_err_t CompletionQueueCore::get_stats(slc_cq_stats_t& out) const noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    const uint64_t bs = bs_.load(std::memory_order_acquire);
+    const uint64_t popped = stat_popped_events_.load(std::memory_order_acquire);
+    const uint64_t posted = stat_posted_events_.load(std::memory_order_relaxed);
+    out.closed = ((bs & kClosed) != 0u) ? 1u : 0u;
+    out.reserved0 = 0u;
+    out.active_bindings = bs & ~kClosed;
+    out.pending_events = (posted >= popped) ? (posted - popped) : 0u;
+    out.posted_events = posted;
+    out.popped_events = popped;
+    out.dropped_events = 0u;
+    out.wake_count = stat_wake_count_.load(std::memory_order_relaxed);
+    out.transient_empty_count = stat_transient_empty_count_.load(std::memory_order_relaxed);
+    return SLC_OK;
 }
 
 slc_err_t CompletionQueueCore::close() noexcept {

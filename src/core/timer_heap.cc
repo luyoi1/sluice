@@ -1,9 +1,12 @@
 #include "core/timer_heap.h"
 
 #include "core/byte_gate.h"
+#include "core/fork_guard.h"
 #include "core/group_core.h"
+#include "core/priority_pool.h"
 #include "core/resource_lane.h"
 #include "core/test_hooks.h"
+#include "core/timer_core.h"
 #include "core/worker_slot.h"
 
 #include <cassert>
@@ -103,7 +106,7 @@ void TimerHeap::clear_all_locked() noexcept {
 void TimerHeap::sift_up_locked(size_t idx) noexcept {
     while (idx > 0u) {
         const size_t parent = (idx - 1u) / 2u;
-        if (heap_[parent].deadline_ms <= heap_[idx].deadline_ms) {
+        if (heap_[parent].deadline_ns <= heap_[idx].deadline_ns) {
             break;
         }
         swap_entries_locked(parent, idx);
@@ -116,10 +119,10 @@ void TimerHeap::sift_down_locked(size_t idx) noexcept {
         size_t smallest = idx;
         const size_t left = idx * 2u + 1u;
         const size_t right = idx * 2u + 2u;
-        if (left < size_ && heap_[left].deadline_ms < heap_[smallest].deadline_ms) {
+        if (left < size_ && heap_[left].deadline_ns < heap_[smallest].deadline_ns) {
             smallest = left;
         }
-        if (right < size_ && heap_[right].deadline_ms < heap_[smallest].deadline_ms) {
+        if (right < size_ && heap_[right].deadline_ns < heap_[smallest].deadline_ns) {
             smallest = right;
         }
         if (smallest == idx) {
@@ -142,7 +145,7 @@ void TimerHeap::remove_at_locked(size_t idx) noexcept {
     --size_;
     if (idx != last) {
         place_entry_locked(idx, heap_[last]);
-        if (idx > 0u && heap_[idx].deadline_ms < heap_[(idx - 1u) / 2u].deadline_ms) {
+        if (idx > 0u && heap_[idx].deadline_ns < heap_[(idx - 1u) / 2u].deadline_ns) {
             sift_up_locked(idx);
         } else {
             sift_down_locked(idx);
@@ -207,7 +210,7 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     }
 
     Entry e;
-    e.deadline_ms = deadline_abs_ms;
+    e.deadline_ns = ms_to_ns_sat(deadline_abs_ms);
     e.timer_id = id;
     e.target = grp;
     e.back_idx = back_idx;
@@ -254,6 +257,22 @@ void TimerHeap::cancel(uint64_t timer_id, size_t* back_idx) noexcept {
 
 void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
                                           uint64_t deadline_abs_ms, size_t* back_idx) noexcept {
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (target != nullptr && back_idx != nullptr) {
+        LockGuard lk(mu_);
+        if (!stop_ && !closing_) {
+            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_upsert); fn != nullptr) {
+                fn(target, deadline_abs_ms);
+            }
+        }
+    }
+#endif
+    upsert_target_ns_nonblocking(target, kind, ms_to_ns_sat(deadline_abs_ms), 0u, back_idx);
+}
+
+void TimerHeap::upsert_target_ns_nonblocking(void* target, TimerTargetKind kind,
+                                             uint64_t deadline_abs_ns, uint64_t timer_id,
+                                             size_t* back_idx) noexcept {
     if (target == nullptr || back_idx == nullptr) {
         return;
     }
@@ -261,25 +280,23 @@ void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
     if (stop_ || closing_) {
         return;
     }
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_upsert); fn != nullptr) {
-        fn(target, deadline_abs_ms);
-    }
-#endif
     const size_t idx = *back_idx;
     if (idx != kInvalidTimerHeapIndex) {
         assert(idx < size_ && heap_[idx].target == target &&
                heap_[idx].kind == kind && heap_[idx].back_idx == back_idx);
         if (idx < size_ && heap_[idx].target == target &&
             heap_[idx].kind == kind && heap_[idx].back_idx == back_idx) {
-            const uint64_t old_dl = heap_[idx].deadline_ms;
-            heap_[idx].deadline_ms = deadline_abs_ms;
-            if (deadline_abs_ms < old_dl) {
+            const uint64_t old_dl = heap_[idx].deadline_ns;
+            heap_[idx].deadline_ns = deadline_abs_ns;
+            if (timer_id != 0u) {
+                heap_[idx].timer_id = timer_id;
+            }
+            if (deadline_abs_ns < old_dl) {
                 sift_up_locked(idx);
                 if (*back_idx == 0u) {
                     wake_cv_.notify_one();
                 }
-            } else if (deadline_abs_ms > old_dl) {
+            } else if (deadline_abs_ns > old_dl) {
                 sift_down_locked(idx);
             }
             return;
@@ -289,12 +306,15 @@ void TimerHeap::upsert_target_nonblocking(void* target, TimerTargetKind kind,
     if (size_ >= cap_) {
         return;
     }
-    uint64_t id = next_id_++;
+    uint64_t id = timer_id;
     if (id == 0u) {
         id = next_id_++;
+        if (id == 0u) {
+            id = next_id_++;
+        }
     }
     Entry e;
-    e.deadline_ms = deadline_abs_ms;
+    e.deadline_ns = deadline_abs_ns;
     e.timer_id = id;
     e.target = target;
     e.back_idx = back_idx;
@@ -409,10 +429,10 @@ void TimerHeap::run_loop() noexcept {
             wake_cv_.wait(mu_);
             continue;
         }
-        const uint64_t next_deadline = heap_[0].deadline_ms;
-        const uint64_t now = monotonic_now_ms();
+        const uint64_t next_deadline = heap_[0].deadline_ns;
+        const uint64_t now = timer_now_ns();
         if (now < next_deadline) {
-            (void)wake_cv_.wait_until_ms(mu_, to_raw_wait_deadline_ms(now, next_deadline));
+            (void)wake_cv_.wait_until_ns(mu_, to_raw_wait_deadline_ns(now, next_deadline));
             continue;
         }
         Entry expired = heap_[0];
@@ -430,23 +450,48 @@ void TimerHeap::run_loop() noexcept {
 
         OpState* batch_head = nullptr;
         OpState* batch_tail = nullptr;
+        TimerFireInfo user_fire{};
         if (expired.kind == TimerTargetKind::Group) {
             static_cast<GroupCore*>(expired.target)->on_soft_timeout(batch_head, batch_tail);
         } else if (expired.kind == TimerTargetKind::Gate) {
             static_cast<ByteGateCore*>(expired.target)->on_deadline_timer(batch_head, batch_tail);
         } else if (expired.kind == TimerTargetKind::Lane) {
             static_cast<ResourceLaneCore*>(expired.target)->on_deadline_timer(batch_head, batch_tail);
+        } else if (expired.kind == TimerTargetKind::UserTimer) {
+            static_cast<TimerCore*>(expired.target)->on_timer_fire(expired.timer_id, user_fire);
+        } else if (expired.kind == TimerTargetKind::UserTimerOp) {
+            static_cast<EngineCore*>(expired.target)->on_timer_op_deadline(batch_head, batch_tail);
         }
 
         /* Target access is complete: release firing_id_/firing_target_ BEFORE running user
-         * callbacks in dispatch_op_batch() so target::destroy() cannot deadlock with a callback.
-         * Any ops in batch_head keep Gate/Lane alive via pending_ops_ and Group alive via
-         * undelivered_group_ops_ until retired/delivered. */
+         * callbacks in dispatch_op_batch() or UserTimer callback/CQ dispatch so target::destroy()
+         * cannot deadlock with a callback and UserTimer callbacks may re-arm cleanly. */
         mu_.lock();
         firing_id_ = 0u;
         firing_target_ = nullptr;
         cancel_cv_.notify_all();
         mu_.unlock();
+
+        if (user_fire.should_dispatch) {
+            if (user_fire.cq != nullptr) {
+                if (!user_fire.cq->enqueue_link(&user_fire.cq_node->link)) {
+                    lk.release();
+                    tls_set_timer_heap(nullptr);
+                    return;
+                }
+            } else if (user_fire.cb != nullptr) {
+                const uint64_t saved_fork_gen = fork_guard_generation();
+                {
+                    TlsCallbackScope cb_scope;
+                    user_fire.cb(user_fire.user_ctx, user_fire.ec, user_fire.user_tag);
+                }
+                if (fork_guard_generation() != saved_fork_gen) {
+                    lk.release();
+                    tls_set_timer_heap(nullptr);
+                    return;
+                }
+            }
+        }
 
         if (batch_head != nullptr) {
             if (!dispatch_op_batch(batch_head, batch_tail)) {

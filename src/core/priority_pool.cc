@@ -85,6 +85,12 @@ EngineCore::~EngineCore() noexcept {
     trace_ring_ = nullptr;
 }
 
+struct EngineCore::StartupLatch {
+    Mutex    mu;
+    CondVar  cv;
+    uint32_t ready = 0;
+};
+
 slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out) noexcept {
     if (out == nullptr) {
         return SLC_ERR_INVALID_ARG;
@@ -211,6 +217,7 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         eng->free_nodes_.push(n);
     }
 
+    StartupLatch startup{};
     uint32_t started = 0;
     slc_err_t start_err = SLC_OK;
     for (uint32_t i = 0; i < n_threads; ++i) {
@@ -223,6 +230,7 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
 #endif
         eng->start_args_[i].engine = eng;
         eng->start_args_[i].slot_id = i;
+        eng->start_args_[i].startup = &startup;
 
         char name_buf[16];
         std::snprintf(name_buf, sizeof(name_buf), "slc-w%u", i);
@@ -260,6 +268,13 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         }
         delete eng;
         return start_err;
+    }
+
+    {
+        LockGuard lk(startup.mu);
+        while (startup.ready < n_threads) {
+            startup.cv.wait(startup.mu);
+        }
     }
 
     *out = eng;
@@ -1002,7 +1017,26 @@ TaskNode* EngineCore::pop_next_locked() noexcept {
 
 void EngineCore::worker_entry(void* raw) noexcept {
     auto* arg = static_cast<WorkerStartArg*>(raw);
-    arg->engine->worker_loop(arg->slot_id);
+    EngineCore* eng = arg->engine;
+    const uint32_t slot_id = arg->slot_id;
+    StartupLatch* startup = arg->startup;
+    arg->startup = nullptr;
+
+    /* Touch g_tls_slot before releasing EngineCore::create() so lazy TLV allocation
+     * (e.g. Darwin dyld) finishes during startup rather than mid-measurement. */
+    TlsSlotState& tls = current_tls_slot();
+    tls.engine = static_cast<void*>(eng);
+    tls.slot_id = slot_id;
+    tls.borrowed = 0u;
+    tls.pass_raw_ws = 0u;
+
+    if (startup != nullptr) {
+        LockGuard lk(startup->mu);
+        ++startup->ready;
+        startup->cv.notify_all();
+    }
+
+    eng->worker_loop(slot_id);
 }
 
 void EngineCore::worker_loop(uint32_t slot_id) noexcept {

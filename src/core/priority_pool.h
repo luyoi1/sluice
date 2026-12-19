@@ -319,9 +319,11 @@ public:
     void unregister_committer(OrderedCommitterCore* c) noexcept;
 
 private:
+    struct StartupLatch;
     struct WorkerStartArg {
-        EngineCore* engine = nullptr;
-        uint32_t    slot_id = 0;
+        EngineCore*   engine = nullptr;
+        uint32_t      slot_id = 0;
+        StartupLatch* startup = nullptr;
     };
 
     static void worker_entry(void* raw) noexcept;

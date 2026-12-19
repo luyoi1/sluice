@@ -53,18 +53,24 @@ bool TimerHeap::ensure_capacity_locked(size_t needed) noexcept {
 }
 
 slc_err_t TimerHeap::ensure_thread_started_locked() noexcept {
-    if (started_) {
-        return SLC_OK;
+    if (!started_) {
+        ThreadConfig cfg;
+        cfg.stack_bytes = 256u * 1024u;
+        cfg.guard_bytes = 65536u;
+        cfg.name = "slc-timer";
+        slc_err_t rc = thread_.start(&TimerHeap::thread_entry, this, cfg);
+        if (rc != SLC_OK) {
+            return rc;
+        }
+        started_ = true;
     }
-    ThreadConfig cfg;
-    cfg.stack_bytes = 256u * 1024u;
-    cfg.guard_bytes = 65536u;
-    cfg.name = "slc-timer";
-    slc_err_t rc = thread_.start(&TimerHeap::thread_entry, this, cfg);
-    if (rc != SLC_OK) {
-        return rc;
+    /* Wait until slc-timer finishes tls_set_timer_heap() and publishes timer_tid_. */
+    while (!has_timer_tid_ && !stop_) {
+        wake_cv_.wait(mu_);
     }
-    started_ = true;
+    if (stop_ || closing_) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
     return SLC_OK;
 }
 
@@ -149,15 +155,16 @@ slc_err_t TimerHeap::reserve_slot() noexcept {
     if (stop_ || closing_) {
         return SLC_ERR_ENGINE_CLOSING;
     }
+    /* Start/wait BEFORE overflow and capacity checks: wake_cv_.wait(mu_) drops mu_. */
+    slc_err_t rc = ensure_thread_started_locked();
+    if (rc != SLC_OK) {
+        return rc;
+    }
     if (reserved_slots_ == SIZE_MAX || group_entries_ > (SIZE_MAX - reserved_slots_ - 1u)) {
         return SLC_ERR_NO_MEM;
     }
     if (!ensure_capacity_locked(group_entries_ + reserved_slots_ + 1u)) {
         return SLC_ERR_NO_MEM;
-    }
-    slc_err_t rc = ensure_thread_started_locked();
-    if (rc != SLC_OK) {
-        return rc;
     }
     ++reserved_slots_;
     return SLC_OK;
@@ -181,16 +188,17 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     if (stop_ || closing_) {
         return SLC_ERR_ENGINE_CLOSING;
     }
+    /* Start/wait BEFORE overflow and capacity checks: wake_cv_.wait(mu_) drops mu_. */
+    slc_err_t rc = ensure_thread_started_locked();
+    if (rc != SLC_OK) {
+        return rc;
+    }
     assert(*back_idx == kInvalidTimerHeapIndex);
     if (group_entries_ == SIZE_MAX || reserved_slots_ > (SIZE_MAX - group_entries_ - 1u)) {
         return SLC_ERR_NO_MEM;
     }
     if (!ensure_capacity_locked(group_entries_ + 1u + reserved_slots_)) {
         return SLC_ERR_NO_MEM;
-    }
-    slc_err_t rc = ensure_thread_started_locked();
-    if (rc != SLC_OK) {
-        return rc;
     }
 
     uint64_t id = next_id_++;
@@ -392,6 +400,7 @@ void TimerHeap::run_loop() noexcept {
     UniqueLock lk(mu_);
     timer_tid_ = platform_current_thread_id();
     has_timer_tid_ = true;
+    wake_cv_.notify_all();
     for (;;) {
         if (stop_) {
             break;

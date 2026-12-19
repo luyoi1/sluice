@@ -2,14 +2,16 @@
 """
 Cross-platform object-file (.o) symbol-version creep gate for include/sluice/asio.hpp.
 
-Verifies 4 positive-control TUs and 7 negative-control TUs across {c++17, c++20} x {-O0, -O2}:
-  - TU-1 (1.0-only): UND slc_* subset of {SLUICE_1.0} (0 SLUICE_1.1..1.6)
-  - TU-2 (1.3 callback-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5/1.6)
-  - TU-3 (1.3 CQ-bridge-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5/1.6)
+Verifies 5 positive-control TUs and 10 negative-control TUs across {c++17, c++20} x {-O0, -O2}:
+  - TU-1 (1.0-only): UND slc_* subset of {SLUICE_1.0} (0 SLUICE_1.1..1.7)
+  - TU-2 (1.3 callback-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5/1.6/1.7)
+  - TU-3 (1.3 CQ-bridge-only): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3} (0 SLUICE_1.1/1.2/1.4/1.5/1.6/1.7)
   - TU-4 (1.4 consumer): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3, SLUICE_1.4}, verifying
     real 1.4 symbols (try_acquire, intrusive_executor, async_acquire_permit)
-  - 7 negative controls: verify each expected violating symbol (including 1.1 & 1.2) is caught
-    with its exact expected version bucket.
+  - TU-5 (1.6/1.7 consumer): UND slc_* subset of {SLUICE_1.0, SLUICE_1.3, SLUICE_1.6, SLUICE_1.7},
+    verifying cq_stats, engine_latency, set_trace_mask, get_trace_mask, drain_trace
+  - 10 negative controls: verify each expected violating symbol (including 1.1, 1.2, 1.6, 1.7)
+    is caught with its exact expected version bucket.
 
 Release gate requires --asio-include <real_asio_include_dir>.
 Offline pre-check with tests/asio_mock/include requires explicit --allow-mock-asio.
@@ -325,6 +327,31 @@ void probe_1_4(sluice::cxx::Engine& eng, sluice::cxx::ByteGate& gate, sluice::cx
 """
 
 
+TU_1_7_BODY = r"""
+#include <sluice/asio.hpp>
+#include <asio/io_context.hpp>
+
+void probe_1_7(sluice::cxx::Engine& eng) {
+    ::asio::io_context ioc;
+    auto br = sluice::asio::make_cq_bridge(ioc);
+    if (br.has_value()) {
+        auto st = sluice::asio::cq_stats(*br);
+        (void)st;
+        br->async_shutdown([](std::error_code) {});
+    }
+    sluice::cxx::EngineLatency lat{};
+    (void)sluice::asio::engine_latency(eng, lat);
+    (void)sluice::asio::set_trace_mask(eng, sluice::cxx::TraceMask::all);
+    sluice::cxx::TraceMask mask = sluice::cxx::TraceMask::none;
+    (void)sluice::asio::get_trace_mask(eng, mask);
+    slc_trace_event_t ev[4]{};
+    sluice::cxx::TraceDrainResult dr{};
+    (void)sluice::asio::drain_trace(eng, sluice::cxx::Span<slc_trace_event_t>(ev, 4u), dr);
+    //INJECT_NEG_HERE
+}
+"""
+
+
 def compile_obj(cxx, std, opt, src_path: Path, obj_path: Path, sluice_inc: Path, asio_inc: Path, is_mock: bool):
     cmd = [
         cxx,
@@ -372,6 +399,10 @@ def verify_1_4_allowed(syms, buckets):
     return verify_allowed_versions(syms, buckets, {"SLUICE_1.0", "SLUICE_1.3", "SLUICE_1.4"})
 
 
+def verify_1_7_allowed(syms, buckets):
+    return verify_allowed_versions(syms, buckets, {"SLUICE_1.0", "SLUICE_1.3", "SLUICE_1.6", "SLUICE_1.7"})
+
+
 def validate_real_asio_include(asio_inc: Path, repo_root: Path, sluice_inc: Path, cxx: str, work_dir: Path):
     mock_inc = (repo_root / "tests" / "asio_mock" / "include").resolve()
     if asio_inc == mock_inc or str(asio_inc).startswith(str(mock_inc) + os.sep):
@@ -400,7 +431,7 @@ def validate_real_asio_include(asio_inc: Path, repo_root: Path, sluice_inc: Path
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check SLUICE_1.0 / 1.3 / 1.4 symbol creep for asio.hpp")
+    parser = argparse.ArgumentParser(description="Check SLUICE_1.0 / 1.3 / 1.4 / 1.6 / 1.7 symbol creep for asio.hpp")
     parser.add_argument("--asio-include", default="", help="Path to real Standalone Asio include directory")
     parser.add_argument("--sluice-include", default="", help="Path to Sluice include directory (defaults to repo include/)")
     parser.add_argument("--allow-mock-asio", action="store_true", help="Allow offline tests/asio_mock/include pre-check")
@@ -439,7 +470,7 @@ def main():
         stds = ["c++17", "c++20"]
         opts = ["-O0", "-O2"]
 
-        # 4 positive-control TUs across {c++17, c++20} x {-O0, -O2}
+        # 5 positive-control TUs across {c++17, c++20} x {-O0, -O2}
         for std in stds:
             for opt in opts:
                 tag = f"{std}_{opt.lstrip('-')}"
@@ -502,13 +533,48 @@ def main():
                     )
                     return 1
 
+                # TU-5: real 1.6/1.7 consumer (cq_stats + engine_latency + set/get_trace_mask + drain_trace)
+                src5 = work_dir / f"tu5_{tag}.cc"
+                obj5 = work_dir / f"tu5_{tag}.o"
+                src5.write_text(TU_1_7_BODY, encoding="utf-8")
+                compile_obj(args.cxx, std, opt, src5, obj5, sluice_inc, asio_inc, is_mock)
+                s5 = extract_und_slc_symbols(obj5)
+                bad5 = verify_1_7_allowed(s5, buckets)
+                req5_1_6 = {
+                    "slc_engine_set_trace_mask",
+                    "slc_engine_get_trace_mask",
+                    "slc_engine_drain_trace",
+                }
+                req5_1_7 = {
+                    "slc_cq_get_stats",
+                    "slc_engine_get_latency",
+                }
+                req5 = req5_1_6 | req5_1_7
+                wrong_bucket_1_6 = [s for s in req5_1_6 if buckets.get(s) != "SLUICE_1.6"]
+                wrong_bucket_1_7 = [s for s in req5_1_7 if buckets.get(s) != "SLUICE_1.7"]
+                if bad5 or not req5.issubset(s5) or wrong_bucket_1_6 or wrong_bucket_1_7:
+                    print(
+                        f"[FAIL] TU-5 ({tag}): bad={bad5}, missing={req5 - s5}, "
+                        f"wrong_1_6={wrong_bucket_1_6}, wrong_1_7={wrong_bucket_1_7}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                # Explicit guard: TU-1..TU-4 must emit zero SLUICE_1.6/1.7 UND symbols
+                for tu_name, tu_syms in (("TU-1", s1), ("TU-2", s2), ("TU-3", s3), ("TU-4", s4)):
+                    leaked = sorted((s, buckets.get(s)) for s in tu_syms if buckets.get(s) in ("SLUICE_1.6", "SLUICE_1.7"))
+                    if leaked:
+                        print(f"[FAIL] {tu_name} ({tag}) leaked SLUICE_1.6/1.7 symbols: {leaked}", file=sys.stderr)
+                        return 1
+
                 print(
                     f"[PASS] Positive controls ({tag}): "
                     f"TU-1({len(s1)} 1.0), TU-2({len(s2)} 1.0/1.3), "
-                    f"TU-3({len(s3)} 1.0/1.3), TU-4({len(s4)} 1.0/1.3/1.4)"
+                    f"TU-3({len(s3)} 1.0/1.3), TU-4({len(s4)} 1.0/1.3/1.4), "
+                    f"TU-5({len(s5)} 1.0/1.3/1.6/1.7)"
                 )
 
-        # 7 negative controls (run on c++20 -O0 to guarantee zero DCE masking, checking exact bucket)
+        # 10 negative controls (run on c++20 -O0 to guarantee zero DCE masking, checking exact bucket)
         neg_cases = [
             (
                 "neg_1_0_with_1_3_cb",
@@ -573,6 +639,40 @@ def main():
                 verify_1_3_only,
                 {("slc_gate_try_acquire", "SLUICE_1.4")},
             ),
+            (
+                "neg_1_3_cq_with_1_7_cq_stats",
+                TU_1_3_CQ_BODY.replace(
+                    "//INJECT_NEG_HERE",
+                    "if (br1.has_value()) { auto st = sluice::asio::cq_stats(*br1); (void)st; }"
+                ),
+                verify_1_3_only,
+                {("slc_cq_get_stats", "SLUICE_1.7")},
+            ),
+            (
+                "neg_1_3_with_1_7_engine_latency",
+                TU_1_3_CB_BODY.replace(
+                    "//INJECT_NEG_HERE",
+                    "sluice::cxx::EngineLatency lat{}; (void)sluice::asio::engine_latency(eng, lat);"
+                ),
+                verify_1_3_only,
+                {("slc_engine_get_latency", "SLUICE_1.7")},
+            ),
+            (
+                "neg_1_4_with_1_6_trace",
+                TU_1_4_BODY.replace(
+                    "//INJECT_NEG_HERE",
+                    "(void)sluice::asio::set_trace_mask(eng, sluice::cxx::TraceMask::all); "
+                    "sluice::cxx::TraceMask m{}; (void)sluice::asio::get_trace_mask(eng, m); "
+                    "slc_trace_event_t ev[2]{}; sluice::cxx::TraceDrainResult dr{}; "
+                    "(void)sluice::asio::drain_trace(eng, sluice::cxx::Span<slc_trace_event_t>(ev, 2u), dr);"
+                ),
+                verify_1_4_allowed,
+                {
+                    ("slc_engine_set_trace_mask", "SLUICE_1.6"),
+                    ("slc_engine_get_trace_mask", "SLUICE_1.6"),
+                    ("slc_engine_drain_trace", "SLUICE_1.6"),
+                },
+            ),
         ]
 
         expected_neg_names = {
@@ -583,6 +683,9 @@ def main():
             "neg_1_3_with_1_2_shrink",
             "neg_1_3_with_1_4_exec",
             "neg_1_3_with_1_4_try",
+            "neg_1_3_cq_with_1_7_cq_stats",
+            "neg_1_3_with_1_7_engine_latency",
+            "neg_1_4_with_1_6_trace",
         }
         actual_neg_names = {name for name, _, _, _ in neg_cases}
         if not neg_cases or actual_neg_names != expected_neg_names:
@@ -606,7 +709,7 @@ def main():
                 return 1
             print(f"[PASS] Negative control {name}: caught {sorted(expected_caught)}")
 
-        print(f"check_asio_1_0_symbols PASSED (4 positive TUs x 4 configs + {len(neg_cases)} negative controls)")
+        print(f"check_asio_1_0_symbols PASSED (5 positive TUs x 4 configs + {len(neg_cases)} negative controls)")
         return 0
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

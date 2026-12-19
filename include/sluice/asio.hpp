@@ -3883,8 +3883,13 @@ struct CqBridgeConfig {
 };
 static_assert(std::is_aggregate_v<CqBridgeConfig>, "CqBridgeConfig must remain an aggregate");
 
+namespace detail {
+struct CqStatsAccess;
+} // namespace detail
+
 template <typename Executor = ::asio::io_context::executor_type>
 class basic_cq_asio_bridge {
+    friend struct detail::CqStatsAccess;
     static_assert(detail::is_supported_bridge_executor<Executor>::value,
                   "basic_cq_asio_bridge only binds an external asio::io_context executor or its asio::strand; "
                   "Sluice executors and type-erased any_io_executor are rejected at compile time. "
@@ -8549,6 +8554,220 @@ public:
 private:
     session_type session_{};
 };
+
+// --- 6. SLUICE_1.6 TraceRing control & drain wrappers (@SLUICE_1.6) ---
+
+[[nodiscard]] inline std::error_code set_trace_mask(
+    ::sluice::cxx::EngineRef eng,
+    ::sluice::cxx::TraceMask mask) noexcept {
+    if (!eng.valid()) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(
+        slc_engine_set_trace_mask(eng.native_handle(), static_cast<uint32_t>(mask)));
+}
+
+[[nodiscard]] inline std::error_code set_trace_mask(
+    const ::sluice::cxx::Engine& eng,
+    ::sluice::cxx::TraceMask mask) noexcept {
+    return set_trace_mask(eng.ref(), mask);
+}
+
+std::error_code set_trace_mask(
+    const ::sluice::cxx::Engine&&, ::sluice::cxx::TraceMask) = delete;
+
+[[nodiscard]] inline std::error_code set_trace_mask(
+    ::sluice::Engine& eng,
+    uint32_t mask) noexcept {
+    if (eng.native_handle() == nullptr) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(slc_engine_set_trace_mask(eng.native_handle(), mask));
+}
+
+std::error_code set_trace_mask(
+    ::sluice::Engine&&, uint32_t) = delete;
+
+[[nodiscard]] inline std::error_code get_trace_mask(
+    ::sluice::cxx::EngineRef eng,
+    ::sluice::cxx::TraceMask& out_mask) noexcept {
+    if (!eng.valid()) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    uint32_t raw_mask = 0u;
+    const slc_err_t rc = slc_engine_get_trace_mask(eng.native_handle(), &raw_mask);
+    if (rc == SLC_OK) {
+        out_mask = static_cast<::sluice::cxx::TraceMask>(raw_mask);
+    }
+    return detail::rc_to_ec(rc);
+}
+
+[[nodiscard]] inline std::error_code get_trace_mask(
+    const ::sluice::cxx::Engine& eng,
+    ::sluice::cxx::TraceMask& out_mask) noexcept {
+    return get_trace_mask(eng.ref(), out_mask);
+}
+
+std::error_code get_trace_mask(
+    const ::sluice::cxx::Engine&&, ::sluice::cxx::TraceMask&) = delete;
+
+[[nodiscard]] inline std::error_code get_trace_mask(
+    const ::sluice::Engine& eng,
+    uint32_t& out_mask) noexcept {
+    if (eng.native_handle() == nullptr) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(slc_engine_get_trace_mask(eng.native_handle(), &out_mask));
+}
+
+std::error_code get_trace_mask(
+    const ::sluice::Engine&&, uint32_t&) = delete;
+
+[[nodiscard]] inline std::error_code drain_trace(
+    ::sluice::cxx::EngineRef eng,
+    ::sluice::cxx::Span<slc_trace_event_t> out,
+    ::sluice::cxx::TraceDrainResult& out_result) noexcept {
+    if (!eng.valid()) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    ::sluice::cxx::TraceDrainResult res{};
+    uint32_t raw_flags = 0u;
+    const slc_err_t rc = slc_engine_drain_trace(
+        eng.native_handle(),
+        out.empty() ? nullptr : out.data(),
+        out.size(),
+        &res.count,
+        &res.dropped_total,
+        &raw_flags);
+    if (rc == SLC_OK) {
+        res.flags = static_cast<::sluice::cxx::TraceDrainFlags>(raw_flags);
+        out_result = res;
+    }
+    return detail::rc_to_ec(rc);
+}
+
+[[nodiscard]] inline std::error_code drain_trace(
+    const ::sluice::cxx::Engine& eng,
+    ::sluice::cxx::Span<slc_trace_event_t> out,
+    ::sluice::cxx::TraceDrainResult& out_result) noexcept {
+    return drain_trace(eng.ref(), out, out_result);
+}
+
+std::error_code drain_trace(
+    const ::sluice::cxx::Engine&&,
+    ::sluice::cxx::Span<slc_trace_event_t>,
+    ::sluice::cxx::TraceDrainResult&) = delete;
+
+[[nodiscard]] inline std::error_code drain_trace(
+    ::sluice::Engine& eng,
+    slc_trace_event_t* out_events,
+    std::size_t max_events,
+    std::size_t* out_count,
+    uint64_t* out_dropped_total = nullptr,
+    uint32_t* out_flags = nullptr) noexcept {
+    if (eng.native_handle() == nullptr) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(slc_engine_drain_trace(
+        eng.native_handle(), out_events, max_events, out_count, out_dropped_total, out_flags));
+}
+
+std::error_code drain_trace(
+    ::sluice::Engine&&,
+    slc_trace_event_t*,
+    std::size_t,
+    std::size_t*,
+    uint64_t* = nullptr,
+    uint32_t* = nullptr) = delete;
+
+// --- 7. SLUICE_1.7 Non-exposing CQ stats & Engine latency wrappers (@SLUICE_1.7) ---
+
+#if defined(SLC_ABI_VERSION_1_7)
+
+namespace detail {
+
+struct CqStatsAccess {
+    template <typename Ex>
+    [[nodiscard]] static ::sluice::cxx::Expected<::sluice::cxx::CqStats, ::sluice::cxx::Error>
+    read(const basic_cq_asio_bridge<Ex>& bridge) noexcept {
+        if (!bridge.state_) {
+            return ::sluice::cxx::Error::invalid_arg;
+        }
+        const auto ph = bridge.state_->load_phase(std::memory_order_seq_cst);
+        if (ph == basic_cq_asio_bridge<Ex>::BridgePhase::kDestroying ||
+            ph == basic_cq_asio_bridge<Ex>::BridgePhase::kDestroyed) {
+            return ::sluice::cxx::Error::invalid_arg;
+        }
+        slc_cq_t cq_h = bridge.state_->cq_.load(std::memory_order_acquire);
+        if (cq_h == nullptr) {
+            return ::sluice::cxx::Error::invalid_arg;
+        }
+        slc_cq_stats_t raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        raw.abi_version = SLC_CQ_STATS_ABI_VERSION;
+        const slc_err_t rc = slc_cq_get_stats(cq_h, &raw);
+        if (rc != SLC_OK) {
+            return ::sluice::cxx::from_raw_error(rc);
+        }
+        ::sluice::cxx::CqStats out{};
+        out.abi_version = raw.abi_version;
+        out.closed = raw.closed != 0u;
+        out.active_bindings = raw.active_bindings;
+        out.pending_events = raw.pending_events;
+        out.posted_events = raw.posted_events;
+        out.popped_events = raw.popped_events;
+        out.dropped_events = raw.dropped_events;
+        out.wake_count = raw.wake_count;
+        out.transient_empty_count = raw.transient_empty_count;
+        return out;
+    }
+};
+
+} // namespace detail
+
+// Reads state_->cq_ directly WITHOUT setting BridgeState::kExposedBit, avoiding
+// native_cq()/cq_ref()'s batch_wait close-lockout side effect. Works for both
+// op_dispatch and batch_wait bridges. Caller must stop calling before bridge destroy.
+template <typename Ex>
+[[nodiscard]] inline ::sluice::cxx::Expected<::sluice::cxx::CqStats, ::sluice::cxx::Error>
+cq_stats(const basic_cq_asio_bridge<Ex>& bridge) noexcept {
+    return detail::CqStatsAccess::read(bridge);
+}
+
+[[nodiscard]] inline std::error_code engine_latency(
+    ::sluice::cxx::EngineRef eng,
+    ::sluice::cxx::EngineLatency& out) noexcept {
+    if (!eng.valid()) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(
+        slc_engine_get_latency(eng.native_handle(), out.queue_wait.raw(), out.exec.raw()));
+}
+
+[[nodiscard]] inline std::error_code engine_latency(
+    const ::sluice::cxx::Engine& eng,
+    ::sluice::cxx::EngineLatency& out) noexcept {
+    return engine_latency(eng.ref(), out);
+}
+
+std::error_code engine_latency(
+    const ::sluice::cxx::Engine&&, ::sluice::cxx::EngineLatency&) = delete;
+
+[[nodiscard]] inline std::error_code engine_latency(
+    const ::sluice::Engine& eng,
+    slc_latency_hist_t* out_queue_wait,
+    slc_latency_hist_t* out_exec) noexcept {
+    if (eng.native_handle() == nullptr) {
+        return ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG);
+    }
+    return detail::rc_to_ec(
+        slc_engine_get_latency(eng.native_handle(), out_queue_wait, out_exec));
+}
+
+std::error_code engine_latency(
+    const ::sluice::Engine&&, slc_latency_hist_t*, slc_latency_hist_t*) = delete;
+
+#endif // SLC_ABI_VERSION_1_7
 
 } // namespace asio
 } // namespace sluice

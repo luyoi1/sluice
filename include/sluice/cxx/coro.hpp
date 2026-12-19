@@ -7862,6 +7862,26 @@ concept TimerBackend = requires(
 };
 #endif
 
+namespace detail {
+
+template <typename Backend>
+struct TimerBackendHolder {
+    Backend* ptr = nullptr;
+    constexpr explicit TimerBackendHolder(Backend& b) noexcept : ptr(&b) {}
+    constexpr Backend* get() const noexcept { return ptr; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return ptr != nullptr; }
+};
+
+template <>
+struct TimerBackendHolder<EngineRef> {
+    EngineRef val{};
+    constexpr explicit TimerBackendHolder(EngineRef b) noexcept : val(b) {}
+    constexpr EngineRef* get() noexcept { return &val; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return val.valid(); }
+};
+
+} // namespace detail
+
 template <typename Backend, typename ResumeTarget>
 class [[nodiscard]] SleepAwaiter : public detail::EnvAwareTag {
     static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
@@ -7873,15 +7893,16 @@ class [[nodiscard]] SleepAwaiter : public detail::EnvAwareTag {
 
     using StorageT = typename TimerBackendTraits<Backend>::storage_type;
     using HandleT  = typename TimerBackendTraits<Backend>::handle_type;
+    using BackendParamT = std::conditional_t<std::is_same_v<Backend, EngineRef>, EngineRef, Backend&>;
     static_assert(alignof(StorageT) <= kMaxFrameAlignment,
                   "TimerBackendTraits::storage_type alignment exceeds kMaxFrameAlignment (64B)");
 
 public:
-    SleepAwaiter(Backend& backend,
+    SleepAwaiter(BackendParamT backend,
                  uint64_t delay_ms,
                  ResumeTarget resume_target,
                  CancelToken cancel) noexcept
-        : backend_(&backend),
+        : backend_(backend),
           delay_ms_(delay_ms),
           resume_target_(resume_target),
           cancel_(cancel) {}
@@ -7905,7 +7926,7 @@ public:
     }
 
     [[nodiscard]] bool await_ready() noexcept {
-        if (backend_ == nullptr) {
+        if (!backend_.valid()) {
             result_ec_.store(SLC_ERR_INVALID_ARG, std::memory_order_release);
             return true;
         }
@@ -7963,7 +7984,7 @@ public:
 
         state_refs_.store(2u, std::memory_order_release);
         const slc_err_t arm_rc = TimerBackendTraits<Backend>::arm(
-            *backend_, delay_ms_, storage_, &SleepAwaiter::on_timer_cb, this, handle_);
+            *backend_.get(), delay_ms_, storage_, &SleepAwaiter::on_timer_cb, this, handle_);
         if (arm_rc != SLC_OK) {
             state_refs_.store(0u, std::memory_order_release);
             cancel_reg_.unregister();
@@ -8048,7 +8069,7 @@ private:
 
     void cancel_timer_once() noexcept {
         if (cancel_claimed_.exchange(1u, std::memory_order_acq_rel) == 0u) {
-            if (TimerBackendTraits<Backend>::cancel(*backend_, handle_)) {
+            if (TimerBackendTraits<Backend>::cancel(*backend_.get(), handle_)) {
                 try_set_result(to_raw(cancel_.valid() ? cancel_.reason() : Error::cancelled));
                 release_timer_ref();
             }
@@ -8069,7 +8090,7 @@ private:
         self->release_timer_ref();
     }
 
-    Backend*                              backend_ = nullptr;
+    detail::TimerBackendHolder<Backend>   backend_;
     uint64_t                              delay_ms_ = 0u;
     ResumeTarget                          resume_target_{};
     CancelToken                           cancel_{};
@@ -8142,17 +8163,18 @@ class [[nodiscard]] WithTimeoutAwaiter : public detail::EnvAwareTag {
     static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
     using StorageT = typename TimerBackendTraits<Backend>::storage_type;
     using HandleT  = typename TimerBackendTraits<Backend>::handle_type;
+    using BackendParamT = std::conditional_t<std::is_same_v<Backend, EngineRef>, EngineRef, Backend&>;
     static_assert(alignof(StorageT) <= kMaxFrameAlignment,
                   "TimerBackendTraits::storage_type alignment exceeds kMaxFrameAlignment (64B)");
 
 public:
-    WithTimeoutAwaiter(Backend& backend,
+    WithTimeoutAwaiter(BackendParamT backend,
                        uint64_t delay_ms,
                        ResumeTarget resume_target,
                        EngineScheduler launch_sched,
                        Task<T>&& task,
                        CancelToken parent_cancel) noexcept
-        : backend_(&backend),
+        : backend_(backend),
           delay_ms_(delay_ms),
           resume_target_(resume_target),
           launch_sched_(launch_sched),
@@ -8180,7 +8202,7 @@ public:
     }
 
     [[nodiscard]] bool await_ready() noexcept {
-        if (backend_ == nullptr) {
+        if (!backend_.valid()) {
             abort_task(Error::invalid_arg);
             return true;
         }
@@ -8249,7 +8271,7 @@ public:
         // Initiator ref (1) + timer ref (1) before arming so callback can never hit 0 early.
         remaining_.store(2u, std::memory_order_release);
         const slc_err_t arm_rc = TimerBackendTraits<Backend>::arm(
-            *backend_, delay_ms_, timer_storage_, &WithTimeoutAwaiter::on_timer_cb,
+            *backend_.get(), delay_ms_, timer_storage_, &WithTimeoutAwaiter::on_timer_cb,
             this, timer_handle_);
         if (arm_rc != SLC_OK) {
             remaining_.store(0u, std::memory_order_release);
@@ -8382,7 +8404,7 @@ private:
 
     void cancel_timer_once() noexcept {
         if (timer_cancel_claimed_.exchange(1u, std::memory_order_acq_rel) == 0u) {
-            if (TimerBackendTraits<Backend>::cancel(*backend_, timer_handle_)) {
+            if (TimerBackendTraits<Backend>::cancel(*backend_.get(), timer_handle_)) {
                 (void)release_unit_and_maybe_resume_parent();
             }
         }
@@ -8431,7 +8453,7 @@ private:
         return std::noop_coroutine();
     }
 
-    Backend*                                    backend_ = nullptr;
+    detail::TimerBackendHolder<Backend>         backend_;
     uint64_t                                    delay_ms_ = 0u;
     ResumeTarget                                resume_target_{};
     EngineScheduler                             launch_sched_{};
@@ -8513,6 +8535,266 @@ template <typename Backend, typename T>
     return with_timeout(
         backend, delay.ms, resume_cq_disp, launch_sched, std::move(task), parent_cancel);
 }
+
+#if SLUICE_CXX_HAS_V17_TIMER
+
+// ============================================================================
+// 11.7 Native SLUICE_1.7 TimerBackendTraits Specializations & Ergonomic Overloads
+// ============================================================================
+
+namespace detail {
+
+struct EngineTimerOpStorage {
+    OpStorage op_storage{};
+    void (*cb)(void*, slc_err_t) noexcept = nullptr;
+    void* ctx = nullptr;
+
+    static void fire_trampoline(void* user_ctx, slc_err_t ec, uint64_t /*user_tag*/) noexcept {
+        auto* self = static_cast<EngineTimerOpStorage*>(user_ctx);
+        if (self == nullptr) {
+            return;
+        }
+        const auto fn = self->cb;
+        void* const c = self->ctx;
+        if (fn != nullptr) {
+            fn(c, ec);
+        }
+    }
+};
+
+static_assert(alignof(EngineTimerOpStorage) <= kMaxFrameAlignment,
+              "EngineTimerOpStorage alignment exceeds kMaxFrameAlignment (64B)");
+
+inline slc_err_t engine_timer_arm_impl(slc_engine_t eng,
+                                       uint64_t delay_ms,
+                                       EngineTimerOpStorage& storage,
+                                       void (*cb)(void*, slc_err_t) noexcept,
+                                       void* ctx,
+                                       OpHandle& out_h) noexcept {
+    out_h = OpHandle{};
+    if (eng == nullptr || cb == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    storage.cb = cb;
+    storage.ctx = ctx;
+    slc_op_t raw_op = nullptr;
+    const slc_err_t rc = slc_timer_arm_op(
+        eng,
+        delay_ms,
+        SLC_TIMER_ARM_RELATIVE_MS,
+        nullptr,
+        storage.op_storage.raw(),
+        &EngineTimerOpStorage::fire_trampoline,
+        &storage,
+        &raw_op);
+    if (rc == SLC_PENDING) {
+        out_h = OpHandle::from_native(raw_op);
+        return SLC_OK;
+    }
+    storage.cb = nullptr;
+    storage.ctx = nullptr;
+    return rc;
+}
+
+inline bool engine_timer_cancel_impl(OpHandle h) noexcept {
+    if (h.valid()) {
+        (void)h.cancel();
+    }
+    // slc_op_cancel always delivers the callback (SLC_ERR_CANCELLED or race-winning SLC_OK).
+    // Returning false instructs SleepAwaiter/WithTimeoutAwaiter to drop the timer ref in on_timer_cb.
+    return false;
+}
+
+} // namespace detail
+
+template <>
+struct TimerBackendTraits<Engine> {
+    using storage_type = detail::EngineTimerOpStorage;
+    using handle_type  = OpHandle;
+
+    static slc_err_t arm(Engine& eng,
+                         uint64_t delay_ms,
+                         storage_type& storage,
+                         void (*cb)(void*, slc_err_t) noexcept,
+                         void* ctx,
+                         handle_type& out_h) noexcept {
+        return detail::engine_timer_arm_impl(
+            eng.native_handle(), delay_ms, storage, cb, ctx, out_h);
+    }
+
+    static bool cancel(Engine& /*eng*/, handle_type h) noexcept {
+        return detail::engine_timer_cancel_impl(h);
+    }
+};
+
+template <>
+struct TimerBackendTraits<EngineRef> {
+    using storage_type = detail::EngineTimerOpStorage;
+    using handle_type  = OpHandle;
+
+    static slc_err_t arm(EngineRef eng,
+                         uint64_t delay_ms,
+                         storage_type& storage,
+                         void (*cb)(void*, slc_err_t) noexcept,
+                         void* ctx,
+                         handle_type& out_h) noexcept {
+        return detail::engine_timer_arm_impl(
+            eng.native_handle(), delay_ms, storage, cb, ctx, out_h);
+    }
+
+    static bool cancel(EngineRef /*eng*/, handle_type h) noexcept {
+        return detail::engine_timer_cancel_impl(h);
+    }
+};
+
+template <>
+struct TimerBackendTraits<Timer> {
+    using storage_type = ::sluice::cxx::detail::TimerCoroDispatchSlot;
+    using handle_type  = uint8_t;
+
+    static slc_err_t arm(Timer& timer,
+                         uint64_t delay_ms,
+                         storage_type& storage,
+                         void (*cb)(void*, slc_err_t) noexcept,
+                         void* ctx,
+                         handle_type& out_h) noexcept {
+        out_h = 0u;
+        if (!timer.valid() || timer.mode() != TimerMode::coro || cb == nullptr) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        storage.cb = cb;
+        storage.ctx = ctx;
+        const slc_err_t rc = slc_timer_arm_after_ms(
+            timer.native_handle(), delay_ms, &storage, 0u);
+        if (rc == SLC_OK) {
+            out_h = 1u;
+            return SLC_OK;
+        }
+        storage.cb = nullptr;
+        storage.ctx = nullptr;
+        return rc;
+    }
+
+    static bool cancel(Timer& timer, handle_type h) noexcept {
+        if (h == 0u || !timer.valid()) {
+            return false;
+        }
+        bool was_armed = false;
+        const slc_err_t rc = slc_timer_cancel(timer.native_handle(), &was_armed);
+        // TimerCore::cancel suppresses callback iff rc == SLC_OK && was_armed == true.
+        return (rc == SLC_OK) && was_armed;
+    }
+};
+
+// Ergonomic native SLUICE_1.7 sleep_for overloads (zero heap allocation, never resume on slc-timer)
+[[nodiscard]] inline SleepAwaiter<EngineRef, EngineScheduler> sleep_for(
+    EngineScheduler resume_sched,
+    uint64_t delay_ms,
+    CancelToken cancel = {}) noexcept {
+    return SleepAwaiter<EngineRef, EngineScheduler>(
+        EngineRef::from_native(resume_sched.engine), delay_ms, resume_sched, cancel);
+}
+
+[[nodiscard]] inline SleepAwaiter<EngineRef, EngineScheduler> sleep_for(
+    EngineScheduler resume_sched,
+    DurationMs delay,
+    CancelToken cancel = {}) noexcept {
+    return sleep_for(resume_sched, delay.ms, cancel);
+}
+
+[[nodiscard]] inline SleepAwaiter<Engine, CoroCqDispatcher*> sleep_for(
+    CoroCqDispatcher& resume_cq_disp,
+    Engine& engine,
+    uint64_t delay_ms,
+    CancelToken cancel = {}) noexcept {
+    return SleepAwaiter<Engine, CoroCqDispatcher*>(
+        engine, delay_ms, &resume_cq_disp, cancel);
+}
+
+[[nodiscard]] inline SleepAwaiter<Engine, CoroCqDispatcher*> sleep_for(
+    CoroCqDispatcher& resume_cq_disp,
+    Engine& engine,
+    DurationMs delay,
+    CancelToken cancel = {}) noexcept {
+    return sleep_for(resume_cq_disp, engine, delay.ms, cancel);
+}
+
+[[nodiscard]] inline SleepAwaiter<EngineRef, CoroCqDispatcher*> sleep_for(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineRef engine,
+    uint64_t delay_ms,
+    CancelToken cancel = {}) noexcept {
+    return SleepAwaiter<EngineRef, CoroCqDispatcher*>(
+        engine, delay_ms, &resume_cq_disp, cancel);
+}
+
+[[nodiscard]] inline SleepAwaiter<EngineRef, CoroCqDispatcher*> sleep_for(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineRef engine,
+    DurationMs delay,
+    CancelToken cancel = {}) noexcept {
+    return sleep_for(resume_cq_disp, engine, delay.ms, cancel);
+}
+
+// Ergonomic native SLUICE_1.7 with_timeout overloads (using Engine's slc_timer_arm_op directly)
+template <typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires RaceableTaskValue<T>
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<EngineRef, EngineScheduler, T> with_timeout(
+    EngineScheduler sched,
+    uint64_t delay_ms,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithTimeoutAwaiter<EngineRef, EngineScheduler, T>(
+        EngineRef::from_native(sched.engine), delay_ms, sched, sched, std::move(task), parent_cancel);
+}
+
+template <typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires RaceableTaskValue<T>
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<EngineRef, EngineScheduler, T> with_timeout(
+    EngineScheduler sched,
+    DurationMs delay,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return with_timeout(sched, delay.ms, std::move(task), parent_cancel);
+}
+
+template <typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires RaceableTaskValue<T>
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<EngineRef, CoroCqDispatcher*, T> with_timeout(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    uint64_t delay_ms,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithTimeoutAwaiter<EngineRef, CoroCqDispatcher*, T>(
+        EngineRef::from_native(launch_sched.engine),
+        delay_ms,
+        &resume_cq_disp,
+        launch_sched,
+        std::move(task),
+        parent_cancel);
+}
+
+template <typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires RaceableTaskValue<T>
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<EngineRef, CoroCqDispatcher*, T> with_timeout(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    DurationMs delay,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return with_timeout(resume_cq_disp, launch_sched, delay.ms, std::move(task), parent_cancel);
+}
+
+#endif // SLUICE_CXX_HAS_V17_TIMER
 
 } // namespace coro
 } // namespace cxx

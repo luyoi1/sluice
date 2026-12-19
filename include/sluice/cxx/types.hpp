@@ -77,6 +77,9 @@ enum class CqEventKind : uint32_t {
     committer_done  = SLC_CQ_EVENT_COMMITTER_DONE,
     lane_permit     = SLC_CQ_EVENT_LANE_PERMIT,
     committer_ready = SLC_CQ_EVENT_COMMITTER_READY,
+#if defined(SLC_ABI_VERSION_1_7)
+    timer           = SLC_CQ_EVENT_TIMER,
+#endif
 };
 
 enum class CommitterDrainMode : uint32_t {
@@ -599,6 +602,21 @@ struct MinError {
     [[nodiscard]] constexpr Error error() const noexcept { return status.error(); }
 };
 
+#if defined(SLC_ABI_VERSION_1_7)
+/// @SLUICE_1.7 Lock-free CompletionQueue observation snapshot.
+struct CqStats {
+    uint32_t abi_version = 0u;
+    bool closed = false;
+    uint64_t active_bindings = 0u;
+    uint64_t pending_events = 0u;
+    uint64_t posted_events = 0u;
+    uint64_t popped_events = 0u;
+    uint64_t dropped_events = 0u;
+    uint64_t wake_count = 0u;
+    uint64_t transient_empty_count = 0u;
+};
+#endif
+
 /**
  * 8-byte trivially copyable non-owning view of slc_cq_t.
  */
@@ -614,6 +632,30 @@ public:
     [[nodiscard]] constexpr slc_cq_t native_handle() const noexcept { return handle_; }
     [[nodiscard]] constexpr bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] constexpr explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+#if defined(SLC_ABI_VERSION_1_7)
+    /// @SLUICE_1.7 Lock-free CompletionQueue observation snapshot.
+    [[nodiscard]] Expected<CqStats, Error> stats() const noexcept {
+        slc_cq_stats_t raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        raw.abi_version = SLC_CQ_STATS_ABI_VERSION;
+        const slc_err_t rc = slc_cq_get_stats(handle_, &raw);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        CqStats out{};
+        out.abi_version = raw.abi_version;
+        out.closed = raw.closed != 0u;
+        out.active_bindings = raw.active_bindings;
+        out.pending_events = raw.pending_events;
+        out.posted_events = raw.posted_events;
+        out.popped_events = raw.popped_events;
+        out.dropped_events = raw.dropped_events;
+        out.wake_count = raw.wake_count;
+        out.transient_empty_count = raw.transient_empty_count;
+        return out;
+    }
+#endif
 
 private:
     constexpr explicit CqRef(slc_cq_t h) noexcept : handle_(h) {}

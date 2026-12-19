@@ -902,6 +902,185 @@ private:
     return sched.schedule();
 }
 
+#if defined(SLC_ABI_VERSION_1_7)
+
+// --- schedule_after / schedule_at (SLUICE_1.7 zero-alloc P2300 timer senders) ---
+
+struct TimerScheduleOpts {
+    Priority      priority         = Priority::p1_compute;
+    LaneClass     lane_class       = LaneClass::fast;
+    PriorityFlags flags            = PriorityFlags::none;
+    OpAttrs       attrs{};
+    bool          resume_on_engine = true;
+};
+
+template <typename Rcvr>
+class ScheduleAfterOp {
+public:
+    using operation_state_concept = operation_state_t;
+
+    ScheduleAfterOp(slc_engine_t eng,
+                    uint64_t target_value,
+                    uint32_t arm_mode,
+                    TimerScheduleOpts opts,
+                    Rcvr&& rcvr) noexcept
+        : eng_(eng),
+          target_value_(target_value),
+          arm_mode_(arm_mode),
+          opts_(opts),
+          rcvr_(std::move(rcvr)) {}
+
+    ScheduleAfterOp(const ScheduleAfterOp&) = delete;
+    ScheduleAfterOp& operator=(const ScheduleAfterOp&) = delete;
+    ScheduleAfterOp(ScheduleAfterOp&&) = delete;
+    ScheduleAfterOp& operator=(ScheduleAfterOp&&) = delete;
+
+    void start() noexcept {
+        if (eng_ == nullptr) {
+            set_error(std::move(rcvr_), Error::invalid_arg);
+            return;
+        }
+        slc_op_attrs_t raw_attrs{};
+        const Status attr_st = opts_.attrs.to_raw(raw_attrs);
+        if (!attr_st) {
+            set_error(std::move(rcvr_), attr_st.error());
+            return;
+        }
+        if (raw_attrs.cq_or_null != nullptr) {
+            set_error(std::move(rcvr_), Error::invalid_arg);
+            return;
+        }
+        if (opts_.resume_on_engine) {
+            auto g = TrackedOpGuard::begin(eng_);
+            if (!g) {
+                set_error(std::move(rcvr_), g.error());
+                return;
+            }
+            resume_guard_ = std::move(*g);
+        }
+        slc_op_t raw_op = nullptr;
+        const slc_err_t rc = slc_timer_arm_op(
+            eng_,
+            target_value_,
+            arm_mode_,
+            &raw_attrs,
+            op_storage_.raw(),
+            &ScheduleAfterOp::on_timer_fire,
+            this,
+            &raw_op);
+        if (rc == SLC_PENDING) {
+            return;
+        }
+        if (resume_guard_.valid()) {
+            (void)resume_guard_.end();
+        }
+        deliver(rc);
+    }
+
+private:
+    void deliver(slc_err_t rc) noexcept {
+        if (rc == SLC_OK) {
+            set_value(std::move(rcvr_));
+        } else if (rc == SLC_ERR_CANCELLED) {
+            set_stopped(std::move(rcvr_));
+        } else {
+            set_error(std::move(rcvr_), from_raw_error(rc));
+        }
+    }
+
+    static void resume_work(uint32_t, void*, void* ctx) noexcept {
+        auto* self = static_cast<ScheduleAfterOp*>(ctx);
+        self->deliver(self->pending_ec_);
+    }
+
+    static void on_timer_fire(void* ctx, slc_err_t ec, uint64_t /*user_tag*/) noexcept {
+        auto* self = static_cast<ScheduleAfterOp*>(ctx);
+        if (self->resume_guard_.valid()) {
+            self->pending_ec_ = ec;
+            const slc_engine_t eng = self->resume_guard_.release();
+            const slc_priority_t raw_prio = to_raw_priority(
+                self->opts_.priority,
+                self->opts_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_lane_class_t raw_cls = static_cast<slc_lane_class_t>(self->opts_.lane_class);
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng,
+                self->resume_node_.raw(),
+                raw_prio,
+                raw_cls,
+                &ScheduleAfterOp::resume_work,
+                self,
+                nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK) {
+                self->deliver(post_rc);
+            }
+            return;
+        }
+        self->deliver(ec);
+    }
+
+    OpStorage         op_storage_{};
+    TaskNode          resume_node_{};
+    TrackedOpGuard    resume_guard_{};
+    slc_engine_t      eng_ = nullptr;
+    uint64_t          target_value_ = 0u;
+    uint32_t          arm_mode_ = SLC_TIMER_ARM_RELATIVE_MS;
+    TimerScheduleOpts opts_{};
+    slc_err_t         pending_ec_ = SLC_OK;
+    Rcvr              rcvr_;
+};
+
+class ScheduleAfterSender {
+public:
+    using sender_concept = sender_t;
+
+    constexpr ScheduleAfterSender(slc_engine_t eng,
+                                  uint64_t target_value,
+                                  uint32_t arm_mode,
+                                  TimerScheduleOpts opts) noexcept
+        : eng_(eng), target_value_(target_value), arm_mode_(arm_mode), opts_(opts) {}
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
+        return {};
+    }
+
+    template <receiver R>
+    [[nodiscard]] ScheduleAfterOp<std::remove_cvref_t<R>> connect(R&& r) const noexcept {
+        return ScheduleAfterOp<std::remove_cvref_t<R>>(
+            eng_, target_value_, arm_mode_, opts_, std::forward<R>(r));
+    }
+
+private:
+    slc_engine_t      eng_ = nullptr;
+    uint64_t          target_value_ = 0u;
+    uint32_t          arm_mode_ = SLC_TIMER_ARM_RELATIVE_MS;
+    TimerScheduleOpts opts_{};
+};
+
+[[nodiscard]] inline ScheduleAfterSender schedule_after(
+    Engine& eng, uint64_t delay_ms, TimerScheduleOpts opts = {}) noexcept {
+    return ScheduleAfterSender(eng.native_handle(), delay_ms, SLC_TIMER_ARM_RELATIVE_MS, opts);
+}
+
+[[nodiscard]] inline ScheduleAfterSender schedule_after(
+    cxx::EngineRef eng, uint64_t delay_ms, TimerScheduleOpts opts = {}) noexcept {
+    return ScheduleAfterSender(eng.native_handle(), delay_ms, SLC_TIMER_ARM_RELATIVE_MS, opts);
+}
+
+[[nodiscard]] inline ScheduleAfterSender schedule_at(
+    Engine& eng, uint64_t deadline_abs_ns, TimerScheduleOpts opts = {}) noexcept {
+    return ScheduleAfterSender(eng.native_handle(), deadline_abs_ns, SLC_TIMER_ARM_ABSOLUTE_NS, opts);
+}
+
+[[nodiscard]] inline ScheduleAfterSender schedule_at(
+    cxx::EngineRef eng, uint64_t deadline_abs_ns, TimerScheduleOpts opts = {}) noexcept {
+    return ScheduleAfterSender(eng.native_handle(), deadline_abs_ns, SLC_TIMER_ARM_ABSOLUTE_NS, opts);
+}
+
+#endif // defined(SLC_ABI_VERSION_1_7)
+
 // --- async_acquire(ByteGate& / GateRef) ---
 
 struct GateAcquireOpts {

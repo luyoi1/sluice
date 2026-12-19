@@ -32,6 +32,79 @@ struct EngineStats {
     uint64_t completed_tasks = 0u;
 };
 
+#if defined(SLC_ABI_VERSION_1_7)
+/// @SLUICE_1.7 Lock-free Engine queue-wait and task-execution latency histograms.
+struct EngineLatency {
+    LatencyHist queue_wait{};
+    LatencyHist exec{};
+};
+using EngineLatencyStats = EngineLatency;
+#endif
+
+/**
+ * 8-byte trivially copyable non-owning view of slc_engine_t.
+ */
+class EngineRef {
+public:
+    constexpr EngineRef() noexcept = default;
+    constexpr EngineRef(std::nullptr_t) noexcept {}
+
+    [[nodiscard]] static constexpr EngineRef from_native(slc_engine_t h) noexcept {
+        return EngineRef(h);
+    }
+
+    [[nodiscard]] constexpr slc_engine_t native_handle() const noexcept { return handle_; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return handle_ != nullptr; }
+
+#if defined(SLC_ABI_VERSION_1_7)
+    /// @SLUICE_1.7 Lock-free Engine queue-wait and task-execution latency histograms.
+    [[nodiscard]] Expected<EngineLatency, Error> latency() const noexcept {
+        EngineLatency out{};
+        const slc_err_t rc = slc_engine_get_latency(
+            handle_, out.queue_wait.raw(), out.exec.raw());
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> queue_wait_latency() const noexcept {
+        LatencyHist out{};
+        const slc_err_t rc = slc_engine_get_latency(handle_, out.raw(), nullptr);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept {
+        LatencyHist out{};
+        const slc_err_t rc = slc_engine_get_latency(handle_, nullptr, out.raw());
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return out;
+    }
+#endif
+
+private:
+    constexpr explicit EngineRef(slc_engine_t h) noexcept : handle_(h) {}
+
+    slc_engine_t handle_ = nullptr;
+};
+
+[[nodiscard]] constexpr bool operator==(EngineRef lhs, EngineRef rhs) noexcept {
+    return lhs.native_handle() == rhs.native_handle();
+}
+
+[[nodiscard]] constexpr bool operator!=(EngineRef lhs, EngineRef rhs) noexcept {
+    return !(lhs == rhs);
+}
+
+static_assert(sizeof(EngineRef) == sizeof(slc_engine_t), "EngineRef must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<EngineRef>, "EngineRef must be trivially copyable");
+
 struct BorrowedSlot {
     uint32_t slot_id = 0u;
     void* workspace = nullptr;
@@ -596,6 +669,24 @@ public:
         drained->count = for_each_trace_event(batch, filter, on_match);
         return drained;
     }
+
+#if defined(SLC_ABI_VERSION_1_7)
+    /// @SLUICE_1.7 Lock-free Engine queue-wait and task-execution latency histograms.
+    [[nodiscard]] Expected<EngineLatency, Error> latency() const noexcept {
+        return ref().latency();
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> queue_wait_latency() const noexcept {
+        return ref().queue_wait_latency();
+    }
+
+    [[nodiscard]] Expected<LatencyHist, Error> exec_latency() const noexcept {
+        return ref().exec_latency();
+    }
+#endif
+
+    [[nodiscard]] EngineRef ref() const noexcept { return EngineRef::from_native(handle_); }
+    [[nodiscard]] operator EngineRef() const noexcept { return ref(); }
 
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }

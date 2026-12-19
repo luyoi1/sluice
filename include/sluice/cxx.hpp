@@ -13,5 +13,6 @@
 #include <sluice/cxx/cq.hpp>
 #include <sluice/cxx/committer.hpp>
 #include <sluice/cxx/group.hpp>
+#include <sluice/cxx/timer.hpp>
 
 #endif // SLUICE_CXX_HPP

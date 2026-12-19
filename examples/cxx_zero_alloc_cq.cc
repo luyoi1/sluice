@@ -357,8 +357,12 @@ int main() {
                 }
                 case CqEventKind::user_node:
                 case CqEventKind::lane_permit:
-                case CqEventKind::committer_ready: {
-                    EX_CHECK(false && "unexpected user_node/lane_permit/committer_ready event");
+                case CqEventKind::committer_ready:
+#if defined(SLC_ABI_VERSION_1_7)
+                case CqEventKind::timer:
+#endif
+                {
+                    EX_CHECK(false && "unexpected user_node/lane_permit/committer_ready/timer event");
                     break;
                 }
             }

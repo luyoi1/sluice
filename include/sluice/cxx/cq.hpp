@@ -571,6 +571,13 @@ public:
         return Status::ok();
     }
 
+#if defined(SLC_ABI_VERSION_1_7)
+    /// @SLUICE_1.7 Lock-free CompletionQueue observation snapshot.
+    [[nodiscard]] Expected<CqStats, Error> stats() const noexcept {
+        return ref().stats();
+    }
+#endif
+
     [[nodiscard]] CqRef ref() const noexcept { return CqRef::from_native(handle_); }
     [[nodiscard]] operator CqRef() const noexcept { return ref(); }
 

@@ -27,6 +27,8 @@ struct EngineConfig {
     /// @SLUICE_1.6 trace ring tail extensions (0 = disabled, zero allocation).
     uint32_t trace_ring_capacity = 0u;
     TraceMask trace_init_mask = TraceMask::none;
+    /// @SLUICE_1.7 opt-in queue-wait and task-exec latency histograms (0 overhead when false).
+    bool enable_latency_hist = false;
 
     [[nodiscard]] Status to_raw(slc_engine_options_t& out) const noexcept {
         if (pin_cpus.size() > static_cast<std::size_t>(UINT32_MAX)) {
@@ -45,6 +47,10 @@ struct EngineConfig {
         out.workspace_ops = workspace_ops;
         out.trace_ring_capacity = trace_ring_capacity;
         out.trace_init_mask = static_cast<uint32_t>(trace_init_mask);
+#if defined(SLC_ABI_VERSION_1_7)
+        out.flags = enable_latency_hist ? SLC_FLAG_LATENCY_HIST : 0u;
+        out.reserved0 = 0u;
+#endif
         return Status::ok();
     }
 };

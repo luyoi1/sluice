@@ -2725,6 +2725,32 @@ if(SLUICE_BUILD_EXAMPLES)
     target_compile_definitions(example_cxx17_raii_manual_pull_scope PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
     add_test(NAME example_cxx17_raii_manual_pull_scope COMMAND example_cxx17_raii_manual_pull_scope)
 
+    add_executable(example_pipeline_backpressure_trace_demo examples/pipeline_backpressure_trace_demo.cc)
+    target_link_libraries(example_pipeline_backpressure_trace_demo PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(example_pipeline_backpressure_trace_demo PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_pipeline_backpressure_trace_demo PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME example_pipeline_backpressure_trace_demo COMMAND example_pipeline_backpressure_trace_demo)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME test_v082_trace_pipeline_e2e
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/test_trace_pipeline_e2e.py"
+                --demo-bin "$<TARGET_FILE:example_pipeline_backpressure_trace_demo>"
+                --compat-bin "$<TARGET_FILE:example_trace_chrome_json_export>"
+                --analyzer "${CMAKE_CURRENT_SOURCE_DIR}/tools/sluice_trace_analyze.py"
+        )
+        set_tests_properties(test_v082_trace_pipeline_e2e PROPERTIES TIMEOUT 60)
+    endif()
+
     if(SLUICE_BUILD_ASIO_TESTS)
         add_executable(example_asio_coro_pipeline examples/asio_coro_pipeline.cc)
         target_link_libraries(example_asio_coro_pipeline PRIVATE sluice ${_sluice_asio_link_target} Threads::Threads)

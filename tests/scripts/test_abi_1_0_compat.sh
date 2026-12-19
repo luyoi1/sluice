@@ -94,8 +94,8 @@ def parse_whitelist(wl_path: str) -> dict:
             wl[sym] = m.group(1)
     if not wl:
         raise ValueError("Empty whitelist")
-    if len(wl) != 80:
-        raise ValueError(f"Expected 80 frozen symbols, got {len(wl)}")
+    if len(wl) != 83:
+        raise ValueError(f"Expected 83 frozen symbols, got {len(wl)}")
     return wl
 
 
@@ -166,7 +166,10 @@ def _require(cond: bool, msg: str) -> None:
 
 def run_self_test(wl_path: str) -> None:
     wl = parse_whitelist(wl_path)
-    _require(len(wl) == 80, f"Expected 80 frozen symbols, got {len(wl)}")
+    _require(len(wl) == 83, f"Expected 83 frozen symbols, got {len(wl)}")
+    _require(wl["slc_engine_drain_trace"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_drain_trace']}")
+    _require(wl["slc_engine_set_trace_mask"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_set_trace_mask']}")
+    _require(wl["slc_engine_get_trace_mask"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_get_trace_mask']}")
     _require(wl["slc_gate_try_acquire"] == "SLUICE_1.4", f"unexpected: {wl['slc_gate_try_acquire']}")
     _require(wl["slc_engine_create"] == "SLUICE_1.0", f"unexpected: {wl['slc_engine_create']}")
     _require(wl["slc_cq_create"] == "SLUICE_1.3", f"unexpected: {wl['slc_cq_create']}")
@@ -226,7 +229,7 @@ if [[ "$SELF_TEST_ELF" == "ON" ]]; then
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
   emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
   python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
-  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (80-symbol whitelist, 3-symbol pos + 2 neg controls)"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (83-symbol whitelist, 3-symbol pos + 2 neg controls)"
   exit 0
 fi
 
@@ -279,6 +282,11 @@ fi
 V15_COUNT="$(grep -Ec '@@SLUICE_1\.5($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
 if [[ "$V15_COUNT" -ne 9 ]]; then
   echo "[FAIL] Target library expected 9 @@SLUICE_1.5 symbols, found $V15_COUNT: $TARGET_REAL" >&2
+  exit 1
+fi
+V16_COUNT="$(grep -Ec '@@SLUICE_1\.6($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+if [[ "$V16_COUNT" -ne 3 ]]; then
+  echo "[FAIL] Target library expected 3 @@SLUICE_1.6 symbols, found $V16_COUNT: $TARGET_REAL" >&2
   exit 1
 fi
 
@@ -1532,6 +1540,23 @@ if ! grep -q 'slc_thread_context_flags@SLUICE_1\.5' "$WORK_DIR/v2_neg_1_5.log"; 
   cat "$WORK_DIR/v2_neg_1_5.log" >&2
   exit 1
 fi
+# Wave 2 Part 3b negative control: importing a single @SLUICE_1.6 C symbol MUST be caught
+sed 's/V2_CHECK(gref\.release_raw(lease\.detach())\.has_value());/uint32_t tm = 0u; (void)slc_engine_get_trace_mask(eng.native_handle(), \&tm); V2_CHECK(gref.release_raw(lease.detach()).has_value());/' \
+  "$WORK_DIR/consumer_cxx_v2_1_0_only.cc" > "$WORK_DIR/consumer_cxx_v2_neg_1_6.cc"
+"$CXX_BIN" -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -O2 \
+  -I"$REPO_ROOT/include" -c "$WORK_DIR/consumer_cxx_v2_neg_1_6.cc" \
+  -o "$WORK_DIR/consumer_cxx_v2_neg_1_6.o"
+"$CXX_BIN" "$WORK_DIR/consumer_cxx_v2_neg_1_6.o" \
+  -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -o "$WORK_DIR/consumer_cxx_v2_neg_1_6"
+if verify_cxx_legacy_1_0_only "$WORK_DIR/consumer_cxx_v2_neg_1_6" > "$WORK_DIR/v2_neg_1_6.log" 2>&1; then
+  echo "[FAIL] Part 3b negative control (importing @SLUICE_1.6) unexpectedly passed!" >&2
+  exit 1
+fi
+if ! grep -q 'slc_engine_get_trace_mask@SLUICE_1\.6' "$WORK_DIR/v2_neg_1_6.log"; then
+  echo "[FAIL] Part 3b 1.6 negative control failed for unexpected reason:" >&2
+  cat "$WORK_DIR/v2_neg_1_6.log" >&2
+  exit 1
+fi
 
 # Wave D Part 3b + M10 + R2-M3: default coro::sync_wait (all 4 Task/ThrowingTask x no-disp/with-disp
 # overloads) MUST have ZERO @SLUICE_1.5 symbol-version creep even at -O0 -fno-inline (R3-M8/D-M13),
@@ -2335,7 +2360,7 @@ int main(void) {
     slc_op_storage_t st;
     slc_op_t op = NULL;
 
-    P6_CHECK(slc_abi_version() == TEST_ABI_VERSION_1_5);
+    P6_CHECK(slc_abi_version() >= TEST_ABI_VERSION_1_5);
     P6_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
     eopts.compute_threads = 2u;
     P6_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
@@ -2526,6 +2551,31 @@ if [[ "$V14_71_COUNT" -ne 71 ]]; then
   exit 1
 fi
 echo "Frozen v0.4.0 header SLUICE_1.4 -> SLUICE_1.5 compatibility probe passed (${SLC_1_4_COUNT}/7 SLUICE_1.4 UND exports + ${V14_71_COUNT}/71 TARGET_REAL name@@version diff-verified, direct TARGET_REAL link ZERO SLUICE_1.5 creep, deterministic 4-mod-8 & 36B/40B probes, LD_BIND_NOW=1)"
+
+# Part 7: Frozen v0.7.0 (SLUICE_1.5) 80-symbol header -> SLUICE_1.6 (83-symbol) compatibility probe
+if [[ -f "$REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" ]]; then
+  "$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -I"$REPO_ROOT/tests/abi/v1_5" \
+    "$REPO_ROOT/tests/test_v08_abi_v15_compat.c" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/consumer_1_5_direct"
+  P7_DYNSYMS="$(readelf -W --dyn-syms "$WORK_DIR/consumer_1_5_direct")"
+  if grep -Eq '@@?SLUICE_1\.6($|[[:space:]])' <<<"$P7_DYNSYMS"; then
+    echo "[FAIL] Part 7 consumer_1_5_direct unexpectedly referenced SLUICE_1.6 symbols!" >&2
+    exit 1
+  fi
+  timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_5_direct"
+
+  TOTAL_EXPORTS="$(grep -Ec '@@SLUICE_1\.[0-6]($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+  if [[ "$TOTAL_EXPORTS" -ne 83 ]]; then
+    echo "[FAIL] Part 7 TARGET_REAL expected 83 total versioned exports, found $TOTAL_EXPORTS" >&2
+    exit 1
+  fi
+  echo "Frozen v0.7.0 header SLUICE_1.5 -> SLUICE_1.6 compatibility probe passed (${TOTAL_EXPORTS}/83 versioned exports, ZERO SLUICE_1.6 creep, LD_BIND_NOW=1)"
+else
+  echo "[FAIL] Part 7 frozen v1.5 header missing: $REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" >&2
+  exit 1
+fi
 
 # Part 3c: include/sluice/asio.hpp ELF symbol-version creep gate (4 positive TUs + 7 negative controls).
 # Release gate requires --asio-include <real_asio_dir>; never silently falls back to mock.

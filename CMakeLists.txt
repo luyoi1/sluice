@@ -1498,6 +1498,68 @@ if(SLUICE_BUILD_TESTS)
         )
     endforeach()
 
+    # Wave 2 (SLUICE_1.6 TraceRing) tests
+    add_executable(test_v08_sluice16_trace_core
+        tests/test_v08_sluice16_trace_core.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v08_sluice16_trace_core PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_v08_sluice16_trace_core PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v08_sluice16_trace_core PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME test_v08_sluice16_trace_core COMMAND test_v08_sluice16_trace_core)
+    set_tests_properties(test_v08_sluice16_trace_core PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v08_c99_trace tests/test_v08_c99_trace.c)
+    target_link_libraries(test_v08_c99_trace PRIVATE Sluice::c)
+    set_target_properties(test_v08_c99_trace PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_v08_c99_trace PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+    add_test(NAME test_v08_c99_trace COMMAND test_v08_c99_trace)
+
+    add_executable(test_v08_abi_v15_compat tests/test_v08_abi_v15_compat.c)
+    target_include_directories(test_v08_abi_v15_compat BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/v1_5)
+    target_link_libraries(test_v08_abi_v15_compat PRIVATE sluice ${CMAKE_DL_LIBS})
+    set_target_properties(test_v08_abi_v15_compat PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_v08_abi_v15_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+    add_test(NAME test_v08_abi_v15_compat COMMAND test_v08_abi_v15_compat)
+
+    foreach(_w2_std 17 20)
+        set(_w2_tgt "test_v08_cxx_trace_cxx${_w2_std}")
+        add_executable(${_w2_tgt}
+            tests/test_v08_cxx_trace.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(${_w2_tgt} PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(${_w2_tgt} PROPERTIES
+            CXX_STANDARD ${_w2_std}
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(${_w2_tgt} PRIVATE
+            ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+            $<$<BOOL:${MSVC}>:/WX>
+        )
+        target_compile_definitions(${_w2_tgt} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+        add_test(NAME ${_w2_tgt} COMMAND ${_w2_tgt})
+        set_tests_properties(${_w2_tgt} PROPERTIES TIMEOUT 90)
+    endforeach()
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc
@@ -2426,6 +2488,19 @@ if(SLUICE_BUILD_EXAMPLES)
     )
     sluice_apply_coro_ubsan_workaround(example_cxx_streaming_committer_resize)
     add_test(NAME example_cxx_streaming_committer_resize COMMAND example_cxx_streaming_committer_resize)
+
+    add_executable(example_trace_chrome_json_export examples/trace_chrome_json_export.cc)
+    target_link_libraries(example_trace_chrome_json_export PRIVATE Sluice::c)
+    set_target_properties(example_trace_chrome_json_export PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_trace_chrome_json_export PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME example_trace_chrome_json_export COMMAND example_trace_chrome_json_export)
 
     add_executable(example_cxx17_raii_manual_pull_scope examples/cxx17_raii_manual_pull_scope.cc)
     target_link_libraries(example_cxx17_raii_manual_pull_scope PRIVATE Sluice::cxx Threads::Threads)

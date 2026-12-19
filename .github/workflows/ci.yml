@@ -543,6 +543,12 @@ jobs:
       - name: Run EngineCore Wakeup/Quiesce Mutation Self-Tests (8/8)
         run: python3 formal/check_engine_wakeup_quiesce.py --self-test
 
+      - name: Run SLUICE_1.6 TraceRing BFS Checker (4 scenarios)
+        run: python3 formal/check_trace_ring.py
+
+      - name: Run SLUICE_1.6 TraceRing Mutation Self-Tests
+        run: python3 formal/check_trace_ring.py --self-test
+
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 
@@ -585,12 +591,12 @@ jobs:
           DYLIB="$(pwd)/build-rel/libsluice.0.dylib"
           test -f "$DYLIB"
 
-          # 1. Verify exact 80 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          # 1. Verify exact 83 exported _slc_* symbols matching cmake/exports_whitelist.txt
           awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
           nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
           exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
           echo "Exported Mach-O symbols: $exp_count"
-          test "$exp_count" -eq 80
+          test "$exp_count" -eq 83
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
 
           # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
@@ -673,7 +679,7 @@ jobs:
           done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
-          # Export list must remain exact 80 _slc_* symbols even with TEST_HOOKS=ON
+          # Export list must remain exact 83 _slc_* symbols even with TEST_HOOKS=ON
           nm -gU build-hooks/libsluice.0.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
 
@@ -724,7 +730,7 @@ jobs:
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Audit Release DLL Exports (80 symbols) & LoadLibraryW Smoke
+      - name: Audit Release DLL Exports (83 symbols) & LoadLibraryW Smoke
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -987,7 +993,7 @@ jobs:
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
 
-      - name: Audit Hooks DLL Exports (still exact 80 symbols)
+      - name: Audit Hooks DLL Exports (still exact 83 symbols)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -1039,7 +1045,7 @@ jobs:
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
           cmake --install build-mingw --prefix install-mingw-shared
 
-      - name: Audit MinGW DLL Exports (80 symbols, EAT + Name Table) & LoadLibraryW Smoke
+      - name: Audit MinGW DLL Exports (83 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
           objdump -p build-mingw/libsluice.dll > build-mingw/exports_mingw.txt
           python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt

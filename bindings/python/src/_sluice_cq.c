@@ -452,13 +452,21 @@ static int cq_init(PySluiceCQ *self, PyObject *args, PyObject *kwds) {
 
 static PyObject *cq_fileno(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "CompletionQueue is closed");
+    }
     if (self->wake_ctx == NULL) {
+        slc_py_guard_leave(&self->guard);
         return slc_py_set_closed_err(st, "CompletionQueue is closed");
     }
 #if defined(_WIN32)
-    return PyLong_FromUnsignedLongLong((unsigned long long)self->wake_ctx->rfd);
+    uintptr_t rfd = self->wake_ctx->rfd;
+    slc_py_guard_leave(&self->guard);
+    return PyLong_FromUnsignedLongLong((unsigned long long)rfd);
 #else
-    return PyLong_FromLong((long)self->wake_ctx->rfd);
+    int rfd = self->wake_ctx->rfd;
+    slc_py_guard_leave(&self->guard);
+    return PyLong_FromLong((long)rfd);
 #endif
 }
 

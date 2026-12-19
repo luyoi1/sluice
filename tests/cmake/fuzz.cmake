@@ -33,3 +33,52 @@ set_target_properties(test_v081_fuzz_cgroup_topology PROPERTIES
 target_compile_options(test_v081_fuzz_cgroup_topology PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
 add_test(NAME test_v081_fuzz_cgroup_topology COMMAND test_v081_fuzz_cgroup_topology)
 set_tests_properties(test_v081_fuzz_cgroup_topology PROPERTIES TIMEOUT 60)
+
+option(SLUICE_BUILD_FUZZERS "Build additional standalone CTest fuzz drivers (ABI, telemetry, net)" OFF)
+if(SLUICE_BUILD_FUZZERS)
+    add_executable(test_fuzz_abi_negotiation "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_abi_negotiation.cc")
+    target_link_libraries(test_fuzz_abi_negotiation PRIVATE sluice Threads::Threads)
+    set_target_properties(test_fuzz_abi_negotiation PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_fuzz_abi_negotiation PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_fuzz_abi_negotiation COMMAND test_fuzz_abi_negotiation)
+    set_tests_properties(test_fuzz_abi_negotiation PROPERTIES TIMEOUT 60)
+
+    add_executable(test_fuzz_pftrace_otlp "${PROJECT_SOURCE_DIR}/modules/telemetry/fuzz/fuzz_pftrace_otlp.cc")
+    target_include_directories(test_fuzz_pftrace_otlp PRIVATE
+        "${PROJECT_SOURCE_DIR}/tests/fuzz"
+        "${PROJECT_SOURCE_DIR}/modules/telemetry/include"
+    )
+    target_link_libraries(test_fuzz_pftrace_otlp PRIVATE sluice Threads::Threads)
+    set_target_properties(test_fuzz_pftrace_otlp PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_fuzz_pftrace_otlp PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_fuzz_pftrace_otlp COMMAND test_fuzz_pftrace_otlp)
+    set_tests_properties(test_fuzz_pftrace_otlp PROPERTIES TIMEOUT 60)
+
+    add_executable(test_fuzz_http_framed_parser "${PROJECT_SOURCE_DIR}/modules/net/fuzz/fuzz_http_framed_parser.cc")
+    target_include_directories(test_fuzz_http_framed_parser PRIVATE
+        "${PROJECT_SOURCE_DIR}/tests/fuzz"
+        "${PROJECT_SOURCE_DIR}/modules/net/include"
+    )
+    target_link_libraries(test_fuzz_http_framed_parser PRIVATE sluice Threads::Threads)
+    set_target_properties(test_fuzz_http_framed_parser PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(test_fuzz_http_framed_parser PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} /EHs-c- /GR-)
+    else()
+        target_compile_options(test_fuzz_http_framed_parser PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} -fno-exceptions -fno-rtti)
+    endif()
+    add_test(NAME test_fuzz_http_framed_parser COMMAND test_fuzz_http_framed_parser)
+    set_tests_properties(test_fuzz_http_framed_parser PROPERTIES TIMEOUT 60)
+endif()
+

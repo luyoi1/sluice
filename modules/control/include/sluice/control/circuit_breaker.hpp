@@ -325,9 +325,22 @@ private:
     }
 
     void publish_open_until(uint64_t now_ns, uint64_t gen) noexcept {
-        open_until_ns_.store(
-            detail::sat_add_u64(now_ns, cfg_.open_duration_ns), std::memory_order_release);
-        open_until_gen_.store(gen, std::memory_order_release);
+        const uint64_t target_until = detail::sat_add_u64(now_ns, cfg_.open_duration_ns);
+        uint64_t cur_until = open_until_ns_.load(std::memory_order_relaxed);
+        while (target_until > cur_until &&
+               !open_until_ns_.compare_exchange_weak(
+                   cur_until, target_until, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+        uint64_t cur_gen = open_until_gen_.load(std::memory_order_acquire);
+        while (is_gen_newer(gen, cur_gen) &&
+               !open_until_gen_.compare_exchange_weak(
+                   cur_gen, gen, std::memory_order_release, std::memory_order_acquire)) {
+        }
+    }
+
+    [[nodiscard]] static constexpr bool is_gen_newer(uint64_t a, uint64_t b) noexcept {
+        const uint64_t diff = (a - b) & kGenMask;
+        return diff != 0u && (diff & (uint64_t{1u} << 47u)) == 0u;
     }
 
     void on_permit_success(uint64_t gen, bool half_open, uint64_t now_ns) noexcept {
@@ -375,7 +388,7 @@ private:
         if (succ_count == 0u) {
             return; // Superseded by a newer generation.
         }
-        if (succ_count >= cfg_.half_open_success_threshold) {
+        if (succ_count == cfg_.half_open_success_threshold) {
             // Clear stale Closed buckets before publishing Closed so no new Closed
             // caller can race against reset_buckets().
             reset_buckets();

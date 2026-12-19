@@ -80,7 +80,7 @@ struct alignas(kMicroCacheLineBytes) ByteCacheShard {
     // Line 2: Cold refill / shrink control
     alignas(kMicroCacheLineBytes) std::mutex refill_mu{};
     slc_lease_token_t backing_token = 0u;
-    int64_t backing_bytes = 0;
+    std::atomic<int64_t> backing_bytes{0};
     std::atomic<uint64_t> stat_refills{0u};
     std::atomic<uint64_t> stat_shrinks{0u};
     std::atomic<uint64_t> stat_reclaims{0u};
@@ -170,7 +170,8 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
         if (shrink <= 0) {
             return 0;
         }
-        const int64_t new_backing = shard.backing_bytes - shrink;
+        const int64_t cur_backing = shard.backing_bytes.load(std::memory_order_relaxed);
+        const int64_t new_backing = cur_backing - shrink;
         if (new_backing <= 0) {
             const slc_err_t rc = slc_gate_release(gate, shard.backing_token);
             if (rc != SLC_OK) {
@@ -178,14 +179,14 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
                 return 0;
             }
             shard.backing_token = 0u;
-            shard.backing_bytes = 0;
+            shard.backing_bytes.store(0, std::memory_order_release);
         } else {
             const slc_err_t rc = slc_gate_shrink_lease(gate, shard.backing_token, new_backing);
             if (rc != SLC_OK) {
                 shard.local_avail.fetch_add(shrink, std::memory_order_release);
                 return 0;
             }
-            shard.backing_bytes = new_backing;
+            shard.backing_bytes.store(new_backing, std::memory_order_release);
         }
         shard.stat_shrinks.fetch_add(1u, std::memory_order_relaxed);
         if (count_as_reclaim) {
@@ -256,14 +257,15 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
                     gate, nullptr, 0u, SLC_LANE_FAST, grow, &tok);
                 if (rc == SLC_OK) {
                     shard.backing_token = tok;
-                    shard.backing_bytes = grow;
+                    shard.backing_bytes.store(grow, std::memory_order_release);
                 }
                 return rc;
             }
+            const int64_t cur_backing = shard.backing_bytes.load(std::memory_order_relaxed);
             const slc_err_t rc = slc_gate_try_resize_lease(
-                gate, shard.backing_token, SLC_LANE_KEEP, shard.backing_bytes + grow);
+                gate, shard.backing_token, SLC_LANE_KEEP, cur_backing + grow);
             if (rc == SLC_OK) {
-                shard.backing_bytes += grow;
+                shard.backing_bytes.store(cur_backing + grow, std::memory_order_release);
             }
             return rc;
         };
@@ -544,10 +546,7 @@ cxx::Expected<ShardedByteCacheStats, cxx::Error> ShardedByteCache::stats() const
         if (rr > 0) {
             out.total_cached_idle += rr;
         }
-        if (s.refill_mu.try_lock()) {
-            out.total_backing_bytes += s.backing_bytes;
-            s.refill_mu.unlock();
-        }
+        out.total_backing_bytes += s.backing_bytes.load(std::memory_order_acquire);
     }
     return out;
 }
@@ -574,7 +573,7 @@ cxx::Status ShardedByteCache::close() noexcept {
         if (r > 0) {
             s.local_avail.fetch_add(r, std::memory_order_acq_rel);
         }
-        int64_t expected = s.backing_bytes;
+        int64_t expected = s.backing_bytes.load(std::memory_order_relaxed);
         if (!s.local_avail.compare_exchange_strong(
                 expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
             any_in_use = true;
@@ -587,11 +586,12 @@ cxx::Status ShardedByteCache::close() noexcept {
                 return cxx::Error::fork_poisoned;
             }
             if (rc != SLC_OK) {
-                s.local_avail.fetch_add(s.backing_bytes, std::memory_order_release);
+                s.local_avail.fetch_add(s.backing_bytes.load(std::memory_order_relaxed),
+                                        std::memory_order_release);
                 return cxx::from_raw_error(rc);
             }
             s.backing_token = 0u;
-            s.backing_bytes = 0;
+            s.backing_bytes.store(0, std::memory_order_release);
         }
     }
 

@@ -10,6 +10,7 @@ import sys
 ALLOWED_STD_HEADERS = {
     "atomic",
     "cassert",
+    "coroutine",
     "cstddef",
     "cstdint",
     "cstring",
@@ -19,6 +20,7 @@ ALLOWED_STD_HEADERS = {
 
 ALLOWED_SLUICE_HEADERS = {
     "sluice/sluice_c.h",
+    "sluice/cxx/coro.hpp",
     "sluice/cxx/error.hpp",
     "sluice/cxx/expected.hpp",
     "sluice/cxx/span.hpp",
@@ -36,6 +38,7 @@ HEADER_RANK = {
     "sluice/micro/micro_pool.hpp": 3,
     "sluice/micro/sharded_byte_cache.hpp": 3,
     "sluice/micro/bridge.hpp": 4,
+    "sluice/micro/coro_offload.hpp": 4,
     "sluice/micro.hpp": 5,
 }
 

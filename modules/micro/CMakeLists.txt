@@ -127,6 +127,26 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_micro_pool_zero_alloc COMMAND test_micro_pool_zero_alloc)
     set_tests_properties(test_micro_pool_zero_alloc PROPERTIES LABELS "mod_micro" TIMEOUT 60)
 
+    # C++20 zero-alloc CoroCqDispatcher offload bridge test
+    add_executable(test_micro_coro_offload tests/test_micro_coro_offload.cc)
+    target_link_libraries(test_micro_coro_offload PRIVATE Sluice::micro Sluice::cxx_coro Threads::Threads)
+    target_compile_definitions(test_micro_coro_offload PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    set_target_properties(test_micro_coro_offload PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
+        target_compile_options(test_micro_coro_offload PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    else()
+        target_compile_options(test_micro_coro_offload PRIVATE ${_slc_micro_test_opts})
+    endif()
+    if(COMMAND sluice_apply_coro_ubsan_workaround)
+        sluice_apply_coro_ubsan_workaround(test_micro_coro_offload)
+    endif()
+    add_test(NAME test_micro_coro_offload COMMAND test_micro_coro_offload)
+    set_tests_properties(test_micro_coro_offload PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(
@@ -143,5 +163,13 @@ if(SLUICE_BUILD_TESTS)
                     --run-self-test
         )
         set_tests_properties(test_micro_formal_deque PROPERTIES LABELS "mod_micro" TIMEOUT 30)
+
+        add_test(
+            NAME test_micro_formal_byte_cache
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_sharded_byte_cache.py"
+                    --run-self-test
+        )
+        set_tests_properties(test_micro_formal_byte_cache PROPERTIES LABELS "mod_micro" TIMEOUT 30)
     endif()
 endif()

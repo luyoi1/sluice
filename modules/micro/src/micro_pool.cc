@@ -143,26 +143,33 @@ void MicroLatch::wait() noexcept {
 
 namespace detail {
 
+inline void owner_inc(std::atomic<uint64_t>& c, uint64_t delta = 1u) noexcept {
+    c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+}
+
 struct alignas(kMicroCacheLineBytes) MicroWorker {
     BoundedChaseLevDeque deque{};
     BoundedMpscInbox bounded_inbox{};
     IntrusiveMpscInbox intrusive_inbox{};
 
-    // Owner-exclusive hot line
+    // Line A: Strictly owner-exclusive hot state (0 remote writes)
     alignas(kMicroCacheLineBytes) MicroTask lifo_slot{};
     uint32_t lifo_streak = 0u;
     uint32_t poll_tick = 0u;
     uint64_t rng_state = 0u;
-
-    // Relaxed telemetry counters (summed only in stats())
     std::atomic<uint64_t> stat_tasks_executed{0u};
     std::atomic<uint64_t> stat_steals_succeeded{0u};
     std::atomic<uint64_t> stat_lifo_hits{0u};
+    std::atomic<uint64_t> stat_local_pushes{0u};
     std::atomic<uint64_t> stat_parks{0u};
-    std::atomic<uint64_t> stat_wakeups{0u};
 
-    // Futex park word (isolated cache line)
+    // Line B: Remote producer-written counters (isolated from owner Line A)
+    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> stat_inbox_pushes{0u};
+    std::atomic<uint64_t> stat_batch_posts{0u};
+
+    // Line C: Futex park word & cross-thread wakeup counter (isolated from owner Line A)
     alignas(kMicroCacheLineBytes) std::atomic<uint32_t> park_word{kParkRunning};
+    std::atomic<uint64_t> stat_wakeups{0u};
 
     // Thread handle metadata
     OsThreadHandle thread_handle{};
@@ -196,6 +203,8 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     // Zone 3: Cold drain/close quiesce futex (M-4: seq_cst on drain_waiters_)
     alignas(kMicroCacheLineBytes) std::atomic<uint32_t> drain_waiters{0u};
     std::atomic<uint32_t> quiesce_word{0u};
+    std::atomic<uint64_t> stat_post_overloaded{0u};
+    std::atomic<uint64_t> stat_external_help_executed{0u};
 
     // Wakeup helpers
     void signal_worker_futex(uint32_t w) noexcept {
@@ -299,7 +308,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                     // Wait: we must NEVER drop drained items! Push to sibling inbox or run inline.
                     for (std::size_t k = idx + pushed; k < n; ++k) {
                         buf[k].fn(buf[k].ctx);
-                        me.stat_tasks_executed.fetch_add(1u, std::memory_order_relaxed);
+                        owner_inc(me.stat_tasks_executed);
                     }
                 } else if (pushed > 0u) {
                     notify_worker(w);
@@ -318,7 +327,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             if (me.intrusive_inbox.pop(it, gap_i)) {
                 if (!me.deque.try_push(it)) {
                     it.fn(it.ctx);
-                    me.stat_tasks_executed.fetch_add(1u, std::memory_order_relaxed);
+                    owner_inc(me.stat_tasks_executed);
                 }
             }
         }
@@ -336,7 +345,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             ++me.lifo_streak;
             out = me.lifo_slot;
             me.lifo_slot = MicroTask{};
-            me.stat_lifo_hits.fetch_add(1u, std::memory_order_relaxed);
+            owner_inc(me.stat_lifo_hits);
             return true;
         }
 
@@ -374,7 +383,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             me.lifo_streak = 0u;
             out = me.lifo_slot;
             me.lifo_slot = MicroTask{};
-            me.stat_lifo_hits.fetch_add(1u, std::memory_order_relaxed);
+            owner_inc(me.stat_lifo_hits);
             return true;
         }
 
@@ -401,11 +410,11 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                         if (pushed < (n - 1u)) {
                             for (std::size_t k = 1u + pushed; k < n; ++k) {
                                 buf[k].fn(buf[k].ctx);
-                                workers[self_w].stat_tasks_executed.fetch_add(1u, std::memory_order_relaxed);
+                                owner_inc(workers[self_w].stat_tasks_executed);
                             }
                         }
                     }
-                    workers[self_w].stat_steals_succeeded.fetch_add(n, std::memory_order_relaxed);
+                    owner_inc(workers[self_w].stat_steals_succeeded, n);
                     return true;
                 }
             } else {
@@ -440,7 +449,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     void execute_task(uint32_t w, MicroTask task) noexcept {
         assert(task.fn != nullptr);
         task.fn(task.ctx);
-        workers[w].stat_tasks_executed.fetch_add(1u, std::memory_order_relaxed);
+        owner_inc(workers[w].stat_tasks_executed);
     }
 
     void drain_remaining_on_exit(uint32_t w) noexcept {
@@ -608,7 +617,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
 
             // Step P6: Futex sleep
             if (me.park_word.load(std::memory_order_acquire) == kParkParked) {
-                me.stat_parks.fetch_add(1u, std::memory_order_relaxed);
+                owner_inc(me.stat_parks);
                 micro_futex_wait(&me.park_word, kParkParked);
             }
 
@@ -693,10 +702,12 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         for (uint32_t off = 0u; off < worker_count; ++off) {
             const uint32_t w = (start + off) % worker_count;
             if (workers[w].bounded_inbox.try_push(task)) {
+                workers[w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
                 notify_worker_inbox(w);
                 return cxx::Status::ok();
             }
         }
+        stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
         return cxx::Error::overloaded;
     }
 
@@ -724,6 +735,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             const uint32_t my_id = g_tls_worker_idx;
             const std::size_t pushed = workers[my_id].deque.try_push_batch(ptr, remaining);
             if (pushed > 0u) {
+                owner_inc(workers[my_id].stat_local_pushes, pushed);
                 accepted += pushed;
                 ptr += pushed;
                 remaining -= pushed;
@@ -734,6 +746,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
 
         if (remaining == 0u) {
+            workers[g_tls_worker_idx].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
             return accepted;
         }
 
@@ -748,6 +761,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             const std::size_t want = (remaining < chunk_target) ? remaining : chunk_target;
             const std::size_t pushed = workers[w].bounded_inbox.try_push_batch(ptr, want);
             if (pushed > 0u) {
+                workers[w].stat_inbox_pushes.fetch_add(pushed, std::memory_order_relaxed);
                 notify_worker_inbox(w);
                 accepted += pushed;
                 ptr += pushed;
@@ -760,6 +774,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             const uint32_t w = (start + off) % worker_count;
             const std::size_t pushed = workers[w].bounded_inbox.try_push_batch(ptr, remaining);
             if (pushed > 0u) {
+                workers[w].stat_inbox_pushes.fetch_add(pushed, std::memory_order_relaxed);
                 notify_worker_inbox(w);
                 accepted += pushed;
                 ptr += pushed;
@@ -768,8 +783,10 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
 
         if (accepted == 0u) {
+            stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
             return cxx::Error::overloaded;
         }
+        workers[start].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
         return accepted;
     }
 
@@ -790,6 +807,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         if (!workers[w].intrusive_inbox.push_node(&node)) {
             return cxx::Error::busy;
         }
+        workers[w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
         notify_worker_inbox(w);
         return cxx::Status::ok();
     }
@@ -849,6 +867,8 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
 
         const uint32_t w = next_rr_worker();
         workers[w].intrusive_inbox.push_armed_chain(first, last, count);
+        workers[w].stat_inbox_pushes.fetch_add(count, std::memory_order_relaxed);
+        workers[w].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
         notify_worker_inbox(w);
         return cxx::Status::ok();
     }
@@ -867,12 +887,14 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         MicroWorker& me = workers[my_id];
         if (me.lifo_slot.fn == nullptr) {
             me.lifo_slot = task;
+            owner_inc(me.stat_local_pushes);
             return cxx::Status::ok();
         }
         // Displace older LIFO task into stealable storage first so failure never drops work.
         const MicroTask older = me.lifo_slot;
         if (me.deque.try_push(older)) {
             me.lifo_slot = task;
+            owner_inc(me.stat_local_pushes);
             notify_worker(my_id);
             return cxx::Status::ok();
         }
@@ -880,10 +902,12 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             const uint32_t w = (my_id + off) % worker_count;
             if (workers[w].bounded_inbox.try_push(older)) {
                 me.lifo_slot = task;
+                owner_inc(me.stat_local_pushes);
                 notify_worker_inbox(w);
                 return cxx::Status::ok();
             }
         }
+        stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
         return cxx::Error::overloaded;
     }
 
@@ -918,6 +942,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 got = try_steal_from_any(worker_count, rng, task, false);
                 if (got) {
                     task.fn(task.ctx);
+                    stat_external_help_executed.fetch_add(1u, std::memory_order_relaxed);
                     continue;
                 }
             }
@@ -950,6 +975,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 } else if (try_steal_from_any(worker_count, rng, task, false)) {
                     latch.waiters_.fetch_sub(1u, std::memory_order_release);
                     task.fn(task.ctx);
+                    stat_external_help_executed.fetch_add(1u, std::memory_order_relaxed);
                     continue;
                 }
                 micro_futex_wait(&latch.count_, cur);
@@ -982,7 +1008,12 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             out.lifo_hits += workers[i].stat_lifo_hits.load(std::memory_order_relaxed);
             out.parks += workers[i].stat_parks.load(std::memory_order_relaxed);
             out.wakeups += workers[i].stat_wakeups.load(std::memory_order_relaxed);
+            out.tasks_pushed += workers[i].stat_local_pushes.load(std::memory_order_relaxed);
+            out.tasks_pushed += workers[i].stat_inbox_pushes.load(std::memory_order_relaxed);
+            out.batch_posts += workers[i].stat_batch_posts.load(std::memory_order_relaxed);
         }
+        out.post_overloaded = stat_post_overloaded.load(std::memory_order_relaxed);
+        out.external_help_executed = stat_external_help_executed.load(std::memory_order_relaxed);
         return out;
     }
 };

@@ -30,6 +30,10 @@ struct MicroPoolStats {
     uint64_t lifo_hits = 0u;
     uint64_t parks = 0u;
     uint64_t wakeups = 0u;
+    uint64_t tasks_pushed = 0u;
+    uint64_t batch_posts = 0u;
+    uint64_t post_overloaded = 0u;
+    uint64_t external_help_executed = 0u;
 };
 
 class SLUICE_MICRO_API MicroPoolRef {

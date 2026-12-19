@@ -2486,6 +2486,41 @@ if(SLUICE_BUILD_TESTS)
             add_test(NAME test_asio_l2_contract_mock_cxx17 COMMAND test_asio_l2_contract_mock_cxx17)
         endif()
     endif()
+
+    # Track 2B (v0.8.1): Deterministic model-driven fuzz/soak suite (0-ABI, zero external deps)
+    foreach(_fuzz_tgt IN ITEMS
+        ordered_committer
+        gate_lane
+        trace_ring)
+        add_executable(test_v081_fuzz_${_fuzz_tgt} tests/fuzz/fuzz_${_fuzz_tgt}.cc)
+        target_link_libraries(test_v081_fuzz_${_fuzz_tgt} PRIVATE sluice Threads::Threads)
+        set_target_properties(test_v081_fuzz_${_fuzz_tgt} PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_v081_fuzz_${_fuzz_tgt} PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        add_test(NAME test_v081_fuzz_${_fuzz_tgt} COMMAND test_v081_fuzz_${_fuzz_tgt})
+        set_tests_properties(test_v081_fuzz_${_fuzz_tgt} PROPERTIES TIMEOUT 60)
+    endforeach()
+
+    add_executable(test_v081_fuzz_cgroup_topology
+        tests/fuzz/fuzz_cgroup_topology.cc
+        src/core/cgroup_topology.cc
+    )
+    target_include_directories(test_v081_fuzz_cgroup_topology PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz
+    )
+    target_link_libraries(test_v081_fuzz_cgroup_topology PRIVATE Threads::Threads)
+    set_target_properties(test_v081_fuzz_cgroup_topology PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v081_fuzz_cgroup_topology PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v081_fuzz_cgroup_topology COMMAND test_v081_fuzz_cgroup_topology)
+    set_tests_properties(test_v081_fuzz_cgroup_topology PROPERTIES TIMEOUT 60)
 endif()
 
 if(SLUICE_BUILD_EXAMPLES)

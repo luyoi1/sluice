@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-19
+
+### Added
+- **Opt-In `modules/micro` (`Sluice::micro`, `-DSLUICE_BUILD_MODULE_MICRO=ON`, default `OFF`)**:
+  - Added Apple Silicon 128 B cache-line-isolated work-stealing `MicroPool` (`BoundedChaseLevDeque` with C++20 release-sequence `bottom_.store(b, release)`, linearizable single-CAS `steal_batch`, owner-private LIFO slot, Vyukov/Intrusive MPSC inboxes, `post_batch()`, Dekker `EventCount`/`parked_mask_` wakeup via Darwin `<os/os_sync_wait_on_address.h>`, and zero-alloc `drain()`/`close()` quiesce).
+  - Added `ShardedByteCache` over public `Sluice::cxx::ByteGate` (0 core ABI changes, exact byte conservation, `pthread_atfork`/`getpid()` guard returning `SLC_ERR_FORK_POISONED`).
+  - Wired `Sluice::micro` curves (`micro_post`, `micro_post_batch`, `sharded_byte_cache`) into `benchmarks/micro_vs_core_bench.cc` (`benchmarks/CMakeLists.txt`).
+  - Added `modules/micro/formal/check_micro_deque.py` (4 scenarios, 25,055 states + 6 `--self-test` mutations), `check_micro_includes.py`, and 7 `mod_micro` CTest suites (totaling **11/11** formal BFS checkers across the repository).
+- **Opt-In `modules/net` (`Sluice::net`, macOS `kqueue`, `-DSLUICE_BUILD_MODULE_NET=ON`, default `OFF`)**:
+  - Added caller-driven zero-hidden-thread `NetLoop` + `KqueueReactor` bridging `CompletionQueue::wake_fn` via `EVFILT_USER` (`EV_ADD | EV_CLEAR` + `NOTE_TRIGGER`, `SLC_THREAD_CTX_IN_WAKE_FN` legal, Lifetime C teardown strictly enforcing `slc_cq_close` + `slc_cq_destroy == SLC_OK` before `close(kq_fd)`).
+  - Added 5-state `IoOpNode` proactor-compatible state machine, `TcpListener` / `TcpStream` (`FD_CLOEXEC`/`O_NONBLOCK`/`SO_NOSIGPIPE`, fork guard), `SLUICE_1.7` `net::with_timeout` (`NetOpTimeoutAwaiter`/`NetTaskTimeoutAwaiter`), `ByteGate` `async_read_leased` backpressure/shrink, `OrderedFrameWriter` (`CoroManualPullBridge` `MANUAL_PULL` framed egress), and `net_leased_echo_server` example.
+  - Public headers strictly free of OS headers (`check_net_includes.py` 9/9 clean); added `modules/net/formal/check_net_op_lifecycle.py` (160 states + 6 `--self-test` mutations) and 8 `mod_net` CTest suites.
+- **Opt-In `modules/coro_ext` (`Sluice::coro_ext`, `-DSLUICE_BUILD_MODULE_CORO_EXT=ON`, default `OFF`)**:
+  - Added header-only C++20 zero-alloc bounded `AsyncChannel<T, Capacity>` (MPSC/MPMC, 4-state `WaiterState`, unlock-before-resume, `TimedChannelAwaiter` `send_for`/`recv_for`, `GateAsyncChannel` / `LeasedItem<T>`) and `AsyncGenerator<T>` pull stream (`PullResult<T>`, symmetric transfer $O(1)$ stack depth across 100k yields, `CoroFrameArena` OOM `Error::no_mem`, `from_channel`/`to_channel` adapters).
+  - Added 6 `mod_coro_ext` CTest suites (dual no-exc `-DSLUICE_CXX_FORBID_HEAP_ALLOC=1` + `_exc` + 2 negative-compile guards).
+- **Zero Core ABI Impact**: Core `SLUICE_1.0`..`1.7` remains strictly frozen at **93** exported symbols (`libsluice.0.11.0.dylib`, `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`); default `OFF` builds emit 112 CTests with zero module leakage.
+
+### Fixed
+- **`ShardedByteCache::close()` (`modules/micro/src/sharded_byte_cache.cc`)**: Atomically claim `s.backing_bytes -> 0` on `s.local_avail` via `compare_exchange_strong` before calling `slc_gate_release` (preventing race with concurrent fast-path `try_acquire()`).
+- **`modules/net` Review Fixes (`net_loop.hpp`, `kqueue_reactor.cc`, `tcp.hpp`)**: Moved `reactor_.clear_wake_pending_seq_cst()` before Step 1 to close the C `slc_cq_t` lost-wakeup window; switched `changelist_` coalescing to scan backwards; guarded `AcceptAwaiter::await_resume()` against same-tick `listener.close()` (preventing null-deref and accepted FD leak). Also switched `NetLoop::shutdown()` to non-blocking `cq_disp_.try_shutdown()`.
+
 ## [0.10.0] - 2026-12-19
 
 ### Added

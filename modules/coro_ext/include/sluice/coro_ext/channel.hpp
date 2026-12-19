@@ -1810,8 +1810,8 @@ private:
         if (!lease_res) {
             co_return ::sluice::cxx::Status(lease_res.error());
         }
-        co_return co_await ch_.send(
-            target, LeasedItem<T>{std::move(item), std::move(*lease_res)}, eff_cancel);
+        LeasedItem<T> leased{std::move(item), std::move(*lease_res)};
+        co_return co_await ch_.send(target, std::move(leased), eff_cancel);
     }
 
     template <typename Arena>
@@ -1838,8 +1838,8 @@ private:
         if (!lease_res) {
             co_return ::sluice::cxx::Status(lease_res.error());
         }
-        co_return co_await ch_.send(
-            *cq_disp, LeasedItem<T>{std::move(item), std::move(*lease_res)}, eff_cancel);
+        LeasedItem<T> leased{std::move(item), std::move(*lease_res)};
+        co_return co_await ch_.send(*cq_disp, std::move(leased), eff_cancel);
     }
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
@@ -1860,8 +1860,8 @@ private:
         if (!lease_res) {
             co_return ::sluice::cxx::Status(lease_res.error());
         }
-        co_return co_await ch_.send(
-            target, LeasedItem<T>{std::move(item), std::move(*lease_res)}, eff_cancel);
+        LeasedItem<T> leased{std::move(item), std::move(*lease_res)};
+        co_return co_await ch_.send(target, std::move(leased), eff_cancel);
     }
 
     ::sluice::cxx::coro::Task<::sluice::cxx::Status> send_coro_cq_heap(
@@ -1885,8 +1885,8 @@ private:
         if (!lease_res) {
             co_return ::sluice::cxx::Status(lease_res.error());
         }
-        co_return co_await ch_.send(
-            *cq_disp, LeasedItem<T>{std::move(item), std::move(*lease_res)}, eff_cancel);
+        LeasedItem<T> leased{std::move(item), std::move(*lease_res)};
+        co_return co_await ch_.send(*cq_disp, std::move(leased), eff_cancel);
     }
 #endif
 

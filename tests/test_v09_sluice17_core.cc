@@ -456,12 +456,16 @@ void test_cq_stats_concurrent() {
         }
     });
 
+    std::vector<slc_cq_node_t> nodes(kProducers);
+    for (int p = 0; p < kProducers; ++p) {
+        T17_CHECK(slc_cq_node_init(&nodes[p], sizeof(nodes[p])) == SLC_OK);
+    }
+
     std::vector<std::thread> producers;
     producers.reserve(kProducers);
     for (int p = 0; p < kProducers; ++p) {
         producers.emplace_back([&, p]() {
-            slc_cq_node_t node;
-            T17_CHECK(slc_cq_node_init(&node, sizeof(node)) == SLC_OK);
+            slc_cq_node_t& node = nodes[p];
             for (int i = 0; i < kPerProducer; ++i) {
                 while (slc_cq_post(cq, &node, nullptr, static_cast<uint64_t>(p * 1000 + i), SLC_OK) ==
                        SLC_ERR_BUSY) {

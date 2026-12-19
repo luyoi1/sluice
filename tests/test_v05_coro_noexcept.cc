@@ -1276,10 +1276,10 @@ int main() {
 
     // 7. Symmetric Transfer stack depth
     {
-#if defined(__SANITIZE_ADDRESS__) && defined(__GNUC__) && !defined(__clang__)
-        // GCC Bug 100897: ASan instrumentation disables sibling-call tail recursion
-        // on C++20 coroutine symmetric transfer and adds stack redzones per frame.
-        constexpr int kSteps = 1000;
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+        // GCC Bug 100897: sanitizer instrumentation disables sibling-call tail recursion
+        // on C++20 coroutine symmetric transfer and adds stack redzones/epilogues per frame.
+        constexpr int kSteps = 2'000;
 #elif defined(__OPTIMIZE__)
         constexpr int kSteps = 100000;
 #else

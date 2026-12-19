@@ -21,6 +21,17 @@
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 
 std::atomic<uint64_t> g_alloc_count{0u};
@@ -89,19 +100,28 @@ void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept 
     aligned_free_raw(p);
 }
 #endif
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 

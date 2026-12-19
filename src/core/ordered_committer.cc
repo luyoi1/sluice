@@ -776,7 +776,6 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         }
     }
 
-    drain_active_ = false;
     const bool reached_terminal = failed_ || closing_ || is_stream_complete_locked();
     if (reached_terminal && !done_) {
         done_ = true;
@@ -788,24 +787,39 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
             ready_node = try_arm_ready_notify_locked(&ready_cq);
         }
     }
+
+    if (done_node != nullptr || ready_node != nullptr) {
+        mu_.unlock();
+        bool enqueue_ok = true;
+        if (done_node != nullptr) {
+            assert(done_cq != nullptr);
+            done_node->aux_ptr = nullptr;
+            if (!done_cq->enqueue_link(&done_node->link)) {
+                enqueue_ok = false;
+            }
+        }
+        if (enqueue_ok && ready_node != nullptr) {
+            assert(ready_cq != nullptr);
+            if (!ready_cq->enqueue_link(&ready_node->link)) {
+                enqueue_ok = false;
+            }
+        }
+        mu_.lock();
+        drain_active_ = false;
+        cv_.notify_all();
+        mu_.unlock();
+        if (out_drained != nullptr) {
+            *out_drained = drained;
+        }
+        return enqueue_ok ? ret_rc : SLC_ERR_FORK_POISONED;
+    }
+
+    drain_active_ = false;
     cv_.notify_all();
     mu_.unlock();
 
     if (out_drained != nullptr) {
         *out_drained = drained;
-    }
-    if (done_node != nullptr) {
-        assert(done_cq != nullptr);
-        done_node->aux_ptr = nullptr;
-        if (!done_cq->enqueue_link(&done_node->link)) {
-            return SLC_ERR_FORK_POISONED;
-        }
-    }
-    if (ready_node != nullptr) {
-        assert(ready_cq != nullptr);
-        if (!ready_cq->enqueue_link(&ready_node->link)) {
-            return SLC_ERR_FORK_POISONED;
-        }
     }
     return ret_rc;
 }
@@ -945,19 +959,24 @@ void OrderedCommitterCore::drain_loop() noexcept {
             return;
         }
     }
-    drain_scheduled_ = false;
     if (is_stream_complete_locked() || failed_ || closing_) {
         done_ = true;
         stat_done_.store(1u, std::memory_order_release);
         fire_node = take_notify_if_done_locked(&fire_cq);
     }
-    cv_.notify_all();
-    mu_.unlock();
-
     if (fire_node != nullptr) {
+        mu_.unlock();
         fire_node->aux_ptr = nullptr;
         (void)fire_cq->enqueue_link(&fire_node->link);
+        mu_.lock();
+        drain_scheduled_ = false;
+        cv_.notify_all();
+        mu_.unlock();
+        return;
     }
+    drain_scheduled_ = false;
+    cv_.notify_all();
+    mu_.unlock();
 }
 
 slc_err_t OrderedCommitterCore::notify_on_done(CompletionQueueCore* cq, slc_cq_node_t* raw_node,
@@ -1028,7 +1047,7 @@ slc_err_t OrderedCommitterCore::wait_all(uint32_t* out_err_ord, slc_err_t* out_e
     }
 
     LockGuard lk(mu_);
-    while (!done_ || closing_cleanup_active_) {
+    while (!done_ || drain_scheduled_ || drain_active_ || closing_cleanup_active_) {
         if ((closing_cleanup_active_ &&
              platform_thread_id_equal(platform_current_thread_id(), closing_cleanup_tid_)) ||
             (drain_cb_active_ &&

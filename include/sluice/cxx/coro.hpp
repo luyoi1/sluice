@@ -883,7 +883,10 @@ class UnwrapAwaiter {
         std::is_const_v<std::remove_reference_t<ExpT>>,
         std::add_lvalue_reference_t<std::add_const_t<ValueT>>,
         std::add_lvalue_reference_t<ValueT>>;
-    using ResumeRetT = std::conditional_t<kIsLvalueBorrow, LvalueRefT, ValueT>;
+    using ResumeRetT = std::conditional_t<
+        std::is_void_v<ValueT>,
+        void,
+        std::conditional_t<kIsLvalueBorrow, LvalueRefT, ValueT>>;
 
     static constexpr bool kEmplaceErrorNothrow = []() constexpr noexcept {
         if constexpr (kIsLvalueBorrow) {

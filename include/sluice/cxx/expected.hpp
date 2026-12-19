@@ -751,7 +751,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) & {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, T&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, T&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
         if (this->has_val_) {
@@ -762,7 +762,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) const& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, const T&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const T&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
         if (this->has_val_) {
@@ -773,7 +773,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) && {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, T&&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, T&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
         if (this->has_val_) {
@@ -784,7 +784,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) const&& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, const T&&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const T&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
         if (this->has_val_) {
@@ -795,7 +795,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) & {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&, T&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn, T&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
             return Ret(unexpect, this->err_);
@@ -810,7 +810,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) const& {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&, const T&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn, const T&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
             return Ret(unexpect, this->err_);
@@ -825,7 +825,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) && {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&, T&&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn, T&&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
             return Ret(unexpect, std::move(this->err_));
@@ -840,7 +840,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) const&& {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&, const T&&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn, const T&&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
             return Ret(unexpect, std::move(this->err_));
@@ -855,7 +855,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) & {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, E&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
         if (this->has_val_) {
@@ -866,7 +866,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) const& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, const E&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
         if (this->has_val_) {
@@ -877,7 +877,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) && {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, E&&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
         if (this->has_val_) {
@@ -888,7 +888,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) const&& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, const E&&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
         if (this->has_val_) {
@@ -899,7 +899,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) & {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, E&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, E&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
             return Ret(in_place, this->val_);
@@ -909,7 +909,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, const E&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
             return Ret(in_place, this->val_);
@@ -919,7 +919,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) && {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, E&&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, E&&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
@@ -929,7 +929,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) const&& {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, const E&&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
@@ -951,156 +951,427 @@ template <typename T, typename E>
     return !(lhs == rhs);
 }
 
+namespace detail {
+
+template <typename E,
+          bool TriviallyDestructible = std::is_trivially_destructible_v<E>>
+struct expected_void_storage {
+    union {
+        unsigned char dummy_;
+        E err_;
+    };
+    bool has_val_;
+
+    constexpr expected_void_storage() noexcept
+        : dummy_(0), has_val_(true) {}
+
+    constexpr expected_void_storage(const expected_void_storage&) = default;
+    constexpr expected_void_storage(expected_void_storage&&) = default;
+    constexpr expected_void_storage& operator=(const expected_void_storage&) = default;
+    constexpr expected_void_storage& operator=(expected_void_storage&&) = default;
+
+    constexpr explicit expected_void_storage(in_place_t) noexcept
+        : dummy_(0), has_val_(true) {}
+
+    constexpr explicit expected_void_storage(expected_no_init_t) noexcept
+        : dummy_(0), has_val_(false) {}
+
+    template <typename... Args>
+    constexpr explicit expected_void_storage(unexpect_t, Args&&... args) noexcept(
+        std::is_nothrow_constructible_v<E, Args&&...>)
+        : err_(std::forward<Args>(args)...), has_val_(false) {}
+
+    ~expected_void_storage() = default;
+
+    constexpr void mark_value_active() noexcept {
+        dummy_ = 0;
+        has_val_ = true;
+    }
+
+    constexpr void mark_error_active() noexcept {
+        has_val_ = false;
+    }
+};
+
+template <typename E>
+struct expected_void_storage<E, false> {
+    union {
+        unsigned char dummy_;
+        E err_;
+    };
+    bool has_val_;
+    bool active_;
+
+    constexpr expected_void_storage() noexcept
+        : dummy_(0), has_val_(true), active_(true) {}
+
+    expected_void_storage(const expected_void_storage&) = default;
+    expected_void_storage(expected_void_storage&&) = default;
+    expected_void_storage& operator=(const expected_void_storage&) = default;
+    expected_void_storage& operator=(expected_void_storage&&) = default;
+
+    constexpr explicit expected_void_storage(in_place_t) noexcept
+        : dummy_(0), has_val_(true), active_(true) {}
+
+    constexpr explicit expected_void_storage(expected_no_init_t) noexcept
+        : dummy_(0), has_val_(false), active_(false) {}
+
+    template <typename... Args>
+    constexpr explicit expected_void_storage(unexpect_t, Args&&... args) noexcept(
+        std::is_nothrow_constructible_v<E, Args&&...>)
+        : err_(std::forward<Args>(args)...), has_val_(false), active_(true) {}
+
+    ~expected_void_storage() noexcept {
+        if (active_ && !has_val_) {
+            err_.~E();
+        }
+    }
+
+    constexpr void mark_value_active() noexcept {
+        dummy_ = 0;
+        has_val_ = true;
+        active_ = true;
+    }
+
+    constexpr void mark_error_active() noexcept {
+        has_val_ = false;
+        active_ = true;
+    }
+};
+
+template <typename E>
+struct expected_void_operations_base : expected_void_storage<E> {
+    using base_t = expected_void_storage<E>;
+    using base_t::base_t;
+
+    void copy_construct_from(const expected_void_operations_base& other) noexcept(
+        std::is_nothrow_copy_constructible_v<E>) {
+        if (!other.has_val_) {
+            ::new (static_cast<void*>(std::addressof(this->err_))) E(other.err_);
+            this->mark_error_active();
+        } else {
+            this->mark_value_active();
+        }
+    }
+
+    void move_construct_from(expected_void_operations_base&& other) noexcept(
+        std::is_nothrow_move_constructible_v<E>) {
+        if (!other.has_val_) {
+            ::new (static_cast<void*>(std::addressof(this->err_))) E(std::move(other.err_));
+            this->mark_error_active();
+        } else {
+            this->mark_value_active();
+        }
+    }
+
+    void copy_assign_from(const expected_void_operations_base& other) noexcept(
+        std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_copy_assignable_v<E>) {
+        if (this->has_val_ && !other.has_val_) {
+            ::new (static_cast<void*>(std::addressof(this->err_))) E(other.err_);
+            this->has_val_ = false;
+        } else if (!this->has_val_ && other.has_val_) {
+            this->err_.~E();
+            this->dummy_ = 0;
+            this->has_val_ = true;
+        } else if (!this->has_val_ && !other.has_val_) {
+            this->err_ = other.err_;
+        }
+    }
+
+    void move_assign_from(expected_void_operations_base&& other) noexcept(
+        std::is_nothrow_move_constructible_v<E> && std::is_nothrow_move_assignable_v<E>) {
+        if (this->has_val_ && !other.has_val_) {
+            ::new (static_cast<void*>(std::addressof(this->err_))) E(std::move(other.err_));
+            this->has_val_ = false;
+        } else if (!this->has_val_ && other.has_val_) {
+            this->err_.~E();
+            this->dummy_ = 0;
+            this->has_val_ = true;
+        } else if (!this->has_val_ && !other.has_val_) {
+            this->err_ = std::move(other.err_);
+        }
+    }
+};
+
+template <typename E,
+          bool TriviallyCopyCtor = std::is_trivially_copy_constructible_v<E>,
+          bool CopyConstructible = std::is_copy_constructible_v<E>>
+struct expected_void_copy_base : expected_void_operations_base<E> {
+    using base_t = expected_void_operations_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_base() = default;
+    expected_void_copy_base(const expected_void_copy_base&) = default;
+    expected_void_copy_base(expected_void_copy_base&&) = default;
+    expected_void_copy_base& operator=(const expected_void_copy_base&) = default;
+    expected_void_copy_base& operator=(expected_void_copy_base&&) = default;
+};
+
+template <typename E>
+struct expected_void_copy_base<E, false, true> : expected_void_operations_base<E> {
+    using base_t = expected_void_operations_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_base() = default;
+    expected_void_copy_base(const expected_void_copy_base& other) noexcept(
+        std::is_nothrow_copy_constructible_v<E>)
+        : base_t(expected_no_init_t{}) {
+        this->copy_construct_from(other);
+    }
+    expected_void_copy_base(expected_void_copy_base&&) = default;
+    expected_void_copy_base& operator=(const expected_void_copy_base&) = default;
+    expected_void_copy_base& operator=(expected_void_copy_base&&) = default;
+};
+
+template <typename E, bool TriviallyCopyCtor>
+struct expected_void_copy_base<E, TriviallyCopyCtor, false> : expected_void_operations_base<E> {
+    using base_t = expected_void_operations_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_base() = default;
+    expected_void_copy_base(const expected_void_copy_base&) = delete;
+    expected_void_copy_base(expected_void_copy_base&&) = default;
+    expected_void_copy_base& operator=(const expected_void_copy_base&) = default;
+    expected_void_copy_base& operator=(expected_void_copy_base&&) = default;
+};
+
+template <typename E,
+          bool TriviallyMoveCtor = std::is_trivially_move_constructible_v<E>,
+          bool MoveConstructible = std::is_move_constructible_v<E>>
+struct expected_void_move_base : expected_void_copy_base<E> {
+    using base_t = expected_void_copy_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_base() = default;
+    expected_void_move_base(const expected_void_move_base&) = default;
+    expected_void_move_base(expected_void_move_base&&) = default;
+    expected_void_move_base& operator=(const expected_void_move_base&) = default;
+    expected_void_move_base& operator=(expected_void_move_base&&) = default;
+};
+
+template <typename E>
+struct expected_void_move_base<E, false, true> : expected_void_copy_base<E> {
+    using base_t = expected_void_copy_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_base() = default;
+    expected_void_move_base(const expected_void_move_base&) = default;
+    expected_void_move_base(expected_void_move_base&& other) noexcept(
+        std::is_nothrow_move_constructible_v<E>)
+        : base_t(expected_no_init_t{}) {
+        this->move_construct_from(std::move(other));
+    }
+    expected_void_move_base& operator=(const expected_void_move_base&) = default;
+    expected_void_move_base& operator=(expected_void_move_base&&) = default;
+};
+
+template <typename E, bool TriviallyMoveCtor>
+struct expected_void_move_base<E, TriviallyMoveCtor, false> : expected_void_copy_base<E> {
+    using base_t = expected_void_copy_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_base() = default;
+    expected_void_move_base(const expected_void_move_base&) = default;
+    expected_void_move_base(expected_void_move_base&&) = delete;
+    expected_void_move_base& operator=(const expected_void_move_base&) = default;
+    expected_void_move_base& operator=(expected_void_move_base&&) = default;
+};
+
+template <typename E,
+          bool TriviallyCopyAssign =
+              std::is_trivially_destructible_v<E> &&
+              std::is_trivially_copy_constructible_v<E> &&
+              std::is_trivially_copy_assignable_v<E>,
+          bool CopyAssignable =
+              std::is_copy_constructible_v<E> && std::is_copy_assignable_v<E>>
+struct expected_void_copy_assign_base : expected_void_move_base<E> {
+    using base_t = expected_void_move_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_assign_base() = default;
+    expected_void_copy_assign_base(const expected_void_copy_assign_base&) = default;
+    expected_void_copy_assign_base(expected_void_copy_assign_base&&) = default;
+    expected_void_copy_assign_base& operator=(const expected_void_copy_assign_base&) = default;
+    expected_void_copy_assign_base& operator=(expected_void_copy_assign_base&&) = default;
+};
+
+template <typename E>
+struct expected_void_copy_assign_base<E, false, true> : expected_void_move_base<E> {
+    using base_t = expected_void_move_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_assign_base() = default;
+    expected_void_copy_assign_base(const expected_void_copy_assign_base&) = default;
+    expected_void_copy_assign_base(expected_void_copy_assign_base&&) = default;
+    expected_void_copy_assign_base& operator=(const expected_void_copy_assign_base& other) noexcept(
+        std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_copy_assignable_v<E>) {
+        if (this != &other) {
+            this->copy_assign_from(other);
+        }
+        return *this;
+    }
+    expected_void_copy_assign_base& operator=(expected_void_copy_assign_base&&) = default;
+};
+
+template <typename E, bool TriviallyCopyAssign>
+struct expected_void_copy_assign_base<E, TriviallyCopyAssign, false> : expected_void_move_base<E> {
+    using base_t = expected_void_move_base<E>;
+    using base_t::base_t;
+
+    expected_void_copy_assign_base() = default;
+    expected_void_copy_assign_base(const expected_void_copy_assign_base&) = default;
+    expected_void_copy_assign_base(expected_void_copy_assign_base&&) = default;
+    expected_void_copy_assign_base& operator=(const expected_void_copy_assign_base&) = delete;
+    expected_void_copy_assign_base& operator=(expected_void_copy_assign_base&&) = default;
+};
+
+template <typename E,
+          bool TriviallyMoveAssign =
+              std::is_trivially_destructible_v<E> &&
+              std::is_trivially_move_constructible_v<E> &&
+              std::is_trivially_move_assignable_v<E>,
+          bool MoveAssignable =
+              std::is_move_constructible_v<E> && std::is_move_assignable_v<E>>
+struct expected_void_move_assign_base : expected_void_copy_assign_base<E> {
+    using base_t = expected_void_copy_assign_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_assign_base() = default;
+    expected_void_move_assign_base(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base(expected_void_move_assign_base&&) = default;
+    expected_void_move_assign_base& operator=(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base& operator=(expected_void_move_assign_base&&) = default;
+};
+
+template <typename E>
+struct expected_void_move_assign_base<E, false, true> : expected_void_copy_assign_base<E> {
+    using base_t = expected_void_copy_assign_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_assign_base() = default;
+    expected_void_move_assign_base(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base(expected_void_move_assign_base&&) = default;
+    expected_void_move_assign_base& operator=(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base& operator=(expected_void_move_assign_base&& other) noexcept(
+        std::is_nothrow_move_constructible_v<E> && std::is_nothrow_move_assignable_v<E>) {
+        if (this != &other) {
+            this->move_assign_from(std::move(other));
+        }
+        return *this;
+    }
+};
+
+template <typename E, bool TriviallyMoveAssign>
+struct expected_void_move_assign_base<E, TriviallyMoveAssign, false> : expected_void_copy_assign_base<E> {
+    using base_t = expected_void_copy_assign_base<E>;
+    using base_t::base_t;
+
+    expected_void_move_assign_base() = default;
+    expected_void_move_assign_base(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base(expected_void_move_assign_base&&) = default;
+    expected_void_move_assign_base& operator=(const expected_void_move_assign_base&) = default;
+    expected_void_move_assign_base& operator=(expected_void_move_assign_base&&) = delete;
+};
+
+} // namespace detail
+
 /**
  * Partial specialization for void value with generic error E.
  */
 template <typename E>
-class [[nodiscard]] Expected<void, E> {
+class [[nodiscard]] Expected<void, E> : private detail::expected_void_move_assign_base<E> {
     static_assert(!std::is_reference_v<E>, "Expected<void, E&> is not supported");
     static_assert(!std::is_void_v<E>, "Expected<void, void> is not supported");
+
+    using base_t = detail::expected_void_move_assign_base<E>;
 
 public:
     using value_type = void;
     using error_type = E;
     using unexpected_type = Unexpected<E>;
 
-    constexpr Expected() noexcept : has_val_(true), dummy_(0) {}
-    constexpr explicit Expected(in_place_t) noexcept : has_val_(true), dummy_(0) {}
+    constexpr Expected() noexcept = default;
+    constexpr Expected(const Expected&) = default;
+    constexpr Expected(Expected&&) = default;
+    constexpr Expected& operator=(const Expected&) = default;
+    constexpr Expected& operator=(Expected&&) = default;
+
+    constexpr explicit Expected(in_place_t) noexcept : base_t(in_place) {}
 
     template <typename... Args,
               std::enable_if_t<std::is_constructible_v<E, Args&&...>, int> = 0>
     constexpr explicit Expected(unexpect_t, Args&&... args) noexcept(
         std::is_nothrow_constructible_v<E, Args&&...>)
-        : has_val_(false), err_(std::forward<Args>(args)...) {}
+        : base_t(unexpect, std::forward<Args>(args)...) {}
 
     template <typename G,
               std::enable_if_t<std::is_constructible_v<E, const G&>, int> = 0>
     constexpr Expected(const Unexpected<G>& u) noexcept(std::is_nothrow_constructible_v<E, const G&>)
-        : has_val_(false), err_(u.error()) {}
+        : base_t(unexpect, u.error()) {}
 
     template <typename G,
               std::enable_if_t<std::is_constructible_v<E, G&&>, int> = 0>
     constexpr Expected(Unexpected<G>&& u) noexcept(std::is_nothrow_constructible_v<E, G&&>)
-        : has_val_(false), err_(std::move(u.error())) {}
+        : base_t(unexpect, std::move(u.error())) {}
 
     template <typename Err = E,
               std::enable_if_t<std::is_same_v<std::decay_t<Err>, E> &&
                                    std::is_constructible_v<E, Err&&>,
                                int> = 0>
     constexpr Expected(Err&& err) noexcept(std::is_nothrow_constructible_v<E, Err&&>)
-        : has_val_(false), err_(std::forward<Err>(err)) {}
+        : base_t(unexpect, std::forward<Err>(err)) {}
 
-    Expected(const Expected& other) noexcept(std::is_nothrow_copy_constructible_v<E>)
-        : has_val_(other.has_val_) {
-        if (!has_val_) {
-            ::new (static_cast<void*>(std::addressof(err_))) E(other.err_);
-        } else {
-            dummy_ = 0;
-        }
-    }
-
-    Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<E>)
-        : has_val_(other.has_val_) {
-        if (!has_val_) {
-            ::new (static_cast<void*>(std::addressof(err_))) E(std::move(other.err_));
-        } else {
-            dummy_ = 0;
-        }
-    }
-
-    Expected& operator=(const Expected& other) noexcept(
-        std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_copy_assignable_v<E>) {
-        if (this == &other) {
-            return *this;
-        }
-        if (has_val_ && !other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(err_))) E(other.err_);
-            has_val_ = false;
-        } else if (!has_val_ && other.has_val_) {
-            err_.~E();
-            dummy_ = 0;
-            has_val_ = true;
-        } else if (!has_val_ && !other.has_val_) {
-            err_ = other.err_;
-        }
-        return *this;
-    }
-
-    Expected& operator=(Expected&& other) noexcept(
-        std::is_nothrow_move_constructible_v<E> && std::is_nothrow_move_assignable_v<E>) {
-        if (this == &other) {
-            return *this;
-        }
-        if (has_val_ && !other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(err_))) E(std::move(other.err_));
-            has_val_ = false;
-        } else if (!has_val_ && other.has_val_) {
-            err_.~E();
-            dummy_ = 0;
-            has_val_ = true;
-        } else if (!has_val_ && !other.has_val_) {
-            err_ = std::move(other.err_);
-        }
-        return *this;
-    }
-
-    ~Expected() noexcept {
-        if (!has_val_) {
-            err_.~E();
-        }
-    }
-
-    [[nodiscard]] constexpr bool has_value() const noexcept { return has_val_; }
-    [[nodiscard]] constexpr explicit operator bool() const noexcept { return has_val_; }
+    [[nodiscard]] constexpr bool has_value() const noexcept { return this->has_val_; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return this->has_val_; }
 
     [[nodiscard]] constexpr E& error() & noexcept {
-        assert(!has_val_ && "Expected<void, E>::error called on value state");
-        return err_;
+        assert(!this->has_val_ && "Expected<void, E>::error called on value state");
+        return this->err_;
     }
 
     [[nodiscard]] constexpr const E& error() const& noexcept {
-        assert(!has_val_ && "Expected<void, E>::error called on value state");
-        return err_;
+        assert(!this->has_val_ && "Expected<void, E>::error called on value state");
+        return this->err_;
     }
 
     [[nodiscard]] constexpr E&& error() && noexcept {
-        assert(!has_val_ && "Expected<void, E>::error called on value state");
-        return std::move(err_);
+        assert(!this->has_val_ && "Expected<void, E>::error called on value state");
+        return std::move(this->err_);
     }
 
     [[nodiscard]] constexpr const E&& error() const&& noexcept {
-        assert(!has_val_ && "Expected<void, E>::error called on value state");
-        return std::move(err_);
+        assert(!this->has_val_ && "Expected<void, E>::error called on value state");
+        return std::move(this->err_);
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) const& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::and_then callable must return Expected<U, E>");
-        if (has_val_) {
+        if (this->has_val_) {
             return std::forward<Fn>(fn)();
         }
-        return Ret(unexpect, err_);
+        return Ret(unexpect, this->err_);
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) && {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::and_then callable must return Expected<U, E>");
-        if (has_val_) {
+        if (this->has_val_) {
             return std::forward<Fn>(fn)();
         }
-        return Ret(unexpect, std::move(err_));
+        return Ret(unexpect, std::move(this->err_));
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) const& {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, E>;
-        if (!has_val_) {
-            return Ret(unexpect, err_);
+        if (!this->has_val_) {
+            return Ret(unexpect, this->err_);
         }
         if constexpr (std::is_void_v<U>) {
             std::forward<Fn>(fn)();
@@ -1112,10 +1383,10 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) && {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, E>;
-        if (!has_val_) {
-            return Ret(unexpect, std::move(err_));
+        if (!this->has_val_) {
+            return Ret(unexpect, std::move(this->err_));
         }
         if constexpr (std::is_void_v<U>) {
             std::forward<Fn>(fn)();
@@ -1127,73 +1398,66 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) & {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, E&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(err_);
+        return std::forward<Fn>(fn)(this->err_);
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) const& {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, const E&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(err_);
+        return std::forward<Fn>(fn)(this->err_);
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) && {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, E&&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(std::move(err_));
+        return std::forward<Fn>(fn)(std::move(this->err_));
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) & {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, E&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, E&>>;
         using Ret = Expected<void, G>;
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(err_));
+        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, const E&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&>>;
         using Ret = Expected<void, G>;
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(err_));
+        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
     }
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) && {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, E&&>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, E&&>>;
         using Ret = Expected<void, G>;
-        if (has_val_) {
+        if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(std::move(err_)));
+        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
     }
-
-private:
-    bool has_val_;
-    union {
-        unsigned char dummy_;
-        E err_;
-    };
 };
 
 template <typename E>
@@ -1242,7 +1506,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto and_then(Fn&& fn) const {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Status::and_then callable must return Expected<U, Error>");
         if (has_value()) {
@@ -1253,7 +1517,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform(Fn&& fn) const {
-        using U = std::remove_cv_t<std::invoke_result_t<Fn&>>;
+        using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, Error>;
         if (!has_value()) {
             return Ret(unexpect, error());
@@ -1268,7 +1532,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto or_else(Fn&& fn) const {
-        using Ret = std::decay_t<std::invoke_result_t<Fn&, Error>>;
+        using Ret = std::decay_t<std::invoke_result_t<Fn, Error>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Status::or_else callable must return Expected<void, G>");
         if (has_value()) {
@@ -1279,7 +1543,7 @@ public:
 
     template <typename Fn>
     [[nodiscard]] constexpr auto transform_error(Fn&& fn) const {
-        using G = std::remove_cv_t<std::invoke_result_t<Fn&, Error>>;
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, Error>>;
         using Ret = Expected<void, G>;
         if (has_value()) {
             return Ret();

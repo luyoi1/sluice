@@ -1407,6 +1407,819 @@ private:
 static_assert(sizeof(TypedStreamingCommitter<int>) == sizeof(slc_committer_t),
               "TypedStreamingCommitter must be pointer-sized");
 
+/**
+ * Dedicated aggregate configuration for ManualPullSession / RawManualPullSession.
+ * Eliminates misconfiguring drain_mode or conflicting ready_* fields.
+ */
+struct ManualPullConfig {
+    uint64_t total_items = 0u;        // 0 = unbounded stream until finish()
+    uint32_t max_reorder_window = 0u; // MUST be >= 1
+    uint32_t flags = 0u;              // MUST be 0 in SLUICE_1.5
+};
+
+static_assert(std::is_aggregate_v<ManualPullConfig>, "ManualPullConfig must remain an aggregate");
+
+enum class ManualPullSessionState : uint8_t {
+    idle = 0u,
+    active = 1u,
+    committer_closed = 2u,
+    fenced = 3u,
+    retired = 4u,
+    fork_poisoned = 5u,
+};
+
+enum class ManualPullEventAction : uint8_t {
+    not_mine = 0u,
+    ready = 1u,
+    done = 2u,
+    stale_consumed = 3u,
+    retired = 4u,
+};
+
+class RawManualPullSession;
+
+template <typename T, typename Deleter>
+class ManualPullSession;
+
+/**
+ * Non-copyable, non-movable ownership handoff token for RawManualPullSession sinks.
+ * The sink MUST return Status; calling take() automatically translates Status::ok() into
+ * SLC_COMMIT_OWNERSHIP_TAKEN, and returning an error after take() traps deterministically.
+ */
+class RawArtifactHandoff {
+public:
+    RawArtifactHandoff(const RawArtifactHandoff&) = delete;
+    RawArtifactHandoff& operator=(const RawArtifactHandoff&) = delete;
+    RawArtifactHandoff(RawArtifactHandoff&&) = delete;
+    RawArtifactHandoff& operator=(RawArtifactHandoff&&) = delete;
+    ~RawArtifactHandoff() noexcept = default;
+
+    [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+    [[nodiscard]] bool was_taken() const noexcept { return taken_; }
+    [[nodiscard]] void* get() const noexcept { return ptr_; }
+
+    [[nodiscard]] void* take() noexcept {
+        void* const p = ptr_;
+        if (p != nullptr) {
+            ptr_ = nullptr;
+            taken_ = true;
+        }
+        return p;
+    }
+
+    [[nodiscard]] bool put_back(void* p) noexcept {
+        if (!taken_ || p != orig_ptr_) {
+            return false;
+        }
+        ptr_ = p;
+        taken_ = false;
+        return true;
+    }
+
+private:
+    friend class RawManualPullSession;
+
+    explicit RawArtifactHandoff(void* p) noexcept : orig_ptr_(p), ptr_(p), taken_(false) {}
+
+    void* orig_ptr_ = nullptr;
+    void* ptr_ = nullptr;
+    bool taken_ = false;
+};
+
+/**
+ * Non-copyable, non-movable typed ownership handoff token for ManualPullSession<T, Deleter>.
+ */
+template <typename T, typename Deleter = std::default_delete<T>>
+class ArtifactHandoff {
+public:
+    using element_type = T;
+    using deleter_type = Deleter;
+    using pointer_type = std::unique_ptr<T, Deleter>;
+
+    ArtifactHandoff(const ArtifactHandoff&) = delete;
+    ArtifactHandoff& operator=(const ArtifactHandoff&) = delete;
+    ArtifactHandoff(ArtifactHandoff&&) = delete;
+    ArtifactHandoff& operator=(ArtifactHandoff&&) = delete;
+    ~ArtifactHandoff() noexcept = default;
+
+    [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+    [[nodiscard]] bool was_taken() const noexcept { return taken_; }
+    [[nodiscard]] T* get() const noexcept { return ptr_; }
+    [[nodiscard]] T& value() const noexcept { return *ptr_; }
+
+    [[nodiscard]] pointer_type take() noexcept {
+        T* const p = ptr_;
+        if (p == nullptr) {
+            return pointer_type{};
+        }
+        ptr_ = nullptr;
+        taken_ = true;
+        return pointer_type(p, Deleter{});
+    }
+
+    [[nodiscard]] bool put_back(pointer_type&& p) noexcept {
+        if (!taken_ || p.get() != orig_ptr_) {
+            return false;
+        }
+        ptr_ = p.release();
+        taken_ = false;
+        return true;
+    }
+
+private:
+    template <typename, typename>
+    friend class ManualPullSession;
+
+    explicit ArtifactHandoff(T* p) noexcept : orig_ptr_(p), ptr_(p), taken_(false) {}
+
+    T* orig_ptr_ = nullptr;
+    T* ptr_ = nullptr;
+    bool taken_ = false;
+};
+
+namespace detail {
+
+template <typename Fn, typename T, typename Deleter, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_manual_pull_sink_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Deleter>
+struct is_nothrow_manual_pull_sink_impl<Fn, T, Deleter, true>
+    : is_nothrow_streaming_invocable_exact_impl<Status, Fn&, ArtifactHandoff<T, Deleter>&> {};
+
+template <typename Fn, typename T, typename Deleter, typename Ctx, bool Valid = is_valid_typed_object_v<T>>
+struct is_nothrow_manual_pull_sink_ctx_impl : std::false_type {};
+
+template <typename Fn, typename T, typename Deleter, typename Ctx>
+struct is_nothrow_manual_pull_sink_ctx_impl<Fn, T, Deleter, Ctx, true>
+    : is_nothrow_streaming_invocable_exact_impl<Status, Fn&, ArtifactHandoff<T, Deleter>&, Ctx*> {};
+
+template <typename Fn, typename T, typename Deleter>
+inline constexpr bool is_nothrow_manual_pull_sink_v =
+    is_nothrow_manual_pull_sink_impl<Fn, T, Deleter>::value;
+
+template <typename Fn, typename T, typename Deleter, typename Ctx>
+inline constexpr bool is_nothrow_manual_pull_sink_ctx_v =
+    is_nothrow_manual_pull_sink_ctx_impl<Fn, T, Deleter, Ctx>::value;
+
+} // namespace detail
+
+/**
+ * Pinned (non-copyable, non-movable) lock-free MANUAL_PULL session managing
+ * OrderedCommitter + inline READY/DONE/retire-fence CqNodes + Lifetime A retirement.
+ * Destroying an active or unfenced session triggers fatal_dtor_error("ManualPullSession", Error::busy).
+ */
+class RawManualPullSession {
+public:
+    using nothrow_handoff_sink_fn_t =
+        Status (*)(uint64_t ordinal, RawArtifactHandoff& item, void* sink_ctx) noexcept;
+    using nothrow_destroy_fn_t = OrderedCommitter::nothrow_destroy_fn_t;
+
+    RawManualPullSession() noexcept = default;
+    RawManualPullSession(const RawManualPullSession&) = delete;
+    RawManualPullSession& operator=(const RawManualPullSession&) = delete;
+    RawManualPullSession(RawManualPullSession&&) = delete;
+    RawManualPullSession& operator=(RawManualPullSession&&) = delete;
+
+    ~RawManualPullSession() noexcept {
+        const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        if (phase == kIdle || phase == kForkPoisoned || is_retired()) {
+            return;
+        }
+        detail::fatal_dtor_error("ManualPullSession", Error::busy);
+    }
+
+    [[nodiscard]] Status start(Engine& eng,
+                               CqRef cq,
+                               const ManualPullConfig& cfg,
+                               nothrow_handoff_sink_fn_t sink_fn,
+                               nothrow_destroy_fn_t destroy_artifact = nullptr,
+                               void* sink_ctx = nullptr) noexcept {
+        if (sink_fn == nullptr) {
+            return Error::invalid_arg;
+        }
+        if (host_phase_.load(std::memory_order_acquire) != kIdle) {
+            return Error::busy;
+        }
+        raw_sink_ = sink_fn;
+        raw_sink_ctx_ = sink_ctx;
+        const Status st = start_with_trampoline(
+            eng, cq, cfg, &RawManualPullSession::raw_sink_trampoline, destroy_artifact, this);
+        if (!st && host_phase_.load(std::memory_order_acquire) == kIdle) {
+            raw_sink_ = nullptr;
+            raw_sink_ctx_ = nullptr;
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status try_submit(uint64_t ordinal, void* artifact) noexcept {
+        return comm_.try_submit(ordinal, artifact);
+    }
+
+    [[nodiscard]] Status finish(uint64_t final_total_items) noexcept {
+        return comm_.finish(final_total_items);
+    }
+
+    [[nodiscard]] CommitterDrainResult drain_ready(uint32_t max_items) noexcept {
+        ready_pending_.store(false, std::memory_order_release);
+        return comm_.drain_ready(max_items);
+    }
+
+    [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept { return comm_.stats(); }
+
+    [[nodiscard]] bool is_done() const noexcept {
+        return done_received_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] Status done_status() const noexcept {
+        if (!done_received_.load(std::memory_order_acquire)) {
+            return Status::ok();
+        }
+        return status_from_raw(done_ec_.load(std::memory_order_relaxed));
+    }
+
+    [[nodiscard]] bool has_ready_pending() const noexcept {
+        return ready_pending_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool is_retired() const noexcept {
+        return host_phase_.load(std::memory_order_acquire) == kRetirePosted &&
+               fence_received_.load(std::memory_order_acquire) &&
+               (!done_registered_ || done_received_.load(std::memory_order_acquire));
+    }
+
+    [[nodiscard]] ManualPullSessionState state() const noexcept {
+        const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        switch (phase) {
+            case kIdle:
+                return ManualPullSessionState::idle;
+            case kActive:
+                return ManualPullSessionState::active;
+            case kCommitterClosed:
+                return ManualPullSessionState::committer_closed;
+            case kRetirePosted: {
+                const bool f = fence_received_.load(std::memory_order_acquire);
+                const bool d = !done_registered_ || done_received_.load(std::memory_order_acquire);
+                return (f && d) ? ManualPullSessionState::retired
+                                : ManualPullSessionState::fenced;
+            }
+            case kForkPoisoned:
+                return ManualPullSessionState::fork_poisoned;
+            default:
+                return ManualPullSessionState::fork_poisoned;
+        }
+    }
+
+    [[nodiscard]] slc_committer_t native_handle() const noexcept { return comm_.native_handle(); }
+
+    /**
+     * Single-consumer CQ event router matching exact (kind, inline node address, private tag).
+     * Returns ManualPullEventAction::not_mine for events belonging to other objects on a shared CQ.
+     */
+    [[nodiscard]] ManualPullEventAction on_cq_event(const CqEvent& ev) noexcept {
+        const CqEventKind kind = ev.kind();
+        if (kind == CqEventKind::committer_ready &&
+            ev.user_ctx() == static_cast<const void*>(&ready_node_) &&
+            ev.user_tag() == kReadyTag) {
+            const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+            if (!done_received_.load(std::memory_order_relaxed) && phase == kActive) {
+                ready_pending_.store(true, std::memory_order_release);
+                return ManualPullEventAction::ready;
+            }
+            return ManualPullEventAction::stale_consumed;
+        }
+        if (kind == CqEventKind::committer_done &&
+            ev.user_ctx() == static_cast<const void*>(&done_node_) &&
+            ev.user_tag() == kDoneTag) {
+            done_ec_.store(ev.raw_op_ec(), std::memory_order_relaxed);
+            done_received_.store(true, std::memory_order_release);
+            ready_pending_.store(false, std::memory_order_release);
+            if (host_phase_.load(std::memory_order_acquire) == kRetirePosted &&
+                fence_received_.load(std::memory_order_acquire)) {
+                return ManualPullEventAction::retired;
+            }
+            return ManualPullEventAction::done;
+        }
+        if (kind == CqEventKind::user_node &&
+            ev.user_ctx() == static_cast<const void*>(&retire_fence_node_) &&
+            ev.user_tag() == kFenceTag) {
+            fence_received_.store(true, std::memory_order_release);
+            if (host_phase_.load(std::memory_order_acquire) == kRetirePosted &&
+                (!done_registered_ || done_received_.load(std::memory_order_acquire))) {
+                return ManualPullEventAction::retired;
+            }
+            return ManualPullEventAction::stale_consumed;
+        }
+        return ManualPullEventAction::not_mine;
+    }
+
+    /**
+     * Non-blocking Lifetime A retirement initiator safe for shared or dedicated CQs.
+     * Publishes kRetirePosted BEFORE posting retire_fence_node_ and never touches `this`
+     * after slc_cq_post() returns SLC_OK.
+     */
+    [[nodiscard]] Status begin_retire() noexcept {
+        uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        if (phase == kIdle || phase == kRetirePosted) {
+            return Status::ok();
+        }
+        if (phase == kForkPoisoned) {
+            return Error::fork_poisoned;
+        }
+        constexpr uint32_t kForbiddenFlags =
+            SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+        if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+            return Error::would_deadlock;
+        }
+        if (phase == kActive) {
+            const Status cst = comm_.close();
+            if (!cst) {
+                if (cst.error() == Error::fork_poisoned) {
+                    (void)comm_.release();
+                    host_phase_.store(kForkPoisoned, std::memory_order_release);
+                    return Error::fork_poisoned;
+                }
+                return cst;
+            }
+            phase = kCommitterClosed;
+            host_phase_.store(kCommitterClosed, std::memory_order_release);
+        }
+        if (phase == kCommitterClosed) {
+            slc_cq_t const raw_cq = cq_.native_handle();
+            slc_cq_node_t* const fence = retire_fence_node_.raw();
+            void* const fence_ctx = static_cast<void*>(&retire_fence_node_);
+            host_phase_.store(kRetirePosted, std::memory_order_release);
+            const slc_err_t rc = slc_cq_post(raw_cq, fence, fence_ctx, kFenceTag, SLC_OK);
+            if (rc == SLC_OK) {
+                return Status::ok();
+            }
+            if (rc == SLC_ERR_FORK_POISONED) {
+                host_phase_.store(kForkPoisoned, std::memory_order_release);
+                return Error::fork_poisoned;
+            }
+            host_phase_.store(kCommitterClosed, std::memory_order_release);
+            return from_raw_error(rc);
+        }
+        return Error::internal;
+    }
+
+    template <typename OtherHandler>
+    [[nodiscard]] Status retire_and_drain(CompletionQueue& cq, OtherHandler&& on_other) noexcept {
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<void, std::remove_reference_t<OtherHandler>&, CqEvent&>,
+            "RawManualPullSession::retire_and_drain on_other must be noexcept and callable as void(CqEvent&)");
+        return retire_and_drain(
+            cq, std::forward<OtherHandler>(on_other), []() noexcept {});
+    }
+
+    template <typename OtherHandler, typename IdleFn>
+    [[nodiscard]] Status retire_and_drain(CompletionQueue& cq,
+                                          OtherHandler&& on_other,
+                                          IdleFn&& on_idle) noexcept {
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<void, std::remove_reference_t<OtherHandler>&, CqEvent&>,
+            "RawManualPullSession::retire_and_drain on_other must be noexcept and callable as void(CqEvent&)");
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<void, std::remove_reference_t<IdleFn>&>,
+            "RawManualPullSession::retire_and_drain on_idle must be noexcept and callable as void()");
+        const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        if (phase == kIdle) {
+            return Status::ok();
+        }
+        if (phase == kForkPoisoned) {
+            return Error::fork_poisoned;
+        }
+        if (cq.ref() != cq_) {
+            return Error::invalid_arg;
+        }
+        const Status br = begin_retire();
+        if (!br) {
+            return br;
+        }
+        CqEvent buf[64]{};
+        for (;;) {
+            if (is_retired()) {
+                return Status::ok();
+            }
+            const CqDrainResult r = cq.drain(Span<CqEvent>(buf, 64u));
+            for (std::size_t i = 0u; i < r.size(); ++i) {
+                CqEvent& ev = r.events[i];
+                if (on_cq_event(ev) == ManualPullEventAction::not_mine) {
+                    on_other(ev);
+                }
+            }
+            if (is_retired()) {
+                return Status::ok();
+            }
+            if (r.empty()) {
+                on_idle();
+            }
+        }
+    }
+
+    /**
+     * Completes retirement when the caller used a dedicated CQ and already observed
+     * slc_cq_destroy() == SLC_OK after committer close and DONE consumption.
+     */
+    [[nodiscard]] Status mark_dedicated_cq_destroyed() noexcept {
+        if (is_retired()) {
+            return Status::ok();
+        }
+        const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        if (phase != kCommitterClosed ||
+            (done_registered_ && !done_received_.load(std::memory_order_acquire))) {
+            return Error::busy;
+        }
+        fence_received_.store(true, std::memory_order_release);
+        host_phase_.store(kRetirePosted, std::memory_order_release);
+        return Status::ok();
+    }
+
+    /// Resets a retired session back to idle for in-place reuse.
+    [[nodiscard]] Status reset_if_retired() noexcept {
+        const uint8_t phase = host_phase_.load(std::memory_order_acquire);
+        if (phase == kIdle) {
+            return Status::ok();
+        }
+        if (phase == kForkPoisoned) {
+            return Error::fork_poisoned;
+        }
+        if (!is_retired()) {
+            return Error::busy;
+        }
+        cq_ = CqRef{};
+        done_registered_ = false;
+        raw_sink_ = nullptr;
+        raw_sink_ctx_ = nullptr;
+        ready_pending_.store(false, std::memory_order_relaxed);
+        done_received_.store(false, std::memory_order_relaxed);
+        fence_received_.store(false, std::memory_order_relaxed);
+        done_ec_.store(SLC_OK, std::memory_order_relaxed);
+        host_phase_.store(kIdle, std::memory_order_release);
+        return Status::ok();
+    }
+
+private:
+    template <typename, typename>
+    friend class ManualPullSession;
+
+    static constexpr uint8_t kIdle            = 0u;
+    static constexpr uint8_t kActive          = 1u;
+    static constexpr uint8_t kCommitterClosed = 2u;
+    static constexpr uint8_t kRetirePosted    = 3u;
+    static constexpr uint8_t kForkPoisoned    = 4u;
+
+    static constexpr uint64_t kReadyTag = UINT64_C(0x534C435F4D505F52);
+    static constexpr uint64_t kDoneTag  = UINT64_C(0x534C435F4D505F44);
+    static constexpr uint64_t kFenceTag = UINT64_C(0x534C435F4D505F46);
+
+    static slc_err_t raw_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* ctx) noexcept {
+        auto* self = static_cast<RawManualPullSession*>(ctx);
+        RawArtifactHandoff handoff(artifact);
+        const Status st = self->raw_sink_(ordinal, handoff, self->raw_sink_ctx_);
+        if (handoff.was_taken()) {
+            if (st.has_value()) {
+                return SLC_COMMIT_OWNERSHIP_TAKEN;
+            }
+            detail::fatal_dtor_error("ManualPullSession::sink_taken_with_error", st.error());
+        }
+        return st.raw_code();
+    }
+
+    [[nodiscard]] Status start_with_trampoline(Engine& eng,
+                                               CqRef cq,
+                                               const ManualPullConfig& cfg,
+                                               OrderedCommitter::nothrow_sink64_fn_t trampoline,
+                                               OrderedCommitter::nothrow_destroy_fn_t destroy_artifact,
+                                               void* trampoline_ctx) noexcept {
+        if (host_phase_.load(std::memory_order_acquire) != kIdle) {
+            return Error::busy;
+        }
+        if (!cq.valid()) {
+            return Error::invalid_arg;
+        }
+        ready_pending_.store(false, std::memory_order_relaxed);
+        done_received_.store(false, std::memory_order_relaxed);
+        fence_received_.store(false, std::memory_order_relaxed);
+        done_ec_.store(SLC_OK, std::memory_order_relaxed);
+
+        CommitterConfig ccfg{};
+        ccfg.total_items = cfg.total_items;
+        ccfg.max_reorder_window = cfg.max_reorder_window;
+        ccfg.drain_mode = CommitterDrainMode::manual_pull;
+        ccfg.ready_cq = cq;
+        ccfg.ready_node = ready_node_.raw();
+        ccfg.ready_user_ctx = static_cast<void*>(&ready_node_);
+        ccfg.ready_user_tag = kReadyTag;
+        ccfg.flags = cfg.flags;
+
+        auto r = OrderedCommitter::create_ex(eng, ccfg, trampoline, destroy_artifact, trampoline_ctx);
+        if (!r) {
+            return r.error();
+        }
+        comm_ = std::move(*r);
+
+        const slc_err_t rc = slc_committer_notify_on_done(
+            comm_.native_handle(),
+            cq.native_handle(),
+            done_node_.raw(),
+            static_cast<void*>(&done_node_),
+            kDoneTag);
+        if (rc == SLC_OK) {
+            done_registered_ = true;
+            cq_ = cq;
+            host_phase_.store(kActive, std::memory_order_release);
+            return Status::ok();
+        }
+        if (rc == SLC_ERR_FORK_POISONED) {
+            (void)comm_.release();
+            host_phase_.store(kForkPoisoned, std::memory_order_release);
+            return Error::fork_poisoned;
+        }
+        const Status cst = comm_.close();
+        if (cst.has_value()) {
+            return from_raw_error(rc);
+        }
+        if (cst.error() == Error::fork_poisoned) {
+            (void)comm_.release();
+            host_phase_.store(kForkPoisoned, std::memory_order_release);
+            return Error::fork_poisoned;
+        }
+        // e.g. start() called from worker thread so rollback close() returned would_deadlock
+        done_registered_ = false;
+        cq_ = cq;
+        host_phase_.store(kActive, std::memory_order_release);
+        return from_raw_error(rc);
+    }
+
+    OrderedCommitter comm_{};
+    CqNode ready_node_{};
+    CqNode done_node_{};
+    CqNode retire_fence_node_{};
+    CqRef cq_{};
+    bool done_registered_ = false;
+    nothrow_handoff_sink_fn_t raw_sink_ = nullptr;
+    void* raw_sink_ctx_ = nullptr;
+    std::atomic<uint8_t> host_phase_{kIdle};
+    std::atomic<bool> ready_pending_{false};
+    std::atomic<bool> done_received_{false};
+    std::atomic<bool> fence_received_{false};
+    std::atomic<slc_err_t> done_ec_{SLC_OK};
+};
+
+/**
+ * Strongly typed, pinned (non-copyable, non-movable) MANUAL_PULL session enforcing
+ * 1-to-1 artifact ownership handoff via ArtifactHandoff<T, Deleter> and Status-only sinks.
+ */
+template <typename T, typename Deleter = std::default_delete<T>>
+class ManualPullSession {
+    static_assert(detail::is_valid_typed_object_v<T>,
+                  "ManualPullSession requires an unqualified non-void, non-reference, non-array object type T");
+    static_assert(!std::is_reference_v<Deleter> &&
+                      std::is_empty_v<Deleter> &&
+                      std::is_nothrow_default_constructible_v<Deleter> &&
+                      std::is_nothrow_destructible_v<Deleter>,
+                  "ManualPullSession requires an empty, nothrow default-constructible/destructible Deleter");
+    static_assert(std::is_same_v<typename std::unique_ptr<T, Deleter>::pointer, T*>,
+                  "ManualPullSession requires std::unique_ptr<T, Deleter>::pointer == T*");
+    static_assert(detail::is_valid_committer_deleter_v<T, Deleter>,
+                  "ManualPullSession requires nothrow T destruction (default_delete) or nothrow Deleter&(T*)");
+
+public:
+    using element_type = T;
+    using deleter_type = Deleter;
+    using pointer_type = std::unique_ptr<T, Deleter>;
+    using handoff_type = ArtifactHandoff<T, Deleter>;
+
+    ManualPullSession() noexcept = default;
+    ManualPullSession(const ManualPullSession&) = delete;
+    ManualPullSession& operator=(const ManualPullSession&) = delete;
+    ManualPullSession(ManualPullSession&&) = delete;
+    ManualPullSession& operator=(ManualPullSession&&) = delete;
+    ~ManualPullSession() noexcept = default;
+
+    // 1. Non-null function-pointer NTTP start (2-arg or 3-arg with void* nullptr)
+    template <auto SinkFn,
+              std::enable_if_t<detail::is_nonnull_fn_nttp_v<SinkFn> &&
+                               (detail::is_nothrow_manual_pull_sink_v<decltype(SinkFn), T, Deleter> ||
+                                detail::is_nothrow_manual_pull_sink_ctx_v<decltype(SinkFn), T, Deleter, void>),
+                               int> = 0>
+    [[nodiscard]] Status start(Engine& eng, CqRef cq, const ManualPullConfig& cfg) noexcept {
+        return session_.start_with_trampoline(
+            eng,
+            cq,
+            cfg,
+            &ManualPullSession::template nttp_sink_trampoline<SinkFn>,
+            &ManualPullSession::destroy_trampoline,
+            nullptr);
+    }
+
+    // 2. Non-null function-pointer NTTP start with typed Ctx*
+    template <auto SinkFn,
+              typename Ctx,
+              std::enable_if_t<(std::is_object_v<Ctx> || std::is_void_v<Ctx>) &&
+                               !std::is_volatile_v<Ctx> &&
+                               detail::is_nonnull_fn_nttp_v<SinkFn> &&
+                               detail::is_nothrow_manual_pull_sink_ctx_v<decltype(SinkFn), T, Deleter, Ctx>,
+                               int> = 0>
+    [[nodiscard]] Status start(Engine& eng,
+                               CqRef cq,
+                               const ManualPullConfig& cfg,
+                               Ctx* sink_ctx) noexcept {
+        return session_.start_with_trampoline(
+            eng,
+            cq,
+            cfg,
+            &ManualPullSession::template nttp_ctx_sink_trampoline<SinkFn, Ctx>,
+            &ManualPullSession::destroy_trampoline,
+            const_cast<void*>(static_cast<const void*>(sink_ctx)));
+    }
+
+    // 3. Caller-owned class-type lvalue callable start (forbids rvalues, volatile, & local fn-ptr vars)
+    template <typename SinkFn,
+              std::enable_if_t<!std::is_volatile_v<SinkFn> &&
+                               std::is_class_v<std::remove_cv_t<SinkFn>> &&
+                               detail::is_nothrow_manual_pull_sink_v<SinkFn, T, Deleter>,
+                               int> = 0>
+    [[nodiscard]] Status start(Engine& eng,
+                               CqRef cq,
+                               const ManualPullConfig& cfg,
+                               SinkFn& sink) noexcept {
+        return session_.start_with_trampoline(
+            eng,
+            cq,
+            cfg,
+            &ManualPullSession::template lvalue_sink_trampoline<SinkFn>,
+            &ManualPullSession::destroy_trampoline,
+            const_cast<void*>(static_cast<const void*>(std::addressof(sink))));
+    }
+
+    template <typename SinkFn,
+              std::enable_if_t<!std::is_lvalue_reference_v<SinkFn>, int> = 0>
+    Status start(Engine&, CqRef, const ManualPullConfig&, SinkFn&&) = delete;
+
+    [[nodiscard]] Status try_submit(uint64_t ordinal, pointer_type& artifact) noexcept {
+        T* const ptr = artifact.get();
+        if (ptr == nullptr) {
+            return Error::invalid_arg;
+        }
+        (void)artifact.release();
+        const Status st = session_.try_submit(ordinal, static_cast<void*>(ptr));
+        if (!st && st.error() != Error::fork_poisoned) {
+            artifact.reset(ptr);
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status try_submit(uint64_t ordinal, pointer_type&& artifact) noexcept {
+        return try_submit(ordinal, artifact);
+    }
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, std::unique_ptr<U, D2>&&) = delete;
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, std::unique_ptr<U, D2>&) = delete;
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, const std::unique_ptr<U, D2>&) = delete;
+
+    Status try_submit(uint64_t, std::nullptr_t) = delete;
+
+    [[nodiscard]] Status try_submit_raw(uint64_t ordinal, T* artifact) noexcept {
+        if (artifact == nullptr) {
+            return Error::invalid_arg;
+        }
+        return session_.try_submit(ordinal, static_cast<void*>(artifact));
+    }
+
+    [[nodiscard]] Status finish(uint64_t final_total_items) noexcept {
+        return session_.finish(final_total_items);
+    }
+
+    [[nodiscard]] CommitterDrainResult drain_ready(uint32_t max_items) noexcept {
+        return session_.drain_ready(max_items);
+    }
+
+    [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept {
+        return session_.stats();
+    }
+
+    [[nodiscard]] bool is_done() const noexcept { return session_.is_done(); }
+    [[nodiscard]] Status done_status() const noexcept { return session_.done_status(); }
+    [[nodiscard]] bool has_ready_pending() const noexcept { return session_.has_ready_pending(); }
+    [[nodiscard]] bool is_retired() const noexcept { return session_.is_retired(); }
+    [[nodiscard]] ManualPullSessionState state() const noexcept { return session_.state(); }
+    [[nodiscard]] slc_committer_t native_handle() const noexcept { return session_.native_handle(); }
+
+    [[nodiscard]] ManualPullEventAction on_cq_event(const CqEvent& ev) noexcept {
+        return session_.on_cq_event(ev);
+    }
+
+    [[nodiscard]] Status begin_retire() noexcept { return session_.begin_retire(); }
+
+    template <typename OtherHandler>
+    [[nodiscard]] Status retire_and_drain(CompletionQueue& cq, OtherHandler&& on_other) noexcept {
+        return session_.retire_and_drain(cq, std::forward<OtherHandler>(on_other));
+    }
+
+    template <typename OtherHandler, typename IdleFn>
+    [[nodiscard]] Status retire_and_drain(CompletionQueue& cq,
+                                          OtherHandler&& on_other,
+                                          IdleFn&& on_idle) noexcept {
+        return session_.retire_and_drain(
+            cq, std::forward<OtherHandler>(on_other), std::forward<IdleFn>(on_idle));
+    }
+
+    [[nodiscard]] Status mark_dedicated_cq_destroyed() noexcept {
+        return session_.mark_dedicated_cq_destroyed();
+    }
+
+    [[nodiscard]] Status reset_if_retired() noexcept { return session_.reset_if_retired(); }
+
+    [[nodiscard]] RawManualPullSession& raw() noexcept { return session_; }
+    [[nodiscard]] const RawManualPullSession& raw() const noexcept { return session_; }
+
+private:
+    template <typename HandoffFn>
+    static slc_err_t invoke_handoff(uint64_t ordinal, void* artifact, HandoffFn&& fn) noexcept {
+        if (artifact == nullptr) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        handoff_type handoff(static_cast<T*>(artifact));
+        const Status st = fn(uint64_t{ordinal}, handoff);
+        if (handoff.was_taken()) {
+            if (st.has_value()) {
+                return SLC_COMMIT_OWNERSHIP_TAKEN;
+            }
+            detail::fatal_dtor_error("ManualPullSession::sink_taken_with_error", st.error());
+        }
+        return st.raw_code();
+    }
+
+    template <auto SinkFn>
+    static slc_err_t nttp_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        (void)sink_ctx;
+        using Fn = decltype(SinkFn);
+        if constexpr (detail::is_nothrow_manual_pull_sink_v<Fn, T, Deleter>) {
+            return invoke_handoff(
+                ordinal,
+                artifact,
+                [](uint64_t ord, handoff_type& h) noexcept -> Status {
+                    return SinkFn(ord, h);
+                });
+        } else {
+            return invoke_handoff(
+                ordinal,
+                artifact,
+                [](uint64_t ord, handoff_type& h) noexcept -> Status {
+                    return SinkFn(ord, h, static_cast<void*>(nullptr));
+                });
+        }
+    }
+
+    template <auto SinkFn, typename Ctx>
+    static slc_err_t nttp_ctx_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        return invoke_handoff(
+            ordinal,
+            artifact,
+            [sink_ctx](uint64_t ord, handoff_type& h) noexcept -> Status {
+                return SinkFn(ord, h, static_cast<Ctx*>(sink_ctx));
+            });
+    }
+
+    template <typename SinkFn>
+    static slc_err_t lvalue_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        auto* fn = static_cast<SinkFn*>(sink_ctx);
+        return invoke_handoff(
+            ordinal,
+            artifact,
+            [fn](uint64_t ord, handoff_type& h) noexcept -> Status {
+                return (*fn)(ord, h);
+            });
+    }
+
+    static void destroy_trampoline(void* art) noexcept {
+        if (art == nullptr) {
+            return;
+        }
+        if constexpr (std::is_same_v<Deleter, std::default_delete<T>>) {
+            delete static_cast<T*>(art);
+        } else {
+            Deleter d{};
+            d(static_cast<T*>(art));
+        }
+    }
+
+    RawManualPullSession session_{};
+};
+
 } // namespace cxx
 } // namespace sluice
 

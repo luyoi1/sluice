@@ -754,13 +754,10 @@ void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 fn(fast_cand->group, fast_cand->ordinal);
             }
 #endif
+            uint64_t gc = 0u;
+            uint8_t gs = SLC_CANCEL_SRC_NONE;
             if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_cand, &cancel_reason,
-                                                     overflow_kind)) {
-                uint64_t gc = 0u;
-                uint8_t gs = SLC_CANCEL_SRC_NONE;
-                if (fast_cand->group != nullptr) {
-                    fast_cand->group->load_cancel_diag_meta(gc, gs);
-                }
+                                                     overflow_kind, &gc, &gs)) {
                 cancel_queued_op_locked(fast_cand, cancel_reason, batch_head, batch_tail,
                                         false, gc, gs);
                 cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
@@ -792,13 +789,10 @@ void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 fn(slow_cand->group, slow_cand->ordinal);
             }
 #endif
+            uint64_t gc = 0u;
+            uint8_t gs = SLC_CANCEL_SRC_NONE;
             if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_cand, &cancel_reason,
-                                                     overflow_kind)) {
-                uint64_t gc = 0u;
-                uint8_t gs = SLC_CANCEL_SRC_NONE;
-                if (slow_cand->group != nullptr) {
-                    slow_cand->group->load_cancel_diag_meta(gc, gs);
-                }
+                                                     overflow_kind, &gc, &gs)) {
                 cancel_queued_op_locked(slow_cand, cancel_reason, batch_head, batch_tail,
                                         false, gc, gs);
                 cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
@@ -1596,12 +1590,10 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
                 break;
             }
             slc_err_t reason = SLC_OK;
-            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason, overflow_kind)) {
-                uint64_t gc = 0u;
-                uint8_t gs = SLC_CANCEL_SRC_NONE;
-                if (op->group != nullptr) {
-                    op->group->load_cancel_diag_meta(gc, gs);
-                }
+            uint64_t gc = 0u;
+            uint8_t gs = SLC_CANCEL_SRC_NONE;
+            if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason,
+                                                     overflow_kind, &gc, &gs)) {
                 last_grp_cause_id = gc;
                 cancel_queued_op_locked(op, reason, batch_head, batch_tail, false, gc, gs);
             } else {

@@ -597,7 +597,7 @@ slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
 
         if (!in_flight_ && !drain_scheduled_ && !drain_active_ && is_stream_complete_locked()) {
             done_ = true;
-            stat_done_.store(1u, std::memory_order_relaxed);
+            stat_done_.store(1u, std::memory_order_release);
             done_node = take_notify_if_done_locked(&done_cq);
         }
         cv_.notify_all();
@@ -780,7 +780,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     const bool reached_terminal = failed_ || closing_ || is_stream_complete_locked();
     if (reached_terminal && !done_) {
         done_ = true;
-        stat_done_.store(1u, std::memory_order_relaxed);
+        stat_done_.store(1u, std::memory_order_release);
         done_node = take_notify_if_done_locked(&done_cq);
     } else if (ret_rc == SLC_OK && drained == max_items && !reached_terminal) {
         const size_t next_idx = static_cast<size_t>(next_commit_ord_ & slot_mask_);
@@ -948,7 +948,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
     drain_scheduled_ = false;
     if (is_stream_complete_locked() || failed_ || closing_) {
         done_ = true;
-        stat_done_.store(1u, std::memory_order_relaxed);
+        stat_done_.store(1u, std::memory_order_release);
         fire_node = take_notify_if_done_locked(&fire_cq);
     }
     cv_.notify_all();
@@ -1093,7 +1093,7 @@ bool OrderedCommitterCore::finish_claimed_closing_cleanup(CqNode*& cq_batch_head
         return false;
     }
     done_ = true;
-    stat_done_.store(1u, std::memory_order_relaxed);
+    stat_done_.store(1u, std::memory_order_release);
     CompletionQueueCore* cq = nullptr;
     if (CqNode* n = take_notify_if_done_locked(&cq)) {
         n->link.next.store(nullptr, std::memory_order_relaxed);
@@ -1155,7 +1155,7 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             }
 
             done_ = true;
-            stat_done_.store(1u, std::memory_order_relaxed);
+            stat_done_.store(1u, std::memory_order_release);
             fire_node = take_notify_if_done_locked(&fire_cq);
             closing_cleanup_active_ = false;
             cv_.notify_all();
@@ -1187,6 +1187,10 @@ slc_err_t OrderedCommitterCore::get_stats(slc_committer_stats_t& out) const noex
     if (engine_->is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
+    /* Acquire-load done_ FIRST, then finished_, before reading companion counters so
+     * terminal snapshots (done==1 or finished==1) never observe torn/stale pre-terminal values. */
+    const uint32_t done = stat_done_.load(std::memory_order_acquire);
+    const uint32_t finished = stat_finished_.load(std::memory_order_acquire);
     const uint64_t t64 = stat_total_items_64_.load(std::memory_order_acquire);
     const uint64_t n64 = stat_next_commit_ord_64_.load(std::memory_order_acquire);
     out.total_items = saturate_u32(t64);
@@ -1194,10 +1198,10 @@ slc_err_t OrderedCommitterCore::get_stats(slc_committer_stats_t& out) const noex
     out.next_commit_ord = saturate_u32(n64);
     out.buffered_items = stat_buffered_items_.load(std::memory_order_relaxed);
     out.failed = stat_failed_.load(std::memory_order_relaxed);
-    out.done = stat_done_.load(std::memory_order_relaxed);
+    out.done = done;
     out.total_items_64 = t64;
     out.next_commit_ord_64 = n64;
-    out.finished = stat_finished_.load(std::memory_order_acquire);
+    out.finished = finished;
     out.drain_mode = drain_mode_;
     return SLC_OK;
 }

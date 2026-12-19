@@ -73,10 +73,11 @@ public:
 
     uint32_t obj_id() const noexcept { return obj_id_; }
 
-    /* Lock-free cancel diagnostic metadata written in GroupCore::mu_ BEFORE cancel_snapshot_
-     * release-store; read after acquire-loading cancel_snapshot_. */
+    /* Lock-free cancel diagnostic metadata written in GroupCore::mu_ inside the cancel_seq_
+     * seqlock bracket BEFORE cancel_snapshot_ release-store; prefer load_cancel_snapshot_with_diag()
+     * for paired snapshots. */
     void load_cancel_diag_meta(uint64_t& out_cause_id, uint8_t& out_cancel_src) const noexcept {
-        const uint64_t meta = cancel_diag_meta_.load(std::memory_order_relaxed);
+        const uint64_t meta = cancel_diag_meta_.load(std::memory_order_acquire);
         out_cause_id = meta >> 8;
         out_cancel_src = static_cast<uint8_t>(meta & 0xFFu);
     }
@@ -86,16 +87,38 @@ public:
     void load_cancel_snapshot(uint64_t& out_wm, slc_err_t& out_reason,
                               std::memory_order order = std::memory_order_acquire) const noexcept {
         const uint64_t packed = cancel_snapshot_.load(order);
+        unpack_cancel_snapshot(packed, out_wm, out_reason);
+    }
+
+    /* Paired lock-free snapshot of (watermark, reason, cause_id, cancel_src) using cancel_seq_
+     * seqlock so lazy Gate/Lane cancellers never mix status from cancel #1 with diag meta from #2. */
+    void load_cancel_snapshot_with_diag(uint64_t& out_wm, slc_err_t& out_reason,
+                                        uint64_t& out_cause_id,
+                                        uint8_t& out_cancel_src) const noexcept {
+        uint64_t packed = 0u;
+        uint64_t meta = 0u;
+        for (;;) {
+            const uint64_t s1 = cancel_seq_.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) {
+                platform_yield();
+                continue;
+            }
+            packed = cancel_snapshot_.load(std::memory_order_relaxed);
+            meta = cancel_diag_meta_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t s2 = cancel_seq_.load(std::memory_order_relaxed);
+            if (s1 == s2) {
+                break;
+            }
+        }
+        unpack_cancel_snapshot(packed, out_wm, out_reason);
         if (packed == 0u) {
-            out_wm = UINT64_MAX;
-            out_reason = SLC_ERR_CANCELLED;
+            out_cause_id = 0u;
+            out_cancel_src = SLC_CANCEL_SRC_NONE;
             return;
         }
-        const uint32_t lo = static_cast<uint32_t>(packed & UINT64_C(0xFFFFFFFF));
-        slc_err_t r = SLC_ERR_CANCELLED;
-        std::memcpy(&r, &lo, sizeof(r));
-        out_wm = static_cast<uint64_t>(packed >> 32);
-        out_reason = (r < 0) ? r : SLC_ERR_CANCELLED;
+        out_cause_id = meta >> 8;
+        out_cancel_src = static_cast<uint8_t>(meta & 0xFFu);
     }
 
     EngineCore* engine() const noexcept { return engine_; }
@@ -119,6 +142,20 @@ private:
     slc_err_t compute_min_error_locked() const noexcept;
     CqNode* take_notify_if_ready_locked(CompletionQueueCore** out_cq) noexcept;
 
+    static void unpack_cancel_snapshot(uint64_t packed,
+                                       uint64_t& out_wm, slc_err_t& out_reason) noexcept {
+        if (packed == 0u) {
+            out_wm = UINT64_MAX;
+            out_reason = SLC_ERR_CANCELLED;
+            return;
+        }
+        const uint32_t lo = static_cast<uint32_t>(packed & UINT64_C(0xFFFFFFFF));
+        slc_err_t r = SLC_ERR_CANCELLED;
+        std::memcpy(&r, &lo, sizeof(r));
+        out_wm = static_cast<uint64_t>(packed >> 32);
+        out_reason = (r < 0) ? r : SLC_ERR_CANCELLED;
+    }
+
     /* Zone 0: Read-only config + hot-read / rare-write lock-free cancel_snapshot_ */
     EngineCore* const      engine_;
     const uint32_t         obj_id_;
@@ -129,9 +166,11 @@ private:
      * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_.
      * 0 = uncancelled; non-zero = [63:32]=uint32_t(watermark), [31:0]=uint32_t(slc_err_t reason < 0). */
     std::atomic<uint64_t>  cancel_snapshot_{0u};
-    /* Written strictly under GroupCore::mu_ BEFORE cancel_snapshot_.store(..., release).
+    /* Written strictly under GroupCore::mu_ inside the cancel_seq_ seqlock bracket.
      * Layout: [63:8]=low 56 bits of cause_id, [7:0]=SLC_CANCEL_SRC_*. */
     std::atomic<uint64_t>  cancel_diag_meta_{0u};
+    /* Even = consistent (cancel_snapshot_, cancel_diag_meta_); odd = writer updating under mu_. */
+    std::atomic<uint64_t>  cancel_seq_{0u};
 
     /* Zone 1: mu_-protected lifecycle, pending ops list, and cancellation/error state */
     alignas(kCacheLineBytes) mutable Mutex mu_;
@@ -213,6 +252,8 @@ struct GroupCancelSnapshotTable {
         const GroupCore* group = nullptr;
         uint64_t         watermark = UINT64_MAX;
         slc_err_t        reason = SLC_ERR_CANCELLED;
+        uint64_t         cause_id = 0u;
+        uint8_t          cancel_src = SLC_CANCEL_SRC_NONE;
     };
 
     Slot*    slots = nullptr;
@@ -319,7 +360,9 @@ struct GroupCancelSnapshotTable {
 
     bool is_op_cancelled_locked(uint64_t cur_gen, OpState* op,
                                 slc_err_t* out_reason,
-                                OverflowSlotKind overflow_kind) noexcept {
+                                OverflowSlotKind overflow_kind,
+                                uint64_t* out_cause_id = nullptr,
+                                uint8_t* out_cancel_src = nullptr) noexcept {
 #if !defined(NDEBUG)
         assert(drain_active);
 #endif
@@ -328,6 +371,9 @@ struct GroupCancelSnapshotTable {
         }
         uint64_t wm = UINT64_MAX;
         slc_err_t reason = SLC_ERR_CANCELLED;
+        uint64_t cause_id = 0u;
+        uint8_t cancel_src = SLC_CANCEL_SRC_NONE;
+        bool has_diag = false;
         bool resolved = false;
         if (cap > 0u) {
             const size_t mask = cap - 1u;
@@ -339,17 +385,23 @@ struct GroupCancelSnapshotTable {
             for (size_t probe = 0; probe < cap; ++probe) {
                 Slot& s = slots[idx];
                 if (s.gen != cur_gen) {
-                    op->group->load_cancel_snapshot(wm, reason);
+                    op->group->load_cancel_snapshot_with_diag(wm, reason, cause_id, cancel_src);
                     s.gen = cur_gen;
                     s.group = op->group;
                     s.watermark = wm;
                     s.reason = reason;
+                    s.cause_id = cause_id;
+                    s.cancel_src = cancel_src;
+                    has_diag = true;
                     resolved = true;
                     break;
                 }
                 if (s.group == op->group) {
                     wm = s.watermark;
                     reason = s.reason;
+                    cause_id = s.cause_id;
+                    cancel_src = s.cancel_src;
+                    has_diag = true;
                     resolved = true;
                     break;
                 }
@@ -376,11 +428,12 @@ struct GroupCancelSnapshotTable {
             }
             if (!resolved) {
                 assert(op->payload.gate.snap_next == nullptr);
-                op->group->load_cancel_snapshot(wm, reason);
+                op->group->load_cancel_snapshot_with_diag(wm, reason, cause_id, cancel_src);
                 op->payload.gate.snap_watermark = wm;
                 op->payload.gate.snap_cancel_reason = static_cast<int32_t>(reason);
                 op->payload.gate.snap_next = overflow_head;
                 overflow_head = op;
+                has_diag = true;
                 resolved = true;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
                 if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
@@ -411,11 +464,12 @@ struct GroupCancelSnapshotTable {
             }
             if (!resolved) {
                 assert(op->payload.lane.mode.token.snap_next == nullptr);
-                op->group->load_cancel_snapshot(wm, reason);
+                op->group->load_cancel_snapshot_with_diag(wm, reason, cause_id, cancel_src);
                 op->payload.lane.mode.token.snap_watermark = wm;
                 op->payload.lane.rc_or_snap.snap_cancel_reason = static_cast<int32_t>(reason);
                 op->payload.lane.mode.token.snap_next = overflow_head;
                 overflow_head = op;
+                has_diag = true;
                 resolved = true;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
                 if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cancel_snap_overflow);
@@ -426,11 +480,23 @@ struct GroupCancelSnapshotTable {
             }
         }
         if (!resolved) {
-            op->group->load_cancel_snapshot(wm, reason);
+            op->group->load_cancel_snapshot_with_diag(wm, reason, cause_id, cancel_src);
+            has_diag = true;
         }
         if (static_cast<uint64_t>(op->ordinal) >= wm) {
             if (out_reason != nullptr) {
                 *out_reason = reason;
+            }
+            if (out_cause_id != nullptr || out_cancel_src != nullptr) {
+                if (!has_diag) {
+                    op->group->load_cancel_diag_meta(cause_id, cancel_src);
+                }
+                if (out_cause_id != nullptr) {
+                    *out_cause_id = cause_id;
+                }
+                if (out_cancel_src != nullptr) {
+                    *out_cancel_src = cancel_src;
+                }
             }
             return true;
         }

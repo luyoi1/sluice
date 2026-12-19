@@ -83,8 +83,9 @@ GroupCore::GroupCore(EngineCore* engine, uint32_t obj_id, slc_lane_class_t cls, 
     static_assert(alignof(GroupCore) >= kCacheLineBytes,
                   "GroupCore must be aligned to kCacheLineBytes");
     static_assert(offsetof(GroupCore, cancel_snapshot_) < offsetof(GroupCore, mu_) &&
-                  offsetof(GroupCore, cancel_diag_meta_) < offsetof(GroupCore, mu_),
-                  "GroupCore cancel_snapshot_ and cancel_diag_meta_ must reside in Zone 0 before mu_");
+                  offsetof(GroupCore, cancel_diag_meta_) < offsetof(GroupCore, mu_) &&
+                  offsetof(GroupCore, cancel_seq_) < offsetof(GroupCore, mu_),
+                  "GroupCore cancel_snapshot_, cancel_diag_meta_, and cancel_seq_ must reside in Zone 0 before mu_");
     static_assert(offsetof(GroupCore, mu_) >= kCacheLineBytes &&
                   (offsetof(GroupCore, mu_) % kCacheLineBytes) == 0u,
                   "GroupCore Zone 1 (mu_) must be isolated from Zone 0 (cancel_snapshot_)");
@@ -170,15 +171,26 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
         }
     }
     const uint64_t next_packed = pack_err_ord(effective_reason, next_ord);
-    if (cause_id != 0u && cancel_src != SLC_CANCEL_SRC_NONE &&
-        (next_packed != cur || wm_tightened || cancel_diag_meta_.load(std::memory_order_relaxed) == 0u)) {
-        /* Write cancel_diag_meta_ strictly BEFORE cancel_snapshot_ release-store so lazy
-         * ByteGate/ResourceLane drainers acquire-loading cancel_snapshot_ see matching metadata. */
-        cancel_diag_meta_.store(pack_cancel_diag_meta(cause_id, cancel_src),
-                                std::memory_order_relaxed);
-    }
-    if (next_packed != cur) {
-        cancel_snapshot_.store(next_packed, std::memory_order_release);
+    const bool update_diag =
+        (cause_id != 0u && cancel_src != SLC_CANCEL_SRC_NONE &&
+         (next_packed != cur || wm_tightened ||
+          cancel_diag_meta_.load(std::memory_order_relaxed) == 0u));
+    const bool update_snap = (next_packed != cur);
+    if (update_diag || update_snap) {
+        /* Seqlock bracket under GroupCore::mu_: ensures lock-free readers calling
+         * load_cancel_snapshot_with_diag() always observe a consistent (snapshot, diag_meta)
+         * pair, and guarantees release-acquire synchronization even when only diag_meta changes. */
+        const uint64_t s0 = cancel_seq_.load(std::memory_order_relaxed);
+        cancel_seq_.store(s0 + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        if (update_diag) {
+            cancel_diag_meta_.store(pack_cancel_diag_meta(cause_id, cancel_src),
+                                    std::memory_order_release);
+        }
+        if (update_snap) {
+            cancel_snapshot_.store(next_packed, std::memory_order_release);
+        }
+        cancel_seq_.store(s0 + 2u, std::memory_order_release);
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (wm_tightened) {
@@ -372,7 +384,12 @@ void GroupCore::on_op_delivered(CqNode*& pbn_head, CqNode*& pbn_tail) noexcept {
 void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
                                            OpState*& batch_head, OpState*& batch_tail,
                                            uint64_t cause_id, uint8_t cancel_src) noexcept {
-    publish_cancel_watermark_locked(from_ordinal, reason, cause_id, cancel_src);
+    if (reason >= 0) {
+        reason = SLC_ERR_CANCELLED;
+    }
+    const slc_err_t effective_reason =
+        (has_term_reason_ && term_reason_ < 0) ? term_reason_ : reason;
+    publish_cancel_watermark_locked(from_ordinal, effective_reason, cause_id, cancel_src);
 
     OpState* cur = pending_ops_head_;
     while (cur != nullptr) {
@@ -381,11 +398,11 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
             cur->grp_cancel_sent = true;
             if (cur->owner_kind == OpOwnerKind::ByteGate && cur->owner != nullptr) {
                 cur->grp_drain_check = static_cast<ByteGateCore*>(cur->owner)->cancel_op_from_group(
-                    cur, reason, batch_head, batch_tail, cause_id, cancel_src);
+                    cur, effective_reason, batch_head, batch_tail, cause_id, cancel_src);
             } else if (cur->owner_kind == OpOwnerKind::ResourceLane && cur->owner != nullptr) {
                 cur->grp_drain_check =
                     static_cast<ResourceLaneCore*>(cur->owner)->cancel_op_from_group(
-                        cur, reason, batch_head, batch_tail, cause_id, cancel_src);
+                        cur, effective_reason, batch_head, batch_tail, cause_id, cancel_src);
             }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
             if (cur->grp_drain_check) {

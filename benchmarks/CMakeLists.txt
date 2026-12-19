@@ -32,3 +32,20 @@ set_target_properties(core_net_bench PROPERTIES
     ENABLE_EXPORTS ON
 )
 target_compile_options(core_net_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+
+add_executable(micro_vs_core_bench
+    "${PROJECT_SOURCE_DIR}/benchmarks/micro_vs_core_bench.cc"
+    "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+)
+target_link_libraries(micro_vs_core_bench PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(micro_vs_core_bench PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
+)
+target_compile_options(micro_vs_core_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+if(SLUICE_BUILD_TESTS)
+    add_test(NAME micro_vs_core_bench_smoke COMMAND micro_vs_core_bench --smoke)
+    set_tests_properties(micro_vs_core_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+endif()

@@ -251,6 +251,28 @@ if(SLUICE_BUILD_ASIO_MOCK_TESTS)
     sluice_apply_coro_ubsan_workaround(test_v08_m3_asio_v15_mock_nortti)
     add_test(NAME test_v08_m3_asio_v15_mock_nortti COMMAND test_v08_m3_asio_v15_mock_nortti)
 
+    # v0.10.0: Asio SLUICE_1.6/1.7 zero-ABI free-function wrappers
+    add_executable(test_v010_asio_v17_mock_cxx17 "${PROJECT_SOURCE_DIR}/tests/test_v010_asio_v17_mock.cc")
+    target_link_libraries(test_v010_asio_v17_mock_cxx17 PRIVATE sluice_asio_mock)
+    set_target_properties(test_v010_asio_v17_mock_cxx17 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v010_asio_v17_mock_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v010_asio_v17_mock_cxx17 COMMAND test_v010_asio_v17_mock_cxx17)
+
+    add_executable(test_v010_asio_v17_mock_cxx20 "${PROJECT_SOURCE_DIR}/tests/test_v010_asio_v17_mock.cc")
+    target_link_libraries(test_v010_asio_v17_mock_cxx20 PRIVATE sluice_asio_mock)
+    set_target_properties(test_v010_asio_v17_mock_cxx20 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v010_asio_v17_mock_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    sluice_apply_coro_ubsan_workaround(test_v010_asio_v17_mock_cxx20)
+    add_test(NAME test_v010_asio_v17_mock_cxx20 COMMAND test_v010_asio_v17_mock_cxx20)
+
     if(SLUICE_BUILD_SHARED)
         add_executable(test_asio_l2_contract_mock_cxx20 "${PROJECT_SOURCE_DIR}/tests/test_asio_l2_contract.cc")
         target_link_libraries(test_asio_l2_contract_mock_cxx20 PRIVATE sluice_asio_mock)

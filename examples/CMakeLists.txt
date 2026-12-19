@@ -143,6 +143,24 @@ target_compile_options(example_pipeline_backpressure_trace_demo PRIVATE
 )
 add_test(NAME example_pipeline_backpressure_trace_demo COMMAND example_pipeline_backpressure_trace_demo)
 
+add_executable(example_flagship_streaming_pipeline "${PROJECT_SOURCE_DIR}/examples/flagship_streaming_pipeline.cc")
+target_link_libraries(example_flagship_streaming_pipeline PRIVATE Sluice::cxx_coro Threads::Threads)
+if(TARGET Sluice::telemetry)
+    target_link_libraries(example_flagship_streaming_pipeline PRIVATE Sluice::telemetry)
+    target_compile_definitions(example_flagship_streaming_pipeline PRIVATE SLUICE_HAS_TELEMETRY=1)
+endif()
+set_target_properties(example_flagship_streaming_pipeline PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(example_flagship_streaming_pipeline PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+sluice_apply_coro_ubsan_workaround(example_flagship_streaming_pipeline)
+add_test(NAME example_flagship_streaming_pipeline COMMAND example_flagship_streaming_pipeline)
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(

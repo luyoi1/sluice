@@ -833,6 +833,10 @@ namespace detail {
 
 struct CurrentEnvTag {};
 
+// Track 3A (v0.8.2): Opt-in empty tag allowing awaiters to auto-inherit parent CoroEnv
+// (e.g. CancelToken) without TLS or heap allocation.
+struct EnvAwareTag {};
+
 struct CurrentEnvAwaiter {
     const CoroEnv* env_ptr = nullptr;
 
@@ -1330,6 +1334,9 @@ struct TaskPromise : TaskPromiseBase {
 #endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
+        if constexpr (std::is_base_of_v<EnvAwareTag, D> && !std::is_const_v<D>) {
+            a.bind_parent_env(this->env());
+        }
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
             return ImmovableAwaiterProxy<D>{std::addressof(a)};
         } else {
@@ -1372,6 +1379,9 @@ struct TaskPromise<void> : TaskPromiseBase {
 #endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
+        if constexpr (std::is_base_of_v<EnvAwareTag, D> && !std::is_const_v<D>) {
+            a.bind_parent_env(this->env());
+        }
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
             return ImmovableAwaiterProxy<D>{std::addressof(a)};
         } else {
@@ -2087,6 +2097,12 @@ private:
     template <typename, typename, typename>
     friend class LaneRunAwaiter;
     friend class GroupDrainAwaiter;
+    template <typename, bool>
+    friend class WithGroupAwaiter;
+    template <typename, typename>
+    friend class SleepAwaiter;
+    template <typename, typename, typename>
+    friend class WithTimeoutAwaiter;
     friend class CommitterDoneAwaiter;
     friend class CommitterReadyWaitState;
     friend class CommitterReadyAwaiter;
@@ -4197,10 +4213,37 @@ inline void report_primary_to_group(GroupRef group, uint32_t ord, Error err) noe
 template <typename T>
 using WhenAllSlotResult = typename detail::WhenAllSlotResultImpl<T>::type;
 
+template <typename... Ts>
+struct WhenAllResult {
+    std::tuple<WhenAllSlotResult<Ts>...> results{};
+    MinError                             first_err{};
+
+    [[nodiscard]] constexpr bool all_ok() const noexcept { return !first_err.has_error(); }
+    [[nodiscard]] constexpr MinError first_error() const noexcept { return first_err; }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr auto& get() & noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAllResult::get index out of range");
+        return std::get<I>(results);
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr const auto& get() const& noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAllResult::get index out of range");
+        return std::get<I>(results);
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr auto&& get() && noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAllResult::get index out of range");
+        return std::get<I>(std::move(results));
+    }
+};
+
 // --- 8.1 WhenAllAwaiter ---
 
 template <typename ResumeTarget, bool HasGroup, typename... Ts>
-class [[nodiscard]] WhenAllAwaiter {
+class [[nodiscard]] WhenAllAwaiter : public detail::EnvAwareTag {
     static constexpr std::size_t kCount = sizeof...(Ts);
     static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
 
@@ -4224,6 +4267,22 @@ public:
                    CancelToken parent_cancel,
                    Task<Ts>&&... tasks) noexcept
         : resume_target_(resume_target),
+          launch_sched_(default_launch_sched(resume_target)),
+          group_(group),
+          group_prio_(group_prio),
+          policy_(policy),
+          parent_cancel_(parent_cancel),
+          tasks_(std::move(tasks)...) {}
+
+    WhenAllAwaiter(ResumeTarget resume_target,
+                   EngineScheduler launch_sched,
+                   GroupRef group,
+                   Priority group_prio,
+                   GroupPolicy policy,
+                   CancelToken parent_cancel,
+                   Task<Ts>&&... tasks) noexcept
+        : resume_target_(resume_target),
+          launch_sched_(launch_sched),
           group_(group),
           group_prio_(group_prio),
           policy_(policy),
@@ -4241,6 +4300,12 @@ public:
         }
     }
 
+    void bind_parent_env(const CoroEnv* parent_env) noexcept {
+        if (parent_env != nullptr && !parent_cancel_.valid()) {
+            parent_cancel_ = parent_env->cancel;
+        }
+    }
+
     [[nodiscard]] constexpr bool await_ready() const noexcept { return kCount == 0u; }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
@@ -4253,7 +4318,8 @@ public:
                     abort_unstarted_children(Error::engine_closing);
                     return false;
                 }
-                if (resume_target_ == nullptr || !resume_target_->valid()) {
+                if (resume_target_ == nullptr || !resume_target_->valid() ||
+                    (!HasGroup && !launch_sched_.valid())) {
                     parent_cq_usage_.release();
                     abort_unstarted_children(Error::invalid_arg);
                     return false;
@@ -4311,7 +4377,27 @@ public:
         }
     }
 
+    [[nodiscard]] WhenAllResult<Ts...> await_resume_summary() noexcept {
+        if constexpr (kCount == 0u) {
+            return WhenAllResult<Ts...>{};
+        } else {
+            parent_cancel_reg_.unregister();
+            return WhenAllResult<Ts...>{
+                take_all_results(std::make_index_sequence<kCount>{}),
+                err_tracker_.first_error()};
+        }
+    }
+
 private:
+    static constexpr EngineScheduler default_launch_sched(ResumeTarget rt) noexcept {
+        if constexpr (kIsCq) {
+            (void)rt;
+            return EngineScheduler{};
+        } else {
+            return rt;
+        }
+    }
+
     void release_parent_guard() noexcept {
         if constexpr (kIsCq) {
             parent_cq_usage_.release();
@@ -4570,6 +4656,9 @@ private:
         slot.env.cancel = local_cancel_.token();
         if constexpr (kIsCq) {
             slot.env.cq_disp = resume_target_;
+            if constexpr (!HasGroup) {
+                slot.env.engine_sched = &launch_sched_;
+            }
         } else {
             slot.env.engine_sched = &resume_target_;
         }
@@ -4580,12 +4669,12 @@ private:
         if constexpr (!HasGroup) {
             remaining_.fetch_add(1u, std::memory_order_acq_rel);
             const slc_priority_t raw_prio = to_raw_priority(
-                resume_target_.priority,
-                resume_target_.flags | PriorityFlags::scoped_slot);
+                launch_sched_.priority,
+                launch_sched_.flags | PriorityFlags::scoped_slot);
             const slc_lane_class_t raw_cls =
-                static_cast<slc_lane_class_t>(resume_target_.lane_class);
+                static_cast<slc_lane_class_t>(launch_sched_.lane_class);
             const slc_err_t rc = slc_engine_post_node(
-                resume_target_.engine,
+                launch_sched_.engine,
                 slot.launch_node.raw(),
                 raw_prio,
                 raw_cls,
@@ -4636,6 +4725,7 @@ private:
     }
 
     ResumeTarget                                   resume_target_{};
+    EngineScheduler                                launch_sched_{};
     GroupRef                                       group_{};
     Priority                                       group_prio_ = Priority::p1_compute;
     GroupPolicy                                    policy_ = GroupPolicy::fail_fast;
@@ -4733,6 +4823,410 @@ template <typename... Ts>
     Task<Ts>&&... tasks) noexcept {
     return when_all(group, prio, resume_cq_disp, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks)...);
 }
+
+// Track 3A (v0.8.2): Independent Engine fan-out with CQ resume (ungrouped CQ parity)
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, false, Ts...> when_all(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAllAwaiter<CoroCqDispatcher*, false, Ts...>(
+        &resume_cq_disp, launch_sched, GroupRef{}, launch_sched.priority,
+        policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, false, Ts...> when_all(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_all(
+        resume_cq_disp, launch_sched, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks)...);
+}
+
+namespace detail {
+
+template <typename ResumeTarget, bool HasGroup, typename... Ts, std::size_t... Is>
+[[nodiscard]] inline WhenAllAwaiter<ResumeTarget, HasGroup, Ts...> make_when_all_from_tuple(
+    ResumeTarget resume_target,
+    EngineScheduler launch_sched,
+    GroupRef group,
+    Priority prio,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks,
+    std::index_sequence<Is...>) noexcept {
+    return WhenAllAwaiter<ResumeTarget, HasGroup, Ts...>(
+        resume_target, launch_sched, group, prio, policy, parent_cancel,
+        std::move(std::get<Is>(tasks))...);
+}
+
+} // namespace detail
+
+// Track 3A (v0.8.2): Tuple-unpacking when_all overloads for all 4 dispatch modes
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<EngineScheduler, false, Ts...> when_all(
+    EngineScheduler sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_from_tuple<EngineScheduler, false>(
+        sched, sched, GroupRef{}, sched.priority, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<EngineScheduler, false, Ts...> when_all(
+    EngineScheduler sched,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all(sched, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks));
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<EngineScheduler, true, Ts...> when_all(
+    TaskGroup& group,
+    Priority prio,
+    EngineScheduler resume_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_from_tuple<EngineScheduler, true>(
+        resume_sched, resume_sched, group.ref(), prio, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<EngineScheduler, true, Ts...> when_all(
+    TaskGroup& group,
+    Priority prio,
+    EngineScheduler resume_sched,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all(group, prio, resume_sched, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks));
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, false, Ts...> when_all(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_from_tuple<CoroCqDispatcher*, false>(
+        &resume_cq_disp, launch_sched, GroupRef{}, launch_sched.priority, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, false, Ts...> when_all(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all(
+        resume_cq_disp, launch_sched, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks));
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, true, Ts...> when_all(
+    TaskGroup& group,
+    Priority prio,
+    CoroCqDispatcher& resume_cq_disp,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_from_tuple<CoroCqDispatcher*, true>(
+        &resume_cq_disp, EngineScheduler{}, group.ref(), prio, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, true, Ts...> when_all(
+    TaskGroup& group,
+    Priority prio,
+    CoroCqDispatcher& resume_cq_disp,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all(group, prio, resume_cq_disp, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks));
+}
+
+// Track 3A (v0.8.2): WhenAllSettledAwaiter & when_all_settled returning WhenAllResult<Ts...>
+template <typename ResumeTarget, bool HasGroup, typename... Ts>
+class [[nodiscard]] WhenAllSettledAwaiter : public detail::EnvAwareTag {
+public:
+    WhenAllSettledAwaiter(ResumeTarget resume_target,
+                          EngineScheduler launch_sched,
+                          GroupRef group,
+                          Priority group_prio,
+                          GroupPolicy policy,
+                          CancelToken parent_cancel,
+                          Task<Ts>&&... tasks) noexcept
+        : inner_(resume_target, launch_sched, group, group_prio, policy, parent_cancel,
+                 std::move(tasks)...) {}
+
+    WhenAllSettledAwaiter(const WhenAllSettledAwaiter&) = delete;
+    WhenAllSettledAwaiter& operator=(const WhenAllSettledAwaiter&) = delete;
+    WhenAllSettledAwaiter(WhenAllSettledAwaiter&&) = delete;
+    WhenAllSettledAwaiter& operator=(WhenAllSettledAwaiter&&) = delete;
+
+    void bind_parent_env(const CoroEnv* parent_env) noexcept {
+        inner_.bind_parent_env(parent_env);
+    }
+
+    [[nodiscard]] constexpr bool await_ready() const noexcept { return inner_.await_ready(); }
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        return inner_.await_suspend(caller);
+    }
+    [[nodiscard]] WhenAllResult<Ts...> await_resume() noexcept {
+        return inner_.await_resume_summary();
+    }
+
+private:
+    WhenAllAwaiter<ResumeTarget, HasGroup, Ts...> inner_;
+};
+
+namespace detail {
+
+template <typename ResumeTarget, bool HasGroup, typename... Ts, std::size_t... Is>
+[[nodiscard]] inline WhenAllSettledAwaiter<ResumeTarget, HasGroup, Ts...>
+make_when_all_settled_from_tuple(
+    ResumeTarget resume_target,
+    EngineScheduler launch_sched,
+    GroupRef group,
+    Priority prio,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks,
+    std::index_sequence<Is...>) noexcept {
+    return WhenAllSettledAwaiter<ResumeTarget, HasGroup, Ts...>(
+        resume_target, launch_sched, group, prio, policy, parent_cancel,
+        std::move(std::get<Is>(tasks))...);
+}
+
+} // namespace detail
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, false, Ts...> when_all_settled(
+    EngineScheduler sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAllSettledAwaiter<EngineScheduler, false, Ts...>(
+        sched, sched, GroupRef{}, sched.priority, policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, false, Ts...> when_all_settled(
+    EngineScheduler sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_all_settled(sched, GroupPolicy::collect_all, CancelToken{}, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, true, Ts...> when_all_settled(
+    TaskGroup& group,
+    Priority prio,
+    EngineScheduler resume_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAllSettledAwaiter<EngineScheduler, true, Ts...>(
+        resume_sched, resume_sched, group.ref(), prio, policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, true, Ts...> when_all_settled(
+    TaskGroup& group,
+    Priority prio,
+    EngineScheduler resume_sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_all_settled(
+        group, prio, resume_sched, GroupPolicy::collect_all, CancelToken{}, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, false, Ts...> when_all_settled(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAllSettledAwaiter<CoroCqDispatcher*, false, Ts...>(
+        &resume_cq_disp, launch_sched, GroupRef{}, launch_sched.priority,
+        policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, false, Ts...> when_all_settled(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_all_settled(
+        resume_cq_disp, launch_sched, GroupPolicy::collect_all, CancelToken{}, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, true, Ts...> when_all_settled(
+    TaskGroup& group,
+    Priority prio,
+    CoroCqDispatcher& resume_cq_disp,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAllSettledAwaiter<CoroCqDispatcher*, true, Ts...>(
+        &resume_cq_disp, EngineScheduler{}, group.ref(), prio, policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, true, Ts...> when_all_settled(
+    TaskGroup& group,
+    Priority prio,
+    CoroCqDispatcher& resume_cq_disp,
+    Task<Ts>&&... tasks) noexcept {
+    return when_all_settled(
+        group, prio, resume_cq_disp, GroupPolicy::collect_all, CancelToken{}, std::move(tasks)...);
+}
+
+// Tuple overloads for when_all_settled
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, false, Ts...> when_all_settled(
+    EngineScheduler sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_settled_from_tuple<EngineScheduler, false>(
+        sched, sched, GroupRef{}, sched.priority, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<EngineScheduler, false, Ts...> when_all_settled(
+    EngineScheduler sched,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all_settled(sched, GroupPolicy::collect_all, CancelToken{}, std::move(tasks));
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, false, Ts...> when_all_settled(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    GroupPolicy policy,
+    CancelToken parent_cancel,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return detail::make_when_all_settled_from_tuple<CoroCqDispatcher*, false>(
+        &resume_cq_disp, launch_sched, GroupRef{}, launch_sched.priority, policy, parent_cancel,
+        std::move(tasks), std::make_index_sequence<sizeof...(Ts)>{});
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
+[[nodiscard]] inline WhenAllSettledAwaiter<CoroCqDispatcher*, false, Ts...> when_all_settled(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    std::tuple<Task<Ts>...>&& tasks) noexcept {
+    return when_all_settled(
+        resume_cq_disp, launch_sched, GroupPolicy::collect_all, CancelToken{}, std::move(tasks));
+}
+
+// Track 3A (v0.8.2): Zero-alloc awaitable lifting (to_task)
+namespace detail {
+
+template <typename A>
+[[nodiscard]] auto resolve_lift_awaiter(A&& a) noexcept {
+    if constexpr (requires { std::forward<A>(a).operator co_await(); }) {
+        return std::forward<A>(a).operator co_await();
+    } else if constexpr (requires { operator co_await(std::forward<A>(a)); }) {
+        return operator co_await(std::forward<A>(a));
+    } else {
+        return std::forward<A>(a);
+    }
+}
+
+template <typename A>
+using LiftAwaiterResumeT =
+    std::decay_t<decltype(resolve_lift_awaiter(std::declval<A&&>()).await_resume())>;
+
+} // namespace detail
+
+template <typename Arena, typename Aw>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires CoroFrameArena<Arena>
+#endif
+[[nodiscard]] inline Task<detail::LiftAwaiterResumeT<std::decay_t<Aw>>> to_task(
+    std::allocator_arg_t, Arena& /*arena*/, Aw aw) noexcept {
+    co_return co_await std::move(aw);
+}
+
+#if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+template <typename Aw>
+[[nodiscard]] inline Task<detail::LiftAwaiterResumeT<std::decay_t<Aw>>> to_task(Aw aw) noexcept {
+    co_return co_await std::move(aw);
+}
+#endif
 
 // --- 8.1b Zero-Allocation Structured Concurrency: when_any ---
 
@@ -6789,6 +7283,1236 @@ private:
     CommitterReadyWaitState wait_state_{};
     OrderedCommitter        comm_{};
 };
+
+// ============================================================================
+// 11. Track 3A (v0.8.2): Structured CancelScope, with_cancel, with_group &
+//     TimerBackendTraits / sleep_for / with_timeout Preview Hooks (0-ABI)
+// ============================================================================
+
+// 11.1 ScopedCancelLink: Immovable RAII guard propagating parent CancelToken -> child CancelSource.
+class ScopedCancelLink {
+public:
+    ScopedCancelLink() noexcept = default;
+
+    ScopedCancelLink(CancelToken parent, CancelSource& child) noexcept
+        : parent_(parent), child_(&child) {
+        if (parent_.valid()) {
+            if (!node_.try_register(parent_, &ScopedCancelLink::on_parent_cancel, this)) {
+                (void)child_->request_cancel(parent_.reason());
+            }
+        }
+    }
+
+    ScopedCancelLink(const ScopedCancelLink&) = delete;
+    ScopedCancelLink& operator=(const ScopedCancelLink&) = delete;
+    ScopedCancelLink(ScopedCancelLink&&) = delete;
+    ScopedCancelLink& operator=(ScopedCancelLink&&) = delete;
+
+    ~ScopedCancelLink() noexcept {
+        node_.unregister();
+    }
+
+    void unlink() noexcept {
+        node_.unregister();
+    }
+
+private:
+    static void on_parent_cancel(void* ctx) noexcept {
+        auto* self = static_cast<ScopedCancelLink*>(ctx);
+        if (self->child_ != nullptr) {
+            (void)self->child_->request_cancel(self->parent_.reason());
+        }
+    }
+
+    CancelToken        parent_{};
+    CancelSource*      child_ = nullptr;
+    CancelCallbackNode node_{};
+};
+
+static_assert(sizeof(ScopedCancelLink) <= 64u || sizeof(void*) != 8u,
+              "ScopedCancelLink must fit within 64B on 64-bit platforms");
+
+// 11.2 CancelScope: Frame-embedded isolated child cancellation scope (zero heap alloc).
+// Critical member order: local_src_ is declared BEFORE parent_link_ so ~CancelScope()
+// unregisters parent_link_ (synchronizing any concurrent callback) BEFORE ~CancelSource().
+class CancelScope {
+public:
+    explicit CancelScope(CancelToken parent = {}) noexcept
+        : parent_(parent) {
+        if (parent_.valid()) {
+            if (!parent_link_.try_register(parent_, &CancelScope::on_parent_cancel, this)) {
+                (void)local_src_.request_cancel(parent_.reason());
+            }
+        }
+    }
+
+    CancelScope(const CancelScope&) = delete;
+    CancelScope& operator=(const CancelScope&) = delete;
+    CancelScope(CancelScope&&) = delete;
+    CancelScope& operator=(CancelScope&&) = delete;
+
+    ~CancelScope() noexcept = default;
+
+    [[nodiscard]] CancelToken token() noexcept { return local_src_.token(); }
+    bool request_cancel(Error reason = Error::cancelled) noexcept {
+        return local_src_.request_cancel(reason);
+    }
+    [[nodiscard]] bool is_cancelled() const noexcept { return local_src_.is_cancelled(); }
+    [[nodiscard]] Error reason() const noexcept { return local_src_.reason(); }
+
+private:
+    static void on_parent_cancel(void* ctx) noexcept {
+        auto* self = static_cast<CancelScope*>(ctx);
+        (void)self->local_src_.request_cancel(self->parent_.reason());
+    }
+
+    CancelSource       local_src_{};
+    CancelToken        parent_{};
+    CancelCallbackNode parent_link_{};
+};
+
+// 11.3 with_cancel: Zero-extra-frame symmetric-transfer cancellation scope awaiter.
+template <typename T>
+class [[nodiscard]] WithCancelAwaiter : public detail::EnvAwareTag {
+    using handle_type = typename Task<T>::handle_type;
+
+public:
+    WithCancelAwaiter(CancelToken explicit_cancel, Task<T>&& body) noexcept
+        : explicit_cancel_(explicit_cancel),
+          body_(std::move(body)) {}
+
+    WithCancelAwaiter(CancelSource& external_src, Task<T>&& body) noexcept
+        : external_src_(&external_src),
+          body_(std::move(body)) {}
+
+    WithCancelAwaiter(const WithCancelAwaiter&) = delete;
+    WithCancelAwaiter& operator=(const WithCancelAwaiter&) = delete;
+    WithCancelAwaiter(WithCancelAwaiter&&) = delete;
+    WithCancelAwaiter& operator=(WithCancelAwaiter&&) = delete;
+
+    ~WithCancelAwaiter() noexcept {
+        if (body_h_ != nullptr) {
+            if (body_h_.promise().lifecycle() == detail::kCoroRunning) {
+                ::sluice::cxx::detail::fatal_dtor_error("WithCancelAwaiter", Error::busy);
+            }
+            body_h_.destroy();
+            body_h_ = nullptr;
+        }
+        explicit_link_.unregister();
+        parent_env_link_.unregister();
+    }
+
+    void bind_parent_env(const CoroEnv* env) noexcept {
+        if (env != nullptr) {
+            child_env_ = *env;
+            parent_env_cancel_ = env->cancel;
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (detail::TaskAccess::alloc_failed(body_)) {
+            alloc_failed_ = true;
+            return true;
+        }
+        if (!body_.valid()) {
+            invalid_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
+        CancelSource* const target_src = (external_src_ != nullptr) ? external_src_ : &local_src_;
+        child_env_.cancel = target_src->token();
+
+        if (parent_env_cancel_.valid()) {
+            if (!parent_env_link_.try_register(
+                    parent_env_cancel_, &WithCancelAwaiter::on_env_cancel, this)) {
+                (void)target_src->request_cancel(parent_env_cancel_.reason());
+            }
+        }
+        if (explicit_cancel_.valid()) {
+            if (!explicit_link_.try_register(
+                    explicit_cancel_, &WithCancelAwaiter::on_explicit_cancel, this)) {
+                (void)target_src->request_cancel(explicit_cancel_.reason());
+            }
+        }
+
+        body_h_ = detail::TaskAccess::release_handle(body_);
+        body_h_.promise().set_env(&child_env_);
+        body_h_.promise().bind_continuation(caller);
+        return body_h_;
+    }
+
+    [[nodiscard]] T await_resume() noexcept(
+        std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
+        if (alloc_failed_) {
+            explicit_link_.unregister();
+            parent_env_link_.unregister();
+            return detail::return_coro_lib_error<T>("with_cancel::oom", Error::no_mem);
+        }
+        if (invalid_) {
+            explicit_link_.unregister();
+            parent_env_link_.unregister();
+            return detail::return_coro_lib_error<T>("with_cancel::empty", Error::invalid_arg);
+        }
+        handle_type h = std::exchange(body_h_, {});
+        if constexpr (std::is_void_v<T>) {
+            h.destroy();
+            explicit_link_.unregister();
+            parent_env_link_.unregister();
+            return;
+        } else {
+            T val = h.promise().take_result();
+            h.destroy();
+            explicit_link_.unregister();
+            parent_env_link_.unregister();
+            return val;
+        }
+    }
+
+private:
+    static void on_env_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithCancelAwaiter*>(ctx);
+        CancelSource* const target =
+            (self->external_src_ != nullptr) ? self->external_src_ : &self->local_src_;
+        (void)target->request_cancel(self->parent_env_cancel_.reason());
+    }
+
+    static void on_explicit_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithCancelAwaiter*>(ctx);
+        CancelSource* const target =
+            (self->external_src_ != nullptr) ? self->external_src_ : &self->local_src_;
+        (void)target->request_cancel(self->explicit_cancel_.reason());
+    }
+
+    // Declaration order ensures destruction order: body_h_ / body_ -> links -> local_src_.
+    CancelSource       local_src_{};
+    CancelSource*      external_src_ = nullptr;
+    CancelToken        parent_env_cancel_{};
+    CancelToken        explicit_cancel_{};
+    CancelCallbackNode parent_env_link_{};
+    CancelCallbackNode explicit_link_{};
+    CoroEnv            child_env_{};
+    Task<T>            body_{};
+    handle_type        body_h_{};
+    bool               alloc_failed_ = false;
+    bool               invalid_ = false;
+};
+
+template <typename T>
+[[nodiscard]] inline WithCancelAwaiter<T> with_cancel(
+    CancelToken parent_or_extra,
+    Task<T>&& body) noexcept {
+    return WithCancelAwaiter<T>(parent_or_extra, std::move(body));
+}
+
+template <typename T>
+[[nodiscard]] inline WithCancelAwaiter<T> with_cancel(
+    CancelSource& external_src,
+    Task<T>&& body) noexcept {
+    return WithCancelAwaiter<T>(external_src, std::move(body));
+}
+
+// 11.4 with_group: Coroutine-safe counterpart to Wave 1 ScopedTaskGroup (zero extra frame).
+enum class CoroGroupExitPolicy : uint8_t {
+    seal_and_drain   = 0u,
+    cancel_on_error  = 1u,
+    cancel_and_drain = 2u,
+};
+
+template <typename T>
+struct WithGroupResult {
+    T        value;
+    MinError min_error{};
+    Status   drain_status = Status::ok();
+};
+
+template <>
+struct WithGroupResult<void> {
+    MinError min_error{};
+    Status   drain_status = Status::ok();
+};
+
+template <typename T, bool OwnGroup>
+class [[nodiscard]] WithGroupAwaiter : public detail::EnvAwareTag {
+    using BodyHandle = typename Task<T>::handle_type;
+    using StoredResult = std::conditional_t<std::is_void_v<T>, Status, T>;
+
+public:
+    WithGroupAwaiter(TaskGroup& grp,
+                     CoroCqDispatcher& cq_disp,
+                     CoroGroupExitPolicy policy,
+                     Task<T>&& body,
+                     CancelToken parent_cancel) noexcept
+        : group_ref_(grp.ref()),
+          parent_cancel_(parent_cancel),
+          cq_disp_(&cq_disp),
+          policy_(policy),
+          body_(std::move(body)) {}
+
+    WithGroupAwaiter(TaskGroup&& grp,
+                     CoroCqDispatcher& cq_disp,
+                     CoroGroupExitPolicy policy,
+                     Task<T>&& body,
+                     CancelToken parent_cancel) noexcept
+        : owned_group_(std::move(grp)),
+          group_ref_(owned_group_.ref()),
+          parent_cancel_(parent_cancel),
+          cq_disp_(&cq_disp),
+          policy_(policy),
+          body_(std::move(body)) {}
+
+    WithGroupAwaiter(const WithGroupAwaiter&) = delete;
+    WithGroupAwaiter& operator=(const WithGroupAwaiter&) = delete;
+    WithGroupAwaiter(WithGroupAwaiter&&) = delete;
+    WithGroupAwaiter& operator=(WithGroupAwaiter&&) = delete;
+
+    ~WithGroupAwaiter() noexcept {
+        if (in_flight_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("WithGroupAwaiter", Error::busy);
+        }
+        env_link_.unregister();
+        parent_link_.unregister();
+    }
+
+    void bind_parent_env(const CoroEnv* env) noexcept {
+        if (env != nullptr) {
+            child_env_ = *env;
+            parent_env_cancel_ = env->cancel;
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (!group_ref_.valid() || cq_disp_ == nullptr) {
+            drain_status_ = Status(Error::invalid_arg);
+            has_early_error_ = true;
+            return true;
+        }
+        if (detail::TaskAccess::alloc_failed(body_)) {
+            drain_status_ = Status(Error::no_mem);
+            has_early_error_ = true;
+            return true;
+        }
+        if (!body_.valid()) {
+            drain_status_ = Status(Error::invalid_arg);
+            has_early_error_ = true;
+            return true;
+        }
+        if (!cq_usage_.try_acquire(cq_disp_)) {
+            drain_status_ = Status(Error::engine_closing);
+            has_early_error_ = true;
+            return true;
+        }
+        if (!cq_disp_->valid()) {
+            cq_usage_.release();
+            drain_status_ = Status(Error::invalid_arg);
+            has_early_error_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
+        caller_ = caller;
+        child_env_.group = group_ref_;
+        child_env_.cancel = local_cancel_.token();
+        child_env_.cq_disp = cq_disp_;
+
+        if (parent_env_cancel_.valid()) {
+            if (!env_link_.try_register(
+                    parent_env_cancel_, &WithGroupAwaiter::on_env_cancel, this)) {
+                const Error r = parent_env_cancel_.reason();
+                (void)local_cancel_.request_cancel(r);
+                (void)slc_group_request_cancel(group_ref_.native_handle(), 0u, to_raw(r));
+            }
+        }
+        if (parent_cancel_.valid()) {
+            if (!parent_link_.try_register(
+                    parent_cancel_, &WithGroupAwaiter::on_parent_cancel, this)) {
+                const Error r = parent_cancel_.reason();
+                (void)local_cancel_.request_cancel(r);
+                (void)slc_group_request_cancel(group_ref_.native_handle(), 0u, to_raw(r));
+            }
+        }
+
+        BodyHandle child_h = detail::TaskAccess::release_handle(body_);
+        child_h.promise().set_env(&child_env_);
+        child_h.promise().bind_group_child(
+            detail::GroupChildHook{&WithGroupAwaiter::on_body_done, this});
+        return child_h;
+    }
+
+    [[nodiscard]] WithGroupResult<T> await_resume() noexcept {
+        env_link_.unregister();
+        parent_link_.unregister();
+
+        if constexpr (OwnGroup) {
+            if (owned_group_.valid()) {
+                const uint32_t ctx_flags = slc_thread_context_flags();
+                constexpr uint32_t kForbidden =
+                    SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+                if ((ctx_flags & kForbidden) != 0u) {
+                    drain_status_ = Status(Error::would_deadlock);
+                } else {
+                    const Status close_st = owned_group_.close();
+                    if (!close_st && drain_status_.has_value()) {
+                        drain_status_ = close_st;
+                    }
+                }
+            }
+        }
+
+        if constexpr (std::is_void_v<T>) {
+            return WithGroupResult<void>{min_error_, drain_status_};
+        } else if (body_result_.constructed()) {
+            return WithGroupResult<T>{body_result_.take(), min_error_, drain_status_};
+        } else if constexpr (detail::is_sluice_error_expected_v<T>) {
+            const Error e = drain_status_.has_value() ? Error::internal : drain_status_.error();
+            return WithGroupResult<T>{T(unexpect, e), min_error_, drain_status_};
+        } else if constexpr (std::is_default_constructible_v<T>) {
+            return WithGroupResult<T>{T{}, min_error_, drain_status_};
+        } else {
+            ::sluice::cxx::detail::fatal_dtor_error("WithGroupAwaiter::early_error",
+                                                    drain_status_.error());
+        }
+    }
+
+private:
+    static void on_env_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithGroupAwaiter*>(ctx);
+        const Error r = self->parent_env_cancel_.reason();
+        (void)self->local_cancel_.request_cancel(r);
+        if (self->group_ref_.valid()) {
+            (void)slc_group_request_cancel(self->group_ref_.native_handle(), 0u, to_raw(r));
+        }
+    }
+
+    static void on_parent_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithGroupAwaiter*>(ctx);
+        const Error r = self->parent_cancel_.reason();
+        (void)self->local_cancel_.request_cancel(r);
+        if (self->group_ref_.valid()) {
+            (void)slc_group_request_cancel(self->group_ref_.native_handle(), 0u, to_raw(r));
+        }
+    }
+
+    static std::coroutine_handle<> on_body_done(void* ctx,
+                                                std::coroutine_handle<> self_erased) noexcept {
+        auto* self = static_cast<WithGroupAwaiter*>(ctx);
+        BodyHandle h = BodyHandle::from_address(self_erased.address());
+        bool body_failed = false;
+        Error body_err = Error::internal;
+
+        if constexpr (std::is_void_v<T>) {
+            h.destroy();
+            self->body_result_.emplace(Status::ok());
+        } else {
+            T local_val = h.promise().take_result();
+            h.destroy();
+            if constexpr (detail::is_sluice_error_expected_v<T>) {
+                if (!local_val.has_value()) {
+                    body_failed = true;
+                    body_err = local_val.error();
+                }
+            }
+            self->body_result_.emplace(std::move(local_val));
+        }
+
+        if (self->policy_ == CoroGroupExitPolicy::cancel_and_drain) {
+            (void)slc_group_request_cancel(
+                self->group_ref_.native_handle(), 0u, SLC_ERR_CANCELLED);
+        } else if (self->policy_ == CoroGroupExitPolicy::cancel_on_error && body_failed) {
+            (void)slc_group_report_error(
+                self->group_ref_.native_handle(), 0u, to_raw(body_err));
+        }
+
+        const slc_err_t seal_rc = slc_group_seal(self->group_ref_.native_handle());
+        if (seal_rc != SLC_OK) {
+            self->drain_status_ = status_from_raw(seal_rc);
+            self->cq_usage_.release();
+            return self->caller_;
+        }
+
+        self->cq_rec_.owner = self;
+        self->cq_rec_.dispatch_fn = &WithGroupAwaiter::on_drained_cq;
+        self->in_flight_.store(1u, std::memory_order_release);
+
+        detail::CoroCqUsageGuard reg_guard;
+        reg_guard.acquire_additional_unchecked(self->cq_disp_);
+        self->cq_disp_->register_cq_record(&self->cq_rec_);
+
+        const slc_err_t notify_rc = slc_group_notify_on_drained(
+            self->group_ref_.native_handle(),
+            self->cq_disp_->cq_ref().native_handle(),
+            self->cq_node_.raw(),
+            &self->cq_rec_,
+            0u);
+        if (notify_rc != SLC_OK) {
+            self->cq_disp_->unregister_cq_record(&self->cq_rec_);
+            self->in_flight_.store(0u, std::memory_order_release);
+            self->drain_status_ = status_from_raw(notify_rc);
+            reg_guard.release();
+            self->cq_usage_.release();
+            return self->caller_;
+        }
+        return std::noop_coroutine();
+    }
+
+    static void on_drained_cq(CoroCqRecord* rec, const slc_cq_event_t* ev) noexcept {
+        auto* self = static_cast<detail::OwnedCqRecord<WithGroupAwaiter>*>(rec)->owner;
+        assert(ev != nullptr);
+        self->drain_status_ = status_from_raw(ev->op_ec);
+        const Expected<MinError, Error> me = self->group_ref_.min_error();
+        if (me.has_value()) {
+            self->min_error_ = *me;
+        }
+        self->in_flight_.store(0u, std::memory_order_release);
+        const std::coroutine_handle<> h = self->caller_;
+        self->cq_usage_.release();
+        h.resume();
+    }
+
+    TaskGroup                                     owned_group_{};
+    GroupRef                                      group_ref_{};
+    CancelSource                                  local_cancel_{};
+    CancelToken                                   parent_cancel_{};
+    CancelToken                                   parent_env_cancel_{};
+    CancelCallbackNode                            parent_link_{};
+    CancelCallbackNode                            env_link_{};
+    CoroCqDispatcher*                             cq_disp_ = nullptr;
+    detail::CoroCqUsageGuard                      cq_usage_{};
+    CqNode                                        cq_node_{};
+    detail::OwnedCqRecord<WithGroupAwaiter>       cq_rec_{};
+    CoroEnv                                       child_env_{};
+    CoroGroupExitPolicy                           policy_ = CoroGroupExitPolicy::seal_and_drain;
+    Task<T>                                       body_{};
+    std::coroutine_handle<>                       caller_{};
+    detail::SlotStorage<StoredResult>             body_result_{};
+    MinError                                      min_error_{};
+    Status                                        drain_status_ = Status::ok();
+    bool                                          has_early_error_ = false;
+    std::atomic<uint8_t>                          in_flight_{0u};
+};
+
+template <typename T>
+[[nodiscard]] inline WithGroupAwaiter<T, false> with_group(
+    TaskGroup& grp,
+    CoroCqDispatcher& cq_disp,
+    CoroGroupExitPolicy policy,
+    Task<T>&& body,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithGroupAwaiter<T, false>(grp, cq_disp, policy, std::move(body), parent_cancel);
+}
+
+template <typename T>
+[[nodiscard]] inline WithGroupAwaiter<T, true> with_group(
+    TaskGroup&& grp,
+    CoroCqDispatcher& cq_disp,
+    CoroGroupExitPolicy policy,
+    Task<T>&& body,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithGroupAwaiter<T, true>(std::move(grp), cq_disp, policy, std::move(body), parent_cancel);
+}
+
+// ============================================================================
+// 11.5 TimerBackendTraits / sleep_for / with_timeout Preview Hook (SLUICE_1.7)
+// ============================================================================
+
+#if defined(SLC_ABI_VERSION_1_7)
+#  define SLUICE_CXX_HAS_V17_TIMER 1
+#else
+#  define SLUICE_CXX_HAS_V17_TIMER 0
+#endif
+
+struct DurationMs {
+    uint64_t ms = 0u;
+
+    [[nodiscard]] static constexpr DurationMs from_ms(uint64_t value) noexcept {
+        return DurationMs{value};
+    }
+    [[nodiscard]] static constexpr DurationMs zero() noexcept {
+        return DurationMs{0u};
+    }
+    [[nodiscard]] constexpr bool operator==(const DurationMs& other) const noexcept {
+        return ms == other.ms;
+    }
+    [[nodiscard]] constexpr bool operator!=(const DurationMs& other) const noexcept {
+        return ms != other.ms;
+    }
+};
+
+// Primary customization point for custom/mock/host-loop timers in v0.8.2 and
+// native Engine TimerHeap attachment in v0.9.0 (SLUICE_1.7).
+template <typename Backend>
+struct TimerBackendTraits;
+
+#if SLUICE_CXX_HAS_CONCEPTS
+template <typename Backend>
+concept TimerBackend = requires(
+    Backend& backend,
+    uint64_t delay_ms,
+    typename TimerBackendTraits<Backend>::storage_type& storage,
+    void (*cb)(void*, slc_err_t) noexcept,
+    void* ctx,
+    typename TimerBackendTraits<Backend>::handle_type& out_h) {
+    { TimerBackendTraits<Backend>::arm(backend, delay_ms, storage, cb, ctx, out_h) } noexcept
+        -> std::same_as<slc_err_t>;
+    { TimerBackendTraits<Backend>::cancel(backend, out_h) } noexcept -> std::same_as<bool>;
+};
+#endif
+
+template <typename Backend, typename ResumeTarget>
+class [[nodiscard]] SleepAwaiter : public detail::EnvAwareTag {
+    static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
+    static constexpr bool kIsEngine = std::is_same_v<ResumeTarget, EngineScheduler>;
+    static_assert(kIsCq || kIsEngine,
+                  "SleepAwaiter requires EngineScheduler or CoroCqDispatcher* resume target "
+                  "(synchronous inline resume inside CancelSource::request_cancel is unsafe)");
+    static constexpr int32_t kResultUnset = 1;
+
+    using StorageT = typename TimerBackendTraits<Backend>::storage_type;
+    using HandleT  = typename TimerBackendTraits<Backend>::handle_type;
+    static_assert(alignof(StorageT) <= kMaxFrameAlignment,
+                  "TimerBackendTraits::storage_type alignment exceeds kMaxFrameAlignment (64B)");
+
+public:
+    SleepAwaiter(Backend& backend,
+                 uint64_t delay_ms,
+                 ResumeTarget resume_target,
+                 CancelToken cancel) noexcept
+        : backend_(&backend),
+          delay_ms_(delay_ms),
+          resume_target_(resume_target),
+          cancel_(cancel) {}
+
+    SleepAwaiter(const SleepAwaiter&) = delete;
+    SleepAwaiter& operator=(const SleepAwaiter&) = delete;
+    SleepAwaiter(SleepAwaiter&&) = delete;
+    SleepAwaiter& operator=(SleepAwaiter&&) = delete;
+
+    ~SleepAwaiter() noexcept {
+        if (state_refs_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("SleepAwaiter", Error::busy);
+        }
+        cancel_reg_.unregister();
+    }
+
+    void bind_parent_env(const CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (backend_ == nullptr) {
+            result_ec_.store(SLC_ERR_INVALID_ARG, std::memory_order_release);
+            return true;
+        }
+        if (cancel_.valid() && cancel_.is_cancelled()) {
+            result_ec_.store(to_raw(cancel_.reason()), std::memory_order_release);
+            return true;
+        }
+        if (delay_ms_ == 0u) {
+            result_ec_.store(SLC_OK, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        caller_ = caller;
+
+        if constexpr (kIsCq) {
+            if (!parent_cq_usage_.try_acquire(resume_target_)) {
+                result_ec_.store(SLC_ERR_ENGINE_CLOSING, std::memory_order_release);
+                return false;
+            }
+            if (resume_target_ == nullptr || !resume_target_->valid()) {
+                parent_cq_usage_.release();
+                result_ec_.store(SLC_ERR_INVALID_ARG, std::memory_order_release);
+                return false;
+            }
+        } else if constexpr (kIsEngine) {
+            if (!resume_target_.valid()) {
+                result_ec_.store(SLC_ERR_INVALID_ARG, std::memory_order_release);
+                return false;
+            }
+            auto g = TrackedOpGuard::begin(resume_target_.engine);
+            if (!g) {
+                result_ec_.store(to_raw(g.error()), std::memory_order_release);
+                return false;
+            }
+            parent_tracked_ = std::move(*g);
+        }
+
+        if (cancel_.valid()) {
+            if (!cancel_reg_.try_register(cancel_, &SleepAwaiter::on_cancel_trampoline, this)) {
+                result_ec_.store(to_raw(cancel_.reason()), std::memory_order_release);
+                release_parent_guard();
+                return false;
+            }
+        }
+
+        if (cancel_requested_.load(std::memory_order_seq_cst) != 0u) {
+            cancel_reg_.unregister();
+            try_set_result(to_raw(cancel_.reason()));
+            release_parent_guard();
+            return false;
+        }
+
+        state_refs_.store(2u, std::memory_order_release);
+        const slc_err_t arm_rc = TimerBackendTraits<Backend>::arm(
+            *backend_, delay_ms_, storage_, &SleepAwaiter::on_timer_cb, this, handle_);
+        if (arm_rc != SLC_OK) {
+            state_refs_.store(0u, std::memory_order_release);
+            cancel_reg_.unregister();
+            try_set_result(arm_rc);
+            release_parent_guard();
+            return false;
+        }
+
+        arm_done_.store(1u, std::memory_order_seq_cst);
+        if (cancel_requested_.load(std::memory_order_seq_cst) != 0u) {
+            cancel_timer_once();
+        }
+
+        const uint32_t prev = state_refs_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            cancel_reg_.unregister();
+            release_parent_guard();
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] Status await_resume() noexcept {
+        cancel_reg_.unregister();
+        const int32_t ec = result_ec_.load(std::memory_order_acquire);
+        return status_from_raw(ec == kResultUnset ? SLC_OK : static_cast<slc_err_t>(ec));
+    }
+
+private:
+    void try_set_result(int32_t ec) noexcept {
+        int32_t expected = kResultUnset;
+        (void)result_ec_.compare_exchange_strong(
+            expected, ec, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    void release_parent_guard() noexcept {
+        if constexpr (kIsCq) {
+            parent_cq_usage_.release();
+        } else if constexpr (kIsEngine) {
+            (void)parent_tracked_.end();
+        }
+    }
+
+    static void parent_resume_cq_dispatch(CoroCqRecord* rec,
+                                          const slc_cq_event_t* /*ev*/) noexcept {
+        if constexpr (kIsCq) {
+            auto* self = static_cast<detail::OwnedCqRecord<SleepAwaiter>*>(rec)->owner;
+            const std::coroutine_handle<> h = self->caller_;
+            self->parent_cq_usage_.release();
+            h.resume();
+        } else {
+            (void)rec;
+        }
+    }
+
+    void release_timer_ref() noexcept {
+        const uint32_t prev = state_refs_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev != 1u) {
+            return;
+        }
+        if constexpr (kIsCq) {
+            parent_resume_rec_.owner = this;
+            parent_resume_rec_.dispatch_fn = &SleepAwaiter::parent_resume_cq_dispatch;
+            resume_target_->enqueue_deferred(&parent_resume_rec_);
+        } else if constexpr (kIsEngine) {
+            const slc_engine_t eng = parent_tracked_.release();
+            const slc_priority_t raw_prio = to_raw_priority(
+                resume_target_.priority,
+                resume_target_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_lane_class_t raw_cls =
+                static_cast<slc_lane_class_t>(resume_target_.lane_class);
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng, parent_resume_node_.raw(), raw_prio, raw_cls,
+                &detail::resume_coro_trampoline, caller_.address(), nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK && post_rc != SLC_ERR_FORK_POISONED) {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "coro::sleep_for_resume", from_raw_error(post_rc));
+            }
+        }
+    }
+
+    void cancel_timer_once() noexcept {
+        if (cancel_claimed_.exchange(1u, std::memory_order_acq_rel) == 0u) {
+            if (TimerBackendTraits<Backend>::cancel(*backend_, handle_)) {
+                try_set_result(to_raw(cancel_.valid() ? cancel_.reason() : Error::cancelled));
+                release_timer_ref();
+            }
+        }
+    }
+
+    static void on_cancel_trampoline(void* ctx) noexcept {
+        auto* self = static_cast<SleepAwaiter*>(ctx);
+        self->cancel_requested_.store(1u, std::memory_order_seq_cst);
+        if (self->arm_done_.load(std::memory_order_seq_cst) != 0u) {
+            self->cancel_timer_once();
+        }
+    }
+
+    static void on_timer_cb(void* ctx, slc_err_t ec) noexcept {
+        auto* self = static_cast<SleepAwaiter*>(ctx);
+        self->try_set_result(static_cast<int32_t>(ec));
+        self->release_timer_ref();
+    }
+
+    Backend*                              backend_ = nullptr;
+    uint64_t                              delay_ms_ = 0u;
+    ResumeTarget                          resume_target_{};
+    CancelToken                           cancel_{};
+    StorageT                              storage_{};
+    HandleT                               handle_{};
+    CancelCallbackNode                    cancel_reg_{};
+    TaskNode                              parent_resume_node_{};
+    detail::OwnedCqRecord<SleepAwaiter>   parent_resume_rec_{};
+    TrackedOpGuard                        parent_tracked_{};
+    detail::CoroCqUsageGuard              parent_cq_usage_{};
+    std::coroutine_handle<>               caller_{};
+    std::atomic<int32_t>                  result_ec_{kResultUnset};
+    std::atomic<uint8_t>                  cancel_requested_{0u};
+    std::atomic<uint8_t>                  arm_done_{0u};
+    std::atomic<uint8_t>                  cancel_claimed_{0u};
+    std::atomic<uint32_t>                 state_refs_{0u};
+};
+
+template <typename Backend>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires TimerBackend<Backend>
+#endif
+[[nodiscard]] inline SleepAwaiter<Backend, EngineScheduler> sleep_for(
+    Backend& backend,
+    uint64_t delay_ms,
+    EngineScheduler resume_sched,
+    CancelToken cancel = {}) noexcept {
+    return SleepAwaiter<Backend, EngineScheduler>(backend, delay_ms, resume_sched, cancel);
+}
+
+template <typename Backend>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires TimerBackend<Backend>
+#endif
+[[nodiscard]] inline SleepAwaiter<Backend, EngineScheduler> sleep_for(
+    Backend& backend,
+    DurationMs delay,
+    EngineScheduler resume_sched,
+    CancelToken cancel = {}) noexcept {
+    return sleep_for(backend, delay.ms, resume_sched, cancel);
+}
+
+template <typename Backend>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires TimerBackend<Backend>
+#endif
+[[nodiscard]] inline SleepAwaiter<Backend, CoroCqDispatcher*> sleep_for(
+    Backend& backend,
+    uint64_t delay_ms,
+    CoroCqDispatcher& resume_cq_disp,
+    CancelToken cancel = {}) noexcept {
+    return SleepAwaiter<Backend, CoroCqDispatcher*>(backend, delay_ms, &resume_cq_disp, cancel);
+}
+
+template <typename Backend>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires TimerBackend<Backend>
+#endif
+[[nodiscard]] inline SleepAwaiter<Backend, CoroCqDispatcher*> sleep_for(
+    Backend& backend,
+    DurationMs delay,
+    CoroCqDispatcher& resume_cq_disp,
+    CancelToken cancel = {}) noexcept {
+    return sleep_for(backend, delay.ms, resume_cq_disp, cancel);
+}
+
+// 11.6 WithTimeoutAwaiter & with_timeout: Structured race between Task<T> and Backend timer.
+template <typename Backend, typename ResumeTarget, typename T>
+class [[nodiscard]] WithTimeoutAwaiter : public detail::EnvAwareTag {
+    static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
+    using StorageT = typename TimerBackendTraits<Backend>::storage_type;
+    using HandleT  = typename TimerBackendTraits<Backend>::handle_type;
+    static_assert(alignof(StorageT) <= kMaxFrameAlignment,
+                  "TimerBackendTraits::storage_type alignment exceeds kMaxFrameAlignment (64B)");
+
+public:
+    WithTimeoutAwaiter(Backend& backend,
+                       uint64_t delay_ms,
+                       ResumeTarget resume_target,
+                       EngineScheduler launch_sched,
+                       Task<T>&& task,
+                       CancelToken parent_cancel) noexcept
+        : backend_(&backend),
+          delay_ms_(delay_ms),
+          resume_target_(resume_target),
+          launch_sched_(launch_sched),
+          parent_cancel_(parent_cancel),
+          task_(std::move(task)) {}
+
+    WithTimeoutAwaiter(const WithTimeoutAwaiter&) = delete;
+    WithTimeoutAwaiter& operator=(const WithTimeoutAwaiter&) = delete;
+    WithTimeoutAwaiter(WithTimeoutAwaiter&&) = delete;
+    WithTimeoutAwaiter& operator=(WithTimeoutAwaiter&&) = delete;
+
+    ~WithTimeoutAwaiter() noexcept {
+        if (remaining_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("WithTimeoutAwaiter", Error::busy);
+        }
+        env_cancel_reg_.unregister();
+        parent_cancel_reg_.unregister();
+    }
+
+    void bind_parent_env(const CoroEnv* env) noexcept {
+        if (env != nullptr) {
+            child_env_ = *env;
+            parent_env_cancel_ = env->cancel;
+        }
+    }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (backend_ == nullptr) {
+            abort_task(Error::invalid_arg);
+            return true;
+        }
+        if (detail::TaskAccess::alloc_failed(task_)) {
+            abort_task(Error::no_mem);
+            return true;
+        }
+        if (!task_.valid()) {
+            abort_task(Error::invalid_arg);
+            return true;
+        }
+        if (parent_cancel_.valid() && parent_cancel_.is_cancelled()) {
+            abort_task(parent_cancel_.reason());
+            return true;
+        }
+        if (parent_env_cancel_.valid() && parent_env_cancel_.is_cancelled()) {
+            abort_task(parent_env_cancel_.reason());
+            return true;
+        }
+        if (delay_ms_ == 0u) {
+            abort_task(Error::timeout);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        caller_ = caller;
+
+        if constexpr (kIsCq) {
+            if (!parent_cq_usage_.try_acquire(resume_target_)) {
+                abort_task(Error::engine_closing);
+                return false;
+            }
+            if (resume_target_ == nullptr || !resume_target_->valid() || !launch_sched_.valid()) {
+                parent_cq_usage_.release();
+                abort_task(Error::invalid_arg);
+                return false;
+            }
+        } else {
+            if (!launch_sched_.valid()) {
+                abort_task(Error::invalid_arg);
+                return false;
+            }
+            auto g = TrackedOpGuard::begin(launch_sched_.engine);
+            if (!g) {
+                abort_task(g.error());
+                return false;
+            }
+            parent_tracked_ = std::move(*g);
+        }
+
+        if (parent_env_cancel_.valid()) {
+            if (!env_cancel_reg_.try_register(
+                    parent_env_cancel_, &WithTimeoutAwaiter::on_env_cancel, this)) {
+                (void)local_cancel_.request_cancel(parent_env_cancel_.reason());
+            }
+        }
+        if (parent_cancel_.valid()) {
+            if (!parent_cancel_reg_.try_register(
+                    parent_cancel_, &WithTimeoutAwaiter::on_parent_cancel, this)) {
+                (void)local_cancel_.request_cancel(parent_cancel_.reason());
+            }
+        }
+
+        // Initiator ref (1) + timer ref (1) before arming so callback can never hit 0 early.
+        remaining_.store(2u, std::memory_order_release);
+        const slc_err_t arm_rc = TimerBackendTraits<Backend>::arm(
+            *backend_, delay_ms_, timer_storage_, &WithTimeoutAwaiter::on_timer_cb,
+            this, timer_handle_);
+        if (arm_rc != SLC_OK) {
+            remaining_.store(0u, std::memory_order_release);
+            env_cancel_reg_.unregister();
+            parent_cancel_reg_.unregister();
+            release_parent_guard();
+            abort_task(from_raw_error(arm_rc));
+            return false;
+        }
+
+        auto child_h = detail::TaskAccess::release_handle(task_);
+        child_env_.group = GroupRef{};
+        child_env_.ordinal = 0u;
+        child_env_.cancel = local_cancel_.token();
+        if constexpr (kIsCq) {
+            child_env_.cq_disp = resume_target_;
+        }
+        child_env_.engine_sched = &launch_sched_;
+        child_h.promise().set_env(&child_env_);
+        child_h.promise().bind_group_child(
+            detail::GroupChildHook{&WithTimeoutAwaiter::child_finish_fn, this});
+
+        remaining_.fetch_add(1u, std::memory_order_acq_rel);
+        const slc_priority_t raw_prio = to_raw_priority(
+            launch_sched_.priority,
+            launch_sched_.flags | PriorityFlags::scoped_slot);
+        const slc_lane_class_t raw_cls =
+            static_cast<slc_lane_class_t>(launch_sched_.lane_class);
+        const slc_err_t post_rc = slc_engine_post_node(
+            launch_sched_.engine,
+            child_launch_node_.raw(),
+            raw_prio,
+            raw_cls,
+            &detail::resume_coro_trampoline,
+            child_h.address(),
+            nullptr);
+        if (post_rc < 0) {
+            child_h.destroy();
+            const Error err = from_raw_error(post_rc);
+            result_.emplace(unexpect, err);
+            child_done_.store(1u, std::memory_order_release);
+            cancel_timer_once();
+            (void)release_unit_and_maybe_resume_parent();
+        }
+
+        const uint32_t prev = remaining_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            env_cancel_reg_.unregister();
+            parent_cancel_reg_.unregister();
+            release_parent_guard();
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] WhenAllSlotResult<T> await_resume() noexcept {
+        env_cancel_reg_.unregister();
+        parent_cancel_reg_.unregister();
+        if (result_.constructed()) {
+            return result_.take();
+        }
+        return WhenAllSlotResult<T>(unexpect, Error::internal);
+    }
+
+private:
+    void abort_task(Error err) noexcept {
+        if (auto h = detail::TaskAccess::release_handle(task_)) {
+            h.destroy();
+        }
+        result_.emplace(unexpect, err);
+    }
+
+    void release_parent_guard() noexcept {
+        if constexpr (kIsCq) {
+            parent_cq_usage_.release();
+        } else {
+            (void)parent_tracked_.end();
+        }
+    }
+
+    static void on_env_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithTimeoutAwaiter*>(ctx);
+        (void)self->local_cancel_.request_cancel(self->parent_env_cancel_.reason());
+    }
+
+    static void on_parent_cancel(void* ctx) noexcept {
+        auto* self = static_cast<WithTimeoutAwaiter*>(ctx);
+        (void)self->local_cancel_.request_cancel(self->parent_cancel_.reason());
+    }
+
+    static void parent_resume_cq_dispatch(CoroCqRecord* rec,
+                                          const slc_cq_event_t* /*ev*/) noexcept {
+        if constexpr (kIsCq) {
+            auto* self = static_cast<detail::OwnedCqRecord<WithTimeoutAwaiter>*>(rec)->owner;
+            const std::coroutine_handle<> h = self->caller_;
+            self->parent_cq_usage_.release();
+            h.resume();
+        } else {
+            (void)rec;
+        }
+    }
+
+    uint32_t release_unit_and_maybe_resume_parent() noexcept {
+        const uint32_t prev = remaining_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev != 1u) {
+            return prev;
+        }
+        if constexpr (kIsCq) {
+            parent_resume_rec_.owner = this;
+            parent_resume_rec_.dispatch_fn = &WithTimeoutAwaiter::parent_resume_cq_dispatch;
+            resume_target_->enqueue_deferred(&parent_resume_rec_);
+        } else {
+            const slc_engine_t eng = parent_tracked_.release();
+            const slc_priority_t raw_prio = to_raw_priority(
+                launch_sched_.priority,
+                launch_sched_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_lane_class_t raw_cls =
+                static_cast<slc_lane_class_t>(launch_sched_.lane_class);
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng, parent_resume_node_.raw(), raw_prio, raw_cls,
+                &detail::resume_coro_trampoline, caller_.address(), nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK && post_rc != SLC_ERR_FORK_POISONED) {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "coro::with_timeout_resume", from_raw_error(post_rc));
+            }
+        }
+        return prev;
+    }
+
+    void cancel_timer_once() noexcept {
+        if (timer_cancel_claimed_.exchange(1u, std::memory_order_acq_rel) == 0u) {
+            if (TimerBackendTraits<Backend>::cancel(*backend_, timer_handle_)) {
+                (void)release_unit_and_maybe_resume_parent();
+            }
+        }
+    }
+
+    static void on_timer_cb(void* ctx, slc_err_t /*ec*/) noexcept {
+        auto* self = static_cast<WithTimeoutAwaiter*>(ctx);
+        if (self->child_done_.load(std::memory_order_acquire) == 0u) {
+            self->timed_out_.store(1u, std::memory_order_release);
+            (void)self->local_cancel_.request_cancel(Error::timeout);
+        }
+        (void)self->release_unit_and_maybe_resume_parent();
+    }
+
+    static std::coroutine_handle<> child_finish_fn(void* ctx,
+                                                   std::coroutine_handle<> self_erased) noexcept {
+        using HandleType = typename Task<T>::handle_type;
+        auto* self = static_cast<WithTimeoutAwaiter*>(ctx);
+        HandleType h = HandleType::from_address(self_erased.address());
+
+        if constexpr (std::is_void_v<T>) {
+            h.destroy();
+            self->result_.emplace(Status::ok());
+        } else if constexpr (detail::is_sluice_error_expected_v<T>) {
+            T local_res = h.promise().take_result();
+            h.destroy();
+            if (local_res.has_value()) {
+                self->result_.emplace(std::move(local_res));
+            } else {
+                const Error err = local_res.error();
+                const Error mapped =
+                    (err == Error::cancelled && self->timed_out_.load(std::memory_order_acquire) != 0u)
+                        ? Error::timeout
+                        : err;
+                self->result_.emplace(unexpect, mapped);
+            }
+        } else {
+            T local_val = h.promise().take_result();
+            h.destroy();
+            self->result_.emplace(WhenAllSlotResult<T>(in_place, std::move(local_val)));
+        }
+
+        self->child_done_.store(1u, std::memory_order_release);
+        self->cancel_timer_once();
+        (void)self->release_unit_and_maybe_resume_parent();
+        return std::noop_coroutine();
+    }
+
+    Backend*                                    backend_ = nullptr;
+    uint64_t                                    delay_ms_ = 0u;
+    ResumeTarget                                resume_target_{};
+    EngineScheduler                             launch_sched_{};
+    CancelToken                                 parent_cancel_{};
+    CancelToken                                 parent_env_cancel_{};
+    Task<T>                                     task_{};
+    detail::SlotStorage<WhenAllSlotResult<T>>   result_{};
+    StorageT                                    timer_storage_{};
+    HandleT                                     timer_handle_{};
+    CoroEnv                                     child_env_{};
+    CancelSource                                local_cancel_{};
+    CancelCallbackNode                          env_cancel_reg_{};
+    CancelCallbackNode                          parent_cancel_reg_{};
+    TaskNode                                    child_launch_node_{};
+    TaskNode                                    parent_resume_node_{};
+    detail::OwnedCqRecord<WithTimeoutAwaiter>   parent_resume_rec_{};
+    TrackedOpGuard                              parent_tracked_{};
+    detail::CoroCqUsageGuard                    parent_cq_usage_{};
+    std::coroutine_handle<>                     caller_{};
+    std::atomic<uint8_t>                        child_done_{0u};
+    std::atomic<uint8_t>                        timed_out_{0u};
+    std::atomic<uint8_t>                        timer_cancel_claimed_{0u};
+    std::atomic<uint32_t>                       remaining_{0u};
+};
+
+template <typename Backend, typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (TimerBackend<Backend> && RaceableTaskValue<T>)
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<Backend, EngineScheduler, T> with_timeout(
+    Backend& backend,
+    uint64_t delay_ms,
+    EngineScheduler sched,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithTimeoutAwaiter<Backend, EngineScheduler, T>(
+        backend, delay_ms, sched, sched, std::move(task), parent_cancel);
+}
+
+template <typename Backend, typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (TimerBackend<Backend> && RaceableTaskValue<T>)
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<Backend, EngineScheduler, T> with_timeout(
+    Backend& backend,
+    DurationMs delay,
+    EngineScheduler sched,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return with_timeout(backend, delay.ms, sched, std::move(task), parent_cancel);
+}
+
+template <typename Backend, typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (TimerBackend<Backend> && RaceableTaskValue<T>)
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<Backend, CoroCqDispatcher*, T> with_timeout(
+    Backend& backend,
+    uint64_t delay_ms,
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return WithTimeoutAwaiter<Backend, CoroCqDispatcher*, T>(
+        backend, delay_ms, &resume_cq_disp, launch_sched, std::move(task), parent_cancel);
+}
+
+template <typename Backend, typename T>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (TimerBackend<Backend> && RaceableTaskValue<T>)
+#endif
+[[nodiscard]] inline WithTimeoutAwaiter<Backend, CoroCqDispatcher*, T> with_timeout(
+    Backend& backend,
+    DurationMs delay,
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    Task<T>&& task,
+    CancelToken parent_cancel = {}) noexcept {
+    return with_timeout(
+        backend, delay.ms, resume_cq_disp, launch_sched, std::move(task), parent_cancel);
+}
 
 } // namespace coro
 } // namespace cxx

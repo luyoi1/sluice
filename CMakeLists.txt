@@ -1629,6 +1629,38 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v08_m2_coro_modern_exc COMMAND test_v08_m2_coro_modern_exc)
     set_tests_properties(test_v08_m2_coro_modern_exc PROPERTIES TIMEOUT 90)
 
+    # v0.8.2 Track 3A: Modern C++20 coroutine upgrades (0-ABI)
+    add_executable(test_v082_coro_modern tests/test_v082_coro_modern.cc)
+    target_link_libraries(test_v082_coro_modern PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v082_coro_modern PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v082_coro_modern PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v082_coro_modern PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_v082_coro_modern)
+    add_test(NAME test_v082_coro_modern COMMAND test_v082_coro_modern)
+    set_tests_properties(test_v082_coro_modern PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v082_coro_modern_exc tests/test_v082_coro_modern.cc)
+    target_link_libraries(test_v082_coro_modern_exc PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v082_coro_modern_exc PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v082_coro_modern_exc PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v082_coro_modern_exc)
+    add_test(NAME test_v082_coro_modern_exc COMMAND test_v082_coro_modern_exc)
+    set_tests_properties(test_v082_coro_modern_exc PROPERTIES TIMEOUT 90)
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc

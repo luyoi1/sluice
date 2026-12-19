@@ -547,7 +547,12 @@ public:
         }
         const int32_t cfd = op_.accepted_fd;
         op_.accepted_fd = -1;
-        NetLoop* const loop = listener_->loop();
+        NetLoop* const loop = listener_ ? listener_->loop() : nullptr;
+        if (loop == nullptr || !loop->valid()) {
+            int32_t cerr = 0;
+            (void)SocketApi::close_raw(cfd, cerr);
+            return cxx::Error::cancelled;
+        }
         if (loop->is_fork_poisoned()) {
             return cxx::Error::fork_poisoned;
         }

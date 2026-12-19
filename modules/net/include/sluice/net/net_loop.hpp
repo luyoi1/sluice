@@ -134,6 +134,12 @@ public:
             ~PollGuard() noexcept { r.set_in_poll(false); }
         } guard(reactor_);
 
+        // Step 0.5: Clear wake_pending_ BEFORE draining queues (especially C slc_cq_t,
+        // whose lock-free head is not inspected by has_more_or_deferred()).
+        // Any producer posting after this seq_cst store observes wake_pending_ == false
+        // and triggers EVFILT_USER (edge-latched via EV_CLEAR), preventing lost wakeups.
+        reactor_.clear_wake_pending_seq_cst();
+
         // Step 1: Pre-sleep drain
         std::size_t n = 0u;
         n += reactor_.drain_local_ready_queue();
@@ -142,7 +148,6 @@ public:
         n += cq_disp_.drain_once(cfg_.cq_drain_batch);
 
         // Step 2: Dekker StoreLoad barrier
-        reactor_.clear_wake_pending_seq_cst();
         const bool has_pending =
             reactor_.has_local_ready() ||
             reactor_.has_pending_cross_thread_work() ||

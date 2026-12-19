@@ -502,9 +502,10 @@ std::size_t KqueueReactor::drain_resume_queue() noexcept {
 }
 
 void KqueueReactor::push_change(int32_t fd, uint8_t filter, uint8_t action, uint64_t udata) noexcept {
-    // Coalesce pending changes for the same (fd, filter, udata) when safe.
-    for (std::size_t i = 0u; i < changelist_len_; ++i) {
-        PendingChange& c = changelist_[i];
+    // Coalesce only against the most recent pending change for (fd, filter, udata)
+    // so [AddEnableDispatch, Disable, EnableDispatch] never drops the final EnableDispatch.
+    for (std::size_t i = changelist_len_; i > 0u; --i) {
+        PendingChange& c = changelist_[i - 1u];
         if (c.fd == fd && c.filter == filter && c.udata == udata) {
             if (c.action == kChangeAddEnableDispatch && action == kChangeEnableDispatch) {
                 return;
@@ -513,6 +514,7 @@ void KqueueReactor::push_change(int32_t fd, uint8_t filter, uint8_t action, uint
                 c.action = action;
                 return;
             }
+            break;
         }
     }
     if (changelist_len_ == kChangelistCapacity) {

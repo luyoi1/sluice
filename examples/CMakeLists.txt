@@ -170,6 +170,8 @@ if(Python3_Interpreter_FOUND)
             --demo-bin "$<TARGET_FILE:example_pipeline_backpressure_trace_demo>"
             --compat-bin "$<TARGET_FILE:example_trace_chrome_json_export>"
             --analyzer "${PROJECT_SOURCE_DIR}/tools/sluice_trace_analyze.py"
+            --flagship-bin "$<TARGET_FILE:example_flagship_streaming_pipeline>"
+            --pftrace-cli "${PROJECT_SOURCE_DIR}/modules/telemetry/tests/test_pftrace_cli.py"
     )
     set_tests_properties(test_v082_trace_pipeline_e2e PROPERTIES TIMEOUT 60)
 endif()

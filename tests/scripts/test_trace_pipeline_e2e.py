@@ -203,11 +203,22 @@ def main() -> int:
     parser.add_argument("--demo-bin", required=True, help="Path to example_pipeline_backpressure_trace_demo")
     parser.add_argument("--compat-bin", required=True, help="Path to example_trace_chrome_json_export")
     parser.add_argument("--analyzer", required=True, help="Path to tools/sluice_trace_analyze.py")
+    parser.add_argument("--flagship-bin", default=None, help="Optional path to example_flagship_streaming_pipeline")
+    parser.add_argument("--pftrace-cli", default=None, help="Optional path to modules/telemetry/tests/test_pftrace_cli.py")
     args = parser.parse_args()
 
     demo_bin = Path(args.demo_bin)
     compat_bin = Path(args.compat_bin)
     analyzer = Path(args.analyzer)
+    repo_root = analyzer.resolve().parents[1]
+    default_flagship = demo_bin.parent / "example_flagship_streaming_pipeline"
+    flagship_bin = Path(args.flagship_bin) if args.flagship_bin else (
+        default_flagship if default_flagship.is_file() else None
+    )
+    default_pftrace_cli = repo_root / "modules" / "telemetry" / "tests" / "test_pftrace_cli.py"
+    pftrace_cli = Path(args.pftrace_cli) if args.pftrace_cli else (
+        default_pftrace_cli if default_pftrace_cli.is_file() else None
+    )
 
     with tempfile.TemporaryDirectory(prefix="sluice_trace_e2e_") as td:
         tmp = Path(td)
@@ -289,6 +300,65 @@ def main() -> int:
         # 6. Unit tests for empty, malformed, JSONL, gaps, escaping, ord64
         test_unit_edge_cases(analyzer, tmp)
 
+        # 7. Validate pipeline.pftrace (with --require-flows for real cancel storm) and
+        #    optional flagship -> JSON -> .pftrace -> generic protobuf wire decode E2E.
+        flagship_status = "skipped"
+        if pftrace_cli is not None and pftrace_cli.is_file():
+            pipeline_pf = tmp / "pipeline.pftrace"
+            run_cmd(
+                [
+                    sys.executable,
+                    str(analyzer),
+                    str(pipeline_json),
+                    "--pftrace",
+                    str(pipeline_pf),
+                    "--quiet",
+                ],
+                expected_rc=0,
+            )
+            assert pipeline_pf.exists() and pipeline_pf.stat().st_size > 0
+            run_cmd(
+                [
+                    sys.executable,
+                    str(pftrace_cli),
+                    "--check-pftrace",
+                    str(pipeline_pf),
+                    "--require-flows",
+                    "--min-slices",
+                    "1",
+                ],
+                expected_rc=0,
+            )
+            if flagship_bin is not None and flagship_bin.is_file():
+                flagship_json = tmp / "flagship.json"
+                flagship_pf = tmp / "flagship.pftrace"
+                run_cmd([str(flagship_bin), "--json", str(flagship_json)], expected_rc=0)
+                assert flagship_json.exists() and flagship_json.stat().st_size > 0
+                run_cmd(
+                    [
+                        sys.executable,
+                        str(analyzer),
+                        str(flagship_json),
+                        "--pftrace",
+                        str(flagship_pf),
+                        "--quiet",
+                    ],
+                    expected_rc=0,
+                )
+                assert flagship_pf.exists() and flagship_pf.stat().st_size > 0
+                run_cmd(
+                    [
+                        sys.executable,
+                        str(pftrace_cli),
+                        "--check-pftrace",
+                        str(flagship_pf),
+                        "--min-slices",
+                        "1",
+                    ],
+                    expected_rc=0,
+                )
+                flagship_status = f"passed({flagship_pf.stat().st_size}B)"
+
         print(
             f"test_trace_pipeline_e2e PASSED "
             f"(events={h['total_events']}, "
@@ -302,7 +372,8 @@ def main() -> int:
             f"blocked={rep['hol_culprits'][0]['blocked_count']}, "
             f"cancel_victims={rep['cancel_trees'][0]['victim_count']}, "
             f"compat_events={crep['health']['total_events']}, "
-            f"html_bytes={len(html_text)})"
+            f"html_bytes={len(html_text)}, "
+            f"flagship_pftrace={flagship_status})"
         )
     return 0
 

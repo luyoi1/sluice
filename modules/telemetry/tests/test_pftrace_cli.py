@@ -338,15 +338,15 @@ def validate_pftrace(
         assert len(all_flow_ids_seen) > 0, "expected >=1 flow_id"
     if expect_terminating_flows:
         assert len(terminated_flows) > 0, "expected >=1 terminating_flow_id"
-        for fid, v_ts in terminated_flows.items():
-            assert fid in opened_flows, f"terminating_flow_id {fid} has no matching opened flow_id"
-            assert opened_flows[fid] <= v_ts, (
-                f"causal violation for flow {fid}: trigger ts {opened_flows[fid]} > victim ts {v_ts}"
-            )
-        if expected_flow_edges is not None:
-            assert len(terminated_flows) == expected_flow_edges, (
-                f"expected {expected_flow_edges} flow edges, got {len(terminated_flows)}"
-            )
+    for fid, v_ts in terminated_flows.items():
+        assert fid in opened_flows, f"terminating_flow_id {fid} has no matching opened flow_id"
+        assert opened_flows[fid] <= v_ts, (
+            f"causal violation for flow {fid}: trigger ts {opened_flows[fid]} > victim ts {v_ts}"
+        )
+    if expected_flow_edges is not None:
+        assert len(terminated_flows) == expected_flow_edges, (
+            f"expected {expected_flow_edges} flow edges, got {len(terminated_flows)}"
+        )
 
     if min_lanes_for_prim:
         for prefix, min_count in min_lanes_for_prim.items():
@@ -478,23 +478,58 @@ def run_cli_self_test(analyzer: Path) -> None:
         print("test_pftrace_cli (empty trace): PASS")
 
 
+def _parse_min_lane_specs(specs: Optional[List[str]]) -> Optional[Dict[str, int]]:
+    if not specs:
+        return None
+    out: Dict[str, int] = {}
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"invalid --min-lane value '{spec}', expected PREFIX=N")
+        prefix, count_str = spec.rsplit("=", 1)
+        count = int(count_str)
+        if not prefix or count < 0:
+            raise ValueError(f"invalid --min-lane value '{spec}', expected non-empty PREFIX and N>=0")
+        out[prefix] = count
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     default_analyzer = Path(__file__).resolve().parents[3] / "tools" / "sluice_trace_analyze.py"
     parser = argparse.ArgumentParser(description="Validate Perfetto .pftrace protobuf wire outputs.")
     parser.add_argument("--analyzer", type=Path, default=default_analyzer)
-    parser.add_argument("--check-pftrace", type=Path, help="Validate an external batch .pftrace file (e.g. C++ PftraceBuilder)")
-    parser.add_argument("--check-stream-pftrace", type=Path, help="Validate an external streaming .pftrace file (e.g. C++ PftraceStreamWriter)")
+    parser.add_argument("--self-test", action="store_true", help="Run synthetic CLI self-test.")
+    parser.add_argument("--check-pftrace", type=Path, help="Validate an external batch .pftrace file (generic wire/LIFO/interning/clock check).")
+    parser.add_argument("--check-stream-pftrace", type=Path, help="Validate an external streaming .pftrace file (e.g. C++ PftraceStreamWriter).")
+    parser.add_argument("--require-flows", action="store_true", help="Require >=1 flow_id and >=1 causally valid terminating_flow_id.")
+    parser.add_argument("--require-counters", action="store_true", help="Require >=1 counter track and >=1 counter sample.")
+    parser.add_argument("--min-slices", type=int, default=0, help="Require at least N slices.")
+    parser.add_argument("--expected-flow-edges", type=int, default=None, help="Require exact count of terminated flow edges.")
+    parser.add_argument("--min-lane", action="append", default=None, metavar="PREFIX=N", help="Require >=N lane tracks under prim prefix (repeatable).")
     args = parser.parse_args(argv)
 
-    run_cli_self_test(args.analyzer)
+    has_check = bool(args.check_pftrace or args.check_stream_pftrace)
+    if args.self_test or not has_check:
+        run_cli_self_test(args.analyzer)
 
     if args.check_pftrace:
+        min_lanes = _parse_min_lane_specs(args.min_lane)
+        raw = args.check_pftrace.read_bytes()
         stats = validate_pftrace(
-            args.check_pftrace.read_bytes(),
-            min_lanes_for_prim={"ByteGate#2": 3},
-            expected_flow_edges=3,
+            raw,
+            expect_interned=True,
+            expect_process_desc=True,
+            expect_thread_desc=False,
+            expect_counters=args.require_counters,
+            expect_slices=(args.min_slices > 0),
+            expect_flows=args.require_flows,
+            expect_terminating_flows=args.require_flows,
+            min_lanes_for_prim=min_lanes,
+            expected_flow_edges=args.expected_flow_edges,
         )
-        print(f"test_pftrace_cli (C++ batch): PASS {stats}")
+        assert stats["slices"] >= args.min_slices, (
+            f"expected >={args.min_slices} slices, got {stats['slices']}"
+        )
+        print(f"test_pftrace_cli (check-pftrace): PASS {stats}")
 
     if args.check_stream_pftrace:
         stats = validate_pftrace(

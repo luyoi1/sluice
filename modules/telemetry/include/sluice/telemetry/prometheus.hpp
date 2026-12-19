@@ -2,6 +2,7 @@
 #define SLUICE_TELEMETRY_PROMETHEUS_HPP
 
 #include <sluice/sluice_c.h>
+#include <sluice/telemetry/module_snapshots.hpp>
 
 #include <array>
 #include <cmath>
@@ -523,6 +524,18 @@ struct TelemetrySnapshot {
         std::string name;
         slc_committer_stats_t stats{};
     };
+    struct MicroPoolEntry {
+        std::string name;
+        MicroPoolSnapshot stats{};
+    };
+    struct ShardedByteCacheEntry {
+        std::string name;
+        ShardedByteCacheSnapshot stats{};
+    };
+    struct NetLoopEntry {
+        std::string name;
+        NetLoopSnapshot stats{};
+    };
 
     uint64_t start_time_unix_ns = 0u;
     uint64_t time_unix_ns = 0u;
@@ -532,6 +545,9 @@ struct TelemetrySnapshot {
     std::vector<LaneEntry> lanes;
     std::vector<CqEntry> cqs;
     std::vector<CommitterEntry> committers;
+    std::vector<MicroPoolEntry> micro_pools;
+    std::vector<ShardedByteCacheEntry> byte_caches;
+    std::vector<NetLoopEntry> net_loops;
 
     void add_engine(std::string name, slc_engine_t eng, bool with_latency = true, bool with_trace_dropped = true) {
         EngineEntry e;
@@ -618,6 +634,21 @@ struct TelemetrySnapshot {
         if (slc_committer_get_stats(comm, &c.stats) == SLC_OK) {
             committers.push_back(std::move(c));
         }
+    }
+
+    template <typename StatsT>
+    void add_micro_pool(std::string name, const StatsT& stats) {
+        micro_pools.push_back({std::move(name), to_micro_pool_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_sharded_byte_cache(std::string name, const StatsT& stats) {
+        byte_caches.push_back({std::move(name), to_sharded_byte_cache_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_net_loop(std::string name, const StatsT& stats) {
+        net_loops.push_back({std::move(name), to_net_loop_snapshot(stats)});
     }
 };
 
@@ -854,6 +885,95 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
         for (const auto& c : snap.committers) f.write_sample_u64("sluice_committer_done", {{"committer", c.name}}, c.stats.done);
         f.write_family_header("sluice_committer_next_commit_ordinal", "Next expected commit ordinal (64-bit).", "gauge");
         for (const auto& c : snap.committers) f.write_sample_u64("sluice_committer_next_commit_ordinal", {{"committer", c.name}}, c.stats.next_commit_ord_64);
+    }
+
+    if (!snap.micro_pools.empty()) {
+        f.write_family_header("sluice_micro_pool_worker_count", "Configured MicroPool worker count.", "gauge");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_worker_count", {{"pool", m.name}}, m.stats.worker_count);
+        f.write_family_header("sluice_micro_pool_parked_workers", "Currently parked MicroPool workers.", "gauge");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_parked_workers", {{"pool", m.name}}, m.stats.parked_workers);
+        f.write_family_header("sluice_micro_pool_active_searchers", "Active work-stealing searchers.", "gauge");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_active_searchers", {{"pool", m.name}}, m.stats.active_searchers);
+        f.write_family_header("sluice_micro_pool_closing", "1 if MicroPool is closing, else 0.", "gauge");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_closing", {{"pool", m.name}}, m.stats.closing ? 1u : 0u);
+        f.write_family_header("sluice_micro_pool_tasks_pushed_total", "Total tasks pushed to MicroPool.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_tasks_pushed_total", {{"pool", m.name}}, m.stats.tasks_pushed);
+        f.write_family_header("sluice_micro_pool_tasks_executed_total", "Total tasks executed by MicroPool workers.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_tasks_executed_total", {{"pool", m.name}}, m.stats.tasks_executed);
+        f.write_family_header("sluice_micro_pool_external_help_executed_total", "Total tasks executed by external wait_helping callers.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_external_help_executed_total", {{"pool", m.name}}, m.stats.external_help_executed);
+        f.write_family_header("sluice_micro_pool_steals_succeeded_total", "Total successful work-stealing task transfers.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_steals_succeeded_total", {{"pool", m.name}}, m.stats.steals_succeeded);
+        f.write_family_header("sluice_micro_pool_lifo_hits_total", "Total private LIFO slot hits.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_lifo_hits_total", {{"pool", m.name}}, m.stats.lifo_hits);
+        f.write_family_header("sluice_micro_pool_batch_posts_total", "Total accepted batch post calls.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_batch_posts_total", {{"pool", m.name}}, m.stats.batch_posts);
+        f.write_family_header("sluice_micro_pool_post_overloaded_total", "Total post calls rejected as overloaded.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_post_overloaded_total", {{"pool", m.name}}, m.stats.post_overloaded);
+        f.write_family_header("sluice_micro_pool_parks_total", "Total worker futex parks.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_parks_total", {{"pool", m.name}}, m.stats.parks);
+        f.write_family_header("sluice_micro_pool_wakeups_total", "Total worker futex wakeups.", "counter");
+        for (const auto& m : snap.micro_pools) f.write_sample_u64("sluice_micro_pool_wakeups_total", {{"pool", m.name}}, m.stats.wakeups);
+    }
+
+    if (!snap.byte_caches.empty()) {
+        f.write_family_header("sluice_byte_cache_shard_count", "Number of ShardedByteCache shards.", "gauge");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_shard_count", {{"cache", c.name}}, c.stats.shard_count);
+        f.write_family_header("sluice_byte_cache_backing_bytes", "Total backing bytes leased from Core ByteGate.", "gauge");
+        for (const auto& c : snap.byte_caches) f.write_sample_i64("sluice_byte_cache_backing_bytes", {{"cache", c.name}}, c.stats.total_backing_bytes);
+        f.write_family_header("sluice_byte_cache_cached_idle_bytes", "Total idle bytes cached across shards.", "gauge");
+        for (const auto& c : snap.byte_caches) f.write_sample_i64("sluice_byte_cache_cached_idle_bytes", {{"cache", c.name}}, c.stats.total_cached_idle);
+        f.write_family_header("sluice_byte_cache_active_direct_leases", "Active direct Core ByteGate bypass leases.", "gauge");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_active_direct_leases", {{"cache", c.name}}, c.stats.active_direct_leases);
+        f.write_family_header("sluice_byte_cache_fast_hits_total", "Total fast-path shard cache hits.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_fast_hits_total", {{"cache", c.name}}, c.stats.fast_hits);
+        f.write_family_header("sluice_byte_cache_core_refills_total", "Total refills from Core ByteGate.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_core_refills_total", {{"cache", c.name}}, c.stats.core_refills);
+        f.write_family_header("sluice_byte_cache_core_shrinks_total", "Total shrinks returned to Core ByteGate.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_core_shrinks_total", {{"cache", c.name}}, c.stats.core_shrinks);
+        f.write_family_header("sluice_byte_cache_core_bypasses_total", "Total direct Core ByteGate bypasses.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_core_bypasses_total", {{"cache", c.name}}, c.stats.core_bypasses);
+        f.write_family_header("sluice_byte_cache_peer_reclaims_total", "Total peer shard idle reclaims.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_peer_reclaims_total", {{"cache", c.name}}, c.stats.peer_reclaims);
+        f.write_family_header("sluice_byte_cache_remote_returns_total", "Total cross-thread remote lease returns.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_remote_returns_total", {{"cache", c.name}}, c.stats.remote_returns);
+        f.write_family_header("sluice_byte_cache_refill_fallbacks_total", "Total refill contention fallbacks to direct acquire.", "counter");
+        for (const auto& c : snap.byte_caches) f.write_sample_u64("sluice_byte_cache_refill_fallbacks_total", {{"cache", c.name}}, c.stats.refill_fallbacks);
+    }
+
+    if (!snap.net_loops.empty()) {
+        f.write_family_header("sluice_net_loop_slot_capacity", "Configured NetLoop fd slot capacity.", "gauge");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_slot_capacity", {{"loop", n.name}}, n.stats.slot_capacity);
+        f.write_family_header("sluice_net_loop_active_fds", "Active registered file descriptors.", "gauge");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_active_fds", {{"loop", n.name}}, n.stats.active_fds);
+        f.write_family_header("sluice_net_loop_active_ops", "Active in-flight async I/O operations.", "gauge");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_active_ops", {{"loop", n.name}}, n.stats.active_ops);
+        f.write_family_header("sluice_net_loop_inflight_external_refs", "Active external wakeup refs pinning NetLoop.", "gauge");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_inflight_external_refs", {{"loop", n.name}}, n.stats.inflight_external_refs);
+        f.write_family_header("sluice_net_loop_kevent_polls_total", "Total reactor kevent poll calls.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_kevent_polls_total", {{"loop", n.name}}, n.stats.kevent_polls);
+        f.write_family_header("sluice_net_loop_kevent_events_dispatched_total", "Total reactor kevent events dispatched.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_kevent_events_dispatched_total", {{"loop", n.name}}, n.stats.kevent_events_dispatched);
+        f.write_family_header("sluice_net_loop_wake_triggers_total", "Total cross-thread EVFILT_USER wake triggers.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_wake_triggers_total", {{"loop", n.name}}, n.stats.wake_triggers);
+        f.write_family_header("sluice_net_loop_wake_events_received_total", "Total EVFILT_USER wake events received.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_wake_events_received_total", {{"loop", n.name}}, n.stats.wake_events_received);
+        f.write_family_header("sluice_net_loop_bytes_read_total", "Total socket bytes read (fast + reactor).", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_bytes_read_total", {{"loop", n.name}}, n.stats.bytes_read);
+        f.write_family_header("sluice_net_loop_bytes_written_total", "Total socket bytes written (fast + reactor).", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_bytes_written_total", {{"loop", n.name}}, n.stats.bytes_written);
+        f.write_family_header("sluice_net_loop_read_throttles_total", "Total EVFILT_READ ByteGate throttle transitions.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_read_throttles_total", {{"loop", n.name}}, n.stats.read_throttles);
+        f.write_family_header("sluice_net_loop_read_resumes_total", "Total EVFILT_READ resume transitions.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_read_resumes_total", {{"loop", n.name}}, n.stats.read_resumes);
+        f.write_family_header("sluice_net_loop_ops_cancelled_total", "Total cancelled I/O operations.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_ops_cancelled_total", {{"loop", n.name}}, n.stats.ops_cancelled);
+        f.write_family_header("sluice_net_loop_stale_event_drops_total", "Total generation-mismatched stale events dropped.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_stale_event_drops_total", {{"loop", n.name}}, n.stats.stale_event_drops);
+        f.write_family_header("sluice_net_loop_cq_events_drained_total", "Total CQ events drained in NetLoop::poll_once.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_cq_events_drained_total", {{"loop", n.name}}, n.stats.cq_events_drained);
+        f.write_family_header("sluice_net_loop_resume_nodes_drained_total", "Total cross-thread NetResumeNodes drained.", "counter");
+        for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_resume_nodes_drained_total", {{"loop", n.name}}, n.stats.resume_nodes_drained);
     }
 
     return f.take();

@@ -2,6 +2,7 @@
 #define SLUICE_TELEMETRY_PFTRACE_HPP
 
 #include <sluice/sluice_c.h>
+#include <sluice/telemetry/module_snapshots.hpp>
 #include <sluice/telemetry/wire.hpp>
 
 #include <algorithm>
@@ -54,6 +55,10 @@ inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
     return (static_cast<uint32_t>(safe_prim_u64(prim)) << 20u) | (obj_id & 0xFFFFFu) | 1u;
 }
 
+inline constexpr uint8_t kVirtualPrimMicroPool = 128u;
+inline constexpr uint8_t kVirtualPrimByteCache = 129u;
+inline constexpr uint8_t kVirtualPrimNetLoop   = 130u;
+
 inline std::string_view prim_name(uint8_t prim) noexcept {
     switch (prim) {
         case SLC_TRACE_PRIM_ENGINE:    return "Engine";
@@ -62,6 +67,9 @@ inline std::string_view prim_name(uint8_t prim) noexcept {
         case SLC_TRACE_PRIM_COMMITTER: return "OrderedCommitter";
         case SLC_TRACE_PRIM_GROUP:     return "TaskGroup";
         case SLC_TRACE_PRIM_TIMER:     return "TimerHeap";
+        case kVirtualPrimMicroPool:    return "MicroPool";
+        case kVirtualPrimByteCache:    return "ShardedByteCache";
+        case kVirtualPrimNetLoop:      return "NetLoop";
         default:                       return "Unknown";
     }
 }
@@ -302,6 +310,48 @@ public:
                      static_cast<int64_t>(s.queued_fast + s.queued_slow));
     }
 
+    template <typename StatsT>
+    void record_micro_pool_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const MicroPoolSnapshot s = to_micro_pool_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 1u, "parked_workers", 2u,
+                     static_cast<int64_t>(s.parked_workers));
+        emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 2u, "active_searchers", 2u,
+                     static_cast<int64_t>(s.active_searchers));
+        emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 3u, "tasks_executed", 2u,
+                     static_cast<int64_t>(s.tasks_executed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 4u, "steals_succeeded", 2u,
+                     static_cast<int64_t>(s.steals_succeeded));
+    }
+
+    template <typename StatsT>
+    void record_sharded_byte_cache_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const ShardedByteCacheSnapshot s = to_sharded_byte_cache_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimByteCache, obj_id, 1u, "total_backing_bytes", 3u,
+                     s.total_backing_bytes);
+        emit_counter(ts, pftrace_detail::kVirtualPrimByteCache, obj_id, 2u, "total_cached_idle", 3u,
+                     s.total_cached_idle);
+        emit_counter(ts, pftrace_detail::kVirtualPrimByteCache, obj_id, 3u, "fast_hits", 2u,
+                     static_cast<int64_t>(s.fast_hits));
+    }
+
+    template <typename StatsT>
+    void record_net_loop_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const NetLoopSnapshot s = to_net_loop_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 1u, "active_fds", 2u,
+                     static_cast<int64_t>(s.active_fds));
+        emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 2u, "active_ops", 2u,
+                     static_cast<int64_t>(s.active_ops));
+        emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 3u, "read_throttles", 2u,
+                     static_cast<int64_t>(s.read_throttles));
+        emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 4u, "bytes_read", 3u,
+                     static_cast<int64_t>(s.bytes_read));
+        emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 5u, "bytes_written", 3u,
+                     static_cast<int64_t>(s.bytes_written));
+    }
+
     const std::string& data() const noexcept { return out_.data(); }
     std::string take() noexcept { return out_.take(); }
 
@@ -419,6 +469,45 @@ public:
                                     static_cast<int64_t>(s.active_limit_k)});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_LANE, obj_id, 3u, "queued_waiters", 2u,
                                     static_cast<int64_t>(s.queued_fast + s.queued_slow)});
+    }
+
+    template <typename StatsT>
+    void record_micro_pool_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const MicroPoolSnapshot s = to_micro_pool_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 1u, "parked_workers", 2u,
+                                    static_cast<int64_t>(s.parked_workers)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 2u, "active_searchers", 2u,
+                                    static_cast<int64_t>(s.active_searchers)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 3u, "tasks_executed", 2u,
+                                    static_cast<int64_t>(s.tasks_executed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 4u, "steals_succeeded", 2u,
+                                    static_cast<int64_t>(s.steals_succeeded)});
+    }
+
+    template <typename StatsT>
+    void record_sharded_byte_cache_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const ShardedByteCacheSnapshot s = to_sharded_byte_cache_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id, 1u, "total_backing_bytes", 3u,
+                                    s.total_backing_bytes});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id, 2u, "total_cached_idle", 3u,
+                                    s.total_cached_idle});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id, 3u, "fast_hits", 2u,
+                                    static_cast<int64_t>(s.fast_hits)});
+    }
+
+    template <typename StatsT>
+    void record_net_loop_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const NetLoopSnapshot s = to_net_loop_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 1u, "active_fds", 2u,
+                                    static_cast<int64_t>(s.active_fds)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 2u, "active_ops", 2u,
+                                    static_cast<int64_t>(s.active_ops)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 3u, "read_throttles", 2u,
+                                    static_cast<int64_t>(s.read_throttles)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 4u, "bytes_read", 3u,
+                                    static_cast<int64_t>(s.bytes_read)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 5u, "bytes_written", 3u,
+                                    static_cast<int64_t>(s.bytes_written)});
     }
 
     std::string build() const {

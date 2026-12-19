@@ -372,6 +372,110 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         push_gauge("sluice.committer.next_commit_ordinal", "Next commit ordinal (64-bit).", "1", std::move(next_ord));
     }
 
+    // --- MicroPool (zero-coupling POD snapshot) ---
+    if (!snap.micro_pools.empty()) {
+        std::vector<OtlpDataPoint> wc, parked, searchers, closing;
+        std::vector<OtlpDataPoint> pushed, executed, ext_help, steals, lifo, batches, overloads, parks, wakes;
+        for (const auto& m : snap.micro_pools) {
+            wc.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.worker_count)});
+            parked.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.parked_workers)});
+            searchers.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.active_searchers)});
+            closing.push_back({{sa("pool", m.name)}, m.stats.closing ? 1 : 0});
+            pushed.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.tasks_pushed)});
+            executed.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.tasks_executed)});
+            ext_help.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.external_help_executed)});
+            steals.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.steals_succeeded)});
+            lifo.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.lifo_hits)});
+            batches.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.batch_posts)});
+            overloads.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.post_overloaded)});
+            parks.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.parks)});
+            wakes.push_back({{sa("pool", m.name)}, static_cast<int64_t>(m.stats.wakeups)});
+        }
+        push_gauge("sluice.micro_pool.worker_count", "Configured MicroPool worker count.", "1", std::move(wc));
+        push_gauge("sluice.micro_pool.parked_workers", "Currently parked MicroPool workers.", "1", std::move(parked));
+        push_gauge("sluice.micro_pool.active_searchers", "Active work-stealing searchers.", "1", std::move(searchers));
+        push_gauge("sluice.micro_pool.closing", "1 if MicroPool is closing.", "1", std::move(closing));
+        push_sum("sluice.micro_pool.tasks_pushed", "Total tasks pushed to MicroPool.", "1", std::move(pushed));
+        push_sum("sluice.micro_pool.tasks_executed", "Total tasks executed by MicroPool workers.", "1", std::move(executed));
+        push_sum("sluice.micro_pool.external_help_executed", "Total tasks executed by external wait_helping callers.", "1", std::move(ext_help));
+        push_sum("sluice.micro_pool.steals_succeeded", "Total successful work steals.", "1", std::move(steals));
+        push_sum("sluice.micro_pool.lifo_hits", "Total private LIFO slot hits.", "1", std::move(lifo));
+        push_sum("sluice.micro_pool.batch_posts", "Total accepted batch post calls.", "1", std::move(batches));
+        push_sum("sluice.micro_pool.post_overloaded", "Total post calls rejected as overloaded.", "1", std::move(overloads));
+        push_sum("sluice.micro_pool.parks", "Total worker futex parks.", "1", std::move(parks));
+        push_sum("sluice.micro_pool.wakeups", "Total worker futex wakeups.", "1", std::move(wakes));
+    }
+
+    // --- ShardedByteCache (zero-coupling POD snapshot) ---
+    if (!snap.byte_caches.empty()) {
+        std::vector<OtlpDataPoint> shards, backing, idle, direct;
+        std::vector<OtlpDataPoint> fast, refills, shrinks, bypasses, reclaims, remote, fallbacks;
+        for (const auto& c : snap.byte_caches) {
+            shards.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.shard_count)});
+            backing.push_back({{sa("cache", c.name)}, c.stats.total_backing_bytes});
+            idle.push_back({{sa("cache", c.name)}, c.stats.total_cached_idle});
+            direct.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.active_direct_leases)});
+            fast.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.fast_hits)});
+            refills.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.core_refills)});
+            shrinks.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.core_shrinks)});
+            bypasses.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.core_bypasses)});
+            reclaims.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.peer_reclaims)});
+            remote.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.remote_returns)});
+            fallbacks.push_back({{sa("cache", c.name)}, static_cast<int64_t>(c.stats.refill_fallbacks)});
+        }
+        push_gauge("sluice.byte_cache.shard_count", "Number of ShardedByteCache shards.", "1", std::move(shards));
+        push_gauge("sluice.byte_cache.backing_bytes", "Total backing bytes leased from Core ByteGate.", "By", std::move(backing));
+        push_gauge("sluice.byte_cache.cached_idle_bytes", "Total idle bytes cached across shards.", "By", std::move(idle));
+        push_gauge("sluice.byte_cache.active_direct_leases", "Active direct Core ByteGate bypass leases.", "1", std::move(direct));
+        push_sum("sluice.byte_cache.fast_hits", "Total fast-path shard cache hits.", "1", std::move(fast));
+        push_sum("sluice.byte_cache.core_refills", "Total refills from Core ByteGate.", "1", std::move(refills));
+        push_sum("sluice.byte_cache.core_shrinks", "Total shrinks returned to Core ByteGate.", "1", std::move(shrinks));
+        push_sum("sluice.byte_cache.core_bypasses", "Total direct Core ByteGate bypasses.", "1", std::move(bypasses));
+        push_sum("sluice.byte_cache.peer_reclaims", "Total peer shard idle reclaims.", "1", std::move(reclaims));
+        push_sum("sluice.byte_cache.remote_returns", "Total cross-thread remote lease returns.", "1", std::move(remote));
+        push_sum("sluice.byte_cache.refill_fallbacks", "Total refill contention fallbacks to direct acquire.", "1", std::move(fallbacks));
+    }
+
+    // --- NetLoop (zero-coupling POD snapshot) ---
+    if (!snap.net_loops.empty()) {
+        std::vector<OtlpDataPoint> cap, fds, ops, ext_refs;
+        std::vector<OtlpDataPoint> polls, evs, w_trig, w_recv, br, bw, thr, res, can, stale, cqd, rnd;
+        for (const auto& n : snap.net_loops) {
+            cap.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.slot_capacity)});
+            fds.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.active_fds)});
+            ops.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.active_ops)});
+            ext_refs.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.inflight_external_refs)});
+            polls.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.kevent_polls)});
+            evs.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.kevent_events_dispatched)});
+            w_trig.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.wake_triggers)});
+            w_recv.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.wake_events_received)});
+            br.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.bytes_read)});
+            bw.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.bytes_written)});
+            thr.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.read_throttles)});
+            res.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.read_resumes)});
+            can.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.ops_cancelled)});
+            stale.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.stale_event_drops)});
+            cqd.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.cq_events_drained)});
+            rnd.push_back({{sa("loop", n.name)}, static_cast<int64_t>(n.stats.resume_nodes_drained)});
+        }
+        push_gauge("sluice.net_loop.slot_capacity", "Configured NetLoop fd slot capacity.", "1", std::move(cap));
+        push_gauge("sluice.net_loop.active_fds", "Active registered file descriptors.", "1", std::move(fds));
+        push_gauge("sluice.net_loop.active_ops", "Active in-flight async I/O operations.", "1", std::move(ops));
+        push_gauge("sluice.net_loop.inflight_external_refs", "Active external wakeup refs pinning NetLoop.", "1", std::move(ext_refs));
+        push_sum("sluice.net_loop.kevent_polls", "Total reactor kevent poll calls.", "1", std::move(polls));
+        push_sum("sluice.net_loop.kevent_events_dispatched", "Total reactor kevent events dispatched.", "1", std::move(evs));
+        push_sum("sluice.net_loop.wake_triggers", "Total cross-thread EVFILT_USER wake triggers.", "1", std::move(w_trig));
+        push_sum("sluice.net_loop.wake_events_received", "Total EVFILT_USER wake events received.", "1", std::move(w_recv));
+        push_sum("sluice.net_loop.bytes_read", "Total socket bytes read.", "By", std::move(br));
+        push_sum("sluice.net_loop.bytes_written", "Total socket bytes written.", "By", std::move(bw));
+        push_sum("sluice.net_loop.read_throttles", "Total EVFILT_READ ByteGate throttle transitions.", "1", std::move(thr));
+        push_sum("sluice.net_loop.read_resumes", "Total EVFILT_READ resume transitions.", "1", std::move(res));
+        push_sum("sluice.net_loop.ops_cancelled", "Total cancelled I/O operations.", "1", std::move(can));
+        push_sum("sluice.net_loop.stale_event_drops", "Total stale events dropped.", "1", std::move(stale));
+        push_sum("sluice.net_loop.cq_events_drained", "Total CQ events drained.", "1", std::move(cqd));
+        push_sum("sluice.net_loop.resume_nodes_drained", "Total cross-thread NetResumeNodes drained.", "1", std::move(rnd));
+    }
+
     return metrics;
 }
 

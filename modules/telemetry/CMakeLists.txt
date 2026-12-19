@@ -141,6 +141,12 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME telemetry_pftrace COMMAND test_telemetry_pftrace)
     set_tests_properties(telemetry_pftrace PROPERTIES LABELS "mod_telemetry")
 
+    add_executable(test_telemetry_module_snapshots tests/test_telemetry_module_snapshots.cc)
+    target_link_libraries(test_telemetry_module_snapshots PRIVATE Sluice::telemetry)
+    _sluice_telemetry_no_exc_opts(test_telemetry_module_snapshots)
+    add_test(NAME telemetry_module_snapshots COMMAND test_telemetry_module_snapshots)
+    set_tests_properties(telemetry_module_snapshots PROPERTIES LABELS "mod_telemetry")
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

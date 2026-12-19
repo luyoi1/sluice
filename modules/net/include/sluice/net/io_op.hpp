@@ -1,0 +1,160 @@
+#ifndef SLUICE_NET_IO_OP_HPP
+#define SLUICE_NET_IO_OP_HPP
+
+#include <sluice/cxx/coro.hpp>
+#include <sluice/net/config.hpp>
+
+#include <atomic>
+#include <coroutine>
+#include <cstddef>
+#include <cstdint>
+
+namespace sluice {
+namespace net {
+
+class KqueueReactor;
+
+enum class IoOpKind : uint8_t {
+    none          = 0u,
+    accept        = 1u,
+    connect       = 2u,
+    read          = 3u,
+    write         = 4u,
+    wait_readable = 5u,
+    wait_writable = 6u,
+};
+
+enum class IoOpState : uint8_t {
+    idle      = 0u, // Constructed or reset; not linked anywhere; safe to arm or destroy
+    armed     = 1u, // Linked in FdSlot; awaiting kevent readiness or cross-thread cancel
+    completed = 2u, // Reactor won CAS(armed -> completed); reactor owns unlink + unregister + resume
+    cancelled = 3u, // Canceller won CAS(armed -> cancelled); pushed onto cancel_head_ for reactor
+    retired   = 4u, // Unlinked from FdSlot, cancel_reg unregistered, result stored; safe to destroy
+};
+
+struct NetResumeNode {
+    std::coroutine_handle<> coro{};
+    NetResumeNode*          next = nullptr;
+};
+
+struct IoOpNode {
+    using CompleteFn = void (*)(IoOpNode* op, void* ctx) noexcept;
+
+    std::atomic<uint8_t>          state{static_cast<uint8_t>(IoOpState::idle)};
+    IoOpKind                      kind = IoOpKind::none;
+    uint16_t                      flags = 0u;
+    uint32_t                      slot_idx = kInvalidSlot;
+    uint32_t                      slot_gen = 0u;
+    int32_t                       result_os_err = 0;
+    KqueueReactor*                reactor = nullptr;
+    std::coroutine_handle<>       coro{};
+    CompleteFn                    complete_fn = nullptr; // N-2: optional hook for NetOpTimeoutAwaiter
+    void*                         complete_ctx = nullptr;
+    IoOpNode*                     next_cancel = nullptr; // MPSC cancel_head_ intrusive link
+    IoOpNode*                     next_local = nullptr;  // Reactor-local ready queue link
+    void*                         buf_ptr = nullptr;     // Read/write buffer (or Endpoint* for accept)
+    std::size_t                   buf_len = 0u;
+    std::size_t                   result_bytes = 0u;
+    int32_t                       accepted_fd = -1;
+    cxx::Error                    result_err = cxx::Error::internal;
+    bool                          has_error = false;
+    bool                          io_transferred_before_cancel = false;
+    cxx::coro::CancelToken        cancel_token{};
+    cxx::coro::CancelCallbackNode cancel_reg{};
+
+    IoOpNode() noexcept = default;
+    IoOpNode(const IoOpNode&) = delete;
+    IoOpNode& operator=(const IoOpNode&) = delete;
+    IoOpNode(IoOpNode&&) = delete;
+    IoOpNode& operator=(IoOpNode&&) = delete;
+
+    ~IoOpNode() noexcept {
+        const uint8_t s = state.load(std::memory_order_acquire);
+        if (s != static_cast<uint8_t>(IoOpState::idle) &&
+            s != static_cast<uint8_t>(IoOpState::retired)) {
+            cxx::detail::fatal_dtor_error("IoOpNode", cxx::Error::busy);
+        }
+    }
+
+    void reset_for_arm() noexcept {
+        state.store(static_cast<uint8_t>(IoOpState::idle), std::memory_order_relaxed);
+        slot_idx = kInvalidSlot;
+        slot_gen = 0u;
+        result_os_err = 0;
+        next_cancel = nullptr;
+        next_local = nullptr;
+        result_bytes = 0u;
+        accepted_fd = -1;
+        result_err = cxx::Error::internal;
+        has_error = false;
+        io_transferred_before_cancel = false;
+    }
+
+    void dispatch_completion() noexcept {
+        if (complete_fn != nullptr) {
+            const CompleteFn fn = complete_fn;
+            void* const ctx = complete_ctx;
+            fn(this, ctx);
+        } else if (coro) {
+            coro.resume();
+        }
+    }
+};
+
+static_assert(alignof(IoOpNode) <= cxx::coro::kMaxFrameAlignment,
+              "IoOpNode alignment must not exceed kMaxFrameAlignment (64B)");
+
+inline constexpr uint8_t kSlotInUse           = 1u << 0;
+inline constexpr uint8_t kSlotReadInKq        = 1u << 1;
+inline constexpr uint8_t kSlotWriteInKq       = 1u << 2;
+inline constexpr uint8_t kSlotReadSuspended   = 1u << 3;
+inline constexpr uint8_t kSlotReadRegistered  = 1u << 4;
+inline constexpr uint8_t kSlotWriteRegistered = 1u << 5;
+inline constexpr uint8_t kSlotIsListener      = 1u << 6;
+
+struct FdSlot {
+    int32_t   fd = -1;
+    uint32_t  generation = 1u;
+    IoOpNode* read_op = nullptr;
+    IoOpNode* write_op = nullptr;
+    uint8_t   flags = 0u;
+    uint8_t   reserved[3]{};
+    uint32_t  next_free = kInvalidSlot;
+};
+
+static_assert(sizeof(FdSlot) == 32u && alignof(FdSlot) == 8u,
+              "FdSlot must remain 32B / align 8B");
+
+inline constexpr uint8_t kChangeFilterRead  = 1u;
+inline constexpr uint8_t kChangeFilterWrite = 2u;
+
+inline constexpr uint8_t kChangeAddEnableDispatch = 1u;
+inline constexpr uint8_t kChangeEnableDispatch    = 2u;
+inline constexpr uint8_t kChangeDisable           = 3u;
+
+struct PendingChange {
+    int32_t  fd = -1;
+    uint8_t  filter = 0u;
+    uint8_t  action = 0u;
+    uint16_t pad = 0u;
+    uint64_t udata = 0u;
+};
+
+static_assert(sizeof(PendingChange) == 16u, "PendingChange must remain 16B");
+
+[[nodiscard]] constexpr uint64_t encode_slot_udata(uint32_t gen, uint32_t slot_idx) noexcept {
+    return (static_cast<uint64_t>(gen) << 32u) | static_cast<uint64_t>(slot_idx);
+}
+
+[[nodiscard]] constexpr uint32_t decode_udata_gen(uint64_t udata) noexcept {
+    return static_cast<uint32_t>(udata >> 32u);
+}
+
+[[nodiscard]] constexpr uint32_t decode_udata_slot(uint64_t udata) noexcept {
+    return static_cast<uint32_t>(udata & 0xFFFFFFFFu);
+}
+
+} // namespace net
+} // namespace sluice
+
+#endif // SLUICE_NET_IO_OP_HPP

@@ -1,0 +1,138 @@
+# Opt-in macOS kqueue networking module (Sluice::net)
+# Zero modifications to core libsluice ABI/exports; depends strictly on public Sluice::cxx_coro.
+
+include(GNUInstallDirs)
+
+if(NOT APPLE)
+    message(FATAL_ERROR "Sluice::net v0.11.0 currently implements the macOS kqueue backend")
+endif()
+
+set(_sluice_net_sources
+    src/fork_guard_net.cc
+    src/posix_socket.cc
+    src/kqueue_reactor.cc
+)
+
+if(SLUICE_BUILD_SHARED)
+    add_library(sluice_net SHARED ${_sluice_net_sources})
+    target_compile_definitions(sluice_net PRIVATE SLUICE_NET_BUILDING_DLL=1)
+else()
+    add_library(sluice_net STATIC ${_sluice_net_sources})
+    target_compile_definitions(sluice_net PUBLIC SLUICE_NET_STATIC=1)
+endif()
+
+add_library(Sluice::net ALIAS sluice_net)
+
+set_target_properties(sluice_net PROPERTIES
+    OUTPUT_NAME "sluice_net"
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+if(APPLE AND SLUICE_BUILD_SHARED)
+    set_target_properties(sluice_net PROPERTIES INSTALL_NAME_DIR "@rpath")
+endif()
+
+target_include_directories(sluice_net
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_features(sluice_net PUBLIC cxx_std_20)
+target_compile_options(sluice_net PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(sluice_net
+    PUBLIC
+        Sluice::cxx_coro
+    PRIVATE
+        Threads::Threads
+)
+
+if(COMMAND sluice_install_module)
+    sluice_install_module(
+        NAME net
+        TARGET sluice_net
+        PC_NAME net
+        DESCRIPTION "Optional macOS kqueue networking module for Sluice (TcpListener, TcpStream, ByteGate leased I/O, MANUAL_PULL ordered egress, SLUICE_1.7 timeouts)"
+    )
+endif()
+
+function(_sluice_net_configure_exe tgt)
+    target_link_libraries(${tgt} PRIVATE Sluice::net Threads::Threads)
+    set_target_properties(${tgt} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(${tgt} PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+    if(COMMAND sluice_apply_coro_ubsan_workaround)
+        sluice_apply_coro_ubsan_workaround(${tgt})
+    endif()
+endfunction()
+
+if(SLUICE_BUILD_EXAMPLES)
+    add_executable(net_leased_echo_server examples/net_leased_echo_server.cc)
+    _sluice_net_configure_exe(net_leased_echo_server)
+endif()
+
+if(SLUICE_BUILD_TESTS)
+    add_executable(test_net_kqueue_unit tests/test_net_kqueue_unit.cc)
+    _sluice_net_configure_exe(test_net_kqueue_unit)
+    add_test(NAME test_net_kqueue_unit COMMAND test_net_kqueue_unit)
+    set_tests_properties(test_net_kqueue_unit PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+    add_executable(test_net_noexcept_zero_alloc
+        tests/test_net_noexcept_zero_alloc.cc
+        "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+    )
+    _sluice_net_configure_exe(test_net_noexcept_zero_alloc)
+    target_compile_definitions(test_net_noexcept_zero_alloc PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    target_link_libraries(test_net_noexcept_zero_alloc PRIVATE ${CMAKE_DL_LIBS})
+    set_target_properties(test_net_noexcept_zero_alloc PROPERTIES ENABLE_EXPORTS ON)
+    add_test(NAME test_net_noexcept_zero_alloc COMMAND test_net_noexcept_zero_alloc)
+    set_tests_properties(test_net_noexcept_zero_alloc PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+    add_executable(test_net_backpressure_stress tests/test_net_backpressure_stress.cc)
+    _sluice_net_configure_exe(test_net_backpressure_stress)
+    add_test(NAME test_net_backpressure_stress COMMAND test_net_backpressure_stress)
+    set_tests_properties(test_net_backpressure_stress PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
+    add_executable(test_net_ordered_egress_rpc tests/test_net_ordered_egress_rpc.cc)
+    _sluice_net_configure_exe(test_net_ordered_egress_rpc)
+    add_test(NAME test_net_ordered_egress_rpc COMMAND test_net_ordered_egress_rpc)
+    set_tests_properties(test_net_ordered_egress_rpc PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
+    add_executable(test_net_timeout_cancel_chaos tests/test_net_timeout_cancel_chaos.cc)
+    _sluice_net_configure_exe(test_net_timeout_cancel_chaos)
+    add_test(NAME test_net_timeout_cancel_chaos COMMAND test_net_timeout_cancel_chaos)
+    set_tests_properties(test_net_timeout_cancel_chaos PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
+    add_executable(test_net_fork_guard tests/test_net_fork_guard.cc)
+    _sluice_net_configure_exe(test_net_fork_guard)
+    add_test(NAME test_net_fork_guard COMMAND test_net_fork_guard)
+    set_tests_properties(test_net_fork_guard PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(
+            NAME test_net_header_hygiene
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_net_includes.py"
+        )
+        set_tests_properties(test_net_header_hygiene PROPERTIES LABELS "mod_net" TIMEOUT 30)
+
+        add_test(
+            NAME test_net_formal_op_lifecycle
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_net_op_lifecycle.py"
+                    --self-test
+        )
+        set_tests_properties(test_net_formal_op_lifecycle PROPERTIES LABELS "mod_net" TIMEOUT 30)
+    endif()
+endif()

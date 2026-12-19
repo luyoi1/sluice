@@ -1,0 +1,268 @@
+# Post-v0.9 / v1.0+ Strategic Roadmap (Pre-Research)
+
+> **Status: Non-Normative Pre-Research & Planning**
+>
+> All post-`v0.9` directions described in this document are **pre-research and non-normative planning** curated from internal architecture analysis (grounded in Sluice `v0.8.x` / `SLUICE_1.6` 83-symbol C99 ABI and 2025–2026 external specifications). Nothing in this document alters existing `SLUICE_1.0`..`1.6` binary contracts, header invariants, or committed Wave 1 / Wave 2 deliverables. Proposed future additions remain strictly additive (or live in external packages/adapters) so that `libsluice` stays zero-dependency, zero-hidden-thread, and forward-ABI-stable.
+
+---
+
+## Executive Summary
+
+Sluice's core differentiator is its **zero-dependency, deterministic concurrency and admission-control runtime** exposed through a strict pure C99 ABI (`SLUICE_1.0`..`1.6`, 83 exported symbols) and zero-allocation C++17/20 headers. The five post-`v0.9` tracks below expand ecosystem reach, observability, and long-term governance **without bloating `src/core/` or destabilizing `Sluice::c`**:
+
+1. **Track 1 — C++26 `std::execution` (P2300 / P2079 / P3149 / P3552)**: Zero-ABI Layer 3 interop from the `v0.8.2` MVP (`include/sluice/execution.hpp`) to full environment/`stop_token` and standard-library/`stdexec` dual-mode bridging.
+2. **Track 2 — Cross-Language Safe Bindings via Pure C99 ABI**: External packages for Rust (`sluice-sys` / `sluice` + Tokio CQ bridge), Python 3.13t/3.14t free-threaded (`nanobind` + `asyncio` CQ bridge), Zig (`@cImport`), and Go (zero-callback `netpoll` CQ bridge).
+3. **Track 3 — Hybrid I/O + Deterministic Compute (`io_uring` / `kqueue` / IOCP)**: Optional Layer 4 header-only reactor adapters built on `CompletionQueue`'s Dekker-fenced `wake_fn`, `ByteGate` ingress backpressure, and `MANUAL_PULL` zero-copy egress.
+4. **Track 4 — Production Observability (`TraceRing` → Perfetto / OTLP / USDT)**: Out-of-band, zero-hot-path exporters mapping `SLUICE_1.6` `TraceRing` (`cause_id`) and `SLUICE_1.3` `slc_latency_hist_t` onto native `.pftrace`, OTLP metrics/traces, and semaphore-guarded Linux USDT probes.
+5. **Track 5 — `v1.0` Packaging, Fuzzing & Long-Term ABI Governance**: One-time `SOVERSION 0 → 1` cut while preserving the `SLUICE_1.0..1.x` version chain, `abidiff` CI gate, vcpkg/Conan 2 recipes, and ClusterFuzzLite → OSS-Fuzz onboarding (building on the 4 dual-mode harnesses already in `tests/fuzz/`).
+
+---
+
+## Baseline Alignment Note (`v0.8.0` → `v0.8.2`)
+
+Original pre-research was anchored at `v0.8.0`. At the `v0.8.2` baseline (`c5d9b21`), two foundations cited as future work are already landed in-tree:
+
+- **Track 1 Phase A MVP**: `include/sluice/execution.hpp` (`Sluice::execution`) is shipped in `v0.8.2` (zero-alloc C++20 mini-P2300 sender/receiver adapter).
+- **Track 5 Fuzzing Seed**: `tests/fuzz/` already ships 4 dual-mode deterministic/libFuzzer harnesses (`fuzz_ordered_committer.cc`, `fuzz_gate_lane.cc`, `fuzz_trace_ring.cc`, `fuzz_cgroup_topology.cc`) wired to CTest; `v1.0` adds ABI-negotiation fuzzing and ClusterFuzzLite automation.
+- **Formal Model Checkers**: `formal/` now maintains **9** exhaustive BFS model checkers (expanded from 7 with `check_byte_gate.py` and `check_task_group.py`).
+
+---
+
+## Track 1: C++26 `std::execution` (P2300 / P2079 / P3149 / P3164 / P3552)
+
+### 1.1 WG21 Ratification Status (C++26 DIS — Sofia 2025 / Kona 2025 / Croydon Mar 2026)
+
+| Proposal | Topic | C++26 Status | Relevance to Sluice |
+| :--- | :--- | :--- | :--- |
+| **P2300R10** | `std::execution` (Senders/Receivers) | **Adopted** | Core lazy `sender` / `receiver` / `operation_state` / `scheduler`, three channels (`set_value`, `set_error`, `set_stopped`), `completion_signatures<...>`, queryable env, `inplace_stop_source` / `inplace_stop_token`. |
+| **P2079** | Parallel scheduler (*System execution context*) | **Adopted** | Default `get_parallel_scheduler()` complements domain schedulers like Sluice `Engine` (`P0/P1/P2`, Fast/Slow deficit aging, cgroup topology, `ByteGate`/`ResourceLane` admission). |
+| **P3149** | `async_scope` | **Adopted** | Structured concurrency scopes (`counting_scope`, `simple_counting_scope`, `spawn`, `spawn_future`); maps onto `ScopedTaskGroup`. |
+| **P3164** | Diagnostics for sender expressions | **Adopted** | Early non-dependent sender validation to shrink template backtraces. |
+| **P3552** | `std::execution::task` | **Adopted** | Lazy coroutine-to-sender bridge with symmetric transfer and scheduler affinity. |
+| **P3300** | Asynchronous Parallel Algorithms | **Deferred to C++29** | Alongside standardized async networking and time-based schedulers. |
+
+### 1.2 Standard Contract Mapping onto Sluice (0-ABI, Layer 3 Header-Only)
+
+1. **Immovable `operation_state` ↔ Sluice Inline Storage**:
+   - `schedule(Engine&)` embeds `slc_task_node_t` (`SLUICE_1.4`, 128 B, align 8) and submits via `slc_engine_post_node()` — **strictly 0 heap allocations**.
+   - `async_acquire(ByteGate&, ...)` and `async_acquire_permit(TokenResourceLane&, ...)` embed `slc_op_storage_t` (256 B, align 8) and submit via `slc_gate_acquire_async_ex()` / `slc_lane_acquire_permit_async()` — constructed in-place via guaranteed copy elision in `connect(sndr, rcvr)`.
+   - `when_drained(TaskGroup&)` / `when_done(OrderedCommitter&)` embed `slc_cq_node_t` (48 B, align 8).
+2. **`stop_token` / `inplace_stop_token` ↔ `slc_op_cancel()` (3-Clause L0 Storage Lifetime Contract)**:
+   - On `start()`, query `auto st = get_stop_token(get_env(rcvr))`. If `st.stop_requested()` pre-start, immediately call `set_stopped(std::move(rcvr))` without touching L0.
+   - If L0 returns `SLC_PENDING`, emplace `stop_callback_for_t<decltype(st), CancelCb>` inline inside `operation_state` (zero heap allocation for `inplace_stop_token` and `never_stop_token`).
+   - **Critical Lifetime Invariant (`include/sluice/sluice_c.h`)**: L0 may read/write `slc_op_storage_t` while `slc_op_cancel(op)` is executing. Therefore, `operation_state` must maintain a 2-bit atomic state (`kActive -> {kCompleting, kCancelling}`) so that:
+     - Entering `complete_fn` unregisters/destroys the `stop_callback` (synchronizing with any concurrent `CancelCb` per P2300's `inplace_stop_callback` destructor guarantee) *before* invoking `set_value` / `set_error` / `set_stopped` (after which the caller may destroy `operation_state` immediately).
+     - `CancelCb` never destroys `operation_state`; it only calls `slc_op_cancel(op)` and exits.
+3. **Completion Signatures under `-fno-exceptions -fno-rtti`**:
+   - Advertise `completion_signatures<set_value_t(Lease), set_error_t(sluice::cxx::Error), set_stopped_t()>` — never force `set_error_t(std::exception_ptr)` when `!__cpp_exceptions`.
+   - Channel mapping: `SLC_OK -> set_value(...)`, `SLC_ERR_CANCELLED -> set_stopped()`, all other negative `slc_err_t` (`SLC_ERR_DEADLINE_EXCEEDED`, `SLC_ERR_OVERLOADED`, `SLC_ERR_ENGINE_CLOSING`, ...) `-> set_error(Error)`.
+4. **Environment & Scheduler Queries**:
+   - `EngineScheduler::query(get_forward_progress_guarantee_t)` conservatively reports `parallel` (not `concurrent`).
+   - Sender environments expose `get_completion_scheduler<set_value_t>` returning the bound `EngineScheduler` to enable `continues_on` / `starts_on` fusion.
+   - `sync_wait(sender)` must check `slc_thread_context_flags()` (`SLUICE_1.5`) before blocking: if `(flags & (SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER | SLC_THREAD_CTX_IN_WAKE_FN)) != 0`, fail fast with `Error(SLC_ERR_WOULD_DEADLOCK)`.
+
+### 1.3 Phased Migration (`v0.8.2` → `v1.1+`)
+
+- **Phase A (`v0.8.2` MVP — landed)**: Self-contained C++20 mini-P2300 CPOs/concepts (`sluice::exec::*`), `schedule`, `async_acquire`, `async_acquire_permit`, `then`, `upon_error`, `sync_wait` in `include/sluice/execution.hpp` (`Sluice::execution`), zero external deps, `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1`.
+- **Phase B (`v1.0` — Environment, `stop_token` & Dual-Mode Shim)**:
+  - Add `get_env`, `get_stop_token`, `inplace_stop_source` / `inplace_stop_token` (or C++20 `<stop_token>`), `completion_signatures`, `get_completion_signatures(sndr, env)`, and `let_value` / `when_all` / `on`.
+  - Add opt-in bridge macro `SLUICE_EXEC_STD_INTEROP` (auto-enabled when `__cpp_lib_execution >= 202406L` or `SLUICE_EXEC_USE_STDEXEC`) aliasing core tag types directly to `std::execution` (or `stdexec`) for zero-wrapper interoperability with `std::execution::sync_wait`, `when_all`, and P3552 `task`.
+- **Phase C (`v1.1+` — P3149 `async_scope` & P3164 Diagnostics)**:
+  - Adapt `ScopedTaskGroup` to expose a P3149-compatible `spawn` / `nest` token preserving suffix pruning (`slc_group_request_cancel`) and `MinOrdinalError` semantics.
+  - Add timer sender `schedule_after(Engine&, duration)` once the planned `SLUICE_1.7` timer API lands in `v0.9.0`.
+  - **Core ABI Cost**: **0 new C symbols** beyond the planned `SLUICE_1.7` timer API.
+
+---
+
+## Track 2: Cross-Language Safe Bindings via Pure C99 ABI
+
+**Core Principle**: All bindings live in **separate repositories/packages** (or optional `bindings/` subprojects) linking solely against `Sluice::c` (`libsluice`, `SLUICE_1.0..1.6` C99 ABI). Zero foreign-language runtime dependencies ever enter `libsluice`.
+
+### 2.1 Rust (`sluice-sys` + Safe `sluice` + Tokio CQ Bridge)
+
+- **`sluice-sys`**: `bindgen` over `<sluice/sluice_c.h>` (reimplementing the single `static inline` helper `slc_cq_event_extract_permit` directly in safe Rust bit-masking). Build resolution order: `pkg-config` → `cmake` → vendored source fallback.
+- **Safe RAII Core (`sluice`)**:
+  - `Engine`, `ByteGate`, `ResourceLane`, `TokenResourceLane`, `OrderedCommitter`, `TaskGroup`, `CompletionQueue` marked `Send + Sync`, with the `CompletionQueue` consumer/drain half marked `!Sync` to enforce single-consumer draining at compile time.
+  - `#[must_use] pub struct LeaseGuard<'g>` (`Drop` calls `slc_gate_release`, exposes `.shrink(n)` / `.try_resize(...)`) and `PermitGuard<'l>` (`Drop` calls `slc_lane_release_permit`).
+- **Two Zero-Hidden-Thread Async `Future` Patterns**:
+  1. **Pattern A — Per-Op Callback `Future` (`Arc<OpCell>` + `AtomicWaker`)**:
+     - `#[repr(C, align(8))] struct OpCell` holds `UnsafeCell<slc_op_storage_t>`, `AtomicPtr<slc_op_s>`, `AtomicWaker`, `AtomicU8` state, and `UnsafeCell<MaybeUninit<Result<...>>>`.
+     - First `poll` calls `slc_gate_acquire_async_ex` with `Arc::into_raw(cell.clone())` as `cb_ctx`. `SLC_OK` resolves immediately; `SLC_PENDING` registers `cx.waker()` and re-checks state to prevent lost wakeups.
+     - `extern "C" fn complete_cb` reclaims `Arc::from_raw(ctx)`, writes the result, release-stores `kDone`, and calls `waker.wake()` — strictly panic-free and obeying the Non-Blocking Callback Law (never calling `Handle::block_on` or blocking `slc_*` inside `complete_cb`).
+     - **Cancellation safety (`tokio::select!` / timeout `Drop`)**: `Drop` calls `slc_op_cancel(op)`. Because `Arc<OpCell>` keeps `slc_op_storage_t` alive until *both* `Drop` (after `slc_op_cancel` returns) and `complete_cb` drop their clones, Sluice's 3-clause storage lifetime contract holds unconditionally.
+  2. **Pattern B — Zero-Per-Op-Alloc CQ Driver for Tokio (`TokenResourceLane` + `CompletionQueue`)**:
+     - Fixed slab of `OpSlot`s (`slc_op_storage_t` + `AtomicWaker` + result).
+     - `wake_fn` writes 1 byte to a non-blocking `eventfd`/`pipe` wrapped in `tokio::io::unix::AsyncFd` (or wakes a single Tokio driver task via `AtomicWaker`). **Zero hidden OS threads**; the driver drains `slc_cq_drain()` in batches of 64 and wakes slab `AtomicWaker`s. Ideal for high-QPS proxies combining `TokenResourceLane` and `MANUAL_PULL` `OrderedCommitter`.
+
+### 2.2 Python 3.13t / 3.14t Free-Threaded (`PEP 703` / `PEP 779` + `nanobind`)
+
+- **Strategic Fit**: Free-threaded Python (`PEP 779`, `Py_GIL_DISABLED=1`) unlocks true multi-core Python threads for AI/ML preprocessing, OCR/ONNX pipelines, and agentic batching — exposing Python workloads directly to the exact RSS-explosion and short-vs-long tail-latency problem Sluice solves (`README.md` §3).
+- **Binding Stack (`nanobind` + `scikit-build-core`)**:
+  - `nanobind_add_module(sluice_ext FREE_THREADED ...)` defines `NB_FREE_THREADED` and emits `{Py_mod_gil, Py_MOD_GIL_NOT_USED}` in `PyModuleDef_Slot` so CPython does not silently re-enable the GIL on import.
+  - Ship dual wheels: free-threaded (`cp313t`, `cp314t`) plus standard GIL wheels (`cp311`..`cp314`) using `nb::call_guard<nb::gil_scoped_release>()` around blocking calls.
+- **Execution Model Rule**: **Never execute Python bytecode inside Sluice C++ worker threads or `ResourceLane` `leaf_fn`.** Attaching foreign OS threads via `PyGILState_Ensure()` is fragile under subinterpreters and `fork()`. Instead, use Sluice as a deterministic control plane for Python's own executors:
+  - Free-threaded / sync threads: `with gate.lease(est_bytes, cls=LaneClass.FAST) as lease:` (supports `.shrink(n)` / `.try_resize(...)`) and `with token_lane.permit(cls=...) as permit:` (`SLUICE_1.4` Token Mode, zero `leaf_fn`).
+  - `asyncio` bridge: `CompletionQueue` `wake_fn` writes to a non-blocking `os.pipe()`/`eventfd` registered via `loop.add_reader(rfd, _drain_cq)`, batch-resolving `asyncio.Future`s on the event-loop thread with zero hidden threads.
+
+### 2.3 Zig & Go Considerations
+
+- **Zig (Tier-1 Zero-Friction Consumer)**: `@cImport(@cInclude("sluice/sluice_c.h"))` ingests Sluice's strict `-std=c99` header directly with no code generator or trampoline overhead. A thin `build.zig.zon` + `sluice.zig` wrapper embeds `slc_op_storage_t` / `slc_task_node_t` in caller structs and maps `slc_err_t` to typed Zig error unions.
+- **Go (`cgo` vs `purego` — Avoid Callbacks)**:
+  - Both `cgo` and `purego` pay ~30–50 ns per Go→C transition, and C→Go `//export` callbacks incur heavy runtime thread-attachment and scheduler contention.
+  - Relocatable goroutine stacks make stack-allocated `slc_op_storage_t` unsafe for async calls.
+  - **Recommended Design**: Zero C→Go callbacks. Allocate `slc_op_storage_t` in a `C.malloc` pool (or `runtime.Pinner`-pinned slice for scoped sync calls), pair `TokenResourceLane` + `CompletionQueue` with a 5-line C `wake_fn` signaling a non-blocking `eventfd`/`pipe` integrated via `os.NewFile` into Go's `netpoll`, and batch-drain via `slc_cq_drain()` on a single goroutine.
+
+---
+
+## Track 3: Hybrid I/O + Deterministic Compute (`io_uring` / `kqueue` / IOCP)
+
+### 3.1 Core Architectural Invariant
+
+Sluice remains **zero-socket, zero-hidden-thread deterministic compute + admission control**. `CompletionQueueCore::enqueue_link()` (`src/core/completion_queue.h`) already implements formally verified Dekker-fenced wakeup coalescing (`wp_` + `ww_`, verified in `formal/check_completion_queue.py`), firing `wake_fn` **at most once per empty→non-empty transition**.
+
+### 3.2 Cross-Platform `CompletionQueue::wake_fn` → Native Reactor Matrix
+
+| Platform | Reactor Primitive | Exact `wake_fn(wake_ctx)` Action | Kernel Minimum / Properties |
+| :--- | :--- | :--- | :--- |
+| **Linux (Modern)** | `io_uring` (`SINGLE_ISSUER \| DEFER_TASKRUN`) | Populate stack `io_uring_sqe` (`io_uring_prep_msg_ring(sqe, target_ring_fd, 0, kSluiceTag, 0)`) and call `io_uring_register_sync_msg(sqe)` (`IORING_REGISTER_SEND_MSG_RING` on fd `-1`) | **Linux ≥ 6.12**. Injects a CQE directly into the I/O ring with no source ring fd and no `eventfd` read overhead. |
+| **Linux (Universal)** | `io_uring` or `epoll` | Write `uint64_t one = 1` to `EFD_NONBLOCK` `eventfd` armed with multishot `IORING_OP_POLL_ADD` (`IORING_POLL_ADD_MULTI`, Linux ≥ 5.13) | **Linux ≥ 5.1**. Lock-free, async-signal-safe, zero heap allocation; works across older container kernels (e.g., Debian Bullseye 5.10). |
+| **macOS / BSD** | `kqueue` | `EV_SET(&ev, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL); kevent(kq, &ev, 1, NULL, 0, NULL);` (registered with `EV_ADD \| EV_CLEAR`) | Thread-safe, non-blocking, double-coalesced (Sluice `wp_` + `EV_CLEAR`). |
+| **Windows** | IOCP | `PostQueuedCompletionStatus(hIocp, 0, kSluiceCqKey, NULL);` | Thread-safe, non-blocking; wakes `GetQueuedCompletionStatusEx` directly. |
+
+**Safety & Teardown Invariants**:
+1. Inside `wake_fn`, `SLC_THREAD_CTX_IN_WAKE_FN` is active: perform only the single non-blocking OS notification call — zero `slc_*` re-entry, zero locks, zero heap allocations.
+2. **Lifetime C (`include/sluice/sluice_c.h`)**: Keep `target_ring_fd` / `efd` / `kq` / `hIocp` alive until `slc_cq_close(cq)` + `slc_cq_destroy(cq) == SLC_OK` (proving `ww_ == 0`, so no in-flight `wake_fn` can touch `wake_ctx`).
+
+### 3.3 `ByteGate` + `io_uring` Provided Buffer Rings & `MANUAL_PULL` Zero-Copy Egress
+
+1. **Ingress Backpressure (`IORING_REGISTER_PBUF_RING` + `ByteGate`)**:
+   - Register a fixed buffer slab (`N × B` bytes) via `io_uring_register_buf_ring` (Linux ≥ 5.19) for multishot `IORING_OP_RECV` (`IOSQE_BUFFER_SELECT`), sizing `ByteGate.total_bytes` to the memory cap.
+   - Probe `slc_gate_try_acquire()` (`SLUICE_1.4`, zero-wait) or enqueue `slc_gate_acquire_async_ex()` targeting the reactor's `CompletionQueue` before replenishing buffers.
+   - On `SLC_ERR_BUSY` / `SLC_ERR_OVERLOADED`, withhold `io_uring_buf_ring_advance()` / pause multishot recv to engage kernel TCP receive-window backpressure without OOM.
+   - Shrink leases in-place post-parse/compression via `slc_gate_shrink_lease()` (`SLUICE_1.2`) or `slc_gate_try_resize_lease()` (`SLUICE_1.5`).
+2. **Zero-Copy Ordered Egress (`SLUICE_1.5` `MANUAL_PULL` `OrderedCommitter` + `IORING_OP_SEND_ZC`)**:
+   - Bind `ready_cq_or_null` to the reactor's CQ in `SLC_COMMITTER_DRAIN_MANUAL_PULL` mode.
+   - On `SLC_CQ_EVENT_COMMITTER_READY`, drain via `slc_committer_drain_ready()`:
+     - When SQ/socket budget permits: `sink_fn` submits `io_uring_prep_send_zc` (or registered-buffer `send_fixed`) and returns **`SLC_COMMIT_OWNERSHIP_TAKEN (2)`** (1-to-1 handoff, zero copy). Upon `IORING_CQE_F_NOTIF`, destroy the artifact and call `slc_gate_release()`.
+     - When saturated: `sink_fn` returns **`SLC_ERR_BUSY`**, leaving the head artifact intact until send completions re-drive `slc_committer_drain_ready()`.
+3. **Packaging**: Optional Layer 4 header-only adapter `include/sluice/io_uring.hpp` (`Sluice::io_uring`, CMake `COMPONENTS IoUring`) alongside `Sluice::asio` — **0 ABI changes**, **0 core dependencies**.
+
+---
+
+## Track 4: Production Observability (`SLUICE_1.6` `TraceRing` → Perfetto / OTLP / USDT)
+
+### 4.1 Out-of-Band Collector Pattern
+
+`SLUICE_1.6` `TraceRing` (`src/core/trace_ring.h`) keeps hot paths overhead-free: default-off is 1 relaxed atomic load + cold branch (`trace_ring_capacity == 0` allocates 0 B); active mode is a lock-free Vyukov sequence-slot MPSC ring (`TraceSlot` = 128 B cache-line isolated; `slc_trace_event_t` = 64 B zero-padding; drop-newest `dropped_events_`).
+
+**Rule**: Never run protobuf encoding, string formatting, or network I/O on Sluice worker threads. Run an opt-in host collector draining `slc_engine_drain_trace(eng, buf, 4096, &n, &dropped, &flags)` every 10–50 ms (e.g., 100k ev/s × 50 ms = 5,000 events, fitting comfortably in a 16,384-slot ≈ 2 MiB ring) alongside lock-free `slc_*_get_stats()` and `slc_*_get_latency()`.
+
+### 4.2 Target A — Zero-Dependency Perfetto `.pftrace` Wire Emitter
+
+Chrome Trace JSON (`examples/trace_chrome_json_export.cc`) expands ~10–20× on disk and degrades in Perfetto UI beyond ~1M events. A ~250-LOC zero-dependency Protobuf wire writer (no `libprotobuf`, no Perfetto SDK) emitting raw `Trace` → `TracePacket` delivers native speed:
+
+- **Track Topology (`TracePacket.track_descriptor`, field 60)**: Deterministic `TrackDescriptor` (`uuid` field 1, `name` field 2) per `(primitive, obj_id)` plus Counter Tracks (`TrackDescriptor.counter`) for periodic `slc_gate_get_stats()->used_bytes` / `slc_lane_get_stats()->active_permits`.
+- **Event Slices (`TracePacket.track_event`, field 11; `timestamp`, field 8 = `ev.ts_ns`)**:
+  - `SLC_TRACE_EV_WAITING` / `STARTED` → `TYPE_SLICE_BEGIN (1)`
+  - `SLC_TRACE_EV_WOKEN` / `FINISHED` / `CANCELLED` → `TYPE_SLICE_END (2)`
+  - `SLC_TRACE_EV_CANCEL_TRIGGER` / `FAST_GRANT` → `TYPE_INSTANT (3)`
+  - Intern fixed enum labels (`SLC_WAIT_REASON_*`, `SLC_WAKE_REASON_*`, `SLC_CANCEL_SRC_*`) via `InternedData` + `trusted_packet_sequence_id` (~15× smaller than JSON).
+- **1-to-N `cause_id` Causality Arrows (`flow_ids` field 47 / `terminating_flow_ids` field 48, `fixed64`)**:
+  - Emit `flow_ids = [ev.cause_id]` on `CANCEL_TRIGGER` / wake-source events, and `terminating_flow_ids = [ev.cause_id]` on every affected victim's `CANCELLED` / `WOKEN` slice so Perfetto UI renders causal arrows directly.
+
+### 4.3 Target B — OpenTelemetry (OTLP Metrics + Traces)
+
+- **Always-On Metrics (Zero `TraceRing` cost)**:
+  - Map `SLUICE_1.3` 24-bucket logarithmic `slc_latency_hist_t` (`slc_gate_get_latency`, `slc_lane_get_latency`) 1:1 to OTLP `HistogramDataPoint` (`explicit_bounds` field 7 [23 bounds in µs], `bucket_counts` field 6 [24 `fixed64` counts satisfying `N + 1` cardinality], `sum` field 5 = `sum_us`, `max` field 10 = `max_us`).
+  - Export lock-free gauges/counters from `slc_*_get_stats()` (`used_bytes`, `queued_bytes`, `active_permits`, `reorder_window_occupancy`, `total_cancellations`, `dropped_events`).
+- **Sampled / Diagnostic Traces (From `TraceRing`)**:
+  - Reconstruct per-`ticket_id` 5-stage spans (`GateWait`, `LaneWait`, `QueueWait`, `Exec`, `CommitReorder`), correlating `ev.trace_id` to W3C 128-bit `trace_id`.
+  - Map 1-to-N `cause_id` directly to OTLP **`Span.links` (field 13, `repeated Link`)** carrying `sluice.cancel_source` / `sluice.wake_reason` attributes.
+
+### 4.4 Target C — Linux USDT Probes (`<sys/sdt.h>`) + eBPF
+
+- **Opt-In Flag**: `-DSLUICE_ENABLE_USDT=ON` (default OFF, Linux-only, header-only `<sys/sdt.h>`, zero new `DT_NEEDED`, zero dynamic symbol exports — `.note.stapsdt` passes `audit_symbols.sh` cleanly).
+- **Semaphore-Guarded Overhead**: `STAP_PROBE_ENABLED` keeps disabled probes to a single `nop` (0 cycles, 0 argument marshaling).
+- **Placement Discipline**: Attached `uprobe` (`int3` trap) costs ~1–2 µs per hit (**50–100× slower** than `TraceRing::emit()` at ~15–25 ns). Place USDT probes exclusively on low-frequency control-plane/anomaly events, never on per-task hot paths:
+  - `sluice:gate_overloaded`, `sluice:gate_budget_changed`, `sluice:lane_limit_changed`, `sluice:cancel_trigger`, `sluice:deadline_exceeded`, `sluice:committer_sink_error`, `sluice:trace_ring_drop`.
+  - Enables live `bpftrace -e 'usdt:/usr/lib/libsluice.so.1:sluice:cancel_trigger { ... }'` triage with zero rebuilds.
+
+---
+
+## Track 5: `v1.0` Ecosystem Distribution & Long-Term ABI Governance
+
+### 5.1 CMake `find_package` & `pkg-config` Polish
+
+1. **`BUILD_SHARED_LIBS` Interop**: Default `SLUICE_BUILD_SHARED` from `BUILD_SHARED_LIBS` when defined (retaining explicit `-DSLUICE_BUILD_SHARED=...` override).
+2. **Relocatable `cmake/sluice.pc.in`**: Emit `libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@` and `includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@`, and verify `Libs.private` includes `-lpthread` and C++ stdlib (`-lstdc++`/`-lc++`) for static builds (`pkg-config --static --libs sluice` — required by `vcpkg_fixup_pkgconfig()` and Rust `sluice-sys`).
+3. **`SluiceConfigVersion.cmake`**: Switch to `COMPATIBILITY SameMajorVersion` at `v1.0.0`.
+4. **Component Parity**: Expose `Sluice_execution_FOUND` (`Sluice::execution`) alongside `c`, `cxx`, `cxx_coro`, and `Asio`.
+
+### 5.2 vcpkg Port & Conan 2 Recipe Blueprint
+
+- **vcpkg (`ports/sluice/`)**:
+  - `vcpkg.json`: `"name": "sluice"`, `"version-semver": "1.0.0"`, `"license": "MIT"`, host deps (`vcpkg-cmake`, `vcpkg-cmake-config`), optional `"features": { "asio": { "dependencies": ["asio"] } }`.
+  - `portfile.cmake`: `vcpkg_from_github` → `vcpkg_cmake_configure` (disable tests/examples/benchmarks, map `FEATURE_ASIO` to `-DSLUICE_ENABLE_ASIO`) → `vcpkg_cmake_install` → `vcpkg_cmake_config_fixup(CONFIG_PATH lib/cmake/Sluice)` → `vcpkg_fixup_pkgconfig()` → `vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")`.
+- **Conan 2 (`conanfile.py` for ConanCenterIndex)**:
+  - `CMakeToolchain` + `CMakeDeps`; options `shared`, `fPIC`, `with_asio`.
+  - `package_info()` sets `cmake_file_name = "Sluice"`, `pkg_config_name = "sluice"`, and mirrors the target DAG via `cpp_info.components`: `c` (libs `["sluice"]`, static defines `SLC_STATIC=1`/`SLUICE_STATIC=1`), `cxx` → `c`, `cxx_coro` → `cxx`, `execution` → `cxx`, `sluice` → `c`, optional `asio` → `c`, `asio::asio`.
+
+### 5.3 `SOVERSION` Transition Policy (`0 → 1`, Preserving `SLUICE_1.x`)
+
+Current state (`CMakeLists.txt`): `SOVERSION 0` (`libsluice.so.0` / `@rpath/libsluice.0.dylib`), `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.6.0`, ELF version chain `SLUICE_1.0`..`1.6`.
+
+- **Proposed GA Policy**: Perform a **one-time `SOVERSION 0 → 1` cut at `v1.0.0`** while **preserving the `SLUICE_1.0..1.x` symbol version chain intact**:
+  - **Linux (ELF)**: `libsluice.so.1` (`SOVERSION 1`), continuing `cmake/sluice.lds` chain `SLUICE_1.0 -> SLUICE_1.1 -> ... -> SLUICE_1.7+` (never collapse/rename to `SLUICE_2.0`). All `1.x` releases stay permanently on `SOVERSION 1` with strictly additive version nodes.
+  - **macOS (Mach-O)**: `@rpath/libsluice.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.x.0`.
+  - **Windows (PE/DLL)**: `sluice.dll` with exact `cmake/sluice.def` export whitelist.
+  - **Automated ABI Diffing**: Freeze `tests/abi/sluice_1_0.abi` via `abidw` at `v1.0.0` and run `abidiff` in Linux CI alongside `audit_symbols.sh` and `test_abi_1_0_compat.sh`.
+
+### 5.4 Continuous Fuzzing (Existing `tests/fuzz/` → ClusterFuzzLite → OSS-Fuzz)
+
+Building on the 4 dual-mode harnesses already in `tests/fuzz/` (`ordered_committer`, `gate_lane`, `trace_ring`, `cgroup_topology`):
+
+1. Add `fuzz_abi_negotiation` (random `struct_size`, `abi_version`, and unaligned buffers across all `slc_*_init` / `slc_*_get_stats` / `slc_*_create_ex` APIs).
+2. Add opt-in `-DSLUICE_BUILD_FUZZERS=ON` wiring libFuzzer builds of all harnesses under ASan/UBSan.
+3. Add `fuzz_trace_drain_export` covering `TraceRing` drain + future Perfetto/JSON exporter parsers.
+4. Enable **ClusterFuzzLite** in GitHub Actions ahead of `v1.0.0`; submit to **Google OSS-Fuzz** post-`v1.0.0` GA for continuous fuzzing and OpenSSF Scorecard coverage.
+
+---
+
+## Priority Matrix (Impact vs Effort vs Risk to Core Cleanliness)
+
+| Initiative | Track | Impact | Effort | Core Cleanliness Risk | ABI Impact | Target |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1. `SOVERSION 0→1` + `BUILD_SHARED_LIBS` + `abidiff` CI + vcpkg/Conan 2** | T5 | **Very High** | Low–Med | **Zero** (build/CI only) | `SOVERSION 1`, preserve `SLUICE_1.x` | **`v1.0.0`** |
+| **2. ClusterFuzzLite (`tests/fuzz/` + `fuzz_abi_negotiation` under ASan/UBSan)** | T5 | **High** | Low–Med | **Zero** (opt-in target) | 0-ABI | **`v1.0.0`** |
+| **3. Zero-Dep Perfetto `.pftrace` Wire Emitter (`cause_id` → `flow_ids`)** | T4 | **High** | Low | **Zero** (tool/header) | 0-ABI (`SLUICE_1.6`) | **`v1.0.0`** |
+| **4. `execution.hpp` Phase B (`get_env`/`stop_token`/`std::execution` bridge)** | T1 | **High** | Medium | **Low** (Layer 3 header) | 0-ABI (+planned `SLUICE_1.7` timer) | **`v1.0.0` → `v1.1`** |
+| **5. Python 3.13t/3.14t Free-Threaded (`nanobind` + `asyncio` CQ bridge)** | T2 | **Very High** (AI/ML wedge) | Medium | **Zero** (external pkg) | 0-ABI (`SLUICE_1.0..1.6`) | **`v1.1.0`** |
+| **6. Rust `sluice-sys` + Safe `sluice` + Tokio CQ Bridge** | T2 | **High** | Medium | **Zero** (external crate) | 0-ABI (`SLUICE_1.0..1.6`) | **`v1.1.0`** |
+| **7. OTLP Metrics/Trace Collector (`slc_latency_hist_t` + `Span.links`)** | T4 | **Medium–High** | Low–Med | **Zero** (opt-in collector) | 0-ABI (`SLUICE_1.3/1.6`) | **`v1.1.0`** |
+| **8. `io_uring` / `kqueue` / IOCP Header-Only Reactor Adapter** | T3 | **High** (net/proxy) | Med–High | **Low** (Layer 4 header) | 0-ABI (`SLUICE_1.3..1.5`) | **`v1.1` → `v1.2`** |
+| **9. Linux USDT Opt-In Control-Plane Probes (`<sys/sdt.h>`)** | T4 | **Medium** | Low | **Low** (compile-time `#ifdef`) | 0-ABI (`.note.stapsdt`) | **`v1.2.0`** |
+| **10. Zig `build.zig` Wrapper & Go (`netpoll` CQ, zero-callback) Binding** | T2 | **Medium** | Low–Med | **Zero** (external pkg) | 0-ABI (`SLUICE_1.0..1.6`) | **`v1.2.0`** |
+| **11. OSS-Fuzz Onboarding & P3149 `async_scope` / P3552 `task` Full Interop** | T1/T5 | **Medium–High** | Medium | **Zero–Low** | 0-ABI | **`v1.2.0`** |
+
+---
+
+## Recommended `v1.0 → v1.2` Sequencing
+
+1. **`v0.9.0` (Pre-GA Final ABI Polish — planned)**:
+   - Land planned `SLUICE_1.7` Timer / `sleep_for` / `with_timeout` API + `BUILD_SHARED_LIBS` fallback + relocatable `sluice.pc.in`.
+   - Keep `SOVERSION 0` during `v0.9.x` release candidates; dry-run libFuzzer targets and `abidiff` locally.
+2. **`v1.0.0` (GA & Long-Term ABI Freeze)**:
+   - Execute the one-time **`SOVERSION 0 → 1`** cut while preserving `SLUICE_1.0..1.7` ELF version chain and `MACHO_COMPATIBILITY_VERSION 1.0.0`.
+   - Freeze `tests/abi/sluice_1_0.abi` (`abidiff` CI gate) and enable **ClusterFuzzLite** PR fuzzing.
+   - Publish official **vcpkg port** and **Conan 2 recipe** (`Sluice::{c,cxx,cxx_coro,execution,asio}`).
+   - Ship zero-dep **Perfetto `.pftrace` exporter** (`cause_id → flow_ids` + counter tracks) alongside `tools/sluice_trace_analyze.py`.
+   - Upgrade `include/sluice/execution.hpp` to Phase B (`get_env`, `stop_token` 3-clause-safe bridge, `completion_signatures`, and planned `SLUICE_1.7` timer sender).
+3. **`v1.1.0` (Ecosystem Expansion — Zero Core Bloat)**:
+   - Launch external sister repos: **Python 3.13t/3.14t `sluice-py`** (`nanobind` `Py_MOD_GIL_NOT_USED` + `asyncio` CQ bridge) and **Rust `sluice-rs` / `sluice-sys`** (Tokio CQ slab bridge + cancellation-safe `Future`).
+   - Enable C++26 `std::execution` / `stdexec` dual-mode interop in `Sluice::execution` as standard-library support matures.
+   - Ship opt-in **OpenTelemetry OTLP collector adapter** (`slc_latency_hist_t → HistogramDataPoint`, `cause_id → Span.links`).
+   - Preview header-only **`include/sluice/io_uring.hpp`** (`eventfd` + Linux 6.12 `io_uring_register_sync_msg`, `PBUF_RING` + `ByteGate`, `MANUAL_PULL` + `IORING_OP_SEND_ZC`).
+4. **`v1.2.0` (Production Deepening & Multi-OS Reactor Parity)**:
+   - Graduate cross-platform header-only reactor bridge (`io_uring` + `kqueue` `EVFILT_USER` + IOCP `PostQueuedCompletionStatus`).
+   - Add compile-time opt-in **USDT control-plane probes** (`-DSLUICE_ENABLE_USDT=ON`, semaphore-guarded).
+   - Add **Zig** (`build.zig.zon`) and **Go** (zero-callback `netpoll` CQ) reference bindings, complete **Google OSS-Fuzz** onboarding, and finish **P3149 `async_scope` / P3552 `task`** C++26 interop.

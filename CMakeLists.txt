@@ -468,6 +468,12 @@ set_target_properties(sluice_cxx_coro PROPERTIES EXPORT_NAME cxx_coro)
 target_link_libraries(sluice_cxx_coro INTERFACE sluice_cxx)
 target_compile_features(sluice_cxx_coro INTERFACE cxx_std_20)
 
+add_library(sluice_execution INTERFACE)
+add_library(Sluice::execution ALIAS sluice_execution)
+set_target_properties(sluice_execution PROPERTIES EXPORT_NAME execution)
+target_link_libraries(sluice_execution INTERFACE sluice_cxx)
+target_compile_features(sluice_execution INTERFACE cxx_std_20)
+
 if(SLUICE_ENABLE_ASIO OR SLUICE_BUILD_ASIO_TESTS)
     set(_sluice_asio_ok FALSE)
     set(_sluice_asio_err_msg "")
@@ -886,7 +892,7 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-install(TARGETS sluice sluice_c sluice_cxx sluice_cxx_coro
+install(TARGETS sluice sluice_c sluice_cxx sluice_cxx_coro sluice_execution
     EXPORT SluiceTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -1660,6 +1666,36 @@ if(SLUICE_BUILD_TESTS)
     sluice_apply_coro_ubsan_workaround(test_v082_coro_modern_exc)
     add_test(NAME test_v082_coro_modern_exc COMMAND test_v082_coro_modern_exc)
     set_tests_properties(test_v082_coro_modern_exc PROPERTIES TIMEOUT 90)
+
+    # v0.8.2 Track 3B: Zero-alloc P2300 Sender/Receiver adapter (Sluice::execution)
+    add_executable(test_v082_execution tests/test_v082_execution.cc)
+    target_link_libraries(test_v082_execution PRIVATE Sluice::execution Threads::Threads)
+    set_target_properties(test_v082_execution PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v082_execution PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v082_execution PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_v082_execution COMMAND test_v082_execution)
+    set_tests_properties(test_v082_execution PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v082_execution_exc tests/test_v082_execution.cc)
+    target_link_libraries(test_v082_execution_exc PRIVATE Sluice::execution Threads::Threads)
+    set_target_properties(test_v082_execution_exc PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v082_execution_exc PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME test_v082_execution_exc COMMAND test_v082_execution_exc)
+    set_tests_properties(test_v082_execution_exc PROPERTIES TIMEOUT 90)
 
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT

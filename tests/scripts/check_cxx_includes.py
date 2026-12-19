@@ -178,6 +178,23 @@ CORE_EXPECTED_HEADERS = {
             "utility",
         },
     },
+    "include/sluice/execution.hpp": {
+        "rank": 9,
+        "internal": {
+            "sluice/cxx.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "cstddef",
+            "cstdint",
+            "memory",
+            "new",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
 }
 
 OPT_IN_EXCEPTION_HEADERS = {

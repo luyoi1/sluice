@@ -13,6 +13,8 @@ set(Sluice_cxx_FOUND TRUE)
 set(Sluice_CXX_FOUND TRUE)
 set(Sluice_cxx_coro_FOUND TRUE)
 set(Sluice_CXX_CORO_FOUND TRUE)
+set(Sluice_execution_FOUND TRUE)
+set(Sluice_EXECUTION_FOUND TRUE)
 
 # P2-R3-M03: Wrap ALL Asio component resolution & helper logic inside functions so
 # SluiceConfig NEVER pollutes or unsets caller variables (including _sluice_want_asio,

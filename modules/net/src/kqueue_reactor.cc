@@ -1,5 +1,5 @@
 #include "net_internal.h"
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 
 #include <cerrno>
 #include <cstdint>
@@ -21,7 +21,7 @@ inline void trigger_evfilt_user_raw(int kq_fd) noexcept {
     }
     struct kevent ev{};
     EV_SET(&ev, kWakeIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0,
-           reinterpret_cast<void*>(static_cast<uintptr_t>(KqueueReactor::kWakeUdata)));
+           reinterpret_cast<void*>(static_cast<uintptr_t>(Reactor::kWakeUdata)));
     while (::kevent(kq_fd, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
     }
 }
@@ -44,7 +44,7 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
 
 } // namespace
 
-KqueueReactor::~KqueueReactor() noexcept {
+Reactor::~Reactor() noexcept {
     if (kq_fd_ >= 0 && !closed_.load(std::memory_order_acquire)) {
         if (is_fork_poisoned()) {
             mark_fork_closed();
@@ -56,7 +56,7 @@ KqueueReactor::~KqueueReactor() noexcept {
     }
 }
 
-cxx::Status KqueueReactor::init(const NetLoopConfig& cfg) noexcept {
+cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     if (valid()) {
         return cxx::Error::busy;
     }
@@ -154,7 +154,7 @@ cxx::Status KqueueReactor::init(const NetLoopConfig& cfg) noexcept {
     return cxx::Status::ok();
 }
 
-NetLoopStats KqueueReactor::stats() const noexcept {
+NetLoopStats Reactor::stats() const noexcept {
     NetLoopStats out{};
     out.slot_capacity = slot_cap_;
     out.active_fds = active_fds_.load(std::memory_order_relaxed);
@@ -175,7 +175,7 @@ NetLoopStats KqueueReactor::stats() const noexcept {
     return out;
 }
 
-cxx::Status KqueueReactor::shutdown() noexcept {
+cxx::Status Reactor::shutdown() noexcept {
     if (!valid()) {
         return cxx::Status::ok();
     }
@@ -195,17 +195,17 @@ cxx::Status KqueueReactor::shutdown() noexcept {
     return cxx::Status::ok();
 }
 
-bool KqueueReactor::is_fork_poisoned() const noexcept {
+bool Reactor::is_fork_poisoned() const noexcept {
     return ForkGuardApi::is_poisoned(init_fork_gen_, init_pid_);
 }
 
-void KqueueReactor::wake_trampoline(void* ctx) noexcept {
+void Reactor::wake_trampoline(void* ctx) noexcept {
     if (ctx != nullptr) {
-        static_cast<KqueueReactor*>(ctx)->notify_wake();
+        static_cast<Reactor*>(ctx)->notify_wake();
     }
 }
 
-void KqueueReactor::notify_wake() noexcept {
+void Reactor::notify_wake() noexcept {
     if (is_fork_poisoned_fast()) {
         return;
     }
@@ -221,7 +221,7 @@ void KqueueReactor::notify_wake() noexcept {
     trigger_evfilt_user_raw(kq_fd_);
 }
 
-void KqueueReactor::enqueue_cancel(IoOpNode* op) noexcept {
+void Reactor::enqueue_cancel(IoOpNode* op) noexcept {
     IoOpNode* head = cancel_head_.load(std::memory_order_relaxed);
     for (;;) {
         op->next_cancel = head;
@@ -234,7 +234,7 @@ void KqueueReactor::enqueue_cancel(IoOpNode* op) noexcept {
     notify_wake();
 }
 
-void KqueueReactor::post_resume(NetResumeNode* node) noexcept {
+void Reactor::post_resume(NetResumeNode* node) noexcept {
     NetResumeNode* head = resume_head_.load(std::memory_order_relaxed);
     for (;;) {
         node->next = head;
@@ -247,7 +247,7 @@ void KqueueReactor::post_resume(NetResumeNode* node) noexcept {
     notify_wake();
 }
 
-cxx::Expected<uint32_t, cxx::Error> KqueueReactor::register_fd(
+cxx::Expected<uint32_t, cxx::Error> Reactor::register_fd(
     int32_t fd, bool is_listener, uint32_t& out_gen) noexcept {
     if (!valid()) {
         return cxx::Error::invalid_arg;
@@ -274,7 +274,7 @@ cxx::Expected<uint32_t, cxx::Error> KqueueReactor::register_fd(
     return idx;
 }
 
-cxx::Status KqueueReactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
+cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
     if (is_fork_poisoned()) {
         return cxx::Error::fork_poisoned;
     }
@@ -317,7 +317,7 @@ cxx::Status KqueueReactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
     return cst;
 }
 
-FdSlot* KqueueReactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
+FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
     if (slots_ == nullptr || slot_idx >= slot_cap_) {
         return nullptr;
     }
@@ -328,7 +328,7 @@ FdSlot* KqueueReactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
     return &s;
 }
 
-const FdSlot* KqueueReactor::get_slot(uint32_t slot_idx, uint32_t gen) const noexcept {
+const FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) const noexcept {
     if (slots_ == nullptr || slot_idx >= slot_cap_) {
         return nullptr;
     }
@@ -339,7 +339,7 @@ const FdSlot* KqueueReactor::get_slot(uint32_t slot_idx, uint32_t gen) const noe
     return &s;
 }
 
-cxx::Status KqueueReactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
+cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
     if (is_fork_poisoned()) {
         return cxx::Error::fork_poisoned;
     }
@@ -358,7 +358,7 @@ cxx::Status KqueueReactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcep
     return cxx::Status::ok();
 }
 
-cxx::Status KqueueReactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
+cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
     if (is_fork_poisoned()) {
         return cxx::Error::fork_poisoned;
     }
@@ -380,7 +380,7 @@ cxx::Status KqueueReactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept
     return cxx::Status::ok();
 }
 
-void KqueueReactor::on_op_cancel_trampoline(void* ctx) noexcept {
+void Reactor::on_op_cancel_trampoline(void* ctx) noexcept {
     auto* op = static_cast<IoOpNode*>(ctx);
     uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
     if (!op->state.compare_exchange_strong(
@@ -388,13 +388,13 @@ void KqueueReactor::on_op_cancel_trampoline(void* ctx) noexcept {
             std::memory_order_acq_rel, std::memory_order_acquire)) {
         return;
     }
-    KqueueReactor* const r = op->reactor;
+    Reactor* const r = op->reactor;
     op->result_err = op->cancel_token.reason();
     op->has_error = true;
     r->enqueue_cancel(op);
 }
 
-bool KqueueReactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
+bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr || op == nullptr) {
         if (op != nullptr) {
@@ -426,7 +426,7 @@ bool KqueueReactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexce
 
     if (op->cancel_token.valid()) {
         if (!op->cancel_reg.try_register(
-                op->cancel_token, &KqueueReactor::on_op_cancel_trampoline, op)) {
+                op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
             // Token already cancelled before registration: retire synchronously without suspending.
             *slot_op = nullptr;
             reactor_sub(active_ops_, uint32_t{1u});
@@ -455,7 +455,7 @@ bool KqueueReactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexce
     return true;
 }
 
-void KqueueReactor::enqueue_local_ready(IoOpNode* op) noexcept {
+void Reactor::enqueue_local_ready(IoOpNode* op) noexcept {
     op->next_local = nullptr;
     if (local_ready_tail_ != nullptr) {
         local_ready_tail_->next_local = op;
@@ -465,7 +465,7 @@ void KqueueReactor::enqueue_local_ready(IoOpNode* op) noexcept {
     local_ready_tail_ = op;
 }
 
-std::size_t KqueueReactor::drain_local_ready_queue() noexcept {
+std::size_t Reactor::drain_local_ready_queue() noexcept {
     std::size_t count = 0u;
     while (local_ready_head_ != nullptr) {
         IoOpNode* const op = local_ready_head_;
@@ -480,7 +480,7 @@ std::size_t KqueueReactor::drain_local_ready_queue() noexcept {
     return count;
 }
 
-std::size_t KqueueReactor::drain_cancel_queue() noexcept {
+std::size_t Reactor::drain_cancel_queue() noexcept {
     IoOpNode* list = cancel_head_.exchange(nullptr, std::memory_order_seq_cst);
     if (list == nullptr) {
         return 0u;
@@ -528,7 +528,7 @@ std::size_t KqueueReactor::drain_cancel_queue() noexcept {
     return count;
 }
 
-std::size_t KqueueReactor::drain_resume_queue() noexcept {
+std::size_t Reactor::drain_resume_queue() noexcept {
     NetResumeNode* list = resume_head_.exchange(nullptr, std::memory_order_seq_cst);
     if (list == nullptr) {
         return 0u;
@@ -556,7 +556,7 @@ std::size_t KqueueReactor::drain_resume_queue() noexcept {
     return count;
 }
 
-void KqueueReactor::push_change(int32_t fd, uint8_t filter, uint8_t action, uint64_t udata) noexcept {
+void Reactor::push_change(int32_t fd, uint8_t filter, uint8_t action, uint64_t udata) noexcept {
     // Coalesce only against the most recent pending change for (fd, filter, udata)
     // so [AddEnableDispatch, Disable, EnableDispatch] never drops the final EnableDispatch.
     for (std::size_t i = changelist_len_; i > 0u; --i) {
@@ -583,7 +583,7 @@ void KqueueReactor::push_change(int32_t fd, uint8_t filter, uint8_t action, uint
     dst.udata = udata;
 }
 
-void KqueueReactor::strip_slot_changes(uint64_t target_udata) noexcept {
+void Reactor::strip_slot_changes(uint64_t target_udata) noexcept {
     std::size_t write = 0u;
     for (std::size_t read = 0u; read < changelist_len_; ++read) {
         if (changelist_[read].udata != target_udata) {
@@ -596,7 +596,7 @@ void KqueueReactor::strip_slot_changes(uint64_t target_udata) noexcept {
     changelist_len_ = write;
 }
 
-void KqueueReactor::flush_changelist() noexcept {
+void Reactor::flush_changelist() noexcept {
     if (changelist_len_ == 0u || kq_fd_ < 0 || is_fork_poisoned()) {
         changelist_len_ = 0u;
         return;
@@ -636,7 +636,7 @@ void KqueueReactor::flush_changelist() noexcept {
     // Per-entry errors (e.g. ENOENT/EBADF) are isolated in err_ev[i] and intentionally ignored.
 }
 
-cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t timeout_ms) noexcept {
+cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeout_ms) noexcept {
     if (!valid()) {
         return cxx::Error::invalid_arg;
     }
@@ -705,7 +705,7 @@ cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t 
         }
         const uint32_t gen = decode_udata_gen(udata);
         const uint32_t slot_idx = decode_udata_slot(udata);
-        dispatch_ready_event(slot_idx, gen, ev.filter, ev.flags);
+        dispatch_ready_event(slot_idx, gen, static_cast<int32_t>(ev.filter), static_cast<uint32_t>(ev.flags));
         ++dispatched;
     }
     if (dispatched > 0u) {
@@ -714,8 +714,8 @@ cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t 
     return dispatched;
 }
 
-void KqueueReactor::dispatch_ready_event(
-    uint32_t slot_idx, uint32_t gen, int16_t filter, uint16_t /*flags*/) noexcept {
+void Reactor::dispatch_ready_event(
+    uint32_t slot_idx, uint32_t gen, int32_t filter, uint32_t /*flags*/) noexcept {
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr) {
         reactor_add(stale_event_drops_, uint64_t{1u});
@@ -730,7 +730,7 @@ void KqueueReactor::dispatch_ready_event(
     }
 }
 
-void KqueueReactor::complete_op_won_by_reactor(
+void Reactor::complete_op_won_by_reactor(
     FdSlot& slot, IoOpNode* op, bool is_read,
     bool has_err, cxx::Error err, int32_t os_err,
     std::size_t bytes, int32_t accepted_fd,
@@ -752,7 +752,7 @@ void KqueueReactor::complete_op_won_by_reactor(
     enqueue_local_ready(op);
 }
 
-void KqueueReactor::handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
+void Reactor::handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
     IoOpNode* const op = slot.read_op;
     if (op == nullptr) {
         return;
@@ -900,7 +900,7 @@ void KqueueReactor::handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t 
     }
 }
 
-void KqueueReactor::handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
+void Reactor::handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
     IoOpNode* const op = slot.write_op;
     if (op == nullptr) {
         return;
@@ -1006,7 +1006,7 @@ void KqueueReactor::handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t
     }
 }
 
-void KqueueReactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
+void Reactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
     uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
     if (op->state.compare_exchange_strong(
             expected, static_cast<uint8_t>(IoOpState::completed),
@@ -1022,7 +1022,7 @@ void KqueueReactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
     // If CAS failed, cancel_head_ owns op and drain_cancel_queue() will retire it.
 }
 
-void KqueueReactor::recycle_deferred_slots() noexcept {
+void Reactor::recycle_deferred_slots() noexcept {
     while (deferred_free_head_ != kInvalidSlot) {
         const uint32_t idx = deferred_free_head_;
         deferred_free_head_ = slots_[idx].next_free;
@@ -1031,7 +1031,7 @@ void KqueueReactor::recycle_deferred_slots() noexcept {
     }
 }
 
-void KqueueReactor::spin_drain_external_refs() noexcept {
+void Reactor::spin_drain_external_refs() noexcept {
     while (inflight_external_refs_.load(std::memory_order_acquire) != 0u) {
         (void)drain_resume_queue();
         cxx::coro::detail::cpu_relax();
@@ -1039,7 +1039,7 @@ void KqueueReactor::spin_drain_external_refs() noexcept {
     (void)drain_resume_queue();
 }
 
-void KqueueReactor::finalize_close_kq() noexcept {
+void Reactor::finalize_close_kq() noexcept {
     closed_.store(true, std::memory_order_release);
     if (kq_fd_ >= 0) {
         (void)::close(kq_fd_);
@@ -1049,7 +1049,7 @@ void KqueueReactor::finalize_close_kq() noexcept {
     release_slot_storage();
 }
 
-void KqueueReactor::mark_fork_closed() noexcept {
+void Reactor::mark_fork_closed() noexcept {
     closed_.store(true, std::memory_order_release);
     kq_fd_ = -1;
     changelist_len_ = 0u;
@@ -1058,7 +1058,7 @@ void KqueueReactor::mark_fork_closed() noexcept {
     release_slot_storage();
 }
 
-void KqueueReactor::release_slot_storage() noexcept {
+void Reactor::release_slot_storage() noexcept {
     if (owns_slots_ && slots_ != nullptr) {
         delete[] slots_;
     }

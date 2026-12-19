@@ -1,4 +1,4 @@
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 
 #include <atomic>
 #include <cstdint>

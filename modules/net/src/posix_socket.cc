@@ -1,8 +1,13 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #include "net_internal.h"
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
@@ -17,6 +22,12 @@
 namespace sluice {
 namespace net {
 namespace detail {
+
+#if defined(MSG_NOSIGNAL)
+inline constexpr int kSendNoSignalFlags = MSG_NOSIGNAL;
+#else
+inline constexpr int kSendNoSignalFlags = 0;
+#endif
 
 static_assert(sizeof(decltype(sockaddr_un::sun_path)) >= kMaxUnixPathLen + 1u,
               "UnixAddress::kMaxUnixPathLen exceeds platform sockaddr_un::sun_path");
@@ -59,6 +70,8 @@ bool set_socket_nosigpipe(int fd, int32_t& out_os_err) noexcept {
         out_os_err = errno;
         return false;
     }
+#else
+    (void)fd;
 #endif
     out_os_err = 0;
     return true;
@@ -177,14 +190,20 @@ SocketResult SocketApi::create_tcp(uint8_t family) noexcept {
         res.err = cxx::Error::invalid_arg;
         return res;
     }
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    const int fd = ::socket(af, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const bool need_fcntl = false;
+#else
     const int fd = ::socket(af, SOCK_STREAM, 0);
+    const bool need_fcntl = true;
+#endif
     if (fd < 0) {
         res.os_err = errno;
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
         return res;
     }
-    if (!detail::set_fd_cloexec_and_nonblock(fd, res.os_err) ||
+    if ((need_fcntl && !detail::set_fd_cloexec_and_nonblock(fd, res.os_err)) ||
         !detail::set_socket_nosigpipe(fd, res.os_err)) {
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
@@ -293,9 +312,18 @@ SocketResult SocketApi::accept_nonblock(int32_t listen_fd,
     struct sockaddr_storage ss{};
     socklen_t len = static_cast<socklen_t>(sizeof(ss));
     int cfd = -1;
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    const bool need_fcntl = false;
+    do {
+        cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len,
+                        SOCK_NONBLOCK | SOCK_CLOEXEC);
+    } while (cfd < 0 && errno == EINTR);
+#else
+    const bool need_fcntl = true;
     do {
         cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len);
     } while (cfd < 0 && errno == EINTR);
+#endif
 
     if (cfd < 0) {
         res.os_err = errno;
@@ -303,7 +331,7 @@ SocketResult SocketApi::accept_nonblock(int32_t listen_fd,
         res.has_error = true;
         return res;
     }
-    if (!detail::set_fd_cloexec_and_nonblock(cfd, res.os_err) ||
+    if ((need_fcntl && !detail::set_fd_cloexec_and_nonblock(cfd, res.os_err)) ||
         !detail::set_socket_nosigpipe(cfd, res.os_err)) {
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
@@ -391,7 +419,7 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::send_nonblock(
     }
     ssize_t n = -1;
     do {
-        n = ::send(fd, buf, len, 0);
+        n = ::send(fd, buf, len, detail::kSendNoSignalFlags);
     } while (n < 0 && errno == EINTR);
 
     if (n >= 0) {
@@ -416,7 +444,13 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::writev_nonblock(
     struct iovec native[kMaxIoVecs]{};
     int count = 0;
     std::size_t total = 0u;
-    for (std::size_t i = 0u; i < iov_count && count < static_cast<int>(kMaxIoVecs); ++i) {
+    int max_count = static_cast<int>(kMaxIoVecs);
+#if defined(IOV_MAX)
+    if (max_count > IOV_MAX) {
+        max_count = IOV_MAX;
+    }
+#endif
+    for (std::size_t i = 0u; i < iov_count && count < max_count; ++i) {
         if (iovs[i].len == 0u) {
             continue;
         }
@@ -434,9 +468,18 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::writev_nonblock(
         return std::size_t{0u};
     }
     ssize_t n = -1;
+#if defined(__linux__)
+    struct msghdr msg{};
+    msg.msg_iov = native;
+    msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(count);
+    do {
+        n = ::sendmsg(fd, &msg, detail::kSendNoSignalFlags);
+    } while (n < 0 && errno == EINTR);
+#else
     do {
         n = ::writev(fd, native, count);
     } while (n < 0 && errno == EINTR);
+#endif
 
     if (n >= 0) {
         out_os_err = 0;
@@ -515,14 +558,20 @@ bool SocketApi::has_cloexec(int32_t fd) noexcept {
 
 SocketResult SocketApi::create_uds_stream() noexcept {
     SocketResult res{};
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const bool need_fcntl = false;
+#else
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    const bool need_fcntl = true;
+#endif
     if (fd < 0) {
         res.os_err = errno;
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
         return res;
     }
-    if (!detail::set_fd_cloexec_and_nonblock(fd, res.os_err) ||
+    if ((need_fcntl && !detail::set_fd_cloexec_and_nonblock(fd, res.os_err)) ||
         !detail::set_socket_nosigpipe(fd, res.os_err)) {
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
@@ -556,13 +605,19 @@ cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
             return cxx::Error::busy;
         }
         if (opts.bind_mode == UdsBindMode::unlink_stale) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+            const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            const bool need_probe_fcntl = false;
+#else
             const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            const bool need_probe_fcntl = true;
+#endif
             if (probe_fd < 0) {
                 out_os_err = errno;
                 return detail::map_posix_errno(out_os_err);
             }
             int32_t p_err = 0;
-            if (!detail::set_fd_cloexec_and_nonblock(probe_fd, p_err)) {
+            if (need_probe_fcntl && !detail::set_fd_cloexec_and_nonblock(probe_fd, p_err)) {
                 (void)::close(probe_fd);
                 out_os_err = p_err;
                 return detail::map_posix_errno(out_os_err);
@@ -618,9 +673,18 @@ SocketResult SocketApi::accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_
     struct sockaddr_un sun{};
     socklen_t len = static_cast<socklen_t>(sizeof(sun));
     int cfd = -1;
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    const bool need_fcntl = false;
+    do {
+        cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&sun), &len,
+                        SOCK_NONBLOCK | SOCK_CLOEXEC);
+    } while (cfd < 0 && errno == EINTR);
+#else
+    const bool need_fcntl = true;
     do {
         cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr*>(&sun), &len);
     } while (cfd < 0 && errno == EINTR);
+#endif
 
     if (cfd < 0) {
         res.os_err = errno;
@@ -629,7 +693,7 @@ SocketResult SocketApi::accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_
         return res;
     }
     // Explicitly skip TCP_NODELAY on AF_UNIX sockets.
-    if (!detail::set_fd_cloexec_and_nonblock(cfd, res.os_err) ||
+    if ((need_fcntl && !detail::set_fd_cloexec_and_nonblock(cfd, res.os_err)) ||
         !detail::set_socket_nosigpipe(cfd, res.os_err)) {
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
@@ -734,13 +798,26 @@ cxx::Expected<UnixAddress, cxx::Error> SocketApi::peer_uds_address(
 
 cxx::Expected<UnixPeerCreds, cxx::Error> SocketApi::peer_uds_creds(
     int32_t fd, int32_t& out_os_err) noexcept {
+    UnixPeerCreds creds{};
+#if defined(__linux__)
+    struct ucred cred{};
+    socklen_t len = static_cast<socklen_t>(sizeof(cred));
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    creds.euid = static_cast<uint32_t>(cred.uid);
+    creds.egid = static_cast<uint32_t>(cred.gid);
+    creds.pid = static_cast<int32_t>(cred.pid);
+    out_os_err = 0;
+    return creds;
+#else
     uid_t euid = 0;
     gid_t egid = 0;
     if (::getpeereid(fd, &euid, &egid) < 0) {
         out_os_err = errno;
         return detail::map_posix_errno(out_os_err);
     }
-    UnixPeerCreds creds{};
     creds.euid = static_cast<uint32_t>(euid);
     creds.egid = static_cast<uint32_t>(egid);
     creds.pid = -1;
@@ -753,6 +830,7 @@ cxx::Expected<UnixPeerCreds, cxx::Error> SocketApi::peer_uds_creds(
 #endif
     out_os_err = 0;
     return creds;
+#endif
 }
 
 // ============================================================================
@@ -767,14 +845,20 @@ SocketResult SocketApi::create_udp(uint8_t family) noexcept {
         res.err = cxx::Error::invalid_arg;
         return res;
     }
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    const int fd = ::socket(af, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const bool need_fcntl = false;
+#else
     const int fd = ::socket(af, SOCK_DGRAM, 0);
+    const bool need_fcntl = true;
+#endif
     if (fd < 0) {
         res.os_err = errno;
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
         return res;
     }
-    if (!detail::set_fd_cloexec_and_nonblock(fd, res.os_err) ||
+    if ((need_fcntl && !detail::set_fd_cloexec_and_nonblock(fd, res.os_err)) ||
         !detail::set_socket_nosigpipe(fd, res.os_err)) {
         res.err = detail::map_posix_errno(res.os_err);
         res.has_error = true;
@@ -882,7 +966,7 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     const void* const send_ptr = (buf != nullptr) ? buf : static_cast<const void*>(&kZeroDummy);
     ssize_t n = -1;
     do {
-        n = ::sendto(fd, send_ptr, len, 0,
+        n = ::sendto(fd, send_ptr, len, detail::kSendNoSignalFlags,
                      reinterpret_cast<const struct sockaddr*>(&ss), slen);
     } while (n < 0 && errno == EINTR);
 

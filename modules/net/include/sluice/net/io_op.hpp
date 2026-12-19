@@ -13,7 +13,8 @@
 namespace sluice {
 namespace net {
 
-class KqueueReactor;
+class Reactor;
+using KqueueReactor = Reactor;
 
 template <typename T>
 struct IsNetIoAwaiterImpl : std::false_type {};

@@ -3,14 +3,18 @@
 
 include(GNUInstallDirs)
 
-if(NOT APPLE)
-    message(FATAL_ERROR "Sluice::net v0.11.0 currently implements the macOS kqueue backend")
+if(APPLE)
+    set(_sluice_net_reactor_src src/kqueue_reactor.cc)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_sluice_net_reactor_src src/epoll_reactor.cc)
+else()
+    message(FATAL_ERROR "Sluice::net currently supports macOS (kqueue) and Linux (epoll/eventfd) backends")
 endif()
 
 set(_sluice_net_sources
     src/fork_guard_net.cc
     src/posix_socket.cc
-    src/kqueue_reactor.cc
+    ${_sluice_net_reactor_src}
 )
 
 if(SLUICE_BUILD_SHARED)
@@ -59,7 +63,7 @@ if(COMMAND sluice_install_module)
         NAME net
         TARGET sluice_net
         PC_NAME net
-        DESCRIPTION "Optional macOS kqueue networking module for Sluice (TcpListener, TcpStream, ByteGate leased I/O, MANUAL_PULL ordered egress, SLUICE_1.7 timeouts)"
+        DESCRIPTION "Optional macOS kqueue / Linux epoll+eventfd networking module for Sluice (TcpListener, TcpStream, Uds, Udp, ByteGate leased I/O, MANUAL_PULL ordered egress, SLUICE_1.7 timeouts)"
     )
 endif()
 

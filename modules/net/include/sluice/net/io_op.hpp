@@ -8,11 +8,18 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace sluice {
 namespace net {
 
 class KqueueReactor;
+
+template <typename T>
+struct IsNetIoAwaiterImpl : std::false_type {};
+
+template <typename T>
+concept IsNetIoAwaiter = IsNetIoAwaiterImpl<std::remove_cvref_t<T>>::value;
 
 enum class IoOpKind : uint8_t {
     none          = 0u,
@@ -22,7 +29,12 @@ enum class IoOpKind : uint8_t {
     write         = 4u,
     wait_readable = 5u,
     wait_writable = 6u,
+    accept_uds    = 7u, // Read-side: AF_UNIX accept_uds_nonblock
+    recv_from     = 8u, // Read-side: UDP recvfrom_nonblock (via recvmsg)
+    send_to       = 9u, // Write-side: UDP sendto_nonblock
 };
+
+inline constexpr uint16_t kIoResultFlagTruncated = 1u << 0; // MSG_TRUNC on recv_from
 
 enum class IoOpState : uint8_t {
     idle      = 0u, // Constructed or reset; not linked anywhere; safe to arm or destroy
@@ -54,6 +66,8 @@ struct IoOpNode {
     IoOpNode*                     next_local = nullptr;  // Reactor-local ready queue link
     void*                         buf_ptr = nullptr;     // Read/write buffer (or Endpoint* for accept)
     std::size_t                   buf_len = 0u;
+    void*                         addr_ptr = nullptr;    // SocketAddr* (recv_from/send_to) or UnixAddress* (accept_uds)
+    uint16_t                      result_flags = 0u;   // kIoResultFlagTruncated etc.
     std::size_t                   result_bytes = 0u;
     int32_t                       accepted_fd = -1;
     cxx::Error                    result_err = cxx::Error::internal;
@@ -83,6 +97,7 @@ struct IoOpNode {
         result_os_err = 0;
         next_cancel = nullptr;
         next_local = nullptr;
+        result_flags = 0u;
         result_bytes = 0u;
         accepted_fd = -1;
         result_err = cxx::Error::internal;

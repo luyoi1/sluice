@@ -3,16 +3,23 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace sluice {
 namespace net {
 namespace detail {
+
+static_assert(sizeof(decltype(sockaddr_un::sun_path)) >= kMaxUnixPathLen + 1u,
+              "UnixAddress::kMaxUnixPathLen exceeds platform sockaddr_un::sun_path");
 
 bool set_fd_cloexec(int fd, int32_t& out_os_err) noexcept {
     const int flags = ::fcntl(fd, F_GETFD, 0);
@@ -108,6 +115,56 @@ bool sockaddr_to_endpoint(const struct sockaddr_storage& ss,
         return true;
     }
     return false;
+}
+
+bool unix_address_to_sockaddr(const UnixAddress& addr,
+                              struct sockaddr_un& out_sun,
+                              socklen_t& out_len) noexcept {
+    std::memset(&out_sun, 0, sizeof(out_sun));
+    if (!addr.valid()) {
+        out_len = 0;
+        return false;
+    }
+    if (std::memchr(addr.path, '\0', addr.len) != nullptr) {
+        out_len = 0;
+        return false;
+    }
+    out_sun.sun_family = AF_UNIX;
+    std::memcpy(out_sun.sun_path, addr.path, addr.len);
+    out_sun.sun_path[addr.len] = '\0';
+    const std::size_t total = offsetof(struct sockaddr_un, sun_path) + addr.len + 1u;
+#if defined(__APPLE__)
+    out_sun.sun_len = static_cast<uint8_t>(total);
+#endif
+    out_len = static_cast<socklen_t>(total);
+    return true;
+}
+
+bool sockaddr_to_unix_address(const struct sockaddr_un& sun,
+                              socklen_t len,
+                              UnixAddress& out_addr) noexcept {
+    out_addr = UnixAddress{};
+    if (sun.sun_family != AF_UNIX) {
+        return false;
+    }
+    const socklen_t base = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path));
+    std::size_t avail = 0u;
+    if (len > base) {
+        const std::size_t rem = static_cast<std::size_t>(len - base);
+        avail = (rem < sizeof(sun.sun_path)) ? rem : sizeof(sun.sun_path);
+    }
+    const std::size_t n = ::strnlen(sun.sun_path, avail);
+    if (n == 0u) {
+        // Unnamed client socket.
+        return true;
+    }
+    if (n > kMaxUnixPathLen) {
+        return false;
+    }
+    out_addr.len = static_cast<uint8_t>(n);
+    std::memcpy(out_addr.path, sun.sun_path, n);
+    out_addr.path[n] = '\0';
+    return true;
 }
 
 } // namespace detail
@@ -346,6 +403,50 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::send_nonblock(
     return detail::map_posix_errno(err);
 }
 
+cxx::Expected<std::size_t, cxx::Error> SocketApi::writev_nonblock(
+    int32_t fd, const IoVec* iovs, std::size_t iov_count, int32_t& out_os_err) noexcept {
+    if (iov_count == 0u) {
+        out_os_err = 0;
+        return std::size_t{0u};
+    }
+    if (iovs == nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    struct iovec native[kMaxIoVecs]{};
+    int count = 0;
+    std::size_t total = 0u;
+    for (std::size_t i = 0u; i < iov_count && count < static_cast<int>(kMaxIoVecs); ++i) {
+        if (iovs[i].len == 0u) {
+            continue;
+        }
+        if (iovs[i].base == nullptr) {
+            out_os_err = EINVAL;
+            return cxx::Error::invalid_arg;
+        }
+        native[count].iov_base = const_cast<void*>(iovs[i].base);
+        native[count].iov_len = iovs[i].len;
+        total += iovs[i].len;
+        ++count;
+    }
+    if (count == 0 || total == 0u) {
+        out_os_err = 0;
+        return std::size_t{0u};
+    }
+    ssize_t n = -1;
+    do {
+        n = ::writev(fd, native, count);
+    } while (n < 0 && errno == EINTR);
+
+    if (n >= 0) {
+        out_os_err = 0;
+        return static_cast<std::size_t>(n);
+    }
+    const int err = errno;
+    out_os_err = err;
+    return detail::map_posix_errno(err);
+}
+
 cxx::Status SocketApi::shutdown_write(int32_t fd, int32_t& out_os_err) noexcept {
     if (::shutdown(fd, SHUT_WR) < 0) {
         out_os_err = errno;
@@ -406,6 +507,392 @@ cxx::Expected<Endpoint, cxx::Error> SocketApi::peer_endpoint(
 bool SocketApi::has_cloexec(int32_t fd) noexcept {
     const int flags = ::fcntl(fd, F_GETFD, 0);
     return (flags >= 0) && ((flags & FD_CLOEXEC) != 0);
+}
+
+// ============================================================================
+// Unix Domain Socket (AF_UNIX) SocketApi Implementation
+// ============================================================================
+
+SocketResult SocketApi::create_uds_stream() noexcept {
+    SocketResult res{};
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        res.os_err = errno;
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        return res;
+    }
+    if (!detail::set_fd_cloexec_and_nonblock(fd, res.os_err) ||
+        !detail::set_socket_nosigpipe(fd, res.os_err)) {
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        (void)::close(fd);
+        return res;
+    }
+    res.fd = static_cast<int32_t>(fd);
+    return res;
+}
+
+cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
+                                           const UnixAddress& addr,
+                                           const UdsListenOptions& opts,
+                                           int32_t& out_os_err) noexcept {
+    struct sockaddr_un sun{};
+    socklen_t slen = 0;
+    if (!detail::unix_address_to_sockaddr(addr, sun, slen)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+
+    // Use lstat (never stat) so symlinks are never followed or deleted!
+    struct stat st{};
+    if (::lstat(addr.path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            out_os_err = ENOTSOCK;
+            return cxx::Error::invalid_arg;
+        }
+        if (opts.bind_mode == UdsBindMode::fail_if_exists) {
+            out_os_err = EADDRINUSE;
+            return cxx::Error::busy;
+        }
+        if (opts.bind_mode == UdsBindMode::unlink_stale) {
+            const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (probe_fd < 0) {
+                out_os_err = errno;
+                return detail::map_posix_errno(out_os_err);
+            }
+            int32_t p_err = 0;
+            if (!detail::set_fd_cloexec_and_nonblock(probe_fd, p_err)) {
+                (void)::close(probe_fd);
+                out_os_err = p_err;
+                return detail::map_posix_errno(out_os_err);
+            }
+            int rc = -1;
+            do {
+                rc = ::connect(probe_fd, reinterpret_cast<const struct sockaddr*>(&sun), slen);
+            } while (rc < 0 && errno == EINTR);
+            const int cerr = (rc == 0) ? 0 : errno;
+            (void)::close(probe_fd);
+
+            if (rc == 0 || cerr == EINPROGRESS || cerr == EAGAIN || cerr == EALREADY) {
+                out_os_err = EADDRINUSE;
+                return cxx::Error::busy;
+            }
+            if (cerr != ECONNREFUSED) {
+                out_os_err = cerr;
+                return detail::map_posix_errno(out_os_err);
+            }
+            if (::unlink(addr.path) < 0 && errno != ENOENT) {
+                out_os_err = errno;
+                return detail::map_posix_errno(out_os_err);
+            }
+        } else if (opts.bind_mode == UdsBindMode::unlink_always) {
+            if (::unlink(addr.path) < 0 && errno != ENOENT) {
+                out_os_err = errno;
+                return detail::map_posix_errno(out_os_err);
+            }
+        } else {
+            out_os_err = EINVAL;
+            return cxx::Error::invalid_arg;
+        }
+    } else if (errno != ENOENT) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+
+    if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&sun), slen) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    const int backlog = (opts.backlog > 0) ? static_cast<int>(opts.backlog) : 128;
+    if (::listen(fd, backlog) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+SocketResult SocketApi::accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_peer) noexcept {
+    SocketResult res{};
+    struct sockaddr_un sun{};
+    socklen_t len = static_cast<socklen_t>(sizeof(sun));
+    int cfd = -1;
+    do {
+        cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr*>(&sun), &len);
+    } while (cfd < 0 && errno == EINTR);
+
+    if (cfd < 0) {
+        res.os_err = errno;
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        return res;
+    }
+    // Explicitly skip TCP_NODELAY on AF_UNIX sockets.
+    if (!detail::set_fd_cloexec_and_nonblock(cfd, res.os_err) ||
+        !detail::set_socket_nosigpipe(cfd, res.os_err)) {
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        (void)::close(cfd);
+        return res;
+    }
+    if (out_peer != nullptr) {
+        (void)detail::sockaddr_to_unix_address(sun, len, *out_peer);
+    }
+    res.fd = static_cast<int32_t>(cfd);
+    return res;
+}
+
+cxx::Status SocketApi::connect_uds_nonblock(int32_t fd,
+                                            const UnixAddress& peer,
+                                            bool& out_in_progress,
+                                            int32_t& out_os_err) noexcept {
+    out_in_progress = false;
+    struct sockaddr_un sun{};
+    socklen_t slen = 0;
+    if (!detail::unix_address_to_sockaddr(peer, sun, slen)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    int rc = -1;
+    do {
+        rc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&sun), slen);
+    } while (rc < 0 && errno == EINTR);
+
+    if (rc == 0) {
+        out_os_err = 0;
+        return cxx::Status::ok();
+    }
+    const int err = errno;
+    out_os_err = err;
+    if (err == EINPROGRESS || err == EALREADY || err == EAGAIN) {
+        out_in_progress = true;
+        return cxx::Status::ok();
+    }
+    return detail::map_posix_errno(err);
+}
+
+cxx::Status SocketApi::unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept {
+    if (!addr.valid() || std::memchr(addr.path, '\0', addr.len) != nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    struct stat st{};
+    if (::lstat(addr.path, &st) < 0) {
+        if (errno == ENOENT) {
+            out_os_err = 0;
+            return cxx::Status::ok();
+        }
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        out_os_err = ENOTSOCK;
+        return cxx::Error::invalid_arg;
+    }
+    if (::unlink(addr.path) < 0 && errno != ENOENT) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Expected<UnixAddress, cxx::Error> SocketApi::local_uds_address(
+    int32_t fd, int32_t& out_os_err) noexcept {
+    struct sockaddr_un sun{};
+    socklen_t len = static_cast<socklen_t>(sizeof(sun));
+    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&sun), &len) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    UnixAddress out{};
+    if (!detail::sockaddr_to_unix_address(sun, len, out)) {
+        out_os_err = EAFNOSUPPORT;
+        return cxx::Error::invalid_arg;
+    }
+    out_os_err = 0;
+    return out;
+}
+
+cxx::Expected<UnixAddress, cxx::Error> SocketApi::peer_uds_address(
+    int32_t fd, int32_t& out_os_err) noexcept {
+    struct sockaddr_un sun{};
+    socklen_t len = static_cast<socklen_t>(sizeof(sun));
+    if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&sun), &len) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    UnixAddress out{};
+    if (!detail::sockaddr_to_unix_address(sun, len, out)) {
+        out_os_err = EAFNOSUPPORT;
+        return cxx::Error::invalid_arg;
+    }
+    out_os_err = 0;
+    return out;
+}
+
+cxx::Expected<UnixPeerCreds, cxx::Error> SocketApi::peer_uds_creds(
+    int32_t fd, int32_t& out_os_err) noexcept {
+    uid_t euid = 0;
+    gid_t egid = 0;
+    if (::getpeereid(fd, &euid, &egid) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    UnixPeerCreds creds{};
+    creds.euid = static_cast<uint32_t>(euid);
+    creds.egid = static_cast<uint32_t>(egid);
+    creds.pid = -1;
+#if defined(SOL_LOCAL) && defined(LOCAL_PEERPID)
+    pid_t pid = -1;
+    socklen_t plen = static_cast<socklen_t>(sizeof(pid));
+    if (::getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) == 0) {
+        creds.pid = static_cast<int32_t>(pid);
+    }
+#endif
+    out_os_err = 0;
+    return creds;
+}
+
+// ============================================================================
+// UDP (SOCK_DGRAM) SocketApi Implementation
+// ============================================================================
+
+SocketResult SocketApi::create_udp(uint8_t family) noexcept {
+    SocketResult res{};
+    const int af = (family == 4u) ? AF_INET : (family == 6u ? AF_INET6 : -1);
+    if (af < 0) {
+        res.has_error = true;
+        res.err = cxx::Error::invalid_arg;
+        return res;
+    }
+    const int fd = ::socket(af, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        res.os_err = errno;
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        return res;
+    }
+    if (!detail::set_fd_cloexec_and_nonblock(fd, res.os_err) ||
+        !detail::set_socket_nosigpipe(fd, res.os_err)) {
+        res.err = detail::map_posix_errno(res.os_err);
+        res.has_error = true;
+        (void)::close(fd);
+        return res;
+    }
+    res.fd = static_cast<int32_t>(fd);
+    return res;
+}
+
+cxx::Status SocketApi::bind_udp(int32_t fd,
+                                SocketAddr local,
+                                const UdpOptions& opts,
+                                int32_t& out_os_err) noexcept {
+    if (opts.reuse_addr) {
+        const cxx::Status st = set_reuse_addr(fd, true, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    if (opts.reuse_port) {
+        const cxx::Status st = set_reuse_port(fd, true, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    if (local.is_v6()) {
+        const int v6only = opts.ipv6_only ? 1 : 0;
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+    }
+    if (opts.rcvbuf > 0) {
+        const cxx::Status st = set_rcvbuf(fd, opts.rcvbuf, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    if (opts.sndbuf > 0) {
+        const cxx::Status st = set_sndbuf(fd, opts.sndbuf, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    struct sockaddr_storage ss{};
+    socklen_t len = 0;
+    if (!detail::endpoint_to_sockaddr(local, ss, len)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&ss), len) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::recvfrom_nonblock(
+    int32_t fd, void* buf, std::size_t len,
+    SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept {
+    out_peer = SocketAddr{};
+    out_truncated = false;
+
+    uint8_t dummy = 0u;
+    struct sockaddr_storage ss{};
+    struct iovec iov{};
+    iov.iov_base = (buf != nullptr) ? buf : static_cast<void*>(&dummy);
+    iov.iov_len = len;
+
+    struct msghdr msg{};
+    msg.msg_name = &ss;
+    msg.msg_namelen = static_cast<socklen_t>(sizeof(ss));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    ssize_t n = -1;
+    do {
+        n = ::recvmsg(fd, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+
+    if (n >= 0) {
+        out_os_err = 0;
+        out_truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+        (void)detail::sockaddr_to_endpoint(ss, msg.msg_namelen, out_peer);
+        // 0-byte datagram is valid (NOT EOF!).
+        return static_cast<std::size_t>(n);
+    }
+    const int err = errno;
+    out_os_err = err;
+    return detail::map_posix_errno(err);
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
+    int32_t fd, const void* buf, std::size_t len,
+    SocketAddr peer, int32_t& out_os_err) noexcept {
+    struct sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    static constexpr uint8_t kZeroDummy = 0u;
+    const void* const send_ptr = (buf != nullptr) ? buf : static_cast<const void*>(&kZeroDummy);
+    ssize_t n = -1;
+    do {
+        n = ::sendto(fd, send_ptr, len, 0,
+                     reinterpret_cast<const struct sockaddr*>(&ss), slen);
+    } while (n < 0 && errno == EINTR);
+
+    if (n >= 0) {
+        out_os_err = 0;
+        return static_cast<std::size_t>(n);
+    }
+    const int err = errno;
+    out_os_err = err;
+    return detail::map_posix_errno(err);
 }
 
 } // namespace net

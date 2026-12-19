@@ -30,6 +30,18 @@ inline uint32_t next_slot_generation(uint32_t g) noexcept {
     return (g == std::numeric_limits<uint32_t>::max()) ? 1u : (g + 1u);
 }
 
+template <typename T>
+inline void reactor_add(std::atomic<T>& counter, T delta) noexcept {
+    counter.store(static_cast<T>(counter.load(std::memory_order_relaxed) + delta),
+                  std::memory_order_relaxed);
+}
+
+template <typename T>
+inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
+    counter.store(static_cast<T>(counter.load(std::memory_order_relaxed) - delta),
+                  std::memory_order_relaxed);
+}
+
 } // namespace
 
 KqueueReactor::~KqueueReactor() noexcept {
@@ -116,20 +128,51 @@ cxx::Status KqueueReactor::init(const NetLoopConfig& cfg) noexcept {
     kq_fd_ = static_cast<int32_t>(kq);
     init_fork_gen_ = ForkGuardApi::generation();
     init_pid_ = ForkGuardApi::current_pid();
-    active_fds_ = 0u;
-    active_ops_ = 0u;
+    active_fds_.store(0u, std::memory_order_relaxed);
+    active_ops_.store(0u, std::memory_order_relaxed);
     changelist_len_ = 0u;
     local_ready_head_ = nullptr;
     local_ready_tail_ = nullptr;
     cancel_head_.store(nullptr, std::memory_order_relaxed);
     resume_head_.store(nullptr, std::memory_order_relaxed);
     wake_pending_.store(false, std::memory_order_relaxed);
+    wake_triggers_.store(0u, std::memory_order_relaxed);
     inflight_external_refs_.store(0u, std::memory_order_relaxed);
-    kevent_wake_count_ = 0u;
-    stale_event_drops_ = 0u;
+    kevent_polls_.store(0u, std::memory_order_relaxed);
+    kevent_events_dispatched_.store(0u, std::memory_order_relaxed);
+    wake_events_received_.store(0u, std::memory_order_relaxed);
+    bytes_read_.store(0u, std::memory_order_relaxed);
+    bytes_written_.store(0u, std::memory_order_relaxed);
+    read_throttles_.store(0u, std::memory_order_relaxed);
+    read_resumes_.store(0u, std::memory_order_relaxed);
+    ops_cancelled_.store(0u, std::memory_order_relaxed);
+    stale_event_drops_.store(0u, std::memory_order_relaxed);
+    cq_events_drained_.store(0u, std::memory_order_relaxed);
+    resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
     closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
+}
+
+NetLoopStats KqueueReactor::stats() const noexcept {
+    NetLoopStats out{};
+    out.slot_capacity = slot_cap_;
+    out.active_fds = active_fds_.load(std::memory_order_relaxed);
+    out.active_ops = active_ops_.load(std::memory_order_relaxed);
+    out.inflight_external_refs = inflight_external_refs_.load(std::memory_order_acquire);
+    out.kevent_polls = kevent_polls_.load(std::memory_order_relaxed);
+    out.kevent_events_dispatched = kevent_events_dispatched_.load(std::memory_order_relaxed);
+    out.wake_triggers = wake_triggers_.load(std::memory_order_relaxed);
+    out.wake_events_received = wake_events_received_.load(std::memory_order_relaxed);
+    out.bytes_read = bytes_read_.load(std::memory_order_relaxed);
+    out.bytes_written = bytes_written_.load(std::memory_order_relaxed);
+    out.read_throttles = read_throttles_.load(std::memory_order_relaxed);
+    out.read_resumes = read_resumes_.load(std::memory_order_relaxed);
+    out.ops_cancelled = ops_cancelled_.load(std::memory_order_relaxed);
+    out.stale_event_drops = stale_event_drops_.load(std::memory_order_relaxed);
+    out.cq_events_drained = cq_events_drained_.load(std::memory_order_relaxed);
+    out.resume_nodes_drained = resume_nodes_drained_.load(std::memory_order_relaxed);
+    return out;
 }
 
 cxx::Status KqueueReactor::shutdown() noexcept {
@@ -143,7 +186,8 @@ cxx::Status KqueueReactor::shutdown() noexcept {
         mark_fork_closed();
         return cxx::Error::fork_poisoned;
     }
-    if (active_fds_ != 0u || active_ops_ != 0u) {
+    if (active_fds_.load(std::memory_order_relaxed) != 0u ||
+        active_ops_.load(std::memory_order_relaxed) != 0u) {
         return cxx::Error::busy;
     }
     spin_drain_external_refs();
@@ -172,6 +216,7 @@ void KqueueReactor::notify_wake() noexcept {
     if (wake_pending_.exchange(true, std::memory_order_seq_cst)) {
         return;
     }
+    wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
     // Single non-blocking kernel trigger (0 locks, 0 allocs, 0 slc_* calls, 0 inline resumes).
     trigger_evfilt_user_raw(kq_fd_);
 }
@@ -225,7 +270,7 @@ cxx::Expected<uint32_t, cxx::Error> KqueueReactor::register_fd(
     slot.write_op = nullptr;
     slot.flags = static_cast<uint8_t>(kSlotInUse | (is_listener ? kSlotIsListener : 0u));
     out_gen = slot.generation;
-    ++active_fds_;
+    reactor_add(active_fds_, uint32_t{1u});
     return idx;
 }
 
@@ -250,7 +295,7 @@ cxx::Status KqueueReactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
     slot->fd = -1;
     slot->flags = 0u;
     slot->generation = next_slot_generation(gen);
-    --active_fds_;
+    reactor_sub(active_fds_, uint32_t{1u});
 
     if (r_op != nullptr) {
         complete_op_sync_in_close(r_op);
@@ -302,6 +347,9 @@ cxx::Status KqueueReactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcep
     if (slot == nullptr) {
         return cxx::Error::invalid_arg;
     }
+    if ((slot->flags & kSlotReadSuspended) == 0u) {
+        reactor_add(read_throttles_, uint64_t{1u});
+    }
     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadSuspended);
     if ((slot->flags & kSlotReadRegistered) != 0u) {
         slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
@@ -317,6 +365,9 @@ cxx::Status KqueueReactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr) {
         return cxx::Error::invalid_arg;
+    }
+    if ((slot->flags & kSlotReadSuspended) != 0u) {
+        reactor_add(read_resumes_, uint64_t{1u});
     }
     slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadSuspended);
     if (slot->read_op != nullptr && (slot->flags & kSlotReadInKq) == 0u) {
@@ -354,7 +405,9 @@ bool KqueueReactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexce
         return false;
     }
     const bool is_read = (op->kind == IoOpKind::accept ||
+                          op->kind == IoOpKind::accept_uds ||
                           op->kind == IoOpKind::read ||
+                          op->kind == IoOpKind::recv_from ||
                           op->kind == IoOpKind::wait_readable);
     IoOpNode** const slot_op = is_read ? &slot->read_op : &slot->write_op;
     if (*slot_op != nullptr) {
@@ -369,14 +422,14 @@ bool KqueueReactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexce
     op->slot_gen = gen;
     op->state.store(static_cast<uint8_t>(IoOpState::armed), std::memory_order_release);
     *slot_op = op;
-    ++active_ops_;
+    reactor_add(active_ops_, uint32_t{1u});
 
     if (op->cancel_token.valid()) {
         if (!op->cancel_reg.try_register(
                 op->cancel_token, &KqueueReactor::on_op_cancel_trampoline, op)) {
             // Token already cancelled before registration: retire synchronously without suspending.
             *slot_op = nullptr;
-            --active_ops_;
+            reactor_sub(active_ops_, uint32_t{1u});
             op->has_error = true;
             op->result_err = op->cancel_token.reason();
             op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
@@ -461,13 +514,14 @@ std::size_t KqueueReactor::drain_cancel_queue() noexcept {
         // Wait until on_op_cancel_trampoline has fully returned from notify_wake().
         op->cancel_reg.unregister();
 
-        // Preserve already-transferred TCP bytes so they are never silently dropped.
+        // Preserve already-transferred bytes / dequeued UDP datagrams so they are never silently dropped.
         if (op->io_transferred_before_cancel) {
             op->has_error = false;
         }
 
         op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        --active_ops_;
+        reactor_sub(active_ops_, uint32_t{1u});
+        reactor_add(ops_cancelled_, uint64_t{1u});
         ++count;
         op->dispatch_completion();
     }
@@ -495,6 +549,7 @@ std::size_t KqueueReactor::drain_resume_queue() noexcept {
         node->coro = {};
         if (h) {
             ++count;
+            reactor_add(resume_nodes_drained_, uint64_t{1u});
             h.resume();
         }
     }
@@ -633,7 +688,7 @@ cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t 
     if (nev < 0) {
         return detail::map_posix_errno(errno);
     }
-    ++kevent_wake_count_;
+    reactor_add(kevent_polls_, uint64_t{1u});
 
     std::size_t dispatched = 0u;
     for (int i = 0; i < nev; ++i) {
@@ -644,6 +699,7 @@ cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t 
         }
         const uint64_t udata = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev.udata));
         if (ev.filter == EVFILT_USER && udata == kWakeUdata) {
+            reactor_add(wake_events_received_, uint64_t{1u});
             ++dispatched;
             continue;
         }
@@ -652,6 +708,9 @@ cxx::Expected<std::size_t, cxx::Error> KqueueReactor::wait_and_dispatch(int64_t 
         dispatch_ready_event(slot_idx, gen, ev.filter, ev.flags);
         ++dispatched;
     }
+    if (dispatched > 0u) {
+        reactor_add(kevent_events_dispatched_, static_cast<uint64_t>(dispatched));
+    }
     return dispatched;
 }
 
@@ -659,7 +718,7 @@ void KqueueReactor::dispatch_ready_event(
     uint32_t slot_idx, uint32_t gen, int16_t filter, uint16_t /*flags*/) noexcept {
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr) {
-        ++stale_event_drops_;
+        reactor_add(stale_event_drops_, uint64_t{1u});
         return;
     }
     if (filter == EVFILT_READ) {
@@ -674,7 +733,8 @@ void KqueueReactor::dispatch_ready_event(
 void KqueueReactor::complete_op_won_by_reactor(
     FdSlot& slot, IoOpNode* op, bool is_read,
     bool has_err, cxx::Error err, int32_t os_err,
-    std::size_t bytes, int32_t accepted_fd) noexcept {
+    std::size_t bytes, int32_t accepted_fd,
+    uint16_t result_flags) noexcept {
     if (is_read) {
         slot.read_op = nullptr;
     } else {
@@ -685,9 +745,10 @@ void KqueueReactor::complete_op_won_by_reactor(
     op->result_os_err = os_err;
     op->result_bytes = bytes;
     op->accepted_fd = accepted_fd;
+    op->result_flags = result_flags;
     op->cancel_reg.unregister();
     op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-    --active_ops_;
+    reactor_sub(active_ops_, uint32_t{1u});
     enqueue_local_ready(op);
 }
 
@@ -737,6 +798,74 @@ void KqueueReactor::handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t 
         return;
     }
 
+    if (op->kind == IoOpKind::accept_uds) {
+        auto* peer_addr = static_cast<UnixAddress*>(op->addr_ptr);
+        const SocketResult sr = SocketApi::accept_uds_nonblock(slot.fd, peer_addr);
+        if (sr.has_error && sr.err == cxx::Error::busy) {
+            if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
+                push_change(slot.fd, kChangeFilterRead, kChangeEnableDispatch,
+                            encode_slot_udata(gen, slot_idx));
+            }
+            return;
+        }
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            complete_op_won_by_reactor(
+                slot, op, true, sr.has_error, sr.err, sr.os_err, 0u, sr.fd);
+        } else if (!sr.has_error && sr.fd >= 0) {
+            // Cancel won CAS after accept succeeded: close immediately (zero fd leak!).
+            int32_t close_err = 0;
+            (void)SocketApi::close_raw(sr.fd, close_err);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::recv_from) {
+        SocketAddr local_peer{};
+        bool local_trunc = false;
+        int32_t os_err = 0;
+        auto rr = SocketApi::recvfrom_nonblock(
+            slot.fd, op->buf_ptr, op->buf_len, local_peer, local_trunc, os_err);
+        if (!rr.has_value() && rr.error() == cxx::Error::busy) {
+            if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
+                push_change(slot.fd, kChangeFilterRead, kChangeEnableDispatch,
+                            encode_slot_udata(gen, slot_idx));
+            }
+            return;
+        }
+        const bool has_err = !rr.has_value();
+        const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *rr;
+        const uint16_t local_flags = local_trunc ? kIoResultFlagTruncated : 0u;
+        if (!has_err && local_bytes > 0u) {
+            record_bytes_read(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (!has_err && op->addr_ptr != nullptr) {
+                *static_cast<SocketAddr*>(op->addr_ptr) = local_peer;
+            }
+            complete_op_won_by_reactor(
+                slot, op, true, has_err, local_err, os_err, local_bytes, -1, local_flags);
+        } else if (!has_err) {
+            // Includes 0-byte UDP datagram dequeued from kernel buffer!
+            if (op->addr_ptr != nullptr) {
+                *static_cast<SocketAddr*>(op->addr_ptr) = local_peer;
+            }
+            op->result_flags = local_flags;
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+        return;
+    }
+
     if (op->kind == IoOpKind::read) {
         // Always attempt ::recv() even if EV_EOF is set so remaining buffered bytes are drained first!
         int32_t os_err = 0;
@@ -753,6 +882,9 @@ void KqueueReactor::handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t 
         const bool has_err = !rr.has_value();
         const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
         const std::size_t local_bytes = has_err ? 0u : *rr;
+        if (!has_err && local_bytes > 0u) {
+            record_bytes_read(local_bytes);
+        }
 
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
@@ -801,6 +933,48 @@ void KqueueReactor::handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t
         return;
     }
 
+    if (op->kind == IoOpKind::send_to) {
+        if (op->addr_ptr == nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                complete_op_won_by_reactor(
+                    slot, op, false, true, cxx::Error::invalid_arg, EINVAL, 0u, -1);
+            }
+            return;
+        }
+        const SocketAddr peer = *static_cast<const SocketAddr*>(op->addr_ptr);
+        int32_t os_err = 0;
+        auto wr = SocketApi::sendto_nonblock(slot.fd, op->buf_ptr, op->buf_len, peer, os_err);
+        if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                slot.flags = static_cast<uint8_t>(slot.flags | kSlotWriteInKq);
+                push_change(slot.fd, kChangeFilterWrite, kChangeEnableDispatch,
+                            encode_slot_udata(gen, slot_idx));
+            }
+            return;
+        }
+        const bool has_err = !wr.has_value();
+        const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *wr;
+        if (!has_err && local_bytes > 0u) {
+            record_bytes_written(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            complete_op_won_by_reactor(
+                slot, op, false, has_err, local_err, os_err, local_bytes, -1);
+        } else if (!has_err) {
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+        return;
+    }
+
     if (op->kind == IoOpKind::write) {
         int32_t os_err = 0;
         auto wr = SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
@@ -815,6 +989,9 @@ void KqueueReactor::handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t
         const bool has_err = !wr.has_value();
         const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
         const std::size_t local_bytes = has_err ? 0u : *wr;
+        if (!has_err && local_bytes > 0u) {
+            record_bytes_written(local_bytes);
+        }
 
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
@@ -839,7 +1016,7 @@ void KqueueReactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
         op->result_os_err = ECANCELED;
         op->cancel_reg.unregister();
         op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        --active_ops_;
+        reactor_sub(active_ops_, uint32_t{1u});
         enqueue_local_ready(op);
     }
     // If CAS failed, cancel_head_ owns op and drain_cancel_queue() will retire it.
@@ -876,8 +1053,8 @@ void KqueueReactor::mark_fork_closed() noexcept {
     closed_.store(true, std::memory_order_release);
     kq_fd_ = -1;
     changelist_len_ = 0u;
-    active_fds_ = 0u;
-    active_ops_ = 0u;
+    active_fds_.store(0u, std::memory_order_relaxed);
+    active_ops_.store(0u, std::memory_order_relaxed);
     release_slot_storage();
 }
 

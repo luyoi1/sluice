@@ -118,6 +118,16 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_net_fork_guard COMMAND test_net_fork_guard)
     set_tests_properties(test_net_fork_guard PROPERTIES LABELS "mod_net" TIMEOUT 60)
 
+    add_executable(test_net_uds_udp tests/test_net_uds_udp.cc)
+    _sluice_net_configure_exe(test_net_uds_udp)
+    add_test(NAME test_net_uds_udp COMMAND test_net_uds_udp)
+    set_tests_properties(test_net_uds_udp PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+    add_executable(test_net_framed_http tests/test_net_framed_http.cc)
+    _sluice_net_configure_exe(test_net_framed_http)
+    add_test(NAME test_net_framed_http COMMAND test_net_framed_http)
+    set_tests_properties(test_net_framed_http PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

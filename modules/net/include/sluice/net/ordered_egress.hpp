@@ -5,7 +5,7 @@
 #include <sluice/cxx/coro.hpp>
 #include <sluice/cxx/span.hpp>
 #include <sluice/net/net_loop.hpp>
-#include <sluice/net/tcp.hpp>
+#include <sluice/net/stream_socket.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -71,7 +71,7 @@ public:
     template <typename Arena>
     [[nodiscard]] cxx::coro::StatusTask run_egress_loop(
         std::allocator_arg_t, Arena& /*arena*/,
-        TcpStream& stream,
+        StreamSocket& stream,
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
@@ -153,7 +153,7 @@ public:
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
     [[nodiscard]] cxx::coro::StatusTask run_egress_loop(
-        TcpStream& stream,
+        StreamSocket& stream,
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
@@ -283,7 +283,7 @@ private:
     }
 
     cxx::coro::CoroManualPullBridge<FrameT, Deleter> bridge_{};
-    TcpStream*                                       stream_ = nullptr;
+    StreamSocket*                                    stream_ = nullptr;
     pointer_type                                     active_frame_{};
     std::size_t                                      active_offset_ = 0u;
     uint64_t                                         fast_flush_count_ = 0u;

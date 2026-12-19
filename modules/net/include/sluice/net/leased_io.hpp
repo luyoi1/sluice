@@ -7,7 +7,8 @@
 #include <sluice/cxx/span.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/net_loop.hpp>
-#include <sluice/net/tcp.hpp>
+#include <sluice/net/stream_socket.hpp>
+#include <sluice/net/udp.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -192,6 +193,11 @@ public:
         size_ = n;
     }
 
+    // Update logical capacity within the backing slab after try_resize_lease() succeeds.
+    void set_capacity(std::size_t new_cap) noexcept {
+        capacity_ = new_cap;
+    }
+
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] cxx::Lease& lease() noexcept { return lease_; }
@@ -220,14 +226,20 @@ private:
     cxx::Lease  lease_{};
 };
 
+struct LeasedDatagram {
+    LeasedBuf  buf{};
+    SocketAddr peer{};
+    bool       truncated = false;
+};
+
 // ============================================================================
-// 2-Phase Ingress Backpressure: async_read_leased
+// 2-Phase Ingress Backpressure: async_read_leased (TcpStream & UdsStream)
 // ============================================================================
 
 template <typename Arena, std::size_t SlabBytes, std::size_t SlabCount>
 [[nodiscard]] inline cxx::coro::ExpectedTask<LeasedBuf> async_read_leased(
     std::allocator_arg_t, Arena& /*arena*/,
-    TcpStream& stream,
+    StreamSocket& stream,
     NetLoop& loop,
     cxx::GateRef gate,
     FixedSlabPool<SlabBytes, SlabCount>& pool,
@@ -274,7 +286,6 @@ template <typename Arena, std::size_t SlabBytes, std::size_t SlabCount>
     // Phase C: Slab allocation, immediate try_read drain, fallback async_read, and shrink.
     std::byte* const slab = pool.allocate();
     if (slab == nullptr) {
-        // Release lease immediately (destructor runs on co_return) and keep socket silenced.
         (void)stream.suspend_read();
         co_return cxx::Error::busy;
     }
@@ -300,7 +311,6 @@ template <typename Arena, std::size_t SlabBytes, std::size_t SlabCount>
     }
 
     if (n == 0u) {
-        // EOF: release slab and ByteGate lease immediately; return empty LeasedBuf.
         buf.reset();
         co_return LeasedBuf{};
     }
@@ -315,7 +325,7 @@ template <typename Arena, std::size_t SlabBytes, std::size_t SlabCount>
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
 template <std::size_t SlabBytes, std::size_t SlabCount>
 [[nodiscard]] inline cxx::coro::ExpectedTask<LeasedBuf> async_read_leased(
-    TcpStream& stream,
+    StreamSocket& stream,
     NetLoop& loop,
     cxx::GateRef gate,
     FixedSlabPool<SlabBytes, SlabCount>& pool,
@@ -329,13 +339,11 @@ template <std::size_t SlabBytes, std::size_t SlabCount>
         co_return cxx::Error::invalid_arg;
     }
 
-    // Phase A: Zero-memory readiness wait (0 slab RAM, 0 ByteGate bytes held).
     const cxx::Status wr = co_await stream.async_wait_readable(cancel);
     if (!wr) {
         co_return wr.error();
     }
 
-    // Phase B: ByteGate admission with explicit EVFILT_READ suspension on BUSY/OVERLOADED.
     cxx::Lease lease{};
     auto probe = gate.try_acquire(cls, est_bytes, ordinal, group);
     if (probe.has_value()) {
@@ -359,7 +367,6 @@ template <std::size_t SlabBytes, std::size_t SlabCount>
         co_return probe.error();
     }
 
-    // Phase C: Slab allocation, immediate try_read drain, fallback async_read, and shrink.
     std::byte* const slab = pool.allocate();
     if (slab == nullptr) {
         (void)stream.suspend_read();
@@ -396,6 +403,181 @@ template <std::size_t SlabBytes, std::size_t SlabCount>
         (void)buf.shrink_lease(static_cast<int64_t>(n));
     }
     co_return std::move(buf);
+}
+#endif
+
+// ============================================================================
+// 2-Phase UDP Backpressure: async_recv_from_leased
+// ============================================================================
+
+template <typename Arena, std::size_t SlabBytes, std::size_t SlabCount>
+[[nodiscard]] inline cxx::coro::ExpectedTask<LeasedDatagram> async_recv_from_leased(
+    std::allocator_arg_t, Arena& /*arena*/,
+    UdpSocket& sock,
+    NetLoop& loop,
+    cxx::GateRef gate,
+    FixedSlabPool<SlabBytes, SlabCount>& pool,
+    cxx::LaneClass cls,
+    int64_t max_datagram_bytes,
+    cxx::OpAttrs attrs = {},
+    cxx::coro::CancelToken cancel = {},
+    uint32_t ordinal = 0u,
+    cxx::GroupRef group = {}) noexcept {
+    if (max_datagram_bytes <= 0 || static_cast<std::size_t>(max_datagram_bytes) > SlabBytes) {
+        co_return cxx::Error::invalid_arg;
+    }
+
+    // Phase A: Zero-memory readiness wait (0 slab RAM, 0 ByteGate bytes held).
+    const cxx::Status wr = co_await sock.async_wait_readable(cancel);
+    if (!wr) {
+        co_return wr.error();
+    }
+
+    // Phase B: ByteGate admission + EVFILT_READ suspension on BUSY/OVERLOADED.
+    cxx::Lease lease{};
+    auto probe = gate.try_acquire(cls, max_datagram_bytes, ordinal, group);
+    if (probe.has_value()) {
+        lease = std::move(*probe);
+    } else if (probe.error() == cxx::Error::busy) {
+        (void)sock.suspend_read();
+        auto acq = co_await cxx::coro::acquire(
+            gate, cls, max_datagram_bytes, loop.cq_dispatcher(), attrs, cancel,
+            ordinal, group, /*try_fast_path=*/false);
+        if (!acq) {
+            if (acq.error() != cxx::Error::overloaded) {
+                (void)sock.resume_read();
+            }
+            co_return acq.error();
+        }
+        lease = std::move(*acq);
+    } else {
+        if (probe.error() == cxx::Error::overloaded) {
+            (void)sock.suspend_read();
+        }
+        co_return probe.error();
+    }
+
+    // Phase C: Slab + drain + exact shrink (0-byte datagram releases slab & lease immediately!).
+    std::byte* const slab = pool.allocate();
+    if (slab == nullptr) {
+        (void)sock.suspend_read();
+        co_return cxx::Error::busy;
+    }
+
+    LeasedBuf buf(slab, static_cast<std::size_t>(max_datagram_bytes),
+                  &FixedSlabPool<SlabBytes, SlabCount>::release_trampoline,
+                  &pool,
+                  std::move(lease));
+
+    (void)sock.resume_read();
+    UdpRecvResult rr{};
+    auto tr = sock.try_recv_from(buf.writable_span());
+    if (tr.has_value()) {
+        rr = *tr;
+    } else if (tr.error() == cxx::Error::busy) {
+        auto ar = co_await sock.async_recv_from(buf.writable_span(), cancel);
+        if (!ar) {
+            co_return ar.error();
+        }
+        rr = *ar;
+    } else {
+        co_return tr.error();
+    }
+
+    if (rr.bytes == 0u) {
+        // 0-byte datagram is valid (not EOF), but must NOT pin a slab or ByteGate lease.
+        buf.reset();
+        co_return LeasedDatagram{LeasedBuf{}, rr.peer, rr.truncated};
+    }
+
+    buf.set_size(rr.bytes);
+    if (static_cast<int64_t>(rr.bytes) < max_datagram_bytes) {
+        (void)buf.shrink_lease(static_cast<int64_t>(rr.bytes));
+    }
+    co_return LeasedDatagram{std::move(buf), rr.peer, rr.truncated};
+}
+
+#if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+template <std::size_t SlabBytes, std::size_t SlabCount>
+[[nodiscard]] inline cxx::coro::ExpectedTask<LeasedDatagram> async_recv_from_leased(
+    UdpSocket& sock,
+    NetLoop& loop,
+    cxx::GateRef gate,
+    FixedSlabPool<SlabBytes, SlabCount>& pool,
+    cxx::LaneClass cls,
+    int64_t max_datagram_bytes,
+    cxx::OpAttrs attrs = {},
+    cxx::coro::CancelToken cancel = {},
+    uint32_t ordinal = 0u,
+    cxx::GroupRef group = {}) noexcept {
+    if (max_datagram_bytes <= 0 || static_cast<std::size_t>(max_datagram_bytes) > SlabBytes) {
+        co_return cxx::Error::invalid_arg;
+    }
+
+    const cxx::Status wr = co_await sock.async_wait_readable(cancel);
+    if (!wr) {
+        co_return wr.error();
+    }
+
+    cxx::Lease lease{};
+    auto probe = gate.try_acquire(cls, max_datagram_bytes, ordinal, group);
+    if (probe.has_value()) {
+        lease = std::move(*probe);
+    } else if (probe.error() == cxx::Error::busy) {
+        (void)sock.suspend_read();
+        auto acq = co_await cxx::coro::acquire(
+            gate, cls, max_datagram_bytes, loop.cq_dispatcher(), attrs, cancel,
+            ordinal, group, /*try_fast_path=*/false);
+        if (!acq) {
+            if (acq.error() != cxx::Error::overloaded) {
+                (void)sock.resume_read();
+            }
+            co_return acq.error();
+        }
+        lease = std::move(*acq);
+    } else {
+        if (probe.error() == cxx::Error::overloaded) {
+            (void)sock.suspend_read();
+        }
+        co_return probe.error();
+    }
+
+    std::byte* const slab = pool.allocate();
+    if (slab == nullptr) {
+        (void)sock.suspend_read();
+        co_return cxx::Error::busy;
+    }
+
+    LeasedBuf buf(slab, static_cast<std::size_t>(max_datagram_bytes),
+                  &FixedSlabPool<SlabBytes, SlabCount>::release_trampoline,
+                  &pool,
+                  std::move(lease));
+
+    (void)sock.resume_read();
+    UdpRecvResult rr{};
+    auto tr = sock.try_recv_from(buf.writable_span());
+    if (tr.has_value()) {
+        rr = *tr;
+    } else if (tr.error() == cxx::Error::busy) {
+        auto ar = co_await sock.async_recv_from(buf.writable_span(), cancel);
+        if (!ar) {
+            co_return ar.error();
+        }
+        rr = *ar;
+    } else {
+        co_return tr.error();
+    }
+
+    if (rr.bytes == 0u) {
+        buf.reset();
+        co_return LeasedDatagram{LeasedBuf{}, rr.peer, rr.truncated};
+    }
+
+    buf.set_size(rr.bytes);
+    if (static_cast<int64_t>(rr.bytes) < max_datagram_bytes) {
+        (void)buf.shrink_lease(static_cast<int64_t>(rr.bytes));
+    }
+    co_return LeasedDatagram{std::move(buf), rr.peer, rr.truncated};
 }
 #endif
 

@@ -1,0 +1,482 @@
+#include "test_net_helpers.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if defined(__SANITIZE_THREAD__)
+#  define SLUICE_NET_TEST_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define SLUICE_NET_TEST_TSAN 1
+#  else
+#    define SLUICE_NET_TEST_TSAN 0
+#  endif
+#else
+#  define SLUICE_NET_TEST_TSAN 0
+#endif
+
+namespace {
+
+using namespace sluice;
+using namespace sluice::net;
+using namespace sluice::net::test;
+
+using TestFramePool = cxx::coro::CoroFramePool<65536u, 32u>;
+using TestSlabPool = FixedSlabPool<2048u, 16u>;
+
+static TestFramePool g_frame_pool;
+static TestSlabPool g_slab_pool;
+
+struct UdsRpcFrame {
+    std::byte data[64]{};
+    std::size_t len = 0u;
+    std::atomic<bool> in_use{false};
+
+    [[nodiscard]] cxx::Span<const std::byte> wire_bytes() const noexcept {
+        return cxx::Span<const std::byte>(data, len);
+    }
+};
+
+struct UdsFrameDeleter {
+    void operator()(UdsRpcFrame* f) const noexcept {
+        if (f != nullptr) {
+            f->in_use.store(false, std::memory_order_release);
+        }
+    }
+};
+
+static UdsRpcFrame g_frames[4]{};
+
+cxx::coro::ExpectedTask<UdsStream> accept_uds_one(UdsListener& l) noexcept {
+    co_return co_await l.async_accept();
+}
+
+cxx::coro::ExpectedTask<UdsStream> connect_uds_one(NetLoop& loop, const UnixAddress& addr) noexcept {
+    co_return co_await UdsStream::async_connect(loop, addr);
+}
+
+cxx::coro::StatusTask uds_echo_leased_task(
+    NetLoop& loop, cxx::GateRef gate, UdsStream& srv, std::size_t expect_len) noexcept {
+    auto r = co_await async_read_leased(
+        srv, loop, gate, g_slab_pool, cxx::LaneClass::fast, 512);
+    NET_TEST_CHECK(r.has_value() && r->valid());
+    NET_TEST_CHECK(r->size() == expect_len);
+    auto gs = gate.stats();
+    NET_TEST_CHECK(gs.has_value() && gs->used_bytes == static_cast<int64_t>(expect_len));
+    auto w = co_await srv.async_write_all(r->readable_span());
+    NET_TEST_CHECK(w.has_value() && *w == expect_len);
+    co_return cxx::Status::ok();
+}
+
+cxx::coro::StatusTask udp_send_task(
+    UdpSocket& sock, const std::byte* data, std::size_t len, SocketAddr dst) noexcept {
+    auto r = co_await sock.async_send_to(cxx::Span<const std::byte>(data, len), dst);
+    NET_TEST_CHECK(r.has_value() && *r == len);
+    co_return cxx::Status::ok();
+}
+
+cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_task(
+    UdpSocket& sock, std::byte* buf, std::size_t len) noexcept {
+    co_return co_await sock.async_recv_from(cxx::Span<std::byte>(buf, len));
+}
+
+cxx::coro::ExpectedTask<LeasedDatagram> udp_recv_leased_task(
+    UdpSocket& sock, NetLoop& loop, cxx::GateRef gate, int64_t max_bytes) noexcept {
+    co_return co_await async_recv_from_leased(
+        std::allocator_arg, g_frame_pool, sock, loop, gate, g_slab_pool,
+        cxx::LaneClass::fast, max_bytes);
+}
+
+cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_timeout_task(
+    NetLoop& loop, cxx::EngineRef eng_ref, UdpSocket& sock, std::byte* buf, std::size_t len) noexcept {
+    co_return co_await net::with_timeout(
+        loop, eng_ref, cxx::coro::DurationMs::from_ms(40u),
+        sock.async_recv_from(cxx::Span<std::byte>(buf, len)));
+}
+
+void make_tmp_uds_path(char out[96], const char* tag) noexcept {
+    std::snprintf(out, 96u, "/tmp/slc_net_%s_%ld.sock", tag, static_cast<long>(::getpid()));
+}
+
+void test_unix_address_validation() noexcept {
+    NET_TEST_CHECK(!UnixAddress::from_cstr(nullptr).has_value());
+    NET_TEST_CHECK(!UnixAddress::from_cstr("").has_value());
+    NET_TEST_CHECK(!UnixAddress::from_path("abc\0def", 7u).has_value());
+
+    char exact103[104]{};
+    std::memset(exact103, 'a', 103u);
+    exact103[103] = '\0';
+    auto ok103 = UnixAddress::from_cstr(exact103);
+    NET_TEST_CHECK(ok103.has_value() && ok103->size() == 103u && ok103->valid());
+
+    char too104[105]{};
+    std::memset(too104, 'b', 104u);
+    too104[104] = '\0';
+    auto bad104 = UnixAddress::from_cstr(too104);
+    NET_TEST_CHECK(!bad104.has_value() && bad104.error() == cxx::Error::invalid_arg);
+}
+
+void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    char path[96]{};
+    make_tmp_uds_path(path, "main");
+    (void)::unlink(path);
+
+    auto addr_res = UnixAddress::from_cstr(path);
+    NET_TEST_CHECK(addr_res.has_value());
+    const UnixAddress addr = *addr_res;
+
+    // 1. Live socket bind + echo + creds + leased I/O + OrderedFrameWriter
+    {
+        auto listener = UdsListener::bind(loop, addr);
+        NET_TEST_CHECK(listener.has_value());
+        NET_TEST_CHECK(SocketApi::has_cloexec(listener->native_fd()));
+
+        // Second bind on live socket MUST return Error::busy without unlinking live path.
+        auto dup_bind = UdsListener::bind(loop, addr, UdsListenOptions{16, UdsBindMode::unlink_stale, true});
+        NET_TEST_CHECK(!dup_bind.has_value() && dup_bind.error() == cxx::Error::busy);
+        // Drain the closed probe connection queued on `listener` by unlink_stale's connect probe.
+        {
+            const SocketResult dr = SocketApi::accept_uds_nonblock(listener->native_fd(), nullptr);
+            if (!dr.has_error && dr.fd >= 0) {
+                int32_t cerr = 0;
+                (void)SocketApi::close_raw(dr.fd, cerr);
+            }
+        }
+
+        std::fprintf(stderr, "[uds_udp] uds accept/connect\n");
+        std::fflush(stderr);
+        TaskRunner<cxx::Expected<UdsStream, cxx::Error>> acc;
+        TaskRunner<cxx::Expected<UdsStream, cxx::Error>> con;
+        acc.start(accept_uds_one(*listener));
+        con.start(connect_uds_one(loop, addr));
+        while (!acc.is_done() || !con.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto srv_r = acc.take_result();
+        auto cli_r = con.take_result();
+        if (!srv_r.has_value() || !cli_r.has_value()) {
+            std::fprintf(stderr, "[uds_udp] accept/connect failed: srv_ok=%d srv_err=%d os=%d cli_ok=%d cli_err=%d\n",
+                         srv_r.has_value() ? 1 : 0,
+                         srv_r.has_value() ? 0 : static_cast<int>(cxx::to_raw(srv_r.error())),
+                         listener->last_os_error(),
+                         cli_r.has_value() ? 1 : 0,
+                         cli_r.has_value() ? 0 : static_cast<int>(cxx::to_raw(cli_r.error())));
+            std::fflush(stderr);
+        }
+        NET_TEST_CHECK(srv_r.has_value() && cli_r.has_value());
+        UdsStream srv = std::move(*srv_r);
+        UdsStream cli = std::move(*cli_r);
+
+        NET_TEST_CHECK(SocketApi::has_cloexec(srv.native_fd()));
+        NET_TEST_CHECK(SocketApi::has_cloexec(cli.native_fd()));
+
+        auto creds = srv.peer_credentials();
+        NET_TEST_CHECK(creds.has_value());
+        NET_TEST_CHECK(creds->euid == static_cast<uint32_t>(::geteuid()));
+        NET_TEST_CHECK(creds->pid == static_cast<int32_t>(::getpid()));
+
+        // Leased echo + ByteGate shrink verification
+        const char msg[] = "hello-uds-leased";
+        constexpr std::size_t kMsgLen = sizeof(msg) - 1u;
+        TaskRunner<cxx::Status> echo_r;
+        echo_r.start(uds_echo_leased_task(loop, gate.ref(), srv, kMsgLen));
+        auto wr = drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(msg), kMsgLen)));
+        NET_TEST_CHECK(wr.has_value() && *wr == kMsgLen);
+        while (!echo_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        NET_TEST_CHECK(echo_r.take_result().has_value());
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        auto gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+
+        std::byte rx[32]{};
+        auto rr = drive_task(loop, cli.async_read_exact(cxx::Span<std::byte>(rx, kMsgLen)));
+        NET_TEST_CHECK(rr.has_value() && *rr == kMsgLen);
+        NET_TEST_CHECK(std::memcmp(rx, msg, kMsgLen) == 0);
+
+        // OrderedFrameWriter over UdsStream (out-of-order submit -> ordered wire bytes!)
+        OrderedFrameWriter<UdsRpcFrame, UdsFrameDeleter> writer;
+        cxx::ManualPullConfig mcfg{};
+        mcfg.total_items = 4u;
+        mcfg.max_reorder_window = 4u;
+        NET_TEST_CHECK(writer.start(eng, loop, mcfg).has_value());
+
+        constexpr uint64_t kOrder[4] = {3u, 1u, 2u, 0u};
+        for (uint64_t ord : kOrder) {
+            g_frames[ord].in_use.store(true, std::memory_order_release);
+            g_frames[ord].len = 2u;
+            g_frames[ord].data[0] = static_cast<std::byte>('0' + ord);
+            g_frames[ord].data[1] = static_cast<std::byte>('\n');
+            std::unique_ptr<UdsRpcFrame, UdsFrameDeleter> fp(&g_frames[ord]);
+            NET_TEST_CHECK(writer.try_submit(ord, fp).has_value());
+        }
+        auto eg = drive_task(loop, writer.run_egress_loop(srv, loop));
+        NET_TEST_CHECK(eg.has_value());
+
+        std::byte ordered_rx[8]{};
+        auto orx = drive_task(loop, cli.async_read_exact(cxx::Span<std::byte>(ordered_rx, 8u)));
+        NET_TEST_CHECK(orx.has_value() && std::memcmp(ordered_rx, "0\n1\n2\n3\n", 8u) == 0);
+
+        NET_TEST_CHECK(writer.close_and_begin_retire().has_value());
+        while (!writer.is_retired()) {
+            (void)loop.poll_once(1);
+        }
+
+#if !SLUICE_NET_TEST_TSAN
+        // Verify fork-guard on UdsListener: child MUST NOT unlink parent's live socket!
+        const pid_t pid = ::fork();
+        NET_TEST_CHECK(pid >= 0);
+        if (pid == 0) {
+            auto cst = listener->close();
+            if (cst.has_value() || cst.error() != cxx::Error::fork_poisoned) {
+                ::_exit(20);
+            }
+            auto st_res = loop.stats();
+            if (st_res.has_value() || st_res.error() != cxx::Error::fork_poisoned) {
+                ::_exit(21);
+            }
+            ::_exit(0);
+        }
+        int status = 0;
+        NET_TEST_CHECK(::waitpid(pid, &status, 0) == pid);
+        NET_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+
+        struct stat st{};
+        NET_TEST_CHECK(::lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
+
+        NET_TEST_CHECK(cli.close().has_value());
+        NET_TEST_CHECK(srv.close().has_value());
+        NET_TEST_CHECK(listener->close().has_value());
+        // Parent close unlinked socket cleanly.
+        NET_TEST_CHECK(::lstat(path, &st) != 0);
+    }
+
+    // 2. Stale socket recovery via unlink_stale
+    {
+        auto l1 = UdsListener::bind(loop, addr, UdsListenOptions{16, UdsBindMode::fail_if_exists, false});
+        NET_TEST_CHECK(l1.has_value());
+        NET_TEST_CHECK(l1->close().has_value()); // Leaves stale socket file on disk.
+
+        auto l_fail = UdsListener::bind(loop, addr, UdsListenOptions{16, UdsBindMode::fail_if_exists, true});
+        NET_TEST_CHECK(!l_fail.has_value() && l_fail.error() == cxx::Error::busy);
+
+        auto l2 = UdsListener::bind(loop, addr, UdsListenOptions{16, UdsBindMode::unlink_stale, true});
+        NET_TEST_CHECK(l2.has_value());
+        NET_TEST_CHECK(l2->close().has_value());
+    }
+
+    // 3. Regular file protection (NEVER unlinked under unlink_stale or unlink_always!)
+    {
+        char reg_path[96]{};
+        make_tmp_uds_path(reg_path, "regfile");
+        const int rfd = ::open(reg_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        NET_TEST_CHECK(rfd >= 0);
+        NET_TEST_CHECK(::close(rfd) == 0);
+
+        auto r1 = UdsListener::bind(loop, reg_path, UdsListenOptions{16, UdsBindMode::unlink_stale, true});
+        NET_TEST_CHECK(!r1.has_value() && r1.error() == cxx::Error::invalid_arg);
+        auto r2 = UdsListener::bind(loop, reg_path, UdsListenOptions{16, UdsBindMode::unlink_always, true});
+        NET_TEST_CHECK(!r2.has_value() && r2.error() == cxx::Error::invalid_arg);
+
+        struct stat st{};
+        NET_TEST_CHECK(::lstat(reg_path, &st) == 0 && S_ISREG(st.st_mode));
+        (void)::unlink(reg_path);
+    }
+
+    // 4. NetLoopStats sanity after UDS workload
+    {
+        auto ns = loop.stats();
+        NET_TEST_CHECK(ns.has_value());
+        NET_TEST_CHECK(ns->active_fds == 0u && ns->active_ops == 0u);
+        NET_TEST_CHECK(ns->bytes_read > 0u && ns->bytes_written > 0u);
+        NET_TEST_CHECK(ns->kevent_polls > 0u);
+    }
+
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    NET_TEST_CHECK(!loop.stats().has_value());
+}
+
+void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    // 1. IPv4 bidirectional + 0-byte datagram + MSG_TRUNC + leased shrink
+    auto srv4 = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    auto cli4 = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    NET_TEST_CHECK(srv4.has_value() && cli4.has_value());
+    auto srv4_addr = srv4->local_addr();
+    auto cli4_addr = cli4->local_addr();
+    NET_TEST_CHECK(srv4_addr.has_value() && cli4_addr.has_value());
+    NET_TEST_CHECK(srv4_addr->port > 0u && cli4_addr->port > 0u);
+
+    // Bidirectional datagram
+    const char payload[] = "udp-v4-ping";
+    constexpr std::size_t kPayLen = sizeof(payload) - 1u;
+    std::byte rx[64]{};
+    TaskRunner<cxx::Expected<UdpRecvResult, cxx::Error>> r_task;
+    r_task.start(udp_recv_task(*srv4, rx, sizeof(rx)));
+    auto s_res = drive_task(loop, udp_send_task(
+        *cli4, reinterpret_cast<const std::byte*>(payload), kPayLen, *srv4_addr));
+    NET_TEST_CHECK(s_res.has_value());
+    while (!r_task.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto rr = r_task.take_result();
+    NET_TEST_CHECK(rr.has_value() && rr->bytes == kPayLen && !rr->truncated);
+    NET_TEST_CHECK(rr->peer == *cli4_addr);
+    NET_TEST_CHECK(std::memcmp(rx, payload, kPayLen) == 0);
+
+    // 0-byte datagram fidelity (NOT EOF!)
+    r_task.start(udp_recv_task(*srv4, rx, sizeof(rx)));
+    auto s0 = drive_task(loop, udp_send_task(*cli4, nullptr, 0u, *srv4_addr));
+    NET_TEST_CHECK(s0.has_value());
+    while (!r_task.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto rr0 = r_task.take_result();
+    NET_TEST_CHECK(rr0.has_value() && rr0->bytes == 0u && !rr0->truncated && rr0->peer == *cli4_addr);
+
+    // MSG_TRUNC detection (send 32 bytes into 8-byte buffer)
+    std::byte big[32]{};
+    std::memset(big, 0xAB, sizeof(big));
+    std::byte tiny[8]{};
+    r_task.start(udp_recv_task(*srv4, tiny, sizeof(tiny)));
+    auto sb = drive_task(loop, udp_send_task(*cli4, big, sizeof(big), *srv4_addr));
+    NET_TEST_CHECK(sb.has_value());
+    while (!r_task.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto rrt = r_task.take_result();
+    NET_TEST_CHECK(rrt.has_value() && rrt->bytes == sizeof(tiny) && rrt->truncated);
+
+    // async_recv_from_leased: exact ByteGate shrink + 0-byte releases slab immediately
+    {
+        TaskRunner<cxx::Expected<LeasedDatagram, cxx::Error>> lr;
+        lr.start(udp_recv_leased_task(*srv4, loop, gate.ref(), 512));
+        auto sp = drive_task(loop, udp_send_task(
+            *cli4, reinterpret_cast<const std::byte*>(payload), kPayLen, *srv4_addr));
+        NET_TEST_CHECK(sp.has_value());
+        while (!lr.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto lres = lr.take_result();
+        NET_TEST_CHECK(lres.has_value() && lres->buf.valid() && !lres->truncated);
+        NET_TEST_CHECK(lres->buf.size() == kPayLen);
+        auto gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == static_cast<int64_t>(kPayLen));
+        lres->buf.reset();
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+
+        // 0-byte leased datagram releases slab & ByteGate lease immediately!
+        lr.start(udp_recv_leased_task(*srv4, loop, gate.ref(), 512));
+        auto sz = drive_task(loop, udp_send_task(*cli4, nullptr, 0u, *srv4_addr));
+        NET_TEST_CHECK(sz.has_value());
+        while (!lr.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto lres0 = lr.take_result();
+        NET_TEST_CHECK(lres0.has_value() && !lres0->buf.valid() && lres0->peer == *cli4_addr);
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+    }
+
+    // Timeout cancel & reuse on UdpSocket
+    {
+        auto tr = drive_task(loop, udp_recv_timeout_task(loop, eng.ref(), *srv4, rx, sizeof(rx)));
+        NET_TEST_CHECK(!tr.has_value() && tr.error() == cxx::Error::timeout);
+        NET_TEST_CHECK(loop.active_ops() == 0u);
+    }
+
+    // 2. IPv6 loopback (best-effort skip if host disables IPv6)
+    auto srv6 = UdpSocket::bind(loop, SocketAddr::loopback_v6(0u));
+    auto cli6 = UdpSocket::bind(loop, SocketAddr::loopback_v6(0u));
+    if (srv6.has_value() && cli6.has_value()) {
+        auto a6 = srv6->local_addr();
+        NET_TEST_CHECK(a6.has_value() && a6->is_v6() && a6->port > 0u);
+        const char p6[] = "udp-v6";
+        std::byte rx6[16]{};
+        TaskRunner<cxx::Expected<UdpRecvResult, cxx::Error>> r6;
+        r6.start(udp_recv_task(*srv6, rx6, sizeof(rx6)));
+        auto s6 = drive_task(loop, udp_send_task(
+            *cli6, reinterpret_cast<const std::byte*>(p6), 6u, *a6));
+        NET_TEST_CHECK(s6.has_value());
+        while (!r6.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto res6 = r6.take_result();
+        NET_TEST_CHECK(res6.has_value() && res6->bytes == 6u && std::memcmp(rx6, p6, 6u) == 0);
+        NET_TEST_CHECK(srv6->close().has_value());
+        NET_TEST_CHECK(cli6->close().has_value());
+    }
+
+    // Verify NetLoopStats recorded wake_triggers & bytes
+    auto ns = loop.stats();
+    NET_TEST_CHECK(ns.has_value());
+    NET_TEST_CHECK(ns->bytes_read > 0u && ns->bytes_written > 0u);
+    NET_TEST_CHECK(ns->wake_triggers > 0u || ns->ops_cancelled > 0u);
+
+#if !SLUICE_NET_TEST_TSAN
+    // Fork-guard check for UdpSocket
+    const pid_t pid = ::fork();
+    NET_TEST_CHECK(pid >= 0);
+    if (pid == 0) {
+        auto fr = srv4->try_recv_from(cxx::Span<std::byte>(rx, sizeof(rx)));
+        if (fr.has_value() || fr.error() != cxx::Error::fork_poisoned) {
+            ::_exit(30);
+        }
+        auto fc = srv4->close();
+        if (fc.has_value() || fc.error() != cxx::Error::fork_poisoned) {
+            ::_exit(31);
+        }
+        ::_exit(0);
+    }
+    int status = 0;
+    NET_TEST_CHECK(::waitpid(pid, &status, 0) == pid);
+    NET_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+
+    NET_TEST_CHECK(cli4->close().has_value());
+    NET_TEST_CHECK(srv4->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+} // namespace
+
+int main() {
+    test_unix_address_validation();
+
+    cxx::EngineConfig ecfg{};
+    ecfg.compute_threads = 2u;
+    auto eng = cxx::Engine::create(ecfg);
+    NET_TEST_CHECK(eng.has_value());
+
+    cxx::GateConfig gcfg{};
+    gcfg.total_bytes = 65536;
+    gcfg.fast_reserve_bytes = 16384;
+    gcfg.prealloc_lease_slots = 64u;
+    auto gate = cxx::ByteGate::create_ex(*eng, gcfg);
+    NET_TEST_CHECK(gate.has_value());
+
+    test_uds_full_suite(*eng, *gate);
+    test_udp_full_suite(*eng, *gate);
+
+    std::printf("test_net_uds_udp PASS\n");
+    return 0;
+}

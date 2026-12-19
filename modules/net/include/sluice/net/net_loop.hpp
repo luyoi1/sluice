@@ -145,7 +145,9 @@ public:
         n += reactor_.drain_local_ready_queue();
         n += reactor_.drain_cancel_queue();
         n += reactor_.drain_resume_queue();
-        n += cq_disp_.drain_once(cfg_.cq_drain_batch);
+        const std::size_t cq_pre = cq_disp_.drain_once(cfg_.cq_drain_batch);
+        reactor_.record_cq_events_drained(cq_pre);
+        n += cq_pre;
 
         // Step 2: Dekker StoreLoad barrier
         const bool has_pending =
@@ -173,7 +175,9 @@ public:
         // Step 5: Post-kevent drain pass
         n += reactor_.drain_cancel_queue();
         n += reactor_.drain_resume_queue();
-        n += cq_disp_.drain_once(cfg_.cq_drain_batch);
+        const std::size_t cq_post = cq_disp_.drain_once(cfg_.cq_drain_batch);
+        reactor_.record_cq_events_drained(cq_post);
+        n += cq_post;
         n += reactor_.drain_local_ready_queue();
 
         // Step 6: Recycle deferred closed fd slots
@@ -223,6 +227,16 @@ public:
     [[nodiscard]] const KqueueReactor& reactor() const noexcept { return reactor_; }
     [[nodiscard]] cxx::coro::CoroCqDispatcher& cq_dispatcher() noexcept { return cq_disp_; }
     [[nodiscard]] const cxx::coro::CoroCqDispatcher& cq_dispatcher() const noexcept { return cq_disp_; }
+
+    [[nodiscard]] cxx::Expected<NetLoopStats, cxx::Error> stats() const noexcept {
+        if (!initialized_ || shutdown_done_) {
+            return cxx::Error::invalid_arg;
+        }
+        if (reactor_.is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        return reactor_.stats();
+    }
 
     [[nodiscard]] uint32_t active_fds() const noexcept { return reactor_.active_fds(); }
     [[nodiscard]] uint32_t active_ops() const noexcept { return reactor_.active_ops(); }

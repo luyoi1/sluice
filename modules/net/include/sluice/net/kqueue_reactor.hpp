@@ -25,11 +25,30 @@ struct SLUICE_NET_API SocketApi {
     static cxx::Status  check_so_error(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Expected<std::size_t, cxx::Error> recv_nonblock(int32_t fd, void* buf, std::size_t len, int32_t& out_os_err) noexcept;
     static cxx::Expected<std::size_t, cxx::Error> send_nonblock(int32_t fd, const void* buf, std::size_t len, int32_t& out_os_err) noexcept;
+    static cxx::Expected<std::size_t, cxx::Error> writev_nonblock(int32_t fd, const IoVec* iovs, std::size_t iov_count, int32_t& out_os_err) noexcept;
     static cxx::Status  shutdown_write(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Status  close_raw(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Expected<Endpoint, cxx::Error> local_endpoint(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Expected<Endpoint, cxx::Error> peer_endpoint(int32_t fd, int32_t& out_os_err) noexcept;
     static bool         has_cloexec(int32_t fd) noexcept;
+
+    // Unix Domain Socket (AF_UNIX) API
+    static SocketResult create_uds_stream() noexcept;
+    static cxx::Status  bind_and_listen_uds(int32_t fd, const UnixAddress& addr, const UdsListenOptions& opts, int32_t& out_os_err) noexcept;
+    static SocketResult accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_peer) noexcept;
+    static cxx::Status  connect_uds_nonblock(int32_t fd, const UnixAddress& peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
+    static cxx::Status  unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept;
+    static cxx::Expected<UnixAddress, cxx::Error>   local_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
+    static cxx::Expected<UnixAddress, cxx::Error>   peer_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
+    static cxx::Expected<UnixPeerCreds, cxx::Error> peer_uds_creds(int32_t fd, int32_t& out_os_err) noexcept;
+
+    // UDP (SOCK_DGRAM) API
+    static SocketResult create_udp(uint8_t family) noexcept;
+    static cxx::Status  bind_udp(int32_t fd, SocketAddr local, const UdpOptions& opts, int32_t& out_os_err) noexcept;
+    static cxx::Expected<std::size_t, cxx::Error> recvfrom_nonblock(
+        int32_t fd, void* buf, std::size_t len, SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept;
+    static cxx::Expected<std::size_t, cxx::Error> sendto_nonblock(
+        int32_t fd, const void* buf, std::size_t len, SocketAddr peer, int32_t& out_os_err) noexcept;
 };
 
 struct ForkGuardApi {
@@ -63,10 +82,33 @@ public:
     }
 
     [[nodiscard]] int32_t  native_kq_fd() const noexcept { return kq_fd_; }
-    [[nodiscard]] uint32_t active_fds() const noexcept { return active_fds_; }
-    [[nodiscard]] uint32_t active_ops() const noexcept { return active_ops_; }
-    [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return kevent_wake_count_; }
-    [[nodiscard]] uint64_t stale_event_drops() const noexcept { return stale_event_drops_; }
+    [[nodiscard]] uint32_t active_fds() const noexcept { return active_fds_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t active_ops() const noexcept { return active_ops_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return kevent_polls_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t stale_event_drops() const noexcept { return stale_event_drops_.load(std::memory_order_relaxed); }
+
+    [[nodiscard]] NetLoopStats stats() const noexcept;
+
+    // T_reactor-only relaxed counter hooks (TSan-clean against concurrent stats() scrapes).
+    void record_bytes_read(std::size_t n) noexcept {
+        if (n > 0u) {
+            bytes_read_.store(bytes_read_.load(std::memory_order_relaxed) + static_cast<uint64_t>(n),
+                              std::memory_order_relaxed);
+        }
+    }
+    void record_bytes_written(std::size_t n) noexcept {
+        if (n > 0u) {
+            bytes_written_.store(bytes_written_.load(std::memory_order_relaxed) + static_cast<uint64_t>(n),
+                                 std::memory_order_relaxed);
+        }
+    }
+    void record_cq_events_drained(std::size_t n) noexcept {
+        if (n > 0u) {
+            cq_events_drained_.store(
+                cq_events_drained_.load(std::memory_order_relaxed) + static_cast<uint64_t>(n),
+                std::memory_order_relaxed);
+        }
+    }
 
     // Cross-thread safe wakeup (SLC_THREAD_CTX_IN_WAKE_FN legal: 0 locks, 0 allocs, 0 slc_* calls).
     static void wake_trampoline(void* ctx) noexcept;
@@ -149,7 +191,8 @@ private:
     void handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept;
     void complete_op_won_by_reactor(FdSlot& slot, IoOpNode* op, bool is_read,
                                     bool has_err, cxx::Error err, int32_t os_err,
-                                    std::size_t bytes, int32_t accepted_fd) noexcept;
+                                    std::size_t bytes, int32_t accepted_fd,
+                                    uint16_t result_flags = 0u) noexcept;
     void retire_op_and_enqueue_local(IoOpNode* op) noexcept;
     void complete_op_sync_in_close(IoOpNode* op) noexcept;
     void release_slot_storage() noexcept;
@@ -163,22 +206,33 @@ private:
     bool                     in_poll_ = false;
     uint32_t                 free_head_ = kInvalidSlot;
     uint32_t                 deferred_free_head_ = kInvalidSlot;
-    uint32_t                 active_fds_ = 0u;
-    uint32_t                 active_ops_ = 0u;
+    std::atomic<uint32_t>    active_fds_{0u};
+    std::atomic<uint32_t>    active_ops_{0u};
     std::size_t              changelist_len_ = 0u;
     PendingChange            changelist_[kChangelistCapacity]{};
 
     IoOpNode*                local_ready_head_ = nullptr;
     IoOpNode*                local_ready_tail_ = nullptr;
 
-    std::atomic<IoOpNode*>   cancel_head_{nullptr};
+    std::atomic<IoOpNode*>      cancel_head_{nullptr};
     std::atomic<NetResumeNode*> resume_head_{nullptr};
-    std::atomic<bool>        wake_pending_{false};
-    std::atomic<bool>        closed_{true};
-    std::atomic<uint32_t>    inflight_external_refs_{0u};
+    std::atomic<bool>           wake_pending_{false};
+    std::atomic<uint64_t>       wake_triggers_{0u};
+    std::atomic<bool>           closed_{true};
+    std::atomic<uint32_t>       inflight_external_refs_{0u};
 
-    uint64_t                 kevent_wake_count_ = 0u;
-    uint64_t                 stale_event_drops_ = 0u;
+    // Single-writer (T_reactor) relaxed atomic stats counters (zero RMW on arm64/x86_64).
+    std::atomic<uint64_t>    kevent_polls_{0u};
+    std::atomic<uint64_t>    kevent_events_dispatched_{0u};
+    std::atomic<uint64_t>    wake_events_received_{0u};
+    std::atomic<uint64_t>    bytes_read_{0u};
+    std::atomic<uint64_t>    bytes_written_{0u};
+    std::atomic<uint64_t>    read_throttles_{0u};
+    std::atomic<uint64_t>    read_resumes_{0u};
+    std::atomic<uint64_t>    ops_cancelled_{0u};
+    std::atomic<uint64_t>    stale_event_drops_{0u};
+    std::atomic<uint64_t>    cq_events_drained_{0u};
+    std::atomic<uint64_t>    resume_nodes_drained_{0u};
 };
 
 } // namespace net

@@ -21,6 +21,7 @@ namespace detail {
     case EALREADY:
     case EADDRINUSE:
     case EADDRNOTAVAIL:
+    case EEXIST:
         return cxx::Error::busy;
     case EINVAL:
     case EBADF:
@@ -28,6 +29,14 @@ namespace detail {
     case EAFNOSUPPORT:
     case EPROTONOSUPPORT:
     case EFAULT:
+    case ENAMETOOLONG:
+    case ENOTDIR:
+    case ELOOP:
+    case ENOTSOCK:
+    case ENOENT:
+    case EACCES:
+    case EPERM:
+    case EMSGSIZE:
         return cxx::Error::invalid_arg;
     case ENOMEM:
     case ENOBUFS:

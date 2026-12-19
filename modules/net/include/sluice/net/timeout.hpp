@@ -5,7 +5,6 @@
 #include <sluice/net/io_op.hpp>
 #include <sluice/net/kqueue_reactor.hpp>
 #include <sluice/net/net_loop.hpp>
-#include <sluice/net/tcp.hpp>
 
 #include <atomic>
 #include <coroutine>

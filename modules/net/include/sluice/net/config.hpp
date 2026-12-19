@@ -1,11 +1,14 @@
 #ifndef SLUICE_NET_CONFIG_HPP
 #define SLUICE_NET_CONFIG_HPP
 
+#include <sluice/cxx/expected.hpp>
+#include <sluice/cxx/span.hpp>
 #include <sluice/cxx/types.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #if defined(SLUICE_NET_STATIC) && SLUICE_NET_STATIC
 #  define SLUICE_NET_API
@@ -29,8 +32,64 @@ inline constexpr uint32_t kDefaultMaxFds = 1024u;
 inline constexpr uint32_t kMaxAllowedFds = 65536u;
 inline constexpr std::size_t kChangelistCapacity = 128u;
 inline constexpr std::size_t kPollEventBatchSize = 64u;
+inline constexpr std::size_t kMaxUnixPathLen = 103u;
+inline constexpr std::size_t kMaxIoVecs = 8u;
 
 struct FdSlot;
+
+struct IoVec {
+    const void* base = nullptr;
+    std::size_t len = 0u;
+};
+
+struct TextView {
+    const char* data = nullptr;
+    std::size_t size = 0u;
+
+    constexpr TextView() noexcept = default;
+    constexpr TextView(const char* p, std::size_t n) noexcept : data(p), size(n) {}
+
+    template <std::size_t N>
+    [[nodiscard]] static constexpr TextView literal(const char (&s)[N]) noexcept {
+        return TextView(s, (N > 0u && s[N - 1u] == '\0') ? (N - 1u) : N);
+    }
+
+    [[nodiscard]] static TextView from_cstr(const char* s) noexcept {
+        return (s != nullptr) ? TextView(s, std::strlen(s)) : TextView{};
+    }
+
+    [[nodiscard]] constexpr bool empty() const noexcept { return size == 0u; }
+    [[nodiscard]] constexpr cxx::Span<const char> span() const noexcept {
+        return cxx::Span<const char>(data, size);
+    }
+    [[nodiscard]] cxx::Span<const std::byte> as_bytes() const noexcept {
+        return cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(data), size);
+    }
+
+    [[nodiscard]] bool equals(TextView o) const noexcept {
+        return size == o.size && (size == 0u || std::memcmp(data, o.data, size) == 0);
+    }
+
+    [[nodiscard]] bool iequals_ascii(TextView o) const noexcept {
+        if (size != o.size) {
+            return false;
+        }
+        for (std::size_t i = 0u; i < size; ++i) {
+            unsigned char a = static_cast<unsigned char>(data[i]);
+            unsigned char b = static_cast<unsigned char>(o.data[i]);
+            if (a >= 'A' && a <= 'Z') {
+                a = static_cast<unsigned char>(a + ('a' - 'A'));
+            }
+            if (b >= 'A' && b <= 'Z') {
+                b = static_cast<unsigned char>(b + ('a' - 'A'));
+            }
+            if (a != b) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
 
 struct Endpoint {
     uint8_t  family = 0u;   // 4 = IPv4, 6 = IPv6
@@ -67,6 +126,25 @@ struct Endpoint {
         return ep;
     }
 
+    [[nodiscard]] static constexpr Endpoint any_v6(uint16_t port_host = 0u) noexcept {
+        Endpoint ep{};
+        ep.family = 6u;
+        ep.port = port_host;
+        return ep;
+    }
+
+    [[nodiscard]] static constexpr Endpoint from_ipv6(
+        const uint8_t (&bytes)[16], uint16_t port_host, uint32_t scope = 0u) noexcept {
+        Endpoint ep{};
+        ep.family = 6u;
+        ep.port = port_host;
+        ep.scope_id = scope;
+        for (std::size_t i = 0u; i < 16u; ++i) {
+            ep.addr[i] = bytes[i];
+        }
+        return ep;
+    }
+
     [[nodiscard]] constexpr bool is_v4() const noexcept { return family == 4u; }
     [[nodiscard]] constexpr bool is_v6() const noexcept { return family == 6u; }
     [[nodiscard]] constexpr bool valid() const noexcept { return family == 4u || family == 6u; }
@@ -89,6 +167,91 @@ struct Endpoint {
     }
 };
 
+using SocketAddr = Endpoint;
+
+static_assert(sizeof(SocketAddr) == 24u && alignof(SocketAddr) == 4u &&
+                  std::is_trivially_copyable_v<SocketAddr>,
+              "SocketAddr must remain a 24B trivially-copyable POD without sockaddr_storage");
+
+struct UnixAddress {
+    uint8_t len = 0u;                      // 1..103 when valid (0 = unbound/unnamed)
+    uint8_t pad[3]{};
+    char    path[kMaxUnixPathLen + 1u]{};  // Always NUL-terminated
+
+    [[nodiscard]] static cxx::Expected<UnixAddress, cxx::Error> from_path(
+        const char* data, std::size_t n) noexcept {
+        if (data == nullptr || n == 0u || n > kMaxUnixPathLen) {
+            return cxx::Error::invalid_arg;
+        }
+        // Reject embedded NUL bytes (no Linux abstract namespace on Darwin; prevents path truncation spoofing).
+        if (std::memchr(data, '\0', n) != nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+        UnixAddress out{};
+        out.len = static_cast<uint8_t>(n);
+        std::memcpy(out.path, data, n);
+        out.path[n] = '\0';
+        return out;
+    }
+
+    [[nodiscard]] static cxx::Expected<UnixAddress, cxx::Error> from_cstr(
+        const char* cstr) noexcept {
+        if (cstr == nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+        const std::size_t n = std::strlen(cstr);
+        return from_path(cstr, n);
+    }
+
+    [[nodiscard]] constexpr bool empty() const noexcept { return len == 0u; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return len > 0u && len <= kMaxUnixPathLen; }
+    [[nodiscard]] constexpr const char* c_str() const noexcept { return path; }
+    [[nodiscard]] constexpr std::size_t size() const noexcept { return len; }
+    [[nodiscard]] constexpr cxx::Span<const char> span() const noexcept {
+        return cxx::Span<const char>(path, len);
+    }
+
+    [[nodiscard]] bool operator==(const UnixAddress& other) const noexcept {
+        return len == other.len && (len == 0u || std::memcmp(path, other.path, len) == 0);
+    }
+
+    [[nodiscard]] bool operator!=(const UnixAddress& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+struct UnixPeerCreds {
+    uint32_t euid = 0u;
+    uint32_t egid = 0u;
+    int32_t  pid = -1; // Populated via LOCAL_PEERPID on Darwin (-1 if unavailable)
+};
+
+enum class UdsBindMode : uint8_t {
+    fail_if_exists = 0u, // Never unlink pre-existing path (EADDRINUSE -> Error::busy)
+    unlink_stale   = 1u, // Default: lstat == S_IFSOCK && nonblock probe connect -> ECONNREFUSED => unlink
+    unlink_always  = 2u, // If lstat == S_IFSOCK => unlink (still NEVER unlinks non-socket files)
+};
+
+struct UdsListenOptions {
+    int32_t     backlog = 128;
+    UdsBindMode bind_mode = UdsBindMode::unlink_stale;
+    bool        unlink_on_close = true; // Skipped automatically if fork-poisoned!
+};
+
+struct UdpOptions {
+    bool    reuse_addr = false;
+    bool    reuse_port = false;
+    bool    ipv6_only = true; // Applied via IPV6_V6ONLY on AF_INET6 sockets
+    int32_t rcvbuf = 0;       // > 0 applies SO_RCVBUF
+    int32_t sndbuf = 0;       // > 0 applies SO_SNDBUF
+};
+
+struct UdpRecvResult {
+    std::size_t bytes = 0u;
+    SocketAddr  peer{};
+    bool        truncated = false; // True if kernel set MSG_TRUNC
+};
+
 struct ListenOptions {
     int32_t backlog = 128;
     bool    reuse_addr = true;
@@ -97,9 +260,28 @@ struct ListenOptions {
 };
 
 struct NetLoopConfig {
-    uint32_t            max_fds = kDefaultMaxFds;
-    std::size_t         cq_drain_batch = 64u;
-    cxx::Span<FdSlot>   external_slots{};
+    uint32_t          max_fds = kDefaultMaxFds;
+    std::size_t       cq_drain_batch = 64u;
+    cxx::Span<FdSlot> external_slots{};
+};
+
+struct NetLoopStats {
+    uint32_t slot_capacity = 0u;
+    uint32_t active_fds = 0u;
+    uint32_t active_ops = 0u;
+    uint32_t inflight_external_refs = 0u;
+    uint64_t kevent_polls = 0u;             // total wait_and_dispatch() calls returning nev >= 0
+    uint64_t kevent_events_dispatched = 0u; // total kevent readiness/wake events dispatched
+    uint64_t wake_triggers = 0u;            // EVFILT_USER kernel NOTE_TRIGGER calls (cross-thread notify_wake)
+    uint64_t wake_events_received = 0u;     // EVFILT_USER events observed on T_reactor
+    uint64_t bytes_read = 0u;               // total socket bytes received (fast try_read + reactor read)
+    uint64_t bytes_written = 0u;            // total socket bytes sent (fast try_write + reactor write)
+    uint64_t read_throttles = 0u;           // EVFILT_READ transitions active -> suspended (ByteGate backpressure)
+    uint64_t read_resumes = 0u;             // EVFILT_READ transitions suspended -> active
+    uint64_t ops_cancelled = 0u;            // ops retired via cancel_head_
+    uint64_t stale_event_drops = 0u;        // generation-mismatched stale kevents dropped
+    uint64_t cq_events_drained = 0u;        // events drained from CoroCqDispatcher in poll_once()
+    uint64_t resume_nodes_drained = 0u;     // cross-thread NetResumeNodes drained on T_reactor
 };
 
 struct SocketResult {

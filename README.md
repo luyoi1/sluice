@@ -26,8 +26,9 @@
 | **Pure C99** | `<sluice/sluice_c.h>` | `Sluice::c` | `pkg-config --cflags --libs sluice` | `-std=c99 -Werror` clean, 93 versioned C symbols (`SLUICE_1.0`..`1.7`) |
 | **First-Class C++17/20** | `<sluice/cxx.hpp>` (+ optional `<sluice/cxx/exceptions.hpp>`) | `Sluice::cxx` | `pkg-config --cflags --libs sluice` | 16 core no-exception/no-RTTI headers (incl. `timer.hpp`, `Sluice::execution`); opt-in exceptions |
 | **Native C++20 Coroutines** | `<sluice/cxx/coro.hpp>` (+ optional `<sluice/cxx/coro_exceptions.hpp>`) | `Sluice::cxx_coro` | `pkg-config --cflags --libs sluice` | Zero-alloc inline `slc_op_storage_t` awaiters, `CoroFrameArena`, `CoroScope`, `when_all`, `CancelScope`, `sleep_for`/`with_timeout`, `CommitterReadyWaitState` |
-| **P2300 Sender/Receiver** | `<sluice/execution.hpp>` | `Sluice::execution` | `pkg-config --cflags --libs sluice` | Zero-alloc P2300 Sender/Receiver adapter over Sluice primitives |
-| **Standalone Asio** | `<sluice/asio.hpp>` | `Sluice::asio` | — | Enabled via `find_package(Sluice CONFIG REQUIRED COMPONENTS Asio)`; `SLUICE_1.0`–`1.4`, zero hidden threads |
+| **P2300 Sender/Receiver** | `<sluice/execution.hpp>` | `Sluice::execution` | `pkg-config --cflags --libs sluice` | Zero-alloc P2300 Phase B adapter (environments, `inplace_stop_token`, `when_all`/`let_value`/`upon_stopped`/`starts_on`/`continues_on`, P3149 `counting_scope`) |
+| **Opt-in Telemetry (`v0.10.0`)** | `<sluice/telemetry.hpp>` | `Sluice::telemetry` | `pkg-config --cflags --libs sluice-telemetry` | `-DSLUICE_BUILD_MODULE_TELEMETRY=ON` (default `OFF`): zero-dep Prometheus, OTLP & Perfetto `.pftrace` exporters |
+| **Standalone Asio** | `<sluice/asio.hpp>` | `Sluice::asio` | — | Enabled via `find_package(Sluice CONFIG REQUIRED COMPONENTS Asio)`; `SLUICE_1.0`–`1.7` free-function wrappers (`cq_stats`, `engine_latency`, trace), zero `1.0` creep, zero hidden threads |
 | **Legacy C++ Wrapper** | `<sluice/sluice.hpp>` | `Sluice::sluice` | `pkg-config --cflags --libs sluice` | v0.1–v0.8 backward compatibility |
 
 **Entry A — Pure C99 (`<sluice/sluice_c.h>` + `Sluice::c`)**:

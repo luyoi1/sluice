@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.9.0 LANGUAGES C CXX)
+project(sluice VERSION 0.10.0 LANGUAGES C CXX)
 
 # CMake 3.20 predates PROJECT_IS_TOP_LEVEL (added in 3.21).
 set(_sluice_is_top_level OFF)

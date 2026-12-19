@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-19
+
+### Added
+- **Modular CMake, `BUILD_SHARED_LIBS` Interop & Packaging (`CMakeLists.txt`, `cmake/`, `modules/`, `packaging/`)**:
+  - Modularized root `CMakeLists.txt` (2873L → 284L) into `cmake/Sluice{Sanitizers,TestHooks,AsioResolve,PkgConfig}.cmake`, `cmake/sluice-module.pc.in`, `tests/CMakeLists.txt` + `tests/cmake/*.cmake`, `examples/CMakeLists.txt`, `benchmarks/CMakeLists.txt`, and `modules/CMakeLists.txt` (`SLUICE_BUILD_MODULE_{TELEMETRY,MICRO,NET,CORO_EXT}`, default `OFF`, zero impact on `SLUICE_1.0`..`1.7` 93-symbol exports).
+  - Added `BUILD_SHARED_LIBS` interop, `SLUICE_INSTALL`, `sluice_install_module(...)`, `SluiceConfig.cmake` module discovery (`Sluice_<mod>_FOUND` / `SLUICE_ENABLED_MODULES`), `packaging/vcpkg/`, `packaging/conan/`, offline `FetchContent` smoke test (`tests/packaging/fetchcontent_smoke/`), and `tests/scripts/test_install_package.sh --with-modules/--with-fetchcontent`.
+- **Opt-In Telemetry Module & Perfetto `.pftrace` Emitter (`modules/telemetry/`, `tools/sluice_trace_analyze.py`)**:
+  - Added header-only `Sluice::telemetry` (`-fno-exceptions -fno-rtti` clean, `LABELS "mod_telemetry"`): zero-dep Protobuf wire encoder (`wire.hpp`), Prometheus text exposition (`prometheus.hpp`, relaxed-atomic `effective_count` consistency), OTLP metrics/traces (`otlp.hpp`), and Perfetto `.pftrace` batch/stream writer (`pftrace.hpp`).
+  - Added `--pftrace <out.pftrace>` zero-dep Protobuf wire emitter to `tools/sluice_trace_analyze.py` and verified C++ ↔ Python wire parity via `modules/telemetry/tests/test_pftrace_cli.py`.
+- **`Sluice::execution` Phase B (`include/sluice/execution.hpp`, `tests/test_v010_execution_phaseb.cc`)**:
+  - Added queryable environments (`empty_env`, `prop`, `env`, `forwarding_query`, `get_stop_token`, `get_scheduler`, `get_completion_scheduler`, `get_forward_progress_guarantee`), zero-alloc `inplace_stop_source` / `inplace_stop_token` / `inplace_stop_callback` (re-entrant & cross-thread dtor sync), 3-clause-safe `ExecOpLifecycle` cancellation bridge across `ScheduleAfterOp`/`GateAcquireOp`/`PermitAcquireOp`, zero-alloc combinators (`upon_stopped`, `let_value`, `when_all`, `starts_on`, `continues_on`), and P3149 `counting_scope` (`ScopeSlab`, `SpawnSlot`, aligned `HeapSpawnOp` allocation).
+  - Added `test_v010_execution_phaseb` (`SLUICE_CXX_FORBID_HEAP_ALLOC=1`) and `test_v010_execution_phaseb_exc` (including over-aligned `alignas(64)` `HeapSpawnOp` coverage).
+- **Zero-ABI Asio `SLUICE_1.6/1.7` Wrappers, Flagship Pipeline & Benchmark Harness (`include/sluice/asio.hpp`, `examples/`, `benchmarks/`)**:
+  - Added `asio::cq_stats()` (reads `state_->cq_` directly without setting `kExposedBit` so non-finalizing `async_close_and_quiesce()` stays safe), `asio::engine_latency()`, `asio::set_trace_mask()`, `asio::get_trace_mask()`, and `asio::drain_trace()`. Expanded `tests/scripts/check_asio_1_0_symbols.py` with `TU-5` and 3 new negative controls (5 TUs × 4 configs + 10 negative controls); added `tests/test_v010_asio_v17_mock.cc`.
+  - Added `examples/flagship_streaming_pipeline.cc` (5-stage `N=24` showcase with `SLUICE_1.7` timeout outlier, `ManualPullSession`, side-by-side Markdown comparison vs `naive_unbounded`, JSON/summary export, optional `Sluice::telemetry` hook) and `benchmarks/micro_vs_core_bench.cc` comparative benchmark harness skeleton (`--smoke` in CTest).
+
+### Fixed
+- **Over-Aligned `HeapSpawnOp` Allocation (`include/sluice/execution.hpp`)**: Branch on `if constexpr (alignof(OpT) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)` to use aligned `::operator new`/`::operator delete` with `std::align_val_t` when spawning senders capturing over-aligned types (e.g. `alignas(64)`).
+
 ## [0.9.0] - 2026-12-19
 
 ### Added

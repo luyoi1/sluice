@@ -10,7 +10,12 @@
 namespace sluice {
 namespace core {
 
+/* Darwin TLV storage only guarantees 16-byte alignment; cap alignas on Apple for UBSan cleanliness. */
+#if defined(__APPLE__)
+struct alignas(16) TlsSlotState {
+#else
 struct alignas(32) TlsSlotState {
+#endif
     void*    engine;
     void*    timer_heap;
     uint32_t slot_id;

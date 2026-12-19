@@ -15,6 +15,18 @@
 
 namespace sluice {
 namespace coro_ext {
+
+// Tag indicating resume target should be inherited from CoroEnv
+// (prefers CoroEnv::cq_disp when non-null, else CoroEnv::engine_sched).
+struct EnvResumeTarget {};
+
+// Return status for SelectBranchTraits<Branch>::arm().
+enum class SelectArmStatus : uint8_t {
+    armed         = 0u, // Live in backend; MUST eventually invoke ctx.notify_won/lost OR be cancelled
+    completed_won = 1u, // Won synchronously inside arm(); backend NOT armed (no unit kept)
+    aborted_lost  = 2u, // Another branch already won winner_; backend NOT armed (no unit kept)
+};
+
 namespace detail {
 
 inline void cpu_relax() noexcept {
@@ -43,6 +55,158 @@ public:
 private:
     std::atomic_flag& flag_;
 };
+
+// Writer-preferring RW spinlock (TSan-clean release/acquire on state_).
+class RwSpinLock {
+    static constexpr uint32_t kWriterActive = 0x80000000u;
+    static constexpr uint32_t kReaderMask   = 0x7FFFFFFFu;
+
+public:
+    constexpr RwSpinLock() noexcept = default;
+    RwSpinLock(const RwSpinLock&) = delete;
+    RwSpinLock& operator=(const RwSpinLock&) = delete;
+
+    void lock_shared() noexcept {
+        for (;;) {
+            if (pending_writers_.load(std::memory_order_acquire) == 0u) {
+                uint32_t s = state_.load(std::memory_order_relaxed);
+                if ((s & kWriterActive) == 0u && s < kReaderMask) {
+                    if (state_.compare_exchange_weak(
+                            s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            cpu_relax();
+        }
+    }
+
+    void unlock_shared() noexcept {
+        state_.fetch_sub(1u, std::memory_order_release);
+    }
+
+    void lock_exclusive() noexcept {
+        pending_writers_.fetch_add(1u, std::memory_order_acq_rel);
+        uint32_t expected = 0u;
+        while (!state_.compare_exchange_weak(
+            expected, kWriterActive, std::memory_order_acquire, std::memory_order_relaxed)) {
+            expected = 0u;
+            cpu_relax();
+        }
+        pending_writers_.fetch_sub(1u, std::memory_order_release);
+    }
+
+    void unlock_exclusive() noexcept {
+        state_.fetch_and(~kWriterActive, std::memory_order_release);
+    }
+
+private:
+    std::atomic<uint32_t> state_{0u};
+    std::atomic<uint32_t> pending_writers_{0u};
+};
+
+class RwReadLockGuard {
+public:
+    explicit RwReadLockGuard(RwSpinLock& lk) noexcept : lk_(lk) {
+        lk_.lock_shared();
+    }
+    RwReadLockGuard(const RwReadLockGuard&) = delete;
+    RwReadLockGuard& operator=(const RwReadLockGuard&) = delete;
+    ~RwReadLockGuard() noexcept {
+        lk_.unlock_shared();
+    }
+
+private:
+    RwSpinLock& lk_;
+};
+
+class RwWriteLockGuard {
+public:
+    explicit RwWriteLockGuard(RwSpinLock& lk) noexcept : lk_(lk) {
+        lk_.lock_exclusive();
+    }
+    RwWriteLockGuard(const RwWriteLockGuard&) = delete;
+    RwWriteLockGuard& operator=(const RwWriteLockGuard&) = delete;
+    ~RwWriteLockGuard() noexcept {
+        lk_.unlock_exclusive();
+    }
+
+private:
+    RwSpinLock& lk_;
+};
+
+// Shared waiter & Claim-Before-Pop select coordination substrate.
+inline constexpr uint32_t kSelectUnclaimed       = UINT32_MAX;
+inline constexpr uint32_t kSelectWinnerCancelled = UINT32_MAX - 1u;
+
+enum class WaiterState : uint8_t {
+    idle           = 0u,
+    queued         = 1u,
+    claimed_peer   = 2u,
+    claimed_cancel = 3u,
+};
+
+struct IntrusiveWaiterBase {
+    using DispatchFn    = void (*)(IntrusiveWaiterBase* self) noexcept;
+    // Returns true iff the batch waiter has filled its target K and must now be unlinked & woken.
+    using BatchAcceptFn = bool (*)(IntrusiveWaiterBase* self, void* item_ptr, bool is_copy) noexcept;
+
+    IntrusiveWaiterBase*   prev            = nullptr; // +0  (8B)
+    IntrusiveWaiterBase*   next            = nullptr; // +8  (8B)
+    DispatchFn             dispatch_fn     = nullptr; // +16 (8B)
+    BatchAcceptFn          batch_accept_fn = nullptr; // +24 (8B) nullptr for 1-item & select waiters
+    void*                  item_slot       = nullptr; // +32 (8B) Channel: SlotStorage<T>* or T*; Watch: uint64_t*
+    void*                  owner           = nullptr; // +40 (8B)
+    std::atomic<uint32_t>* select_winner   = nullptr; // +48 (8B) nullptr for standalone & batch waiters
+    uint32_t               select_branch   = 0u;      // +56 (4B) branch index in [0, N)
+    slc_err_t              result_ec       = SLC_OK;  // +60 (4B)
+    std::atomic<uint8_t>   state{static_cast<uint8_t>(WaiterState::idle)}; // +64 (1B)
+    bool                   in_queue        = false;   // +65 (1B)
+    bool                   item_is_raw     = false;   // +66 (1B) true iff item_slot points directly to T (send_ref)
+    // 5B tail padding -> sizeof == 72 B, alignof == 8 B on 64-bit
+};
+
+using ChannelWaiterBase = IntrusiveWaiterBase;
+
+// Atomically claims a waiter under its owning queue lock.
+// Standalone waiters (select_winner == nullptr) always succeed immediately.
+// Select waiters MUST win winner_->CAS(kSelectUnclaimed, select_branch) BEFORE
+// any item is popped, moved, or consumed.
+[[nodiscard]] inline bool try_claim_waiter_locked(IntrusiveWaiterBase* w) noexcept {
+    if (w->select_winner == nullptr) {
+        return true;
+    }
+    uint32_t expected = kSelectUnclaimed;
+    return w->select_winner->compare_exchange_strong(
+        expected,
+        w->select_branch,
+        std::memory_order_acq_rel,
+        std::memory_order_acquire);
+}
+
+inline void append_wake_list(IntrusiveWaiterBase*& head,
+                             IntrusiveWaiterBase*& tail,
+                             IntrusiveWaiterBase* w) noexcept {
+    w->prev = nullptr;
+    w->next = nullptr;
+    if (tail != nullptr) {
+        tail->next = w;
+    } else {
+        head = w;
+    }
+    tail = w;
+}
+
+inline void dispatch_detached_list(IntrusiveWaiterBase* list) noexcept {
+    while (list != nullptr) {
+        // Must read `next` strictly before dispatch_fn (waiter's frame may be destroyed after).
+        IntrusiveWaiterBase* const next = list->next;
+        list->next = nullptr;
+        list->dispatch_fn(list);
+        list = next;
+    }
+}
 
 template <typename T>
 class SlotStorage {
@@ -263,6 +427,200 @@ inline void post_engine_resume(slc_engine_t eng,
     if (post_rc != SLC_OK && post_rc != SLC_ERR_FORK_POISONED) {
         ::sluice::cxx::detail::fatal_dtor_error(
             "coro_ext::dispatch_resume", ::sluice::cxx::from_raw_error(post_rc));
+    }
+}
+
+template <typename Owner, typename ResumeTarget>
+struct ChannelTargetState;
+
+template <typename Owner>
+struct ChannelTargetState<Owner, ::sluice::cxx::coro::EngineScheduler> {
+    ::sluice::cxx::coro::EngineScheduler sched{};
+    ::sluice::cxx::TrackedOpGuard        tracked{};
+    ::sluice::cxx::TaskNode              resume_node{};
+
+    explicit ChannelTargetState(::sluice::cxx::coro::EngineScheduler s) noexcept : sched(s) {}
+
+    void bind_env(const ::sluice::cxx::coro::CoroEnv*) noexcept {}
+
+    [[nodiscard]] bool acquire_ready_guard(slc_err_t&) noexcept { return true; }
+
+    [[nodiscard]] bool target_valid() const noexcept { return sched.valid(); }
+
+    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
+        auto g = ::sluice::cxx::TrackedOpGuard::begin(sched.engine);
+        if (!g) {
+            return ::sluice::cxx::to_raw(g.error());
+        }
+        tracked = std::move(*g);
+        return SLC_OK;
+    }
+
+    void release_guard() noexcept {
+        (void)tracked.end();
+    }
+
+    void dispatch_resume(Owner*, std::coroutine_handle<> coro) noexcept {
+        const slc_engine_t eng = tracked.release();
+        post_engine_resume(eng, resume_node, sched, coro);
+    }
+};
+
+template <typename Owner>
+struct ChannelTargetState<Owner, ::sluice::cxx::coro::CoroCqDispatcher*> {
+    ::sluice::cxx::coro::CoroCqDispatcher* cq_disp = nullptr;
+    CqUsageGuard                           cq_usage{};
+    OwnedCqRecord<Owner>                   cq_rec{};
+
+    explicit ChannelTargetState(::sluice::cxx::coro::CoroCqDispatcher* d) noexcept : cq_disp(d) {}
+
+    void bind_env(const ::sluice::cxx::coro::CoroEnv*) noexcept {}
+
+    [[nodiscard]] bool acquire_ready_guard(slc_err_t& out_ec) noexcept {
+        // B04-R2-02: Acquire CQ user guard BEFORE valid() probe.
+        if (!cq_usage.acquire(cq_disp)) {
+            out_ec = (cq_disp == nullptr) ? SLC_ERR_INVALID_ARG : SLC_ERR_ENGINE_CLOSING;
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool target_valid() const noexcept {
+        return cq_disp != nullptr && cq_disp->valid();
+    }
+
+    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
+        return cq_usage.active() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
+    }
+
+    void release_guard() noexcept {
+        cq_usage.release();
+    }
+
+    static void deferred_resume_dispatch(::sluice::cxx::coro::CoroCqRecord* rec,
+                                         const slc_cq_event_t*) noexcept {
+        auto* self = static_cast<OwnedCqRecord<Owner>*>(rec)->owner;
+        const std::coroutine_handle<> h = self->coro_;
+        // B04-R2-05: Release CQ guard before resuming coroutine.
+        self->target_.cq_usage.release();
+        h.resume();
+    }
+
+    void dispatch_resume(Owner* owner, std::coroutine_handle<>) noexcept {
+        cq_rec.owner = owner;
+        cq_rec.dispatch_fn = &ChannelTargetState::deferred_resume_dispatch;
+        cq_disp->enqueue_deferred(&cq_rec);
+    }
+};
+
+template <typename Owner>
+struct ChannelTargetState<Owner, EnvResumeTarget> {
+    ::sluice::cxx::coro::EngineScheduler   sched{};
+    ::sluice::cxx::coro::CoroCqDispatcher* cq_disp    = nullptr;
+    ::sluice::cxx::TrackedOpGuard          tracked{};
+    CqUsageGuard                           cq_usage{};
+    ::sluice::cxx::TaskNode                resume_node{};
+    OwnedCqRecord<Owner>                   cq_rec{};
+    bool                                   use_cq     = false;
+    bool                                   has_target = false;
+
+    explicit ChannelTargetState(EnvResumeTarget) noexcept {}
+
+    void bind_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
+        if (env == nullptr) {
+            return;
+        }
+        if (env->cq_disp != nullptr) {
+            cq_disp = env->cq_disp;
+            use_cq = true;
+            has_target = true;
+        } else if (env->engine_sched != nullptr) {
+            sched = *env->engine_sched;
+            use_cq = false;
+            has_target = true;
+        }
+    }
+
+    [[nodiscard]] bool acquire_ready_guard(slc_err_t& out_ec) noexcept {
+        if (!has_target) {
+            out_ec = SLC_ERR_INVALID_ARG;
+            return false;
+        }
+        if (use_cq) {
+            if (!cq_usage.acquire(cq_disp)) {
+                out_ec = (cq_disp == nullptr) ? SLC_ERR_INVALID_ARG : SLC_ERR_ENGINE_CLOSING;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool target_valid() const noexcept {
+        if (!has_target) {
+            return false;
+        }
+        return use_cq ? (cq_disp != nullptr && cq_disp->valid()) : sched.valid();
+    }
+
+    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
+        if (use_cq) {
+            return cq_usage.active() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
+        }
+        auto g = ::sluice::cxx::TrackedOpGuard::begin(sched.engine);
+        if (!g) {
+            return ::sluice::cxx::to_raw(g.error());
+        }
+        tracked = std::move(*g);
+        return SLC_OK;
+    }
+
+    void release_guard() noexcept {
+        if (use_cq) {
+            cq_usage.release();
+        } else {
+            (void)tracked.end();
+        }
+    }
+
+    static void deferred_resume_dispatch(::sluice::cxx::coro::CoroCqRecord* rec,
+                                         const slc_cq_event_t*) noexcept {
+        auto* self = static_cast<OwnedCqRecord<Owner>*>(rec)->owner;
+        const std::coroutine_handle<> h = self->coro_;
+        // B04-R2-05: Release CQ guard before resuming coroutine.
+        self->target_.cq_usage.release();
+        h.resume();
+    }
+
+    void dispatch_resume(Owner* owner, std::coroutine_handle<> coro) noexcept {
+        if (use_cq) {
+            cq_rec.owner = owner;
+            cq_rec.dispatch_fn = &ChannelTargetState::deferred_resume_dispatch;
+            cq_disp->enqueue_deferred(&cq_rec);
+        } else {
+            const slc_engine_t eng = tracked.release();
+            post_engine_resume(eng, resume_node, sched, coro);
+        }
+    }
+};
+
+template <typename U>
+inline constexpr bool kIsChannelTargetType =
+    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::EngineScheduler> ||
+    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::CoroCqDispatcher> ||
+    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::CoroCqDispatcher*> ||
+    std::is_same_v<std::decay_t<U>, EnvResumeTarget>;
+
+template <typename T>
+[[nodiscard]] constexpr auto normalize_resume_target(T&& t) noexcept {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_same_v<D, ::sluice::cxx::coro::CoroCqDispatcher>) {
+        return &t;
+    } else if constexpr (std::is_same_v<D, ::sluice::cxx::coro::CoroCqDispatcher*>) {
+        return t;
+    } else if constexpr (std::is_same_v<D, ::sluice::cxx::coro::EngineScheduler>) {
+        return t;
+    } else {
+        return EnvResumeTarget{};
     }
 }
 

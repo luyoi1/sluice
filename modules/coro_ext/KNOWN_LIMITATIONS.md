@@ -9,3 +9,21 @@
 4. **No synchronous inline resume**: `EnvResumeTarget` requires either `CoroEnv::cq_disp` or `CoroEnv::engine_sched`; if neither is present, `send`/`recv` return `Error::invalid_arg` rather than resuming inline on a peer or cancel-callback stack.
 5. **Arena alignment & `-O0` sanitizer sizing**: Custom `CoroFrameArena` instances must provide 64-byte aligned blocks (`kMaxFrameAlignment = 64`). Under unoptimized (`-O0`) ASan/UBSan builds, coroutine frames embedding `TimedChannelAwaiter` or `GateAcquireAwaiter` require >= 64 KiB pool slots (`CoroFramePool<65536u, N>`).
 6. **Single-consumer `AsyncGenerator<T>`**: `AsyncGenerator<T>` is single-consumer, non-thread-safe across concurrent `next()` calls on the same generator instance. Cross-thread fan-out/fan-in should use `AsyncChannel<T, Capacity>` with `from_channel` / `to_channel`.
+
+## Phase 2 Additions (`v0.12.0`: `select`, `Watch<T>`, `batch_channel_recv`)
+
+7. **Header stdlib allowlist & zero-heap guarantee**: `select.hpp`, `watch.hpp`, and `batch.hpp` stay strictly within `coro.hpp`'s stdlib include allowlist (no `<variant>`, `<optional>`, `<vector>`, `<mutex>`, `<algorithm>`, `<concepts>`). All Phase 2 awaiters, `SelectResult`, `Watch`, `InlineBatch`, and `SelectBranchTraits::state_type` enforce `alignof <= kMaxFrameAlignment` (64 B).
+8. **`select` constraints & active destruction**:
+   - `select` requires at least 1 branch (`static_assert`), allows at most 1 `select_default()` branch (always probed strictly last, even under `SelectPolicy::round_robin`).
+   - Destroying `SelectAwaiter` while `remaining_ != 0` invokes `fatal_dtor_error("SelectAwaiter", Error::busy)`.
+   - Custom external branches plugging in via `SelectBranchTraits<Branch>` (e.g., `modules/net` non-destructive readiness awaiters) must uphold Claim-Before-Pop (`ctx.try_claim_win()` before destructive consumption) and guarantee exactly one of `{ctx.notify_won/lost(), try_cancel() returning true}` fires per `SelectArmStatus::armed`.
+9. **`Watch<T>` & `WatchReadGuard<T>`**:
+   - `WatchReadGuard<T>` is non-movable and holds `Watch<T>::rw_lock_` in shared mode; **never hold it across a `co_await` suspension point**.
+   - `Watch::modify(fn)` holds `rw_lock_` (exclusive) then `waiter_lock_`; `fn` must be `noexcept` and must not re-enter the same `Watch`.
+   - Destroying `Watch<T>` or `WatchChangedAwaiter` while waiters remain active invokes `fatal_dtor_error(..., Error::busy)`.
+   - Final-update-before-close drain: `changed()` / `has_changed()` / `watch_changed()` always deliver any unseen version (`version != seen_version`) before reporting `Error::engine_closing`.
+10. **`batch_channel_recv` & `InlineBatch<T, MaxK>`**:
+    - `batch_channel_recv(Span<T>)` requires `nothrow_move_assignable_v<T>`; use `InlineBatch<T, MaxK>` for move-only or non-assignable types (such as `LeasedItem<Payload>`).
+    - Large `InlineBatch<T, MaxK>` buffers should be owned outside the coroutine frame (passed by reference) to avoid coroutine frame bloat.
+    - Timer windowing starts on the consumer's `await_suspend` (`from_start`), never inside a producer's `try_send()`. Use `batch_channel_recv_from_first` (or `co_await ch.recv()` + `co_await batch_channel_recv()`) for wait-for-first + coalesce semantics.
+    - Under unoptimized (`-O0`) ASan/UBSan builds, `BatchRecvAwaiter` / `WatchChangedAwaiter` tests require >= 64 KiB pool slots (`CoroFramePool<65536u, N>`), and multi-branch `select` drivers require >= 128 KiB pool slots (`CoroFramePool<131072u, N>`).

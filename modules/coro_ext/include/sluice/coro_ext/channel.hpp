@@ -17,62 +17,73 @@
 namespace sluice {
 namespace coro_ext {
 
-// Tag indicating resume target should be inherited from CoroEnv
-// (prefers CoroEnv::cq_disp when non-null, else CoroEnv::engine_sched).
-struct EnvResumeTarget {};
-
 template <typename T, std::size_t Capacity>
 class AsyncChannel;
 
 namespace detail {
 
-enum class WaiterState : uint8_t {
-    idle           = 0u,
-    queued         = 1u,
-    claimed_peer   = 2u,
-    claimed_cancel = 3u,
-};
-
-struct ChannelWaiterBase {
-    using DispatchFn = void (*)(ChannelWaiterBase* self) noexcept;
-
-    ChannelWaiterBase*   prev        = nullptr;
-    ChannelWaiterBase*   next        = nullptr;
-    DispatchFn           dispatch_fn = nullptr;
-    void*                item_slot   = nullptr;
-    void*                owner       = nullptr;
-    std::atomic<uint8_t> state{static_cast<uint8_t>(WaiterState::idle)};
-    bool                 in_queue    = false;
-    slc_err_t            result_ec   = SLC_OK;
-};
-
 template <typename T>
 struct ChannelAccess {
     template <std::size_t Cap>
-    static void enqueue_send_locked(AsyncChannel<T, Cap>& ch, ChannelWaiterBase* w) noexcept {
+    static void enqueue_send_locked(AsyncChannel<T, Cap>& ch, IntrusiveWaiterBase* w) noexcept {
         ch.enqueue_send_locked(w);
     }
     template <std::size_t Cap>
-    static void enqueue_recv_locked(AsyncChannel<T, Cap>& ch, ChannelWaiterBase* w) noexcept {
+    static void enqueue_recv_locked(AsyncChannel<T, Cap>& ch, IntrusiveWaiterBase* w) noexcept {
         ch.enqueue_recv_locked(w);
     }
     template <std::size_t Cap>
-    static void unlink_waiter_locked(AsyncChannel<T, Cap>& ch, ChannelWaiterBase* w) noexcept {
+    static void unlink_waiter_locked(AsyncChannel<T, Cap>& ch, IntrusiveWaiterBase* w) noexcept {
         ch.unlink_waiter_locked(w);
     }
     template <std::size_t Cap>
     static bool try_send_locked(AsyncChannel<T, Cap>& ch,
                                 SlotStorage<T>& src,
-                                ChannelWaiterBase*& out_wake,
+                                IntrusiveWaiterBase*& wake_head,
+                                IntrusiveWaiterBase*& wake_tail,
                                 slc_err_t& out_ec) noexcept {
-        return ch.try_send_locked(src, out_wake, out_ec);
+        return ch.try_send_locked(src, wake_head, wake_tail, out_ec);
     }
     template <std::size_t Cap>
     static bool try_recv_locked(AsyncChannel<T, Cap>& ch,
                                 SlotStorage<T>& dst,
-                                ChannelWaiterBase*& out_wake,
+                                IntrusiveWaiterBase*& wake_head,
+                                IntrusiveWaiterBase*& wake_tail,
                                 slc_err_t& out_ec) noexcept {
-        return ch.try_recv_locked(dst, out_wake, out_ec);
+        return ch.try_recv_locked(dst, wake_head, wake_tail, out_ec);
+    }
+    template <std::size_t Cap>
+    static SelectArmStatus try_select_arm_recv_locked(AsyncChannel<T, Cap>& ch,
+                                                      SlotStorage<T>& dst,
+                                                      IntrusiveWaiterBase* waiter,
+                                                      std::atomic<uint32_t>* winner,
+                                                      uint32_t branch_idx,
+                                                      IntrusiveWaiterBase*& wake_head,
+                                                      IntrusiveWaiterBase*& wake_tail,
+                                                      slc_err_t& out_ec) noexcept {
+        return ch.try_select_arm_recv_locked(
+            dst, waiter, winner, branch_idx, wake_head, wake_tail, out_ec);
+    }
+    template <std::size_t Cap>
+    static SelectArmStatus try_select_arm_send_locked(AsyncChannel<T, Cap>& ch,
+                                                      void* src_ptr,
+                                                      bool src_is_slot,
+                                                      IntrusiveWaiterBase* waiter,
+                                                      std::atomic<uint32_t>* winner,
+                                                      uint32_t branch_idx,
+                                                      IntrusiveWaiterBase*& wake_head,
+                                                      IntrusiveWaiterBase*& wake_tail,
+                                                      slc_err_t& out_ec) noexcept {
+        return ch.try_select_arm_send_locked(
+            src_ptr, src_is_slot, waiter, winner, branch_idx, wake_head, wake_tail, out_ec);
+    }
+    template <std::size_t Cap, typename Sink>
+    static std::size_t try_recv_batch_locked(AsyncChannel<T, Cap>& ch,
+                                             Sink& sink,
+                                             IntrusiveWaiterBase*& wake_head,
+                                             IntrusiveWaiterBase*& wake_tail,
+                                             slc_err_t& out_ec) noexcept {
+        return ch.try_recv_batch_locked(sink, wake_head, wake_tail, out_ec);
     }
     template <std::size_t Cap>
     static std::atomic_flag& lock_of(AsyncChannel<T, Cap>& ch) noexcept {
@@ -81,179 +92,6 @@ struct ChannelAccess {
     template <std::size_t Cap>
     static std::atomic<uint32_t>& active_waiters_of(AsyncChannel<T, Cap>& ch) noexcept {
         return ch.active_waiters_;
-    }
-};
-
-template <typename Owner, typename ResumeTarget>
-struct ChannelTargetState;
-
-template <typename Owner>
-struct ChannelTargetState<Owner, ::sluice::cxx::coro::EngineScheduler> {
-    ::sluice::cxx::coro::EngineScheduler sched{};
-    ::sluice::cxx::TrackedOpGuard        tracked{};
-    ::sluice::cxx::TaskNode              resume_node{};
-
-    explicit ChannelTargetState(::sluice::cxx::coro::EngineScheduler s) noexcept : sched(s) {}
-
-    void bind_env(const ::sluice::cxx::coro::CoroEnv*) noexcept {}
-
-    [[nodiscard]] bool acquire_ready_guard(slc_err_t&) noexcept { return true; }
-
-    [[nodiscard]] bool target_valid() const noexcept { return sched.valid(); }
-
-    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
-        auto g = ::sluice::cxx::TrackedOpGuard::begin(sched.engine);
-        if (!g) {
-            return ::sluice::cxx::to_raw(g.error());
-        }
-        tracked = std::move(*g);
-        return SLC_OK;
-    }
-
-    void release_guard() noexcept {
-        (void)tracked.end();
-    }
-
-    void dispatch_resume(Owner*, std::coroutine_handle<> coro) noexcept {
-        const slc_engine_t eng = tracked.release();
-        post_engine_resume(eng, resume_node, sched, coro);
-    }
-};
-
-template <typename Owner>
-struct ChannelTargetState<Owner, ::sluice::cxx::coro::CoroCqDispatcher*> {
-    ::sluice::cxx::coro::CoroCqDispatcher* cq_disp = nullptr;
-    CqUsageGuard                           cq_usage{};
-    OwnedCqRecord<Owner>                   cq_rec{};
-
-    explicit ChannelTargetState(::sluice::cxx::coro::CoroCqDispatcher* d) noexcept : cq_disp(d) {}
-
-    void bind_env(const ::sluice::cxx::coro::CoroEnv*) noexcept {}
-
-    [[nodiscard]] bool acquire_ready_guard(slc_err_t& out_ec) noexcept {
-        // B04-R2-02: Acquire CQ user guard BEFORE valid() probe.
-        if (!cq_usage.acquire(cq_disp)) {
-            out_ec = (cq_disp == nullptr) ? SLC_ERR_INVALID_ARG : SLC_ERR_ENGINE_CLOSING;
-            return false;
-        }
-        return true;
-    }
-
-    [[nodiscard]] bool target_valid() const noexcept {
-        return cq_disp != nullptr && cq_disp->valid();
-    }
-
-    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
-        return cq_usage.active() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
-    }
-
-    void release_guard() noexcept {
-        cq_usage.release();
-    }
-
-    static void deferred_resume_dispatch(::sluice::cxx::coro::CoroCqRecord* rec,
-                                         const slc_cq_event_t*) noexcept {
-        auto* self = static_cast<OwnedCqRecord<Owner>*>(rec)->owner;
-        const std::coroutine_handle<> h = self->coro_;
-        // B04-R2-05: Release CQ guard before resuming coroutine.
-        self->target_.cq_usage.release();
-        h.resume();
-    }
-
-    void dispatch_resume(Owner* owner, std::coroutine_handle<>) noexcept {
-        cq_rec.owner = owner;
-        cq_rec.dispatch_fn = &ChannelTargetState::deferred_resume_dispatch;
-        cq_disp->enqueue_deferred(&cq_rec);
-    }
-};
-
-template <typename Owner>
-struct ChannelTargetState<Owner, EnvResumeTarget> {
-    ::sluice::cxx::coro::EngineScheduler   sched{};
-    ::sluice::cxx::coro::CoroCqDispatcher* cq_disp    = nullptr;
-    ::sluice::cxx::TrackedOpGuard          tracked{};
-    CqUsageGuard                           cq_usage{};
-    ::sluice::cxx::TaskNode                resume_node{};
-    OwnedCqRecord<Owner>                   cq_rec{};
-    bool                                   use_cq     = false;
-    bool                                   has_target = false;
-
-    explicit ChannelTargetState(EnvResumeTarget) noexcept {}
-
-    void bind_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
-        if (env == nullptr) {
-            return;
-        }
-        if (env->cq_disp != nullptr) {
-            cq_disp = env->cq_disp;
-            use_cq = true;
-            has_target = true;
-        } else if (env->engine_sched != nullptr) {
-            sched = *env->engine_sched;
-            use_cq = false;
-            has_target = true;
-        }
-    }
-
-    [[nodiscard]] bool acquire_ready_guard(slc_err_t& out_ec) noexcept {
-        if (!has_target) {
-            out_ec = SLC_ERR_INVALID_ARG;
-            return false;
-        }
-        if (use_cq) {
-            if (!cq_usage.acquire(cq_disp)) {
-                out_ec = (cq_disp == nullptr) ? SLC_ERR_INVALID_ARG : SLC_ERR_ENGINE_CLOSING;
-                return false;
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] bool target_valid() const noexcept {
-        if (!has_target) {
-            return false;
-        }
-        return use_cq ? (cq_disp != nullptr && cq_disp->valid()) : sched.valid();
-    }
-
-    [[nodiscard]] slc_err_t begin_suspend_guard() noexcept {
-        if (use_cq) {
-            return cq_usage.active() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
-        }
-        auto g = ::sluice::cxx::TrackedOpGuard::begin(sched.engine);
-        if (!g) {
-            return ::sluice::cxx::to_raw(g.error());
-        }
-        tracked = std::move(*g);
-        return SLC_OK;
-    }
-
-    void release_guard() noexcept {
-        if (use_cq) {
-            cq_usage.release();
-        } else {
-            (void)tracked.end();
-        }
-    }
-
-    static void deferred_resume_dispatch(::sluice::cxx::coro::CoroCqRecord* rec,
-                                         const slc_cq_event_t*) noexcept {
-        auto* self = static_cast<OwnedCqRecord<Owner>*>(rec)->owner;
-        const std::coroutine_handle<> h = self->coro_;
-        // B04-R2-05: Release CQ guard before resuming coroutine.
-        self->target_.cq_usage.release();
-        h.resume();
-    }
-
-    void dispatch_resume(Owner* owner, std::coroutine_handle<> coro) noexcept {
-        if (use_cq) {
-            cq_rec.owner = owner;
-            cq_rec.dispatch_fn = &ChannelTargetState::deferred_resume_dispatch;
-            cq_disp->enqueue_deferred(&cq_rec);
-        } else {
-            const slc_engine_t eng = tracked.release();
-            post_engine_resume(eng, resume_node, sched, coro);
-        }
     }
 };
 
@@ -342,21 +180,20 @@ public:
             return true;
         }
 
-        ChannelWaiterBase* peer_to_wake = nullptr;
+        IntrusiveWaiterBase* wake_head = nullptr;
+        IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t op_ec = SLC_OK;
         bool done = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
             if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             }
         }
+        dispatch_detached_list(wake_head);
         if (done) {
-            if (peer_to_wake != nullptr) {
-                peer_to_wake->dispatch_fn(peer_to_wake);
-            }
             target_.release_guard();
             result_ec_ = op_ec;
             return true;
@@ -378,10 +215,14 @@ public:
         waiter_.prev = nullptr;
         waiter_.next = nullptr;
         waiter_.dispatch_fn = &Self::waiter_dispatch_trampoline;
+        waiter_.batch_accept_fn = nullptr;
         waiter_.item_slot = &slot_;
         waiter_.owner = this;
+        waiter_.select_winner = nullptr;
+        waiter_.select_branch = 0u;
         waiter_.state.store(static_cast<uint8_t>(WaiterState::idle), std::memory_order_relaxed);
         waiter_.in_queue = false;
+        waiter_.item_is_raw = false;
         waiter_.result_ec = SLC_OK;
         Access::active_waiters_of(*channel_).fetch_add(1u, std::memory_order_acq_rel);
         active_counted_ = true;
@@ -398,16 +239,17 @@ public:
         }
 
         // Step S4: Re-check fast path and transition idle -> queued under channel_->lock_.
-        ChannelWaiterBase* peer_to_wake = nullptr;
+        IntrusiveWaiterBase* wake_head = nullptr;
+        IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t op_ec = SLC_OK;
         bool done = false;
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
             if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             }
             if (done) {
                 waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
@@ -429,11 +271,9 @@ public:
                 }
             }
         }
+        dispatch_detached_list(wake_head);
 
         if (done) {
-            if (peer_to_wake != nullptr) {
-                peer_to_wake->dispatch_fn(peer_to_wake);
-            }
             cancel_reg_.unregister();
             active_counted_ = false;
             Access::active_waiters_of(*channel_).fetch_sub(1u, std::memory_order_acq_rel);
@@ -648,21 +488,20 @@ public:
         }
 
         // Fast path MUST run BEFORE checking delay_ms_ == 0u.
-        ChannelWaiterBase* peer_to_wake = nullptr;
+        IntrusiveWaiterBase* wake_head = nullptr;
+        IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t op_ec = SLC_OK;
         bool done = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
             if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             }
         }
+        dispatch_detached_list(wake_head);
         if (done) {
-            if (peer_to_wake != nullptr) {
-                peer_to_wake->dispatch_fn(peer_to_wake);
-            }
             target_.release_guard();
             result_ec_ = op_ec;
             return true;
@@ -689,10 +528,14 @@ public:
         waiter_.prev = nullptr;
         waiter_.next = nullptr;
         waiter_.dispatch_fn = &Self::waiter_dispatch_trampoline;
+        waiter_.batch_accept_fn = nullptr;
         waiter_.item_slot = &slot_;
         waiter_.owner = this;
+        waiter_.select_winner = nullptr;
+        waiter_.select_branch = 0u;
         waiter_.state.store(static_cast<uint8_t>(WaiterState::idle), std::memory_order_relaxed);
         waiter_.in_queue = false;
+        waiter_.item_is_raw = false;
         waiter_.result_ec = SLC_OK;
 
         remaining_.store(3u, std::memory_order_relaxed);
@@ -724,16 +567,17 @@ public:
         }
 
         // Step 5: Enqueue waiter (or finish immediately on fast path / closed / early cancel).
-        ChannelWaiterBase* peer_to_wake = nullptr;
+        IntrusiveWaiterBase* wake_head = nullptr;
+        IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t op_ec = SLC_OK;
         bool done = false;
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
             if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, peer_to_wake, op_ec);
+                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
             }
             if (done) {
                 waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
@@ -755,11 +599,9 @@ public:
                 }
             }
         }
+        dispatch_detached_list(wake_head);
 
         if (done) {
-            if (peer_to_wake != nullptr) {
-                peer_to_wake->dispatch_fn(peer_to_wake);
-            }
             result_ec_ = op_ec;
             cleanup_early_exit();
             return false;
@@ -951,13 +793,6 @@ private:
     bool                                    suspend_entered_ = false;
 };
 
-template <typename U>
-inline constexpr bool kIsChannelTargetType =
-    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::EngineScheduler> ||
-    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::CoroCqDispatcher> ||
-    std::is_same_v<std::decay_t<U>, ::sluice::cxx::coro::CoroCqDispatcher*> ||
-    std::is_same_v<std::decay_t<U>, EnvResumeTarget>;
-
 } // namespace detail
 
 template <typename T, std::size_t Capacity>
@@ -998,78 +833,58 @@ public:
     // --- Non-blocking operations ---
 
     [[nodiscard]] ::sluice::cxx::Status try_send(T&& item) noexcept {
-        detail::ChannelWaiterBase* wake = nullptr;
+        detail::IntrusiveWaiterBase* wake_head = nullptr;
+        detail::IntrusiveWaiterBase* wake_tail = nullptr;
+        slc_err_t ec = SLC_OK;
+        bool ok = false;
         {
             detail::SpinLockGuard lk(lock_);
-            if (closed_) {
-                return ::sluice::cxx::Status(::sluice::cxx::Error::engine_closing);
-            }
-            if (recv_head_ != nullptr) {
-                detail::ChannelWaiterBase* const rw = pop_front_locked(recv_head_, recv_tail_);
-                auto* const dst = static_cast<detail::SlotStorage<T>*>(rw->item_slot);
-                dst->emplace(std::move(item));
-                rw->result_ec = SLC_OK;
-                rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
-                                std::memory_order_release);
-                wake = rw;
-            } else if (count_ < Capacity) {
-                ring_[tail_].emplace(std::move(item));
-                tail_ = (tail_ + 1u) % Capacity;
-                ++count_;
-            } else {
-                // Full: do NOT move from `item`.
-                return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
-            }
+            ok = try_send_ptr_locked(
+                static_cast<void*>(&item), /*src_is_slot=*/false, /*is_copy=*/false,
+                wake_head, wake_tail, ec);
         }
-        if (wake != nullptr) {
-            wake->dispatch_fn(wake);
+        detail::dispatch_detached_list(wake_head);
+        if (!ok) {
+            // Full: do NOT move from `item`.
+            return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
         }
-        return ::sluice::cxx::Status::ok();
+        return (ec == SLC_OK) ? ::sluice::cxx::Status::ok()
+                              : ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
     }
 
     template <bool Copy = std::is_nothrow_copy_constructible_v<T>,
               std::enable_if_t<Copy, int> = 0>
     [[nodiscard]] ::sluice::cxx::Status try_send(const T& item) noexcept {
-        detail::ChannelWaiterBase* wake = nullptr;
-        {
-            detail::SpinLockGuard lk(lock_);
-            if (closed_) {
-                return ::sluice::cxx::Status(::sluice::cxx::Error::engine_closing);
-            }
-            if (recv_head_ != nullptr) {
-                detail::ChannelWaiterBase* const rw = pop_front_locked(recv_head_, recv_tail_);
-                auto* const dst = static_cast<detail::SlotStorage<T>*>(rw->item_slot);
-                dst->emplace(item);
-                rw->result_ec = SLC_OK;
-                rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
-                                std::memory_order_release);
-                wake = rw;
-            } else if (count_ < Capacity) {
-                ring_[tail_].emplace(item);
-                tail_ = (tail_ + 1u) % Capacity;
-                ++count_;
-            } else {
-                return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
-            }
-        }
-        if (wake != nullptr) {
-            wake->dispatch_fn(wake);
-        }
-        return ::sluice::cxx::Status::ok();
-    }
-
-    [[nodiscard]] ::sluice::cxx::Expected<T, ::sluice::cxx::Error> try_recv() noexcept {
-        detail::SlotStorage<T> out{};
-        detail::ChannelWaiterBase* wake = nullptr;
+        detail::IntrusiveWaiterBase* wake_head = nullptr;
+        detail::IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t ec = SLC_OK;
         bool ok = false;
         {
             detail::SpinLockGuard lk(lock_);
-            ok = try_recv_locked(out, wake, ec);
+            ok = try_send_ptr_locked(
+                const_cast<void*>(static_cast<const void*>(&item)),
+                /*src_is_slot=*/false, /*is_copy=*/true,
+                wake_head, wake_tail, ec);
         }
-        if (wake != nullptr) {
-            wake->dispatch_fn(wake);
+        detail::dispatch_detached_list(wake_head);
+        if (!ok) {
+            return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
         }
+        return (ec == SLC_OK) ? ::sluice::cxx::Status::ok()
+                              : ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
+    }
+
+    [[nodiscard]] ::sluice::cxx::Expected<T, ::sluice::cxx::Error> try_recv() noexcept {
+        detail::SlotStorage<T> out{};
+        detail::IntrusiveWaiterBase* wake_head = nullptr;
+        detail::IntrusiveWaiterBase* wake_tail = nullptr;
+        slc_err_t ec = SLC_OK;
+        bool ok = false;
+        {
+            detail::SpinLockGuard lk(lock_);
+            ok = try_recv_locked(out, wake_head, wake_tail, ec);
+        }
+        detail::dispatch_detached_list(wake_head);
         if (ok && ec == SLC_OK) {
             return ::sluice::cxx::Expected<T, ::sluice::cxx::Error>(
                 ::sluice::cxx::in_place, out.take());
@@ -1362,8 +1177,8 @@ public:
     // --- Close & inspection ---
 
     void close() noexcept {
-        detail::ChannelWaiterBase* send_list = nullptr;
-        detail::ChannelWaiterBase* recv_list = nullptr;
+        detail::IntrusiveWaiterBase* send_list = nullptr;
+        detail::IntrusiveWaiterBase* recv_list = nullptr;
         {
             detail::SpinLockGuard lk(lock_);
             if (closed_) {
@@ -1379,8 +1194,8 @@ public:
             mark_closing_list_locked(send_list);
             mark_closing_list_locked(recv_list);
         }
-        dispatch_detached_list(send_list);
-        dispatch_detached_list(recv_list);
+        detail::dispatch_detached_list(send_list);
+        detail::dispatch_detached_list(recv_list);
     }
 
     [[nodiscard]] bool is_closed() const noexcept {
@@ -1408,29 +1223,27 @@ public:
     }
 
 private:
-    static void mark_closing_list_locked(detail::ChannelWaiterBase* list) noexcept {
-        for (detail::ChannelWaiterBase* w = list; w != nullptr; w = w->next) {
+    static void mark_closing_list_locked(detail::IntrusiveWaiterBase* list) noexcept {
+        for (detail::IntrusiveWaiterBase* w = list; w != nullptr; w = w->next) {
             w->prev = nullptr;
             w->in_queue = false;
-            w->result_ec = SLC_ERR_ENGINE_CLOSING;
-            w->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
-                           std::memory_order_release);
+            if (detail::try_claim_waiter_locked(w)) {
+                w->result_ec = SLC_ERR_ENGINE_CLOSING;
+                w->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
+                               std::memory_order_release);
+            } else {
+                // Another select branch already won; do not claim closing.
+                w->result_ec = SLC_ERR_CANCELLED;
+                w->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_cancel),
+                               std::memory_order_release);
+            }
         }
     }
 
-    static void dispatch_detached_list(detail::ChannelWaiterBase* list) noexcept {
-        while (list != nullptr) {
-            // Must read `next` strictly before dispatch_fn (waiter frame may be destroyed after).
-            detail::ChannelWaiterBase* const next = list->next;
-            list->next = nullptr;
-            list->dispatch_fn(list);
-            list = next;
-        }
-    }
-
-    static detail::ChannelWaiterBase* pop_front_locked(detail::ChannelWaiterBase*& head,
-                                                       detail::ChannelWaiterBase*& tail) noexcept {
-        detail::ChannelWaiterBase* const w = head;
+    static detail::IntrusiveWaiterBase* pop_front_locked(
+        detail::IntrusiveWaiterBase*& head,
+        detail::IntrusiveWaiterBase*& tail) noexcept {
+        detail::IntrusiveWaiterBase* const w = head;
         head = w->next;
         if (head != nullptr) {
             head->prev = nullptr;
@@ -1443,7 +1256,86 @@ private:
         return w;
     }
 
-    void enqueue_send_locked(detail::ChannelWaiterBase* w) noexcept {
+    detail::IntrusiveWaiterBase* pop_claimable_send_locked(
+        detail::IntrusiveWaiterBase*& wake_head,
+        detail::IntrusiveWaiterBase*& wake_tail) noexcept {
+        while (send_head_ != nullptr) {
+            detail::IntrusiveWaiterBase* const sw = pop_front_locked(send_head_, send_tail_);
+            if (detail::try_claim_waiter_locked(sw)) {
+                return sw;
+            }
+            // Stale select loser: DO NOT touch sw->item_slot!
+            sw->result_ec = SLC_ERR_CANCELLED;
+            sw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_cancel),
+                            std::memory_order_release);
+            detail::append_wake_list(wake_head, wake_tail, sw);
+        }
+        return nullptr;
+    }
+
+    void emplace_from_source(detail::SlotStorage<T>& dst,
+                             void* src_ptr,
+                             bool src_is_slot,
+                             bool is_copy) noexcept {
+        if (src_is_slot) {
+            auto* const slot = static_cast<detail::SlotStorage<T>*>(src_ptr);
+            dst.emplace(slot->take());
+        } else if (is_copy) {
+            if constexpr (std::is_nothrow_copy_constructible_v<T>) {
+                dst.emplace(*static_cast<const T*>(src_ptr));
+            } else {
+                assert(false && "copy path reached for non-copyable T");
+            }
+        } else {
+            dst.emplace(std::move(*static_cast<T*>(src_ptr)));
+        }
+    }
+
+    bool deliver_to_recv_locked(void* src_ptr,
+                                bool src_is_slot,
+                                bool is_copy,
+                                detail::IntrusiveWaiterBase*& wake_head,
+                                detail::IntrusiveWaiterBase*& wake_tail) noexcept {
+        while (recv_head_ != nullptr) {
+            detail::IntrusiveWaiterBase* const rw = recv_head_;
+            if (rw->batch_accept_fn != nullptr) {
+                void* raw_item = src_is_slot
+                    ? static_cast<void*>(&static_cast<detail::SlotStorage<T>*>(src_ptr)->get())
+                    : src_ptr;
+                const bool full = rw->batch_accept_fn(rw, raw_item, is_copy);
+                if (src_is_slot) {
+                    static_cast<detail::SlotStorage<T>*>(src_ptr)->reset();
+                }
+                if (full) {
+                    (void)pop_front_locked(recv_head_, recv_tail_);
+                    rw->result_ec = SLC_OK;
+                    rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
+                                    std::memory_order_release);
+                    detail::append_wake_list(wake_head, wake_tail, rw);
+                }
+                return true;
+            }
+            (void)pop_front_locked(recv_head_, recv_tail_);
+            if (!detail::try_claim_waiter_locked(rw)) {
+                // Stale select loser: DO NOT move from src_ptr!
+                rw->result_ec = SLC_ERR_CANCELLED;
+                rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_cancel),
+                                std::memory_order_release);
+                detail::append_wake_list(wake_head, wake_tail, rw);
+                continue;
+            }
+            auto* const dst = static_cast<detail::SlotStorage<T>*>(rw->item_slot);
+            emplace_from_source(*dst, src_ptr, src_is_slot, is_copy);
+            rw->result_ec = SLC_OK;
+            rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
+                            std::memory_order_release);
+            detail::append_wake_list(wake_head, wake_tail, rw);
+            return true;
+        }
+        return false;
+    }
+
+    void enqueue_send_locked(detail::IntrusiveWaiterBase* w) noexcept {
         assert(count_ == Capacity && !closed_ && recv_head_ == nullptr);
         w->prev = send_tail_;
         w->next = nullptr;
@@ -1456,7 +1348,7 @@ private:
         w->in_queue = true;
     }
 
-    void enqueue_recv_locked(detail::ChannelWaiterBase* w) noexcept {
+    void enqueue_recv_locked(detail::IntrusiveWaiterBase* w) noexcept {
         assert(count_ == 0u && !closed_ && send_head_ == nullptr);
         w->prev = recv_tail_;
         w->next = nullptr;
@@ -1469,7 +1361,7 @@ private:
         w->in_queue = true;
     }
 
-    void unlink_waiter_locked(detail::ChannelWaiterBase* w) noexcept {
+    void unlink_waiter_locked(detail::IntrusiveWaiterBase* w) noexcept {
         if (!w->in_queue) {
             return;
         }
@@ -1494,27 +1386,22 @@ private:
         w->in_queue = false;
     }
 
-    bool try_send_locked(detail::SlotStorage<T>& src,
-                         detail::ChannelWaiterBase*& out_wake,
-                         slc_err_t& out_ec) noexcept {
-        out_wake = nullptr;
+    bool try_send_ptr_locked(void* src_ptr,
+                             bool src_is_slot,
+                             bool is_copy,
+                             detail::IntrusiveWaiterBase*& wake_head,
+                             detail::IntrusiveWaiterBase*& wake_tail,
+                             slc_err_t& out_ec) noexcept {
         if (closed_) {
             out_ec = SLC_ERR_ENGINE_CLOSING;
             return true;
         }
-        if (recv_head_ != nullptr) {
-            detail::ChannelWaiterBase* const rw = pop_front_locked(recv_head_, recv_tail_);
-            auto* const dst = static_cast<detail::SlotStorage<T>*>(rw->item_slot);
-            dst->emplace(src.take());
-            rw->result_ec = SLC_OK;
-            rw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
-                            std::memory_order_release);
-            out_wake = rw;
+        if (deliver_to_recv_locked(src_ptr, src_is_slot, is_copy, wake_head, wake_tail)) {
             out_ec = SLC_OK;
             return true;
         }
         if (count_ < Capacity) {
-            ring_[tail_].emplace(src.take());
+            emplace_from_source(ring_[tail_], src_ptr, src_is_slot, is_copy);
             tail_ = (tail_ + 1u) % Capacity;
             ++count_;
             out_ec = SLC_OK;
@@ -1523,25 +1410,43 @@ private:
         return false;
     }
 
-    bool try_recv_locked(detail::SlotStorage<T>& dst,
-                         detail::ChannelWaiterBase*& out_wake,
+    bool try_send_locked(detail::SlotStorage<T>& src,
+                         detail::IntrusiveWaiterBase*& wake_head,
+                         detail::IntrusiveWaiterBase*& wake_tail,
                          slc_err_t& out_ec) noexcept {
-        out_wake = nullptr;
+        return try_send_ptr_locked(
+            static_cast<void*>(&src), /*src_is_slot=*/true, /*is_copy=*/false,
+            wake_head, wake_tail, out_ec);
+    }
+
+    void refill_ring_from_send_locked(detail::IntrusiveWaiterBase*& wake_head,
+                                      detail::IntrusiveWaiterBase*& wake_tail) noexcept {
+        detail::IntrusiveWaiterBase* const sw = pop_claimable_send_locked(wake_head, wake_tail);
+        if (sw != nullptr) {
+            if (sw->item_is_raw) {
+                ring_[tail_].emplace(std::move(*static_cast<T*>(sw->item_slot)));
+            } else {
+                ring_[tail_].emplace(
+                    static_cast<detail::SlotStorage<T>*>(sw->item_slot)->take());
+            }
+            tail_ = (tail_ + 1u) % Capacity;
+            ++count_;
+            sw->result_ec = SLC_OK;
+            sw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
+                            std::memory_order_release);
+            detail::append_wake_list(wake_head, wake_tail, sw);
+        }
+    }
+
+    bool try_recv_locked(detail::SlotStorage<T>& dst,
+                         detail::IntrusiveWaiterBase*& wake_head,
+                         detail::IntrusiveWaiterBase*& wake_tail,
+                         slc_err_t& out_ec) noexcept {
         if (count_ > 0u) {
             dst.emplace(ring_[head_].take());
             head_ = (head_ + 1u) % Capacity;
             --count_;
-            if (send_head_ != nullptr) {
-                detail::ChannelWaiterBase* const sw = pop_front_locked(send_head_, send_tail_);
-                auto* const src = static_cast<detail::SlotStorage<T>*>(sw->item_slot);
-                ring_[tail_].emplace(src->take());
-                tail_ = (tail_ + 1u) % Capacity;
-                ++count_;
-                sw->result_ec = SLC_OK;
-                sw->state.store(static_cast<uint8_t>(detail::WaiterState::claimed_peer),
-                                std::memory_order_release);
-                out_wake = sw;
-            }
+            refill_ring_from_send_locked(wake_head, wake_tail);
             out_ec = SLC_OK;
             return true;
         }
@@ -1550,6 +1455,96 @@ private:
             return true;
         }
         return false;
+    }
+
+    SelectArmStatus try_select_arm_recv_locked(detail::SlotStorage<T>& dst,
+                                               detail::IntrusiveWaiterBase* waiter,
+                                               std::atomic<uint32_t>* winner,
+                                               uint32_t branch_idx,
+                                               detail::IntrusiveWaiterBase*& wake_head,
+                                               detail::IntrusiveWaiterBase*& wake_tail,
+                                               slc_err_t& out_ec) noexcept {
+        if (winner->load(std::memory_order_acquire) != detail::kSelectUnclaimed) {
+            return SelectArmStatus::aborted_lost;
+        }
+        if (count_ > 0u || closed_) {
+            uint32_t exp = detail::kSelectUnclaimed;
+            if (!winner->compare_exchange_strong(
+                    exp, branch_idx, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return SelectArmStatus::aborted_lost;
+            }
+            const bool ok = try_recv_locked(dst, wake_head, wake_tail, out_ec);
+            assert(ok && "channel was ready when select winner was claimed");
+            (void)ok;
+            return SelectArmStatus::completed_won;
+        }
+        waiter->select_winner = winner;
+        waiter->select_branch = branch_idx;
+        waiter->batch_accept_fn = nullptr;
+        waiter->item_slot = &dst;
+        waiter->item_is_raw = false;
+        waiter->state.store(static_cast<uint8_t>(detail::WaiterState::queued),
+                            std::memory_order_release);
+        enqueue_recv_locked(waiter);
+        return SelectArmStatus::armed;
+    }
+
+    SelectArmStatus try_select_arm_send_locked(void* src_ptr,
+                                               bool src_is_slot,
+                                               detail::IntrusiveWaiterBase* waiter,
+                                               std::atomic<uint32_t>* winner,
+                                               uint32_t branch_idx,
+                                               detail::IntrusiveWaiterBase*& wake_head,
+                                               detail::IntrusiveWaiterBase*& wake_tail,
+                                               slc_err_t& out_ec) noexcept {
+        if (winner->load(std::memory_order_acquire) != detail::kSelectUnclaimed) {
+            return SelectArmStatus::aborted_lost;
+        }
+        if (closed_ || count_ < Capacity) {
+            uint32_t exp = detail::kSelectUnclaimed;
+            if (!winner->compare_exchange_strong(
+                    exp, branch_idx, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return SelectArmStatus::aborted_lost;
+            }
+            const bool ok = try_send_ptr_locked(
+                src_ptr, src_is_slot, /*is_copy=*/false, wake_head, wake_tail, out_ec);
+            assert(ok && "channel was ready when select winner was claimed");
+            (void)ok;
+            return SelectArmStatus::completed_won;
+        }
+        waiter->select_winner = winner;
+        waiter->select_branch = branch_idx;
+        waiter->batch_accept_fn = nullptr;
+        waiter->item_slot = src_ptr;
+        waiter->item_is_raw = !src_is_slot;
+        waiter->state.store(static_cast<uint8_t>(detail::WaiterState::queued),
+                            std::memory_order_release);
+        enqueue_send_locked(waiter);
+        return SelectArmStatus::armed;
+    }
+
+    template <typename Sink>
+    std::size_t try_recv_batch_locked(Sink& sink,
+                                      detail::IntrusiveWaiterBase*& wake_head,
+                                      detail::IntrusiveWaiterBase*& wake_tail,
+                                      slc_err_t& out_ec) noexcept {
+        out_ec = SLC_OK;
+        std::size_t drained = 0u;
+        while (!sink.full()) {
+            if (count_ > 0u) {
+                sink.push_move(ring_[head_].take());
+                head_ = (head_ + 1u) % Capacity;
+                --count_;
+                ++drained;
+                refill_ring_from_send_locked(wake_head, wake_tail);
+            } else if (closed_) {
+                out_ec = SLC_ERR_ENGINE_CLOSING;
+                break;
+            } else {
+                break;
+            }
+        }
+        return drained;
     }
 
     detail::SlotStorage<T>    ring_[Capacity]{};

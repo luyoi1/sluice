@@ -60,6 +60,8 @@ if(SLUICE_BUILD_TESTS)
 
     _sluice_coro_ext_add_test_pair(test_v011_coro_channel "tests/test_v011_coro_channel.cc")
     _sluice_coro_ext_add_test_pair(test_v011_coro_generator "tests/test_v011_coro_generator.cc")
+    _sluice_coro_ext_add_test_pair(test_v012_coro_select "tests/test_v012_coro_select.cc")
+    _sluice_coro_ext_add_test_pair(test_v012_coro_watch_batch "tests/test_v012_coro_watch_batch.cc")
 
     # Negative-compile guards
     add_library(sluice_coro_ext_cap0_neg OBJECT EXCLUDE_FROM_ALL
@@ -104,4 +106,52 @@ if(SLUICE_BUILD_TESTS)
                 -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
     )
     set_tests_properties(test_v011_coro_ext_heap_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+
+    add_library(sluice_coro_ext_select_empty_neg OBJECT EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v012_coro_select_empty_neg.cc"
+    )
+    target_link_libraries(sluice_coro_ext_select_empty_neg PRIVATE Sluice::coro_ext)
+    set_target_properties(sluice_coro_ext_select_empty_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_coro_ext_select_empty_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_coro_ext_select_empty_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_v012_coro_select_empty_neg
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_coro_ext_select_empty_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=select requires at least one branch"
+                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+    set_tests_properties(test_v012_coro_select_empty_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+
+    # Formal BFS lifecycle checkers
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(
+            NAME test_v012_coro_select_lifecycle_formal
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_coro_select_lifecycle.py"
+                    --self-test
+        )
+        set_tests_properties(test_v012_coro_select_lifecycle_formal PROPERTIES
+            LABELS "mod_coro_ext"
+            TIMEOUT 60
+        )
+
+        add_test(
+            NAME test_v012_coro_watch_batch_lifecycle_formal
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_coro_watch_batch_lifecycle.py"
+                    --self-test
+        )
+        set_tests_properties(test_v012_coro_watch_batch_lifecycle_formal PROPERTIES
+            LABELS "mod_coro_ext"
+            TIMEOUT 60
+        )
+    endif()
 endif()

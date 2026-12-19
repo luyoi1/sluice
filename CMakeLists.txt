@@ -964,8 +964,10 @@ if(SLUICE_BUILD_SHARED)
     set(SLUICE_PC_CFLAGS_EXTRA "")
 else()
     if(_sluice_pc_static_deps_str)
+        # Keep runtime deps in Libs: so pure-C `cc` consumers link without --static;
+        # leave Libs.private: empty to avoid duplicating -lc++/-lstdc++ under --static.
         set(SLUICE_PC_LIBS_EXTRA " ${_sluice_pc_static_deps_str}")
-        set(SLUICE_PC_LIBS_PRIVATE "${_sluice_pc_static_deps_str}")
+        set(SLUICE_PC_LIBS_PRIVATE "")
     else()
         set(SLUICE_PC_LIBS_EXTRA "")
         set(SLUICE_PC_LIBS_PRIVATE "")

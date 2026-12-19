@@ -1100,6 +1100,27 @@ void test_counting_scope(Engine& eng) {
         CHECK(ex::sync_wait(scope.join()).has_value());
     }
 
+#if !SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
+    // 5g. Heap spawn() overload with over-aligned (alignas(64)) captured payload
+    {
+        struct alignas(64) OverAlignedPayload {
+            uint64_t magic = 0x51A1C0FFEEULL;
+        };
+        ex::counting_scope scope;
+        std::atomic<bool> ok{false};
+        OverAlignedPayload payload{};
+        auto work = ex::schedule(eng) | ex::then([p = payload, &ok]() noexcept {
+            const bool aligned = (reinterpret_cast<std::uintptr_t>(&p) % 64u) == 0u;
+            ok.store(aligned && p.magic == 0x51A1C0FFEEULL, std::memory_order_release);
+        });
+        const Status st = ex::spawn(std::move(work), scope.get_token());
+        CHECK(st.has_value());
+        scope.close();
+        CHECK(ex::sync_wait(scope.join()).has_value());
+        CHECK(ok.load(std::memory_order_acquire));
+    }
+#endif
+
     std::printf("  [PASS] test_counting_scope\n");
 }
 

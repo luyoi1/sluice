@@ -3955,7 +3955,11 @@ private:
         counting_scope* const sc = scope_;
         void* const mem = this;
         this->~HeapSpawnOp();
-        ::operator delete(mem);
+        if constexpr (alignof(HeapSpawnOp) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            ::operator delete(mem, std::align_val_t{alignof(HeapSpawnOp)});
+        } else {
+            ::operator delete(mem);
+        }
         sc->disassociate();
     }
 
@@ -4097,7 +4101,12 @@ template <sender S>
     if (!tok.try_associate()) {
         return Status(Error::busy);
     }
-    void* const mem = ::operator new(sizeof(OpT), std::nothrow);
+    void* mem = nullptr;
+    if constexpr (alignof(OpT) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+        mem = ::operator new(sizeof(OpT), std::align_val_t{alignof(OpT)}, std::nothrow);
+    } else {
+        mem = ::operator new(sizeof(OpT), std::nothrow);
+    }
     if (mem == nullptr) {
         tok.disassociate();
         return Status(Error::no_mem);

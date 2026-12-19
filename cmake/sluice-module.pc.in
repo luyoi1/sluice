@@ -1,0 +1,13 @@
+prefix=@SLUICE_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@SLUICE_PC_LIBDIR@
+includedir=@SLUICE_PC_INCLUDEDIR@
+
+Name: sluice-@SLUICE_MOD_PC_NAME@
+Description: @SLUICE_MOD_DESCRIPTION@
+Version: @PROJECT_VERSION@
+URL: https://github.com/luyoi1/sluice
+Requires: @SLUICE_MOD_PC_REQUIRES@
+Libs: @SLUICE_MOD_PC_LIBS@
+Libs.private: @SLUICE_MOD_PC_LIBS_PRIVATE@
+Cflags: @SLUICE_MOD_PC_CFLAGS@

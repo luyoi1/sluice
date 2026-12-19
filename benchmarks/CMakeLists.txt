@@ -1,0 +1,34 @@
+# Included from root CMakeLists.txt so executables remain in ${PROJECT_BINARY_DIR}
+# (preserving CI paths like ./build/synthetic_doc_bench and ./build/core_net_bench).
+
+add_executable(synthetic_doc_bench "${PROJECT_SOURCE_DIR}/benchmarks/synthetic_doc_bench.cc")
+target_link_libraries(synthetic_doc_bench PRIVATE sluice Threads::Threads)
+set_target_properties(synthetic_doc_bench PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(synthetic_doc_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+if(SLUICE_BUILD_TESTS)
+    add_test(
+        NAME synthetic_doc_bench_smoke
+        COMMAND synthetic_doc_bench --scale-ms 1
+    )
+    set_tests_properties(synthetic_doc_bench_smoke PROPERTIES
+        LABELS "bench"
+        TIMEOUT 120
+    )
+endif()
+
+add_executable(core_net_bench
+    "${PROJECT_SOURCE_DIR}/benchmarks/core_net_bench.cc"
+    "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+)
+target_link_libraries(core_net_bench PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(core_net_bench PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
+)
+target_compile_options(core_net_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})

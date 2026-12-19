@@ -1,0 +1,687 @@
+"""Zero-dependency stdlib unittest suite for Sluice Python binding (5 suites)."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import weakref
+
+import sluice
+from sluice import (
+    ByteGate,
+    CompletionQueue,
+    CqEventKind,
+    CqFlag,
+    DeadlineMode,
+    Engine,
+    ErrCode,
+    LaneClass,
+    OrderedCommitter,
+    ResourceLane,
+    SluiceBusyError,
+    SluiceDeadlineExceededError,
+    SluiceEngineClosingError,
+    SluiceError,
+    SluiceForkPoisonedError,
+    SluiceOverBudgetError,
+    TRACE_EVENT_SIZE,
+    TRACE_EVENT_STRUCT_FORMAT,
+    Timer,
+    TraceMask,
+    abi_version,
+    err_str,
+    monotonic_now_ns,
+    thread_context_flags,
+    write_trace_jsonl,
+)
+from sluice.asyncio import AsyncCompletionQueue
+
+
+def _count_open_fds() -> int:
+    fd_dir = Path("/dev/fd")
+    if fd_dir.is_dir():
+        return len(os.listdir(fd_dir))
+    return -1
+
+
+def _find_repo_root() -> Path:
+    env = os.environ.get("SLUICE_REPO_ROOT")
+    if env:
+        p = Path(env)
+        if (p / "tools" / "sluice_trace_analyze.py").is_file():
+            return p
+    return Path(__file__).resolve().parents[3]
+
+
+class TestCoreSync(unittest.TestCase):
+    """Suite 1: utilities, Engine, ByteGate/Lease, ResourceLane (Token Mode)/Permit."""
+
+    def test_utilities(self) -> None:
+        self.assertGreaterEqual(abi_version(), 0x00010700)
+        self.assertIn("OK", err_str(ErrCode.OK))
+        t0 = monotonic_now_ns()
+        t1 = monotonic_now_ns()
+        self.assertGreaterEqual(t1, t0)
+        self.assertEqual(thread_context_flags(), 0)
+
+    def test_engine_lifecycle_and_busy_guard(self) -> None:
+        with Engine(compute_threads=2, enable_latency_hist=True) as eng:
+            self.assertEqual(eng.worker_count, 2)
+            self.assertFalse(eng.closed)
+            st = eng.stats()
+            self.assertEqual(st["worker_count"], 2)
+            self.assertEqual(st["closing"], 0)
+            q_hist, e_hist = eng.latency()
+            self.assertEqual(len(q_hist["buckets"]), 24)
+            self.assertEqual(len(e_hist["buckets"]), 24)
+
+            gate = ByteGate(eng, total_bytes=1024, fast_reserve_bytes=256)
+            with self.assertRaises(SluiceBusyError):
+                eng.close(timeout_ms=100)
+            self.assertFalse(eng.closed)
+            gate.close()
+            self.assertTrue(gate.closed)
+        self.assertTrue(eng.closed)
+        eng.close()  # idempotent
+
+    def test_byte_gate_and_lease(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(
+                eng,
+                total_bytes=100,
+                fast_reserve_bytes=40,
+                enable_latency_hist=True,
+            )
+            # Slow can only consume up to 60 bytes (100 - 40 fast reserve).
+            slow1 = gate.try_acquire(60, cls=LaneClass.SLOW, ordinal=1)
+            self.assertIsNotNone(slow1)
+            self.assertTrue(slow1.active)
+            self.assertGreater(slow1.token, 0)
+            self.assertIsNone(gate.try_acquire(10, cls=LaneClass.SLOW, ordinal=2))
+
+            # Fast can still use its reserved 40 bytes.
+            fast1 = gate.try_acquire(40, cls=LaneClass.FAST, ordinal=3)
+            self.assertIsNotNone(fast1)
+            self.assertEqual(gate.stats()["used_bytes"], 100)
+            self.assertEqual(gate.stats()["active_leases"], 2)
+
+            # Shrink-to-0 keeps active_leases == 2 while freeing bytes.
+            slow1.shrink(0)
+            self.assertEqual(gate.stats()["active_leases"], 2)
+            self.assertEqual(gate.stats()["used_bytes"], 40)
+
+            # Resize & class migration.
+            self.assertTrue(slow1.try_resize(20, new_cls=LaneClass.FAST))
+            self.assertEqual(gate.stats()["used_bytes"], 60)
+            with self.assertRaises(SluiceOverBudgetError):
+                slow1.try_resize(200)
+
+            # Dynamic budget expand/shrink.
+            gate.set_budget(200, 50)
+            self.assertEqual(gate.stats()["total_bytes"], 200)
+            self.assertEqual(gate.stats()["fast_reserve_bytes"], 50)
+            self.assertGreaterEqual(gate.latency()["total_samples"], 0)
+
+            # Double release idempotency.
+            self.assertTrue(slow1.release())
+            self.assertFalse(slow1.release())
+            self.assertFalse(slow1.active)
+            self.assertTrue(fast1.release())
+
+            # GC auto-release on unclosed lease.
+            leaked = gate.acquire(10, cls=LaneClass.FAST)
+            self.assertEqual(gate.stats()["active_leases"], 1)
+            del leaked
+            gc.collect()
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            gate.close()
+
+    def test_resource_lane_token_mode_and_deadline(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            lane = ResourceLane(
+                eng,
+                capacity_k=2,
+                fast_reserve_k=1,
+                deadline_mode=DeadlineMode.ACTIVE,
+                enable_latency_hist=True,
+            )
+            p1 = lane.try_acquire_permit(cls=LaneClass.SLOW, ordinal=0)
+            self.assertIsNotNone(p1)
+            # Second slow blocked due to fast_reserve_k == 1.
+            self.assertIsNone(lane.try_acquire_permit(cls=LaneClass.SLOW, ordinal=1))
+            p2 = lane.acquire_permit(cls=LaneClass.FAST, ordinal=2)
+            self.assertNotEqual(p1.permit_id, p2.permit_id)
+            self.assertEqual(lane.stats()["active_permits"], 2)
+
+            # Blocking acquire with short active deadline expires cleanly.
+            with self.assertRaises(SluiceDeadlineExceededError):
+                lane.acquire_permit(cls=LaneClass.FAST, queue_deadline_ms=25)
+
+            self.assertTrue(p2.release())
+            self.assertFalse(p2.release())
+            self.assertTrue(p1.release())
+
+            # Dynamic soft limit shrink/expand.
+            lane.set_limit(1, 0)
+            self.assertEqual(lane.stats()["active_limit_k"], 1)
+            p3 = lane.try_acquire_permit(cls=LaneClass.FAST)
+            self.assertIsNotNone(p3)
+            self.assertIsNone(lane.try_acquire_permit(cls=LaneClass.FAST))
+            p3.release()
+            lane.set_limit(2, 0)
+            w_hist, e_hist = lane.latency()
+            self.assertEqual(len(w_hist["buckets"]), 24)
+            self.assertEqual(len(e_hist["buckets"]), 24)
+            lane.close()
+
+
+class _TrackedItem:
+    def __init__(self, value: int, expected_tid: int, freed_log: list[tuple[int, int]]) -> None:
+        self.value = value
+        self._expected_tid = expected_tid
+        self._freed_log = freed_log
+
+    def __del__(self) -> None:
+        self._freed_log.append((self.value, threading.get_ident()))
+        if threading.get_ident() != self._expected_tid:
+            raise AssertionError(
+                f"__del__ ran on non-main thread {threading.get_ident()} != {self._expected_tid}"
+            )
+
+
+class TestOrderedCommitter(unittest.TestCase):
+    """Suite 2: MANUAL_PULL reordering, backpressure, zero-Sluice-thread __del__, Lifetime A."""
+
+    def test_reorder_backpressure_and_unbounded_finish(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            # Bounded out-of-order.
+            comm = OrderedCommitter(eng, max_reorder_window=4, total_items=4)
+            self.assertTrue(comm.try_submit(3, "item3"))
+            self.assertTrue(comm.try_submit(1, "item1"))
+            self.assertEqual(comm.drain_ready(), [])
+            with self.assertRaises(SluiceError):
+                comm.try_submit(4, "oob")  # ordinal >= total_items (4) -> INVALID_ARG
+            self.assertTrue(comm.try_submit(0, "item0"))
+            self.assertEqual(comm.drain_ready(max_items=1), [(0, "item0")])
+            self.assertEqual(comm.drain_ready(), [(1, "item1")])
+            self.assertTrue(comm.try_submit(2, "item2"))
+            self.assertEqual(comm.drain_ready(), [(2, "item2"), (3, "item3")])
+            st = comm.stats()
+            self.assertEqual(st["done"], 1)
+            self.assertEqual(st["next_commit_ord_64"], 4)
+            comm.close()
+
+            # Window backpressure on unbounded stream.
+            comm2 = OrderedCommitter(eng, max_reorder_window=2, total_items=0)
+            self.assertTrue(comm2.try_submit(0, "a"))
+            self.assertTrue(comm2.try_submit(1, "b"))
+            self.assertFalse(comm2.try_submit(2, "c"))  # window full
+            self.assertEqual(comm2.drain_ready(max_items=1), [(0, "a")])
+            self.assertTrue(comm2.try_submit(2, "c"))
+            comm2.finish(3)
+            self.assertEqual(comm2.drain_ready(), [(1, "b"), (2, "c")])
+            self.assertEqual(comm2.stats()["done"], 1)
+            comm2.close()
+
+            # Empty unbounded stream finish(0).
+            empty = OrderedCommitter(eng, max_reorder_window=2, total_items=0)
+            empty.finish(0)
+            self.assertEqual(empty.stats()["done"], 1)
+            empty.close()
+
+    def test_zero_sluice_thread_decref_and_no_leak(self) -> None:
+        main_tid = threading.get_ident()
+        for trigger_engine_close in (False, True):
+            freed_log: list[tuple[int, int]] = []
+            refs: list[weakref.ReferenceType[_TrackedItem]] = []
+            with Engine(compute_threads=2) as eng:
+                comm = OrderedCommitter(eng, max_reorder_window=8, total_items=0)
+                for idx in (1, 3, 5):  # gaps keep items buffered
+                    obj = _TrackedItem(idx, main_tid, freed_log)
+                    refs.append(weakref.ref(obj))
+                    self.assertTrue(comm.try_submit(idx, obj))
+                    del obj
+                if trigger_engine_close:
+                    eng.request_close()
+                # Buffered items must NOT be freed yet on Sluice threads.
+                comm.close()
+                gc.collect()
+                self.assertEqual(sum(1 for r in refs if r() is not None), 0)
+                self.assertEqual(len(freed_log), 3)
+                for _val, tid in freed_log:
+                    self.assertEqual(tid, main_tid)
+
+    def test_ready_cq_lifetime_a_fence(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            cq = CompletionQueue()
+            comm = OrderedCommitter(
+                eng,
+                max_reorder_window=4,
+                total_items=2,
+                ready_cq=cq,
+                ready_user_tag=4242,
+            )
+            self.assertTrue(comm.try_submit(0, "zero"))
+            # Intentionally close committer BEFORE draining READY event from shared CQ.
+            comm.close()
+            self.assertTrue(comm.closed)
+
+            seen_ready = False
+            while True:
+                evs, flags = cq.drain(64)
+                for ev in evs:
+                    # Internal Lifetime A fence must NEVER leak to Python callers.
+                    self.assertNotEqual(ev["kind"], int(CqEventKind.USER_NODE))
+                    if ev["kind"] == int(CqEventKind.COMMITTER_READY) and ev["user_tag"] == 4242:
+                        seen_ready = True
+                if not evs and (flags & int(CqFlag.MORE)) == 0:
+                    break
+            self.assertTrue(seen_ready)
+            cq.close()
+
+
+class TestAsyncioCQ(unittest.TestCase):
+    """Suite 3: asyncio CQ bridge, 500-iter CancelledError race, timers, Lifetime C fd leak."""
+
+    def test_gather_contention_and_cancel_chaos(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                gate = ByteGate(eng, total_bytes=100, fast_reserve_bytes=20)
+                lane = ResourceLane(eng, capacity_k=2, fast_reserve_k=1)
+                async with AsyncCompletionQueue() as ac:
+                    # 1. 200 concurrent tasks competing for ByteGate + ResourceLane.
+                    completed = 0
+
+                    async def _worker(i: int) -> None:
+                        nonlocal completed
+                        cls = LaneClass.FAST if (i % 3 == 0) else LaneClass.SLOW
+                        lease = await ac.acquire_lease(gate, 30, cls=cls, ordinal=i)
+                        try:
+                            permit = await ac.acquire_permit(lane, cls=cls, ordinal=i)
+                            try:
+                                await asyncio.sleep(0)
+                                completed += 1
+                            finally:
+                                permit.release()
+                        finally:
+                            lease.release()
+
+                    await asyncio.gather(*(_worker(i) for i in range(200)))
+                    self.assertEqual(completed, 200)
+
+                    # 2. 500-iteration CancelledError & cancel-vs-grant race chaos.
+                    for i in range(500):
+                        blocker_l = gate.acquire(100, cls=LaneClass.FAST)
+                        blocker_p1 = lane.acquire_permit(cls=LaneClass.FAST)
+                        blocker_p2 = lane.acquire_permit(cls=LaneClass.FAST)
+
+                        t_gate = asyncio.create_task(
+                            ac.acquire_lease(gate, 50, cls=LaneClass.FAST, ordinal=i)
+                        )
+                        t_lane = asyncio.create_task(
+                            ac.acquire_permit(lane, cls=LaneClass.FAST, ordinal=i)
+                        )
+                        await asyncio.sleep(0)
+
+                        if i % 2 == 0:
+                            t_gate.cancel()
+                            t_lane.cancel()
+                            blocker_l.release()
+                            blocker_p1.release()
+                            blocker_p2.release()
+                        else:
+                            blocker_l.release()
+                            blocker_p1.release()
+                            blocker_p2.release()
+                            t_gate.cancel()
+                            t_lane.cancel()
+
+                        for t in (t_gate, t_lane):
+                            try:
+                                res = await t
+                                if res is not None:
+                                    res.release()
+                            except asyncio.CancelledError:
+                                pass
+
+                    # Let event loop flush any final wake notifications.
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+
+                    self.assertEqual(gate.stats()["active_leases"], 0)
+                    self.assertEqual(gate.stats()["used_bytes"], 0)
+                    self.assertEqual(lane.stats()["active_permits"], 0)
+                    self.assertEqual(len(ac._inflight), 0)
+                    self.assertEqual(ac.stats()["pending_events"], 0)
+
+                lane.close()
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_timers_and_lifetime_c_fd_leak(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                fd_before = _count_open_fds()
+                timer_events: list[dict[str, int]] = []
+                ac = AsyncCompletionQueue(on_event=timer_events.append)
+
+                # 50 concurrent sleep_ms with half cancelled mid-flight.
+                tasks = [
+                    asyncio.create_task(ac.sleep_ms(eng, 10 + (i % 5)))
+                    for i in range(50)
+                ]
+                await asyncio.sleep(0.002)
+                for i in range(0, 50, 2):
+                    tasks[i].cancel()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                self.assertTrue(any(isinstance(r, asyncio.CancelledError) for r in results))
+                self.assertTrue(any(r is None for r in results))
+
+                # Reusable Timer handle: arm, cancel, re-arm, fire, close.
+                tm = Timer(eng, ac.cq)
+                tm.arm_after_ms(5000, user_tag=101)
+                self.assertTrue(tm.cancel())
+                tm.arm_at_ns(monotonic_now_ns() + 10_000_000, user_tag=202)
+                deadline = time.monotonic() + 2.0
+                while not any(ev["user_tag"] == 202 for ev in timer_events):
+                    self.assertLess(time.monotonic(), deadline)
+                    await asyncio.sleep(0.005)
+                tm.close()
+
+                # Close AsyncCompletionQueue while ops are still pending (Lifetime C).
+                pending = asyncio.create_task(ac.sleep_ms(eng, 5000))
+                await asyncio.sleep(0)
+                ac.close()
+                with self.assertRaises((asyncio.CancelledError, SluiceError)):
+                    await pending
+
+                if fd_before >= 0:
+                    fd_after = _count_open_fds()
+                    self.assertEqual(fd_after, fd_before)
+
+        asyncio.run(_run())
+
+
+class TestMTStressAndFork(unittest.TestCase):
+    """Suite 4: GIL-release concurrency, close-vs-op stress, release race, POSIX fork()."""
+
+    def test_gil_release_concurrency_and_release_race(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=40, fast_reserve_bytes=0)
+            lane = ResourceLane(eng, capacity_k=2, fast_reserve_k=0)
+
+            # 8 threads performing 250 blocking ops each (2,000 total).
+            # Would deadlock immediately if GIL were held across acquire().
+            def _worker() -> None:
+                for _ in range(250):
+                    with gate.acquire(10, cls=LaneClass.FAST):
+                        with lane.acquire_permit(cls=LaneClass.FAST):
+                            pass
+
+            threads = [threading.Thread(target=_worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30.0)
+                self.assertFalse(t.is_alive())
+
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            self.assertEqual(lane.stats()["active_permits"], 0)
+
+            # Concurrent Lease.release() / Permit.release() race: exactly 1 True.
+            lease = gate.acquire(10)
+            permit = lane.acquire_permit()
+            l_results: list[bool] = []
+            p_results: list[bool] = []
+            barrier = threading.Barrier(4)
+
+            def _racer() -> None:
+                barrier.wait()
+                l_results.append(lease.release())
+                p_results.append(permit.release())
+
+            racers = [threading.Thread(target=_racer) for _ in range(4)]
+            for t in racers:
+                t.start()
+            for t in racers:
+                t.join(timeout=10.0)
+
+            self.assertEqual(sum(1 for x in l_results if x), 1)
+            self.assertEqual(sum(1 for x in p_results if x), 1)
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            self.assertEqual(lane.stats()["active_permits"], 0)
+
+            lane.close()
+            gate.close()
+
+    def test_concurrent_close_vs_active_op_adversarial(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            for _ in range(20):
+                gate = ByteGate(eng, total_bytes=100)
+                stop = threading.Event()
+                errors: list[BaseException] = []
+
+                def _hammer() -> None:
+                    while not stop.is_set():
+                        try:
+                            st = gate.stats()
+                            _ = st["used_bytes"]
+                            lease = gate.try_acquire(10)
+                            if lease is not None:
+                                lease.release()
+                        except (SluiceBusyError, SluiceEngineClosingError):
+                            return
+                        except BaseException as exc:  # pragma: no cover
+                            errors.append(exc)
+                            return
+
+                t = threading.Thread(target=_hammer)
+                t.start()
+                time.sleep(0.001)
+                for _attempt in range(100):
+                    try:
+                        gate.close()
+                        break
+                    except SluiceBusyError:
+                        continue
+                stop.set()
+                t.join(timeout=10.0)
+                gate.close()
+                self.assertEqual(errors, [])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork() required")
+    def test_fork_cloexec_and_poisoned_child(self) -> None:
+        script = r"""
+import os, sys, time
+import sluice
+
+eng = sluice.Engine(compute_threads=1)
+gate = sluice.ByteGate(eng, total_bytes=128)
+cq = sluice.CompletionQueue()
+assert os.get_inheritable(cq.fileno()) is False
+
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    ok = True
+    try:
+        try:
+            eng.stats()
+            ok = False
+        except sluice.SluiceForkPoisonedError:
+            pass
+        try:
+            gate.try_acquire(16)
+            ok = False
+        except sluice.SluiceForkPoisonedError:
+            pass
+    except BaseException:
+        ok = False
+    os.write(w_fd, b"OK" if ok else b"NG")
+    os.close(w_fd)
+    os._exit(0)
+
+os.close(w_fd)
+res = os.read(r_fd, 16)
+os.close(r_fd)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+assert res == b"OK", f"child failed: {res!r}"
+
+# Parent Engine/ByteGate/CQ remain healthy after child exits.
+with gate.acquire(16) as lease:
+    assert lease.active
+assert gate.stats()["active_leases"] == 0
+tm = sluice.Timer(eng, cq)
+tm.arm_after_ms(5, user_tag=7)
+seen = False
+deadline = time.monotonic() + 2.0
+while not seen and time.monotonic() < deadline:
+    evs, _ = cq.drain(16)
+    seen = any(ev["user_tag"] == 7 for ev in evs)
+    if not seen:
+        time.sleep(0.005)
+assert seen, "parent CQ failed to wake after child fork"
+tm.close()
+cq.close()
+gate.close()
+eng.close()
+"""
+        env = os.environ.copy()
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+
+class TestTraceE2E(unittest.TestCase):
+    """Suite 5: Engine.drain_trace() (dict & raw 64B) -> tools/sluice_trace_analyze.py --pftrace."""
+
+    def test_trace_ring_to_pftrace_e2e(self) -> None:
+        repo_root = _find_repo_root()
+        analyzer = repo_root / "tools" / "sluice_trace_analyze.py"
+        self.assertTrue(analyzer.is_file(), f"missing {analyzer}")
+
+        with Engine(
+            compute_threads=2,
+            trace_ring_capacity=4096,
+            trace_init_mask=int(TraceMask.ALL),
+            enable_latency_hist=True,
+        ) as eng:
+            gate = ByteGate(eng, total_bytes=100, fast_reserve_bytes=20)
+            lane = ResourceLane(eng, capacity_k=2, fast_reserve_k=1)
+            comm = OrderedCommitter(eng, max_reorder_window=8, total_items=4)
+
+            # Generate mixed contention + reorder events.
+            l1 = gate.acquire(80, cls=LaneClass.SLOW, ordinal=1)
+            l2 = gate.acquire(20, cls=LaneClass.FAST, ordinal=2)
+            p1 = lane.acquire_permit(cls=LaneClass.FAST, ordinal=1)
+            p2 = lane.acquire_permit(cls=LaneClass.FAST, ordinal=2)
+            p1.release()
+            p2.release()
+            l1.shrink(10)
+            l2.release()
+            l1.release()
+
+            self.assertTrue(comm.try_submit(2, "b"))
+            self.assertTrue(comm.try_submit(0, "z"))
+            self.assertTrue(comm.try_submit(1, "a"))
+            self.assertTrue(comm.try_submit(3, "c"))
+            self.assertEqual(len(comm.drain_ready()), 4)
+
+            comm.close()
+            lane.close()
+            gate.close()
+
+            # Peek mode (max_events=0) does not consume events.
+            peek_evs, peek_dropped, _peek_flags = eng.drain_trace(0)
+            self.assertEqual(peek_evs, [])
+            self.assertEqual(peek_dropped, 0)
+
+            events, dropped, _flags = eng.drain_trace(4096, raw=False)
+            self.assertEqual(dropped, 0)
+            self.assertGreater(len(events), 0)
+
+            # Verify raw=True binary layout parity.
+            with Engine(
+                compute_threads=1,
+                trace_ring_capacity=256,
+                trace_init_mask=int(TraceMask.ALL),
+            ) as gate_eng_raw:
+                g2 = ByteGate(gate_eng_raw, total_bytes=64)
+                with g2.acquire(16):
+                    pass
+                g2.close()
+                raw_buf, raw_dropped, _raw_flags = gate_eng_raw.drain_trace(256, raw=True)
+                self.assertEqual(raw_dropped, 0)
+                self.assertIsInstance(raw_buf, bytes)
+                self.assertEqual(len(raw_buf) % TRACE_EVENT_SIZE, 0)
+                unpacked = list(struct.iter_unpack(TRACE_EVENT_STRUCT_FORMAT, raw_buf))
+                self.assertGreater(len(unpacked), 0)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                trace_jsonl = tmp_path / "trace.jsonl"
+                out_pftrace = tmp_path / "out.pftrace"
+                out_html = tmp_path / "out.html"
+                out_json = tmp_path / "out.json"
+
+                write_trace_jsonl(
+                    trace_jsonl,
+                    events,
+                    dropped_total=dropped,
+                    ring_capacity=4096,
+                    trace_mask=int(TraceMask.ALL),
+                )
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(analyzer),
+                        str(trace_jsonl),
+                        "--pftrace",
+                        str(out_pftrace),
+                        "--html",
+                        str(out_html),
+                        "--json-out",
+                        str(out_json),
+                        "--fail-on-dropped",
+                        "--quiet",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+                pf_bytes = out_pftrace.read_bytes()
+                self.assertGreater(len(pf_bytes), 0)
+                self.assertEqual(pf_bytes[0], 0x0A)
+
+                html_text = out_html.read_text(encoding="utf-8")
+                self.assertIn("<html", html_text.lower())
+                self.assertNotIn("http://", html_text)
+                self.assertNotIn("https://", html_text)
+
+                report = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(report["health"]["dropped_total"], 0)
+                self.assertEqual(report["health"]["total_events"], len(events))
+
+
+if __name__ == "__main__":
+    unittest.main()

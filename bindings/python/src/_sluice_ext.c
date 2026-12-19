@@ -1,0 +1,876 @@
+#include "_sluice_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+_Static_assert(sizeof(slc_trace_event_t) == 64, "slc_trace_event_t must be 64 bytes");
+
+/* --------------------------------------------------------------------------
+ * Shared helpers
+ * -------------------------------------------------------------------------- */
+sluice_mod_state_t *slc_py_state_from_obj(PyObject *obj) {
+    return (sluice_mod_state_t *)PyType_GetModuleState(Py_TYPE(obj));
+}
+
+static PyObject *slc_py_err_cls(sluice_mod_state_t *st, slc_err_t code) {
+    switch (code) {
+        case SLC_ERR_BUSY:              return st->err_busy;
+        case SLC_ERR_CANCELLED:         return st->err_cancelled;
+        case SLC_ERR_TIMEOUT:           return st->err_timeout;
+        case SLC_ERR_OVER_BUDGET:       return st->err_over_budget;
+        case SLC_ERR_ENGINE_CLOSING:    return st->err_engine_closing;
+        case SLC_ERR_OVERLOADED:        return st->err_overloaded;
+        case SLC_ERR_DEADLINE_EXCEEDED: return st->err_deadline;
+        case SLC_ERR_FORK_POISONED:     return st->err_fork_poisoned;
+        case SLC_ERR_WOULD_DEADLOCK:    return st->err_would_deadlock;
+        default:                        return st->err_base;
+    }
+}
+
+PyObject *slc_py_err_obj(sluice_mod_state_t *st, slc_err_t code, const char *ctx) {
+    PyObject *cls = slc_py_err_cls(st, code);
+    const char *name = slc_err_str(code);
+    PyObject *msg = NULL;
+    PyObject *exc = NULL;
+    PyObject *code_obj = NULL;
+
+    if (ctx != NULL && ctx[0] != '\0') {
+        msg = PyUnicode_FromFormat("%s: %s (%d)", ctx, name ? name : "SLC_ERR", (int)code);
+    } else {
+        msg = PyUnicode_FromFormat("%s (%d)", name ? name : "SLC_ERR", (int)code);
+    }
+    if (msg == NULL) {
+        return NULL;
+    }
+
+    exc = PyObject_CallOneArg(cls, msg);
+    Py_DECREF(msg);
+    if (exc == NULL) {
+        return NULL;
+    }
+
+    code_obj = PyLong_FromLong((long)code);
+    if (code_obj == NULL) {
+        Py_DECREF(exc);
+        return NULL;
+    }
+    if (PyObject_SetAttrString(exc, "code", code_obj) < 0) {
+        Py_DECREF(code_obj);
+        Py_DECREF(exc);
+        return NULL;
+    }
+    Py_DECREF(code_obj);
+    return exc;
+}
+
+PyObject *slc_py_set_err(sluice_mod_state_t *st, slc_err_t code, const char *ctx) {
+    PyObject *exc = slc_py_err_obj(st, code, ctx);
+    if (exc != NULL) {
+        PyErr_SetObject((PyObject *)Py_TYPE(exc), exc);
+        Py_DECREF(exc);
+    }
+    return NULL;
+}
+
+PyObject *slc_py_set_closed_err(sluice_mod_state_t *st, const char *what) {
+    return slc_py_set_err(st, SLC_ERR_ENGINE_CLOSING, what);
+}
+
+void slc_py_sleep_ms(uint32_t ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+    }
+#endif
+}
+
+static int dict_set_u64(PyObject *d, const char *k, uint64_t v) {
+    PyObject *o = PyLong_FromUnsignedLongLong(v);
+    if (o == NULL) {
+        return -1;
+    }
+    int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+static int dict_set_i64(PyObject *d, const char *k, int64_t v) {
+    PyObject *o = PyLong_FromLongLong(v);
+    if (o == NULL) {
+        return -1;
+    }
+    int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+PyObject *slc_py_latency_hist_to_dict(const slc_latency_hist_t *h) {
+    PyObject *d = PyDict_New();
+    PyObject *buckets = NULL;
+    if (d == NULL) {
+        return NULL;
+    }
+    if (dict_set_u64(d, "total_samples", h->total_samples) < 0 ||
+        dict_set_u64(d, "sum_us", h->sum_us) < 0 ||
+        dict_set_u64(d, "max_us", h->max_us) < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    buckets = PyList_New((Py_ssize_t)SLC_LATENCY_BUCKETS);
+    if (buckets == NULL) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    for (size_t i = 0; i < SLC_LATENCY_BUCKETS; ++i) {
+        PyObject *v = PyLong_FromUnsignedLongLong(h->buckets[i]);
+        if (v == NULL) {
+            Py_DECREF(buckets);
+            Py_DECREF(d);
+            return NULL;
+        }
+        PyList_SET_ITEM(buckets, (Py_ssize_t)i, v);
+    }
+    if (PyDict_SetItemString(d, "buckets", buckets) < 0) {
+        Py_DECREF(buckets);
+        Py_DECREF(d);
+        return NULL;
+    }
+    Py_DECREF(buckets);
+    return d;
+}
+
+/* --------------------------------------------------------------------------
+ * Engine type
+ * -------------------------------------------------------------------------- */
+static int engine_traverse(PySluiceEngine *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+static int engine_clear(PySluiceEngine *self) {
+    return 0;
+}
+
+static void engine_dealloc(PySluiceEngine *self) {
+    PyObject_GC_UnTrack(self);
+    if (self->engine != NULL) {
+        PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
+        PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
+        if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
+            slc_engine_t eng = self->engine;
+            slc_err_t rc;
+            Py_BEGIN_ALLOW_THREADS
+            (void)slc_engine_request_close(eng);
+            rc = slc_engine_destroy(eng, 5000u);
+            Py_END_ALLOW_THREADS
+            if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
+                self->engine = NULL;
+                slc_py_guard_finish_closed(&self->guard);
+            } else {
+                slc_py_guard_abort_close(&self->guard);
+            }
+        }
+        PyErr_Restore(exc_t, exc_v, exc_tb);
+    }
+    PyTypeObject *tp = Py_TYPE(self);
+    tp->tp_free((PyObject *)self);
+    Py_DECREF(tp);
+}
+
+static PyObject *engine_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    PySluiceEngine *self = (PySluiceEngine *)type->tp_alloc(type, 0);
+    if (self != NULL) {
+        slc_py_guard_init(&self->guard);
+        self->engine = NULL;
+        self->trace_enabled = 0u;
+        self->latency_enabled = 0u;
+    }
+    return (PyObject *)self;
+}
+
+static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {
+        "compute_threads",
+        "worker_stack_bytes",
+        "fast_slow_weight_ratio",
+        "aging_threshold_seq",
+        "pin_cpu_ids",
+        "trace_ring_capacity",
+        "trace_init_mask",
+        "enable_latency_hist",
+        NULL
+    };
+    unsigned int compute_threads = 0u;
+    Py_ssize_t worker_stack_bytes = 0;
+    unsigned int fast_slow_ratio = 3u;
+    unsigned int aging_threshold = 64u;
+    PyObject *pin_obj = Py_None;
+    unsigned int trace_cap = 0u;
+    unsigned int trace_mask = 0u;
+    int enable_latency = 0;
+
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (self->engine != NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "Engine is already initialized");
+        return -1;
+    }
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|InIIOIIp:Engine", kwlist,
+            &compute_threads,
+            &worker_stack_bytes,
+            &fast_slow_ratio,
+            &aging_threshold,
+            &pin_obj,
+            &trace_cap,
+            &trace_mask,
+            &enable_latency)) {
+        return -1;
+    }
+    if (worker_stack_bytes < 0) {
+        PyErr_SetString(PyExc_ValueError, "worker_stack_bytes must be >= 0");
+        return -1;
+    }
+
+    int32_t *pins = NULL;
+    uint32_t pin_count = 0u;
+    if (pin_obj != Py_None) {
+        PyObject *seq = PySequence_Fast(pin_obj, "pin_cpu_ids must be a sequence of ints");
+        if (seq == NULL) {
+            return -1;
+        }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+        if (n > 0) {
+            if ((uint64_t)n > UINT32_MAX) {
+                Py_DECREF(seq);
+                PyErr_SetString(PyExc_ValueError, "pin_cpu_ids too long");
+                return -1;
+            }
+            pins = (int32_t *)PyMem_Malloc((size_t)n * sizeof(int32_t));
+            if (pins == NULL) {
+                Py_DECREF(seq);
+                PyErr_NoMemory();
+                return -1;
+            }
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                PyObject *item = PySequence_Fast_GET_ITEM(seq, i);
+                long v = PyLong_AsLong(item);
+                if (v == -1 && PyErr_Occurred()) {
+                    PyMem_Free(pins);
+                    Py_DECREF(seq);
+                    return -1;
+                }
+                if (v < INT32_MIN || v > INT32_MAX) {
+                    PyMem_Free(pins);
+                    Py_DECREF(seq);
+                    PyErr_SetString(PyExc_ValueError, "pin_cpu_ids entry out of int32 range");
+                    return -1;
+                }
+                pins[i] = (int32_t)v;
+            }
+            pin_count = (uint32_t)n;
+        }
+        Py_DECREF(seq);
+    }
+
+    slc_engine_options_t opts;
+    slc_err_t rc = slc_engine_options_init(&opts, sizeof(opts));
+    if (rc != SLC_OK) {
+        if (pins != NULL) PyMem_Free(pins);
+        slc_py_set_err(st, rc, "slc_engine_options_init");
+        return -1;
+    }
+    opts.compute_threads = compute_threads;
+    opts.worker_stack_bytes = (size_t)worker_stack_bytes;
+    opts.fast_slow_weight_ratio = fast_slow_ratio;
+    opts.aging_threshold_seq = aging_threshold;
+    opts.pin_cpu_ids = pins;
+    opts.pin_cpu_count = pin_count;
+    opts.trace_ring_capacity = trace_cap;
+    opts.trace_init_mask = trace_mask;
+    opts.flags = enable_latency ? SLC_FLAG_LATENCY_HIST : 0u;
+
+    slc_engine_t eng = NULL;
+    Py_BEGIN_ALLOW_THREADS
+    rc = slc_engine_create(&opts, &eng);
+    Py_END_ALLOW_THREADS
+
+    if (pins != NULL) {
+        PyMem_Free(pins);
+    }
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_engine_create");
+        return -1;
+    }
+
+    self->engine = eng;
+    self->trace_enabled = (trace_cap > 0u) ? 1u : 0u;
+    self->latency_enabled = enable_latency ? 1u : 0u;
+    slc_py_guard_init(&self->guard);
+    return 0;
+}
+
+static PyObject *engine_get_worker_count(PySluiceEngine *self, void *closure) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+    uint32_t wc = slc_engine_worker_count(self->engine);
+    slc_py_guard_leave(&self->guard);
+    return PyLong_FromUnsignedLong(wc);
+}
+
+static PyObject *engine_get_closed(PySluiceEngine *self, void *closure) {
+    return PyBool_FromLong(slc_py_guard_is_closed(&self->guard) ? 1 : 0);
+}
+
+static PyObject *engine_request_close(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        Py_RETURN_NONE;
+    }
+    slc_err_t rc = slc_engine_request_close(self->engine);
+    slc_py_guard_leave(&self->guard);
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_engine_request_close");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *engine_close(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"timeout_ms", NULL};
+    unsigned long long timeout_ms = 5000ULL;
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|K:close", kwlist, &timeout_ms)) {
+        return NULL;
+    }
+
+    if (slc_py_guard_is_closed(&self->guard)) {
+        Py_RETURN_NONE;
+    }
+
+    /* Wake any blocked sync callers first so active_calls drains promptly. */
+    if (slc_py_guard_enter(&self->guard)) {
+        slc_err_t req_rc = slc_engine_request_close(self->engine);
+        slc_py_guard_leave(&self->guard);
+        if (req_rc == SLC_ERR_FORK_POISONED) {
+            if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
+                self->engine = NULL;
+                slc_py_guard_finish_closed(&self->guard);
+            }
+            Py_RETURN_NONE;
+        }
+    }
+
+    uint64_t start_ns = slc_monotonic_now_ns();
+    uint64_t budget_ns = (uint64_t)timeout_ms * UINT64_C(1000000);
+    for (;;) {
+        slc_py_close_state_t cs = slc_py_guard_try_begin_close(&self->guard);
+        if (cs == SLC_PY_CLOSE_ALREADY_CLOSED) {
+            Py_RETURN_NONE;
+        }
+        if (cs == SLC_PY_CLOSE_IN_PROGRESS) {
+            return slc_py_set_err(st, SLC_ERR_BUSY, "Engine close already in progress");
+        }
+        if (cs == SLC_PY_CLOSE_BUSY_ACTIVE) {
+            uint64_t elapsed_ns = slc_monotonic_now_ns() - start_ns;
+            if (elapsed_ns >= budget_ns) {
+                return slc_py_set_err(st, SLC_ERR_BUSY, "Engine close timed out waiting for active calls");
+            }
+            Py_BEGIN_ALLOW_THREADS
+            slc_py_sleep_ms(1u);
+            Py_END_ALLOW_THREADS
+            continue;
+        }
+        break;
+    }
+
+    uint64_t elapsed_ns = slc_monotonic_now_ns() - start_ns;
+    uint64_t remaining_ms = (elapsed_ns < budget_ns)
+        ? ((budget_ns - elapsed_ns) / UINT64_C(1000000))
+        : UINT64_C(0);
+
+    slc_engine_t eng = self->engine;
+    slc_err_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = slc_engine_destroy(eng, remaining_ms);
+    Py_END_ALLOW_THREADS
+
+    if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
+        self->engine = NULL;
+        slc_py_guard_finish_closed(&self->guard);
+        Py_RETURN_NONE;
+    }
+
+    /* Engine still alive (e.g. SLC_ERR_BUSY due to open child handles). */
+    slc_py_guard_abort_close(&self->guard);
+    return slc_py_set_err(st, rc, "slc_engine_destroy");
+}
+
+static PyObject *engine_enter(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *engine_exit(PySluiceEngine *self, PyObject *args) {
+    PyObject *empty_args = PyTuple_New(0);
+    if (empty_args == NULL) {
+        return NULL;
+    }
+    PyObject *res = engine_close(self, empty_args, NULL);
+    Py_DECREF(empty_args);
+    if (res == NULL) {
+        return NULL;
+    }
+    Py_DECREF(res);
+    Py_RETURN_NONE;
+}
+
+static PyObject *engine_stats(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+    slc_engine_stats_t s;
+    memset(&s, 0, sizeof(s));
+    s.struct_size = (uint32_t)sizeof(s);
+    s.abi_version = SLC_ENGINE_STATS_ABI_VERSION;
+    slc_err_t rc = slc_engine_get_stats(self->engine, &s);
+    slc_py_guard_leave(&self->guard);
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_engine_get_stats");
+    }
+
+    PyObject *d = PyDict_New();
+    if (d == NULL) {
+        return NULL;
+    }
+    if (dict_set_u64(d, "worker_count", s.worker_count) < 0 ||
+        dict_set_u64(d, "closing", s.closing) < 0 ||
+        dict_set_u64(d, "active_tasks", s.active_tasks) < 0 ||
+        dict_set_u64(d, "tracked_ops", s.tracked_ops) < 0 ||
+        dict_set_u64(d, "queued_p0", s.queued_p0) < 0 ||
+        dict_set_u64(d, "queued_p1_fast", s.queued_p1_fast) < 0 ||
+        dict_set_u64(d, "queued_p1_slow", s.queued_p1_slow) < 0 ||
+        dict_set_u64(d, "queued_p2_fast", s.queued_p2_fast) < 0 ||
+        dict_set_u64(d, "queued_p2_slow", s.queued_p2_slow) < 0 ||
+        dict_set_u64(d, "completed_tasks", s.completed_tasks) < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    return d;
+}
+
+static PyObject *engine_latency(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+    slc_latency_hist_t qhist, ehist;
+    memset(&qhist, 0, sizeof(qhist));
+    memset(&ehist, 0, sizeof(ehist));
+    qhist.struct_size = (uint32_t)sizeof(qhist);
+    qhist.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+    ehist.struct_size = (uint32_t)sizeof(ehist);
+    ehist.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+    slc_err_t rc = slc_engine_get_latency(self->engine, &qhist, &ehist);
+    slc_py_guard_leave(&self->guard);
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_engine_get_latency");
+    }
+
+    PyObject *qd = slc_py_latency_hist_to_dict(&qhist);
+    if (qd == NULL) {
+        return NULL;
+    }
+    PyObject *ed = slc_py_latency_hist_to_dict(&ehist);
+    if (ed == NULL) {
+        Py_DECREF(qd);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(2, qd, ed);
+    Py_DECREF(qd);
+    Py_DECREF(ed);
+    return tup;
+}
+
+static PyObject *engine_set_trace_mask(PySluiceEngine *self, PyObject *args) {
+    unsigned int mask = 0u;
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTuple(args, "I:set_trace_mask", &mask)) {
+        return NULL;
+    }
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+    slc_err_t rc = slc_engine_set_trace_mask(self->engine, mask);
+    slc_py_guard_leave(&self->guard);
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_engine_set_trace_mask");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *engine_get_trace_mask(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
+    uint32_t mask = 0u;
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+    slc_err_t rc = slc_engine_get_trace_mask(self->engine, &mask);
+    slc_py_guard_leave(&self->guard);
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_engine_get_trace_mask");
+    }
+    return PyLong_FromUnsignedLong(mask);
+}
+
+static PyObject *trace_event_to_dict(const slc_trace_event_t *ev) {
+    PyObject *d = PyDict_New();
+    if (d == NULL) {
+        return NULL;
+    }
+    if (dict_set_u64(d, "event_seq", ev->event_seq) < 0 ||
+        dict_set_u64(d, "ts_ns", ev->ts_ns) < 0 ||
+        dict_set_u64(d, "ticket_id", ev->ticket_id) < 0 ||
+        dict_set_u64(d, "cause_id", ev->cause_id) < 0 ||
+        dict_set_u64(d, "trace_id", ev->trace_id) < 0 ||
+        dict_set_u64(d, "obj_id", ev->obj_id) < 0 ||
+        dict_set_u64(d, "group_id", ev->group_id) < 0 ||
+        dict_set_u64(d, "ordinal", ev->ordinal) < 0 ||
+        dict_set_i64(d, "status_code", ev->status_code) < 0 ||
+        dict_set_u64(d, "kind", ev->kind) < 0 ||
+        dict_set_u64(d, "primitive", ev->primitive) < 0 ||
+        dict_set_u64(d, "wait_reason", ev->wait_reason) < 0 ||
+        dict_set_u64(d, "wake_reason", ev->wake_reason) < 0 ||
+        dict_set_u64(d, "cancel_source", ev->cancel_source) < 0 ||
+        dict_set_u64(d, "lane_cls", ev->lane_cls) < 0 ||
+        dict_set_u64(d, "prio", ev->prio) < 0 ||
+        dict_set_u64(d, "flags", ev->flags) < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    return d;
+}
+
+static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"max_events", "raw", NULL};
+    Py_ssize_t max_events = 4096;
+    int raw = 0;
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|np:drain_trace", kwlist, &max_events, &raw)) {
+        return NULL;
+    }
+    if (max_events < 0) {
+        PyErr_SetString(PyExc_ValueError, "max_events must be >= 0");
+        return NULL;
+    }
+    if (!slc_py_guard_enter(&self->guard)) {
+        return slc_py_set_closed_err(st, "Engine is closed");
+    }
+
+    size_t count = 0u;
+    uint64_t dropped = 0u;
+    uint32_t flags = 0u;
+    slc_trace_event_t *buf = NULL;
+    slc_err_t rc;
+
+    if (max_events > 0) {
+        buf = (slc_trace_event_t *)PyMem_Malloc((size_t)max_events * sizeof(slc_trace_event_t));
+        if (buf == NULL) {
+            slc_py_guard_leave(&self->guard);
+            return PyErr_NoMemory();
+        }
+    }
+
+    rc = slc_engine_drain_trace(self->engine, buf, (size_t)max_events, &count, &dropped, &flags);
+    slc_py_guard_leave(&self->guard);
+
+    if (rc != SLC_OK) {
+        if (buf != NULL) PyMem_Free(buf);
+        return slc_py_set_err(st, rc, "slc_engine_drain_trace");
+    }
+
+    PyObject *payload = NULL;
+    if (raw) {
+        payload = PyBytes_FromStringAndSize(
+            buf != NULL ? (const char *)buf : "",
+            (Py_ssize_t)(count * sizeof(slc_trace_event_t)));
+    } else {
+        payload = PyList_New((Py_ssize_t)count);
+        if (payload != NULL) {
+            for (size_t i = 0; i < count; ++i) {
+                PyObject *d = trace_event_to_dict(&buf[i]);
+                if (d == NULL) {
+                    Py_DECREF(payload);
+                    payload = NULL;
+                    break;
+                }
+                PyList_SET_ITEM(payload, (Py_ssize_t)i, d);
+            }
+        }
+    }
+    if (buf != NULL) {
+        PyMem_Free(buf);
+    }
+    if (payload == NULL) {
+        return NULL;
+    }
+
+    PyObject *dropped_obj = PyLong_FromUnsignedLongLong(dropped);
+    PyObject *flags_obj = PyLong_FromUnsignedLong(flags);
+    if (dropped_obj == NULL || flags_obj == NULL) {
+        Py_XDECREF(dropped_obj);
+        Py_XDECREF(flags_obj);
+        Py_DECREF(payload);
+        return NULL;
+    }
+    PyObject *res = PyTuple_Pack(3, payload, dropped_obj, flags_obj);
+    Py_DECREF(payload);
+    Py_DECREF(dropped_obj);
+    Py_DECREF(flags_obj);
+    return res;
+}
+
+static PyGetSetDef engine_getset[] = {
+    {"worker_count", (getter)engine_get_worker_count, NULL, "Number of compute worker threads", NULL},
+    {"closed", (getter)engine_get_closed, NULL, "True if the Engine has been closed", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef engine_methods[] = {
+    {"request_close", SLC_PY_CFUNC(engine_request_close), METH_NOARGS, "Signal non-blocking engine shutdown"},
+    {"close", SLC_PY_CFUNC(engine_close), METH_VARARGS | METH_KEYWORDS, "Quiesce and destroy the Engine"},
+    {"stats", SLC_PY_CFUNC(engine_stats), METH_NOARGS, "Return lock-free engine stats snapshot dict"},
+    {"latency", SLC_PY_CFUNC(engine_latency), METH_NOARGS, "Return (queue_wait_hist, exec_hist) dicts"},
+    {"set_trace_mask", SLC_PY_CFUNC(engine_set_trace_mask), METH_VARARGS, "Set TraceRing category bitmask"},
+    {"get_trace_mask", SLC_PY_CFUNC(engine_get_trace_mask), METH_NOARGS, "Get TraceRing category bitmask"},
+    {"drain_trace", SLC_PY_CFUNC(engine_drain_trace), METH_VARARGS | METH_KEYWORDS,
+     "Drain TraceRing events -> (list[dict]|bytes, dropped_total, flags)"},
+    {"__enter__", SLC_PY_CFUNC(engine_enter), METH_NOARGS, "Enter context manager"},
+    {"__exit__", SLC_PY_CFUNC(engine_exit), METH_VARARGS, "Exit context manager"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot engine_slots[] = {
+    {Py_tp_doc, (void *)"Sluice deterministic concurrency Engine handle"},
+    {Py_tp_new, (void *)(uintptr_t)engine_new},
+    {Py_tp_init, (void *)(uintptr_t)engine_init},
+    {Py_tp_dealloc, (void *)(uintptr_t)engine_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)engine_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)engine_clear},
+    {Py_tp_getset, engine_getset},
+    {Py_tp_methods, engine_methods},
+    {0, NULL}
+};
+
+static PyType_Spec engine_spec = {
+    .name = "sluice._sluice_ext.Engine",
+    .basicsize = sizeof(PySluiceEngine),
+    .itemsize = 0,
+    .flags = SLC_PY_BASE_TPFLAGS,
+    .slots = engine_slots,
+};
+
+/* --------------------------------------------------------------------------
+ * Module utility functions
+ * -------------------------------------------------------------------------- */
+static PyObject *mod_abi_version(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromUnsignedLong(slc_abi_version());
+}
+
+static PyObject *mod_err_str(PyObject *self, PyObject *args) {
+    int code = 0;
+    if (!PyArg_ParseTuple(args, "i:err_str", &code)) {
+        return NULL;
+    }
+    const char *s = slc_err_str((slc_err_t)code);
+    return PyUnicode_FromString(s != NULL ? s : "SLC_ERR_UNKNOWN");
+}
+
+static PyObject *mod_monotonic_now_ns(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromUnsignedLongLong(slc_monotonic_now_ns());
+}
+
+static PyObject *mod_thread_context_flags(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromUnsignedLong(slc_thread_context_flags());
+}
+
+static PyMethodDef module_methods[] = {
+    {"abi_version", mod_abi_version, METH_NOARGS, "Return linked libsluice ABI version"},
+    {"err_str", mod_err_str, METH_VARARGS, "Return symbolic string for an slc_err_t code"},
+    {"monotonic_now_ns", mod_monotonic_now_ns, METH_NOARGS, "Return monotonic clock in nanoseconds"},
+    {"thread_context_flags", mod_thread_context_flags, METH_NOARGS, "Return SLC_THREAD_CTX_* flags"},
+    {NULL, NULL, 0, NULL}
+};
+
+/* --------------------------------------------------------------------------
+ * PEP 489 Multi-Phase Module Initialization
+ * -------------------------------------------------------------------------- */
+static int add_exc(PyObject *mod, PyObject **slot, const char *full_name,
+                   const char *attr_name, PyObject *base, const char *doc) {
+    PyObject *exc = PyErr_NewExceptionWithDoc(full_name, doc, base, NULL);
+    if (exc == NULL) {
+        return -1;
+    }
+    *slot = exc;
+    if (PyModule_AddObjectRef(mod, attr_name, exc) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int add_type(PyObject *mod, PyTypeObject **slot, PyType_Spec *spec, const char *attr_name) {
+    PyObject *tp = PyType_FromModuleAndSpec(mod, spec, NULL);
+    if (tp == NULL) {
+        return -1;
+    }
+    *slot = (PyTypeObject *)tp;
+    if (PyModule_AddObjectRef(mod, attr_name, tp) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int sluice_mod_exec(PyObject *mod) {
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return -1;
+    }
+
+    if (add_exc(mod, &st->err_base, "sluice.SluiceError", "SluiceError",
+                PyExc_Exception, "Base exception for Sluice runtime errors.") < 0 ||
+        add_exc(mod, &st->err_busy, "sluice.SluiceBusyError", "SluiceBusyError",
+                st->err_base, "Raised on SLC_ERR_BUSY.") < 0 ||
+        add_exc(mod, &st->err_cancelled, "sluice.SluiceCancelledError", "SluiceCancelledError",
+                st->err_base, "Raised on SLC_ERR_CANCELLED.") < 0 ||
+        add_exc(mod, &st->err_timeout, "sluice.SluiceTimeoutError", "SluiceTimeoutError",
+                st->err_base, "Raised on SLC_ERR_TIMEOUT.") < 0 ||
+        add_exc(mod, &st->err_over_budget, "sluice.SluiceOverBudgetError", "SluiceOverBudgetError",
+                st->err_base, "Raised on SLC_ERR_OVER_BUDGET.") < 0 ||
+        add_exc(mod, &st->err_engine_closing, "sluice.SluiceEngineClosingError", "SluiceEngineClosingError",
+                st->err_base, "Raised on SLC_ERR_ENGINE_CLOSING or closed handle.") < 0 ||
+        add_exc(mod, &st->err_overloaded, "sluice.SluiceOverloadedError", "SluiceOverloadedError",
+                st->err_base, "Raised on SLC_ERR_OVERLOADED.") < 0 ||
+        add_exc(mod, &st->err_deadline, "sluice.SluiceDeadlineExceededError", "SluiceDeadlineExceededError",
+                st->err_base, "Raised on SLC_ERR_DEADLINE_EXCEEDED.") < 0 ||
+        add_exc(mod, &st->err_fork_poisoned, "sluice.SluiceForkPoisonedError", "SluiceForkPoisonedError",
+                st->err_base, "Raised on SLC_ERR_FORK_POISONED.") < 0 ||
+        add_exc(mod, &st->err_would_deadlock, "sluice.SluiceWouldDeadlockError", "SluiceWouldDeadlockError",
+                st->err_base, "Raised on SLC_ERR_WOULD_DEADLOCK.") < 0) {
+        return -1;
+    }
+
+    if (add_type(mod, &st->engine_type, &engine_spec, "Engine") < 0 ||
+        add_type(mod, &st->gate_type, &slc_py_gate_spec, "ByteGate") < 0 ||
+        add_type(mod, &st->lease_type, &slc_py_lease_spec, "Lease") < 0 ||
+        add_type(mod, &st->lane_type, &slc_py_lane_spec, "ResourceLane") < 0 ||
+        add_type(mod, &st->permit_type, &slc_py_permit_spec, "Permit") < 0 ||
+        add_type(mod, &st->committer_type, &slc_py_committer_spec, "OrderedCommitter") < 0 ||
+        add_type(mod, &st->cq_type, &slc_py_cq_spec, "CompletionQueue") < 0 ||
+        add_type(mod, &st->timer_type, &slc_py_timer_spec, "Timer") < 0 ||
+        add_type(mod, &st->op_box_type, &slc_py_op_box_spec, "_OpBox") < 0) {
+        return -1;
+    }
+
+    PyObject *prio_def = PyLong_FromUnsignedLongLong(SLC_LANE_PRIO_DEFAULT);
+    if (prio_def == NULL) {
+        return -1;
+    }
+    if (PyModule_AddObject(mod, "SLC_LANE_PRIO_DEFAULT", prio_def) < 0) {
+        Py_DECREF(prio_def);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int sluice_mod_traverse(PyObject *mod, visitproc visit, void *arg) {
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return 0;
+    }
+    Py_VISIT(st->engine_type);
+    Py_VISIT(st->gate_type);
+    Py_VISIT(st->lease_type);
+    Py_VISIT(st->lane_type);
+    Py_VISIT(st->permit_type);
+    Py_VISIT(st->committer_type);
+    Py_VISIT(st->cq_type);
+    Py_VISIT(st->timer_type);
+    Py_VISIT(st->op_box_type);
+    Py_VISIT(st->err_base);
+    Py_VISIT(st->err_busy);
+    Py_VISIT(st->err_cancelled);
+    Py_VISIT(st->err_timeout);
+    Py_VISIT(st->err_over_budget);
+    Py_VISIT(st->err_engine_closing);
+    Py_VISIT(st->err_overloaded);
+    Py_VISIT(st->err_deadline);
+    Py_VISIT(st->err_fork_poisoned);
+    Py_VISIT(st->err_would_deadlock);
+    return 0;
+}
+
+static int sluice_mod_clear(PyObject *mod) {
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return 0;
+    }
+    Py_CLEAR(st->engine_type);
+    Py_CLEAR(st->gate_type);
+    Py_CLEAR(st->lease_type);
+    Py_CLEAR(st->lane_type);
+    Py_CLEAR(st->permit_type);
+    Py_CLEAR(st->committer_type);
+    Py_CLEAR(st->cq_type);
+    Py_CLEAR(st->timer_type);
+    Py_CLEAR(st->op_box_type);
+    Py_CLEAR(st->err_base);
+    Py_CLEAR(st->err_busy);
+    Py_CLEAR(st->err_cancelled);
+    Py_CLEAR(st->err_timeout);
+    Py_CLEAR(st->err_over_budget);
+    Py_CLEAR(st->err_engine_closing);
+    Py_CLEAR(st->err_overloaded);
+    Py_CLEAR(st->err_deadline);
+    Py_CLEAR(st->err_fork_poisoned);
+    Py_CLEAR(st->err_would_deadlock);
+    return 0;
+}
+
+static void sluice_mod_free(void *mod) {
+    (void)sluice_mod_clear((PyObject *)mod);
+}
+
+static PyModuleDef_Slot sluice_mod_slots[] = {
+    {Py_mod_exec, (void *)(uintptr_t)sluice_mod_exec},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
+static struct PyModuleDef sluice_module_def = {
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "sluice._sluice_ext",
+    .m_doc = "Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.7).",
+    .m_size = sizeof(sluice_mod_state_t),
+    .m_methods = module_methods,
+    .m_slots = sluice_mod_slots,
+    .m_traverse = sluice_mod_traverse,
+    .m_clear = sluice_mod_clear,
+    .m_free = sluice_mod_free,
+};
+
+PyMODINIT_FUNC PyInit__sluice_ext(void) {
+    return PyModuleDef_Init(&sluice_module_def);
+}

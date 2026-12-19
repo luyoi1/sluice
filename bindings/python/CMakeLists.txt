@@ -1,0 +1,131 @@
+cmake_minimum_required(VERSION 3.20)
+project(sluice_python VERSION 0.12.0 LANGUAGES C)
+
+# Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
+set(Python3_FIND_FRAMEWORK LAST)
+set(Python3_FIND_VIRTUALENV FIRST)
+find_package(Python3 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
+
+# Dual-mode Sluice::c resolution:
+#   1. In-tree build (add_subdirectory from root CMakeLists.txt with SLUICE_BUILD_PYTHON=ON)
+#   2. Standalone build against prebuilt libsluice (-DSLUICE_ROOT=... -DSLUICE_LIB_DIR=...)
+#   3. Standalone build via find_package(Sluice CONFIG REQUIRED)
+if(TARGET Sluice::c AND TARGET sluice)
+    set(_slc_link_target Sluice::c)
+    set(_slc_build_rpath "$<TARGET_FILE_DIR:sluice>")
+    set(_slc_repo_root "${CMAKE_SOURCE_DIR}")
+else()
+    set(SLUICE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Path to Sluice repository root")
+    set(SLUICE_LIB_DIR "" CACHE PATH "Directory containing built libsluice")
+    if(SLUICE_LIB_DIR)
+        find_library(SLUICE_LIBRARY NAMES sluice PATHS "${SLUICE_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        add_library(_sluice_prebuilt UNKNOWN IMPORTED)
+        set_target_properties(_sluice_prebuilt PROPERTIES
+            IMPORTED_LOCATION "${SLUICE_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${SLUICE_ROOT}/include"
+        )
+        set(_slc_link_target _sluice_prebuilt)
+        get_filename_component(_slc_build_rpath "${SLUICE_LIBRARY}" DIRECTORY)
+    else()
+        find_package(Sluice CONFIG REQUIRED)
+        set(_slc_link_target Sluice::c)
+        set(_slc_build_rpath "")
+        if(TARGET Sluice::sluice)
+            set(_slc_build_rpath "$<TARGET_FILE_DIR:Sluice::sluice>")
+        endif()
+    endif()
+    set(_slc_repo_root "${SLUICE_ROOT}")
+endif()
+
+set(_py_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/python")
+set(_py_pkg_dir "${_py_stage_dir}/sluice")
+
+# NEVER define Py_LIMITED_API: incompatible with Py_GIL_DISABLED (free-threaded 3.13t/3.14t)
+# and hides Py_BEGIN_CRITICAL_SECTION / Py_MOD_GIL_NOT_USED.
+Python3_add_library(_sluice_ext MODULE WITH_SOABI
+    src/_sluice_ext.c
+    src/_sluice_gate_lane.c
+    src/_sluice_committer.c
+    src/_sluice_cq.c
+)
+
+target_link_libraries(_sluice_ext PRIVATE "${_slc_link_target}")
+target_include_directories(_sluice_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+set_target_properties(_sluice_ext PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    C_VISIBILITY_PRESET hidden
+    LIBRARY_OUTPUT_DIRECTORY "${_py_pkg_dir}"
+    RUNTIME_OUTPUT_DIRECTORY "${_py_pkg_dir}"
+)
+
+# macOS SIP strips DYLD_LIBRARY_PATH; always embed BUILD_RPATH and INSTALL_RPATH.
+if(APPLE)
+    set_target_properties(_sluice_ext PROPERTIES
+        BUILD_RPATH "${_slc_build_rpath}"
+        INSTALL_RPATH "@loader_path;@loader_path/.."
+    )
+elseif(UNIX)
+    set_target_properties(_sluice_ext PROPERTIES
+        BUILD_RPATH "${_slc_build_rpath}"
+        INSTALL_RPATH "$ORIGIN:$ORIGIN/.."
+    )
+endif()
+
+# Do NOT enable -Wpedantic on CPython C-API TUs (PyModuleDef_Slot / PyMethodDef casts).
+if(MSVC)
+    target_compile_options(_sluice_ext PRIVATE /W4 /WX /wd4100)
+else()
+    target_compile_options(_sluice_ext PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(_sluice_ext PRIVATE -Wno-cast-function-type)
+    endif()
+endif()
+
+# Stage pure-Python package files into build tree (zero in-source build pollution).
+foreach(_py_file IN ITEMS __init__.py asyncio.py)
+    add_custom_command(TARGET _sluice_ext POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/sluice/${_py_file}"
+            "${_py_pkg_dir}/${_py_file}"
+    )
+endforeach()
+
+# Standalone builds need enable_testing() / include(CTest).
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+endif()
+
+if(BUILD_TESTING)
+    set(_sluice_py_env
+        "PYTHONPATH=${_py_stage_dir}"
+        "SLUICE_REPO_ROOT=${_slc_repo_root}"
+        "PYTHONDONTWRITEBYTECODE=1"
+    )
+    set(_sluice_py_suites
+        "test_python_core_sync:TestCoreSync"
+        "test_python_committer:TestOrderedCommitter"
+        "test_python_asyncio_cq:TestAsyncioCQ"
+        "test_python_mt_stress:TestMTStressAndFork"
+        "test_python_trace_e2e:TestTraceE2E"
+    )
+    foreach(_entry IN LISTS _sluice_py_suites)
+        string(REPLACE ":" ";" _parts "${_entry}")
+        list(GET _parts 0 _test_name)
+        list(GET _parts 1 _test_cls)
+        add_test(
+            NAME "${_test_name}"
+            COMMAND "${Python3_EXECUTABLE}" -m unittest
+                "test_sluice_py.${_test_cls}" -v
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        )
+        set_tests_properties("${_test_name}" PROPERTIES
+            LABELS "binding_python"
+            ENVIRONMENT "${_sluice_py_env}"
+            TIMEOUT 120
+        )
+    endforeach()
+endif()

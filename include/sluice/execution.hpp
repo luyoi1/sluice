@@ -1,8 +1,13 @@
 #ifndef SLUICE_EXECUTION_HPP
 #define SLUICE_EXECUTION_HPP
 
-// Track 3B (v0.8.2): Zero-allocation P2300-aligned Sender/Receiver adapter header.
+// Track 3B (v0.8.2) + Phase B (v0.10.0): Zero-allocation P2300-aligned Sender/Receiver
+// adapter header with queryable environments, inplace_stop_source/token/callback,
+// 3-clause-safe cancellation bridge, zero-alloc combinators (then, upon_error,
+// upon_stopped, let_value, when_all, starts_on, continues_on), and P3149 counting_scope.
+//
 // Strictly header-only, 0-ABI, zero <coroutine>, zero <concepts>, zero <mutex>,
+// zero <stop_token>, zero <optional>, zero <variant>, zero <execution>,
 // zero throwing STL containers. Compiles cleanly under:
 //   -std=c++20 -fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1
 
@@ -28,17 +33,38 @@
 #  define SLUICE_EXEC_HAS_ATOMIC_WAIT 0
 #endif
 
-#if SLUICE_EXEC_HAS_ATOMIC_WAIT && ( \
-    (defined(__cpp_lib_atomic_lock_free_type_aliases) && \
-     __cpp_lib_atomic_lock_free_type_aliases >= 201907L) || \
-    (defined(__linux__) || defined(__APPLE__) || defined(_WIN32)))
+// Gate 2 (aligned with coro.hpp): Verified lock-free atomic::notify_all / atomic::wait
+// pair safe inside L0 callbacks and inplace_stop_source::request_stop (zero user mutexes):
+//   (1) Linux + libstdc++ with _GLIBCXX_HAVE_PLATFORM_WAIT (kernel futex)
+//   (2) Linux / macOS + libc++ >= 14000 (kernel futex / Darwin __ulock_wait & __ulock_wake)
+// Explicitly 0 on Darwin GCC libstdc++, MinGW libstdc++, and MSVC STL (until verified).
+#if (!defined(SLUICE_CXX_DISABLE_LOCKFREE_WAKE_NOTIFY) || !SLUICE_CXX_DISABLE_LOCKFREE_WAKE_NOTIFY) && \
+    SLUICE_EXEC_HAS_ATOMIC_WAIT && ( \
+        (defined(__GLIBCXX__) && defined(__linux__) && defined(_GLIBCXX_HAVE_PLATFORM_WAIT)) || \
+        (defined(_LIBCPP_VERSION) && (_LIBCPP_VERSION >= 14000) && (defined(__linux__) || defined(__APPLE__))) )
 #  define SLUICE_EXEC_HAS_LOCKFREE_WAKE_NOTIFY 1
 #else
 #  define SLUICE_EXEC_HAS_LOCKFREE_WAKE_NOTIFY 0
 #endif
 
+// Opt-in C++26 <execution> / stdexec interop detection macros.
+// Deliberately does NOT #include <execution> or <stdexec/execution.hpp> here to keep
+// check_cxx_includes.py clean and support toolchains without P2300 <execution> (e.g. AppleClang 17).
+#if defined(__cpp_lib_execution) && __cpp_lib_execution >= 202406L
+#  define SLUICE_EXEC_HAS_STD_EXECUTION 1
+#else
+#  define SLUICE_EXEC_HAS_STD_EXECUTION 0
+#endif
+
+#ifndef SLUICE_EXEC_STD_INTEROP
+#  define SLUICE_EXEC_STD_INTEROP 0
+#endif
+
 namespace sluice {
 namespace execution {
+
+inline constexpr bool has_std_execution = (SLUICE_EXEC_HAS_STD_EXECUTION != 0);
+inline constexpr bool std_interop_enabled = (SLUICE_EXEC_STD_INTEROP != 0);
 
 using ::sluice::cxx::ByteGate;
 using ::sluice::cxx::CompletionQueue;
@@ -73,10 +99,16 @@ using ::sluice::cxx::to_raw_priority;
 using ::sluice::cxx::unexpect;
 
 // ============================================================================
-// 1. Internal Helpers (SpinLock, cpu_relax, SlotStorage, Wait/Notify)
+// 1. Internal Helpers (SpinLock, cpu_relax, SlotStorage, ImmovableOpPack, Wait/Notify)
 // ============================================================================
 
 namespace detail {
+
+template <typename A, typename B>
+concept same_as_impl = std::is_same_v<A, B>;
+
+template <typename A, typename B>
+concept same_as = same_as_impl<A, B> && same_as_impl<B, A>;
 
 inline void cpu_relax() noexcept {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
@@ -128,6 +160,16 @@ inline void wait_u32_eq(const std::atomic<uint32_t>& a, uint32_t old_val) noexce
 #endif
 }
 
+inline void wait_u32_eq_lockfree(const std::atomic<uint32_t>& a, uint32_t old_val) noexcept {
+#if SLUICE_EXEC_HAS_LOCKFREE_WAKE_NOTIFY
+    a.wait(old_val, std::memory_order_acquire);
+#else
+    while (a.load(std::memory_order_acquire) == old_val) {
+        cpu_relax();
+    }
+#endif
+}
+
 template <typename R>
 class SlotStorage {
 public:
@@ -152,11 +194,23 @@ public:
         constructed_ = true;
     }
 
+    template <typename Factory>
+    void emplace_with(Factory&& f) noexcept(noexcept(R(std::forward<Factory>(f)()))) {
+        assert(!constructed_ && "SlotStorage::emplace_with called twice");
+        ::new (static_cast<void*>(raw_)) R(std::forward<Factory>(f)());
+        constructed_ = true;
+    }
+
     [[nodiscard]] bool constructed() const noexcept { return constructed_; }
 
     [[nodiscard]] R& get() noexcept {
         assert(constructed_ && "SlotStorage::get called when unconstructed");
         return *std::launder(reinterpret_cast<R*>(raw_));
+    }
+
+    [[nodiscard]] const R& get() const noexcept {
+        assert(constructed_ && "SlotStorage::get called when unconstructed");
+        return *std::launder(reinterpret_cast<const R*>(raw_));
     }
 
     [[nodiscard]] R take() noexcept(std::is_nothrow_move_constructible_v<R>) {
@@ -169,10 +223,447 @@ private:
     bool                     constructed_ = false;
 };
 
+template <std::size_t I, typename Op>
+struct ImmovableOpLeaf {
+    Op op;
+
+    template <typename Factory>
+    explicit ImmovableOpLeaf(Factory&& f) noexcept(noexcept(Op(std::forward<Factory>(f)())))
+        : op(std::forward<Factory>(f)()) {}
+
+    ImmovableOpLeaf(const ImmovableOpLeaf&) = delete;
+    ImmovableOpLeaf& operator=(const ImmovableOpLeaf&) = delete;
+    ImmovableOpLeaf(ImmovableOpLeaf&&) = delete;
+    ImmovableOpLeaf& operator=(ImmovableOpLeaf&&) = delete;
+};
+
+template <typename IndexSeq, typename... Ops>
+struct ImmovableOpPack;
+
+template <std::size_t... Is, typename... Ops>
+struct ImmovableOpPack<std::index_sequence<Is...>, Ops...> : ImmovableOpLeaf<Is, Ops>... {
+    template <typename... Factories>
+    explicit ImmovableOpPack(Factories&&... fs) noexcept(
+        (noexcept(ImmovableOpLeaf<Is, Ops>(std::forward<Factories>(fs))) && ...))
+        : ImmovableOpLeaf<Is, Ops>(std::forward<Factories>(fs))... {}
+
+    ImmovableOpPack(const ImmovableOpPack&) = delete;
+    ImmovableOpPack& operator=(const ImmovableOpPack&) = delete;
+    ImmovableOpPack(ImmovableOpPack&&) = delete;
+    ImmovableOpPack& operator=(ImmovableOpPack&&) = delete;
+
+    template <std::size_t I>
+    [[nodiscard]] auto& get() noexcept {
+        using OpT = std::tuple_element_t<I, std::tuple<Ops...>>;
+        return static_cast<ImmovableOpLeaf<I, OpT>&>(*this).op;
+    }
+};
+
 } // namespace detail
 
 // ============================================================================
-// 2. P2300-Aligned Tags, Completion Signatures, Env & CPOs
+// 2. Zero-Alloc Stop Tokens: never_stop_token & inplace_stop_source/token/callback
+// ============================================================================
+
+struct never_stop_token {
+private:
+    struct callback_impl {
+        template <typename Fn>
+        explicit callback_impl(never_stop_token, Fn&&) noexcept {}
+    };
+
+public:
+    template <typename>
+    using callback_type = callback_impl;
+
+    [[nodiscard]] static constexpr bool stop_requested() noexcept { return false; }
+    [[nodiscard]] static constexpr bool stop_possible() noexcept { return false; }
+    [[nodiscard]] constexpr bool operator==(const never_stop_token&) const noexcept = default;
+};
+
+template <typename T>
+concept stoppable_token =
+    std::is_copy_constructible_v<T> &&
+    std::is_move_constructible_v<T> &&
+    std::is_nothrow_copy_constructible_v<T> &&
+    std::is_nothrow_move_constructible_v<T> &&
+    requires(const T& t) {
+        { t.stop_requested() } noexcept -> detail::same_as<bool>;
+        { t.stop_possible() } noexcept -> detail::same_as<bool>;
+        { t == t } noexcept;
+    };
+
+template <typename T>
+concept unstoppable_token =
+    stoppable_token<T> &&
+    requires {
+        { std::bool_constant<T::stop_possible()>{} } -> detail::same_as<std::false_type>;
+    };
+
+template <typename ST, typename Fn>
+using stop_callback_for_t =
+    typename std::remove_cvref_t<ST>::template callback_type<std::decay_t<Fn>>;
+
+static_assert(stoppable_token<never_stop_token>);
+static_assert(unstoppable_token<never_stop_token>);
+
+class inplace_stop_source;
+class inplace_stop_token;
+template <typename Fn>
+class inplace_stop_callback;
+
+namespace detail {
+
+struct InplaceStopCallbackBase {
+    using ExecuteFn = void (*)(InplaceStopCallbackBase* self) noexcept;
+
+    inplace_stop_source*     source_ = nullptr;
+    InplaceStopCallbackBase* prev_   = nullptr;
+    InplaceStopCallbackBase* next_   = nullptr;
+    ExecuteFn                exec_   = nullptr;
+    // 0 = idle, 1 = pending (in head_/tail_), 2 = fired/unretired (in unretired_head_).
+    uint8_t                  linked_ = 0u;
+
+    InplaceStopCallbackBase() noexcept = default;
+    InplaceStopCallbackBase(const InplaceStopCallbackBase&) = delete;
+    InplaceStopCallbackBase& operator=(const InplaceStopCallbackBase&) = delete;
+    InplaceStopCallbackBase(InplaceStopCallbackBase&&) = delete;
+    InplaceStopCallbackBase& operator=(InplaceStopCallbackBase&&) = delete;
+    inline ~InplaceStopCallbackBase() noexcept;
+
+    inline void unregister() noexcept;
+};
+
+struct ActiveInplaceStopScope {
+    ActiveInplaceStopScope*        prev   = nullptr;
+    const inplace_stop_source*     source = nullptr;
+    const InplaceStopCallbackBase* node   = nullptr;
+
+    static ActiveInplaceStopScope*& tls_head() noexcept {
+        thread_local ActiveInplaceStopScope* head = nullptr;
+        return head;
+    }
+
+    ActiveInplaceStopScope(const inplace_stop_source* s,
+                           const InplaceStopCallbackBase* n) noexcept
+        : prev(tls_head()), source(s), node(n) {
+        tls_head() = this;
+    }
+
+    ActiveInplaceStopScope(const ActiveInplaceStopScope&) = delete;
+    ActiveInplaceStopScope& operator=(const ActiveInplaceStopScope&) = delete;
+
+    ~ActiveInplaceStopScope() noexcept {
+        tls_head() = prev;
+    }
+
+    static bool is_running_on_this_thread(const inplace_stop_source* s,
+                                          const InplaceStopCallbackBase* target) noexcept {
+        for (ActiveInplaceStopScope* cur = tls_head(); cur != nullptr; cur = cur->prev) {
+            if (cur->source == s && cur->node == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace detail
+
+class inplace_stop_token {
+public:
+    template <typename Fn>
+    using callback_type = inplace_stop_callback<Fn>;
+
+    constexpr inplace_stop_token() noexcept = default;
+    constexpr inplace_stop_token(std::nullptr_t) noexcept {}
+
+    [[nodiscard]] inline bool stop_requested() const noexcept;
+    [[nodiscard]] constexpr bool stop_possible() const noexcept { return source_ != nullptr; }
+    [[nodiscard]] constexpr bool operator==(const inplace_stop_token&) const noexcept = default;
+
+private:
+    friend class inplace_stop_source;
+    template <typename Fn>
+    friend class inplace_stop_callback;
+
+    constexpr explicit inplace_stop_token(inplace_stop_source* s) noexcept : source_(s) {}
+    inplace_stop_source* source_ = nullptr;
+};
+
+static_assert(sizeof(inplace_stop_token) == sizeof(void*),
+              "inplace_stop_token must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<inplace_stop_token>,
+              "inplace_stop_token must be trivially copyable");
+static_assert(stoppable_token<inplace_stop_token>);
+static_assert(!unstoppable_token<inplace_stop_token>);
+
+class inplace_stop_source {
+public:
+    inplace_stop_source() noexcept = default;
+    inplace_stop_source(const inplace_stop_source&) = delete;
+    inplace_stop_source& operator=(const inplace_stop_source&) = delete;
+    inplace_stop_source(inplace_stop_source&&) = delete;
+    inplace_stop_source& operator=(inplace_stop_source&&) = delete;
+
+    ~inplace_stop_source() noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (head_ != nullptr || active_stops_ != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("inplace_stop_source", Error::busy);
+        }
+        // Detach any already-fired, unretired nodes whose callbacks have completed so
+        // outer-scope inplace_stop_callback destructors never touch a destroyed source.
+        while (unretired_head_ != nullptr) {
+            detail::InplaceStopCallbackBase* const n = unretired_head_;
+            unretired_head_ = n->next_;
+            n->prev_ = nullptr;
+            n->next_ = nullptr;
+            n->linked_ = 0u;
+            n->source_ = nullptr;
+            n->exec_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] inplace_stop_token get_token() noexcept {
+        return inplace_stop_token(this);
+    }
+
+    [[nodiscard]] static constexpr bool stop_possible() noexcept { return true; }
+
+    [[nodiscard]] bool stop_requested() const noexcept {
+        return stopped_.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool request_stop() noexcept {
+        if (stopped_.exchange(1u, std::memory_order_acq_rel) != 0u) {
+            return false;
+        }
+
+        while (lock_.test_and_set(std::memory_order_acquire)) {
+            detail::cpu_relax();
+        }
+        ++active_stops_;
+
+        for (;;) {
+            detail::InplaceStopCallbackBase* const node = head_;
+            if (node == nullptr) {
+                --active_stops_;
+                lock_.clear(std::memory_order_release);
+                return true;
+            }
+            head_ = node->next_;
+            if (head_ != nullptr) {
+                head_->prev_ = nullptr;
+            } else {
+                tail_ = nullptr;
+            }
+            // Move dequeued node to unretired_head_ under lock_ before executing callback.
+            node->prev_ = nullptr;
+            node->next_ = unretired_head_;
+            if (unretired_head_ != nullptr) {
+                unretired_head_->prev_ = node;
+            }
+            unretired_head_ = node;
+            node->linked_ = 2u;
+
+            const detail::InplaceStopCallbackBase::ExecuteFn exec = node->exec_;
+            running_node_ = node;
+            lock_.clear(std::memory_order_release);
+
+            // Hard rule: never dereference `node` after releasing lock_!
+            {
+                detail::ActiveInplaceStopScope scope(this, node);
+                if (exec != nullptr) {
+                    exec(node);
+                }
+            }
+
+            while (lock_.test_and_set(std::memory_order_acquire)) {
+                detail::cpu_relax();
+            }
+            running_node_ = nullptr;
+            cb_done_epoch_.fetch_add(1u, std::memory_order_release);
+            lock_.clear(std::memory_order_release);
+
+            detail::wake_notify_all_u32(cb_done_epoch_);
+
+            while (lock_.test_and_set(std::memory_order_acquire)) {
+                detail::cpu_relax();
+            }
+        }
+    }
+
+private:
+    friend struct detail::InplaceStopCallbackBase;
+    template <typename Fn>
+    friend class inplace_stop_callback;
+
+    void register_callback(detail::InplaceStopCallbackBase* node,
+                           detail::InplaceStopCallbackBase::ExecuteFn exec) noexcept {
+        {
+            detail::SpinLockGuard lk(lock_);
+            if (stopped_.load(std::memory_order_acquire) == 0u) {
+                node->source_ = this;
+                node->exec_ = exec;
+                node->linked_ = 1u;
+                node->prev_ = tail_;
+                node->next_ = nullptr;
+                if (tail_ != nullptr) {
+                    tail_->next_ = node;
+                } else {
+                    head_ = node;
+                }
+                tail_ = node;
+                return;
+            }
+        }
+        // P2300 [stopsource.inplace]: already stopped -> execute inline without linking.
+        if (exec != nullptr) {
+            exec(node);
+        }
+    }
+
+    std::atomic<uint8_t>             stopped_{0u};
+    std::atomic_flag                 lock_ = ATOMIC_FLAG_INIT;
+    uint32_t                         active_stops_ = 0u;
+    detail::InplaceStopCallbackBase* head_ = nullptr;
+    detail::InplaceStopCallbackBase* tail_ = nullptr;
+    detail::InplaceStopCallbackBase* unretired_head_ = nullptr;
+    detail::InplaceStopCallbackBase* running_node_ = nullptr;
+    std::atomic<uint32_t>            cb_done_epoch_{0u};
+};
+
+static_assert(sizeof(inplace_stop_source) <= 64u,
+              "inplace_stop_source must fit within 64B");
+
+inline bool inplace_stop_token::stop_requested() const noexcept {
+    return source_ != nullptr && source_->stop_requested();
+}
+
+namespace detail {
+
+inline void InplaceStopCallbackBase::unregister() noexcept {
+    inplace_stop_source* const src = source_;
+    if (src == nullptr) {
+        return;
+    }
+    for (;;) {
+        while (src->lock_.test_and_set(std::memory_order_acquire)) {
+            cpu_relax();
+        }
+        if (linked_ == 1u) {
+            // Branch A: still linked in pending head_/tail_.
+            if (prev_ != nullptr) {
+                prev_->next_ = next_;
+            } else {
+                src->head_ = next_;
+            }
+            if (next_ != nullptr) {
+                next_->prev_ = prev_;
+            } else {
+                src->tail_ = prev_;
+            }
+            prev_ = nullptr;
+            next_ = nullptr;
+            linked_ = 0u;
+            source_ = nullptr;
+            exec_ = nullptr;
+            src->lock_.clear(std::memory_order_release);
+            return;
+        }
+        if (src->running_node_ != this) {
+            // Branch B: callback already completed and retired.
+            if (linked_ == 2u) {
+                if (prev_ != nullptr) {
+                    prev_->next_ = next_;
+                } else {
+                    src->unretired_head_ = next_;
+                }
+                if (next_ != nullptr) {
+                    next_->prev_ = prev_;
+                }
+            }
+            prev_ = nullptr;
+            next_ = nullptr;
+            linked_ = 0u;
+            source_ = nullptr;
+            exec_ = nullptr;
+            src->lock_.clear(std::memory_order_release);
+            return;
+        }
+        // Branch C: callback is currently executing for this node.
+        if (ActiveInplaceStopScope::is_running_on_this_thread(src, this)) {
+            // Same-thread re-entrant self-destroy: unlink from unretired_head_ so
+            // ~inplace_stop_source() never touches freed memory, and return without deadlock.
+            if (linked_ == 2u) {
+                if (prev_ != nullptr) {
+                    prev_->next_ = next_;
+                } else {
+                    src->unretired_head_ = next_;
+                }
+                if (next_ != nullptr) {
+                    next_->prev_ = prev_;
+                }
+            }
+            prev_ = nullptr;
+            next_ = nullptr;
+            linked_ = 0u;
+            source_ = nullptr;
+            exec_ = nullptr;
+            src->lock_.clear(std::memory_order_release);
+            return;
+        }
+        const uint32_t epoch = src->cb_done_epoch_.load(std::memory_order_acquire);
+        src->lock_.clear(std::memory_order_release);
+        wait_u32_eq_lockfree(src->cb_done_epoch_, epoch);
+    }
+}
+
+inline InplaceStopCallbackBase::~InplaceStopCallbackBase() noexcept {
+    unregister();
+}
+
+} // namespace detail
+
+template <typename Fn>
+class inplace_stop_callback : private detail::InplaceStopCallbackBase {
+public:
+    using callback_type = Fn;
+
+    template <typename C>
+        requires std::is_constructible_v<Fn, C&&>
+    explicit inplace_stop_callback(inplace_stop_token tok, C&& fn) noexcept(
+        std::is_nothrow_constructible_v<Fn, C&&>)
+        : fn_(std::forward<C>(fn)) {
+        if (tok.source_ != nullptr) {
+            tok.source_->register_callback(this, &inplace_stop_callback::execute);
+        }
+    }
+
+    inplace_stop_callback(const inplace_stop_callback&) = delete;
+    inplace_stop_callback& operator=(const inplace_stop_callback&) = delete;
+    inplace_stop_callback(inplace_stop_callback&&) = delete;
+    inplace_stop_callback& operator=(inplace_stop_callback&&) = delete;
+
+    ~inplace_stop_callback() noexcept {
+        // Must unregister (and wait for any cross-thread invocation) BEFORE destroying fn_.
+        this->unregister();
+    }
+
+private:
+    static void execute(detail::InplaceStopCallbackBase* base) noexcept {
+        auto* self = static_cast<inplace_stop_callback*>(base);
+        self->fn_();
+    }
+
+    [[no_unique_address]] Fn fn_;
+};
+
+template <typename C>
+inplace_stop_callback(inplace_stop_token, C) -> inplace_stop_callback<std::decay_t<C>>;
+
+// ============================================================================
+// 3. P2300-Aligned Tags, Queryable Environments, Completion Signatures & CPOs
 // ============================================================================
 
 struct sender_t {};
@@ -181,6 +672,70 @@ struct operation_state_t {};
 struct scheduler_t {};
 
 struct empty_env {};
+
+enum class forward_progress_guarantee {
+    concurrent,
+    parallel,
+    weakly_parallel,
+};
+
+struct forwarding_query_t {
+    template <typename Q>
+    [[nodiscard]] constexpr bool operator()(const Q& q) const noexcept {
+        if constexpr (requires { q.query(*this); }) {
+            return static_cast<bool>(q.query(*this));
+        } else {
+            return false;
+        }
+    }
+};
+
+struct get_stop_token_t {
+    [[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+
+    template <typename Env>
+    [[nodiscard]] constexpr auto operator()(const Env& e) const noexcept {
+        if constexpr (requires { e.query(*this); }) {
+            return e.query(*this);
+        } else {
+            return never_stop_token{};
+        }
+    }
+};
+
+struct get_scheduler_t {
+    [[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+
+    template <typename Env>
+        requires requires(const Env& e, const get_scheduler_t& q) { { e.query(q) } noexcept; }
+    [[nodiscard]] constexpr auto operator()(const Env& e) const noexcept {
+        return e.query(*this);
+    }
+};
+
+template <typename CPO>
+struct get_completion_scheduler_t {
+    [[nodiscard]] constexpr bool query(forwarding_query_t) const noexcept { return true; }
+
+    template <typename Env>
+        requires requires(const Env& e, const get_completion_scheduler_t& q) {
+            { e.query(q) } noexcept;
+        }
+    [[nodiscard]] constexpr auto operator()(const Env& e) const noexcept {
+        return e.query(*this);
+    }
+};
+
+struct get_forward_progress_guarantee_t {
+    template <typename Sch>
+    [[nodiscard]] constexpr forward_progress_guarantee operator()(const Sch& s) const noexcept {
+        if constexpr (requires { s.query(*this); }) {
+            return s.query(*this);
+        } else {
+            return forward_progress_guarantee::weakly_parallel;
+        }
+    }
+};
 
 struct set_value_t {
     template <typename R, typename... Args>
@@ -241,6 +796,13 @@ struct get_env_t {
     }
 };
 
+inline constexpr forwarding_query_t             forwarding_query{};
+inline constexpr get_stop_token_t               get_stop_token{};
+inline constexpr get_scheduler_t                get_scheduler{};
+template <typename CPO>
+inline constexpr get_completion_scheduler_t<CPO> get_completion_scheduler{};
+inline constexpr get_forward_progress_guarantee_t get_forward_progress_guarantee{};
+
 inline constexpr set_value_t   set_value{};
 inline constexpr set_error_t   set_error{};
 inline constexpr set_stopped_t set_stopped{};
@@ -249,10 +811,106 @@ inline constexpr connect_t     connect{};
 inline constexpr schedule_t    schedule_cpo{};
 inline constexpr get_env_t     get_env{};
 
+static_assert(forwarding_query(get_stop_token));
+static_assert(forwarding_query(get_scheduler));
+static_assert(forwarding_query(get_completion_scheduler<set_value_t>));
+static_assert(!forwarding_query(get_forward_progress_guarantee));
+
+// Composable zero-alloc queryable environments: prop<Q, V> & env<Envs...>
+template <typename Q, typename V>
+struct prop {
+    [[no_unique_address]] Q query_tag{};
+    [[no_unique_address]] V value;
+
+    constexpr prop(Q q, V v) noexcept(
+        std::is_nothrow_move_constructible_v<Q> &&
+        std::is_nothrow_move_constructible_v<V>)
+        : query_tag(std::move(q)), value(std::move(v)) {}
+
+    [[nodiscard]] constexpr const V& query(const Q&) const noexcept {
+        return value;
+    }
+};
+
+template <typename Q, typename V>
+prop(Q, V) -> prop<std::decay_t<Q>, std::decay_t<V>>;
+
+template <typename... Envs>
+struct env;
+
+template <>
+struct env<> {};
+
+template <typename E0>
+struct env<E0> {
+    [[no_unique_address]] E0 head;
+
+    constexpr env() = default;
+    constexpr explicit env(E0 e0) noexcept(std::is_nothrow_move_constructible_v<E0>)
+        : head(std::move(e0)) {}
+
+    template <typename Q>
+        requires requires(const E0& e, const Q& q) { e.query(q); }
+    [[nodiscard]] constexpr decltype(auto) query(const Q& q) const noexcept {
+        return head.query(q);
+    }
+};
+
+template <typename E0, typename... Rest>
+struct env<E0, Rest...> {
+    [[no_unique_address]] E0          head;
+    [[no_unique_address]] env<Rest...> tail;
+
+    constexpr env() = default;
+    constexpr env(E0 e0, Rest... rest) noexcept(
+        std::is_nothrow_move_constructible_v<E0> &&
+        (std::is_nothrow_move_constructible_v<Rest> && ...))
+        : head(std::move(e0)), tail(std::move(rest)...) {}
+
+    template <typename Q>
+        requires (requires(const E0& e, const Q& q) { e.query(q); } ||
+                  requires(const env<Rest...>& t, const Q& q) { t.query(q); })
+    [[nodiscard]] constexpr decltype(auto) query(const Q& q) const noexcept {
+        if constexpr (requires { head.query(q); }) {
+            return head.query(q);
+        } else {
+            return tail.query(q);
+        }
+    }
+};
+
+template <typename... Envs>
+env(Envs...) -> env<std::decay_t<Envs>...>;
+
+template <typename T>
+using env_of_t = decltype(get_env(std::declval<const std::remove_cvref_t<T>&>()));
+
+template <typename Env>
+using stop_token_of_t =
+    std::remove_cvref_t<decltype(get_stop_token(std::declval<const std::remove_cvref_t<Env>&>()))>;
+
 template <typename... Sigs>
 struct completion_signatures {};
 
 namespace detail {
+
+template <typename ParentEnv>
+struct OverrideStopTokenEnv {
+    inplace_stop_token              stop_tok{};
+    [[no_unique_address]] ParentEnv parent{};
+
+    [[nodiscard]] constexpr inplace_stop_token query(get_stop_token_t) const noexcept {
+        return stop_tok;
+    }
+
+    template <typename Q>
+        requires (!std::is_same_v<std::remove_cvref_t<Q>, get_stop_token_t> &&
+                  forwarding_query(Q{}) &&
+                  requires(const ParentEnv& e, const Q& q) { e.query(q); })
+    [[nodiscard]] constexpr decltype(auto) query(const Q& q) const noexcept {
+        return parent.query(q);
+    }
+};
 
 template <typename... Sigs>
 struct ValueSigExtract;
@@ -288,17 +946,211 @@ struct SenderSigTraits;
 template <typename... Sigs>
 struct SenderSigTraits<completion_signatures<Sigs...>> : ValueSigExtract<Sigs...> {};
 
-template <typename T>
-struct TypeOf;
+template <typename Tuple>
+struct TupleToValueSig;
+
+template <typename... Ts>
+struct TupleToValueSig<std::tuple<Ts...>> {
+    using type = completion_signatures<set_value_t(Ts...), set_error_t(Error), set_stopped_t()>;
+};
 
 template <typename S, typename Env = empty_env>
-using CompletionSigsOf = decltype(std::declval<const S&>().get_completion_signatures(std::declval<Env>()));
+using CompletionSigsOf =
+    decltype(std::declval<const S&>().get_completion_signatures(std::declval<Env>()));
 
 template <typename S, typename Env = empty_env>
 using ValueTupleOf = typename SenderSigTraits<CompletionSigsOf<S, Env>>::tuple_type;
 
 template <typename S, typename Env = empty_env>
 using SyncWaitResultOf = typename SenderSigTraits<CompletionSigsOf<S, Env>>::sync_wait_type;
+
+// Zero-overhead stop callback slot (0B when StopToken is unstoppable_token).
+template <typename StopToken, typename CallbackFn, bool IsUnstoppable = unstoppable_token<StopToken>>
+class StopCallbackSlot;
+
+template <typename StopToken, typename CallbackFn>
+class StopCallbackSlot<StopToken, CallbackFn, true> {
+public:
+    static constexpr bool is_stoppable = false;
+
+    void emplace(StopToken, CallbackFn&&) noexcept {}
+    void reset() noexcept {}
+
+    [[nodiscard]] static constexpr bool is_stop_requested(const StopToken&) noexcept {
+        return false;
+    }
+};
+
+template <typename StopToken, typename CallbackFn>
+class StopCallbackSlot<StopToken, CallbackFn, false> {
+    using CbT = stop_callback_for_t<StopToken, CallbackFn>;
+
+public:
+    static constexpr bool is_stoppable = true;
+
+    void emplace(const StopToken& st, CallbackFn&& fn) noexcept {
+        if (st.stop_possible()) {
+            slot_.emplace_with([&]() noexcept { return CbT(st, std::move(fn)); });
+        }
+    }
+
+    void reset() noexcept {
+        slot_.reset();
+    }
+
+    [[nodiscard]] static bool is_stop_requested(const StopToken& st) noexcept {
+        return st.stop_requested();
+    }
+
+private:
+    SlotStorage<CbT> slot_{};
+};
+
+// Shared 3-clause-safe cancellation state machine mirroring coro.hpp::OpAwaiterBase
+// (T0/T0b/T1/T1b/T2/T3/T4/T5/T6/T7/T8/T9).
+// state_refs_ = (refs << 2) | phase, phase in {kInit=0, kArmed=1, kCancelClaimed=2, kCompleted=3}.
+//   Ref#1 = start() initiator
+//   Ref#2 = L0 async operation
+//   Ref#3 = transient pin held by on_stop_requested() across slc_op_cancel(op_handle_)
+template <typename StopToken, typename Derived>
+class ExecOpLifecycle {
+protected:
+    static constexpr uint32_t kPhaseMask     = 3u;
+    static constexpr uint32_t kInit          = 0u;
+    static constexpr uint32_t kArmed         = 1u;
+    static constexpr uint32_t kCancelClaimed = 2u;
+    static constexpr uint32_t kCompleted     = 3u;
+    static constexpr uint32_t kRefOne        = 4u;
+
+    struct CancelCb {
+        ExecOpLifecycle* self;
+        void operator()() const noexcept {
+            self->on_stop_requested();
+        }
+    };
+
+    ~ExecOpLifecycle() noexcept {
+        const uint32_t s = state_refs_.load(std::memory_order_acquire);
+        if (s != 0u && s != kCompleted) {
+            ::sluice::cxx::detail::fatal_dtor_error("ExecOpLifecycle", Error::busy);
+        }
+    }
+
+    [[nodiscard]] static bool precheck_stop(const StopToken& st) noexcept {
+        return StopCallbackSlot<StopToken, CancelCb>::is_stop_requested(st);
+    }
+
+    // T1: Initialize refcount=2, phase=kInit and register stop callback.
+    // Returns false if T1b early inline stop claimed -> caller must abort before L0 issue.
+    [[nodiscard]] bool arm_and_register_stop(const StopToken& st) noexcept {
+        op_handle_ = nullptr;
+        state_refs_.store((2u * kRefOne) | kInit, std::memory_order_release);
+        stop_cb_.emplace(st, CancelCb{this});
+        if ((state_refs_.load(std::memory_order_acquire) & kPhaseMask) == kCancelClaimed) {
+            state_refs_.store(kCompleted, std::memory_order_release);
+            stop_cb_.reset();
+            return false; // T1b
+        }
+        return true;
+    }
+
+    // T2: L0 returned non-SLC_PENDING synchronously.
+    void finish_sync_l0() noexcept {
+        (void)state_refs_.exchange(kCompleted, std::memory_order_acq_rel);
+        stop_cb_.reset();
+    }
+
+    // T3 / T5 / T8: L0 returned SLC_PENDING.
+    // Returns true if start() became the sole owner and must finalize (T5a or T8).
+    [[nodiscard]] bool commit_pending_and_release_initiator(slc_op_t raw_op) noexcept {
+        op_handle_ = raw_op;
+        uint32_t cur = state_refs_.load(std::memory_order_acquire);
+        for (;;) {
+            const uint32_t phase = cur & kPhaseMask;
+            if (phase == kInit) {
+                // T3: Armed + drop Ref#1. Never touch `this` again!
+                const uint32_t next = ((cur & ~kPhaseMask) - kRefOne) | kArmed;
+                if (state_refs_.compare_exchange_weak(
+                        cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return false;
+                }
+            } else if (phase == kCancelClaimed) {
+                // T5: Early cancel claimed while kInit; hold Ref#1 across slc_op_cancel.
+                (void)slc_op_cancel(op_handle_);
+                const uint32_t prev = state_refs_.fetch_sub(kRefOne, std::memory_order_acq_rel);
+                if ((prev & ~kPhaseMask) == kRefOne) {
+                    assert((prev & kPhaseMask) == kCompleted);
+                    stop_cb_.reset();
+                    return true; // T5a
+                }
+                return false; // T5b: T7 will finalize
+            } else {
+                // T8: L0 completed before we dropped Ref#1.
+                assert(phase == kCompleted);
+                const uint32_t prev = state_refs_.fetch_sub(kRefOne, std::memory_order_acq_rel);
+                assert((prev & ~kPhaseMask) == kRefOne);
+                (void)prev;
+                stop_cb_.reset();
+                return true; // T8
+            }
+        }
+    }
+
+    // T7: L0 completion callback / CQ drain AFTER storing pending result fields.
+    // Returns true if caller owns finalization (refs dropped to 0).
+    [[nodiscard]] bool complete_from_l0() noexcept {
+        uint32_t cur = state_refs_.load(std::memory_order_acquire);
+        for (;;) {
+            assert((cur & kPhaseMask) != kCompleted);
+            const uint32_t next = ((cur & ~kPhaseMask) - kRefOne) | kCompleted;
+            if (state_refs_.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return (next & ~kPhaseMask) == 0u;
+            }
+        }
+    }
+
+    void reset_stop_cb() noexcept {
+        stop_cb_.reset();
+    }
+
+private:
+    void on_stop_requested() noexcept {
+        uint32_t cur = state_refs_.load(std::memory_order_acquire);
+        for (;;) {
+            const uint32_t phase = cur & kPhaseMask;
+            const uint32_t refs = cur & ~kPhaseMask;
+            if (phase >= kCancelClaimed || refs == 0u) {
+                return; // T9
+            }
+            if (phase == kInit) {
+                // T4: Early cancel before T2/T3; delegate to start().
+                const uint32_t next = refs | kCancelClaimed;
+                if (state_refs_.compare_exchange_weak(
+                        cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
+            } else {
+                // T6: Armed; pin Ref#3 across slc_op_cancel.
+                const uint32_t next = (refs + kRefOne) | kCancelClaimed;
+                if (state_refs_.compare_exchange_weak(
+                        cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    (void)slc_op_cancel(op_handle_);
+                    const uint32_t prev = state_refs_.fetch_sub(kRefOne, std::memory_order_acq_rel);
+                    if ((prev & ~kPhaseMask) == kRefOne) {
+                        assert((prev & kPhaseMask) == kCompleted);
+                        static_cast<Derived*>(this)->dispatch_finalize_from_cancel();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    std::atomic<uint32_t>                                       state_refs_{0u};
+    slc_op_t                                                    op_handle_ = nullptr;
+    [[no_unique_address]] StopCallbackSlot<StopToken, CancelCb> stop_cb_{};
+};
 
 } // namespace detail
 
@@ -343,7 +1195,7 @@ concept scheduler =
     };
 
 // ============================================================================
-// 3. Standalone Zero-Alloc ExecutionCqDispatcher (Zero <coroutine>)
+// 4. Standalone Zero-Alloc ExecutionCqDispatcher (Zero <coroutine>)
 // ============================================================================
 
 struct ExecCqRecord {
@@ -469,7 +1321,7 @@ public:
 
         std::size_t dispatched = 0u;
 
-        // 1. Drain deferred records pushed from Worker/Callback threads.
+        // 1. Drain deferred records pushed from Worker/Callback/Cancel threads.
         ExecCqRecord* list = deferred_head_.exchange(nullptr, std::memory_order_acq_rel);
         ExecCqRecord* rev = nullptr;
         while (list != nullptr) {
@@ -792,7 +1644,7 @@ private:
 } // namespace detail
 
 // ============================================================================
-// 4. Sluice Senders: schedule, async_acquire, async_acquire_permit
+// 5. Sluice Senders: schedule, schedule_after/at, async_acquire, async_acquire_permit
 // ============================================================================
 
 struct ScheduleOpts {
@@ -819,6 +1671,10 @@ public:
             set_error(std::move(rcvr_), Error::invalid_arg);
             return;
         }
+        if (get_stop_token(get_env(rcvr_)).stop_requested()) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
         const slc_priority_t raw_prio = to_raw_priority(
             opts_.priority, opts_.flags | PriorityFlags::scoped_slot);
         const slc_lane_class_t raw_cls = static_cast<slc_lane_class_t>(opts_.lane_class);
@@ -836,7 +1692,11 @@ public:
 private:
     static void work_trampoline(uint32_t, void*, void* ctx) noexcept {
         auto* self = static_cast<ScheduleOp*>(ctx);
-        set_value(std::move(self->rcvr_));
+        if (get_stop_token(get_env(self->rcvr_)).stop_requested()) {
+            set_stopped(std::move(self->rcvr_));
+        } else {
+            set_value(std::move(self->rcvr_));
+        }
     }
 
     TaskNode     node_{};
@@ -845,12 +1705,51 @@ private:
     Rcvr         rcvr_;
 };
 
+class ScheduleSender;
+
+class EngineScheduler {
+public:
+    using scheduler_concept = scheduler_t;
+
+    constexpr EngineScheduler() noexcept = default;
+    constexpr explicit EngineScheduler(slc_engine_t eng, ScheduleOpts opts = {}) noexcept
+        : eng_(eng), opts_(opts) {}
+    explicit EngineScheduler(Engine& eng, ScheduleOpts opts = {}) noexcept
+        : eng_(eng.native_handle()), opts_(opts) {}
+
+    [[nodiscard]] inline constexpr ScheduleSender schedule() const noexcept;
+
+    [[nodiscard]] constexpr forward_progress_guarantee query(
+        get_forward_progress_guarantee_t) const noexcept {
+        return forward_progress_guarantee::parallel;
+    }
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return eng_ != nullptr; }
+    [[nodiscard]] constexpr slc_engine_t native_handle() const noexcept { return eng_; }
+    [[nodiscard]] constexpr ScheduleOpts opts() const noexcept { return opts_; }
+
+    [[nodiscard]] constexpr bool operator==(const EngineScheduler& other) const noexcept {
+        return eng_ == other.eng_ &&
+               opts_.priority == other.opts_.priority &&
+               opts_.lane_class == other.opts_.lane_class &&
+               opts_.flags == other.opts_.flags;
+    }
+
+private:
+    slc_engine_t eng_ = nullptr;
+    ScheduleOpts opts_{};
+};
+
 class ScheduleSender {
 public:
     using sender_concept = sender_t;
 
     constexpr ScheduleSender(slc_engine_t eng, ScheduleOpts opts) noexcept
         : eng_(eng), opts_(opts) {}
+
+    [[nodiscard]] constexpr auto get_env() const noexcept {
+        return prop{get_completion_scheduler<set_value_t>, EngineScheduler{eng_, opts_}};
+    }
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
@@ -868,31 +1767,9 @@ private:
     ScheduleOpts opts_{};
 };
 
-class EngineScheduler {
-public:
-    using scheduler_concept = scheduler_t;
-
-    constexpr EngineScheduler() noexcept = default;
-    constexpr explicit EngineScheduler(slc_engine_t eng, ScheduleOpts opts = {}) noexcept
-        : eng_(eng), opts_(opts) {}
-    explicit EngineScheduler(Engine& eng, ScheduleOpts opts = {}) noexcept
-        : eng_(eng.native_handle()), opts_(opts) {}
-
-    [[nodiscard]] constexpr ScheduleSender schedule() const noexcept {
-        return ScheduleSender(eng_, opts_);
-    }
-
-    [[nodiscard]] constexpr bool operator==(const EngineScheduler& other) const noexcept {
-        return eng_ == other.eng_ &&
-               opts_.priority == other.opts_.priority &&
-               opts_.lane_class == other.opts_.lane_class &&
-               opts_.flags == other.opts_.flags;
-    }
-
-private:
-    slc_engine_t eng_ = nullptr;
-    ScheduleOpts opts_{};
-};
+inline constexpr ScheduleSender EngineScheduler::schedule() const noexcept {
+    return ScheduleSender(eng_, opts_);
+}
 
 [[nodiscard]] inline ScheduleSender schedule(Engine& eng, ScheduleOpts opts = {}) noexcept {
     return ScheduleSender(eng.native_handle(), opts);
@@ -915,7 +1792,12 @@ struct TimerScheduleOpts {
 };
 
 template <typename Rcvr>
-class ScheduleAfterOp {
+class ScheduleAfterOp
+    : private detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, ScheduleAfterOp<Rcvr>> {
+    using Lifecycle =
+        detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, ScheduleAfterOp<Rcvr>>;
+    friend Lifecycle;
+
 public:
     using operation_state_concept = operation_state_t;
 
@@ -940,6 +1822,12 @@ public:
             set_error(std::move(rcvr_), Error::invalid_arg);
             return;
         }
+        // T0: Pre-start stop check (zero L0 / guard touch).
+        const auto st = get_stop_token(get_env(rcvr_));
+        if (this->precheck_stop(st)) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
         slc_op_attrs_t raw_attrs{};
         const Status attr_st = opts_.attrs.to_raw(raw_attrs);
         if (!attr_st) {
@@ -958,6 +1846,14 @@ public:
             }
             resume_guard_ = std::move(*g);
         }
+        // T1 / T1b: Arm lifecycle & register stop callback.
+        if (!this->arm_and_register_stop(st)) {
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            set_stopped(std::move(rcvr_));
+            return;
+        }
         slc_op_t raw_op = nullptr;
         const slc_err_t rc = slc_timer_arm_op(
             eng_,
@@ -968,13 +1864,22 @@ public:
             &ScheduleAfterOp::on_timer_fire,
             this,
             &raw_op);
-        if (rc == SLC_PENDING) {
+        if (rc != SLC_PENDING) {
+            // T2: Synchronous return.
+            this->finish_sync_l0();
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            deliver(rc);
             return;
         }
-        if (resume_guard_.valid()) {
-            (void)resume_guard_.end();
+        // T3 / T5 / T8.
+        if (this->commit_pending_and_release_initiator(raw_op)) {
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            deliver(pending_ec_);
         }
-        deliver(rc);
     }
 
 private:
@@ -990,33 +1895,48 @@ private:
 
     static void resume_work(uint32_t, void*, void* ctx) noexcept {
         auto* self = static_cast<ScheduleAfterOp*>(ctx);
+        // Safe: runs on Engine worker outside IN_TIMER/IN_CALLBACK.
+        self->reset_stop_cb();
         self->deliver(self->pending_ec_);
+    }
+
+    void dispatch_finalize() noexcept {
+        if (resume_guard_.valid()) {
+            const slc_engine_t eng = resume_guard_.release();
+            const slc_priority_t raw_prio = to_raw_priority(
+                opts_.priority,
+                opts_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_lane_class_t raw_cls = static_cast<slc_lane_class_t>(opts_.lane_class);
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng,
+                resume_node_.raw(),
+                raw_prio,
+                raw_cls,
+                &ScheduleAfterOp::resume_work,
+                this,
+                nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK) {
+                this->reset_stop_cb();
+                deliver(post_rc);
+            }
+            return;
+        }
+        // Direct callback mode (resume_on_engine == false).
+        this->reset_stop_cb();
+        deliver(pending_ec_);
+    }
+
+    void dispatch_finalize_from_cancel() noexcept {
+        dispatch_finalize();
     }
 
     static void on_timer_fire(void* ctx, slc_err_t ec, uint64_t /*user_tag*/) noexcept {
         auto* self = static_cast<ScheduleAfterOp*>(ctx);
-        if (self->resume_guard_.valid()) {
-            self->pending_ec_ = ec;
-            const slc_engine_t eng = self->resume_guard_.release();
-            const slc_priority_t raw_prio = to_raw_priority(
-                self->opts_.priority,
-                self->opts_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
-            const slc_lane_class_t raw_cls = static_cast<slc_lane_class_t>(self->opts_.lane_class);
-            const slc_err_t post_rc = slc_engine_post_node(
-                eng,
-                self->resume_node_.raw(),
-                raw_prio,
-                raw_cls,
-                &ScheduleAfterOp::resume_work,
-                self,
-                nullptr);
-            (void)slc_engine_track_op_end(eng);
-            if (post_rc != SLC_OK) {
-                self->deliver(post_rc);
-            }
-            return;
+        self->pending_ec_ = ec;
+        if (self->complete_from_l0()) {
+            self->dispatch_finalize();
         }
-        self->deliver(ec);
     }
 
     OpStorage         op_storage_{};
@@ -1039,6 +1959,13 @@ public:
                                   uint32_t arm_mode,
                                   TimerScheduleOpts opts) noexcept
         : eng_(eng), target_value_(target_value), arm_mode_(arm_mode), opts_(opts) {}
+
+    [[nodiscard]] constexpr auto get_env() const noexcept {
+        const ScheduleOpts sch_opts{opts_.priority, opts_.lane_class, opts_.flags};
+        return prop{
+            get_completion_scheduler<set_value_t>,
+            EngineScheduler{opts_.resume_on_engine ? eng_ : nullptr, sch_opts}};
+    }
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
@@ -1094,7 +2021,12 @@ struct GateAcquireOpts {
 };
 
 template <typename Rcvr>
-class GateAcquireOp {
+class GateAcquireOp
+    : private detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, GateAcquireOp<Rcvr>> {
+    using Lifecycle =
+        detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, GateAcquireOp<Rcvr>>;
+    friend Lifecycle;
+
 public:
     using operation_state_concept = operation_state_t;
 
@@ -1120,6 +2052,14 @@ public:
             return;
         }
 
+        // T0: Pre-start stop check (zero L0 / guard / fast-path touch).
+        const auto st = get_stop_token(get_env(rcvr_));
+        if (this->precheck_stop(st)) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
+
+        // T0b: Fast path (zero atomics, zero stop callback registration).
         if (opts_.try_fast_path) {
             slc_lease_token_t tok = 0u;
             const slc_err_t try_rc = slc_gate_try_acquire(
@@ -1167,6 +2107,15 @@ public:
             reg_guard.acquire_additional_unchecked(cq_disp_);
             cq_disp_->register_cq_record(&cq_rec_);
 
+            // T1 / T1b: Arm lifecycle & register stop callback.
+            if (!this->arm_and_register_stop(st)) {
+                cq_disp_->unregister_cq_record(&cq_rec_);
+                reg_guard.release();
+                cq_usage_.release();
+                set_stopped(std::move(rcvr_));
+                return;
+            }
+
             slc_lease_token_t tok = 0u;
             slc_op_t op = nullptr;
             const slc_err_t rc = slc_gate_acquire_async_ex(
@@ -1181,13 +2130,21 @@ public:
                 &cq_rec_,
                 &tok,
                 &op);
-            if (rc == SLC_PENDING) {
+            if (rc != SLC_PENDING) {
+                // T2: Synchronous completion/error.
+                this->finish_sync_l0();
+                cq_disp_->unregister_cq_record(&cq_rec_);
+                reg_guard.release();
+                cq_usage_.release();
+                deliver_result(rc, tok);
                 return;
             }
-            cq_disp_->unregister_cq_record(&cq_rec_);
-            reg_guard.release();
-            cq_usage_.release();
-            deliver_result(rc, tok);
+            // T3 / T5 / T8.
+            if (this->commit_pending_and_release_initiator(op)) {
+                reg_guard.release();
+                cq_usage_.release();
+                deliver_result(pending_ec_, pending_tok_);
+            }
             return;
         }
 
@@ -1199,6 +2156,15 @@ public:
                 return;
             }
             resume_guard_ = std::move(*g);
+        }
+
+        // T1 / T1b: Arm lifecycle & register stop callback.
+        if (!this->arm_and_register_stop(st)) {
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            set_stopped(std::move(rcvr_));
+            return;
         }
 
         slc_lease_token_t tok = 0u;
@@ -1215,13 +2181,22 @@ public:
             this,
             &tok,
             &op);
-        if (rc == SLC_PENDING) {
+        if (rc != SLC_PENDING) {
+            // T2: Synchronous completion/error.
+            this->finish_sync_l0();
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            deliver_result(rc, tok);
             return;
         }
-        if (resume_guard_.valid()) {
-            (void)resume_guard_.end();
+        // T3 / T5 / T8.
+        if (this->commit_pending_and_release_initiator(op)) {
+            if (resume_guard_.valid()) {
+                (void)resume_guard_.end();
+            }
+            deliver_result(pending_ec_, pending_tok_);
         }
-        deliver_result(rc, tok);
     }
 
 private:
@@ -1237,45 +2212,75 @@ private:
 
     static void resume_work(uint32_t, void*, void* ctx) noexcept {
         auto* self = static_cast<GateAcquireOp*>(ctx);
+        // Safe: runs on Engine worker outside IN_CALLBACK.
+        self->reset_stop_cb();
         self->deliver_result(self->pending_ec_, self->pending_tok_);
+    }
+
+    void dispatch_finalize_cb() noexcept {
+        if (resume_guard_.valid()) {
+            const slc_engine_t eng = resume_guard_.release();
+            const slc_priority_t raw_prio = to_raw_priority(
+                opts_.resume_prio,
+                PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng,
+                resume_node_.raw(),
+                raw_prio,
+                static_cast<slc_lane_class_t>(opts_.lane_class),
+                &GateAcquireOp::resume_work,
+                this,
+                nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK) {
+                if (pending_ec_ == SLC_OK && pending_tok_ != 0u) {
+                    (void)slc_gate_release(gate_, pending_tok_);
+                    pending_tok_ = 0u;
+                }
+                this->reset_stop_cb();
+                deliver_result(post_rc, 0u);
+            }
+            return;
+        }
+        // Direct callback mode (resume_engine == nullptr).
+        this->reset_stop_cb();
+        deliver_result(pending_ec_, pending_tok_);
+    }
+
+    void dispatch_finalize_from_cancel() noexcept {
+        if (cq_disp_ != nullptr) {
+            cq_disp_->enqueue_deferred(&cq_rec_);
+            return;
+        }
+        dispatch_finalize_cb();
     }
 
     static void on_gate_complete(void* ctx, slc_err_t ec, slc_lease_token_t tok) noexcept {
         auto* self = static_cast<GateAcquireOp*>(ctx);
-        if (self->resume_guard_.valid()) {
-            self->pending_ec_ = ec;
-            self->pending_tok_ = tok;
-            const slc_engine_t eng = self->resume_guard_.release();
-            const slc_priority_t raw_prio = to_raw_priority(
-                self->opts_.resume_prio,
-                PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
-            const slc_err_t post_rc = slc_engine_post_node(
-                eng,
-                self->resume_node_.raw(),
-                raw_prio,
-                static_cast<slc_lane_class_t>(self->opts_.lane_class),
-                &GateAcquireOp::resume_work,
-                self,
-                nullptr);
-            (void)slc_engine_track_op_end(eng);
-            if (post_rc != SLC_OK) {
-                if (ec == SLC_OK && tok != 0u) {
-                    (void)slc_gate_release(self->gate_, tok);
-                }
-                self->deliver_result(post_rc, 0u);
-            }
-            return;
+        self->pending_ec_ = ec;
+        self->pending_tok_ = tok;
+        if (self->complete_from_l0()) {
+            self->dispatch_finalize_cb();
         }
-        self->deliver_result(ec, tok);
     }
 
     static void cq_dispatch(ExecCqRecord* rec, const slc_cq_event_t* ev) noexcept {
         auto* self = static_cast<detail::OwnedExecCqRecord<GateAcquireOp>*>(rec)->owner;
-        assert(ev != nullptr);
+        if (ev == nullptr) {
+            // Deferred completion from T6 on cancelling thread.
+            self->reset_stop_cb();
+            self->cq_usage_.release();
+            self->deliver_result(self->pending_ec_, self->pending_tok_);
+            return;
+        }
         const slc_err_t ec = ev->op_ec;
-        const slc_lease_token_t tok = (ec == SLC_OK) ? ev->lease : 0u;
-        self->cq_usage_.release();
-        self->deliver_result(ec, tok);
+        self->pending_ec_ = ec;
+        self->pending_tok_ = (ec == SLC_OK) ? ev->lease : 0u;
+        if (self->complete_from_l0()) {
+            self->reset_stop_cb();
+            self->cq_usage_.release();
+            self->deliver_result(self->pending_ec_, self->pending_tok_);
+        }
     }
 
     OpStorage                                  storage_{};
@@ -1301,6 +2306,13 @@ public:
                       GateAcquireOpts opts,
                       ExecutionCqDispatcher* cq_disp = nullptr) noexcept
         : gate_(gate), est_bytes_(est_bytes), opts_(opts), cq_disp_(cq_disp) {}
+
+    [[nodiscard]] auto get_env() const noexcept {
+        const ScheduleOpts sch_opts{opts_.resume_prio, opts_.lane_class, PriorityFlags::none};
+        const slc_engine_t eng =
+            (opts_.resume_engine != nullptr) ? opts_.resume_engine->native_handle() : nullptr;
+        return prop{get_completion_scheduler<set_value_t>, EngineScheduler{eng, sch_opts}};
+    }
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
@@ -1358,7 +2370,12 @@ struct PermitAcquireOpts {
 };
 
 template <typename GuardT, typename Rcvr>
-class PermitAcquireOp {
+class PermitAcquireOp
+    : private detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, PermitAcquireOp<GuardT, Rcvr>> {
+    using Lifecycle =
+        detail::ExecOpLifecycle<stop_token_of_t<env_of_t<Rcvr>>, PermitAcquireOp<GuardT, Rcvr>>;
+    friend Lifecycle;
+
 public:
     using operation_state_concept = operation_state_t;
 
@@ -1379,6 +2396,14 @@ public:
             return;
         }
 
+        // T0: Pre-start stop check (zero L0 / guard / fast-path touch).
+        const auto st = get_stop_token(get_env(rcvr_));
+        if (this->precheck_stop(st)) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
+
+        // T0b: Fast path (zero atomics, zero stop callback registration).
         if (opts_.try_fast_path) {
             slc_lane_permit_t p{};
             const slc_err_t try_rc = slc_lane_try_acquire_permit(
@@ -1426,6 +2451,15 @@ public:
         reg_guard.acquire_additional_unchecked(cq_disp_);
         cq_disp_->register_cq_record(&cq_rec_);
 
+        // T1 / T1b: Arm lifecycle & register stop callback.
+        if (!this->arm_and_register_stop(st)) {
+            cq_disp_->unregister_cq_record(&cq_rec_);
+            reg_guard.release();
+            cq_usage_.release();
+            set_stopped(std::move(rcvr_));
+            return;
+        }
+
         slc_lane_permit_t p{};
         slc_op_t op = nullptr;
         const slc_err_t rc = slc_lane_acquire_permit_async(
@@ -1438,18 +2472,20 @@ public:
             &cq_rec_,
             &p,
             &op);
-        if (rc == SLC_PENDING) {
+        if (rc != SLC_PENDING) {
+            // T2: Synchronous completion/error.
+            this->finish_sync_l0();
+            cq_disp_->unregister_cq_record(&cq_rec_);
+            reg_guard.release();
+            cq_usage_.release();
+            deliver_result(rc, p);
             return;
         }
-        cq_disp_->unregister_cq_record(&cq_rec_);
-        reg_guard.release();
-        cq_usage_.release();
-        if (rc == SLC_OK) {
-            set_value(std::move(rcvr_), make_guard(p));
-        } else if (rc == SLC_ERR_CANCELLED) {
-            set_stopped(std::move(rcvr_));
-        } else {
-            set_error(std::move(rcvr_), from_raw_error(rc));
+        // T3 / T5 / T8.
+        if (this->commit_pending_and_release_initiator(op)) {
+            reg_guard.release();
+            cq_usage_.release();
+            deliver_result(pending_ec_, pending_permit_);
         }
     }
 
@@ -1462,22 +2498,41 @@ private:
         }
     }
 
+    void deliver_result(slc_err_t rc, const slc_lane_permit_t& p) noexcept {
+        if (rc == SLC_OK) {
+            set_value(std::move(rcvr_), make_guard(p));
+        } else if (rc == SLC_ERR_CANCELLED) {
+            set_stopped(std::move(rcvr_));
+        } else {
+            set_error(std::move(rcvr_), from_raw_error(rc));
+        }
+    }
+
+    void dispatch_finalize_from_cancel() noexcept {
+        cq_disp_->enqueue_deferred(&cq_rec_);
+    }
+
     static void cq_dispatch(ExecCqRecord* rec, const slc_cq_event_t* ev) noexcept {
         auto* self = static_cast<detail::OwnedExecCqRecord<PermitAcquireOp>*>(rec)->owner;
-        assert(ev != nullptr);
+        if (ev == nullptr) {
+            // Deferred completion from T6 on cancelling thread.
+            self->reset_stop_cb();
+            self->cq_usage_.release();
+            self->deliver_result(self->pending_ec_, self->pending_permit_);
+            return;
+        }
         const slc_err_t ec = ev->op_ec;
         slc_lane_permit_t p{};
         slc_err_t decode_rc = SLC_OK;
         if (ec == SLC_OK) {
             decode_rc = slc_cq_event_extract_permit(ev, &p);
         }
-        self->cq_usage_.release();
-        if (ec == SLC_OK && decode_rc == SLC_OK) {
-            set_value(std::move(self->rcvr_), self->make_guard(p));
-        } else if (ec == SLC_ERR_CANCELLED) {
-            set_stopped(std::move(self->rcvr_));
-        } else {
-            set_error(std::move(self->rcvr_), from_raw_error(ec == SLC_OK ? decode_rc : ec));
+        self->pending_ec_ = (ec == SLC_OK && decode_rc != SLC_OK) ? decode_rc : ec;
+        self->pending_permit_ = p;
+        if (self->complete_from_l0()) {
+            self->reset_stop_cb();
+            self->cq_usage_.release();
+            self->deliver_result(self->pending_ec_, self->pending_permit_);
         }
     }
 
@@ -1487,6 +2542,8 @@ private:
     slc_lane_t                                  lane_ = nullptr;
     ExecutionCqDispatcher*                      cq_disp_ = nullptr;
     PermitAcquireOpts                           opts_{};
+    slc_err_t                                   pending_ec_ = SLC_OK;
+    slc_lane_permit_t                           pending_permit_{};
     Rcvr                                        rcvr_;
 };
 
@@ -1546,7 +2603,8 @@ inline void async_acquire_permit(
     ResourceLane&, ExecutionCqDispatcher&, PermitAcquireOpts = {}) = delete;
 
 // ============================================================================
-// 5. Zero-Alloc Combinators: then, upon_error (with pipe operator |)
+// 6. Zero-Alloc Combinators: then, upon_error, upon_stopped, let_value,
+//    when_all, starts_on, continues_on
 // ============================================================================
 
 namespace detail {
@@ -1576,12 +2634,18 @@ struct ThenSig<Fn, Tuple, false> {
         set_stopped_t()>;
 };
 
+// --- then ---
+
 template <typename Rcvr, typename Fn>
 struct ThenReceiver {
     using receiver_concept = receiver_t;
 
     Rcvr rcvr;
     Fn   fn;
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
 
     template <typename... Args>
     void set_value(Args&&... args) && noexcept {
@@ -1669,12 +2733,18 @@ struct ThenAdaptor {
     }
 };
 
+// --- upon_error ---
+
 template <typename Rcvr, typename Fn>
 struct UponErrorReceiver {
     using receiver_concept = receiver_t;
 
     Rcvr rcvr;
     Fn   fn;
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
 
     template <typename... Args>
     void set_value(Args&&... args) && noexcept {
@@ -1758,6 +2828,551 @@ struct UponErrorAdaptor {
     }
 };
 
+// --- upon_stopped ---
+
+template <typename Rcvr, typename Fn>
+struct UponStoppedReceiver {
+    using receiver_concept = receiver_t;
+
+    Rcvr rcvr;
+    Fn   fn;
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
+
+    template <typename... Args>
+    void set_value(Args&&... args) && noexcept {
+        ::sluice::execution::set_value(std::move(rcvr), std::forward<Args>(args)...);
+    }
+
+    void set_error(Error e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), e);
+    }
+
+    void set_stopped() && noexcept {
+        static_assert(std::is_nothrow_invocable_v<Fn>,
+                      "sluice::execution::upon_stopped callable must be noexcept()");
+        using Ret = std::invoke_result_t<Fn>;
+        if constexpr (std::is_void_v<Ret>) {
+            std::move(fn)();
+            ::sluice::execution::set_value(std::move(rcvr));
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr), std::move(fn)());
+        }
+    }
+};
+
+template <typename PrevSndr, typename Fn, typename Rcvr>
+class UponStoppedOp {
+public:
+    using operation_state_concept = operation_state_t;
+    using InnerRcvr = UponStoppedReceiver<Rcvr, Fn>;
+    using InnerOp   = decltype(connect(std::declval<PrevSndr>(), std::declval<InnerRcvr>()));
+
+    UponStoppedOp(PrevSndr&& prev, Fn&& fn, Rcvr&& rcvr) noexcept
+        : inner_(connect(std::move(prev), InnerRcvr{std::move(rcvr), std::move(fn)})) {}
+
+    UponStoppedOp(const UponStoppedOp&) = delete;
+    UponStoppedOp& operator=(const UponStoppedOp&) = delete;
+    UponStoppedOp(UponStoppedOp&&) = delete;
+    UponStoppedOp& operator=(UponStoppedOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    InnerOp inner_;
+};
+
+template <typename PrevSndr, typename Fn>
+class UponStoppedSender {
+public:
+    using sender_concept = sender_t;
+
+    UponStoppedSender(PrevSndr&& prev, Fn&& fn) noexcept
+        : prev_(std::move(prev)), fn_(std::move(fn)) {}
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using PrevSigs = CompletionSigsOf<PrevSndr, Env>;
+        using Ret = std::invoke_result_t<Fn>;
+        if constexpr (SenderSigTraits<PrevSigs>::is_void && !std::is_void_v<Ret>) {
+            return completion_signatures<set_value_t(Ret), set_error_t(Error)>{};
+        } else {
+            return PrevSigs{};
+        }
+    }
+
+    template <receiver R>
+    [[nodiscard]] UponStoppedOp<PrevSndr, Fn, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return UponStoppedOp<PrevSndr, Fn, std::remove_cvref_t<R>>(
+            std::move(prev_), std::move(fn_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+    Fn       fn_;
+};
+
+template <typename Fn>
+struct UponStoppedAdaptor {
+    Fn fn;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, UponStoppedAdaptor&& ad) noexcept {
+        static_assert(std::is_nothrow_invocable_v<Fn>,
+                      "sluice::execution::upon_stopped callable must be noexcept()");
+        return UponStoppedSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), std::move(ad.fn));
+    }
+};
+
+// --- let_value (P2300 lvalue-ref lifetime rule + move-only Lease/PermitGuard fallback) ---
+
+template <typename Fn, typename... Args>
+struct LazyInvokeResult {
+    using type = std::invoke_result_t<Fn, Args...>;
+};
+
+template <typename Fn, typename Tuple>
+struct LetValueInvokeTraits;
+
+template <typename Fn, typename... Args>
+struct LetValueInvokeTraits<Fn, std::tuple<Args...>> {
+    static constexpr bool by_ref_nothrow = std::is_nothrow_invocable_v<Fn, Args&...>;
+    static constexpr bool by_val_nothrow = std::is_nothrow_invocable_v<Fn, Args&&...>;
+    static constexpr bool is_valid = by_ref_nothrow || by_val_nothrow;
+    static constexpr bool use_ref = by_ref_nothrow;
+
+    using next_sender_t = std::remove_cvref_t<typename std::conditional_t<
+        by_ref_nothrow,
+        LazyInvokeResult<Fn, Args&...>,
+        LazyInvokeResult<Fn, Args&&...>>::type>;
+};
+
+template <typename PrevSndr, typename Fn, typename Rcvr>
+class LetValueOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ValTuple  = ValueTupleOf<PrevSndr, ParentEnv>;
+    using Traits    = LetValueInvokeTraits<Fn, ValTuple>;
+    using NextSndr  = typename Traits::next_sender_t;
+    using NextOp    = decltype(connect(std::declval<NextSndr>(), std::declval<Rcvr>()));
+
+    struct PrevReceiver {
+        using receiver_concept = receiver_t;
+        LetValueOp* op;
+
+        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            static_assert(Traits::is_valid,
+                          "sluice::execution::let_value callable must be noexcept");
+            LetValueOp* const self = op;
+            self->args_.emplace(std::forward<Args>(args)...);
+            self->next_op_.emplace_with([self]() noexcept {
+                auto make_next = [&self]() noexcept {
+                    if constexpr (Traits::use_ref) {
+                        return std::apply(
+                            [&self](auto&... xs) noexcept {
+                                return std::move(self->fn_)(xs...);
+                            },
+                            self->args_.get());
+                    } else {
+                        return std::apply(
+                            [&self](auto&&... xs) noexcept {
+                                return std::move(self->fn_)(
+                                    std::forward<decltype(xs)>(xs)...);
+                            },
+                            self->args_.take());
+                    }
+                };
+                NextSndr next_sndr = make_next();
+                return connect(std::move(next_sndr), std::move(self->rcvr_));
+            });
+            ::sluice::execution::start(self->next_op_.get());
+        }
+
+        void set_error(Error e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+        }
+
+        void set_stopped() && noexcept {
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+        }
+    };
+
+    using PrevOp = decltype(connect(std::declval<PrevSndr>(), std::declval<PrevReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    LetValueOp(PrevSndr&& prev, Fn&& fn, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          fn_(std::move(fn)),
+          prev_op_(connect(std::move(prev), PrevReceiver{this})) {}
+
+    LetValueOp(const LetValueOp&) = delete;
+    LetValueOp& operator=(const LetValueOp&) = delete;
+    LetValueOp(LetValueOp&&) = delete;
+    LetValueOp& operator=(LetValueOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(prev_op_);
+    }
+
+private:
+    Rcvr                  rcvr_;
+    Fn                    fn_;
+    SlotStorage<ValTuple> args_{};
+    SlotStorage<NextOp>   next_op_{};
+    PrevOp                prev_op_;
+};
+
+template <typename PrevSndr, typename Fn>
+class LetValueSender {
+public:
+    using sender_concept = sender_t;
+
+    LetValueSender(PrevSndr&& prev, Fn&& fn) noexcept
+        : prev_(std::move(prev)), fn_(std::move(fn)) {}
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using PrevValTuple = ValueTupleOf<PrevSndr, Env>;
+        using NextSndr = typename LetValueInvokeTraits<Fn, PrevValTuple>::next_sender_t;
+        return CompletionSigsOf<NextSndr, Env>{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] LetValueOp<PrevSndr, Fn, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return LetValueOp<PrevSndr, Fn, std::remove_cvref_t<R>>(
+            std::move(prev_), std::move(fn_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+    Fn       fn_;
+};
+
+template <typename Fn>
+struct LetValueAdaptor {
+    Fn fn;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, LetValueAdaptor&& ad) noexcept {
+        using ValTuple = ValueTupleOf<std::remove_cvref_t<S>>;
+        static_assert(LetValueInvokeTraits<Fn, ValTuple>::is_valid,
+                      "sluice::execution::let_value callable must be noexcept and return a sender");
+        return LetValueSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), std::move(ad.fn));
+    }
+};
+
+// --- when_all (variadic N >= 1, 0-alloc, sibling stop propagation) ---
+
+template <typename Rcvr, typename IndexSeq, typename... Sndrs>
+class WhenAllOp;
+
+template <typename Rcvr, std::size_t... Is, typename... Sndrs>
+class WhenAllOp<Rcvr, std::index_sequence<Is...>, Sndrs...> {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ParentST  = stop_token_of_t<ParentEnv>;
+    using ChildEnv  = OverrideStopTokenEnv<ParentEnv>;
+
+    struct ForwardStop {
+        inplace_stop_source* src;
+        void operator()() const noexcept {
+            (void)src->request_stop();
+        }
+    };
+
+    template <std::size_t I>
+    struct ChildReceiver {
+        using receiver_concept = receiver_t;
+        WhenAllOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{
+                op->stop_src_.get_token(),
+                ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            std::get<I>(op->values_).emplace(std::forward<Args>(args)...);
+            op->complete_one();
+        }
+
+        void set_error(Error e) && noexcept {
+            uint8_t expected = 0u;
+            if (op->error_claimed_.compare_exchange_strong(
+                    expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                op->first_error_ = e;
+            }
+            (void)op->stop_src_.request_stop();
+            op->complete_one();
+        }
+
+        void set_stopped() && noexcept {
+            op->stopped_seen_.store(1u, std::memory_order_release);
+            (void)op->stop_src_.request_stop();
+            op->complete_one();
+        }
+    };
+
+    template <std::size_t I>
+    using ChildOpT = decltype(
+        connect(std::declval<std::tuple_element_t<I, std::tuple<Sndrs...>>>(),
+                std::declval<ChildReceiver<I>>()));
+
+    using OpsPack = ImmovableOpPack<std::index_sequence<Is...>, ChildOpT<Is>...>;
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    WhenAllOp(std::tuple<Sndrs...>&& sndrs, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          ops_([this, &sndrs]() noexcept {
+              return connect(std::get<Is>(std::move(sndrs)), ChildReceiver<Is>{this});
+          }...) {}
+
+    WhenAllOp(const WhenAllOp&) = delete;
+    WhenAllOp& operator=(const WhenAllOp&) = delete;
+    WhenAllOp(WhenAllOp&&) = delete;
+    WhenAllOp& operator=(WhenAllOp&&) = delete;
+
+    void start() noexcept {
+        const auto parent_st = get_stop_token(get_env(rcvr_));
+        parent_stop_cb_.emplace(parent_st, ForwardStop{&stop_src_});
+        (::sluice::execution::start(ops_.template get<Is>()), ...);
+        // Release initiator guard (ensures no premature finish while starting children).
+        complete_one();
+    }
+
+private:
+    void complete_one() noexcept {
+        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            finish();
+        }
+    }
+
+    void finish() noexcept {
+        // Detach (and wait for any concurrent ForwardStop) BEFORE delivering or destroying stop_src_.
+        parent_stop_cb_.reset();
+        if (error_claimed_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::execution::set_error(std::move(rcvr_), first_error_);
+            return;
+        }
+        if (stopped_seen_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::execution::set_stopped(std::move(rcvr_));
+            return;
+        }
+        auto flat = std::tuple_cat(std::get<Is>(values_).take()...);
+        std::apply(
+            [this](auto&&... vals) noexcept {
+                ::sluice::execution::set_value(
+                    std::move(rcvr_), std::forward<decltype(vals)>(vals)...);
+            },
+            std::move(flat));
+    }
+
+    Rcvr                                                     rcvr_;
+    inplace_stop_source                                      stop_src_{};
+    [[no_unique_address]] StopCallbackSlot<ParentST, ForwardStop> parent_stop_cb_{};
+    std::tuple<SlotStorage<ValueTupleOf<Sndrs, ChildEnv>>...> values_{};
+    std::atomic<uint32_t>                                    remaining_{
+        static_cast<uint32_t>(sizeof...(Sndrs) + 1u)};
+    std::atomic<uint8_t>                                     error_claimed_{0u};
+    std::atomic<uint8_t>                                     stopped_seen_{0u};
+    Error                                                    first_error_ = Error::internal;
+    OpsPack                                                  ops_;
+};
+
+template <typename... Sndrs>
+class WhenAllSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit WhenAllSender(Sndrs&&... sndrs) noexcept
+        : sndrs_(std::move(sndrs)...) {}
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
+        using FlatTuple = decltype(std::tuple_cat(std::declval<ValueTupleOf<Sndrs, ChildEnv>>()...));
+        return typename TupleToValueSig<FlatTuple>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] auto connect(R&& r) && noexcept
+        -> WhenAllOp<std::remove_cvref_t<R>, std::index_sequence_for<Sndrs...>, Sndrs...> {
+        return WhenAllOp<std::remove_cvref_t<R>, std::index_sequence_for<Sndrs...>, Sndrs...>(
+            std::move(sndrs_), std::forward<R>(r));
+    }
+
+private:
+    std::tuple<Sndrs...> sndrs_;
+};
+
+// --- continues_on ---
+
+template <typename PrevSndr, typename Sch, typename Rcvr>
+class ContinuesOnOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ValTuple  = ValueTupleOf<PrevSndr, ParentEnv>;
+
+    enum class Kind : uint8_t { none = 0u, value = 1u, error = 2u, stopped = 3u };
+
+    struct SchReceiver {
+        using receiver_concept = receiver_t;
+        ContinuesOnOp* op;
+
+        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        void set_value() && noexcept {
+            ContinuesOnOp* const self = op;
+            switch (self->kind_) {
+                case Kind::value: {
+                    auto v = self->val_.take();
+                    std::apply(
+                        [self](auto&&... xs) noexcept {
+                            ::sluice::execution::set_value(
+                                std::move(self->rcvr_),
+                                std::forward<decltype(xs)>(xs)...);
+                        },
+                        std::move(v));
+                    break;
+                }
+                case Kind::error:
+                    ::sluice::execution::set_error(std::move(self->rcvr_), self->err_);
+                    break;
+                case Kind::stopped:
+                case Kind::none:
+                    ::sluice::execution::set_stopped(std::move(self->rcvr_));
+                    break;
+            }
+        }
+
+        void set_error(Error e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+        }
+
+        void set_stopped() && noexcept {
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+        }
+    };
+
+    struct PrevReceiver {
+        using receiver_concept = receiver_t;
+        ContinuesOnOp* op;
+
+        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            op->val_.emplace(std::forward<Args>(args)...);
+            op->kind_ = Kind::value;
+            op->start_scheduler_hop();
+        }
+
+        void set_error(Error e) && noexcept {
+            op->err_ = e;
+            op->kind_ = Kind::error;
+            op->start_scheduler_hop();
+        }
+
+        void set_stopped() && noexcept {
+            op->kind_ = Kind::stopped;
+            op->start_scheduler_hop();
+        }
+    };
+
+    using SchSndr = decltype(schedule_cpo(std::declval<const Sch&>()));
+    using SchOp   = decltype(connect(std::declval<SchSndr>(), std::declval<SchReceiver>()));
+    using PrevOp  = decltype(connect(std::declval<PrevSndr>(), std::declval<PrevReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    ContinuesOnOp(PrevSndr&& prev, Sch sch, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          sch_(std::move(sch)),
+          prev_op_(connect(std::move(prev), PrevReceiver{this})) {}
+
+    ContinuesOnOp(const ContinuesOnOp&) = delete;
+    ContinuesOnOp& operator=(const ContinuesOnOp&) = delete;
+    ContinuesOnOp(ContinuesOnOp&&) = delete;
+    ContinuesOnOp& operator=(ContinuesOnOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(prev_op_);
+    }
+
+private:
+    void start_scheduler_hop() noexcept {
+        sch_op_.emplace_with([this]() noexcept {
+            return connect(schedule_cpo(sch_), SchReceiver{this});
+        });
+        ::sluice::execution::start(sch_op_.get());
+    }
+
+    Rcvr                  rcvr_;
+    Sch                   sch_;
+    Kind                  kind_ = Kind::none;
+    Error                 err_ = Error::internal;
+    SlotStorage<ValTuple> val_{};
+    SlotStorage<SchOp>    sch_op_{};
+    PrevOp                prev_op_;
+};
+
+template <typename PrevSndr, typename Sch>
+class ContinuesOnSender {
+public:
+    using sender_concept = sender_t;
+
+    ContinuesOnSender(PrevSndr&& prev, Sch sch) noexcept
+        : prev_(std::move(prev)), sch_(std::move(sch)) {}
+
+    [[nodiscard]] constexpr auto get_env() const noexcept {
+        return prop{get_completion_scheduler<set_value_t>, sch_};
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        return CompletionSigsOf<PrevSndr, Env>{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] ContinuesOnOp<PrevSndr, Sch, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return ContinuesOnOp<PrevSndr, Sch, std::remove_cvref_t<R>>(
+            std::move(prev_), sch_, std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+    Sch      sch_;
+};
+
+template <typename Sch>
+struct ContinuesOnAdaptor {
+    Sch sch;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, ContinuesOnAdaptor&& ad) noexcept {
+        return ContinuesOnSender<std::remove_cvref_t<S>, Sch>(
+            std::forward<S>(sndr), std::move(ad.sch));
+    }
+};
+
 } // namespace detail
 
 template <sender S, typename Fn>
@@ -1789,8 +3404,712 @@ template <typename Fn>
     return detail::UponErrorAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::UponStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>> upon_stopped(
+    S&& sndr, Fn&& fn) noexcept {
+    static_assert(std::is_nothrow_invocable_v<std::decay_t<Fn>>,
+                  "sluice::execution::upon_stopped callable must be noexcept()");
+    return detail::UponStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
+        std::forward<S>(sndr), std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::UponStoppedAdaptor<std::decay_t<Fn>> upon_stopped(Fn&& fn) noexcept {
+    return detail::UponStoppedAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
+}
+
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::LetValueSender<std::remove_cvref_t<S>, std::decay_t<Fn>> let_value(
+    S&& sndr, Fn&& fn) noexcept {
+    using ValTuple = detail::ValueTupleOf<std::remove_cvref_t<S>>;
+    static_assert(detail::LetValueInvokeTraits<std::decay_t<Fn>, ValTuple>::is_valid,
+                  "sluice::execution::let_value callable must be noexcept and return a sender");
+    return detail::LetValueSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
+        std::forward<S>(sndr), std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::LetValueAdaptor<std::decay_t<Fn>> let_value(Fn&& fn) noexcept {
+    return detail::LetValueAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
+}
+
+template <sender... Sndrs>
+    requires (sizeof...(Sndrs) >= 1u)
+[[nodiscard]] inline detail::WhenAllSender<std::remove_cvref_t<Sndrs>...> when_all(
+    Sndrs&&... sndrs) noexcept {
+    return detail::WhenAllSender<std::remove_cvref_t<Sndrs>...>(std::forward<Sndrs>(sndrs)...);
+}
+
+template <scheduler Sch, sender S>
+[[nodiscard]] inline auto starts_on(Sch&& sch, S&& sndr) noexcept {
+    return let_value(
+        schedule_cpo(std::forward<Sch>(sch)),
+        [s = std::forward<S>(sndr)]() mutable noexcept {
+            return std::move(s);
+        });
+}
+
+template <sender S, scheduler Sch>
+[[nodiscard]] inline detail::ContinuesOnSender<std::remove_cvref_t<S>, std::decay_t<Sch>>
+continues_on(S&& sndr, Sch&& sch) noexcept {
+    return detail::ContinuesOnSender<std::remove_cvref_t<S>, std::decay_t<Sch>>(
+        std::forward<S>(sndr), std::forward<Sch>(sch));
+}
+
+template <scheduler Sch>
+[[nodiscard]] inline detail::ContinuesOnAdaptor<std::decay_t<Sch>> continues_on(Sch&& sch) noexcept {
+    return detail::ContinuesOnAdaptor<std::decay_t<Sch>>{std::forward<Sch>(sch)};
+}
+
 // ============================================================================
-// 6. sync_wait with Non-Blocking Callback Law Guard & B02 Retirement Barrier
+// 7. P3149 counting_scope (Zero-Alloc nest / spawn_in / spawn(slab) / join)
+// ============================================================================
+
+template <std::size_t SlotBytes = 1024u, std::size_t SlotCount = 32u>
+class ScopeSlab {
+    static_assert(SlotBytes >= sizeof(void*) && (SlotBytes % 64u) == 0u,
+                  "ScopeSlab SlotBytes must be a multiple of 64B");
+    static_assert(SlotCount >= 1u, "ScopeSlab SlotCount must be >= 1");
+
+public:
+    static constexpr std::size_t kAlignment = 64u;
+
+    ScopeSlab() noexcept {
+        for (std::size_t i = SlotCount; i > 0u; --i) {
+            unsigned char* const slot = storage_ + (i - 1u) * SlotBytes;
+            ::new (static_cast<void*>(slot)) void*(free_head_);
+            free_head_ = slot;
+        }
+    }
+
+    ScopeSlab(const ScopeSlab&) = delete;
+    ScopeSlab& operator=(const ScopeSlab&) = delete;
+    ScopeSlab(ScopeSlab&&) = delete;
+    ScopeSlab& operator=(ScopeSlab&&) = delete;
+
+    ~ScopeSlab() noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (in_use_ != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("ScopeSlab", Error::busy);
+        }
+    }
+
+    [[nodiscard]] void* allocate(std::size_t bytes) noexcept {
+        if (bytes > SlotBytes) {
+            return nullptr;
+        }
+        detail::SpinLockGuard lk(lock_);
+        if (free_head_ == nullptr) {
+            return nullptr;
+        }
+        void* const p = free_head_;
+        free_head_ = *static_cast<void**>(p);
+        ++in_use_;
+        return p;
+    }
+
+    void deallocate(void* ptr) noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+        detail::SpinLockGuard lk(lock_);
+        assert(in_use_ > 0u && "ScopeSlab::deallocate underflow");
+        ::new (ptr) void*(free_head_);
+        free_head_ = ptr;
+        --in_use_;
+    }
+
+    [[nodiscard]] std::size_t in_use() const noexcept {
+        detail::SpinLockGuard lk(lock_);
+        return in_use_;
+    }
+
+    [[nodiscard]] static constexpr std::size_t slot_bytes() noexcept { return SlotBytes; }
+    [[nodiscard]] static constexpr std::size_t capacity() noexcept { return SlotCount; }
+
+private:
+    alignas(64) unsigned char storage_[SlotCount * SlotBytes]{};
+    mutable std::atomic_flag  lock_ = ATOMIC_FLAG_INIT;
+    void*                     free_head_ = nullptr;
+    std::size_t               in_use_ = 0u;
+};
+
+class counting_scope {
+public:
+    struct JoinWaiter {
+        using CompleteFn = void (*)(JoinWaiter* self) noexcept;
+        CompleteFn complete = nullptr;
+    };
+
+    enum class JoinAttach : uint8_t {
+        immediate = 0u,
+        pending   = 1u,
+        busy      = 2u,
+    };
+
+    class token {
+    public:
+        constexpr token() noexcept = default;
+
+        [[nodiscard]] bool valid() const noexcept { return scope_ != nullptr; }
+        [[nodiscard]] bool try_associate() const noexcept {
+            return scope_ != nullptr && scope_->try_associate();
+        }
+        void disassociate() const noexcept {
+            if (scope_ != nullptr) {
+                scope_->disassociate();
+            }
+        }
+        [[nodiscard]] inplace_stop_token stop_token() const noexcept {
+            return (scope_ != nullptr) ? scope_->stop_token() : inplace_stop_token{};
+        }
+        [[nodiscard]] GroupRef group() const noexcept {
+            return (scope_ != nullptr) ? scope_->group() : GroupRef{};
+        }
+        [[nodiscard]] counting_scope* scope() const noexcept { return scope_; }
+
+    private:
+        friend class counting_scope;
+        constexpr explicit token(counting_scope* s) noexcept : scope_(s) {}
+        counting_scope* scope_ = nullptr;
+    };
+
+    template <typename Rcvr>
+    class JoinOp {
+    public:
+        using operation_state_concept = operation_state_t;
+
+        JoinOp(counting_scope* scope, Rcvr&& rcvr) noexcept
+            : scope_(scope), rcvr_(std::move(rcvr)) {}
+
+        JoinOp(const JoinOp&) = delete;
+        JoinOp& operator=(const JoinOp&) = delete;
+        JoinOp(JoinOp&&) = delete;
+        JoinOp& operator=(JoinOp&&) = delete;
+
+        void start() noexcept {
+            if (scope_ == nullptr) {
+                set_error(std::move(rcvr_), Error::invalid_arg);
+                return;
+            }
+            waiter_.owner = this;
+            waiter_.complete = &JoinOp::on_joined;
+            const JoinAttach res = scope_->try_attach_joiner(&waiter_);
+            if (res == JoinAttach::immediate) {
+                set_value(std::move(rcvr_));
+            } else if (res == JoinAttach::busy) {
+                set_error(std::move(rcvr_), Error::busy);
+            }
+        }
+
+    private:
+        struct OwnedWaiter : JoinWaiter {
+            JoinOp* owner = nullptr;
+        };
+
+        static void on_joined(JoinWaiter* w) noexcept {
+            auto* self = static_cast<OwnedWaiter*>(w)->owner;
+            set_value(std::move(self->rcvr_));
+        }
+
+        counting_scope* scope_ = nullptr;
+        OwnedWaiter     waiter_{};
+        Rcvr            rcvr_;
+    };
+
+    class JoinSender {
+    public:
+        using sender_concept = sender_t;
+
+        constexpr explicit JoinSender(counting_scope* scope) noexcept : scope_(scope) {}
+
+        template <typename Env>
+        [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
+            -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
+            return {};
+        }
+
+        template <receiver R>
+        [[nodiscard]] JoinOp<std::remove_cvref_t<R>> connect(R&& r) const noexcept {
+            return JoinOp<std::remove_cvref_t<R>>(scope_, std::forward<R>(r));
+        }
+
+    private:
+        counting_scope* scope_ = nullptr;
+    };
+
+    counting_scope() noexcept = default;
+    explicit counting_scope(cxx::ScopedTaskGroup& sg) noexcept : group_(sg.ref()) {}
+    explicit counting_scope(GroupRef group) noexcept : group_(group) {}
+
+    counting_scope(const counting_scope&) = delete;
+    counting_scope& operator=(const counting_scope&) = delete;
+    counting_scope(counting_scope&&) = delete;
+    counting_scope& operator=(counting_scope&&) = delete;
+
+    ~counting_scope() noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (count_ != 0u ||
+            state_ == kOpen ||
+            state_ == kOpenAndJoining ||
+            state_ == kClosedAndJoining) {
+            ::sluice::cxx::detail::fatal_dtor_error("counting_scope", Error::busy);
+        }
+    }
+
+    [[nodiscard]] token get_token() noexcept { return token(this); }
+    [[nodiscard]] inplace_stop_token stop_token() noexcept { return stop_src_.get_token(); }
+    [[nodiscard]] GroupRef group() const noexcept { return group_; }
+
+    void close() noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (state_ == kUnused || state_ == kOpen) {
+            state_ = kClosed;
+        } else if (state_ == kOpenAndJoining) {
+            state_ = kClosedAndJoining;
+        }
+    }
+
+    bool request_stop() noexcept {
+        if (group_.valid()) {
+            (void)slc_group_request_cancel(group_.native_handle(), 0u, SLC_ERR_CANCELLED);
+        }
+        return stop_src_.request_stop();
+    }
+
+    [[nodiscard]] JoinSender join() noexcept { return JoinSender(this); }
+
+    [[nodiscard]] bool try_associate() noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (state_ == kUnused || state_ == kOpen || state_ == kOpenAndJoining) {
+            if (state_ == kUnused) {
+                state_ = kOpen;
+            }
+            ++count_;
+            return true;
+        }
+        return false;
+    }
+
+    void disassociate() noexcept {
+        JoinWaiter* waiter = nullptr;
+        {
+            detail::SpinLockGuard lk(lock_);
+            assert(count_ > 0u && "counting_scope::disassociate underflow");
+            --count_;
+            if (count_ == 0u && (state_ == kOpenAndJoining || state_ == kClosedAndJoining)) {
+                state_ = kJoined;
+                waiter = join_waiter_;
+                join_waiter_ = nullptr;
+            }
+        }
+        if (waiter != nullptr && waiter->complete != nullptr) {
+            waiter->complete(waiter);
+        }
+    }
+
+    [[nodiscard]] std::size_t count() const noexcept {
+        detail::SpinLockGuard lk(lock_);
+        return count_;
+    }
+
+    [[nodiscard]] bool is_closed() const noexcept {
+        detail::SpinLockGuard lk(lock_);
+        return state_ == kClosed || state_ == kClosedAndJoining || state_ == kJoined;
+    }
+
+private:
+    static constexpr uint8_t kUnused           = 0u;
+    static constexpr uint8_t kOpen             = 1u;
+    static constexpr uint8_t kOpenAndJoining   = 2u;
+    static constexpr uint8_t kClosed           = 3u;
+    static constexpr uint8_t kClosedAndJoining = 4u;
+    static constexpr uint8_t kJoined           = 5u;
+
+    [[nodiscard]] JoinAttach try_attach_joiner(JoinWaiter* waiter) noexcept {
+        detail::SpinLockGuard lk(lock_);
+        if (count_ == 0u) {
+            state_ = kJoined;
+            return JoinAttach::immediate;
+        }
+        if (join_waiter_ != nullptr) {
+            return JoinAttach::busy;
+        }
+        if (state_ == kOpen || state_ == kUnused) {
+            state_ = kOpenAndJoining;
+        } else if (state_ == kClosed) {
+            state_ = kClosedAndJoining;
+        }
+        join_waiter_ = waiter;
+        return JoinAttach::pending;
+    }
+
+    mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+    uint8_t                  state_ = kUnused;
+    std::size_t              count_ = 0u;
+    JoinWaiter*              join_waiter_ = nullptr;
+    GroupRef                 group_{};
+    inplace_stop_source      stop_src_{};
+};
+
+namespace detail {
+
+template <typename Sndr, typename Rcvr>
+class NestOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ChildEnv  = OverrideStopTokenEnv<ParentEnv>;
+
+    struct NestReceiver {
+        using receiver_concept = receiver_t;
+        NestOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{
+                op->scope_->stop_token(),
+                ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            counting_scope* const sc = op->scope_;
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
+            sc->disassociate();
+        }
+
+        void set_error(Error e) && noexcept {
+            counting_scope* const sc = op->scope_;
+            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+            sc->disassociate();
+        }
+
+        void set_stopped() && noexcept {
+            counting_scope* const sc = op->scope_;
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+            sc->disassociate();
+        }
+    };
+
+    using InnerOp = decltype(connect(std::declval<Sndr>(), std::declval<NestReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    NestOp(Sndr&& sndr, counting_scope* scope, Rcvr&& rcvr) noexcept
+        : scope_(scope),
+          rcvr_(std::move(rcvr)),
+          inner_(connect(std::move(sndr), NestReceiver{this})) {}
+
+    NestOp(const NestOp&) = delete;
+    NestOp& operator=(const NestOp&) = delete;
+    NestOp(NestOp&&) = delete;
+    NestOp& operator=(NestOp&&) = delete;
+
+    void start() noexcept {
+        if (scope_ == nullptr || !scope_->try_associate()) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    counting_scope* scope_ = nullptr;
+    Rcvr            rcvr_;
+    InnerOp         inner_;
+};
+
+template <typename Sndr>
+class NestSender {
+public:
+    using sender_concept = sender_t;
+
+    NestSender(Sndr&& sndr, counting_scope* scope) noexcept
+        : sndr_(std::move(sndr)), scope_(scope) {}
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
+        return CompletionSigsOf<Sndr, ChildEnv>{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] NestOp<Sndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return NestOp<Sndr, std::remove_cvref_t<R>>(
+            std::move(sndr_), scope_, std::forward<R>(r));
+    }
+
+private:
+    Sndr            sndr_;
+    counting_scope* scope_ = nullptr;
+};
+
+template <typename... Args>
+inline void discard_values(Args&&... args) noexcept {
+    if constexpr (sizeof...(Args) > 0u) {
+        auto sink = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...);
+        (void)sink;
+    }
+}
+
+template <typename SlabT, typename Sndr>
+class SlabSpawnOp {
+    struct Receiver {
+        using receiver_concept = receiver_t;
+        SlabSpawnOp* op;
+
+        [[nodiscard]] auto get_env() const noexcept {
+            return prop{get_stop_token, op->scope_->stop_token()};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            discard_values(std::forward<Args>(args)...);
+            op->destroy_and_disassociate();
+        }
+
+        void set_error(Error) && noexcept {
+            op->destroy_and_disassociate();
+        }
+
+        void set_stopped() && noexcept {
+            op->destroy_and_disassociate();
+        }
+    };
+
+    using InnerOp = decltype(connect(std::declval<Sndr>(), std::declval<Receiver>()));
+
+public:
+    SlabSpawnOp(counting_scope* scope, SlabT* slab, Sndr&& sndr) noexcept
+        : scope_(scope),
+          slab_(slab),
+          inner_(connect(std::move(sndr), Receiver{this})) {}
+
+    SlabSpawnOp(const SlabSpawnOp&) = delete;
+    SlabSpawnOp& operator=(const SlabSpawnOp&) = delete;
+    SlabSpawnOp(SlabSpawnOp&&) = delete;
+    SlabSpawnOp& operator=(SlabSpawnOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    void destroy_and_disassociate() noexcept {
+        counting_scope* const sc = scope_;
+        SlabT* const sl = slab_;
+        void* const mem = this;
+        this->~SlabSpawnOp();
+        sl->deallocate(mem);
+        sc->disassociate();
+    }
+
+    counting_scope* scope_ = nullptr;
+    SlabT*          slab_ = nullptr;
+    InnerOp         inner_;
+};
+
+#if !SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
+template <typename Sndr>
+class HeapSpawnOp {
+    struct Receiver {
+        using receiver_concept = receiver_t;
+        HeapSpawnOp* op;
+
+        [[nodiscard]] auto get_env() const noexcept {
+            return prop{get_stop_token, op->scope_->stop_token()};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            discard_values(std::forward<Args>(args)...);
+            op->destroy_and_disassociate();
+        }
+
+        void set_error(Error) && noexcept {
+            op->destroy_and_disassociate();
+        }
+
+        void set_stopped() && noexcept {
+            op->destroy_and_disassociate();
+        }
+    };
+
+    using InnerOp = decltype(connect(std::declval<Sndr>(), std::declval<Receiver>()));
+
+public:
+    HeapSpawnOp(counting_scope* scope, Sndr&& sndr) noexcept
+        : scope_(scope),
+          inner_(connect(std::move(sndr), Receiver{this})) {}
+
+    HeapSpawnOp(const HeapSpawnOp&) = delete;
+    HeapSpawnOp& operator=(const HeapSpawnOp&) = delete;
+    HeapSpawnOp(HeapSpawnOp&&) = delete;
+    HeapSpawnOp& operator=(HeapSpawnOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    void destroy_and_disassociate() noexcept {
+        counting_scope* const sc = scope_;
+        void* const mem = this;
+        this->~HeapSpawnOp();
+        ::operator delete(mem);
+        sc->disassociate();
+    }
+
+    counting_scope* scope_ = nullptr;
+    InnerOp         inner_;
+};
+#endif // !SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
+
+} // namespace detail
+
+template <sender S>
+[[nodiscard]] inline detail::NestSender<std::remove_cvref_t<S>> nest(
+    S&& sndr, counting_scope::token tok) noexcept {
+    return detail::NestSender<std::remove_cvref_t<S>>(std::forward<S>(sndr), tok.scope());
+}
+
+template <sender S>
+class SpawnSlot {
+    struct Receiver {
+        using receiver_concept = receiver_t;
+        SpawnSlot* slot;
+
+        [[nodiscard]] auto get_env() const noexcept {
+            return prop{get_stop_token, slot->scope_->stop_token()};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            detail::discard_values(std::forward<Args>(args)...);
+            slot->finish();
+        }
+
+        void set_error(Error) && noexcept {
+            slot->finish();
+        }
+
+        void set_stopped() && noexcept {
+            slot->finish();
+        }
+    };
+
+    using InnerOp = decltype(connect(std::declval<S>(), std::declval<Receiver>()));
+
+public:
+    SpawnSlot() noexcept = default;
+    SpawnSlot(const SpawnSlot&) = delete;
+    SpawnSlot& operator=(const SpawnSlot&) = delete;
+    SpawnSlot(SpawnSlot&&) = delete;
+    SpawnSlot& operator=(SpawnSlot&&) = delete;
+
+    ~SpawnSlot() noexcept {
+        if (busy_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("SpawnSlot", Error::busy);
+        }
+    }
+
+    [[nodiscard]] bool is_idle() const noexcept {
+        return busy_.load(std::memory_order_acquire) == 0u;
+    }
+
+    template <typename SArg>
+    [[nodiscard]] Status try_start(SArg&& sndr, counting_scope::token tok) noexcept {
+        if (!tok.valid()) {
+            return Status(Error::invalid_arg);
+        }
+        uint8_t expected = 0u;
+        if (!busy_.compare_exchange_strong(
+                expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return Status(Error::busy);
+        }
+        if (!tok.try_associate()) {
+            busy_.store(0u, std::memory_order_release);
+            return Status(Error::busy);
+        }
+        scope_ = tok.scope();
+        op_.emplace_with([&]() noexcept {
+            return connect(std::forward<SArg>(sndr), Receiver{this});
+        });
+        ::sluice::execution::start(op_.get());
+        return Status::ok();
+    }
+
+private:
+    void finish() noexcept {
+        counting_scope* const sc = scope_;
+        scope_ = nullptr;
+        op_.reset();
+        busy_.store(0u, std::memory_order_release);
+        sc->disassociate();
+    }
+
+    counting_scope*              scope_ = nullptr;
+    detail::SlotStorage<InnerOp> op_{};
+    std::atomic<uint8_t>         busy_{0u};
+};
+
+template <sender S>
+[[nodiscard]] inline Status spawn_in(
+    SpawnSlot<std::remove_cvref_t<S>>& slot,
+    S&& sndr,
+    counting_scope::token tok) noexcept {
+    return slot.try_start(std::forward<S>(sndr), tok);
+}
+
+template <sender S, std::size_t SlotBytes, std::size_t SlotCount>
+[[nodiscard]] inline Status spawn(
+    S&& sndr,
+    counting_scope::token tok,
+    ScopeSlab<SlotBytes, SlotCount>& slab) noexcept {
+    using SlabT = ScopeSlab<SlotBytes, SlotCount>;
+    using OpT   = detail::SlabSpawnOp<SlabT, std::remove_cvref_t<S>>;
+    static_assert(sizeof(OpT) <= SlabT::slot_bytes(),
+                  "ScopeSlab SlotBytes is too small for spawned operation state");
+    static_assert(alignof(OpT) <= SlabT::kAlignment,
+                  "ScopeSlab alignment is too small for spawned operation state");
+    if (!tok.valid()) {
+        return Status(Error::invalid_arg);
+    }
+    if (!tok.try_associate()) {
+        return Status(Error::busy);
+    }
+    void* const mem = slab.allocate(sizeof(OpT));
+    if (mem == nullptr) {
+        tok.disassociate();
+        return Status(Error::no_mem);
+    }
+    auto* const op = ::new (mem) OpT(tok.scope(), &slab, std::forward<S>(sndr));
+    op->start();
+    return Status::ok();
+}
+
+#if !SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
+template <sender S>
+[[nodiscard]] inline Status spawn(S&& sndr, counting_scope::token tok) noexcept {
+    using OpT = detail::HeapSpawnOp<std::remove_cvref_t<S>>;
+    if (!tok.valid()) {
+        return Status(Error::invalid_arg);
+    }
+    if (!tok.try_associate()) {
+        return Status(Error::busy);
+    }
+    void* const mem = ::operator new(sizeof(OpT), std::nothrow);
+    if (mem == nullptr) {
+        tok.disassociate();
+        return Status(Error::no_mem);
+    }
+    auto* const op = ::new (mem) OpT(tok.scope(), std::forward<S>(sndr));
+    op->start();
+    return Status::ok();
+}
+#endif // !SLUICE_CXX_HEAP_ALLOC_FORBIDDEN
+
+// ============================================================================
+// 8. sync_wait with Non-Blocking Callback Law Guard & B02 Retirement Barrier
 // ============================================================================
 
 namespace detail {
@@ -1845,7 +4164,11 @@ struct SyncWaitReceiver {
     template <typename T0, typename T1, typename... Rest>
     void set_value(T0&& v0, T1&& v1, Rest&&... rest) && noexcept {
         state->result.emplace(
-            in_place, std::make_tuple(std::forward<T0>(v0), std::forward<T1>(v1), std::forward<Rest>(rest)...));
+            in_place,
+            std::make_tuple(
+                std::forward<T0>(v0),
+                std::forward<T1>(v1),
+                std::forward<Rest>(rest)...));
         state->finish();
     }
 
@@ -1924,8 +4247,6 @@ template <sender S>
     while (state.done.load(std::memory_order_acquire) == 0u) {
         const auto d_exp = cq_disp.drain_once();
         if (!d_exp.has_value()) {
-            // Drain failed while op is still active; fall back to spinning until retired?
-            // Wait for completion if already signalled; otherwise report error after retirement.
             if (state.done.load(std::memory_order_acquire) != 0u) {
                 break;
             }

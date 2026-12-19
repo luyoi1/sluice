@@ -7,7 +7,7 @@ from conan.tools.files import copy
 
 class SluiceConan(ConanFile):
     name = "sluice"
-    version = "0.11.0"
+    version = "0.12.0"
     license = "MIT"
     url = "https://github.com/luyoi1/sluice"
     homepage = "https://github.com/luyoi1/sluice"

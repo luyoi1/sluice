@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-19
+
+### Added
+- **Opt-In `modules/control` (`Sluice::control`, `-DSLUICE_BUILD_MODULE_CONTROL=ON`, default `OFF`)**:
+  - Added header-only C++17 zero-alloc adaptive control & rate-limiting primitives (`-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1`, 0 OS/STL-heap deps): `GcraRateLimiter` (single 8B atomic TAT, u128 overflow-safe), `HistogramDelta` (saturating relaxed-atomic 24-bucket `slc_latency_hist_t` differencing + intra-bucket linear quantiles), `AimdPolicy` / `GradientPolicy` / `AdaptiveLaneController` (supporting both `LaneRef` & `TokenLaneRef`) / `AdaptiveGateController` (anti-eviction floors + `SLC_THREAD_CTX_IN_WAKE_FN`/`IN_TIMER` guards), `CircuitBreaker` (single packed 64-bit atomic 3-state FSM + RAII `BreakerPermit`), and `RetryBudget`.
+  - Added `modules/control/formal/check_control_fsm.py` (477 states, 2,590 transitions, 4/4 `--self-test` mutations), `check_control_includes.py`, and 8 `mod_control` CTest suites (dual no-exc + `_exc`).
+- **Zero-Dep CPython C11 Binding (`bindings/python`, `-DSLUICE_BUILD_PYTHON=ON`, default `OFF`, also standalone)**:
+  - Added pure C11 CPython C-API extension `_sluice_ext` (no `Py_LIMITED_API`, `Development.Module` + `WITH_SOABI`, embedded `BUILD_RPATH`/`INSTALL_RPATH`, 64-bit atomic handle guard paired with `Py_BEGIN_CRITICAL_SECTION` for GIL-released/3.13t safety, zero Python C-API calls on Sluice threads).
+  - Added `MANUAL_PULL` `OrderedCommitter` (Lifetime A FIFO fence), `CompletionQueue` + `asyncio` bridge (`os.pipe` `FD_CLOEXEC`/`O_NONBLOCK`, edge-coalesced wake, `PyOpBox` cancel-vs-grant release, Lifetime C teardown, `fork()` guard), and 5 `binding_python` unittest CTest suites (including `TraceRing` -> `sluice_trace_analyze.py --pftrace` E2E).
+- **`modules/coro_ext` Phase 2**:
+  - Added zero-alloc `select()` / `select_fair()` (biased & round-robin, custom zero-`<variant>` `SelectResult`, open `SelectBranchTraits`, Claim-Before-Pop, lock depth <= 1, `seq_cst` Dekker, C-1 timer re-entrancy guard), `Watch<T>` / `WatchReceiver<T>` / `WatchReadGuard<T>` (strict 2-lock DAG `rw_lock_ -> waiter_lock_`, final-update-before-close drain), and `batch_channel_recv` (`InlineBatch<T, MaxK>`, persistent `batch_accept_fn`, <= 1 `SLUICE_1.7` timer arm).
+  - Added `check_coro_select_lifecycle.py` (775 states, 5/5 mutations) and `check_coro_watch_batch_lifecycle.py` (744/45 states, 5/5 mutations), plus dual no-exc/`_exc` `test_v012_coro_select` & `test_v012_coro_watch_batch` suites (13 `mod_coro_ext` CTests total).
+- **`modules/net` Phase 2**:
+  - Unified non-virtual `StreamSocket` base for `TcpStream`/`UdsStream`; added `UdsListener`/`UdsStream` (`UnixAddress`, `unlink_stale` `lstat`+`S_ISSOCK`+probe, peer creds, fork-guarded close), `UdpSocket` (IPv4/IPv6, `::recvmsg` `MSG_TRUNC`/0-byte fidelity, `async_recv_from_leased` + `shrink_lease`), zero-alloc `FramedStream` (`CarryBuffer`, `writev_nonblock`), embedded RFC 9112 zero-alloc HTTP/1.1 `/healthz` & `/metrics` server (`HttpEndpointServer`/`MetricsHealthRouter`, anti-smuggling `400`, `431`/`405`/`505`, Slowloris timeout, idle keep-alive), and `NetLoopStats` / `NetLoop::stats()`.
+  - Expanded `modules/net/formal/check_net_op_lifecycle.py` with `NoCqLostWakeup` & `ChangelistFinalEnablePreserved` (3,192 states, 9/9 mutations), plus `test_net_uds_udp` and `test_net_framed_http` (10 `mod_net` CTests total).
+- **Full-Stack Observability, `modules/micro` Enhancements & Hygiene/ABI Infra**:
+  - Added `modules/micro/include/sluice/micro/coro_offload.hpp` (`MicroBatchOffloadAwaiter` / `offload_batch_to_micro`), `modules/micro/formal/check_sharded_byte_cache.py` (428 states, 5/5 mutations), fixed `MicroPoolStats` false sharing (`stat_wakeups` relocated, `tasks_pushed`/`batch_posts`/`post_overloaded`/`external_help_executed`), and made `ByteCacheShard::backing_bytes` atomic (`test_micro_coro_offload`, 9 `mod_micro` CTests).
+  - Added zero-coupling `modules/telemetry/include/sluice/telemetry/module_snapshots.hpp` (`MicroPoolSnapshot`, `ShardedByteCacheSnapshot`, `NetLoopSnapshot` across Prometheus, OTLP JSON/Protobuf, and Perfetto `.pftrace`), generic `test_pftrace_cli.py --check-pftrace` mode, and `examples/fullstack_edge_gateway_demo.cc` (gated on all 5 modules, `mod_fullstack`, optional `--pftrace`).
+  - Added `tests/test_abi_layout_golden.c` (22 public `SLUICE_1.0..1.7` C99 structs), `hygiene_scan.py` tracked binary guard, `.clusterfuzzlite/`, `tests/abi/abidiff.supp`, and `tests/scripts/check_abidiff.sh`. Total formal BFS checkers: **15/15**; Core `SLUICE_1.0`..`1.7` strictly frozen at **93** exported symbols (`libsluice.0.12.0.dylib`, `SOVERSION 0`).
+
+### Fixed
+- **Review Fixes (`rev-v012-a` / `rev-v012-b`)**:
+  - `bindings/python/src/_sluice_cq.c`: Guarded `cq_fileno()` with `slc_py_guard_enter`/`leave` against concurrent `close()` freeing `wake_ctx` on 3.13t+.
+  - `modules/control/include/sluice/control/circuit_breaker.hpp`: Converted `publish_open_until()` to monotonic max-CAS loops (preventing `OPEN` wedge on concurrent `force_open()`/trip) and changed `on_half_open_success()` threshold check from `>=` to `==` (preventing reset of live `CLOSED` failure buckets).
+  - `modules/net/include/sluice/net/http.hpp`: Propagated `stop_tok` as 5th `parent_cancel` arg in `with_timeout(async_wait_readable())` and passed `{}` to inner reads/writes inside `net::with_timeout(..., stop_tok)` so timeouts are never shadowed.
+  - `modules/micro/src/micro_pool.cc` & `tests/test_micro_coro_offload.cc`: Quiesced via `mpool.drain()` before asserting relaxed post-callback `tasks_executed`.
+
 ## [0.11.0] - 2026-12-19
 
 ### Added

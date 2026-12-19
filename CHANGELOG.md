@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-19
+
+### Added
+- **C++20 Coroutine Extensions (`include/sluice/cxx/coro.hpp`, `tests/test_v082_coro_modern.cc`)**:
+  - Extended `when_all`, added `CancelScope`, and added the `TimerBackend` preview hook (`sleep_for` strictly enforces `EngineScheduler` or `CoroCqDispatcher*` resumption to prevent synchronous cancellation UAF).
+- **Zero-Allocation P2300 Sender/Receiver Adapter (`include/sluice/execution.hpp`, `cmake/SluiceConfig.cmake.in`, `tests/test_v082_execution.cc`)**:
+  - Added header-only `Sluice::execution` adapter implementing zero-allocation Senders/Receivers over Sluice primitives (with `Sluice_execution_FOUND` / `Sluice_EXECUTION_FOUND` CMake export flags, MSVC/non-GCC `cpu_relax` fallback, and safe `slc_gate_release` on `post_rc != SLC_OK`).
+  - Expanded `tests/scripts/check_cxx_includes.py` from 16 to **17** headers (15 core + 2 opt-in exception).
+- **`TraceRing` Diagnostics Toolkit & Demo (`tools/sluice_trace_analyze.py`, `examples/pipeline_backpressure_trace_demo.cc`, `tests/scripts/test_trace_pipeline_e2e.py`)**:
+  - Added zero-dependency `tools/sluice_trace_analyze.py` analyzer and interactive HTML reporter (with DOM XSS escaping fixes).
+  - Added `examples/pipeline_backpressure_trace_demo.cc` and `tests/scripts/test_trace_pipeline_e2e.py` e2e test (with tail barrier and `try_submit` busy retry handling).
+
+### Performance
+- **0-ABI Hot-Path Micro-Optimizations (`src/core/{byte_gate,completion_queue,priority_pool,resource_lane}.{h,cc}`)**:
+  - Batched `CompletionQueue` `bs_` decrements and trimmed fast-path fork-check and `memset` overhead across `ByteGate` and `ResourceLane`.
+
+### Fixed
+- **Packaging Polish (`CMakeLists.txt`, `cmake/SluiceConfig.cmake.in`)**:
+  - Exposed `Sluice_sluice_FOUND` / `Sluice_SLUICE_FOUND` in `SluiceConfig.cmake.in` and deduplicated static `sluice.pc` `-lc++`.
+
 ## [0.8.1] - 2026-12-19
 
 ### Added

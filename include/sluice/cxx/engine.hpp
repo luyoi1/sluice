@@ -523,6 +523,41 @@ public:
         return out;
     }
 
+    /// @SLUICE_1.6 Dynamically updates the TraceRing category bitmask.
+    [[nodiscard]] Status set_trace_mask(TraceMask mask) noexcept {
+        return status_from_raw(
+            slc_engine_set_trace_mask(handle_, static_cast<uint32_t>(mask)));
+    }
+
+    /// @SLUICE_1.6 Queries the active TraceRing category bitmask.
+    [[nodiscard]] Expected<TraceMask, Error> trace_mask() const noexcept {
+        uint32_t raw_mask = 0u;
+        const slc_err_t rc = slc_engine_get_trace_mask(handle_, &raw_mask);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return static_cast<TraceMask>(raw_mask);
+    }
+
+    /// @SLUICE_1.6 Single-consumer lock-free drain of buffered trace events.
+    [[nodiscard]] Expected<TraceDrainResult, Error> drain_trace(
+        Span<slc_trace_event_t> out) noexcept {
+        TraceDrainResult res{};
+        uint32_t raw_flags = 0u;
+        const slc_err_t rc = slc_engine_drain_trace(
+            handle_,
+            out.empty() ? nullptr : out.data(),
+            out.size(),
+            &res.count,
+            &res.dropped_total,
+            &raw_flags);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        res.flags = static_cast<TraceDrainFlags>(raw_flags);
+        return res;
+    }
+
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] slc_engine_t native_handle() const noexcept { return handle_; }

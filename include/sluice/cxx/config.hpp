@@ -24,6 +24,9 @@ struct EngineConfig {
     uint32_t aging_threshold_seq = 64u;
     Span<const int32_t> pin_cpus{};
     const slc_slot_workspace_ops_t* workspace_ops = nullptr;
+    /// @SLUICE_1.6 trace ring tail extensions (0 = disabled, zero allocation).
+    uint32_t trace_ring_capacity = 0u;
+    TraceMask trace_init_mask = TraceMask::none;
 
     [[nodiscard]] Status to_raw(slc_engine_options_t& out) const noexcept {
         if (pin_cpus.size() > static_cast<std::size_t>(UINT32_MAX)) {
@@ -40,6 +43,8 @@ struct EngineConfig {
         out.pin_cpu_ids = pin_cpus.empty() ? nullptr : pin_cpus.data();
         out.pin_cpu_count = pin_cpus.empty() ? 0u : static_cast<uint32_t>(pin_cpus.size());
         out.workspace_ops = workspace_ops;
+        out.trace_ring_capacity = trace_ring_capacity;
+        out.trace_init_mask = static_cast<uint32_t>(trace_init_mask);
         return Status::ok();
     }
 };
@@ -152,6 +157,8 @@ struct OpAttrs {
     uint64_t queue_deadline_ms = 0u;
     CqRef cq{};
     uint64_t user_tag = 0u;
+    /// @SLUICE_1.6 caller correlation trace ID (0 = none).
+    uint64_t trace_id = 0u;
 
     [[nodiscard]] Status to_raw(slc_op_attrs_t& out) const noexcept {
         const slc_err_t rc = slc_op_attrs_init(&out, sizeof(out));
@@ -162,6 +169,7 @@ struct OpAttrs {
         out.queue_deadline_ms = queue_deadline_ms;
         out.cq_or_null = cq.native_handle();
         out.user_tag = user_tag;
+        out.trace_id = trace_id;
         return Status::ok();
     }
 };

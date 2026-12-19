@@ -305,7 +305,7 @@ CommitPullResult nttp_hi_ord_ctx_sink(uint64_t ord, DemoItem& item, HiOrdCtx* ct
 } // namespace
 
 int main() {
-    V06_NOEX_CHECK(abi_version() == SLC_ABI_VERSION_1_5);
+    V06_NOEX_CHECK(abi_version() == SLC_ABI_VERSION_1_6);
     V06_NOEX_CHECK(current_thread_context() == ThreadContextFlags::none);
 
     EngineConfig ecfg{};

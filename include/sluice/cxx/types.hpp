@@ -182,6 +182,139 @@ constexpr CqDrainFlags& operator|=(CqDrainFlags& lhs, CqDrainFlags rhs) noexcept
     return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0u;
 }
 
+/// @SLUICE_1.6 TraceRing category bitmask.
+enum class TraceMask : uint32_t {
+    none      = SLC_TRACE_MASK_NONE,
+    engine    = SLC_TRACE_MASK_ENGINE,
+    gate      = SLC_TRACE_MASK_GATE,
+    lane      = SLC_TRACE_MASK_LANE,
+    committer = SLC_TRACE_MASK_COMMITTER,
+    cancel    = SLC_TRACE_MASK_CANCEL,
+    fast_path = SLC_TRACE_MASK_FAST_PATH,
+    wait_diag = SLC_TRACE_MASK_WAIT_DIAG,
+    all       = SLC_TRACE_MASK_ALL,
+};
+
+[[nodiscard]] constexpr TraceMask operator|(TraceMask lhs, TraceMask rhs) noexcept {
+    return static_cast<TraceMask>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
+}
+
+[[nodiscard]] constexpr TraceMask operator&(TraceMask lhs, TraceMask rhs) noexcept {
+    return static_cast<TraceMask>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
+}
+
+constexpr TraceMask& operator|=(TraceMask& lhs, TraceMask rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+
+[[nodiscard]] constexpr bool has_flag(TraceMask value, TraceMask flag) noexcept {
+    return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+/// @SLUICE_1.6 TraceRing event kind.
+enum class TraceEventKind : uint8_t {
+    enqueued       = SLC_TRACE_EV_ENQUEUED,
+    runnable       = SLC_TRACE_EV_RUNNABLE,
+    started        = SLC_TRACE_EV_STARTED,
+    finished       = SLC_TRACE_EV_FINISHED,
+    waiting        = SLC_TRACE_EV_WAITING,
+    woken          = SLC_TRACE_EV_WOKEN,
+    cancel_trigger = SLC_TRACE_EV_CANCEL_TRIGGER,
+    cancelled      = SLC_TRACE_EV_CANCELLED,
+    fast_grant     = SLC_TRACE_EV_FAST_GRANT,
+};
+
+/// @SLUICE_1.6 TraceRing primitive identifier.
+enum class TracePrimitive : uint8_t {
+    engine    = SLC_TRACE_PRIM_ENGINE,
+    gate      = SLC_TRACE_PRIM_GATE,
+    lane      = SLC_TRACE_PRIM_LANE,
+    committer = SLC_TRACE_PRIM_COMMITTER,
+    group     = SLC_TRACE_PRIM_GROUP,
+    timer     = SLC_TRACE_PRIM_TIMER,
+};
+
+/// @SLUICE_1.6 TraceRing wait reason.
+enum class WaitReason : uint8_t {
+    none                  = SLC_WAIT_REASON_NONE,
+    engine_queue          = SLC_WAIT_REASON_ENGINE_QUEUE,
+    gate_budget           = SLC_WAIT_REASON_GATE_BUDGET,
+    gate_fifo_or_throttle = SLC_WAIT_REASON_GATE_FIFO_OR_THROTTLE,
+    lane_permit           = SLC_WAIT_REASON_LANE_PERMIT,
+    lane_fifo_or_throttle = SLC_WAIT_REASON_LANE_FIFO_OR_THROTTLE,
+    committer_window      = SLC_WAIT_REASON_COMMITTER_WINDOW,
+    committer_reorder_gap = SLC_WAIT_REASON_COMMITTER_REORDER_GAP,
+};
+
+/// @SLUICE_1.6 TraceRing wake reason.
+enum class WakeReason : uint8_t {
+    none                  = SLC_WAKE_REASON_NONE,
+    worker_dequeue        = SLC_WAKE_REASON_WORKER_DEQUEUE,
+    gate_release          = SLC_WAKE_REASON_GATE_RELEASE,
+    gate_shrink_or_resize = SLC_WAKE_REASON_GATE_SHRINK_OR_RESIZE,
+    gate_set_budget       = SLC_WAKE_REASON_GATE_SET_BUDGET,
+    lane_release          = SLC_WAKE_REASON_LANE_RELEASE,
+    lane_set_limit        = SLC_WAKE_REASON_LANE_SET_LIMIT,
+    committer_advance     = SLC_WAKE_REASON_COMMITTER_ADVANCE,
+    op_cancel_unblock     = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK,
+};
+
+/// @SLUICE_1.6 TraceRing cancellation / eviction / timeout source.
+enum class TraceCancelSource : uint8_t {
+    none                  = SLC_CANCEL_SRC_NONE,
+    op_cancel_api         = SLC_CANCEL_SRC_OP_CANCEL_API,
+    group_cancel_api      = SLC_CANCEL_SRC_GROUP_CANCEL_API,
+    group_report_error    = SLC_CANCEL_SRC_GROUP_REPORT_ERROR,
+    group_soft_deadline   = SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE,
+    group_poll_callback   = SLC_CANCEL_SRC_GROUP_POLL_CALLBACK,
+    op_deadline_active    = SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE,
+    op_deadline_lazy      = SLC_CANCEL_SRC_OP_DEADLINE_LAZY,
+    gate_budget_shrink    = SLC_CANCEL_SRC_GATE_BUDGET_SHRINK,
+    engine_closing        = SLC_CANCEL_SRC_ENGINE_CLOSING,
+    committer_sink_error  = SLC_CANCEL_SRC_COMMITTER_SINK_ERROR,
+    group_destroy_cleanup = SLC_CANCEL_SRC_GROUP_DESTROY_CLEANUP,
+};
+
+/// @SLUICE_1.6 TraceRing drain output flags.
+enum class TraceDrainFlags : uint32_t {
+    none          = 0u,
+    more          = SLC_TRACE_DRAIN_FLAG_MORE,
+    transient_gap = SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP,
+};
+
+[[nodiscard]] constexpr TraceDrainFlags operator|(TraceDrainFlags lhs, TraceDrainFlags rhs) noexcept {
+    return static_cast<TraceDrainFlags>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
+}
+
+[[nodiscard]] constexpr TraceDrainFlags operator&(TraceDrainFlags lhs, TraceDrainFlags rhs) noexcept {
+    return static_cast<TraceDrainFlags>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
+}
+
+constexpr TraceDrainFlags& operator|=(TraceDrainFlags& lhs, TraceDrainFlags rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+
+[[nodiscard]] constexpr bool has_flag(TraceDrainFlags value, TraceDrainFlags flag) noexcept {
+    return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+/// @SLUICE_1.6 Result summary of Engine::drain_trace.
+struct TraceDrainResult {
+    std::size_t count = 0u;
+    uint64_t dropped_total = 0u;
+    TraceDrainFlags flags = TraceDrainFlags::none;
+
+    [[nodiscard]] constexpr bool has_more() const noexcept {
+        return has_flag(flags, TraceDrainFlags::more);
+    }
+
+    [[nodiscard]] constexpr bool has_transient_gap() const noexcept {
+        return has_flag(flags, TraceDrainFlags::transient_gap);
+    }
+};
+
 inline constexpr uint64_t kDefaultLanePriority = SLC_LANE_PRIO_DEFAULT;
 inline constexpr std::size_t kLatencyBuckets = SLC_LATENCY_BUCKETS;
 

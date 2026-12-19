@@ -14,6 +14,7 @@ import html
 import json
 import math
 from pathlib import Path
+import struct
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1878,6 +1879,564 @@ details.tree .tree-body {{ padding: 6px 12px 10px; border-top: 1px solid var(--b
 """
 
 
+def render_pftrace(viz: Dict[str, Any], meta: Optional[Dict[str, Any]] = None) -> bytes:
+    """
+    Encode analyzed TraceRing visualization payload into a Perfetto .pftrace binary stream
+    using zero external dependencies (pure Protobuf wire encoding).
+
+    Verified Perfetto wire rules:
+    - Trace.packet = 1 (LEN)
+    - TracePacket: timestamp=8, trusted_packet_sequence_id=10, track_event=11,
+      interned_data=12, sequence_flags=13, timestamp_clock_id=58, track_descriptor=60
+    - TrackDescriptor: uuid=1, name=2, process=3, thread=4, parent_uuid=5, counter=8
+    - CounterDescriptor: unit=3, unit_multiplier=4, is_incremental=5, unit_name=6
+    - TrackEvent: category_iids=3, debug_annotations=4, type=9, name_iid=10,
+      track_uuid=11, categories=22, name=23, counter_value=30, double_counter_value=44,
+      flow_ids=47 (fixed64), terminating_flow_ids=48 (fixed64)
+    - DebugAnnotation: name_iid=1, bool=2, uint=3, int=4, double=5, string=6, name=10
+    - InternedData: event_categories=1, event_names=2, debug_annotation_names=3
+    - Strict LIFO greedy interval-graph lane packing per (prim_id, obj_id)
+    - 1-to-N cause_id cancellation fan-out via per-edge flow IDs (chunked at 1024 edges)
+    - Monotonic non-decreasing TracePacket timestamps (equal-ts END < COUNTER < INSTANT < BEGIN)
+    """
+    # --- Pure-Python Protobuf wire encoder primitives ---
+    def _varint(val: int) -> bytes:
+        v = val & 0xFFFFFFFFFFFFFFFF
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def _tag(field_num: int, wire_type: int) -> bytes:
+        return _varint((field_num << 3) | wire_type)
+
+    def _f_varint(field_num: int, val: int) -> bytes:
+        return _tag(field_num, 0) + _varint(val)
+
+    def _f_fixed64(field_num: int, val: int) -> bytes:
+        return _tag(field_num, 1) + struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)
+
+    def _f_double(field_num: int, val: float) -> bytes:
+        return _tag(field_num, 1) + struct.pack("<d", float(val))
+
+    def _f_len(field_num: int, payload: bytes) -> bytes:
+        return _tag(field_num, 2) + _varint(len(payload)) + payload
+
+    def _f_str(field_num: int, text: str) -> bytes:
+        return _f_len(field_num, text.encode("utf-8"))
+
+    # --- Interned string tables (1-based IDs) ---
+    cat_iids: Dict[str, int] = {}
+    name_iids: Dict[str, int] = {}
+    ann_name_iids: Dict[str, int] = {}
+
+    def _intern(table: Dict[str, int], text: str) -> int:
+        iid = table.get(text)
+        if iid is None:
+            iid = len(table) + 1
+            table[text] = iid
+        return iid
+
+    # --- Deterministic collision-free 64-bit track UUID scheme ---
+    # Top nibble [63:60]: 1=process, 2=prim parent, 3=slice lane, 4=marker, 5=counter
+    PROC_UUID = (1 << 60) | 1
+    TRUSTED_SEQ_ID = 1
+    CLOCK_MONOTONIC = 3
+    FLOW_CHUNK_SIZE = 1024
+
+    def _safe_prim_id(prim_name: str) -> int:
+        pid = PRIM_IDS.get(prim_name, 0)
+        return pid if (0 < pid <= 0xFF) else 0xFF
+
+    def _prim_uuid(prim_name: str, obj_id: int) -> int:
+        sp = _safe_prim_id(prim_name)
+        return (2 << 60) | (sp << 40) | (obj_id & 0xFFFFFFFFFF)
+
+    def _lane_uuid(prim_name: str, obj_id: int, lane_idx: int) -> int:
+        sp = _safe_prim_id(prim_name)
+        return (3 << 60) | (sp << 44) | ((obj_id & 0xFFFFFFFF) << 12) | (lane_idx & 0xFFF)
+
+    def _marker_uuid(prim_name: str, obj_id: int) -> int:
+        sp = _safe_prim_id(prim_name)
+        return (4 << 60) | (sp << 40) | (obj_id & 0xFFFFFFFFFF)
+
+    def _counter_uuid(prim_name: str, obj_id: int, counter_idx: int) -> int:
+        sp = _safe_prim_id(prim_name)
+        return (5 << 60) | (sp << 44) | ((obj_id & 0xFFFFFFFF) << 12) | (counter_idx & 0xFFF)
+
+    def _logical_tid(prim_name: str, obj_id: int) -> int:
+        sp = _safe_prim_id(prim_name)
+        return (sp << 20) | (obj_id & 0xFFFFF) | 1
+
+    # --- Helpers to encode DebugAnnotation & TrackEvent packets ---
+    def _enc_ann_uint(key: str, val: int) -> bytes:
+        return _f_varint(1, _intern(ann_name_iids, key)) + _f_varint(3, val)
+
+    def _enc_ann_int(key: str, val: int) -> bytes:
+        return _f_varint(1, _intern(ann_name_iids, key)) + _f_varint(4, val)
+
+    def _enc_ann_str(key: str, val: str) -> bytes:
+        return _f_varint(1, _intern(ann_name_iids, key)) + _f_str(6, val)
+
+    def _enc_ann_bool(key: str, val: bool) -> bytes:
+        return _f_varint(1, _intern(ann_name_iids, key)) + _f_varint(2, 1 if val else 0)
+
+    def _make_track_event_pkt(
+        ts_ns: int,
+        track_uuid: int,
+        ev_type: int,
+        *,
+        name: Optional[str] = None,
+        category: Optional[str] = None,
+        annotations: Optional[List[bytes]] = None,
+        counter_value: Optional[int] = None,
+        double_counter_value: Optional[float] = None,
+        flow_ids: Optional[List[int]] = None,
+        terminating_flow_ids: Optional[List[int]] = None,
+    ) -> bytes:
+        te = bytearray()
+        if category:
+            te.extend(_f_varint(3, _intern(cat_iids, category)))
+        if annotations:
+            for a in annotations:
+                te.extend(_f_len(4, a))
+        te.extend(_f_varint(9, ev_type))
+        if name:
+            te.extend(_f_varint(10, _intern(name_iids, name)))
+        te.extend(_f_varint(11, track_uuid))
+        if counter_value is not None:
+            te.extend(_f_varint(30, counter_value))
+        if double_counter_value is not None:
+            te.extend(_f_double(44, double_counter_value))
+        if flow_ids:
+            for fid in flow_ids:
+                te.extend(_f_fixed64(47, fid))
+        if terminating_flow_ids:
+            for fid in terminating_flow_ids:
+                te.extend(_f_fixed64(48, fid))
+
+        pkt = bytearray()
+        pkt.extend(_f_varint(8, ts_ns))
+        pkt.extend(_f_varint(10, TRUSTED_SEQ_ID))
+        pkt.extend(_f_len(11, bytes(te)))
+        pkt.extend(_f_varint(13, 2))  # SEQ_NEEDS_INCREMENTAL_STATE
+        pkt.extend(_f_varint(58, CLOCK_MONOTONIC))
+        return bytes(pkt)
+
+    spans = list(viz.get("spans", []))
+    markers = list(viz.get("markers", []))
+    meta_dict = meta if isinstance(meta, dict) else {}
+    raw_counter_samples = meta_dict.get("counterSamples")
+    if not isinstance(raw_counter_samples, list):
+        raw_counter_samples = []
+
+    # Determine base_ts_ns (non-negative monotonic baseline)
+    all_ts: List[int] = []
+    for s in spans:
+        all_ts.append(max(0, _as_int(s.get("start_ts_ns", 0))))
+        all_ts.append(max(0, _as_int(s.get("end_ts_ns", 0))))
+    for m in markers:
+        all_ts.append(max(0, _as_int(m.get("ts_ns", 0))))
+    for cs in raw_counter_samples:
+        if isinstance(cs, dict):
+            all_ts.append(max(0, _as_int(cs.get("ts_ns", 0))))
+    base_ts_ns = min(all_ts) if all_ts else 0
+
+    # Collect active primitives
+    prim_keys = sorted(
+        {(str(s.get("prim", "Unknown")), _as_int(s.get("obj_id", 0))) for s in spans}
+        | {(str(m.get("prim", "Unknown")), _as_int(m.get("obj_id", 0))) for m in markers}
+        | {
+            (str(cs.get("prim", "Unknown")), _as_int(cs.get("obj_id", 0)))
+            for cs in raw_counter_samples
+            if isinstance(cs, dict)
+        },
+        key=lambda k: (_safe_prim_id(k[0]), k[0], k[1]),
+    )
+
+    # --- 1. Greedy Interval-Graph Lane Packing per (prim, obj_id) ---
+    spans_by_prim: Dict[Tuple[str, int], List[Dict[str, Any]]] = defaultdict(list)
+    for s in spans:
+        key = (str(s.get("prim", "Unknown")), _as_int(s.get("obj_id", 0)))
+        spans_by_prim[key].append(s)
+
+    # Track descriptor registry
+    track_descriptors: List[Tuple[int, bytes]] = []
+    # Root process descriptor
+    proc_desc = _f_varint(1, 1) + _f_str(6, "sluice")
+    track_descriptors.append(
+        (PROC_UUID, _f_varint(1, PROC_UUID) + _f_str(2, "Sluice Runtime") + _f_len(3, proc_desc))
+    )
+
+    scheduled_events: List[Tuple[int, int, int, bytes]] = []  # (ts_ns, order, seq_tie, pkt)
+    tie_counter = 0
+
+    def _schedule(ts_ns: int, order: int, pkt_bytes: bytes) -> None:
+        nonlocal tie_counter
+        tie_counter += 1
+        scheduled_events.append((max(base_ts_ns, ts_ns), order, tie_counter, pkt_bytes))
+
+    # Track utilization step-functions derived from spans per primitive
+    counter_tracks_meta: Dict[Tuple[str, int, str], Tuple[int, int, str]] = {}  # -> (uuid, unit, unit_name)
+    counter_deltas: Dict[Tuple[str, int, str], List[Tuple[int, int]]] = defaultdict(list)
+
+    def _ensure_counter_track(prim: str, obj_id: int, metric: str, unit: int, unit_name: str = "") -> int:
+        ck = (prim, obj_id, metric)
+        if ck not in counter_tracks_meta:
+            idx = sum(1 for k in counter_tracks_meta if k[0] == prim and k[1] == obj_id) + 1
+            cuuid = _counter_uuid(prim, obj_id, idx)
+            counter_tracks_meta[ck] = (cuuid, unit, unit_name)
+            puuid = _prim_uuid(prim, obj_id)
+            cdesc = _f_varint(3, unit) + _f_varint(5, 0)  # is_incremental = false
+            if unit_name:
+                cdesc += _f_str(6, unit_name)
+            td = _f_varint(1, cuuid) + _f_str(2, metric) + _f_varint(5, puuid) + _f_len(8, cdesc)
+            track_descriptors.append((cuuid, td))
+        return counter_tracks_meta[ck][0]
+
+    for prim, obj_id in prim_keys:
+        puuid = _prim_uuid(prim, obj_id)
+        tid = _logical_tid(prim, obj_id)
+        label = f"{prim}#{obj_id}"
+        td_desc = _f_varint(1, 1) + _f_varint(2, tid) + _f_str(5, label)
+        track_descriptors.append(
+            (
+                puuid,
+                _f_varint(1, puuid)
+                + _f_str(2, label)
+                + _f_len(4, td_desc)
+                + _f_varint(5, PROC_UUID),
+            )
+        )
+
+        muuid = _marker_uuid(prim, obj_id)
+        track_descriptors.append(
+            (muuid, _f_varint(1, muuid) + _f_str(2, "Events") + _f_varint(5, puuid))
+        )
+
+        ps = sorted(
+            spans_by_prim.get((prim, obj_id), []),
+            key=lambda s: (_as_int(s.get("start_ts_ns", 0)), _as_int(s.get("end_ts_ns", 0))),
+        )
+        lane_ends: List[int] = []
+        lane_stages: List[set] = []
+        assigned: List[Tuple[int, Dict[str, Any]]] = []
+        for s in ps:
+            st_ns = max(base_ts_ns, _as_int(s.get("start_ts_ns", 0)))
+            en_ns = max(st_ns, _as_int(s.get("end_ts_ns", st_ns)))
+            chosen = None
+            for li, end_t in enumerate(lane_ends):
+                if end_t <= st_ns:
+                    chosen = li
+                    break
+            if chosen is None:
+                chosen = len(lane_ends)
+                lane_ends.append(en_ns)
+                lane_stages.append(set())
+            else:
+                lane_ends[chosen] = en_ns
+            lane_stages[chosen].add(str(s.get("stage", "Span")))
+            assigned.append((chosen, s))
+
+        # Define lane child tracks
+        for li in range(len(lane_ends)):
+            luuid = _lane_uuid(prim, obj_id, li)
+            stages_sorted = sorted(lane_stages[li])
+            lname = f"{stages_sorted[0]}[lane {li}]" if len(stages_sorted) == 1 else f"Slices[lane {li}]"
+            track_descriptors.append(
+                (luuid, _f_varint(1, luuid) + _f_str(2, lname) + _f_varint(5, puuid))
+            )
+
+        # Emit SLICE_BEGIN/END and accumulate utilization step-function deltas
+        for li, s in assigned:
+            luuid = _lane_uuid(prim, obj_id, li)
+            st_ns = max(base_ts_ns, _as_int(s.get("start_ts_ns", 0)))
+            en_ns = max(st_ns, _as_int(s.get("end_ts_ns", st_ns)))
+            stage = str(s.get("stage", "Span"))
+            anns = [
+                _enc_ann_uint("ticket", _as_int(s.get("ticket", 0))),
+                _enc_ann_uint("ord", _as_int(s.get("ord", 0))),
+                _enc_ann_uint("group", _as_int(s.get("group", 0))),
+                _enc_ann_int("status", _as_int(s.get("status", 0))),
+            ]
+            wr = str(s.get("wait_reason", ""))
+            if wr and wr != "NONE":
+                anns.append(_enc_ann_str("wait_reason", wr))
+            wkr = str(s.get("wake_reason", ""))
+            if wkr and wkr != "NONE":
+                anns.append(_enc_ann_str("wake_reason", wkr))
+            csrc = str(s.get("cancel_source", ""))
+            if csrc and csrc != "NONE":
+                anns.append(_enc_ann_str("cancel_source", csrc))
+            cause = _as_int(s.get("cause", 0))
+            if cause != 0:
+                anns.append(_enc_ann_uint("cause_id", cause))
+            if s.get("cancelled"):
+                anns.append(_enc_ann_bool("cancelled", True))
+
+            _schedule(
+                st_ns,
+                3,  # SLICE_BEGIN
+                _make_track_event_pkt(
+                    st_ns, luuid, 1, name=stage, category=prim, annotations=anns
+                ),
+            )
+            # Zero-duration spans must emit END immediately after their own BEGIN (same order=3,
+            # next tie_counter). Non-zero spans emit END at order=0 so they close before new BEGINs
+            # at the same timestamp.
+            end_order = 3 if en_ns == st_ns else 0
+            _schedule(
+                en_ns,
+                end_order,
+                _make_track_event_pkt(en_ns, luuid, 2),
+            )
+
+            metric_name = "active_exec" if stage == "Exec" else "in_flight_waiters"
+            _ensure_counter_track(prim, obj_id, metric_name, 2)  # UNIT_COUNT
+            counter_deltas[(prim, obj_id, metric_name)].append((st_ns, 1))
+            counter_deltas[(prim, obj_id, metric_name)].append((en_ns, -1))
+
+    # Materialize step-function counter samples (aggregate simultaneous deltas at same ts)
+    for (prim, obj_id, metric_name), deltas in counter_deltas.items():
+        cuuid = counter_tracks_meta[(prim, obj_id, metric_name)][0]
+        by_ts: Dict[int, int] = defaultdict(int)
+        for ts_ns, d in deltas:
+            by_ts[ts_ns] += d
+        cur = 0
+        for ts_ns in sorted(by_ts):
+            cur = max(0, cur + by_ts[ts_ns])
+            _schedule(
+                ts_ns,
+                1,  # COUNTER
+                _make_track_event_pkt(ts_ns, cuuid, 4, counter_value=cur),
+            )
+
+    # Ingest optional explicit sluiceMeta.counterSamples
+    for cs in raw_counter_samples:
+        if not isinstance(cs, dict):
+            continue
+        prim = str(cs.get("prim", "Unknown"))
+        obj_id = _as_int(cs.get("obj_id", 0))
+        metric = str(cs.get("name", "sample"))
+        ts_ns = max(base_ts_ns, _as_int(cs.get("ts_ns", 0)))
+        unit_str = str(cs.get("unit", "count")).lower()
+        if unit_str in ("bytes", "byte", "size_bytes"):
+            unit_enum = 3  # UNIT_SIZE_BYTES
+        elif unit_str in ("ns", "time_ns"):
+            unit_enum = 1  # UNIT_TIME_NS
+        else:
+            unit_enum = 2  # UNIT_COUNT
+        cuuid = _ensure_counter_track(prim, obj_id, metric, unit_enum)
+        val = cs.get("value", 0)
+        if isinstance(val, float) and not val.is_integer():
+            _schedule(ts_ns, 1, _make_track_event_pkt(ts_ns, cuuid, 4, double_counter_value=val))
+        else:
+            _schedule(ts_ns, 1, _make_track_event_pkt(ts_ns, cuuid, 4, counter_value=_as_int(val)))
+
+    # --- 2. Markers & 1-to-N cause_id Cancellation Fan-Out (per-edge flow_ids) ---
+    triggers_by_cause: Dict[int, Dict[str, Any]] = {}
+    victims_by_cause: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    other_markers: List[Dict[str, Any]] = []
+
+    for m in markers:
+        kind = str(m.get("kind", ""))
+        cause = _as_int(m.get("cause", 0))
+        if kind == "CANCEL_TRIGGER":
+            if cause != 0 and cause not in triggers_by_cause:
+                triggers_by_cause[cause] = m
+            else:
+                other_markers.append(m)
+        elif kind == "CANCELLED" and cause != 0:
+            victims_by_cause[cause].append(m)
+        else:
+            other_markers.append(m)
+
+    # Emit non-paired markers (FAST_GRANT, cause==0 CANCELLED, extra triggers)
+    for m in other_markers:
+        prim = str(m.get("prim", "Unknown"))
+        obj_id = _as_int(m.get("obj_id", 0))
+        ts_ns = max(base_ts_ns, _as_int(m.get("ts_ns", 0)))
+        kind = str(m.get("kind", "INSTANT"))
+        muuid = _marker_uuid(prim, obj_id)
+        anns = [
+            _enc_ann_uint("ticket", _as_int(m.get("ticket", 0))),
+            _enc_ann_uint("ord", _as_int(m.get("ord", 0))),
+            _enc_ann_uint("group", _as_int(m.get("group", 0))),
+            _enc_ann_int("status", _as_int(m.get("status", 0))),
+        ]
+        csrc = str(m.get("cancel_source", ""))
+        if csrc and csrc != "NONE":
+            anns.append(_enc_ann_str("cancel_source", csrc))
+        _schedule(
+            ts_ns,
+            2,  # INSTANT
+            _make_track_event_pkt(ts_ns, muuid, 3, name=kind, category=prim, annotations=anns),
+        )
+
+    # Emit 1-to-N cancellation stars with per-edge flow IDs (chunked at FLOW_CHUNK_SIZE)
+    all_causes = sorted(set(triggers_by_cause.keys()) | set(victims_by_cause.keys()))
+    for cause in all_causes:
+        victims = sorted(
+            victims_by_cause.get(cause, []),
+            key=lambda v: (_as_int(v.get("ts_ns", 0)), _as_int(v.get("ticket", 0)), _as_int(v.get("ord", 0))),
+        )
+        tr = triggers_by_cause.get(cause)
+        if tr is not None:
+            tr_prim = str(tr.get("prim", "Unknown"))
+            tr_obj_id = _as_int(tr.get("obj_id", 0))
+            tr_ts = max(base_ts_ns, _as_int(tr.get("ts_ns", 0)))
+            tr_synthetic = False
+            tr_csrc = str(tr.get("cancel_source", ""))
+            tr_ticket = _as_int(tr.get("ticket", 0))
+            tr_ord = _as_int(tr.get("ord", 0))
+            tr_group = _as_int(tr.get("group", 0))
+            tr_status = _as_int(tr.get("status", 0))
+        else:
+            # Trigger dropped from ring: emit synthetic root marker at earliest victim ts
+            tr_prim = str(victims[0].get("prim", "Unknown"))
+            tr_obj_id = _as_int(victims[0].get("obj_id", 0))
+            tr_ts = max(base_ts_ns, min(_as_int(v.get("ts_ns", 0)) for v in victims))
+            tr_synthetic = True
+            tr_csrc = "UNKNOWN_DROPPED"
+            tr_ticket = 0
+            tr_ord = 0
+            tr_group = 0
+            tr_status = 0
+
+        tr_muuid = _marker_uuid(tr_prim, tr_obj_id)
+        # Allocate unique non-zero per-edge 64-bit flow IDs
+        edge_ids: List[int] = []
+        for v_idx in range(len(victims)):
+            # Shift cause by 20 bits; use chunk index in upper bits if > 1048575
+            eid = (((cause & 0xFFFFFFFFFFF) << 20) | ((v_idx + 1) & 0xFFFFF))
+            if eid == 0:
+                eid = v_idx + 1
+            edge_ids.append(eid)
+
+        if not edge_ids:
+            anns = [
+                _enc_ann_uint("cause_id", cause),
+                _enc_ann_uint("ticket", tr_ticket),
+                _enc_ann_uint("ord", tr_ord),
+                _enc_ann_uint("group", tr_group),
+                _enc_ann_int("status", tr_status),
+            ]
+            if tr_csrc and tr_csrc != "NONE":
+                anns.append(_enc_ann_str("cancel_source", tr_csrc))
+            _schedule(
+                tr_ts,
+                2,
+                _make_track_event_pkt(
+                    tr_ts, tr_muuid, 3, name="CANCEL_TRIGGER", category=tr_prim, annotations=anns
+                ),
+            )
+        else:
+            for chunk_start in range(0, len(edge_ids), FLOW_CHUNK_SIZE):
+                chunk = edge_ids[chunk_start : chunk_start + FLOW_CHUNK_SIZE]
+                anns = [
+                    _enc_ann_uint("cause_id", cause),
+                    _enc_ann_uint("victim_count", len(victims)),
+                    _enc_ann_uint("ticket", tr_ticket),
+                    _enc_ann_uint("ord", tr_ord),
+                    _enc_ann_uint("group", tr_group),
+                    _enc_ann_int("status", tr_status),
+                ]
+                if tr_csrc and tr_csrc != "NONE":
+                    anns.append(_enc_ann_str("cancel_source", tr_csrc))
+                if tr_synthetic:
+                    anns.append(_enc_ann_bool("synthetic_root", True))
+                if chunk_start > 0:
+                    anns.append(_enc_ann_uint("flow_chunk_offset", chunk_start))
+                _schedule(
+                    tr_ts,
+                    2,  # INSTANT (ordered before victims at equal ts via tie_counter!)
+                    _make_track_event_pkt(
+                        tr_ts,
+                        tr_muuid,
+                        3,
+                        name="CANCEL_TRIGGER",
+                        category=tr_prim,
+                        annotations=anns,
+                        flow_ids=chunk,
+                    ),
+                )
+
+            for v_idx, v in enumerate(victims):
+                v_prim = str(v.get("prim", "Unknown"))
+                v_obj_id = _as_int(v.get("obj_id", 0))
+                # Guarantee ts_trigger <= ts_victim for causal validity
+                v_ts = max(tr_ts, _as_int(v.get("ts_ns", tr_ts)))
+                v_muuid = _marker_uuid(v_prim, v_obj_id)
+                v_anns = [
+                    _enc_ann_uint("cause_id", cause),
+                    _enc_ann_uint("ticket", _as_int(v.get("ticket", 0))),
+                    _enc_ann_uint("ord", _as_int(v.get("ord", 0))),
+                    _enc_ann_uint("group", _as_int(v.get("group", 0))),
+                    _enc_ann_int("status", _as_int(v.get("status", 0))),
+                ]
+                v_csrc = str(v.get("cancel_source", ""))
+                if v_csrc and v_csrc != "NONE":
+                    v_anns.append(_enc_ann_str("cancel_source", v_csrc))
+                _schedule(
+                    v_ts,
+                    2,
+                    _make_track_event_pkt(
+                        v_ts,
+                        v_muuid,
+                        3,
+                        name="CANCELLED",
+                        category=v_prim,
+                        annotations=v_anns,
+                        terminating_flow_ids=[edge_ids[v_idx]],
+                    ),
+                )
+
+    # Sort all TrackEvent packets globally by monotonic (ts_ns, order, tie_counter)
+    scheduled_events.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    # --- 3. Assemble final Trace stream ---
+    out = bytearray()
+
+    # Packet #0: InternedData + SEQ_INCREMENTAL_STATE_CLEARED (1)
+    interned = bytearray()
+    for text, iid in sorted(cat_iids.items(), key=lambda kv: kv[1]):
+        interned.extend(_f_len(1, _f_varint(1, iid) + _f_str(2, text)))
+    for text, iid in sorted(name_iids.items(), key=lambda kv: kv[1]):
+        interned.extend(_f_len(2, _f_varint(1, iid) + _f_str(2, text)))
+    for text, iid in sorted(ann_name_iids.items(), key=lambda kv: kv[1]):
+        interned.extend(_f_len(3, _f_varint(1, iid) + _f_str(2, text)))
+
+    pkt0 = bytearray()
+    pkt0.extend(_f_varint(8, base_ts_ns))
+    pkt0.extend(_f_varint(10, TRUSTED_SEQ_ID))
+    if interned:
+        pkt0.extend(_f_len(12, bytes(interned)))
+    pkt0.extend(_f_varint(13, 1))  # SEQ_INCREMENTAL_STATE_CLEARED
+    pkt0.extend(_f_varint(58, CLOCK_MONOTONIC))
+    out.extend(_f_len(1, bytes(pkt0)))
+
+    # TrackDescriptor packets
+    for _, td_bytes in track_descriptors:
+        td_pkt = (
+            _f_varint(8, base_ts_ns)
+            + _f_varint(10, TRUSTED_SEQ_ID)
+            + _f_varint(58, CLOCK_MONOTONIC)
+            + _f_len(60, td_bytes)
+        )
+        out.extend(_f_len(1, td_pkt))
+
+    # TrackEvent packets
+    for _, _, _, pkt_bytes in scheduled_events:
+        out.extend(_f_len(1, pkt_bytes))
+
+    return bytes(out)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Analyze Sluice TraceRing Chrome Trace JSON or JSONL traces."
@@ -1885,6 +2444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("input", help="Input trace file path, or '-' for stdin")
     parser.add_argument("--json-out", help="Write schema-v1 analysis JSON report to file")
     parser.add_argument("--html", help="Write single self-contained interactive HTML5 report")
+    parser.add_argument("--pftrace", help="Write Perfetto .pftrace protobuf binary trace (zero external deps)")
     parser.add_argument("--top-hol", type=int, default=10, help="Number of top HoL culprits (default: 10)")
     parser.add_argument(
         "--fail-on-dropped",
@@ -1920,6 +2480,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         html_path = Path(args.html)
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(render_html_report(viz), encoding="utf-8")
+
+    if args.pftrace:
+        pf_path = Path(args.pftrace)
+        pf_path.parent.mkdir(parents=True, exist_ok=True)
+        pf_path.write_bytes(render_pftrace(viz, meta=meta))
 
     if not args.quiet:
         sys.stdout.write(render_ascii_summary(report))

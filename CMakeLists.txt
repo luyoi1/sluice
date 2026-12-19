@@ -1440,6 +1440,64 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v04_wave1_cxx_runtime COMMAND test_v04_wave1_cxx_runtime)
     set_tests_properties(test_v04_wave1_cxx_runtime PROPERTIES TIMEOUT 90)
 
+    # Wave 1 (0-ABI C++17 RAII layer) runtime tests (C++17 & C++20, -fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    foreach(_w1_std 17 20)
+        set(_w1_tgt "test_v08_wave1_raii_runtime_cxx${_w1_std}")
+        add_executable(${_w1_tgt}
+            tests/test_v08_wave1_raii_runtime.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(${_w1_tgt} PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(${_w1_tgt} PROPERTIES
+            CXX_STANDARD ${_w1_std}
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(${_w1_tgt} PRIVATE
+            ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+            $<$<BOOL:${MSVC}>:/WX>
+        )
+        target_compile_definitions(${_w1_tgt} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+        add_test(NAME ${_w1_tgt} COMMAND ${_w1_tgt})
+        set_tests_properties(${_w1_tgt} PROPERTIES TIMEOUT 90)
+    endforeach()
+
+    # Wave 1 negative compile guards (exact repo OBJECT EXCLUDE_FROM_ALL + run_neg_compile.cmake pattern)
+    set(_w1_neg_specs
+        "group_copy:tests/test_v08_wave1_raii_neg_group_copy.cc:deleted"
+        "session_move:tests/test_v08_wave1_raii_neg_session_move.cc:deleted"
+        "handoff:tests/test_v08_wave1_raii_neg_handoff.cc:deleted"
+        "sink_ret:tests/test_v08_wave1_raii_neg_sink_ret.cc:no matching"
+        "cq_handler:tests/test_v08_wave1_raii_neg_cq_handler.cc:noexcept"
+        "cq_closer_move:tests/test_v08_wave1_raii_neg_cq_closer_move.cc:deleted"
+    )
+    foreach(_spec ${_w1_neg_specs})
+        string(REPLACE ":" ";" _parts "${_spec}")
+        list(GET _parts 0 _name)
+        list(GET _parts 1 _src)
+        list(GET _parts 2 _substr)
+        set(_neg_tgt "sluice_v08_wave1_raii_neg_${_name}")
+        add_library(${_neg_tgt} OBJECT EXCLUDE_FROM_ALL "${_src}")
+        target_link_libraries(${_neg_tgt} PRIVATE Sluice::cxx)
+        set_target_properties(${_neg_tgt} PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(${_neg_tgt} PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+        target_compile_definitions(${_neg_tgt} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+        add_test(
+            NAME "test_v08_wave1_raii_neg_${_name}"
+            COMMAND "${CMAKE_COMMAND}"
+                    "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                    "-DTARGET_NAME=${_neg_tgt}"
+                    "-DCONFIG=$<CONFIG>"
+                    "-DEXPECTED_SUBSTR=${_substr}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+        )
+    endforeach()
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc
@@ -2368,6 +2426,20 @@ if(SLUICE_BUILD_EXAMPLES)
     )
     sluice_apply_coro_ubsan_workaround(example_cxx_streaming_committer_resize)
     add_test(NAME example_cxx_streaming_committer_resize COMMAND example_cxx_streaming_committer_resize)
+
+    add_executable(example_cxx17_raii_manual_pull_scope examples/cxx17_raii_manual_pull_scope.cc)
+    target_link_libraries(example_cxx17_raii_manual_pull_scope PRIVATE Sluice::cxx Threads::Threads)
+    set_target_properties(example_cxx17_raii_manual_pull_scope PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(example_cxx17_raii_manual_pull_scope PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(example_cxx17_raii_manual_pull_scope PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME example_cxx17_raii_manual_pull_scope COMMAND example_cxx17_raii_manual_pull_scope)
 
     if(SLUICE_BUILD_ASIO_TESTS)
         add_executable(example_asio_coro_pipeline examples/asio_coro_pipeline.cc)

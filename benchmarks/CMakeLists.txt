@@ -38,6 +38,10 @@ add_executable(micro_vs_core_bench
     "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
 )
 target_link_libraries(micro_vs_core_bench PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+if(SLUICE_BUILD_MODULE_MICRO)
+    target_link_libraries(micro_vs_core_bench PRIVATE Sluice::micro)
+    target_compile_definitions(micro_vs_core_bench PRIVATE SLUICE_HAS_MICRO=1)
+endif()
 set_target_properties(micro_vs_core_bench PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON

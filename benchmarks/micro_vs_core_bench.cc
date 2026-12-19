@@ -18,7 +18,7 @@
  *   #ifdef SLUICE_HAS_MICRO
  *     - micro_post
  *     - micro_post_batch
- *     - micro_sharded_byte_cache (in --suite contention)
+ *     - sharded_byte_cache (in --suite contention)
  */
 
 #include <sluice/sluice_c.h>
@@ -38,6 +38,7 @@
 #include <deque>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -455,6 +456,12 @@ static void naive_task_fn(void* raw) noexcept {
     core_task_fn(0u, nullptr, raw);
 }
 
+#if SLUICE_MICRO_BENCH_ACTIVE
+static void micro_task_fn(void* raw) noexcept {
+    core_task_fn(0u, nullptr, raw);
+}
+#endif
+
 static slc_engine_t create_engine(uint32_t threads) {
     slc_engine_options_t opts{};
     MICRO_BENCH_REQ_OK(slc_engine_options_init(&opts, sizeof(opts)));
@@ -490,21 +497,79 @@ static RunSample run_one_dispatch(const std::string& backend,
 
     slc_engine_t eng = nullptr;
     NaiveMutexPool* naive = nullptr;
+#if SLUICE_MICRO_BENCH_ACTIVE
+    sluice::micro::MicroPool micro_pool{};
+    std::unique_ptr<sluice::micro::MicroTaskNode[]> micro_nodes;
+    std::vector<sluice::micro::MicroTask> micro_tasks;
+    const bool is_micro = (backend == "micro_post" || backend == "micro_post_batch");
+    if (is_micro) {
+        sluice::micro::MicroPoolConfig mcfg{};
+        mcfg.worker_count = threads;
+        mcfg.deque_capacity = 4096u;
+        mcfg.inbox_capacity = 4096u;
+        mcfg.spin_iters = 32u;
+        mcfg.yield_iters = 4u;
+        mcfg.macos_user_initiated_qos = true;
+        auto pool_res = sluice::micro::MicroPool::create(mcfg);
+        if (!pool_res.has_value()) {
+            abort_on_err("MicroPool::create", sluice::cxx::to_raw(pool_res.error()), __LINE__);
+        }
+        micro_pool = std::move(*pool_res);
+        if (backend == "micro_post") {
+            micro_nodes.reset(new sluice::micro::MicroTaskNode[n_tasks]);
+            for (uint32_t i = 0u; i < n_tasks; ++i) {
+                micro_nodes[i].fn = &micro_task_fn;
+                micro_nodes[i].ctx = &ctxs[i];
+            }
+        } else {
+            micro_tasks.resize(n_tasks);
+            for (uint32_t i = 0u; i < n_tasks; ++i) {
+                micro_tasks[i] = sluice::micro::MicroTask{&micro_task_fn, &ctxs[i]};
+            }
+        }
+        // Warm up worker threads cleanly before interpose window
+        (void)micro_pool.drain();
+    }
+#endif
     if (backend == "core_post" || backend == "core_post_node") {
         eng = create_engine(threads);
     } else if (backend == "naive_mutex_pool") {
         naive = new NaiveMutexPool(threads);
     }
-#if SLUICE_MICRO_BENCH_ACTIVE
-    // v0.11.0 integration point: construct sluice::micro::MicroPool here when backend is
-    // "micro_post" or "micro_post_batch".
-#endif
 
     const int interpose = sluice_test_alloc_interpose_active();
     const uint64_t m0 = interpose ? sluice_test_malloc_calls() : 0u;
     const uint64_t f0 = interpose ? sluice_test_free_calls() : 0u;
 
     const uint64_t t_start = now_ns();
+#if SLUICE_MICRO_BENCH_ACTIVE
+    if (backend == "micro_post_batch") {
+        uint32_t sent = 0u;
+        while (sent < n_tasks) {
+            const uint64_t ts = now_ns();
+            for (uint32_t i = sent; i < n_tasks; ++i) {
+                ctxs[i].enqueue_ns = ts;
+            }
+            const sluice::cxx::Span<const sluice::micro::MicroTask> span(
+                micro_tasks.data() + sent, n_tasks - sent);
+            auto res = micro_pool.try_post_batch(span);
+            if (!res.has_value()) {
+                if (res.error() == sluice::cxx::Error::overloaded) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                abort_on_err("MicroPool::try_post_batch", sluice::cxx::to_raw(res.error()), __LINE__);
+            }
+            const std::size_t accepted = *res;
+            const uint64_t dt = now_ns() - ts;
+            const uint64_t per_task = (accepted > 0u) ? (dt / static_cast<uint64_t>(accepted)) : 0u;
+            for (std::size_t k = 0u; k < accepted; ++k) {
+                submit_ns[sent + static_cast<uint32_t>(k)] = per_task;
+            }
+            sent += static_cast<uint32_t>(accepted);
+        }
+    } else
+#endif
     for (uint32_t i = 0u; i < n_tasks; ++i) {
         const uint64_t ts = now_ns();
         ctxs[i].enqueue_ns = ts;
@@ -517,6 +582,14 @@ static RunSample run_one_dispatch(const std::string& backend,
         } else if (backend == "naive_mutex_pool") {
             naive->post(&naive_task_fn, &ctxs[i]);
         }
+#if SLUICE_MICRO_BENCH_ACTIVE
+        else if (backend == "micro_post") {
+            const auto st = micro_pool.post_node(micro_nodes[i]);
+            if (!st.has_value()) {
+                abort_on_err("MicroPool::post_node", sluice::cxx::to_raw(st.error()), __LINE__);
+            }
+        }
+#endif
         submit_ns[i] = now_ns() - ts;
     }
 
@@ -530,6 +603,21 @@ static RunSample run_one_dispatch(const std::string& backend,
     const uint64_t m2 = interpose ? sluice_test_malloc_calls() : 0u;
     const uint64_t f2 = interpose ? sluice_test_free_calls() : 0u;
 
+#if SLUICE_MICRO_BENCH_ACTIVE
+    if (is_micro) {
+        if (interpose && ((m1 - m0) != 0u || (m2 - m1) != 0u || (f2 - f0) != 0u)) {
+            std::fprintf(stderr,
+                         "FATAL: zero-alloc violation in %s: dMalloc_enq=%" PRIu64
+                         " dMalloc_drain=%" PRIu64 " dFree_drain=%" PRIu64 "\n",
+                         backend.c_str(), m1 - m0, m2 - m1, f2 - f0);
+            std::abort();
+        }
+        const auto st = micro_pool.close();
+        if (!st.has_value()) {
+            abort_on_err("MicroPool::close", sluice::cxx::to_raw(st.error()), __LINE__);
+        }
+    }
+#endif
     if (eng != nullptr) {
         MICRO_BENCH_REQ_OK(slc_engine_destroy(eng, 5000u));
     }
@@ -698,6 +786,126 @@ static GridRow run_contention_point(uint32_t threads, uint32_t ops_per_thread, c
     row.zero_alloc_verified = (sluice_test_alloc_interpose_active() != 0) && (max_m == 0u && max_f == 0u);
     return row;
 }
+
+#if SLUICE_MICRO_BENCH_ACTIVE
+static GridRow run_sharded_contention_point(uint32_t threads, uint32_t ops_per_thread, const BenchCli& cli) {
+    auto exec_once = [&]() -> RunSample {
+        RunSample sample{};
+        slc_engine_t eng = create_engine(threads);
+        slc_gate_t gate = nullptr;
+        MICRO_BENCH_REQ_OK(slc_gate_create(eng, 32LL * 1024LL * 1024LL, 8LL * 1024LL * 1024LL, false, &gate));
+
+        sluice::micro::ShardedByteCacheConfig scfg{};
+        scfg.shard_count = 0u;
+        scfg.chunk_bytes = 64 * 1024;
+        scfg.high_watermark_bytes = 128 * 1024;
+        scfg.max_fast_alloc_bytes = 32 * 1024;
+        auto cache_res = sluice::micro::ShardedByteCache::create(sluice::cxx::GateRef::from_native(gate), scfg);
+        if (!cache_res.has_value()) {
+            abort_on_err("ShardedByteCache::create", sluice::cxx::to_raw(cache_res.error()), __LINE__);
+        }
+        auto cache = std::move(*cache_res);
+
+        const uint32_t total_ops = threads * ops_per_thread;
+        std::vector<uint64_t> lat_ns(total_ops, 0u);
+        std::atomic<uint32_t> ready{0u};
+        std::atomic<bool> go{false};
+
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (uint32_t t = 0u; t < threads; ++t) {
+            workers.emplace_back([&, t]() {
+                // Warm thread shard before timing window
+                {
+                    auto warm = cache.try_acquire(sluice::cxx::LaneClass::fast, 256);
+                    if (warm.has_value()) {
+                        (void)warm->reset();
+                    }
+                }
+                ready.fetch_add(1u, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                const uint32_t base = t * ops_per_thread;
+                for (uint32_t i = 0u; i < ops_per_thread; ++i) {
+                    const uint64_t ts = now_ns();
+                    auto lease = cache.try_acquire(sluice::cxx::LaneClass::fast, 256);
+                    if (lease.has_value()) {
+                        (void)lease->reset();
+                    }
+                    lat_ns[base + i] = now_ns() - ts;
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < threads) {
+            std::this_thread::yield();
+        }
+        const int interpose = sluice_test_alloc_interpose_active();
+        const uint64_t m0 = interpose ? sluice_test_malloc_calls() : 0u;
+        const uint64_t f0 = interpose ? sluice_test_free_calls() : 0u;
+        const uint64_t t0 = now_ns();
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) {
+            w.join();
+        }
+        const uint64_t t1 = now_ns();
+        const uint64_t m1 = interpose ? sluice_test_malloc_calls() : 0u;
+        const uint64_t f1 = interpose ? sluice_test_free_calls() : 0u;
+
+        const auto cst = cache.close();
+        if (!cst.has_value()) {
+            abort_on_err("ShardedByteCache::close", sluice::cxx::to_raw(cst.error()), __LINE__);
+        }
+        MICRO_BENCH_REQ_OK(slc_gate_destroy(gate));
+        MICRO_BENCH_REQ_OK(slc_engine_destroy(eng, 5000u));
+
+        const double wall_s = static_cast<double>(t1 - t0) / 1e9;
+        sample.throughput_mops = (wall_s > 0.0) ? (static_cast<double>(total_ops) / wall_s / 1e6) : 0.0;
+        sample.submit_p50_ns = quantile_u64(lat_ns, 0.50);
+        sample.submit_p99_ns = quantile_u64(lat_ns, 0.99);
+        sample.submit_p99_9_ns = quantile_u64(lat_ns, 0.999);
+        sample.e2e_p50_ns = sample.submit_p50_ns;
+        sample.e2e_p99_ns = sample.submit_p99_ns;
+        sample.e2e_p99_9_ns = sample.submit_p99_9_ns;
+        sample.delta_malloc_enqueue = m1 - m0;
+        sample.delta_free_drain = f1 - f0;
+        return sample;
+    };
+
+    for (uint32_t w = 0u; w < cli.warmup; ++w) {
+        (void)exec_once();
+    }
+    std::vector<double> tputs, p50, p99, p999;
+    uint64_t max_m = 0u, max_f = 0u;
+    for (uint32_t r = 0u; r < cli.runs; ++r) {
+        const RunSample s = exec_once();
+        tputs.push_back(s.throughput_mops);
+        p50.push_back(s.submit_p50_ns);
+        p99.push_back(s.submit_p99_ns);
+        p999.push_back(s.submit_p99_9_ns);
+        max_m = std::max(max_m, s.delta_malloc_enqueue);
+        max_f = std::max(max_f, s.delta_free_drain);
+    }
+
+    GridRow row{};
+    row.suite = "contention";
+    row.backend = "sharded_byte_cache";
+    row.threads = threads;
+    row.work_ns = 0u;
+    row.batch_size = ops_per_thread;
+    row.throughput_mops = summarize_samples(tputs);
+    row.submit_p50_ns = summarize_samples(p50).median;
+    row.submit_p99_ns = summarize_samples(p99).median;
+    row.submit_p99_9_ns = summarize_samples(p999).median;
+    row.e2e_p50_ns = row.submit_p50_ns;
+    row.e2e_p99_ns = row.submit_p99_ns;
+    row.e2e_p99_9_ns = row.submit_p99_9_ns;
+    row.delta_malloc_enqueue = max_m;
+    row.delta_free_drain = max_f;
+    row.zero_alloc_verified = (sluice_test_alloc_interpose_active() != 0) && (max_m == 0u && max_f == 0u);
+    return row;
+}
+#endif
 
 static void annotate_ratios(std::vector<GridRow>& rows) {
     for (auto& r : rows) {
@@ -928,7 +1136,8 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> backends = {"core_post", "core_post_node", "naive_mutex_pool"};
 #if SLUICE_MICRO_BENCH_ACTIVE
-    // v0.11.0: backends.push_back("micro_post"); backends.push_back("micro_post_batch");
+    backends.push_back("micro_post");
+    backends.push_back("micro_post_batch");
 #endif
 
     std::vector<GridRow> rows;
@@ -981,6 +1190,9 @@ int main(int argc, char** argv) {
         const uint32_t ops_per_thread = cli.smoke ? 200u : 2000u;
         for (uint32_t t : thread_counts) {
             rows.push_back(run_contention_point(t, ops_per_thread, cli));
+#if SLUICE_MICRO_BENCH_ACTIVE
+            rows.push_back(run_sharded_contention_point(t, ops_per_thread, cli));
+#endif
         }
     }
 

@@ -13,8 +13,12 @@
 typedef char pin_trace_ev_sz[(sizeof(slc_trace_event_t) == 64u) ? 1 : -1];
 typedef char pin_op_attrs_sz[(sizeof(slc_op_attrs_t) == 48u) ? 1 : -1];
 typedef char pin_eng_opts_sz[
-    ((sizeof(void*) == 8u && sizeof(slc_engine_options_t) == 72u) ||
-     (sizeof(void*) == 4u && sizeof(slc_engine_options_t) == 48u)) ? 1 : -1];
+    ((sizeof(void*) == 8u &&
+      (offsetof(slc_engine_options_t, trace_init_mask) + sizeof(uint32_t)) == 72u &&
+      sizeof(slc_engine_options_t) >= 72u) ||
+     (sizeof(void*) == 4u &&
+      (offsetof(slc_engine_options_t, trace_init_mask) + sizeof(uint32_t)) == 48u &&
+      sizeof(slc_engine_options_t) >= 48u)) ? 1 : -1];
 
 #define C99_CHECK(cond)                                                     \
     do {                                                                    \
@@ -69,9 +73,9 @@ int main(void) {
     task_flag_t tf;
     tf.ran = 0;
 
-    C99_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_6);
+    C99_CHECK(slc_abi_version() >= SLC_ABI_VERSION_1_6);
     C99_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
-    C99_CHECK(eopts.abi_version == SLC_ABI_VERSION_1_6);
+    C99_CHECK(eopts.abi_version >= SLC_ABI_VERSION_1_6);
     C99_CHECK(eopts.trace_ring_capacity == 0u);
     C99_CHECK(eopts.trace_init_mask == SLC_TRACE_MASK_NONE);
 

@@ -58,7 +58,7 @@ int main(void) {
     int ran = 0;
 
     V15_CHECK(slc_abi_version() >= TEST_ABI_VERSION_1_5);
-    V15_CHECK(slc_abi_version() == TEST_ABI_VERSION_1_6);
+    V15_CHECK(slc_abi_version() >= TEST_ABI_VERSION_1_6);
     V15_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
 
     /* Frozen v1.5 struct sizes MUST initialize to their respective legacy abi_version */

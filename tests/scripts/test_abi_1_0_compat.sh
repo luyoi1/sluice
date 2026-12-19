@@ -94,8 +94,8 @@ def parse_whitelist(wl_path: str) -> dict:
             wl[sym] = m.group(1)
     if not wl:
         raise ValueError("Empty whitelist")
-    if len(wl) != 83:
-        raise ValueError(f"Expected 83 frozen symbols, got {len(wl)}")
+    if len(wl) != 93:
+        raise ValueError(f"Expected 93 frozen symbols, got {len(wl)}")
     return wl
 
 
@@ -166,7 +166,12 @@ def _require(cond: bool, msg: str) -> None:
 
 def run_self_test(wl_path: str) -> None:
     wl = parse_whitelist(wl_path)
-    _require(len(wl) == 83, f"Expected 83 frozen symbols, got {len(wl)}")
+    _require(len(wl) == 93, f"Expected 93 frozen symbols, got {len(wl)}")
+    _require(wl["slc_timer_create"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_create']}")
+    _require(wl["slc_timer_arm_op"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_arm_op']}")
+    _require(wl["slc_cq_get_stats"] == "SLUICE_1.7", f"unexpected: {wl['slc_cq_get_stats']}")
+    _require(wl["slc_engine_get_latency"] == "SLUICE_1.7", f"unexpected: {wl['slc_engine_get_latency']}")
+    _require(wl["slc_monotonic_now_ns"] == "SLUICE_1.7", f"unexpected: {wl['slc_monotonic_now_ns']}")
     _require(wl["slc_engine_drain_trace"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_drain_trace']}")
     _require(wl["slc_engine_set_trace_mask"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_set_trace_mask']}")
     _require(wl["slc_engine_get_trace_mask"] == "SLUICE_1.6", f"unexpected: {wl['slc_engine_get_trace_mask']}")
@@ -229,7 +234,7 @@ if [[ "$SELF_TEST_ELF" == "ON" ]]; then
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
   emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
   python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
-  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (83-symbol whitelist, 3-symbol pos + 2 neg controls)"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (93-symbol whitelist, 3-symbol pos + 2 neg controls)"
   exit 0
 fi
 
@@ -287,6 +292,11 @@ fi
 V16_COUNT="$(grep -Ec '@@SLUICE_1\.6($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
 if [[ "$V16_COUNT" -ne 3 ]]; then
   echo "[FAIL] Target library expected 3 @@SLUICE_1.6 symbols, found $V16_COUNT: $TARGET_REAL" >&2
+  exit 1
+fi
+V17_COUNT="$(grep -Ec '@@SLUICE_1\.7($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+if [[ "$V17_COUNT" -ne 10 ]]; then
+  echo "[FAIL] Target library expected 10 @@SLUICE_1.7 symbols, found $V17_COUNT: $TARGET_REAL" >&2
   exit 1
 fi
 
@@ -724,6 +734,10 @@ if grep -q 'SLUICE_1\.6' <<<"$VER_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_0" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version requirement found in consumer_1_0" >&2
+  exit 1
+fi
 
 # Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.3 shared library symlink
 if command -v timeout >/dev/null 2>&1; then
@@ -958,6 +972,10 @@ if grep -q 'SLUICE_1\.6' <<<"$VER_1_1_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_1" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version requirement found in consumer_1_1" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1" > "$WORK_DIR/consumer_1_1.log" 2>&1
 cat "$WORK_DIR/consumer_1_1.log"
 OBSERVED_ABI_HEX="$(grep -oE '0x[0-9a-fA-F]+' "$WORK_DIR/consumer_1_1.log" | head -n1 || true)"
@@ -996,6 +1014,10 @@ if grep -q 'SLUICE_1\.5' <<<"$ORIG_VER_OUT"; then
 fi
 if grep -q 'SLUICE_1\.6' <<<"$ORIG_VER_OUT"; then
   echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.6" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.7' <<<"$ORIG_VER_OUT"; then
+  echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.7" >&2
   exit 1
 fi
 set +e
@@ -1074,6 +1096,10 @@ verify_elf_1_0_version_only() {
   fi
   if grep -q 'SLUICE_1\.6' <<<"$ver_out"; then
     echo "[FAIL] $bin unexpectedly requires SLUICE_1.6!" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.7' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.7!" >&2
     return 1
   fi
   return 0
@@ -1967,6 +1993,10 @@ if grep -q 'SLUICE_1\.6' <<<"$VER_1_2_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_2" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_1_2_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version requirement found in consumer_1_2" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_2"
 echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.6 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3/1.4/1.5/1.6, LD_BIND_NOW=1)"
 
@@ -2176,6 +2206,10 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_3_OUT"; then
 fi
 if grep -q 'SLUICE_1\.6' <<<"$VER_1_3_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_3" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_1_3_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version requirement found in consumer_1_3" >&2
   exit 1
 fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_3"
@@ -2525,6 +2559,10 @@ if grep -q 'SLUICE_1\.6' <<<"$VER_1_4_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_4" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_1_4_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version requirement found in consumer_1_4" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4"
 
 # Also link frozen v1.4 consumer directly against TARGET_REAL to verify ZERO SLUICE_1.5 version creep
@@ -2553,6 +2591,10 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_4_DIRECT_OUT"; then
 fi
 if grep -q 'SLUICE_1\.6' <<<"$VER_1_4_DIRECT_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.6 version creep found in consumer_1_4_direct (linked against TARGET_REAL)" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.7' <<<"$VER_1_4_DIRECT_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.7 version creep found in consumer_1_4_direct (linked against TARGET_REAL)" >&2
   exit 1
 fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4_direct"
@@ -2584,7 +2626,7 @@ if [[ "$V14_71_COUNT" -ne 71 ]]; then
 fi
 echo "Frozen v0.4.0 header SLUICE_1.4 -> SLUICE_1.6 compatibility probe passed (${SLC_1_4_COUNT}/7 SLUICE_1.4 UND exports + ${V14_71_COUNT}/71 TARGET_REAL name@@version diff-verified, direct TARGET_REAL link ZERO SLUICE_1.5/1.6 creep, deterministic 4-mod-8 & 36B/40B probes, LD_BIND_NOW=1)"
 
-# Part 7: Frozen v0.7.0 (SLUICE_1.5) 80-symbol header -> SLUICE_1.6 (83-symbol) compatibility probe
+# Part 7: Frozen v0.7.0 (SLUICE_1.5) 80-symbol header -> SLUICE_1.7 (93-symbol) compatibility probe
 if [[ -f "$REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" ]]; then
   "$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -I"$REPO_ROOT/tests/abi/v1_5" \
@@ -2592,20 +2634,52 @@ if [[ -f "$REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" ]]; then
     -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
     -o "$WORK_DIR/consumer_1_5_direct"
   P7_DYNSYMS="$(readelf -W --dyn-syms "$WORK_DIR/consumer_1_5_direct")"
-  if grep -Eq '@@?SLUICE_1\.6($|[[:space:]])' <<<"$P7_DYNSYMS"; then
-    echo "[FAIL] Part 7 consumer_1_5_direct unexpectedly referenced SLUICE_1.6 symbols!" >&2
+  if grep -Eq '@@?SLUICE_1\.[67]($|[[:space:]])' <<<"$P7_DYNSYMS"; then
+    echo "[FAIL] Part 7 consumer_1_5_direct unexpectedly referenced SLUICE_1.6/1.7 symbols!" >&2
     exit 1
   fi
   timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_5_direct"
 
-  TOTAL_EXPORTS="$(grep -Ec '@@SLUICE_1\.[0-6]($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
-  if [[ "$TOTAL_EXPORTS" -ne 83 ]]; then
-    echo "[FAIL] Part 7 TARGET_REAL expected 83 total versioned exports, found $TOTAL_EXPORTS" >&2
+  TOTAL_EXPORTS="$(grep -Ec '@@SLUICE_1\.[0-7]($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+  if [[ "$TOTAL_EXPORTS" -ne 93 ]]; then
+    echo "[FAIL] Part 7 TARGET_REAL expected 93 total versioned exports, found $TOTAL_EXPORTS" >&2
     exit 1
   fi
-  echo "Frozen v0.7.0 header SLUICE_1.5 -> SLUICE_1.6 compatibility probe passed (${TOTAL_EXPORTS}/83 versioned exports, ZERO SLUICE_1.6 creep, LD_BIND_NOW=1)"
+  echo "Frozen v0.7.0 header SLUICE_1.5 -> SLUICE_1.7 compatibility probe passed (${TOTAL_EXPORTS}/93 versioned exports, ZERO SLUICE_1.6/1.7 creep, LD_BIND_NOW=1)"
 else
   echo "[FAIL] Part 7 frozen v1.5 header missing: $REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" >&2
+  exit 1
+fi
+
+# Part 8: Frozen v0.8.2 (SLUICE_1.6) 83-symbol header -> SLUICE_1.7 (93-symbol) compatibility probe
+V16_HDR="$REPO_ROOT/tests/abi/v1_6/sluice/sluice_c.h"
+V16_EXPECTED_SHA256="9fc33bb90a4478ab3efaf49f9ed5953219575076685ff9f2cbdeef9b01f4c1a1"
+if [[ -f "$V16_HDR" ]]; then
+  V16_ACTUAL_SHA256="$(sha256sum "$V16_HDR" | awk '{print $1}')"
+  if [[ "$V16_ACTUAL_SHA256" != "$V16_EXPECTED_SHA256" ]]; then
+    echo "[FAIL] Part 8 frozen v1.6 header SHA-256 mismatch: got $V16_ACTUAL_SHA256, expected $V16_EXPECTED_SHA256" >&2
+    exit 1
+  fi
+  "$CC_BIN" -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -I"$REPO_ROOT/tests/abi/v1_6" \
+    "$REPO_ROOT/tests/test_v09_abi_v16_compat.c" \
+    -L"$RUN_LIB_DIR" -Wl,--no-as-needed "$TARGET_REAL" -pthread \
+    -o "$WORK_DIR/consumer_1_6_direct"
+  P8_DYNSYMS="$(readelf -W --dyn-syms "$WORK_DIR/consumer_1_6_direct")"
+  if grep -Eq '@@?SLUICE_1\.7($|[[:space:]])' <<<"$P8_DYNSYMS"; then
+    echo "[FAIL] Part 8 consumer_1_6_direct unexpectedly referenced SLUICE_1.7 symbols!" >&2
+    exit 1
+  fi
+  timeout 30 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_6_direct"
+
+  TOTAL_EXPORTS_P8="$(grep -Ec '@@SLUICE_1\.[0-7]($|[[:space:]])' <<<"$LIB_DYNSYMS" || true)"
+  if [[ "$TOTAL_EXPORTS_P8" -ne 93 ]]; then
+    echo "[FAIL] Part 8 TARGET_REAL expected 93 total versioned exports, found $TOTAL_EXPORTS_P8" >&2
+    exit 1
+  fi
+  echo "Frozen v0.8.2 header SLUICE_1.6 -> SLUICE_1.7 compatibility probe passed (${TOTAL_EXPORTS_P8}/93 versioned exports, ZERO SLUICE_1.7 creep, LD_BIND_NOW=1)"
+else
+  echo "[FAIL] Part 8 frozen v1.6 header missing: $V16_HDR" >&2
   exit 1
 fi
 

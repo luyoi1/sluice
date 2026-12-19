@@ -19,8 +19,13 @@
 using namespace sluice::cxx;
 using namespace sluice::cxx::coro;
 
+#if defined(SLC_ABI_VERSION_1_7)
+static_assert(SLUICE_CXX_HAS_V17_TIMER == 1,
+              "SLUICE_1.7 header must advertise SLUICE_CXX_HAS_V17_TIMER == 1");
+#else
 static_assert(SLUICE_CXX_HAS_V17_TIMER == 0,
               "v0.8.2 must not expose SLUICE_1.7 native timer symbols yet");
+#endif
 
 #define CHECK(cond)                                                               \
     do {                                                                          \

@@ -191,7 +191,7 @@ SLC_C99_STATIC_ASSERT(lane_stats_size, sizeof(slc_lane_stats_t) == 80u);
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_6);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_7);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
     SLC_CHECK(SLC_COMMITTER_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);

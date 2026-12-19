@@ -31,7 +31,7 @@ void check_engine_and_op_attrs_padding_zero() {
         slc_engine_options_t expected;
         std::memset(&expected, 0x00, sizeof(expected));
         expected.struct_size = static_cast<uint32_t>(sizeof(expected));
-        expected.abi_version = SLC_ABI_VERSION_1_6;
+        expected.abi_version = SLC_ABI_VERSION_1_7;
         expected.fast_slow_weight_ratio = 3u;
         expected.aging_threshold_seq = 64u;
 

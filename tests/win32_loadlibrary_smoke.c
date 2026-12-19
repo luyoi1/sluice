@@ -7,9 +7,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SLUICE_EXPECTED_ABI_VERSION 0x00010600u
+#define SLUICE_EXPECTED_ABI_VERSION 0x00010700u
 
-static const char* const kExpectedExports[83] = {
+static const char* const kExpectedExports[93] = {
     "slc_abi_version",
     "slc_committer_create",
     "slc_committer_create_ex",
@@ -26,12 +26,14 @@ static const char* const kExpectedExports[83] = {
     "slc_cq_create",
     "slc_cq_destroy",
     "slc_cq_drain",
+    "slc_cq_get_stats",
     "slc_cq_node_init",
     "slc_cq_options_init",
     "slc_cq_post",
     "slc_engine_create",
     "slc_engine_destroy",
     "slc_engine_drain_trace",
+    "slc_engine_get_latency",
     "slc_engine_get_stats",
     "slc_engine_get_trace_mask",
     "slc_engine_in_worker_thread",
@@ -86,6 +88,7 @@ static const char* const kExpectedExports[83] = {
     "slc_lane_run_sync_prio",
     "slc_lane_set_limit",
     "slc_lane_try_acquire_permit",
+    "slc_monotonic_now_ns",
     "slc_op_attrs_init",
     "slc_op_cancel",
     "slc_slot_borrow",
@@ -93,6 +96,13 @@ static const char* const kExpectedExports[83] = {
     "slc_slot_workspace_ops_init",
     "slc_task_node_init",
     "slc_thread_context_flags",
+    "slc_timer_arm_after_ms",
+    "slc_timer_arm_at_ns",
+    "slc_timer_arm_op",
+    "slc_timer_cancel",
+    "slc_timer_create",
+    "slc_timer_destroy",
+    "slc_timer_options_init",
 };
 
 int wmain(int argc, wchar_t** argv) {
@@ -142,7 +152,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: %zu/83 symbols resolved, abi=0x%08x\n",
+    printf("Windows LoadLibraryW smoke passed: %zu/93 symbols resolved, abi=0x%08x\n",
            total, (unsigned)ver);
     return 0;
 }

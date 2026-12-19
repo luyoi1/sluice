@@ -35,7 +35,11 @@ enum class IoOpKind : uint8_t {
     send_to       = 9u, // Write-side: UDP sendto_nonblock
 };
 
-inline constexpr uint16_t kIoResultFlagTruncated = 1u << 0; // MSG_TRUNC on recv_from
+inline constexpr uint16_t kIoResultFlagTruncated   = 1u << 0; // MSG_TRUNC on recv_from
+inline constexpr uint16_t kIoResultFlagBufSelected = 1u << 1; // IORING_CQE_F_BUFFER selected bid
+
+inline constexpr uint16_t kIoOpFlagUsePbufRing = 1u << 1; // Opt-in IOSQE_BUFFER_SELECT on read
+inline constexpr uint16_t kIoOpFlagSendZc      = 1u << 2; // Opt-in IORING_OP_SEND_ZC on write
 
 enum class IoOpState : uint8_t {
     idle      = 0u, // Constructed or reset; not linked anywhere; safe to arm or destroy
@@ -69,6 +73,8 @@ struct IoOpNode {
     std::size_t                   buf_len = 0u;
     void*                         addr_ptr = nullptr;    // SocketAddr* (recv_from/send_to) or UnixAddress* (accept_uds)
     uint16_t                      result_flags = 0u;   // kIoResultFlagTruncated etc.
+    uint16_t                      pbuf_bgid = 0u;      // Provided buffer group ID when kIoOpFlagUsePbufRing is set
+    uint16_t                      result_buf_id = 0u;  // Selected buffer ID when kIoResultFlagBufSelected is set
     std::size_t                   result_bytes = 0u;
     int32_t                       accepted_fd = -1;
     cxx::Error                    result_err = cxx::Error::internal;
@@ -99,6 +105,7 @@ struct IoOpNode {
         next_cancel = nullptr;
         next_local = nullptr;
         result_flags = 0u;
+        result_buf_id = 0u;
         result_bytes = 0u;
         accepted_fd = -1;
         result_err = cxx::Error::internal;

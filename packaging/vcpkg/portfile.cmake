@@ -13,6 +13,7 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         net       SLUICE_BUILD_MODULE_NET
         telemetry SLUICE_BUILD_MODULE_TELEMETRY
         coro-ext  SLUICE_BUILD_MODULE_CORO_EXT
+        control   SLUICE_BUILD_MODULE_CONTROL
 )
 
 vcpkg_cmake_configure(
@@ -24,6 +25,7 @@ vcpkg_cmake_configure(
         -DSLUICE_BUILD_BENCHMARKS=OFF
         -DSLUICE_BUILD_ASIO_TESTS=OFF
         -DSLUICE_BUILD_ASIO_MOCK_TESTS=OFF
+        -DSLUICE_BUILD_PYTHON=OFF
         -DSLUICE_INSTALL=ON
 )
 

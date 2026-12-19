@@ -35,6 +35,9 @@
     },
     "coro-ext": {
       "description": "Build opt-in Sluice::coro_ext extended C++20 coroutine utilities"
+    },
+    "control": {
+      "description": "Build opt-in Sluice::control closed-loop adaptive admission & overload control module"
     }
   }
 }

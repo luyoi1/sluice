@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-KNOWN_MODULES="telemetry micro net coro_ext"
+KNOWN_MODULES="telemetry micro net coro_ext control"
 
 mod_upper() {
   printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_'
@@ -770,7 +770,7 @@ run_mode() {
 
   echo "=== [Packaging Test: $mode (SLUICE_BUILD_SHARED=$shared_flag, ENABLE_ASIO=$ENABLE_ASIO, MODULES=${MODULES_CSV:-OFF})] ==="
 
-  local mod_cmake_args=("-DSLUICE_INSTALL=ON")
+  local mod_cmake_args=("-DSLUICE_INSTALL=ON" "-DSLUICE_BUILD_PYTHON=OFF")
   local mod
   for mod in $KNOWN_MODULES; do
     local upper
@@ -895,6 +895,13 @@ run_mode() {
       fi
     fi
   done
+
+  # Verify Python bindings never leak into the install prefix when SLUICE_BUILD_PYTHON=OFF.
+  if find "$prefix_dir" \( -name '*.py' -o -name '*.pyc' -o -name '_sluice_ext*.so' -o -name '_sluice_ext*.pyd' -o -name '*sluice_py*' -o -path '*site-packages*' \) | grep -q .; then
+    echo "FAIL: install prefix leaked Python binding artifacts while SLUICE_BUILD_PYTHON=OFF!" >&2
+    find "$prefix_dir" \( -name '*.py' -o -name '*.pyc' -o -name '_sluice_ext*.so' -o -name '_sluice_ext*.pyd' -o -name '*sluice_py*' -o -path '*site-packages*' \) >&2
+    return 1
+  fi
 
   verify_consumers_against_prefix "${mode}_orig" "$shared_flag" "$prefix_dir" "$prefix_dir/$custom_inc"
 

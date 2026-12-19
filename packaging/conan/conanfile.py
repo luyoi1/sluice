@@ -27,6 +27,7 @@ class SluiceConan(ConanFile):
         "with_net": [True, False],
         "with_telemetry": [True, False],
         "with_coro_ext": [True, False],
+        "with_control": [True, False],
     }
     default_options = {
         "shared": False,
@@ -36,6 +37,7 @@ class SluiceConan(ConanFile):
         "with_net": False,
         "with_telemetry": False,
         "with_coro_ext": False,
+        "with_control": False,
     }
 
     exports_sources = (
@@ -79,6 +81,8 @@ class SluiceConan(ConanFile):
         tc.variables["SLUICE_BUILD_MODULE_NET"] = bool(self.options.with_net)
         tc.variables["SLUICE_BUILD_MODULE_TELEMETRY"] = bool(self.options.with_telemetry)
         tc.variables["SLUICE_BUILD_MODULE_CORO_EXT"] = bool(self.options.with_coro_ext)
+        tc.variables["SLUICE_BUILD_MODULE_CONTROL"] = bool(self.options.with_control)
+        tc.variables["SLUICE_BUILD_PYTHON"] = False
         tc.generate()
 
     def build(self):
@@ -147,3 +151,9 @@ class SluiceConan(ConanFile):
             c.set_property("cmake_target_name", "Sluice::coro_ext")
             c.set_property("pkg_config_name", "sluice-coro-ext")
             c.requires = ["cxx_coro"]
+
+        if self.options.with_control:
+            c = self.cpp_info.components["control"]
+            c.set_property("cmake_target_name", "Sluice::control")
+            c.set_property("pkg_config_name", "sluice-control")
+            c.requires = ["cxx"]

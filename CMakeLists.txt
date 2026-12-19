@@ -271,6 +271,16 @@ if(SLUICE_INSTALL)
     sluice_configure_core_pkgconfig()
 endif()
 
+option(SLUICE_BUILD_PYTHON "Build optional CPython C-API binding" OFF)
+if(SLUICE_BUILD_PYTHON)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/CMakeLists.txt")
+        add_subdirectory(bindings/python)
+    else()
+        message(WARNING
+            "SLUICE_BUILD_PYTHON=ON requested, but bindings/python/CMakeLists.txt does not exist; skipping.")
+    endif()
+endif()
+
 if(SLUICE_BUILD_TESTS)
     include("${PROJECT_SOURCE_DIR}/tests/CMakeLists.txt")
 endif()

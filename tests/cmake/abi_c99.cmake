@@ -101,6 +101,16 @@ set_target_properties(test_v09_abi_v16_compat PROPERTIES
 target_compile_options(test_v09_abi_v16_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
 add_test(NAME test_v09_abi_v16_compat COMMAND test_v09_abi_v16_compat)
 
+add_executable(test_abi_layout_golden "${PROJECT_SOURCE_DIR}/tests/test_abi_layout_golden.c")
+target_link_libraries(test_abi_layout_golden PRIVATE Sluice::c)
+set_target_properties(test_abi_layout_golden PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_compile_options(test_abi_layout_golden PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+add_test(NAME test_abi_layout_golden COMMAND test_abi_layout_golden)
+
 if(SLUICE_BUILD_SHARED AND UNIX AND NOT APPLE)
     add_test(
         NAME audit_symbols

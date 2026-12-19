@@ -1,0 +1,13 @@
+# libabigail abidiff suppression file for libsluice.so.0 (SLUICE_1.0..1.7).
+# Suppresses only opaque forward-declared handle internals, hidden C++ runtime
+# implementation details, and non-ABI compiler debuginfo churn while still
+# failing on any public struct size/offset/enum/function-signature change.
+
+[suppress_type]
+  # Opaque public handles are defined only in private src/core headers.
+  name_regexp = ^slc_(engine|gate|lane|group|committer|op|cq|timer)_s$
+  type_kind = struct
+
+[suppress_function]
+  # Ignore internal (non-SLUICE_*) C++ implementation symbols if present in DWARF.
+  symbol_name_not_regexp = ^slc_

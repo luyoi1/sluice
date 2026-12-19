@@ -25,3 +25,23 @@ compile_commands.json
 *.swp
 *~
 Testing/
+
+# Python bindings build, cache & packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.egg-info/
+*.egg
+.eggs/
+dist/
+wheels/
+wheelhouse/
+_skbuild/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

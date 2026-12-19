@@ -1,0 +1,7 @@
+language: c++
+main_repo: 'https://github.com/luyoi1/sluice'
+sanitizers:
+  - address
+  - undefined
+fuzzing_engines:
+  - libfuzzer

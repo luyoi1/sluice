@@ -516,13 +516,24 @@ static StatusTask test_when_any_first_settled_vs_first_success(
     co_return Status::ok();
 }
 
+#if defined(_MSC_VER)
+#  define M2_NOINLINE __declspec(noinline)
+#else
+#  define M2_NOINLINE __attribute__((noinline))
+#endif
+
+// Prevent C++20 coroutine HALO (CoroElide) under -O3 -DNDEBUG -fno-exceptions from eliding
+// TaskPromise::operator new and bypassing tiny_pool exhaustion.
+M2_NOINLINE static Task<int> make_tiny_int_noinline(
+    std::allocator_arg_t, CoroFramePool<256u, 1u>&, int v) {
+    co_return v;
+}
+
 static StatusTask test_when_any_oom_inputs(
     std::allocator_arg_t, TestPool& pool, EngineScheduler sched) {
     // Tiny 1-slot pool that fails the 2nd allocation
     CoroFramePool<256u, 1u> tiny_pool;
-    auto make_tiny_int = [](std::allocator_arg_t, CoroFramePool<256u, 1u>&, int v) -> Task<int> {
-        co_return v;
-    };
+    auto make_tiny_int = &make_tiny_int_noinline;
     auto held = make_tiny_int(std::allocator_arg, tiny_pool, 10);
     CHECK(held.valid() && !held.alloc_failed());
     auto oom_task = make_tiny_int(std::allocator_arg, tiny_pool, 20);

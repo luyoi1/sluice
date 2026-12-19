@@ -1084,6 +1084,7 @@ static void test_manual_pull_committer_end_to_end() {
         ::asio::co_spawn(
             ioc,
             [&]() -> ::asio::awaitable<void> {
+#if SLUICE_ASIO_CAN_USE_TYPEID != 0
                 auto [ec, s] = co_await comm.async_wait_step(
                     br,
                     sc::Span<sc::CqEvent>(scratch.data(), scratch.size()),
@@ -1103,6 +1104,44 @@ static void test_manual_pull_committer_end_to_end() {
                     (void)s2;
                 }
                 M3_CHECK(comm.is_retired());
+#else
+                // Under -fno-rtti (SLUICE_ASIO_CAN_USE_TYPEID == 0), erased any_io_executor
+                // from default use_awaitable fails closed with SLC_ERR_INVALID_ARG.
+                bool threw_inv = false;
+                try {
+                    (void)co_await comm.async_wait_step(
+                        br,
+                        sc::Span<sc::CqEvent>(scratch.data(), scratch.size()),
+                        ::asio::as_tuple(::asio::use_awaitable));
+                } catch (const ::asio::system_error& ex) {
+                    M3_CHECK(sa::to_slc_err(ex.code()) == SLC_ERR_INVALID_ARG);
+                    threw_inv = true;
+                }
+                M3_CHECK(threw_inv);
+
+                // Explicit concrete external executor succeeds under -fno-rtti.
+                auto [ec, s] = co_await comm.async_wait_step(
+                    br,
+                    sc::Span<sc::CqEvent>(scratch.data(), scratch.size()),
+                    ::asio::bind_executor(ioc.get_executor(),
+                                          ::asio::as_tuple(::asio::use_awaitable)));
+                M3_CHECK(!ec);
+                M3_CHECK(s.ready_seen);
+                auto dres = comm.drain_ready(4u);
+                M3_CHECK(dres.status.has_value() && dres.drained == 1u);
+                M3_CHECK(!comm.begin_retire());
+                while (!comm.is_retired()) {
+                    std::error_code rec{};
+                    auto s2 = co_await comm.async_wait_step(
+                        br,
+                        sc::Span<sc::CqEvent>(scratch.data(), scratch.size()),
+                        ::asio::bind_executor(ioc.get_executor(),
+                                              ::asio::redirect_error(::asio::use_awaitable, rec)));
+                    M3_CHECK(!rec);
+                    (void)s2;
+                }
+                M3_CHECK(comm.is_retired());
+#endif
                 coro_done.store(true, std::memory_order_release);
             },
             [](std::exception_ptr ep) {

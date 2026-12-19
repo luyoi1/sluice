@@ -16,11 +16,14 @@ CONSUMER_DIR="$SRC_DIR/tests/packaging/consumer_test"
 C_ONLY_DIR="$SRC_DIR/tests/packaging/consumer_c_only"
 NO_ASIO_PROBE_DIR="$SRC_DIR/tests/packaging/consumer_no_asio_probe"
 ASIO_INC_ONLY_DIR="$SRC_DIR/tests/packaging/consumer_asio_include_only"
+FETCHCONTENT_SMOKE_DIR="$SRC_DIR/tests/packaging/fetchcontent_smoke"
 
 ENABLE_ASIO="${SLUICE_TEST_INSTALL_ASIO:-OFF}"
 EXTRA_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
 ASIO_PREFIX_DIR=""
 ASIO_INCLUDE_DIR=""
+MODULES_CSV="${SLUICE_TEST_INSTALL_MODULES:-}"
+RUN_FETCHCONTENT="OFF"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,12 +44,45 @@ while [[ $# -gt 0 ]]; do
       ASIO_INCLUDE_DIR="$2"
       shift 2
       ;;
+    --with-modules)
+      MODULES_CSV="$2"
+      shift 2
+      ;;
+    --with-fetchcontent)
+      RUN_FETCHCONTENT="ON"
+      shift
+      ;;
     *)
       echo "Unknown option: $1" >&2
       exit 2
       ;;
   esac
 done
+
+KNOWN_MODULES="telemetry micro net coro_ext"
+
+mod_upper() {
+  printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_'
+}
+
+mod_pc_name() {
+  printf '%s' "$1" | tr '_' '-'
+}
+
+csv_contains_mod() {
+  local csv="$1"
+  local needle="$2"
+  [[ -z "$csv" ]] && return 1
+  local IFS=','
+  local item
+  for item in $csv; do
+    item="${item//-/_}"
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 WORK_DIR="$(mktemp -d)"
 cleanup_dir() {
@@ -653,6 +689,74 @@ EOF
   fi
 
   run_pkg_config_check "$tag" "$shared_flag" "$prefix_dir" "$expected_incdir"
+
+  # Fast negative probe for disabled optional module component (always runs).
+  if ! csv_contains_mod "$MODULES_CSV" "micro"; then
+    local neg_mod_src="$WORK_DIR/${tag}_neg_mod_src"
+    local neg_mod_log="$WORK_DIR/${tag}_neg_mod.log"
+    mkdir -p "$neg_mod_src"
+    cat > "$neg_mod_src/CMakeLists.txt" <<EOF
+cmake_minimum_required(VERSION 3.20)
+project(neg_mod_probe LANGUAGES C CXX)
+find_package(Sluice CONFIG REQUIRED COMPONENTS micro)
+EOF
+    if cmake -S "$neg_mod_src" -B "$WORK_DIR/${tag}_neg_mod_bld" \
+        -DCMAKE_PREFIX_PATH="$prefix_dir" >"$neg_mod_log" 2>&1; then
+      echo "FAIL: find_package(Sluice REQUIRED COMPONENTS micro) unexpectedly succeeded when disabled" >&2
+      return 1
+    fi
+    if ! grep -qE "not enabled|Sluice_micro_FOUND|micro" "$neg_mod_log"; then
+      echo "FAIL: disabled module probe missing diagnostic:" >&2
+      cat "$neg_mod_log" >&2
+      return 1
+    fi
+  fi
+
+  # Positive component + relocated pkg-config probes for enabled optional modules.
+  if [[ -n "$MODULES_CSV" ]]; then
+    local pc_dir=""
+    if [[ -f "$prefix_dir/lib/pkgconfig/sluice.pc" ]]; then
+      pc_dir="$prefix_dir/lib/pkgconfig"
+    elif [[ -f "$prefix_dir/lib64/pkgconfig/sluice.pc" ]]; then
+      pc_dir="$prefix_dir/lib64/pkgconfig"
+    fi
+    local mod
+    for mod in $KNOWN_MODULES; do
+      if ! csv_contains_mod "$MODULES_CSV" "$mod"; then
+        continue
+      fi
+      local pc_name
+      pc_name="$(mod_pc_name "$mod")"
+      local pos_mod_src="$WORK_DIR/${tag}_pos_mod_${mod}_src"
+      mkdir -p "$pos_mod_src"
+      cat > "$pos_mod_src/CMakeLists.txt" <<EOF
+cmake_minimum_required(VERSION 3.20)
+project(pos_mod_${mod}_probe LANGUAGES C CXX)
+find_package(Sluice CONFIG REQUIRED COMPONENTS ${mod})
+if(NOT Sluice_${mod}_FOUND OR NOT TARGET Sluice::${mod})
+  message(FATAL_ERROR "Expected Sluice_${mod}_FOUND=TRUE and TARGET Sluice::${mod}")
+endif()
+EOF
+      cmake -S "$pos_mod_src" -B "$WORK_DIR/${tag}_pos_mod_${mod}_bld" \
+        -DCMAKE_PREFIX_PATH="$prefix_dir" >/dev/null
+      if command -v pkg-config >/dev/null 2>&1 && [[ -n "$pc_dir" ]]; then
+        local m_ver m_prefix m_prefix_canon exp_prefix_canon
+        m_ver="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --modversion "sluice-${pc_name}")"
+        if [[ "$m_ver" != "$PROJECT_VER" ]]; then
+          echo "FAIL: pkg-config --modversion sluice-${pc_name} expected '$PROJECT_VER', got '$m_ver'" >&2
+          return 1
+        fi
+        m_prefix="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --variable=prefix "sluice-${pc_name}")"
+        m_prefix_canon="$(cd "$m_prefix" && pwd -P)"
+        exp_prefix_canon="$(cd "$prefix_dir" && pwd -P)"
+        if [[ "$m_prefix_canon" != "$exp_prefix_canon" ]]; then
+          echo "FAIL: pkg-config sluice-${pc_name} prefix mismatch: expected '$exp_prefix_canon', got '$m_prefix_canon'" >&2
+          return 1
+        fi
+        PKG_CONFIG_PATH="$pc_dir" pkg-config --cflags --libs "sluice-${pc_name}" >/dev/null
+      fi
+    done
+  fi
 }
 
 run_mode() {
@@ -664,7 +768,19 @@ run_mode() {
   local reloc_prefix_dir="$mode_dir/relocated_prefix"
   local custom_inc="include/sluice_custom"
 
-  echo "=== [Packaging Test: $mode (SLUICE_BUILD_SHARED=$shared_flag, ENABLE_ASIO=$ENABLE_ASIO)] ==="
+  echo "=== [Packaging Test: $mode (SLUICE_BUILD_SHARED=$shared_flag, ENABLE_ASIO=$ENABLE_ASIO, MODULES=${MODULES_CSV:-OFF})] ==="
+
+  local mod_cmake_args=("-DSLUICE_INSTALL=ON")
+  local mod
+  for mod in $KNOWN_MODULES; do
+    local upper
+    upper="$(mod_upper "$mod")"
+    if csv_contains_mod "$MODULES_CSV" "$mod"; then
+      mod_cmake_args+=("-DSLUICE_BUILD_MODULE_${upper}=ON")
+    else
+      mod_cmake_args+=("-DSLUICE_BUILD_MODULE_${upper}=OFF")
+    fi
+  done
 
   cmake -S "$SRC_DIR" -B "$sluice_bld" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -672,7 +788,8 @@ run_mode() {
     -DSLUICE_BUILD_TESTS=OFF \
     -DSLUICE_BUILD_EXAMPLES=OFF \
     -DCMAKE_INSTALL_INCLUDEDIR="$custom_inc" \
-    -DCMAKE_INSTALL_PREFIX="$prefix_dir"
+    -DCMAKE_INSTALL_PREFIX="$prefix_dir" \
+    "${mod_cmake_args[@]}"
 
   cmake --build "$sluice_bld" -j"$JOBS"
   cmake --install "$sluice_bld"
@@ -737,6 +854,47 @@ run_mode() {
     echo "FAIL: grep scan error (rc=$grep_rc) checking exported files under $prefix_dir" >&2
     return 1
   fi
+
+  # Verify optional module install isolation (zero leaks when OFF, exact artifacts when ON).
+  if [[ -z "$MODULES_CSV" ]]; then
+    if find "$prefix_dir" -type f -name 'sluice-*.pc' | grep -q .; then
+      echo "FAIL: install prefix leaked sluice-*.pc while all modules are OFF!" >&2
+      find "$prefix_dir" -type f -name 'sluice-*.pc' >&2
+      return 1
+    fi
+  fi
+  for mod in $KNOWN_MODULES; do
+    local pc_name
+    pc_name="$(mod_pc_name "$mod")"
+    if csv_contains_mod "$MODULES_CSV" "$mod"; then
+      if [[ ! -f "$prefix_dir/lib/cmake/Sluice/SluiceTargets-${mod}.cmake" && \
+            ! -f "$prefix_dir/lib64/cmake/Sluice/SluiceTargets-${mod}.cmake" ]]; then
+        echo "FAIL: enabled module '$mod' missing SluiceTargets-${mod}.cmake under $prefix_dir" >&2
+        return 1
+      fi
+      if [[ ! -f "$prefix_dir/lib/pkgconfig/sluice-${pc_name}.pc" && \
+            ! -f "$prefix_dir/lib64/pkgconfig/sluice-${pc_name}.pc" ]]; then
+        echo "FAIL: enabled module '$mod' missing sluice-${pc_name}.pc under $prefix_dir" >&2
+        return 1
+      fi
+    else
+      if [[ -f "$prefix_dir/lib/cmake/Sluice/SluiceTargets-${mod}.cmake" || \
+            -f "$prefix_dir/lib64/cmake/Sluice/SluiceTargets-${mod}.cmake" ]]; then
+        echo "FAIL: disabled module '$mod' leaked SluiceTargets-${mod}.cmake!" >&2
+        return 1
+      fi
+      if [[ -f "$prefix_dir/lib/pkgconfig/sluice-${pc_name}.pc" || \
+            -f "$prefix_dir/lib64/pkgconfig/sluice-${pc_name}.pc" ]]; then
+        echo "FAIL: disabled module '$mod' leaked sluice-${pc_name}.pc!" >&2
+        return 1
+      fi
+      if [[ -e "$prefix_dir/$custom_inc/sluice/${mod}.hpp" || \
+            -d "$prefix_dir/$custom_inc/sluice/${mod}" ]]; then
+        echo "FAIL: disabled module '$mod' leaked headers into $prefix_dir/$custom_inc/sluice/!" >&2
+        return 1
+      fi
+    fi
+  done
 
   verify_consumers_against_prefix "${mode}_orig" "$shared_flag" "$prefix_dir" "$prefix_dir/$custom_inc"
 
@@ -1081,4 +1239,31 @@ EOF
   MC_STATUS="PASS"
 fi
 
-echo "test_install_package passed (shared+static+relocated+pureC+zero-probe=PASS; build-tree-asio=${BT_ASIO_STATUS}; multi-config-genex-c99=${MC_STATUS})"
+FC_STATUS="SKIP"
+if [[ "$RUN_FETCHCONTENT" == "ON" ]]; then
+  echo "=== [FetchContent offline smoke + BUILD_SHARED_LIBS interop] ==="
+  FC_BLD="$WORK_DIR/fetchcontent_smoke_bld"
+  cmake -S "$FETCHCONTENT_SMOKE_DIR" -B "$FC_BLD" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DSLUICE_SRC_DIR="$SRC_DIR"
+  cmake --build "$FC_BLD" -j"$JOBS"
+  "$FC_BLD/fetchcontent_smoke"
+
+  # Fresh BUILD_SHARED_LIBS=OFF -> SLUICE_BUILD_SHARED=OFF; explicit override wins.
+  BSL_OFF_BLD="$WORK_DIR/bsl_off_bld"
+  cmake -S "$SRC_DIR" -B "$BSL_OFF_BLD" -DBUILD_SHARED_LIBS=OFF -DSLUICE_BUILD_TESTS=OFF >/dev/null
+  if ! grep -q '^SLUICE_BUILD_SHARED:BOOL=OFF$' "$BSL_OFF_BLD/CMakeCache.txt"; then
+    echo "FAIL: fresh -DBUILD_SHARED_LIBS=OFF did not default SLUICE_BUILD_SHARED=OFF" >&2
+    exit 1
+  fi
+  BSL_OVR_BLD="$WORK_DIR/bsl_ovr_bld"
+  cmake -S "$SRC_DIR" -B "$BSL_OVR_BLD" -DBUILD_SHARED_LIBS=OFF -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_TESTS=OFF >/dev/null
+  if ! grep -q '^SLUICE_BUILD_SHARED:BOOL=ON$' "$BSL_OVR_BLD/CMakeCache.txt"; then
+    echo "FAIL: explicit -DSLUICE_BUILD_SHARED=ON did not override -DBUILD_SHARED_LIBS=OFF" >&2
+    exit 1
+  fi
+  FC_STATUS="PASS"
+fi
+
+echo "test_install_package passed (shared+static+relocated+pureC+zero-probe=PASS; modules=${MODULES_CSV:-OFF}; fetchcontent=${FC_STATUS}; build-tree-asio=${BT_ASIO_STATUS}; multi-config-genex-c99=${MC_STATUS})"

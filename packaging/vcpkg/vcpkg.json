@@ -1,0 +1,40 @@
+{
+  "name": "sluice",
+  "version-semver": "0.10.0",
+  "description": "Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime (C99 ABI + header-only C++17/20 API)",
+  "homepage": "https://github.com/luyoi1/sluice",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-config",
+      "host": true
+    }
+  ],
+  "features": {
+    "asio": {
+      "description": "Enable Standalone Asio >= 1.38.2 adapter (Sluice::asio)",
+      "dependencies": [
+        {
+          "name": "asio",
+          "version>=": "1.38.2"
+        }
+      ]
+    },
+    "micro": {
+      "description": "Build opt-in Sluice::micro module"
+    },
+    "net": {
+      "description": "Build opt-in Sluice::net module"
+    },
+    "telemetry": {
+      "description": "Build opt-in Sluice::telemetry header-only exporters (Prometheus/OTLP/Perfetto)"
+    },
+    "coro-ext": {
+      "description": "Build opt-in Sluice::coro_ext extended C++20 coroutine utilities"
+    }
+  }
+}

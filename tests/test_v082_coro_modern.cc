@@ -38,7 +38,7 @@ static_assert(SLUICE_CXX_HAS_V17_TIMER == 0,
 
 namespace {
 
-using TestPool = CoroFramePool<8192u, 64u>;
+using TestPool = CoroFramePool<32768u, 64u>;
 
 struct MockTimerBackend {
     struct Slot {

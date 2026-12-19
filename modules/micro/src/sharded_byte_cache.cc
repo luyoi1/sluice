@@ -1,0 +1,613 @@
+#include <sluice/micro/sharded_byte_cache.hpp>
+
+#include "micro_fork_guard.h"
+#include "micro_parker.h"
+
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <new>
+#include <thread>
+
+namespace sluice {
+namespace micro {
+
+namespace {
+
+inline uint32_t next_pow2_u32(uint32_t v) noexcept {
+    if (v <= 1u) {
+        return 1u;
+    }
+    --v;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1u;
+}
+
+inline uint32_t auto_shard_count() noexcept {
+    const unsigned hw = std::thread::hardware_concurrency();
+    uint32_t want = (hw == 0u ? 4u : hw) * 2u;
+    if (want < 8u) {
+        want = 8u;
+    }
+    if (want > 64u) {
+        want = 64u;
+    }
+    return next_pow2_u32(want);
+}
+
+inline bool is_in_forbidden_close_ctx() noexcept {
+    constexpr uint32_t kForbidden =
+        SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+    return (slc_thread_context_flags() & kForbidden) != 0u;
+}
+
+inline bool is_in_wake_fn_ctx() noexcept {
+    return (slc_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u;
+}
+
+std::atomic<uint32_t> g_shard_rr{0u};
+thread_local uint32_t g_tls_shard_slot = 0u;
+thread_local bool g_tls_shard_init = false;
+thread_local uint32_t g_tls_rel_count = 0u;
+
+inline uint32_t current_thread_shard(uint32_t shard_mask) noexcept {
+    if (SLUICE_MICRO_UNLIKELY(!g_tls_shard_init)) {
+        g_tls_shard_slot = g_shard_rr.fetch_add(1u, std::memory_order_relaxed);
+        g_tls_shard_init = true;
+    }
+    return g_tls_shard_slot & shard_mask;
+}
+
+} // namespace
+
+namespace detail {
+
+struct alignas(kMicroCacheLineBytes) ByteCacheShard {
+    // Line 0: Owner fast path
+    alignas(kMicroCacheLineBytes) std::atomic<int64_t> local_avail{0};
+    std::atomic<uint64_t> stat_fast_hits{0u};
+
+    // Line 1: Cross-thread return target (isolated from Line 0)
+    alignas(kMicroCacheLineBytes) std::atomic<int64_t> remote_returned{0};
+    std::atomic<uint64_t> stat_remote_returns{0u};
+
+    // Line 2: Cold refill / shrink control
+    alignas(kMicroCacheLineBytes) std::mutex refill_mu{};
+    slc_lease_token_t backing_token = 0u;
+    int64_t backing_bytes = 0;
+    std::atomic<uint64_t> stat_refills{0u};
+    std::atomic<uint64_t> stat_shrinks{0u};
+    std::atomic<uint64_t> stat_reclaims{0u};
+};
+
+struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
+    slc_gate_t gate = nullptr;
+    ShardedByteCacheConfig cfg{};
+    uint32_t shard_count = 0u;
+    uint32_t shard_mask = 0u;
+    uint64_t create_fork_gen = 0u;
+    uint64_t create_pid = 0u;
+    ByteCacheShard* shards = nullptr;
+
+    alignas(kMicroCacheLineBytes) std::atomic<bool> closing{false};
+    std::atomic<uint64_t> active_direct_leases{0u};
+    std::atomic<uint64_t> stat_bypasses{0u};
+
+    bool core_has_waiters() const noexcept {
+        slc_gate_stats_t raw{};
+        raw.struct_size = static_cast<uint32_t>(sizeof(raw));
+        raw.abi_version = SLC_GATE_STATS_ABI_VERSION;
+        if (slc_gate_get_stats(gate, &raw) != SLC_OK) {
+            return false;
+        }
+        return (raw.queued_fast + raw.queued_slow) > 0u;
+    }
+
+    MicroLease make_cached_lease(uint32_t shard_idx, int64_t bytes) noexcept {
+        MicroLease lease;
+        lease.owner_ = this;
+        lease.payload_ = static_cast<uint64_t>(bytes);
+        lease.shard_idx_ = shard_idx;
+        lease.flags_ = 0u;
+        return lease;
+    }
+
+    MicroLease make_direct_lease(slc_lease_token_t tok) noexcept {
+        MicroLease lease;
+        lease.owner_ = this;
+        lease.payload_ = static_cast<uint64_t>(tok);
+        lease.shard_idx_ = 0u;
+        lease.flags_ = 1u;
+        return lease;
+    }
+
+    cxx::Expected<MicroLease, cxx::Error> acquire_direct(
+        cxx::LaneClass cls, int64_t bytes) noexcept {
+        // Dekker order with close(): increment active_direct_leases BEFORE checking closing
+        active_direct_leases.fetch_add(1u, std::memory_order_seq_cst);
+        if (closing.load(std::memory_order_seq_cst)) {
+            active_direct_leases.fetch_sub(1u, std::memory_order_release);
+            return cxx::Error::engine_closing;
+        }
+        slc_lease_token_t tok = 0u;
+        const slc_err_t rc = slc_gate_try_acquire(
+            gate, nullptr, 0u, static_cast<slc_lane_class_t>(cls), bytes, &tok);
+        if (rc != SLC_OK) {
+            active_direct_leases.fetch_sub(1u, std::memory_order_release);
+            return cxx::from_raw_error(rc);
+        }
+        stat_bypasses.fetch_add(1u, std::memory_order_relaxed);
+        return make_direct_lease(tok);
+    }
+
+    // Caller MUST hold shard.refill_mu_. Returns bytes freed back to Core.
+    int64_t shrink_shard_locked(ByteCacheShard& shard,
+                                int64_t keep_target,
+                                bool count_as_reclaim) noexcept {
+        if (shard.backing_token == 0u) {
+            return 0;
+        }
+        const int64_t harvested = shard.remote_returned.exchange(0, std::memory_order_acq_rel);
+        if (harvested > 0) {
+            shard.local_avail.fetch_add(harvested, std::memory_order_acq_rel);
+        }
+        int64_t cur = shard.local_avail.load(std::memory_order_acquire);
+        int64_t shrink = 0;
+        while (cur > keep_target) {
+            const int64_t candidate = cur - keep_target;
+            if (shard.local_avail.compare_exchange_weak(
+                    cur, keep_target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                shrink = candidate;
+                break;
+            }
+        }
+        if (shrink <= 0) {
+            return 0;
+        }
+        const int64_t new_backing = shard.backing_bytes - shrink;
+        if (new_backing <= 0) {
+            const slc_err_t rc = slc_gate_release(gate, shard.backing_token);
+            if (rc != SLC_OK) {
+                shard.local_avail.fetch_add(shrink, std::memory_order_release);
+                return 0;
+            }
+            shard.backing_token = 0u;
+            shard.backing_bytes = 0;
+        } else {
+            const slc_err_t rc = slc_gate_shrink_lease(gate, shard.backing_token, new_backing);
+            if (rc != SLC_OK) {
+                shard.local_avail.fetch_add(shrink, std::memory_order_release);
+                return 0;
+            }
+            shard.backing_bytes = new_backing;
+        }
+        shard.stat_shrinks.fetch_add(1u, std::memory_order_relaxed);
+        if (count_as_reclaim) {
+            shard.stat_reclaims.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return shrink;
+    }
+
+    int64_t try_shrink_shard(uint32_t shard_idx, int64_t keep_target, bool count_as_reclaim) noexcept {
+        ByteCacheShard& shard = shards[shard_idx];
+        if (!shard.refill_mu.try_lock()) {
+            return 0;
+        }
+        const int64_t freed = shrink_shard_locked(shard, keep_target, count_as_reclaim);
+        shard.refill_mu.unlock();
+        return freed;
+    }
+
+    int64_t reclaim_idle_excluding(uint32_t exclude_idx, int64_t goal_bytes) noexcept {
+        int64_t total_freed = 0;
+        for (uint32_t i = 0u; i < shard_count; ++i) {
+            if (i == exclude_idx) {
+                continue;
+            }
+            total_freed += try_shrink_shard(i, 0, true);
+            if (goal_bytes > 0 && total_freed >= goal_bytes) {
+                break;
+            }
+        }
+        return total_freed;
+    }
+
+    cxx::Expected<MicroLease, cxx::Error> refill_and_acquire(
+        uint32_t my_shard, int64_t bytes) noexcept {
+        if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
+            return cxx::Error::fork_poisoned;
+        }
+        ByteCacheShard& shard = shards[my_shard];
+        // try_lock prevents re-entrant deadlock inside woken Core ByteGate callbacks.
+        if (!shard.refill_mu.try_lock()) {
+            return acquire_direct(cxx::LaneClass::fast, bytes);
+        }
+
+        // M-3 FIX: re-check closing_ AFTER acquiring shard.refill_mu_!
+        if (closing.load(std::memory_order_acquire)) {
+            shard.refill_mu.unlock();
+            return cxx::Error::engine_closing;
+        }
+
+        // 1. Harvest remote returns first before hitting Core ByteGate.
+        const int64_t harvested = shard.remote_returned.exchange(0, std::memory_order_acq_rel);
+        if (harvested > 0) {
+            shard.local_avail.fetch_add(harvested, std::memory_order_acq_rel);
+            const int64_t prev = shard.local_avail.fetch_sub(bytes, std::memory_order_acq_rel);
+            if (prev >= bytes) {
+                shard.stat_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+                shard.refill_mu.unlock();
+                return make_cached_lease(my_shard, bytes);
+            }
+            shard.local_avail.fetch_add(bytes, std::memory_order_relaxed);
+        }
+
+        const int64_t grow = cfg.chunk_bytes;
+        auto try_borrow = [&]() noexcept -> slc_err_t {
+            if (shard.backing_token == 0u) {
+                slc_lease_token_t tok = 0u;
+                const slc_err_t rc = slc_gate_try_acquire(
+                    gate, nullptr, 0u, SLC_LANE_FAST, grow, &tok);
+                if (rc == SLC_OK) {
+                    shard.backing_token = tok;
+                    shard.backing_bytes = grow;
+                }
+                return rc;
+            }
+            const slc_err_t rc = slc_gate_try_resize_lease(
+                gate, shard.backing_token, SLC_LANE_KEEP, shard.backing_bytes + grow);
+            if (rc == SLC_OK) {
+                shard.backing_bytes += grow;
+            }
+            return rc;
+        };
+
+        slc_err_t rc = try_borrow();
+        if (rc == SLC_OK) {
+            // M-3 FIX: pre-deduct `bytes` so concurrent same-shard threads cannot steal them.
+            shard.local_avail.fetch_add(grow - bytes, std::memory_order_release);
+            shard.stat_refills.fetch_add(1u, std::memory_order_relaxed);
+            shard.refill_mu.unlock();
+            return make_cached_lease(my_shard, bytes);
+        }
+
+        // Unlock BEFORE peer reclaim to prevent AB-BA lock inversion!
+        shard.refill_mu.unlock();
+
+        if (rc == SLC_ERR_BUSY || rc == SLC_ERR_OVER_BUDGET) {
+            const int64_t freed = reclaim_idle_excluding(my_shard, grow);
+            if (freed > 0 && shard.refill_mu.try_lock()) {
+                if (closing.load(std::memory_order_acquire)) {
+                    shard.refill_mu.unlock();
+                    return cxx::Error::engine_closing;
+                }
+                rc = try_borrow();
+                if (rc == SLC_OK) {
+                    shard.local_avail.fetch_add(grow - bytes, std::memory_order_release);
+                    shard.stat_refills.fetch_add(1u, std::memory_order_relaxed);
+                    shard.refill_mu.unlock();
+                    return make_cached_lease(my_shard, bytes);
+                }
+                shard.refill_mu.unlock();
+            }
+        }
+
+        if (rc == SLC_ERR_FORK_POISONED) {
+            return cxx::Error::fork_poisoned;
+        }
+
+        // Final fallback: exact-size direct acquire on Core ByteGate.
+        return acquire_direct(cxx::LaneClass::fast, bytes);
+    }
+
+    cxx::Status release_lease(uint32_t shard_idx, uint64_t payload, uint32_t flags) noexcept {
+        if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (flags != 0u) {
+            const slc_err_t rc = slc_gate_release(gate, static_cast<slc_lease_token_t>(payload));
+            active_direct_leases.fetch_sub(1u, std::memory_order_release);
+            return cxx::status_from_raw(rc);
+        }
+
+        const int64_t bytes = static_cast<int64_t>(payload);
+        const uint32_t my_shard = current_thread_shard(shard_mask);
+        ByteCacheShard& origin = shards[shard_idx];
+        if (shard_idx == my_shard) {
+            const int64_t after =
+                origin.local_avail.fetch_add(bytes, std::memory_order_release) + bytes;
+            const bool poll_pressure =
+                (cfg.pressure_poll_stride != 0u) &&
+                ((++g_tls_rel_count % cfg.pressure_poll_stride) == 0u) &&
+                core_has_waiters();
+            if (after >= cfg.high_watermark_bytes || poll_pressure) {
+                const int64_t keep = poll_pressure ? 0 : cfg.chunk_bytes;
+                (void)try_shrink_shard(shard_idx, keep, false);
+            }
+        } else {
+            origin.remote_returned.fetch_add(bytes, std::memory_order_release);
+            origin.stat_remote_returns.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return cxx::Status::ok();
+    }
+};
+
+} // namespace detail
+
+// MicroLease
+MicroLease::MicroLease(MicroLease&& other) noexcept
+    : owner_(other.owner_),
+      payload_(other.payload_),
+      shard_idx_(other.shard_idx_),
+      flags_(other.flags_) {
+    other.owner_ = nullptr;
+    other.payload_ = 0u;
+    other.shard_idx_ = 0u;
+    other.flags_ = 0u;
+}
+
+MicroLease& MicroLease::operator=(MicroLease&& other) noexcept {
+    if (this != &other) {
+        if (owner_ != nullptr) {
+            const cxx::Status st = reset();
+            if (!st && st.error() != cxx::Error::fork_poisoned) {
+                cxx::detail::fatal_dtor_error("MicroLease::operator=", st.error());
+            }
+        }
+        owner_ = other.owner_;
+        payload_ = other.payload_;
+        shard_idx_ = other.shard_idx_;
+        flags_ = other.flags_;
+        other.owner_ = nullptr;
+        other.payload_ = 0u;
+        other.shard_idx_ = 0u;
+        other.flags_ = 0u;
+    }
+    return *this;
+}
+
+MicroLease::~MicroLease() noexcept {
+    if (owner_ != nullptr) {
+        const cxx::Status st = reset();
+        if (!st && st.error() != cxx::Error::fork_poisoned) {
+            cxx::detail::fatal_dtor_error("MicroLease", st.error());
+        }
+    }
+}
+
+cxx::Status MicroLease::reset() noexcept {
+    if (owner_ == nullptr) {
+        return cxx::Status::ok();
+    }
+    detail::ShardedByteCacheImpl* const owner = owner_;
+    const uint64_t payload = payload_;
+    const uint32_t shard_idx = shard_idx_;
+    const uint32_t flags = flags_;
+    owner_ = nullptr;
+    payload_ = 0u;
+    shard_idx_ = 0u;
+    flags_ = 0u;
+    return owner->release_lease(shard_idx, payload, flags);
+}
+
+// ShardedByteCache
+ShardedByteCache::ShardedByteCache(ShardedByteCache&& other) noexcept : impl_(other.impl_) {
+    other.impl_ = nullptr;
+}
+
+ShardedByteCache& ShardedByteCache::operator=(ShardedByteCache&& other) noexcept {
+    if (this != &other) {
+        if (impl_ != nullptr) {
+            const cxx::Status st = close();
+            if (!st && st.error() != cxx::Error::fork_poisoned) {
+                cxx::detail::fatal_dtor_error("ShardedByteCache::operator=", st.error());
+            }
+        }
+        impl_ = other.impl_;
+        other.impl_ = nullptr;
+    }
+    return *this;
+}
+
+ShardedByteCache::~ShardedByteCache() noexcept {
+    if (impl_ != nullptr) {
+        const cxx::Status st = close();
+        if (!st && st.error() != cxx::Error::fork_poisoned) {
+            cxx::detail::fatal_dtor_error("ShardedByteCache", st.error());
+        }
+    }
+}
+
+cxx::Expected<ShardedByteCache, cxx::Error> ShardedByteCache::create(
+    cxx::GateRef gate, const ShardedByteCacheConfig& cfg) noexcept {
+    if (!gate.valid()) {
+        return cxx::Error::invalid_arg;
+    }
+    if (cfg.chunk_bytes <= 0 || cfg.high_watermark_bytes < cfg.chunk_bytes ||
+        cfg.max_fast_alloc_bytes <= 0 || cfg.max_fast_alloc_bytes > cfg.chunk_bytes) {
+        return cxx::Error::invalid_arg;
+    }
+    uint32_t sc = cfg.shard_count;
+    if (sc == 0u) {
+        sc = auto_shard_count();
+    } else if (!is_power_of_two_u32(sc) || sc > 256u) {
+        return cxx::Error::invalid_arg;
+    }
+
+    const uint64_t fork_gen = detail::micro_fork_generation();
+    const uint64_t pid = detail::micro_current_pid();
+
+    void* impl_mem =
+        detail::micro_aligned_alloc(kMicroCacheLineBytes, sizeof(detail::ShardedByteCacheImpl));
+    if (impl_mem == nullptr) {
+        return cxx::Error::no_mem;
+    }
+    void* shards_mem = detail::micro_aligned_alloc(
+        kMicroCacheLineBytes, static_cast<std::size_t>(sc) * sizeof(detail::ByteCacheShard));
+    if (shards_mem == nullptr) {
+        detail::micro_aligned_free(impl_mem);
+        return cxx::Error::no_mem;
+    }
+
+    auto* impl = ::new (impl_mem) detail::ShardedByteCacheImpl();
+    impl->gate = gate.native_handle();
+    impl->cfg = cfg;
+    impl->cfg.shard_count = sc;
+    impl->shard_count = sc;
+    impl->shard_mask = sc - 1u;
+    impl->create_fork_gen = fork_gen;
+    impl->create_pid = pid;
+    impl->shards = static_cast<detail::ByteCacheShard*>(shards_mem);
+    for (uint32_t i = 0u; i < sc; ++i) {
+        ::new (&impl->shards[i]) detail::ByteCacheShard();
+    }
+    return ShardedByteCache(impl);
+}
+
+cxx::Expected<MicroLease, cxx::Error> ShardedByteCache::try_acquire(
+    cxx::LaneClass cls, int64_t bytes) noexcept {
+    if (impl_ == nullptr) {
+        return cxx::Error::invalid_arg;
+    }
+    if (SLUICE_MICRO_UNLIKELY(
+            detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid))) {
+        return cxx::Error::fork_poisoned;
+    }
+    if (SLUICE_MICRO_UNLIKELY(is_in_wake_fn_ctx())) {
+        return cxx::Error::would_deadlock;
+    }
+    if (SLUICE_MICRO_UNLIKELY(bytes <= 0)) {
+        return cxx::Error::invalid_arg;
+    }
+    if (cls != cxx::LaneClass::fast || bytes > impl_->cfg.max_fast_alloc_bytes ||
+        impl_->closing.load(std::memory_order_acquire)) {
+        return impl_->acquire_direct(cls, bytes);
+    }
+
+    const uint32_t my_shard = current_thread_shard(impl_->shard_mask);
+    detail::ByteCacheShard& shard = impl_->shards[my_shard];
+    const int64_t prev = shard.local_avail.fetch_sub(bytes, std::memory_order_acq_rel);
+    if (SLUICE_MICRO_LIKELY(prev >= bytes)) {
+        shard.stat_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+        return impl_->make_cached_lease(my_shard, bytes);
+    }
+    shard.local_avail.fetch_add(bytes, std::memory_order_relaxed);
+    return impl_->refill_and_acquire(my_shard, bytes);
+}
+
+cxx::Expected<int64_t, cxx::Error> ShardedByteCache::reclaim_idle() noexcept {
+    if (impl_ == nullptr) {
+        return cxx::Error::invalid_arg;
+    }
+    if (detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid)) {
+        return cxx::Error::fork_poisoned;
+    }
+    if (is_in_wake_fn_ctx()) {
+        return cxx::Error::would_deadlock;
+    }
+    int64_t total_freed = 0;
+    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
+        total_freed += impl_->try_shrink_shard(i, 0, true);
+    }
+    return total_freed;
+}
+
+cxx::Expected<ShardedByteCacheStats, cxx::Error> ShardedByteCache::stats() const noexcept {
+    if (impl_ == nullptr) {
+        return cxx::Error::invalid_arg;
+    }
+    if (detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid)) {
+        return cxx::Error::fork_poisoned;
+    }
+    ShardedByteCacheStats out{};
+    out.shard_count = impl_->shard_count;
+    out.active_direct_leases = impl_->active_direct_leases.load(std::memory_order_acquire);
+    out.core_bypasses = impl_->stat_bypasses.load(std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
+        detail::ByteCacheShard& s = impl_->shards[i];
+        out.fast_hits += s.stat_fast_hits.load(std::memory_order_relaxed);
+        out.core_refills += s.stat_refills.load(std::memory_order_relaxed);
+        out.core_shrinks += s.stat_shrinks.load(std::memory_order_relaxed);
+        out.peer_reclaims += s.stat_reclaims.load(std::memory_order_relaxed);
+        out.remote_returns += s.stat_remote_returns.load(std::memory_order_relaxed);
+        const int64_t la = s.local_avail.load(std::memory_order_acquire);
+        const int64_t rr = s.remote_returned.load(std::memory_order_acquire);
+        if (la > 0) {
+            out.total_cached_idle += la;
+        }
+        if (rr > 0) {
+            out.total_cached_idle += rr;
+        }
+        if (s.refill_mu.try_lock()) {
+            out.total_backing_bytes += s.backing_bytes;
+            s.refill_mu.unlock();
+        }
+    }
+    return out;
+}
+
+cxx::Status ShardedByteCache::close() noexcept {
+    if (impl_ == nullptr) {
+        return cxx::Status::ok();
+    }
+    if (detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid)) {
+        impl_ = nullptr;
+        return cxx::Error::fork_poisoned;
+    }
+    if (is_in_forbidden_close_ctx()) {
+        return cxx::Error::would_deadlock;
+    }
+
+    impl_->closing.store(true, std::memory_order_seq_cst);
+    bool any_in_use = (impl_->active_direct_leases.load(std::memory_order_seq_cst) != 0u);
+
+    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
+        detail::ByteCacheShard& s = impl_->shards[i];
+        std::lock_guard<std::mutex> lk(s.refill_mu);
+        const int64_t r = s.remote_returned.exchange(0, std::memory_order_acq_rel);
+        if (r > 0) {
+            s.local_avail.fetch_add(r, std::memory_order_acq_rel);
+        }
+        const int64_t avail = s.local_avail.load(std::memory_order_acquire);
+        if (avail != s.backing_bytes) {
+            any_in_use = true;
+            continue;
+        }
+        if (s.backing_token != 0u) {
+            const slc_err_t rc = slc_gate_release(impl_->gate, s.backing_token);
+            if (rc == SLC_ERR_FORK_POISONED) {
+                impl_ = nullptr;
+                return cxx::Error::fork_poisoned;
+            }
+            if (rc != SLC_OK) {
+                return cxx::from_raw_error(rc);
+            }
+            s.backing_token = 0u;
+            s.backing_bytes = 0;
+            s.local_avail.store(0, std::memory_order_release);
+        }
+    }
+
+    if (any_in_use) {
+        return cxx::Error::busy;
+    }
+
+    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
+        impl_->shards[i].~ByteCacheShard();
+    }
+    detail::micro_aligned_free(impl_->shards);
+    impl_->shards = nullptr;
+    impl_->~ShardedByteCacheImpl();
+    detail::micro_aligned_free(impl_);
+    impl_ = nullptr;
+    return cxx::Status::ok();
+}
+
+} // namespace micro
+} // namespace sluice

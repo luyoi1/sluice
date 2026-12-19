@@ -1,0 +1,147 @@
+# Opt-in ultra-low-latency work-stealing & sharded byte-cache module (Sluice::micro).
+# Zero core ABI impact; links strictly against public Sluice::cxx and Threads::Threads.
+
+include(GNUInstallDirs)
+
+if(SLUICE_BUILD_SHARED)
+    add_library(sluice_micro SHARED)
+    target_compile_definitions(sluice_micro PRIVATE SLUICE_MICRO_BUILDING_DLL=1)
+else()
+    add_library(sluice_micro STATIC)
+    target_compile_definitions(sluice_micro PUBLIC SLUICE_MICRO_STATIC=1)
+endif()
+
+add_library(Sluice::micro ALIAS sluice_micro)
+
+target_sources(sluice_micro
+    PRIVATE
+        src/micro_fork_guard.cc
+        src/micro_pool.cc
+        src/sharded_byte_cache.cc
+)
+
+target_include_directories(sluice_micro
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_features(sluice_micro PUBLIC cxx_std_17)
+target_link_libraries(sluice_micro
+    PUBLIC
+        Sluice::cxx
+    PRIVATE
+        Threads::Threads
+)
+
+set_target_properties(sluice_micro PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME sluice_micro
+)
+
+if(APPLE AND SLUICE_BUILD_SHARED)
+    set_target_properties(sluice_micro PROPERTIES
+        INSTALL_NAME_DIR "@rpath"
+    )
+endif()
+
+if(MSVC)
+    target_compile_options(sluice_micro PRIVATE /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+    target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0)
+else()
+    target_compile_options(sluice_micro PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+    if(WIN32)
+        target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+endif()
+
+# Synchronize OS wait-on-address linkage on Windows
+if(WIN32)
+    target_link_libraries(sluice_micro PRIVATE Synchronization)
+endif()
+
+# Standard install/export (controls SluiceTargets-micro.cmake & sluice-micro.pc).
+# Do NOT pass -Wl,-exported_symbols_list with unmangled C++ names on macOS;
+# shared visibility is enforced via CXX_VISIBILITY_PRESET hidden + SLUICE_MICRO_API.
+if(COMMAND sluice_install_module)
+    sluice_install_module(
+        NAME micro
+        TARGET sluice_micro
+        PC_NAME micro
+        DESCRIPTION "Optional ultra-low-latency Chase-Lev work-stealing pool and sharded ByteGate cache for Sluice"
+    )
+else()
+    set_target_properties(sluice_micro PROPERTIES EXPORT_NAME micro)
+endif()
+
+if(SLUICE_BUILD_TESTS)
+    if(MSVC)
+        set(_slc_micro_test_opts /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+    else()
+        set(_slc_micro_test_opts -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
+    endif()
+
+    function(_sluice_micro_add_test tgt src)
+        add_executable(${tgt} "${src}")
+        target_link_libraries(${tgt} PRIVATE Sluice::micro Threads::Threads)
+        set_target_properties(${tgt} PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(${tgt} PRIVATE ${_slc_micro_test_opts})
+        add_test(NAME ${tgt} COMMAND ${tgt})
+        set_tests_properties(${tgt} PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+    endfunction()
+
+    _sluice_micro_add_test(test_micro_deque tests/test_micro_deque.cc)
+    _sluice_micro_add_test(test_micro_park_stress tests/test_micro_park_stress.cc)
+    _sluice_micro_add_test(test_micro_sharded_gate tests/test_micro_sharded_gate.cc)
+    _sluice_micro_add_test(test_micro_bridge_safety tests/test_micro_bridge_safety.cc)
+
+    # Zero-alloc verification with -DSLUICE_CXX_FORBID_HEAP_ALLOC=1 and malloc interposition
+    add_executable(test_micro_pool_zero_alloc
+        tests/test_micro_pool_zero_alloc.cc
+        "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+    )
+    target_link_libraries(test_micro_pool_zero_alloc PRIVATE Sluice::micro Threads::Threads ${CMAKE_DL_LIBS})
+    target_compile_definitions(test_micro_pool_zero_alloc PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    set_target_properties(test_micro_pool_zero_alloc PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
+        target_compile_options(test_micro_pool_zero_alloc PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    else()
+        target_compile_options(test_micro_pool_zero_alloc PRIVATE ${_slc_micro_test_opts})
+    endif()
+    add_test(NAME test_micro_pool_zero_alloc COMMAND test_micro_pool_zero_alloc)
+    set_tests_properties(test_micro_pool_zero_alloc PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(
+            NAME test_micro_includes
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_micro_includes.py"
+        )
+        set_tests_properties(test_micro_includes PROPERTIES LABELS "mod_micro" TIMEOUT 30)
+
+        add_test(
+            NAME test_micro_formal_deque
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_micro_deque.py"
+                    --run-self-test
+        )
+        set_tests_properties(test_micro_formal_deque PROPERTIES LABELS "mod_micro" TIMEOUT 30)
+    endif()
+endif()

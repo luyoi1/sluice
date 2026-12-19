@@ -1,0 +1,94 @@
+#ifndef SLUICE_MICRO_TASK_HPP
+#define SLUICE_MICRO_TASK_HPP
+
+#include <sluice/micro/config.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+namespace sluice {
+namespace micro {
+
+using MicroTaskFn = void (*)(void* ctx) noexcept;
+
+struct MicroTask {
+    MicroTaskFn fn = nullptr;
+    void* ctx = nullptr;
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return fn != nullptr; }
+};
+
+static_assert(sizeof(MicroTask) == 16u && alignof(MicroTask) == 8u,
+              "MicroTask must be 16 bytes and 8-byte aligned");
+static_assert(std::is_trivially_copyable_v<MicroTask>,
+              "MicroTask must be trivially copyable");
+
+struct MicroTaskNode {
+    static constexpr uint32_t kIdle = 0x4D49444Cu;  // "MIDL"
+    static constexpr uint32_t kArmed = 0x4D41524Du; // "MARM"
+
+    std::atomic<MicroTaskNode*> next{nullptr};
+    std::atomic<uint32_t> state{kIdle};
+    uint32_t reserved0{0u};
+    MicroTaskFn fn{nullptr};
+    void* ctx{nullptr};
+};
+
+static_assert(sizeof(MicroTaskNode) == 32u && alignof(MicroTaskNode) == 8u,
+              "MicroTaskNode must be 32 bytes and 8-byte aligned");
+static_assert(std::is_standard_layout_v<MicroTaskNode>,
+              "MicroTaskNode must be standard layout");
+static_assert(std::atomic<MicroTaskNode*>::is_always_lock_free,
+              "atomic<MicroTaskNode*> must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "atomic<uint32_t> must be lock-free");
+
+namespace detail {
+struct MicroPoolImpl;
+} // namespace detail
+
+// Cache-line isolated latch for fork-join and wait_helping().
+// NOTE: On Apple Silicon kMicroCacheLineBytes is 128B (exceeds cxx::coro::kMaxFrameAlignment=64B).
+// Do not place MicroLatch as a local variable inside a C++20 coroutine frame.
+class SLUICE_MICRO_API MicroLatch {
+public:
+    explicit MicroLatch(uint32_t initial_count = 0u) noexcept : count_(initial_count) {}
+
+    MicroLatch(const MicroLatch&) = delete;
+    MicroLatch& operator=(const MicroLatch&) = delete;
+    MicroLatch(MicroLatch&&) = delete;
+    MicroLatch& operator=(MicroLatch&&) = delete;
+
+    void reset(uint32_t count) noexcept {
+        count_.store(count, std::memory_order_release);
+    }
+
+    [[nodiscard]] uint32_t count() const noexcept {
+        return count_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool done() const noexcept {
+        return count_.load(std::memory_order_acquire) == 0u;
+    }
+
+    void count_down(uint32_t n = 1u) noexcept;
+    void wait() noexcept;
+
+private:
+    friend class MicroPool;
+    friend class MicroPoolRef;
+    friend struct detail::MicroPoolImpl;
+
+    alignas(kMicroCacheLineBytes) std::atomic<uint32_t> count_{0u};
+    std::atomic<uint32_t> waiters_{0u};
+};
+
+static_assert(alignof(MicroLatch) >= kMicroCacheLineBytes,
+              "MicroLatch must be cache-line aligned");
+
+} // namespace micro
+} // namespace sluice
+
+#endif // SLUICE_MICRO_TASK_HPP

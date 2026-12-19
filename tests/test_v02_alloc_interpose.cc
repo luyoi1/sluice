@@ -256,11 +256,11 @@ extern "C" void* memalign(std::size_t alignment, std::size_t sz) noexcept {
 }
 
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {
-    return g_malloc_calls.load(std::memory_order_relaxed);
+    return g_malloc_calls.load(std::memory_order_seq_cst);
 }
 
 extern "C" uint64_t sluice_test_free_calls() noexcept {
-    return g_free_calls.load(std::memory_order_relaxed);
+    return g_free_calls.load(std::memory_order_seq_cst);
 }
 
 extern "C" uint64_t sluice_test_posix_memalign_calls() noexcept {
@@ -342,11 +342,11 @@ DarwinMallocLoggerInstaller g_darwin_malloc_logger_installer;
 } // namespace
 
 extern "C" uint64_t sluice_test_malloc_calls() noexcept {
-    return g_malloc_calls.load(std::memory_order_relaxed);
+    return g_malloc_calls.load(std::memory_order_seq_cst);
 }
 
 extern "C" uint64_t sluice_test_free_calls() noexcept {
-    return g_free_calls.load(std::memory_order_relaxed);
+    return g_free_calls.load(std::memory_order_seq_cst);
 }
 
 extern "C" uint64_t sluice_test_posix_memalign_calls() noexcept {

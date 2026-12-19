@@ -999,6 +999,9 @@ void test_zero_malloc_active_deadlines() {
     a_short.abi_version = SLC_ABI_VERSION_1_3;
     a_short.queue_deadline_ms = 15;
 
+    /* Ensure main-thread TLS (e.g. Darwin dyld lazy TLV) is instantiated before m0. */
+    P1_CHECK(!slc_engine_in_worker_thread(eng));
+
     const uint64_t m0 = sluice_test_malloc_calls();
     for (size_t i = 0; i < kW; ++i) {
         slc_lease_token_t tok = 0;

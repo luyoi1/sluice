@@ -133,6 +133,9 @@ static void test_byte_gate_zero_alloc_and_overflow() {
         slc_lease_token_t hold = 0;
         OPT2_CHECK(slc_gate_try_acquire(gate, nullptr, 0u, SLC_LANE_FAST, kTotalBytes, &hold) == SLC_OK);
 
+        /* Ensure main-thread TLS (e.g. Darwin dyld lazy TLV) is instantiated before m0. */
+        OPT2_CHECK(!slc_engine_in_worker_thread(eng));
+
         const uint64_t m0 = sluice_test_malloc_calls();
         const uint64_t f0 = sluice_test_free_calls();
 
@@ -171,6 +174,9 @@ static void test_byte_gate_zero_alloc_and_overflow() {
 
         slc_lease_token_t hold = 0;
         OPT2_CHECK(slc_gate_try_acquire(gate, nullptr, 0u, SLC_LANE_FAST, kTotalBytes, &hold) == SLC_OK);
+
+        /* Ensure main-thread TLS (e.g. Darwin dyld lazy TLV) is instantiated before m0. */
+        OPT2_CHECK(!slc_engine_in_worker_thread(eng));
 
         const uint64_t m0 = sluice_test_malloc_calls();
         const uint64_t f0 = sluice_test_free_calls();
@@ -426,6 +432,9 @@ static void test_legacy_lane_plan2b_zero_alloc_and_fallback() {
         std::atomic<int> ran_count{0};
         LegacyLeafCtx lctx{&ran_count};
 
+        /* Ensure main-thread TLS (e.g. Darwin dyld lazy TLV) is instantiated before m0. */
+        OPT2_CHECK(!slc_engine_in_worker_thread(eng));
+
         const uint64_t m0 = sluice_test_malloc_calls();
         const uint64_t f0 = sluice_test_free_calls();
 
@@ -590,6 +599,9 @@ static void test_token_lane_overflow_zero_alloc() {
 
     slc_lane_permit_t held_permit{};
     OPT2_CHECK(slc_lane_try_acquire_permit(lane, nullptr, 0u, SLC_LANE_FAST, &held_permit) == SLC_OK);
+
+    /* Ensure main-thread TLS (e.g. Darwin dyld lazy TLV) is instantiated before m0. */
+    OPT2_CHECK(!slc_engine_in_worker_thread(eng));
 
     const uint64_t m0 = sluice_test_malloc_calls();
     const uint64_t f0 = sluice_test_free_calls();

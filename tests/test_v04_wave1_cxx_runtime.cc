@@ -43,7 +43,9 @@ int main() {
         RT_CHECK(gate_r.has_value());
         ByteGate gate = std::move(*gate_r);
 
-        /* Warm up main-thread TLS (GCC emutls / macOS dyld lazy TLV) before sampling m0 */
+        /* Warm up main-thread TLS (GCC emutls / macOS dyld lazy TLV) before sampling m0.
+         * try_acquire() alone does not touch g_tls_slot, so query in_worker_thread(). */
+        RT_CHECK(!eng.in_worker_thread());
         {
             auto warm = gate.try_acquire(LaneClass::fast, 256);
             RT_CHECK(warm.has_value());

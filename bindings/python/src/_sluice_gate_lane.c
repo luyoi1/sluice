@@ -26,11 +26,14 @@ static int lease_traverse(PySluiceLease *self, visitproc visit, void *arg) {
 }
 
 static int lease_clear(PySluiceLease *self) {
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok != UINT64_C(0) && self->gate_obj != NULL) {
+    if (atomic_load_explicit(&self->token, memory_order_acquire) != UINT64_C(0) &&
+        self->gate_obj != NULL) {
         PySluiceGate *g = (PySluiceGate *)self->gate_obj;
         if (slc_py_guard_enter(&g->guard)) {
-            (void)slc_gate_release(g->gate, (slc_lease_token_t)tok);
+            uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+            if (tok != UINT64_C(0)) {
+                (void)slc_gate_release(g->gate, (slc_lease_token_t)tok);
+            }
             slc_py_guard_leave(&g->guard);
         }
     }
@@ -70,16 +73,18 @@ static PyObject *lease_get_active(PySluiceLease *self, void *closure) {
 
 static PyObject *lease_release(PySluiceLease *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok == UINT64_C(0)) {
-        Py_RETURN_FALSE;
-    }
-    if (self->gate_obj == NULL) {
+    if (atomic_load_explicit(&self->token, memory_order_acquire) == UINT64_C(0) ||
+        self->gate_obj == NULL) {
         Py_RETURN_FALSE;
     }
     PySluiceGate *g = (PySluiceGate *)self->gate_obj;
     if (!slc_py_guard_enter(&g->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
+    }
+    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+    if (tok == UINT64_C(0)) {
+        slc_py_guard_leave(&g->guard);
+        Py_RETURN_FALSE;
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
@@ -723,13 +728,18 @@ static PyObject *permit_get_active(PySluicePermit *self, void *closure) {
 
 static PyObject *permit_release(PySluicePermit *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok == UINT64_C(0) || self->lane_obj == NULL) {
+    if (atomic_load_explicit(&self->token, memory_order_acquire) == UINT64_C(0) ||
+        self->lane_obj == NULL) {
         Py_RETURN_FALSE;
     }
     PySluiceLane *ln = (PySluiceLane *)self->lane_obj;
     if (!slc_py_guard_enter(&ln->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
+    }
+    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+    if (tok == UINT64_C(0)) {
+        slc_py_guard_leave(&ln->guard);
+        Py_RETURN_FALSE;
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS

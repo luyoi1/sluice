@@ -48,9 +48,10 @@ from sluice.asyncio import AsyncCompletionQueue
 
 
 def _count_open_fds() -> int:
-    fd_dir = Path("/dev/fd")
-    if fd_dir.is_dir():
-        return len(os.listdir(fd_dir))
+    for candidate in ("/proc/self/fd", "/dev/fd"):
+        fd_dir = Path(candidate)
+        if fd_dir.is_dir():
+            return len(os.listdir(fd_dir))
     return -1
 
 
@@ -73,6 +74,15 @@ class TestCoreSync(unittest.TestCase):
         t1 = monotonic_now_ns()
         self.assertGreaterEqual(t1, t0)
         self.assertEqual(thread_context_flags(), 0)
+
+    def test_free_threaded_gil_remains_disabled(self) -> None:
+        import sysconfig
+
+        if sysconfig.get_config_var("Py_GIL_DISABLED") == 1 and hasattr(sys, "_is_gil_enabled"):
+            self.assertFalse(
+                sys._is_gil_enabled(),
+                "sluice extension unexpectedly re-enabled the GIL on a Py_GIL_DISABLED build",
+            )
 
     def test_engine_lifecycle_and_busy_guard(self) -> None:
         with Engine(compute_threads=2, enable_latency_hist=True) as eng:
@@ -412,6 +422,26 @@ class TestAsyncioCQ(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_eventfd_repeated_cycles_no_fd_leak(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                fd_before = _count_open_fds()
+                for cycle in range(30):
+                    async with AsyncCompletionQueue() as ac:
+                        await ac.sleep_ms(eng, 1)
+                        # Exercise raw Timer + drain cycle too.
+                        tm = Timer(eng, ac.cq)
+                        tm.arm_after_ms(1, user_tag=1000 + cycle)
+                        await asyncio.sleep(0.005)
+                        ac._drain_and_dispatch()
+                        tm.close()
+                gc.collect()
+                if fd_before >= 0:
+                    fd_after = _count_open_fds()
+                    self.assertEqual(fd_after, fd_before)
+
+        asyncio.run(_run())
+
 
 class TestMTStressAndFork(unittest.TestCase):
     """Suite 4: GIL-release concurrency, close-vs-op stress, release race, POSIX fork()."""
@@ -478,13 +508,18 @@ class TestMTStressAndFork(unittest.TestCase):
                             st = gate.stats()
                             _ = st["used_bytes"]
                             lease = gate.try_acquire(10)
-                            if lease is not None:
-                                lease.release()
                         except (SluiceBusyError, SluiceEngineClosingError):
                             return
                         except BaseException as exc:  # pragma: no cover
                             errors.append(exc)
                             return
+                        if lease is not None:
+                            for _ in range(100):
+                                try:
+                                    lease.release()
+                                    break
+                                except (SluiceBusyError, SluiceEngineClosingError):
+                                    time.sleep(0.0001)
 
                 t = threading.Thread(target=_hammer)
                 t.start()
@@ -499,6 +534,108 @@ class TestMTStressAndFork(unittest.TestCase):
                 t.join(timeout=10.0)
                 gate.close()
                 self.assertEqual(errors, [])
+
+    def test_eight_thread_mixed_stress_and_cq_close_race(self) -> None:
+        fd_before = _count_open_fds()
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=160, fast_reserve_bytes=40)
+            lane = ResourceLane(eng, capacity_k=4, fast_reserve_k=1)
+            total_per_thread = 120
+            total_items = 8 * total_per_thread
+            comm = OrderedCommitter(eng, max_reorder_window=total_items, total_items=total_items)
+            errors: list[BaseException] = []
+            errors_lock = threading.Lock()
+            drained_items: list[tuple[int, int]] = []
+            drain_stop = threading.Event()
+
+            def _drainer() -> None:
+                try:
+                    while not drain_stop.is_set():
+                        chunk = comm.drain_ready(max_items=64)
+                        if chunk:
+                            drained_items.extend(chunk)
+                        else:
+                            time.sleep(0.0005)
+                    while True:
+                        chunk = comm.drain_ready(max_items=256)
+                        if not chunk:
+                            break
+                        drained_items.extend(chunk)
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            def _producer(tid: int) -> None:
+                try:
+                    for i in range(total_per_thread):
+                        ord_val = tid * total_per_thread + i
+                        cls = LaneClass.FAST if (i % 2 == 0) else LaneClass.SLOW
+                        with gate.acquire(10, cls=cls, ordinal=ord_val):
+                            with lane.acquire_permit(cls=cls, ordinal=ord_val):
+                                while not comm.try_submit(ord_val, ord_val):
+                                    time.sleep(0.0002)
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            drainer = threading.Thread(target=_drainer)
+            producers = [threading.Thread(target=_producer, args=(tid,)) for tid in range(8)]
+            drainer.start()
+            for t in producers:
+                t.start()
+            for t in producers:
+                t.join(timeout=30.0)
+                self.assertFalse(t.is_alive())
+            drain_stop.set()
+            drainer.join(timeout=30.0)
+            self.assertFalse(drainer.is_alive())
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(drained_items), total_items)
+            self.assertEqual([k for k, _ in drained_items], list(range(total_items)))
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            self.assertEqual(gate.stats()["used_bytes"], 0)
+            self.assertEqual(lane.stats()["active_permits"], 0)
+            comm.close()
+
+            # Concurrent CQ.close() racing 8 threads calling stats()/drain()/fileno().
+            for _ in range(15):
+                cq = CompletionQueue()
+                cq_stop = threading.Event()
+                cq_errors: list[BaseException] = []
+
+                def _cq_hammer() -> None:
+                    while not cq_stop.is_set():
+                        try:
+                            _ = cq.stats()
+                            _ = cq.drain(8)
+                        except (SluiceBusyError, SluiceEngineClosingError):
+                            return
+                        except BaseException as exc:
+                            cq_errors.append(exc)
+                            return
+
+                hammers = [threading.Thread(target=_cq_hammer) for _ in range(8)]
+                for t in hammers:
+                    t.start()
+                time.sleep(0.001)
+                for _attempt in range(200):
+                    try:
+                        cq.close()
+                        break
+                    except SluiceBusyError:
+                        continue
+                cq_stop.set()
+                for t in hammers:
+                    t.join(timeout=10.0)
+                cq.close()
+                self.assertEqual(cq_errors, [])
+
+            lane.close()
+            gate.close()
+        gc.collect()
+        if fd_before >= 0:
+            self.assertEqual(_count_open_fds(), fd_before)
 
     @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork() required")
     def test_fork_cloexec_and_poisoned_child(self) -> None:

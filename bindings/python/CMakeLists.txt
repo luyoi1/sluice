@@ -94,6 +94,17 @@ foreach(_py_file IN ITEMS __init__.py asyncio.py)
     )
 endforeach()
 
+# Install rules for CMake install & scikit-build-core wheel builds.
+install(TARGETS _sluice_ext
+    LIBRARY DESTINATION sluice
+    RUNTIME DESTINATION sluice
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/__init__.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
+    DESTINATION sluice
+)
+
 # Standalone builds need enable_testing() / include(CTest).
 if(PROJECT_IS_TOP_LEVEL)
     include(CTest)

@@ -1,0 +1,26 @@
+# KNOWN_LIMITATIONS — `modules/control` (`Sluice::control`)
+
+1. **Caller-Driven Control Loop (Zero Hidden Threads)**:
+   - `AdaptiveLaneController::step()` and `AdaptiveGateController::step()` do not spawn background threads. Callers invoke `step(now_ns)` periodically (e.g., from a task posted by `SLUICE_1.7` `Timer` onto `Engine`, a `NetLoop` tick, or a dedicated control coroutine).
+   - Calling `step()` directly from inside `CompletionQueue::wake_fn` (`SLC_THREAD_CTX_IN_WAKE_FN`) or a `TimerHeap` callback (`SLC_THREAD_CTX_IN_TIMER`) is rejected with `Error::would_deadlock`.
+
+2. **Relaxed-Atomic Cumulative Histogram Snapshots**:
+   - Core's 24-bucket `slc_latency_hist_t` uses relaxed atomics without a snapshot lock. `HistogramDelta::diff()` uses saturating per-bucket subtraction and recomputes `count = sum(buckets[0..23])` so bucket sums are always consistent.
+   - Under heavy concurrent writes, `delta_sum_us` may briefly skew relative to `count`; if `count == 0`, `HistogramDelta` forces `sum_us = 0` and `max_us = 0`.
+   - Bucket 23 (`[2^22, +inf)` µs) only interpolates upward when `cur.max_us > prev.max_us && cur.max_us > 2^22`; otherwise it returns the conservative lower bound `4,194,304` µs.
+
+3. **`ByteGate::set_budget()` Safety Floor (`SLUICE_1.5`)**:
+   - When `clamp_oversized == false`, shrinking `total_bytes` below a queued op's `eff_bytes` immediately evicts it with `SLC_ERR_OVER_BUDGET`. `AdaptiveGateConfig` enforces `min_budget_bytes > 0`, and callers must set `min_budget_bytes >= max_expected_request_bytes`.
+
+4. **`CircuitBreaker` Packed Word & Sliding Window Bounds**:
+   - `half_open_inflight` and `half_open_success_threshold` are bounded to `[1, 16383]` (14-bit field).
+   - `open_gen` is a 48-bit monotonic counter (wraps after ~2.8 × 10^14 Open transitions).
+   - Each of the up to 16 sliding buckets packs `[epoch_tag:24 | total:20 | failures:20]` with saturating counters (max `1,048,575` calls per single bucket slice). At 100 ms per bucket, the 24-bit epoch tag wraps after ~19.4 days of continuous uptime without bucket activity; busy buckets naturally refresh their tags.
+   - If `record_failure()` / `record_success()` for a `Closed` permit is delayed across an `Open -> HalfOpen -> Closed` cycle, `open_gen` verification prevents it from mutating state transitions or triggering false opens. A very late write that passed the initial `Closed` check just before a full cycle could add at most one stale sample to the bucket array (statistical noise only, no safety hazard).
+
+5. **`GcraRateLimiter` Integer Nanosecond Quantization**:
+   - Exact emission costs and burst tolerance are computed via overflow-safe 128-bit ceiling division (`ceil(units * period_ns / rate_units)`). For non-dividing rates where `period_ns < rate_units`, long-term throughput is strictly conservative (`<= rate_units / period_ns`) within 1 ns per request.
+   - A single request with `cost > burst_units` is always rejected with `exceeds_burst = true` and `retry_after_ns = UINT64_MAX`.
+
+6. **No Built-in Coroutine Racer / Hedged Requests**:
+   - Hedging is intentionally left to higher-level composition (e.g., `Sluice::coro_ext` `select` + `RetryBudget::try_consume_retry()`) to avoid implicit module-to-module coupling.

@@ -1,0 +1,107 @@
+# Header-only opt-in C++20 coroutine extension module (Sluice::coro_ext)
+# Zero external dependencies; depends strictly on public Sluice::cxx_coro.
+
+include(GNUInstallDirs)
+
+add_library(sluice_coro_ext INTERFACE)
+add_library(Sluice::coro_ext ALIAS sluice_coro_ext)
+
+target_include_directories(sluice_coro_ext
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_compile_features(sluice_coro_ext INTERFACE cxx_std_20)
+target_link_libraries(sluice_coro_ext INTERFACE Sluice::cxx_coro)
+
+sluice_install_module(
+    NAME coro_ext
+    TARGET sluice_coro_ext
+    PC_NAME coro-ext
+    HEADER_ONLY
+    DESCRIPTION "Sluice optional zero-alloc C++20 coroutine channels and generators"
+)
+
+if(SLUICE_BUILD_TESTS)
+    find_package(Threads REQUIRED)
+
+    function(_sluice_coro_ext_add_test_pair base_name src_file)
+        # No-exceptions, no-RTTI, zero-heap-alloc variant
+        add_executable(${base_name} "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
+        target_link_libraries(${base_name} PRIVATE Sluice::coro_ext Threads::Threads)
+        set_target_properties(${base_name} PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(${base_name} PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+        target_compile_definitions(${base_name} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+        sluice_apply_coro_ubsan_workaround(${base_name})
+        add_test(NAME ${base_name} COMMAND ${base_name})
+        set_tests_properties(${base_name} PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+
+        # Exceptions-enabled parity variant
+        set(exc_name "${base_name}_exc")
+        add_executable(${exc_name} "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}")
+        target_link_libraries(${exc_name} PRIVATE Sluice::coro_ext Threads::Threads)
+        set_target_properties(${exc_name} PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(${exc_name} PRIVATE
+            ${SLUICE_TEST_COMPILE_OPTIONS}
+            $<$<BOOL:${MSVC}>:/WX>
+        )
+        sluice_apply_coro_ubsan_workaround(${exc_name})
+        add_test(NAME ${exc_name} COMMAND ${exc_name})
+        set_tests_properties(${exc_name} PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+    endfunction()
+
+    _sluice_coro_ext_add_test_pair(test_v011_coro_channel "tests/test_v011_coro_channel.cc")
+    _sluice_coro_ext_add_test_pair(test_v011_coro_generator "tests/test_v011_coro_generator.cc")
+
+    # Negative-compile guards
+    add_library(sluice_coro_ext_cap0_neg OBJECT EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v011_coro_ext_cap0_neg.cc"
+    )
+    target_link_libraries(sluice_coro_ext_cap0_neg PRIVATE Sluice::coro_ext)
+    set_target_properties(sluice_coro_ext_cap0_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_coro_ext_cap0_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    add_test(
+        NAME test_v011_coro_ext_cap0_neg
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_coro_ext_cap0_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=Capacity must be >= 1"
+                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+    set_tests_properties(test_v011_coro_ext_cap0_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+
+    add_library(sluice_coro_ext_heap_neg OBJECT EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v011_coro_ext_heap_neg.cc"
+    )
+    target_link_libraries(sluice_coro_ext_heap_neg PRIVATE Sluice::coro_ext)
+    set_target_properties(sluice_coro_ext_heap_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_coro_ext_heap_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_coro_ext_heap_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_v011_coro_ext_heap_neg
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_coro_ext_heap_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=Default heap allocation for sluice::coro_ext::AsyncGenerator is disabled"
+                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+    set_tests_properties(test_v011_coro_ext_heap_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+endif()

@@ -574,8 +574,9 @@ cxx::Status ShardedByteCache::close() noexcept {
         if (r > 0) {
             s.local_avail.fetch_add(r, std::memory_order_acq_rel);
         }
-        const int64_t avail = s.local_avail.load(std::memory_order_acquire);
-        if (avail != s.backing_bytes) {
+        int64_t expected = s.backing_bytes;
+        if (!s.local_avail.compare_exchange_strong(
+                expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
             any_in_use = true;
             continue;
         }
@@ -586,11 +587,11 @@ cxx::Status ShardedByteCache::close() noexcept {
                 return cxx::Error::fork_poisoned;
             }
             if (rc != SLC_OK) {
+                s.local_avail.fetch_add(s.backing_bytes, std::memory_order_release);
                 return cxx::from_raw_error(rc);
             }
             s.backing_token = 0u;
             s.backing_bytes = 0;
-            s.local_avail.store(0, std::memory_order_release);
         }
     }
 

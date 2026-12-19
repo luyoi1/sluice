@@ -1,0 +1,175 @@
+#ifndef SLUICE_TELEMETRY_WIRE_HPP
+#define SLUICE_TELEMETRY_WIRE_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+namespace sluice {
+namespace telemetry {
+
+// Zero-dependency Protobuf wire-format encoder targeting std::string.
+// Compatible with C++17, -fno-exceptions, -fno-rtti.
+class WireWriter {
+public:
+    WireWriter() noexcept = default;
+    explicit WireWriter(std::size_t reserve_bytes) {
+        buf_.reserve(reserve_bytes);
+    }
+
+    void clear() noexcept { buf_.clear(); }
+    std::size_t size() const noexcept { return buf_.size(); }
+    bool empty() const noexcept { return buf_.empty(); }
+    const std::string& data() const noexcept { return buf_; }
+    std::string& mutable_data() noexcept { return buf_; }
+    std::string take() noexcept {
+        std::string out;
+        out.swap(buf_);
+        return out;
+    }
+
+    void reserve(std::size_t n) { buf_.reserve(n); }
+
+    void write_raw(const void* ptr, std::size_t len) {
+        if (len != 0u) {
+            buf_.append(static_cast<const char*>(ptr), len);
+        }
+    }
+
+    void write_varint(uint64_t val) {
+        char tmp[10];
+        std::size_t n = 0u;
+        while (val >= 0x80u) {
+            tmp[n++] = static_cast<char>((val & 0x7Fu) | 0x80u);
+            val >>= 7u;
+        }
+        tmp[n++] = static_cast<char>(val);
+        buf_.append(tmp, n);
+    }
+
+    void write_tag(uint32_t field_number, uint32_t wire_type) {
+        write_varint((static_cast<uint64_t>(field_number) << 3u) | (wire_type & 0x7u));
+    }
+
+    void write_uint64(uint32_t field_number, uint64_t val) {
+        write_tag(field_number, 0u);
+        write_varint(val);
+    }
+
+    void write_int64(uint32_t field_number, int64_t val) {
+        write_tag(field_number, 0u);
+        write_varint(static_cast<uint64_t>(val));
+    }
+
+    void write_uint32(uint32_t field_number, uint32_t val) {
+        write_tag(field_number, 0u);
+        write_varint(static_cast<uint64_t>(val));
+    }
+
+    void write_int32(uint32_t field_number, int32_t val) {
+        write_tag(field_number, 0u);
+        write_varint(static_cast<uint64_t>(static_cast<int64_t>(val)));
+    }
+
+    void write_bool(uint32_t field_number, bool val) {
+        write_tag(field_number, 0u);
+        write_varint(val ? 1u : 0u);
+    }
+
+    void write_fixed64_le(uint64_t val) {
+        char tmp[8];
+        for (int i = 0; i < 8; ++i) {
+            tmp[i] = static_cast<char>((val >> (i * 8)) & 0xFFu);
+        }
+        buf_.append(tmp, 8u);
+    }
+
+    void write_fixed64(uint32_t field_number, uint64_t val) {
+        write_tag(field_number, 1u);
+        write_fixed64_le(val);
+    }
+
+    void write_sfixed64(uint32_t field_number, int64_t val) {
+        write_tag(field_number, 1u);
+        write_fixed64_le(static_cast<uint64_t>(val));
+    }
+
+    void write_double_le(double val) {
+        uint64_t bits = 0u;
+        std::memcpy(&bits, &val, sizeof(bits));
+        write_fixed64_le(bits);
+    }
+
+    void write_double(uint32_t field_number, double val) {
+        write_tag(field_number, 1u);
+        write_double_le(val);
+    }
+
+    void write_bytes(uint32_t field_number, const void* ptr, std::size_t len) {
+        write_tag(field_number, 2u);
+        write_varint(static_cast<uint64_t>(len));
+        write_raw(ptr, len);
+    }
+
+    void write_string(uint32_t field_number, std::string_view s) {
+        write_bytes(field_number, s.data(), s.size());
+    }
+
+    void write_message(uint32_t field_number, const WireWriter& sub) {
+        write_bytes(field_number, sub.buf_.data(), sub.buf_.size());
+    }
+
+    void write_message(uint32_t field_number, std::string_view serialized) {
+        write_bytes(field_number, serialized.data(), serialized.size());
+    }
+
+    void write_packed_fixed64(uint32_t field_number, const uint64_t* vals, std::size_t count) {
+        if (count == 0u) {
+            return;
+        }
+        write_tag(field_number, 2u);
+        write_varint(static_cast<uint64_t>(count * 8u));
+        for (std::size_t i = 0u; i < count; ++i) {
+            write_fixed64_le(vals[i]);
+        }
+    }
+
+    void write_packed_double(uint32_t field_number, const double* vals, std::size_t count) {
+        if (count == 0u) {
+            return;
+        }
+        write_tag(field_number, 2u);
+        write_varint(static_cast<uint64_t>(count * 8u));
+        for (std::size_t i = 0u; i < count; ++i) {
+            write_double_le(vals[i]);
+        }
+    }
+
+    // Write a single Trace.packet (field 1, LEN) framing a TracePacket payload.
+    void write_trace_packet(const WireWriter& packet) {
+        write_message(1u, packet);
+    }
+
+private:
+    std::string buf_;
+};
+
+// Streaming callback sink variant (zero-allocation when caller provides buffer/sink).
+template <typename SinkFn>
+inline void write_varint_to(uint64_t val, SinkFn&& sink) {
+    char tmp[10];
+    std::size_t n = 0u;
+    while (val >= 0x80u) {
+        tmp[n++] = static_cast<char>((val & 0x7Fu) | 0x80u);
+        val >>= 7u;
+    }
+    tmp[n++] = static_cast<char>(val);
+    sink(tmp, n);
+}
+
+} // namespace telemetry
+} // namespace sluice
+
+#endif // SLUICE_TELEMETRY_WIRE_HPP

@@ -1,0 +1,852 @@
+#ifndef SLUICE_TELEMETRY_OTLP_HPP
+#define SLUICE_TELEMETRY_OTLP_HPP
+
+#include <sluice/sluice_c.h>
+#include <sluice/telemetry/pftrace.hpp>
+#include <sluice/telemetry/prometheus.hpp>
+#include <sluice/telemetry/wire.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace sluice {
+namespace telemetry {
+
+namespace otlp_detail {
+
+inline void append_json_escaped(std::string& out, std::string_view s) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b");  break;
+            case '\f': out.append("\\f");  break;
+            case '\n': out.append("\\n");  break;
+            case '\r': out.append("\\r");  break;
+            case '\t': out.append("\\t");  break;
+            default:
+                if (c < 0x20u) {
+                    char esc[8];
+                    std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(esc);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+inline void append_json_u64_str(std::string& out, uint64_t v) {
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "\"%llu\"",
+                                static_cast<unsigned long long>(v));
+    if (n > 0) out.append(buf, static_cast<std::size_t>(n));
+}
+
+inline void append_json_i64_str(std::string& out, int64_t v) {
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "\"%lld\"",
+                                static_cast<long long>(v));
+    if (n > 0) out.append(buf, static_cast<std::size_t>(n));
+}
+
+inline void append_json_double(std::string& out, double v) {
+    if (!std::isfinite(v)) {
+        out.append("0");
+        return;
+    }
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%.12g", v);
+    if (n <= 0) {
+        out.push_back('0');
+        return;
+    }
+    const std::size_t len = static_cast<std::size_t>(n) < sizeof(buf)
+        ? static_cast<std::size_t>(n)
+        : (sizeof(buf) - 1u);
+    for (std::size_t i = 0u; i < len; ++i) {
+        out.push_back(buf[i] == ',' ? '.' : buf[i]);
+    }
+}
+
+inline void append_hex(std::string& out, const uint8_t* bytes, std::size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (std::size_t i = 0u; i < len; ++i) {
+        out.push_back(kHex[(bytes[i] >> 4u) & 0xFu]);
+        out.push_back(kHex[bytes[i] & 0xFu]);
+    }
+}
+
+inline void put_be64(uint8_t* dst, uint64_t val) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((val >> ((7 - i) * 8)) & 0xFFu);
+    }
+}
+
+// Deterministic non-zero 16-byte OTLP trace_id and 8-byte span_id derivations.
+inline std::array<uint8_t, 16> make_trace_id(uint64_t hi, uint64_t lo) noexcept {
+    std::array<uint8_t, 16> id{};
+    if (hi == 0u && lo == 0u) {
+        lo = 1u;
+    }
+    put_be64(id.data(), hi);
+    put_be64(id.data() + 8u, lo);
+    return id;
+}
+
+inline std::array<uint8_t, 8> make_span_id(uint64_t seed) noexcept {
+    std::array<uint8_t, 8> id{};
+    uint64_t v = (seed != 0u) ? seed : 1u;
+    // SplitMix64 finalizer for uniform non-colliding IDs
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    v = v ^ (v >> 31u);
+    if (v == 0u) v = 1u;
+    put_be64(id.data(), v);
+    return id;
+}
+
+// Wire helpers for OTLP KeyValue / AnyValue
+inline void write_pb_kv_str(WireWriter& parent, uint32_t field,
+                            std::string_view k, std::string_view v) {
+    WireWriter av;
+    av.write_string(1u, v); // AnyValue.string_value = 1
+    WireWriter kv;
+    kv.write_string(1u, k);
+    kv.write_message(2u, av);
+    parent.write_message(field, kv);
+}
+
+inline void write_pb_kv_int(WireWriter& parent, uint32_t field,
+                            std::string_view k, int64_t v) {
+    WireWriter av;
+    av.write_int64(3u, v); // AnyValue.int_value = 3
+    WireWriter kv;
+    kv.write_string(1u, k);
+    kv.write_message(2u, av);
+    parent.write_message(field, kv);
+}
+
+inline void append_json_kv_str(std::string& out, std::string_view k, std::string_view v) {
+    out.append("{\"key\":");
+    append_json_escaped(out, k);
+    out.append(",\"value\":{\"stringValue\":");
+    append_json_escaped(out, v);
+    out.append("}}");
+}
+
+inline void append_json_kv_int(std::string& out, std::string_view k, int64_t v) {
+    out.append("{\"key\":");
+    append_json_escaped(out, k);
+    out.append(",\"value\":{\"intValue\":");
+    append_json_i64_str(out, v);
+    out.append("}}");
+}
+
+struct OtlpAttr {
+    std::string key;
+    std::string str_val;
+    int64_t int_val = 0;
+    bool is_int = false;
+};
+
+struct OtlpDataPoint {
+    std::vector<OtlpAttr> attrs;
+    int64_t value = 0;
+};
+
+struct OtlpHistPoint {
+    std::vector<OtlpAttr> attrs;
+    ConsistentHistogram hist{};
+};
+
+struct OtlpMetric {
+    std::string name;
+    std::string description;
+    std::string unit;
+    enum class Kind { Gauge, Sum, Histogram } kind = Kind::Gauge;
+    bool is_monotonic = false;
+    std::vector<OtlpDataPoint> points;
+    std::vector<OtlpHistPoint> hist_points;
+};
+
+inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
+    std::vector<OtlpMetric> metrics;
+    auto push_gauge = [&](std::string name, std::string desc, std::string unit,
+                          std::vector<OtlpDataPoint> pts) {
+        if (!pts.empty()) {
+            OtlpMetric m;
+            m.name = std::move(name);
+            m.description = std::move(desc);
+            m.unit = std::move(unit);
+            m.kind = OtlpMetric::Kind::Gauge;
+            m.points = std::move(pts);
+            metrics.push_back(std::move(m));
+        }
+    };
+    auto push_sum = [&](std::string name, std::string desc, std::string unit,
+                        std::vector<OtlpDataPoint> pts) {
+        if (!pts.empty()) {
+            OtlpMetric m;
+            m.name = std::move(name);
+            m.description = std::move(desc);
+            m.unit = std::move(unit);
+            m.kind = OtlpMetric::Kind::Sum;
+            m.is_monotonic = true;
+            m.points = std::move(pts);
+            metrics.push_back(std::move(m));
+        }
+    };
+    auto push_hist = [&](std::string name, std::string desc,
+                         std::vector<OtlpHistPoint> pts) {
+        if (!pts.empty()) {
+            OtlpMetric m;
+            m.name = std::move(name);
+            m.description = std::move(desc);
+            m.unit = "us";
+            m.kind = OtlpMetric::Kind::Histogram;
+            m.hist_points = std::move(pts);
+            metrics.push_back(std::move(m));
+        }
+    };
+
+    auto sa = [](std::string k, std::string v) {
+        return OtlpAttr{std::move(k), std::move(v), 0, false};
+    };
+
+    // --- Engine ---
+    if (!snap.engines.empty()) {
+        std::vector<OtlpDataPoint> workers, closing, active, tracked, queued, completed, dropped;
+        std::vector<OtlpHistPoint> qw_hist, ex_hist;
+        for (const auto& e : snap.engines) {
+            workers.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.stats.worker_count)});
+            closing.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.stats.closing)});
+            active.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.stats.active_tasks)});
+            tracked.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.stats.tracked_ops)});
+            queued.push_back({{sa("engine", e.name), sa("queue", "p0")}, static_cast<int64_t>(e.stats.queued_p0)});
+            queued.push_back({{sa("engine", e.name), sa("queue", "p1_fast")}, static_cast<int64_t>(e.stats.queued_p1_fast)});
+            queued.push_back({{sa("engine", e.name), sa("queue", "p1_slow")}, static_cast<int64_t>(e.stats.queued_p1_slow)});
+            queued.push_back({{sa("engine", e.name), sa("queue", "p2_fast")}, static_cast<int64_t>(e.stats.queued_p2_fast)});
+            queued.push_back({{sa("engine", e.name), sa("queue", "p2_slow")}, static_cast<int64_t>(e.stats.queued_p2_slow)});
+            completed.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.stats.completed_tasks)});
+            if (e.has_trace_dropped) {
+                dropped.push_back({{sa("engine", e.name)}, static_cast<int64_t>(e.trace_dropped_events)});
+            }
+            if (e.has_latency) {
+                qw_hist.push_back({{sa("engine", e.name)}, normalize_latency_hist(e.latency.queue_wait)});
+                ex_hist.push_back({{sa("engine", e.name)}, normalize_latency_hist(e.latency.exec)});
+            }
+        }
+        push_gauge("sluice.engine.worker_count", "Configured Engine worker thread count.", "1", std::move(workers));
+        push_gauge("sluice.engine.closing", "1 if Engine is closing, else 0.", "1", std::move(closing));
+        push_gauge("sluice.engine.active_tasks", "Currently executing Engine tasks.", "1", std::move(active));
+        push_gauge("sluice.engine.tracked_ops", "Tracked in-flight async operations.", "1", std::move(tracked));
+        push_gauge("sluice.engine.queued_tasks", "Queued tasks by priority/lane queue.", "1", std::move(queued));
+        push_sum("sluice.engine.completed_tasks", "Total completed Engine tasks.", "1", std::move(completed));
+        push_sum("sluice.engine.trace_dropped_events", "Total TraceRing events dropped.", "1", std::move(dropped));
+        push_hist("sluice.engine.queue_wait_duration", "Engine queue wait latency (microseconds).", std::move(qw_hist));
+        push_hist("sluice.engine.exec_duration", "Engine execution latency (microseconds).", std::move(ex_hist));
+    }
+
+    // --- ByteGate ---
+    if (!snap.gates.empty()) {
+        std::vector<OtlpDataPoint> total_b, fast_b, used_b, used_s_b, q_b, leases, waiters;
+        std::vector<OtlpDataPoint> grants, cancels, skips, overloaded, expired;
+        std::vector<OtlpHistPoint> w_hist;
+        for (const auto& g : snap.gates) {
+            total_b.push_back({{sa("gate", g.name)}, g.stats.total_bytes});
+            fast_b.push_back({{sa("gate", g.name)}, g.stats.fast_reserve_bytes});
+            used_b.push_back({{sa("gate", g.name)}, g.stats.used_bytes});
+            used_s_b.push_back({{sa("gate", g.name)}, g.stats.used_slow_bytes});
+            q_b.push_back({{sa("gate", g.name)}, g.stats.queued_bytes});
+            leases.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.active_leases)});
+            waiters.push_back({{sa("gate", g.name), sa("lane", "fast")}, static_cast<int64_t>(g.stats.queued_fast)});
+            waiters.push_back({{sa("gate", g.name), sa("lane", "slow")}, static_cast<int64_t>(g.stats.queued_slow)});
+            grants.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.total_grants)});
+            cancels.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.total_cancellations)});
+            skips.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.fast_skips_observed)});
+            overloaded.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.total_overloaded)});
+            expired.push_back({{sa("gate", g.name)}, static_cast<int64_t>(g.stats.total_deadline_expired)});
+            if (g.has_latency) {
+                w_hist.push_back({{sa("gate", g.name)}, normalize_latency_hist(g.wait_hist)});
+            }
+        }
+        push_gauge("sluice.gate.total_bytes", "Total ByteGate capacity.", "By", std::move(total_b));
+        push_gauge("sluice.gate.fast_reserve_bytes", "Reserved fast-lane bytes.", "By", std::move(fast_b));
+        push_gauge("sluice.gate.used_bytes", "Currently leased bytes.", "By", std::move(used_b));
+        push_gauge("sluice.gate.used_slow_bytes", "Currently leased slow-lane bytes.", "By", std::move(used_s_b));
+        push_gauge("sluice.gate.queued_bytes", "Total queued waiter bytes.", "By", std::move(q_b));
+        push_gauge("sluice.gate.active_leases", "Active ByteGate lease count.", "1", std::move(leases));
+        push_gauge("sluice.gate.queued_waiters", "Queued ByteGate waiters by lane.", "1", std::move(waiters));
+        push_sum("sluice.gate.grants", "Total ByteGate grants.", "1", std::move(grants));
+        push_sum("sluice.gate.cancellations", "Total ByteGate cancellations.", "1", std::move(cancels));
+        push_sum("sluice.gate.fast_skips", "Total anti-starvation fast skips.", "1", std::move(skips));
+        push_sum("sluice.gate.overloaded", "Total ByteGate overload rejections.", "1", std::move(overloaded));
+        push_sum("sluice.gate.deadline_expired", "Total ByteGate deadline expirations.", "1", std::move(expired));
+        push_hist("sluice.gate.wait_duration", "ByteGate wait latency (microseconds).", std::move(w_hist));
+    }
+
+    // --- ResourceLane ---
+    if (!snap.lanes.empty()) {
+        std::vector<OtlpDataPoint> cap, lim, fast_r, act, waiters, runs, cancels, overloaded, expired;
+        std::vector<OtlpHistPoint> w_hist, e_hist;
+        for (const auto& l : snap.lanes) {
+            cap.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.capacity_k)});
+            lim.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.active_limit_k)});
+            fast_r.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.fast_reserve_k)});
+            act.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.active_permits)});
+            waiters.push_back({{sa("lane_name", l.name), sa("lane", "fast")}, static_cast<int64_t>(l.stats.queued_fast)});
+            waiters.push_back({{sa("lane_name", l.name), sa("lane", "slow")}, static_cast<int64_t>(l.stats.queued_slow)});
+            runs.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.total_runs)});
+            cancels.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.total_cancellations)});
+            overloaded.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.total_overloaded)});
+            expired.push_back({{sa("lane_name", l.name)}, static_cast<int64_t>(l.stats.total_deadline_expired)});
+            if (l.has_latency) {
+                w_hist.push_back({{sa("lane_name", l.name)}, normalize_latency_hist(l.latency.wait)});
+                e_hist.push_back({{sa("lane_name", l.name)}, normalize_latency_hist(l.latency.exec)});
+            }
+        }
+        push_gauge("sluice.lane.capacity_permits", "Physical permit capacity.", "1", std::move(cap));
+        push_gauge("sluice.lane.active_limit_permits", "Soft active permit limit.", "1", std::move(lim));
+        push_gauge("sluice.lane.fast_reserve_permits", "Reserved fast-lane permits.", "1", std::move(fast_r));
+        push_gauge("sluice.lane.active_permits", "Currently held permits.", "1", std::move(act));
+        push_gauge("sluice.lane.queued_waiters", "Queued ResourceLane waiters.", "1", std::move(waiters));
+        push_sum("sluice.lane.runs", "Total ResourceLane executions.", "1", std::move(runs));
+        push_sum("sluice.lane.cancellations", "Total ResourceLane cancellations.", "1", std::move(cancels));
+        push_sum("sluice.lane.overloaded", "Total ResourceLane overload rejections.", "1", std::move(overloaded));
+        push_sum("sluice.lane.deadline_expired", "Total ResourceLane deadline expirations.", "1", std::move(expired));
+        push_hist("sluice.lane.wait_duration", "ResourceLane wait latency (microseconds).", std::move(w_hist));
+        push_hist("sluice.lane.exec_duration", "ResourceLane execution latency (microseconds).", std::move(e_hist));
+    }
+
+    // --- CompletionQueue ---
+    if (!snap.cqs.empty()) {
+        std::vector<OtlpDataPoint> closed, bindings, pending, posted, popped, dropped, wakes, empty;
+        for (const auto& c : snap.cqs) {
+            closed.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.closed)});
+            bindings.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.active_bindings)});
+            pending.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.pending_events)});
+            posted.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.posted_events)});
+            popped.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.popped_events)});
+            dropped.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.dropped_events)});
+            wakes.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.wake_count)});
+            empty.push_back({{sa("cq", c.name)}, static_cast<int64_t>(c.stats.transient_empty_count)});
+        }
+        push_gauge("sluice.cq.closed", "1 if CQ is closed.", "1", std::move(closed));
+        push_gauge("sluice.cq.active_bindings", "Live CQ bindings plus undrained events.", "1", std::move(bindings));
+        push_gauge("sluice.cq.pending_events", "Pending undrained CQ events.", "1", std::move(pending));
+        push_sum("sluice.cq.posted_events", "Total CQ posted events.", "1", std::move(posted));
+        push_sum("sluice.cq.popped_events", "Total CQ popped events.", "1", std::move(popped));
+        push_sum("sluice.cq.dropped_events", "Total CQ dropped events.", "1", std::move(dropped));
+        push_sum("sluice.cq.wakes", "Total CQ wake_fn edge triggers.", "1", std::move(wakes));
+        push_sum("sluice.cq.transient_empty", "Total TRANSIENT_EMPTY drains.", "1", std::move(empty));
+    }
+
+    // --- OrderedCommitter ---
+    if (!snap.committers.empty()) {
+        std::vector<OtlpDataPoint> win, buf, failed, done, next_ord;
+        for (const auto& c : snap.committers) {
+            win.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.window_size)});
+            buf.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.buffered_items)});
+            failed.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.failed)});
+            done.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.done)});
+            next_ord.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.next_commit_ord_64)});
+        }
+        push_gauge("sluice.committer.window_size", "Configured reorder window size.", "1", std::move(win));
+        push_gauge("sluice.committer.buffered_items", "Buffered out-of-order items.", "1", std::move(buf));
+        push_gauge("sluice.committer.failed", "1 if fatal sink error occurred.", "1", std::move(failed));
+        push_gauge("sluice.committer.done", "1 if committer finished.", "1", std::move(done));
+        push_gauge("sluice.committer.next_commit_ordinal", "Next commit ordinal (64-bit).", "1", std::move(next_ord));
+    }
+
+    return metrics;
+}
+
+struct OtlpSpanLink {
+    std::array<uint8_t, 16> trace_id{};
+    std::array<uint8_t, 8> span_id{};
+    std::vector<OtlpAttr> attrs;
+};
+
+struct OtlpSpan {
+    std::array<uint8_t, 16> trace_id{};
+    std::array<uint8_t, 8> span_id{};
+    std::string name;
+    uint64_t start_time_unix_nano = 0u;
+    uint64_t end_time_unix_nano = 0u;
+    uint32_t status_code = 0u; // 0=UNSET, 1=OK, 2=ERROR
+    std::vector<OtlpAttr> attrs;
+    std::vector<OtlpSpanLink> links;
+};
+
+inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, std::size_t count) {
+    std::vector<OtlpSpan> spans;
+    if (events == nullptr || count == 0u) {
+        return spans;
+    }
+
+    auto ia = [](std::string k, int64_t v) {
+        return OtlpAttr{std::move(k), {}, v, true};
+    };
+    auto sa = [](std::string k, std::string v) {
+        return OtlpAttr{std::move(k), std::move(v), 0, false};
+    };
+
+    // Sort events deterministically by event_seq then ts_ns
+    std::vector<std::size_t> order(count);
+    bool has_seq = false;
+    for (std::size_t i = 0u; i < count; ++i) {
+        order[i] = i;
+        if (events[i].event_seq > 0u) has_seq = true;
+    }
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        if (has_seq) {
+            const int ga = (events[a].event_seq > 0u) ? 0 : 1;
+            const int gb = (events[b].event_seq > 0u) ? 0 : 1;
+            if (ga != gb) return ga < gb;
+            if (events[a].event_seq != events[b].event_seq) return events[a].event_seq < events[b].event_seq;
+        }
+        if (events[a].ts_ns != events[b].ts_ns) return events[a].ts_ns < events[b].ts_ns;
+        return a < b;
+    });
+
+    // First pass: map every cause_id -> trigger SpanLink target
+    std::map<uint64_t, std::pair<std::array<uint8_t, 16>, std::array<uint8_t, 8>>> cause_targets;
+    for (std::size_t idx : order) {
+        const auto& ev = events[idx];
+        if (ev.kind == SLC_TRACE_EV_CANCEL_TRIGGER && ev.cause_id != 0u) {
+            const auto tid = make_trace_id(0x534C554943450001ULL, ev.cause_id);
+            const auto sid = make_span_id(ev.cause_id ^ (uint64_t{0xC0CA1100} << 32u));
+            cause_targets[ev.cause_id] = {tid, sid};
+
+            OtlpSpan sp;
+            sp.trace_id = tid;
+            sp.span_id = sid;
+            sp.name = std::string(pftrace_detail::prim_name(ev.primitive)) + ":CANCEL_TRIGGER";
+            sp.start_time_unix_nano = ev.ts_ns;
+            sp.end_time_unix_nano = ev.ts_ns;
+            sp.status_code = 2u; // ERROR
+            sp.attrs.push_back(ia("sluice.cause_id", static_cast<int64_t>(ev.cause_id)));
+            sp.attrs.push_back(ia("sluice.obj_id", static_cast<int64_t>(ev.obj_id)));
+            if (ev.cancel_source != SLC_CANCEL_SRC_NONE) {
+                sp.attrs.push_back(sa("sluice.cancel_source",
+                                      std::string(pftrace_detail::cancel_source_name(ev.cancel_source))));
+            }
+            spans.push_back(std::move(sp));
+        }
+    }
+
+    auto maybe_attach_link = [&](OtlpSpan& sp, uint64_t cause_id) {
+        if (cause_id == 0u) return;
+        auto it = cause_targets.find(cause_id);
+        if (it == cause_targets.end()) return;
+        OtlpSpanLink lnk;
+        lnk.trace_id = it->second.first;
+        lnk.span_id = it->second.second;
+        lnk.attrs.push_back(sa("sluice.link_type", "cancel_cause"));
+        lnk.attrs.push_back(ia("sluice.cause_id", static_cast<int64_t>(cause_id)));
+        sp.links.push_back(std::move(lnk));
+    };
+
+    // Second pass: pair stage spans + emit cancelled victim spans with Span.links -> cause trigger
+    std::map<std::tuple<uint8_t, uint32_t, uint64_t>, slc_trace_event_t> open_wait;
+    std::map<std::tuple<uint8_t, uint32_t, uint64_t>, slc_trace_event_t> open_exec;
+    uint64_t span_seq = 1u;
+
+    auto emit_pair_span = [&](std::string_view name, const slc_trace_event_t& st,
+                              const slc_trace_event_t& en) {
+        OtlpSpan sp;
+        const uint64_t tlo = (st.trace_id != 0u) ? st.trace_id : (st.ticket_id != 0u ? st.ticket_id : span_seq);
+        sp.trace_id = make_trace_id(static_cast<uint64_t>(st.group_id), tlo);
+        sp.span_id = make_span_id(span_seq++ ^ (static_cast<uint64_t>(st.primitive) << 48u));
+        sp.name = std::string(name);
+        sp.start_time_unix_nano = st.ts_ns;
+        sp.end_time_unix_nano = (en.ts_ns >= st.ts_ns) ? en.ts_ns : st.ts_ns;
+        const bool is_err = (en.kind == SLC_TRACE_EV_CANCELLED) || (en.status_code < 0);
+        sp.status_code = is_err ? 2u : 1u;
+        sp.attrs.push_back(ia("sluice.ticket_id", static_cast<int64_t>(st.ticket_id)));
+        sp.attrs.push_back(ia("sluice.obj_id", static_cast<int64_t>(st.obj_id)));
+        sp.attrs.push_back(ia("sluice.ordinal", static_cast<int64_t>(pftrace_detail::exact_ordinal64(st))));
+        sp.attrs.push_back(ia("sluice.status_code", static_cast<int64_t>(en.status_code)));
+        const uint64_t cause = (en.cause_id != 0u) ? en.cause_id : st.cause_id;
+        if (cause != 0u) {
+            sp.attrs.push_back(ia("sluice.cause_id", static_cast<int64_t>(cause)));
+            maybe_attach_link(sp, cause);
+        }
+        spans.push_back(std::move(sp));
+    };
+
+    for (std::size_t idx : order) {
+        const auto& ev = events[idx];
+        const auto key = std::make_tuple(ev.primitive, ev.obj_id, ev.ticket_id);
+        if (ev.kind == SLC_TRACE_EV_WAITING || ev.kind == SLC_TRACE_EV_ENQUEUED) {
+            if (ev.ticket_id != 0u) {
+                open_wait[key] = ev;
+            }
+        } else if (ev.kind == SLC_TRACE_EV_WOKEN || ev.kind == SLC_TRACE_EV_RUNNABLE ||
+                   ev.kind == SLC_TRACE_EV_CANCELLED) {
+            auto it = open_wait.find(key);
+            if (it != open_wait.end()) {
+                std::string_view sname = "Wait";
+                if (ev.primitive == SLC_TRACE_PRIM_GATE) sname = "GateWait";
+                else if (ev.primitive == SLC_TRACE_PRIM_LANE) sname = "LaneWait";
+                else if (ev.primitive == SLC_TRACE_PRIM_ENGINE) sname = "QueueWait";
+                else if (ev.primitive == SLC_TRACE_PRIM_COMMITTER) sname = "CommitReorder";
+                emit_pair_span(sname, it->second, ev);
+                open_wait.erase(it);
+            } else if (ev.kind == SLC_TRACE_EV_CANCELLED && ev.cause_id != 0u) {
+                // Standalone cancelled event still emits a span linked to its cause trigger
+                emit_pair_span(std::string(pftrace_detail::prim_name(ev.primitive)) + ":CANCELLED",
+                               ev, ev);
+            }
+        } else if (ev.kind == SLC_TRACE_EV_STARTED && ev.ticket_id != 0u) {
+            open_exec[key] = ev;
+        } else if (ev.kind == SLC_TRACE_EV_FINISHED && ev.ticket_id != 0u &&
+                   (ev.flags & SLC_TRACE_FLAG_SKIPPED_CANCELLED) == 0u) {
+            auto it = open_exec.find(key);
+            if (it != open_exec.end()) {
+                emit_pair_span("Exec", it->second, ev);
+                open_exec.erase(it);
+            }
+        }
+    }
+
+    return spans;
+}
+
+} // namespace otlp_detail
+
+// Serialize TelemetrySnapshot as OTLP/JSON ExportMetricsServiceRequest.
+// Per proto3-JSON spec, all 64-bit integer fields (startTimeUnixNano, timeUnixNano,
+// count, bucketCounts[], asInt) are serialized as decimal strings.
+inline std::string format_otlp_metrics_json(const TelemetrySnapshot& snap) {
+    const auto metrics = otlp_detail::build_metrics(snap);
+    std::string out;
+    out.reserve(8192u);
+
+    out.append("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[");
+    otlp_detail::append_json_kv_str(out, "service.name", snap.service_name);
+    out.append("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"0.10.0\"},\"metrics\":[");
+
+    for (std::size_t mi = 0u; mi < metrics.size(); ++mi) {
+        if (mi > 0u) out.push_back(',');
+        const auto& m = metrics[mi];
+        out.append("{\"name\":");
+        otlp_detail::append_json_escaped(out, m.name);
+        out.append(",\"description\":");
+        otlp_detail::append_json_escaped(out, m.description);
+        out.append(",\"unit\":");
+        otlp_detail::append_json_escaped(out, m.unit);
+
+        if (m.kind == otlp_detail::OtlpMetric::Kind::Gauge) {
+            out.append(",\"gauge\":{\"dataPoints\":[");
+            for (std::size_t pi = 0u; pi < m.points.size(); ++pi) {
+                if (pi > 0u) out.push_back(',');
+                const auto& pt = m.points[pi];
+                out.append("{\"startTimeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.start_time_unix_ns);
+                out.append(",\"timeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.time_unix_ns);
+                out.append(",\"asInt\":");
+                otlp_detail::append_json_i64_str(out, pt.value);
+                out.append(",\"attributes\":[");
+                for (std::size_t ai = 0u; ai < pt.attrs.size(); ++ai) {
+                    if (ai > 0u) out.push_back(',');
+                    otlp_detail::append_json_kv_str(out, pt.attrs[ai].key, pt.attrs[ai].str_val);
+                }
+                out.append("]}");
+            }
+            out.append("]}");
+        } else if (m.kind == otlp_detail::OtlpMetric::Kind::Sum) {
+            out.append(",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[");
+            for (std::size_t pi = 0u; pi < m.points.size(); ++pi) {
+                if (pi > 0u) out.push_back(',');
+                const auto& pt = m.points[pi];
+                out.append("{\"startTimeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.start_time_unix_ns);
+                out.append(",\"timeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.time_unix_ns);
+                out.append(",\"asInt\":");
+                otlp_detail::append_json_i64_str(out, pt.value);
+                out.append(",\"attributes\":[");
+                for (std::size_t ai = 0u; ai < pt.attrs.size(); ++ai) {
+                    if (ai > 0u) out.push_back(',');
+                    otlp_detail::append_json_kv_str(out, pt.attrs[ai].key, pt.attrs[ai].str_val);
+                }
+                out.append("]}");
+            }
+            out.append("]}");
+        } else {
+            out.append(",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[");
+            for (std::size_t pi = 0u; pi < m.hist_points.size(); ++pi) {
+                if (pi > 0u) out.push_back(',');
+                const auto& hp = m.hist_points[pi];
+                out.append("{\"startTimeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.start_time_unix_ns);
+                out.append(",\"timeUnixNano\":");
+                otlp_detail::append_json_u64_str(out, snap.time_unix_ns);
+                out.append(",\"count\":");
+                otlp_detail::append_json_u64_str(out, hp.hist.effective_count);
+                out.append(",\"sum\":");
+                otlp_detail::append_json_double(out, hp.hist.sum_us);
+                out.append(",\"max\":");
+                otlp_detail::append_json_double(out, hp.hist.max_us);
+                out.append(",\"bucketCounts\":[");
+                for (std::size_t bi = 0u; bi < SLC_LATENCY_BUCKETS; ++bi) {
+                    if (bi > 0u) out.push_back(',');
+                    otlp_detail::append_json_u64_str(out, hp.hist.counts[bi]);
+                }
+                out.append("],\"explicitBounds\":[");
+                for (std::size_t bi = 0u; bi < kLatencyBucketUpperBoundsUs.size(); ++bi) {
+                    if (bi > 0u) out.push_back(',');
+                    otlp_detail::append_json_double(out, static_cast<double>(kLatencyBucketUpperBoundsUs[bi]));
+                }
+                out.append("],\"attributes\":[");
+                for (std::size_t ai = 0u; ai < hp.attrs.size(); ++ai) {
+                    if (ai > 0u) out.push_back(',');
+                    otlp_detail::append_json_kv_str(out, hp.attrs[ai].key, hp.attrs[ai].str_val);
+                }
+                out.append("]}");
+            }
+            out.append("]}");
+        }
+        out.push_back('}');
+    }
+
+    out.append("]}]}]}");
+    return out;
+}
+
+// Serialize TelemetrySnapshot as verified OTLP/Protobuf-wire ExportMetricsServiceRequest.
+// Field numbers verified against opentelemetry/proto/metrics/v1/metrics.proto:
+//   HistogramDataPoint: start_time=2(f64), time=3(f64), count=4(f64), sum=5(double),
+//     bucket_counts=6(packed f64), explicit_bounds=7(packed double), attributes=9(LEN),
+//     flags=10(u32), min=11(double), max=12(double)
+inline std::string encode_otlp_metrics_protobuf(const TelemetrySnapshot& snap) {
+    const auto metrics = otlp_detail::build_metrics(snap);
+
+    std::array<double, SLC_LATENCY_BUCKETS - 1u> bounds{};
+    for (std::size_t i = 0u; i < bounds.size(); ++i) {
+        bounds[i] = static_cast<double>(kLatencyBucketUpperBoundsUs[i]);
+    }
+
+    WireWriter sm;
+    {
+        WireWriter scope;
+        scope.write_string(1u, "sluice.telemetry");
+        scope.write_string(2u, "0.10.0");
+        sm.write_message(1u, scope);
+    }
+
+    for (const auto& m : metrics) {
+        WireWriter mw;
+        mw.write_string(1u, m.name);
+        mw.write_string(2u, m.description);
+        mw.write_string(3u, m.unit);
+
+        if (m.kind == otlp_detail::OtlpMetric::Kind::Gauge) {
+            WireWriter gw;
+            for (const auto& pt : m.points) {
+                WireWriter dp;
+                dp.write_fixed64(2u, snap.start_time_unix_ns);
+                dp.write_fixed64(3u, snap.time_unix_ns);
+                dp.write_sfixed64(6u, pt.value);
+                for (const auto& a : pt.attrs) {
+                    otlp_detail::write_pb_kv_str(dp, 7u, a.key, a.str_val);
+                }
+                gw.write_message(1u, dp);
+            }
+            mw.write_message(5u, gw);
+        } else if (m.kind == otlp_detail::OtlpMetric::Kind::Sum) {
+            WireWriter sw;
+            for (const auto& pt : m.points) {
+                WireWriter dp;
+                dp.write_fixed64(2u, snap.start_time_unix_ns);
+                dp.write_fixed64(3u, snap.time_unix_ns);
+                dp.write_sfixed64(6u, pt.value);
+                for (const auto& a : pt.attrs) {
+                    otlp_detail::write_pb_kv_str(dp, 7u, a.key, a.str_val);
+                }
+                sw.write_message(1u, dp);
+            }
+            sw.write_uint32(2u, 2u); // AGGREGATION_TEMPORALITY_CUMULATIVE
+            sw.write_bool(3u, true); // is_monotonic = true
+            mw.write_message(7u, sw);
+        } else {
+            WireWriter hw;
+            for (const auto& hp : m.hist_points) {
+                WireWriter dp;
+                dp.write_fixed64(2u, snap.start_time_unix_ns);
+                dp.write_fixed64(3u, snap.time_unix_ns);
+                dp.write_fixed64(4u, hp.hist.effective_count);
+                dp.write_double(5u, hp.hist.sum_us);
+                dp.write_packed_fixed64(6u, hp.hist.counts.data(), hp.hist.counts.size());
+                dp.write_packed_double(7u, bounds.data(), bounds.size());
+                for (const auto& a : hp.attrs) {
+                    otlp_detail::write_pb_kv_str(dp, 9u, a.key, a.str_val);
+                }
+                dp.write_double(12u, hp.hist.max_us); // max = field 12 (verified!)
+                hw.write_message(1u, dp);
+            }
+            hw.write_uint32(2u, 2u); // AGGREGATION_TEMPORALITY_CUMULATIVE
+            mw.write_message(9u, hw);
+        }
+        sm.write_message(2u, mw);
+    }
+
+    WireWriter res;
+    otlp_detail::write_pb_kv_str(res, 1u, "service.name", snap.service_name);
+
+    WireWriter rm;
+    rm.write_message(1u, res);
+    rm.write_message(2u, sm);
+
+    WireWriter req;
+    req.write_message(1u, rm);
+    return req.take();
+}
+
+// Serialize TraceRing events as OTLP/JSON ExportTraceServiceRequest with cause_id -> Span.links.
+inline std::string format_otlp_traces_json(const slc_trace_event_t* events,
+                                           std::size_t count,
+                                           std::string_view service_name = "sluice") {
+    const auto spans = otlp_detail::build_trace_spans(events, count);
+    std::string out;
+    out.reserve(4096u);
+
+    out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
+    otlp_detail::append_json_kv_str(out, "service.name", service_name);
+    out.append("]},\"scopeSpans\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"0.10.0\"},\"spans\":[");
+
+    for (std::size_t si = 0u; si < spans.size(); ++si) {
+        if (si > 0u) out.push_back(',');
+        const auto& sp = spans[si];
+        out.append("{\"traceId\":\"");
+        otlp_detail::append_hex(out, sp.trace_id.data(), sp.trace_id.size());
+        out.append("\",\"spanId\":\"");
+        otlp_detail::append_hex(out, sp.span_id.data(), sp.span_id.size());
+        out.append("\",\"name\":");
+        otlp_detail::append_json_escaped(out, sp.name);
+        out.append(",\"kind\":1,\"startTimeUnixNano\":");
+        otlp_detail::append_json_u64_str(out, sp.start_time_unix_nano);
+        out.append(",\"endTimeUnixNano\":");
+        otlp_detail::append_json_u64_str(out, sp.end_time_unix_nano);
+        out.append(",\"attributes\":[");
+        for (std::size_t ai = 0u; ai < sp.attrs.size(); ++ai) {
+            if (ai > 0u) out.push_back(',');
+            if (sp.attrs[ai].is_int) {
+                otlp_detail::append_json_kv_int(out, sp.attrs[ai].key, sp.attrs[ai].int_val);
+            } else {
+                otlp_detail::append_json_kv_str(out, sp.attrs[ai].key, sp.attrs[ai].str_val);
+            }
+        }
+        out.append("],\"links\":[");
+        for (std::size_t li = 0u; li < sp.links.size(); ++li) {
+            if (li > 0u) out.push_back(',');
+            const auto& lnk = sp.links[li];
+            out.append("{\"traceId\":\"");
+            otlp_detail::append_hex(out, lnk.trace_id.data(), lnk.trace_id.size());
+            out.append("\",\"spanId\":\"");
+            otlp_detail::append_hex(out, lnk.span_id.data(), lnk.span_id.size());
+            out.append("\",\"attributes\":[");
+            for (std::size_t ai = 0u; ai < lnk.attrs.size(); ++ai) {
+                if (ai > 0u) out.push_back(',');
+                if (lnk.attrs[ai].is_int) {
+                    otlp_detail::append_json_kv_int(out, lnk.attrs[ai].key, lnk.attrs[ai].int_val);
+                } else {
+                    otlp_detail::append_json_kv_str(out, lnk.attrs[ai].key, lnk.attrs[ai].str_val);
+                }
+            }
+            out.append("]}");
+        }
+        out.append("],\"status\":{\"code\":");
+        out.append(std::to_string(sp.status_code));
+        out.append("}}");
+    }
+
+    out.append("]}]}]}");
+    return out;
+}
+
+// Serialize TraceRing events as verified OTLP/Protobuf-wire ExportTraceServiceRequest.
+// Field numbers verified against opentelemetry/proto/trace/v1/trace.proto:
+//   Span: trace_id=1, span_id=2, name=5, kind=6, start=7(f64), end=8(f64),
+//         attributes=9(LEN), links=13(LEN), status=15(LEN)
+//   Span.Link: trace_id=1, span_id=2, attributes=4(LEN)
+//   Status: code=3(varint)
+inline std::string encode_otlp_traces_protobuf(const slc_trace_event_t* events,
+                                               std::size_t count,
+                                               std::string_view service_name = "sluice") {
+    const auto spans = otlp_detail::build_trace_spans(events, count);
+
+    WireWriter ss;
+    {
+        WireWriter scope;
+        scope.write_string(1u, "sluice.telemetry");
+        scope.write_string(2u, "0.10.0");
+        ss.write_message(1u, scope);
+    }
+
+    for (const auto& sp : spans) {
+        WireWriter sw;
+        sw.write_bytes(1u, sp.trace_id.data(), sp.trace_id.size());
+        sw.write_bytes(2u, sp.span_id.data(), sp.span_id.size());
+        sw.write_string(5u, sp.name);
+        sw.write_uint32(6u, 1u); // SPAN_KIND_INTERNAL
+        sw.write_fixed64(7u, sp.start_time_unix_nano);
+        sw.write_fixed64(8u, sp.end_time_unix_nano);
+        for (const auto& a : sp.attrs) {
+            if (a.is_int) {
+                otlp_detail::write_pb_kv_int(sw, 9u, a.key, a.int_val);
+            } else {
+                otlp_detail::write_pb_kv_str(sw, 9u, a.key, a.str_val);
+            }
+        }
+        for (const auto& lnk : sp.links) {
+            WireWriter lw;
+            lw.write_bytes(1u, lnk.trace_id.data(), lnk.trace_id.size());
+            lw.write_bytes(2u, lnk.span_id.data(), lnk.span_id.size());
+            for (const auto& a : lnk.attrs) {
+                if (a.is_int) {
+                    otlp_detail::write_pb_kv_int(lw, 4u, a.key, a.int_val);
+                } else {
+                    otlp_detail::write_pb_kv_str(lw, 4u, a.key, a.str_val);
+                }
+            }
+            sw.write_message(13u, lw);
+        }
+        WireWriter status;
+        status.write_uint32(3u, sp.status_code);
+        sw.write_message(15u, status);
+        ss.write_message(2u, sw);
+    }
+
+    WireWriter res;
+    otlp_detail::write_pb_kv_str(res, 1u, "service.name", service_name);
+
+    WireWriter rs;
+    rs.write_message(1u, res);
+    rs.write_message(2u, ss);
+
+    WireWriter req;
+    req.write_message(1u, rs);
+    return req.take();
+}
+
+} // namespace telemetry
+} // namespace sluice
+
+#endif // SLUICE_TELEMETRY_OTLP_HPP

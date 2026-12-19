@@ -1,0 +1,154 @@
+# Header-only opt-in telemetry module (Sluice::telemetry)
+# Zero external dependencies; depends strictly on public Sluice::cxx / Sluice::c APIs.
+
+include(GNUInstallDirs)
+
+add_library(sluice_telemetry INTERFACE)
+add_library(Sluice::telemetry ALIAS sluice_telemetry)
+
+target_include_directories(sluice_telemetry
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_compile_features(sluice_telemetry INTERFACE cxx_std_17)
+target_link_libraries(sluice_telemetry INTERFACE Sluice::cxx)
+
+# Install/export strictly when SLUICE_INSTALL is ON (or undefined in standalone builds)
+if(NOT DEFINED SLUICE_INSTALL OR SLUICE_INSTALL)
+    if(COMMAND sluice_install_module)
+        sluice_install_module(
+            NAME telemetry
+            TARGET sluice_telemetry
+            PC_NAME telemetry
+            HEADER_ONLY
+            DESCRIPTION "Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)"
+        )
+    else()
+        include(GNUInstallDirs)
+        install(TARGETS sluice_telemetry
+            EXPORT SluiceTargetsTelemetry
+        )
+        install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        )
+        install(EXPORT SluiceTargetsTelemetry
+            FILE SluiceTargets-telemetry.cmake
+            NAMESPACE Sluice::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Sluice"
+        )
+        if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/sluice-module.pc.in")
+            set(SLUICE_MOD_PC_NAME "sluice-telemetry")
+            set(SLUICE_MOD_PC_DESCRIPTION "Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)")
+            set(SLUICE_MOD_PC_REQUIRES "sluice = ${PROJECT_VERSION}")
+            set(SLUICE_MOD_PC_LIBS "")
+            set(SLUICE_MOD_PC_CFLAGS "")
+            if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+                set(SLUICE_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+                set(SLUICE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+            else()
+                file(TO_CMAKE_PATH "${CMAKE_INSTALL_LIBDIR}" _slc_tel_libdir_norm)
+                string(REGEX REPLACE "^/+|/+$" "" _slc_tel_libdir_norm "${_slc_tel_libdir_norm}")
+                set(_slc_tel_prefix "\${pcfiledir}/..")
+                if(_slc_tel_libdir_norm)
+                    string(REPLACE "/" ";" _slc_tel_parts "${_slc_tel_libdir_norm}")
+                    foreach(_p IN LISTS _slc_tel_parts)
+                        if(NOT _p STREQUAL "" AND NOT _p STREQUAL ".")
+                            string(APPEND _slc_tel_prefix "/..")
+                        endif()
+                    endforeach()
+                endif()
+                set(SLUICE_PC_PREFIX "${_slc_tel_prefix}")
+                set(SLUICE_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+            endif()
+            if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+                set(SLUICE_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+            else()
+                set(SLUICE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+            endif()
+            configure_file(
+                "${CMAKE_SOURCE_DIR}/cmake/sluice-module.pc.in"
+                "${CMAKE_CURRENT_BINARY_DIR}/sluice-telemetry.pc"
+                @ONLY
+            )
+        else()
+            if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+                set(_slc_tel_prefix "${CMAKE_INSTALL_PREFIX}")
+                set(_slc_tel_libdir "${CMAKE_INSTALL_LIBDIR}")
+            else()
+                file(TO_CMAKE_PATH "${CMAKE_INSTALL_LIBDIR}" _slc_tel_libdir_norm)
+                string(REGEX REPLACE "^/+|/+$" "" _slc_tel_libdir_norm "${_slc_tel_libdir_norm}")
+                set(_slc_tel_prefix "\${pcfiledir}/..")
+                if(_slc_tel_libdir_norm)
+                    string(REPLACE "/" ";" _slc_tel_parts "${_slc_tel_libdir_norm}")
+                    foreach(_p IN LISTS _slc_tel_parts)
+                        if(NOT _p STREQUAL "" AND NOT _p STREQUAL ".")
+                            string(APPEND _slc_tel_prefix "/..")
+                        endif()
+                    endforeach()
+                endif()
+                set(_slc_tel_libdir "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+            endif()
+            if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+                set(_slc_tel_includedir "${CMAKE_INSTALL_INCLUDEDIR}")
+            else()
+                set(_slc_tel_includedir "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+            endif()
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sluice-telemetry.pc"
+                "prefix=${_slc_tel_prefix}\n"
+                "exec_prefix=\${prefix}\n"
+                "libdir=${_slc_tel_libdir}\n"
+                "includedir=${_slc_tel_includedir}\n"
+                "\n"
+                "Name: sluice-telemetry\n"
+                "Description: Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)\n"
+                "Version: ${PROJECT_VERSION}\n"
+                "Requires: sluice = ${PROJECT_VERSION}\n"
+                "Libs:\n"
+                "Cflags: -I\${includedir}\n"
+            )
+        endif()
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/sluice-telemetry.pc"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+        )
+    endif()
+endif()
+
+if(SLUICE_BUILD_TESTS)
+    function(_sluice_telemetry_no_exc_opts tgt)
+        if(MSVC)
+            target_compile_options(${tgt} PRIVATE /EHs-c- /GR- /W4 /WX)
+        else()
+            target_compile_options(${tgt} PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+        endif()
+    endfunction()
+
+    add_executable(test_telemetry_prometheus tests/test_telemetry_prometheus.cc)
+    target_link_libraries(test_telemetry_prometheus PRIVATE Sluice::telemetry)
+    _sluice_telemetry_no_exc_opts(test_telemetry_prometheus)
+    add_test(NAME telemetry_prometheus COMMAND test_telemetry_prometheus)
+    set_tests_properties(telemetry_prometheus PROPERTIES LABELS "mod_telemetry")
+
+    add_executable(test_telemetry_otlp tests/test_telemetry_otlp.cc)
+    target_link_libraries(test_telemetry_otlp PRIVATE Sluice::telemetry)
+    _sluice_telemetry_no_exc_opts(test_telemetry_otlp)
+    add_test(NAME telemetry_otlp COMMAND test_telemetry_otlp)
+    set_tests_properties(telemetry_otlp PROPERTIES LABELS "mod_telemetry")
+
+    add_executable(test_telemetry_pftrace tests/test_telemetry_pftrace.cc)
+    target_link_libraries(test_telemetry_pftrace PRIVATE Sluice::telemetry)
+    _sluice_telemetry_no_exc_opts(test_telemetry_pftrace)
+    add_test(NAME telemetry_pftrace COMMAND test_telemetry_pftrace)
+    set_tests_properties(telemetry_pftrace PROPERTIES LABELS "mod_telemetry")
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(
+            NAME telemetry_pftrace_cli
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pftrace_cli.py"
+                    --analyzer "${CMAKE_SOURCE_DIR}/tools/sluice_trace_analyze.py"
+        )
+        set_tests_properties(telemetry_pftrace_cli PROPERTIES LABELS "mod_telemetry")
+    endif()
+endif()

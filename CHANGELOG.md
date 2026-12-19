@@ -18,6 +18,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Core Runtime & Four-Primitive Attribution (`src/core/trace_ring.h` & `src/core/{op_state,priority_pool,group_core,byte_gate,resource_lane,ordered_committer}.{h,cc}`)**: Lock-free Vyukov sequence-slot MPSC `TraceRing` (4 cache-line-isolated zones, 128 B `TraceSlot`, drop-newest with `dropped_events_`, bounded 16-iter `TRANSIENT_GAP` spin, single-consumer `drain_active_` mutex returning `SLC_ERR_BUSY`, zero writes in forked child). Default-off fast path incurs only a single relaxed `trace_mask_` load + cold `SLUICE_UNLIKELY` branch (zero RMW, zero clock reads, zero heap allocation). Added `OpState` (`232 -> 248 B / 256 B`), `TaskNode` (`80 -> 88 B / 120 B`), Zone 0 `obj_id_`, `GroupCore::cancel_diag_meta_` (written prior to `cancel_snapshot_` release-store), and 1-to-N `cause_id` attribution across all 11 `cancel_source` values (including `OP_CANCEL_UNBLOCK` propagation).
   - **C++17 `Sluice::cxx` Wrappers (`include/sluice/cxx/{types,config,engine}.hpp`)**: Added `TraceMask`, `TraceEventKind`, `TracePrimitive`, `WaitReason`, `WakeReason`, `TraceCancelSource` (named to avoid ambiguity with existing `sluice::cxx::coro::CancelSource`), `TraceDrainFlags`, `TraceDrainResult`, `EngineConfig` / `OpAttrs` tail fields, and `Engine::{set_trace_mask,trace_mask,drain_trace}` with zero `SLUICE_1.0` symbol creep.
   - **Formal Verification, Tests, Example & CI**: Added 5th BFS model checker `formal/check_trace_ring.py` (4 scenarios, 2,947 reachable states, 9/9 mutation checks), `tests/test_v08_sluice16_trace_core.cc` (`--require-measured`), `tests/test_v08_c99_trace.c`, `tests/test_v08_abi_v15_compat.c`, `tests/test_v08_cxx_trace.cc` (C++17/20, `--require-measured`), `examples/trace_chrome_json_export.cc`, froze `tests/abi/v1_5/sluice/sluice_c.h`, expanded `tests/scripts/test_abi_1_0_compat.sh` (83 symbols + Part 3b `@SLUICE_1.6` negative control + Part 7 `SLUICE_1.5 -> 1.6` compatibility), and updated `.github/workflows/ci.yml` and `tests/win32_loadlibrary_smoke.c` to 83 exports.
+- **M1 — Modern C++17/20 `Sluice::cxx` Upgrades (`include/sluice/cxx/{expected,span,types,engine}.hpp`)**:
+  - Added C++23-style monadic helpers on `Expected`, safe slicing helpers on `Span`, and `TraceEventView` attribution helpers.
+  - Added `tests/test_v08_m1_cxx_modern.cc` (`test_v08_m1_cxx_modern_cxx17`, `test_v08_m1_cxx_modern_cxx20`, `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1`).
+- **M2 — C++20 Coroutine Modernization (`include/sluice/cxx/{committer,coro,coro_exceptions}.hpp`)**:
+  - Added C++20 concepts constraints, zero-allocation `when_any`, and `CoroManualPullBridge` for `MANUAL_PULL` streaming committers.
+  - Added `tests/test_v08_m2_coro_modern.cc` (`test_v08_m2_coro_modern` no-exceptions/no-RTTI/forbid-heap + `test_v08_m2_coro_modern_exc` with `coro_exceptions.hpp`).
+- **M3 — Standalone Asio `SLUICE_1.5` Parity (`include/sluice/asio.hpp`)**:
+  - Added `SLUICE_1.5` parity wrappers (`thread_context_flags()`, `set_budget()`, `try_resize_lease()`, `set_limit()`) and `basic_manual_pull_committer<T, Deleter>`.
+  - Added offline mock regression suite `tests/test_v08_m3_asio_v15_mock.cc` (`test_v08_m3_asio_v15_mock_{cxx17,cxx20,nortti}`).
+- **M4 — Two New Formal BFS Model Checkers (`formal/check_completion_queue.py`, `formal/check_timer_heap.py`)**:
+  - Added 6th BFS model checker `formal/check_completion_queue.py` (4 scenarios covering Vyukov MPSC stub reinsert, Dekker/ARM64 wakeup, `destroy` `ww` fence, and fork poison; **55,373** reachable states, 0 violations; `--self-test` **8/8**) and 7th BFS model checker `formal/check_timer_heap.py` (4 scenarios covering reverse-index bijection, active fire vs destroy/rearm race, early release vs dispatch batch, and group schedule/cancel/shutdown; **1,480** reachable states, 0 violations; `--self-test` **8/8**), integrated into `.github/workflows/ci.yml` `formal-and-hygiene`.
+
+### Fixed
+- **Core Runtime, C ABI & Platform Hardening (`src/core/`, `src/capi/`, `tests/scripts/`)**:
+  - Fixed `OrderedCommitterCore::get_stats` memory ordering and `GroupCore` cancel reason / diagnostic metadata synchronization (`src/core/{byte_gate,group_core,ordered_committer,resource_lane}.{h,cc}`).
+  - Hardened alignment, zero-initialization of struct padding in `slc_engine_options_init` / `slc_op_attrs_init`, Win64 `>64`-core CPU affinity handling, and cgroup topology parsing (`src/capi/sluice_c_api.cc`, `src/core/{cgroup_topology,completion_queue,platform_thread}.cc`).
+  - Capped Darwin TLV `TlsSlotState` alignment to `alignas(16)` under `#if defined(__APPLE__)` (`src/core/worker_slot.h`) for clean UBSan alignment verification on macOS `arm64`.
+  - Updated `tests/scripts/check_asio_1_0_symbols.py`, `tests/scripts/test_abi_1_0_compat.sh`, and `tests/test_v05_asio_upgrade.cc` for 83 `SLUICE_1.6` exports, and added `tests/test_v08_core_vuln_fixes.cc`.
+- **C++17/20, Coroutine & Asio Correctness**:
+  - Enforced conditional copy/move traits on `Expected<void, E>` and rvalue callable handling (`include/sluice/cxx/expected.hpp`).
+  - Avoided invalid `const void` return types in `UnwrapAwaiter` and `ThrowOnErrorAwaiter` (`include/sluice/cxx/{coro,coro_exceptions}.hpp`).
+  - Prevented `BatchCancelRef` UAF and `destroy_via_handler_alloc` UB on the overflow path (`include/sluice/asio.hpp`).
 
 ## [0.7.0] - 2026-12-08
 

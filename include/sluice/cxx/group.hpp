@@ -633,6 +633,170 @@ private:
 
 static_assert(sizeof(TaskGroup) == sizeof(slc_group_t), "TaskGroup must be pointer-sized");
 
+enum class ScopedGroupExitPolicy : uint8_t {
+    cancel_and_drain = 0u,
+    seal_and_drain   = 1u,
+};
+
+/**
+ * Move-only (no copy, no move-assignment) structured scope guard for TaskGroup.
+ * On scope exit without explicit finish(), cancels (when policy == cancel_and_drain),
+ * seals, waits synchronously, reads MinError, and closes the underlying TaskGroup.
+ */
+class ScopedTaskGroup {
+public:
+    explicit ScopedTaskGroup(TaskGroup&& grp,
+                             ScopedGroupExitPolicy policy = ScopedGroupExitPolicy::cancel_and_drain,
+                             Error cancel_reason = Error::cancelled) noexcept
+        : group_(std::move(grp)), policy_(policy), cancel_reason_(cancel_reason) {}
+
+    ScopedTaskGroup(const ScopedTaskGroup&) = delete;
+    ScopedTaskGroup& operator=(const ScopedTaskGroup&) = delete;
+    ScopedTaskGroup& operator=(ScopedTaskGroup&&) = delete;
+
+    ScopedTaskGroup(ScopedTaskGroup&& other) noexcept
+        : group_(std::move(other.group_)),
+          policy_(other.policy_),
+          cancel_reason_(other.cancel_reason_) {}
+
+    ~ScopedTaskGroup() noexcept {
+        if (!group_.valid()) {
+            return;
+        }
+        constexpr uint32_t kForbiddenFlags =
+            SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+        if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+            detail::fatal_dtor_error("ScopedTaskGroup", Error::would_deadlock);
+        }
+        const Expected<MinError, Error> res =
+            (policy_ == ScopedGroupExitPolicy::cancel_and_drain)
+                ? cancel_and_finish(0u, cancel_reason_)
+                : finish();
+        if (!res && res.error() != Error::fork_poisoned) {
+            detail::fatal_dtor_error("ScopedTaskGroup", res.error());
+        }
+    }
+
+    [[nodiscard]] static Expected<ScopedTaskGroup, Error> create(
+        Engine& eng,
+        LaneClass cls,
+        uint64_t soft_deadline_ms = 0u,
+        ScopedGroupExitPolicy policy = ScopedGroupExitPolicy::cancel_and_drain,
+        Error cancel_reason = Error::cancelled) noexcept {
+        auto r = TaskGroup::create(eng, cls, soft_deadline_ms);
+        if (!r) {
+            return r.error();
+        }
+        return ScopedTaskGroup(std::move(*r), policy, cancel_reason);
+    }
+
+    [[nodiscard]] TaskGroup& group() noexcept { return group_; }
+    [[nodiscard]] const TaskGroup& group() const noexcept { return group_; }
+    [[nodiscard]] TaskGroup* operator->() noexcept { return &group_; }
+    [[nodiscard]] const TaskGroup* operator->() const noexcept { return &group_; }
+    [[nodiscard]] GroupRef ref() const noexcept { return group_.ref(); }
+    [[nodiscard]] bool valid() const noexcept { return group_.valid(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return group_.valid(); }
+    [[nodiscard]] ScopedGroupExitPolicy policy() const noexcept { return policy_; }
+
+    [[nodiscard]] TaskGroup release() noexcept { return std::move(group_); }
+
+    [[nodiscard]] Expected<MinError, Error> finish() noexcept {
+        return finish_impl(false, 0u, Error::cancelled, nullptr, nullptr);
+    }
+
+    template <typename PollFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires NothrowPollCallable<PollFn>
+#endif
+    [[nodiscard]] Expected<MinError, Error> finish(PollFn&& poll_fn) noexcept {
+        static_assert(is_nothrow_poll_callable_v<PollFn>,
+                      "ScopedTaskGroup::finish poll callable must be noexcept and return Status or slc_err_t");
+        struct PollBridge {
+            PollFn& fn;
+        } bridge{poll_fn};
+        return finish_impl(
+            false,
+            0u,
+            Error::cancelled,
+            &ScopedTaskGroup::poll_trampoline<PollBridge, PollFn>,
+            &bridge);
+    }
+
+    [[nodiscard]] Expected<MinError, Error> cancel_and_finish(
+        uint32_t from_ordinal = 0u, Error reason = Error::cancelled) noexcept {
+        return finish_impl(true, from_ordinal, reason, nullptr, nullptr);
+    }
+
+private:
+    template <typename Bridge, typename PollFn>
+    static slc_err_t poll_trampoline(void* poll_ctx) noexcept {
+        auto* bridge = static_cast<Bridge*>(poll_ctx);
+        if constexpr (detail::is_nothrow_invocable_exact_v<Status, PollFn&>) {
+            return bridge->fn().raw_code();
+        } else {
+            return bridge->fn();
+        }
+    }
+
+    [[nodiscard]] Expected<MinError, Error> finish_impl(bool do_cancel,
+                                                        uint32_t from_ordinal,
+                                                        Error reason,
+                                                        slc_caller_poll_fn_t poll_fn,
+                                                        void* poll_ctx) noexcept {
+        if (!group_.valid()) {
+            return MinError{};
+        }
+        constexpr uint32_t kForbiddenFlags =
+            SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+        if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+            return Error::would_deadlock;
+        }
+        if (do_cancel) {
+            const Status cr = group_.request_cancel(from_ordinal, reason);
+            if (!cr) {
+                if (cr.error() == Error::fork_poisoned) {
+                    (void)group_.release();
+                }
+                return cr.error();
+            }
+        }
+        const Status sr = group_.seal();
+        if (!sr) {
+            if (sr.error() == Error::fork_poisoned) {
+                (void)group_.release();
+            }
+            return sr.error();
+        }
+        const Status wr = group_.wait_sync_raw(poll_fn, poll_ctx);
+        if (!wr) {
+            if (wr.error() == Error::fork_poisoned) {
+                (void)group_.release();
+            }
+            return wr.error();
+        }
+        const Expected<MinError, Error> me = group_.min_error();
+        if (!me) {
+            if (me.error() == Error::fork_poisoned) {
+                (void)group_.release();
+            }
+            return me.error();
+        }
+        const Status cst = group_.close();
+        if (!cst) {
+            if (cst.error() == Error::fork_poisoned) {
+                (void)group_.release();
+            }
+            return cst.error();
+        }
+        return *me;
+    }
+
+    TaskGroup group_{};
+    ScopedGroupExitPolicy policy_ = ScopedGroupExitPolicy::cancel_and_drain;
+    Error cancel_reason_ = Error::cancelled;
+};
+
 } // namespace cxx
 } // namespace sluice
 

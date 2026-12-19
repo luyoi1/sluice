@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace sluice {
@@ -316,6 +317,12 @@ struct CqRawDrainResult {
     }
 };
 
+struct CqDrainDestroyResult {
+    std::size_t drained_events = 0u;
+    std::size_t unconsumed_resource_events = 0u;
+    Status status = Status::ok();
+};
+
 /**
  * RAII owner for slc_cq_t (SLUICE_1.3), separating close() from destroy().
  * Destroy requires C exclusive-ownership and non-callback thread preconditions.
@@ -460,6 +467,94 @@ public:
         return status_from_raw(rc);
     }
 
+    /**
+     * Closes the CQ, drains all remaining events through on_event, counts any GATE/LANE_PERMIT
+     * OK events whose lease/permit remained unconsumed, and destroys the CQ.
+     * Single-arg overload returns Error::busy immediately if external bindings remain after drain.
+     * Rejects worker/callback/timer threads with Error::would_deadlock without closing the CQ.
+     */
+    template <typename Handler>
+    [[nodiscard]] CqDrainDestroyResult drain_and_destroy(Handler&& on_event) noexcept {
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<void, std::remove_reference_t<Handler>&, CqEvent&>,
+            "CompletionQueue::drain_and_destroy handler must be noexcept and callable as void(CqEvent&)");
+        return drain_and_destroy(
+            std::forward<Handler>(on_event), []() noexcept -> bool { return false; });
+    }
+
+    template <typename Handler, typename RetryFn>
+    [[nodiscard]] CqDrainDestroyResult drain_and_destroy(Handler&& on_event,
+                                                         RetryFn&& on_busy_retry) noexcept {
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<void, std::remove_reference_t<Handler>&, CqEvent&>,
+            "CompletionQueue::drain_and_destroy handler must be noexcept and callable as void(CqEvent&)");
+        static_assert(
+            detail::is_nothrow_invocable_exact_v<bool, std::remove_reference_t<RetryFn>&>,
+            "CompletionQueue::drain_and_destroy on_busy_retry must be noexcept and callable as bool()");
+        CqDrainDestroyResult out{};
+        if (handle_ == nullptr) {
+            return out;
+        }
+        constexpr uint32_t kForbiddenFlags =
+            SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+        if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+            out.status = Error::would_deadlock;
+            return out;
+        }
+        const Status cst = close();
+        if (!cst) {
+            out.status = cst;
+            return out;
+        }
+        CqEvent buf[64]{};
+        auto drain_until_quiesced = [&]() noexcept -> bool {
+            bool saw_activity = false;
+            for (;;) {
+                const CqDrainResult r = drain(Span<CqEvent>(buf, 64u));
+                if (!r.empty()) {
+                    saw_activity = true;
+                }
+                for (std::size_t i = 0u; i < r.size(); ++i) {
+                    CqEvent& ev = r.events[i];
+                    on_event(ev);
+                    ++out.drained_events;
+                    if (ev.has_lease() || ev.has_permit()) {
+                        ++out.unconsumed_resource_events;
+                    }
+                }
+                if (r.has_more()) {
+                    continue;
+                }
+                if (r.transient_empty() && r.empty()) {
+                    saw_activity = true;
+                    continue;
+                }
+                break;
+            }
+            return saw_activity;
+        };
+
+        for (;;) {
+            (void)drain_until_quiesced();
+            const Status dst = destroy();
+            if (dst.has_value()) {
+                out.status = Status::ok();
+                return out;
+            }
+            if (dst.error() != Error::busy) {
+                out.status = dst;
+                return out;
+            }
+            if (drain_until_quiesced()) {
+                continue;
+            }
+            if (!on_busy_retry()) {
+                out.status = dst;
+                return out;
+            }
+        }
+    }
+
     /// Replaces the owned handle; on failure, preserves ownership of both handles.
     [[nodiscard]] Status replace(CompletionQueue&& other) noexcept {
         if (this == &other) {
@@ -497,6 +592,61 @@ private:
 
 static_assert(sizeof(CompletionQueue) == sizeof(slc_cq_t),
               "CompletionQueue must be pointer-sized");
+
+/**
+ * Pinned (non-copyable, non-movable) scope guard that invokes
+ * CompletionQueue::drain_and_destroy(handler_) on scope exit unless dismissed or closed early.
+ */
+template <typename Handler>
+class ScopedCqCloser {
+    static_assert(!std::is_reference_v<Handler>,
+                  "ScopedCqCloser stores its handler by value; pass a non-reference Handler type");
+    static_assert(detail::is_nothrow_invocable_exact_v<void, Handler&, CqEvent&>,
+                  "ScopedCqCloser handler must be noexcept and callable as void(CqEvent&)");
+
+public:
+    explicit ScopedCqCloser(CompletionQueue& cq, Handler handler) noexcept
+        : cq_(cq), handler_(std::move(handler)) {}
+
+    ScopedCqCloser(const ScopedCqCloser&) = delete;
+    ScopedCqCloser& operator=(const ScopedCqCloser&) = delete;
+    ScopedCqCloser(ScopedCqCloser&&) = delete;
+    ScopedCqCloser& operator=(ScopedCqCloser&&) = delete;
+
+    ~ScopedCqCloser() noexcept {
+        if (active_ && cq_.valid()) {
+            constexpr uint32_t kForbiddenFlags =
+                SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+            if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+                detail::fatal_dtor_error("ScopedCqCloser", Error::would_deadlock);
+            }
+            const CqDrainDestroyResult res = cq_.drain_and_destroy(handler_);
+            active_ = false;
+            if (!res.status && res.status.error() != Error::fork_poisoned) {
+                detail::fatal_dtor_error("ScopedCqCloser", res.status.error());
+            }
+        }
+    }
+
+    [[nodiscard]] CqDrainDestroyResult close_now() noexcept {
+        active_ = false;
+        return cq_.drain_and_destroy(handler_);
+    }
+
+    void dismiss() noexcept { active_ = false; }
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] CompletionQueue& cq() noexcept { return cq_; }
+    [[nodiscard]] const CompletionQueue& cq() const noexcept { return cq_; }
+
+private:
+    CompletionQueue& cq_;
+    Handler handler_;
+    bool active_ = true;
+};
+
+template <typename Handler>
+ScopedCqCloser(CompletionQueue&, Handler) -> ScopedCqCloser<std::decay_t<Handler>>;
 
 } // namespace cxx
 } // namespace sluice

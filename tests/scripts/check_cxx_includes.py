@@ -106,7 +106,7 @@ CORE_EXPECTED_HEADERS = {
             "sluice/cxx/gate.hpp",
             "sluice/cxx/lane.hpp",
         },
-        "std": {"atomic", "cassert", "cstddef", "cstdint", "utility"},
+        "std": {"atomic", "cassert", "cstddef", "cstdint", "type_traits", "utility"},
     },
     "include/sluice/cxx/committer.hpp": {
         "rank": 7,

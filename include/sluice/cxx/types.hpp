@@ -300,6 +300,279 @@ constexpr TraceDrainFlags& operator|=(TraceDrainFlags& lhs, TraceDrainFlags rhs)
     return (static_cast<uint32_t>(value) & static_cast<uint32_t>(flag)) != 0u;
 }
 
+/// @SLUICE_1.6 TraceRing per-event flags.
+enum class TraceEventFlags : uint8_t {
+    none              = 0u,
+    ord64_in_trace_id = SLC_TRACE_FLAG_ORD64_IN_TRACE_ID,
+    ordinal_saturated = SLC_TRACE_FLAG_ORDINAL_SATURATED,
+    fast_path         = SLC_TRACE_FLAG_FAST_PATH,
+    token_mode        = SLC_TRACE_FLAG_TOKEN_MODE,
+    sync_waiter       = SLC_TRACE_FLAG_SYNC_WAITER,
+    skipped_cancelled = SLC_TRACE_FLAG_SKIPPED_CANCELLED,
+};
+
+[[nodiscard]] constexpr TraceEventFlags operator|(TraceEventFlags lhs, TraceEventFlags rhs) noexcept {
+    return static_cast<TraceEventFlags>(
+        static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
+
+[[nodiscard]] constexpr TraceEventFlags operator&(TraceEventFlags lhs, TraceEventFlags rhs) noexcept {
+    return static_cast<TraceEventFlags>(
+        static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs));
+}
+
+constexpr TraceEventFlags& operator|=(TraceEventFlags& lhs, TraceEventFlags rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+
+[[nodiscard]] constexpr bool has_flag(TraceEventFlags value, TraceEventFlags flag) noexcept {
+    return (static_cast<uint8_t>(value) & static_cast<uint8_t>(flag)) != 0u;
+}
+
+[[nodiscard]] constexpr const char* trace_event_kind_name(TraceEventKind kind) noexcept {
+    switch (kind) {
+    case TraceEventKind::enqueued:       return "enqueued";
+    case TraceEventKind::runnable:       return "runnable";
+    case TraceEventKind::started:        return "started";
+    case TraceEventKind::finished:       return "finished";
+    case TraceEventKind::waiting:        return "waiting";
+    case TraceEventKind::woken:          return "woken";
+    case TraceEventKind::cancel_trigger: return "cancel_trigger";
+    case TraceEventKind::cancelled:      return "cancelled";
+    case TraceEventKind::fast_grant:     return "fast_grant";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr const char* trace_primitive_name(TracePrimitive prim) noexcept {
+    switch (prim) {
+    case TracePrimitive::engine:    return "engine";
+    case TracePrimitive::gate:      return "gate";
+    case TracePrimitive::lane:      return "lane";
+    case TracePrimitive::committer: return "committer";
+    case TracePrimitive::group:     return "group";
+    case TracePrimitive::timer:     return "timer";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr const char* wait_reason_name(WaitReason reason) noexcept {
+    switch (reason) {
+    case WaitReason::none:                  return "none";
+    case WaitReason::engine_queue:          return "engine_queue";
+    case WaitReason::gate_budget:           return "gate_budget";
+    case WaitReason::gate_fifo_or_throttle: return "gate_fifo_or_throttle";
+    case WaitReason::lane_permit:           return "lane_permit";
+    case WaitReason::lane_fifo_or_throttle: return "lane_fifo_or_throttle";
+    case WaitReason::committer_window:      return "committer_window";
+    case WaitReason::committer_reorder_gap: return "committer_reorder_gap";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr const char* wake_reason_name(WakeReason reason) noexcept {
+    switch (reason) {
+    case WakeReason::none:                  return "none";
+    case WakeReason::worker_dequeue:        return "worker_dequeue";
+    case WakeReason::gate_release:          return "gate_release";
+    case WakeReason::gate_shrink_or_resize: return "gate_shrink_or_resize";
+    case WakeReason::gate_set_budget:       return "gate_set_budget";
+    case WakeReason::lane_release:          return "lane_release";
+    case WakeReason::lane_set_limit:        return "lane_set_limit";
+    case WakeReason::committer_advance:     return "committer_advance";
+    case WakeReason::op_cancel_unblock:     return "op_cancel_unblock";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] constexpr const char* trace_cancel_source_name(TraceCancelSource src) noexcept {
+    switch (src) {
+    case TraceCancelSource::none:                  return "none";
+    case TraceCancelSource::op_cancel_api:         return "op_cancel_api";
+    case TraceCancelSource::group_cancel_api:      return "group_cancel_api";
+    case TraceCancelSource::group_report_error:    return "group_report_error";
+    case TraceCancelSource::group_soft_deadline:   return "group_soft_deadline";
+    case TraceCancelSource::group_poll_callback:   return "group_poll_callback";
+    case TraceCancelSource::op_deadline_active:    return "op_deadline_active";
+    case TraceCancelSource::op_deadline_lazy:      return "op_deadline_lazy";
+    case TraceCancelSource::gate_budget_shrink:    return "gate_budget_shrink";
+    case TraceCancelSource::engine_closing:        return "engine_closing";
+    case TraceCancelSource::committer_sink_error:  return "committer_sink_error";
+    case TraceCancelSource::group_destroy_cleanup: return "group_destroy_cleanup";
+    }
+    return "unknown";
+}
+
+/**
+ * Pointer-sized trivially copyable non-owning typed view over slc_trace_event_t.
+ */
+class TraceEventView {
+public:
+    constexpr TraceEventView() noexcept = default;
+    constexpr explicit TraceEventView(const slc_trace_event_t* ev) noexcept : ev_(ev) {}
+    constexpr TraceEventView(const slc_trace_event_t& ev) noexcept : ev_(&ev) {}
+
+    [[nodiscard]] static constexpr TraceEventView from_raw(const slc_trace_event_t* ev) noexcept {
+        return TraceEventView(ev);
+    }
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return ev_ != nullptr; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return ev_ != nullptr; }
+    [[nodiscard]] constexpr const slc_trace_event_t* raw() const noexcept { return ev_; }
+
+    [[nodiscard]] constexpr uint64_t event_seq() const noexcept { return ev_ ? ev_->event_seq : 0u; }
+    [[nodiscard]] constexpr uint64_t ts_ns() const noexcept { return ev_ ? ev_->ts_ns : 0u; }
+    [[nodiscard]] constexpr uint64_t ticket_id() const noexcept { return ev_ ? ev_->ticket_id : 0u; }
+    [[nodiscard]] constexpr uint64_t cause_id() const noexcept { return ev_ ? ev_->cause_id : 0u; }
+    [[nodiscard]] constexpr uint64_t trace_id() const noexcept { return ev_ ? ev_->trace_id : 0u; }
+    [[nodiscard]] constexpr uint32_t obj_id() const noexcept { return ev_ ? ev_->obj_id : 0u; }
+    [[nodiscard]] constexpr uint32_t group_id() const noexcept { return ev_ ? ev_->group_id : 0u; }
+    [[nodiscard]] constexpr uint32_t ordinal() const noexcept { return ev_ ? ev_->ordinal : 0u; }
+
+    [[nodiscard]] constexpr uint64_t exact_ordinal64() const noexcept {
+        if (!ev_) {
+            return 0u;
+        }
+        return has_flag(TraceEventFlags::ord64_in_trace_id)
+                   ? ev_->trace_id
+                   : static_cast<uint64_t>(ev_->ordinal);
+    }
+
+    [[nodiscard]] constexpr slc_err_t status_code() const noexcept {
+        return ev_ ? ev_->status_code : SLC_OK;
+    }
+
+    [[nodiscard]] constexpr Status status() const noexcept {
+        return ev_ ? status_from_raw(ev_->status_code) : Status::ok();
+    }
+
+    [[nodiscard]] constexpr TraceEventKind kind() const noexcept {
+        return ev_ ? static_cast<TraceEventKind>(ev_->kind) : TraceEventKind{0u};
+    }
+
+    [[nodiscard]] constexpr TracePrimitive primitive() const noexcept {
+        return ev_ ? static_cast<TracePrimitive>(ev_->primitive) : TracePrimitive{0u};
+    }
+
+    [[nodiscard]] constexpr WaitReason wait_reason() const noexcept {
+        return ev_ ? static_cast<WaitReason>(ev_->wait_reason) : WaitReason::none;
+    }
+
+    [[nodiscard]] constexpr WakeReason wake_reason() const noexcept {
+        return ev_ ? static_cast<WakeReason>(ev_->wake_reason) : WakeReason::none;
+    }
+
+    [[nodiscard]] constexpr TraceCancelSource cancel_source() const noexcept {
+        return ev_ ? static_cast<TraceCancelSource>(ev_->cancel_source) : TraceCancelSource::none;
+    }
+
+    [[nodiscard]] constexpr TraceEventFlags flags() const noexcept {
+        return ev_ ? static_cast<TraceEventFlags>(ev_->flags) : TraceEventFlags::none;
+    }
+
+    [[nodiscard]] constexpr bool has_flag(TraceEventFlags flag) const noexcept {
+        return ::sluice::cxx::has_flag(flags(), flag);
+    }
+
+    [[nodiscard]] constexpr bool has_lane_class() const noexcept {
+        return ev_ != nullptr && ev_->lane_cls != 0xFFu;
+    }
+
+    [[nodiscard]] constexpr LaneClass lane_class() const noexcept {
+        return ev_ ? static_cast<LaneClass>(ev_->lane_cls) : LaneClass::fast;
+    }
+
+    [[nodiscard]] constexpr bool has_priority() const noexcept {
+        return ev_ != nullptr && ev_->prio != 0xFFu;
+    }
+
+    [[nodiscard]] constexpr Priority priority() const noexcept {
+        return ev_ ? static_cast<Priority>(ev_->prio) : Priority::p0_egress;
+    }
+
+    [[nodiscard]] constexpr const char* kind_name() const noexcept {
+        return ev_ ? trace_event_kind_name(kind()) : "unknown";
+    }
+
+    [[nodiscard]] constexpr const char* primitive_name() const noexcept {
+        return ev_ ? trace_primitive_name(primitive()) : "unknown";
+    }
+
+    [[nodiscard]] constexpr const char* wait_reason_name() const noexcept {
+        return ev_ ? ::sluice::cxx::wait_reason_name(wait_reason()) : "unknown";
+    }
+
+    [[nodiscard]] constexpr const char* wake_reason_name() const noexcept {
+        return ev_ ? ::sluice::cxx::wake_reason_name(wake_reason()) : "unknown";
+    }
+
+    [[nodiscard]] constexpr const char* cancel_source_name() const noexcept {
+        return ev_ ? trace_cancel_source_name(cancel_source()) : "unknown";
+    }
+
+private:
+    const slc_trace_event_t* ev_ = nullptr;
+};
+
+static_assert(sizeof(TraceEventView) == sizeof(const slc_trace_event_t*),
+              "TraceEventView must be pointer-sized");
+static_assert(std::is_trivially_copyable_v<TraceEventView>,
+              "TraceEventView must be trivially copyable");
+
+[[nodiscard]] constexpr uint32_t trace_kind_bit(TraceEventKind kind) noexcept {
+    const uint32_t v = static_cast<uint32_t>(kind);
+    return (v < 32u) ? (uint32_t{1u} << v) : 0u;
+}
+
+[[nodiscard]] constexpr uint32_t trace_primitive_bit(TracePrimitive prim) noexcept {
+    const uint32_t v = static_cast<uint32_t>(prim);
+    return (v < 32u) ? (uint32_t{1u} << v) : 0u;
+}
+
+/// @SLUICE_1.6 Zero-allocation aggregate predicate over TraceEventView.
+struct TraceFilter {
+    uint64_t ticket_id = 0u;
+    uint64_t cause_id = 0u;
+    uint64_t trace_id = 0u;
+    uint32_t obj_id = 0u;
+    uint32_t group_id = 0u;
+    uint32_t kind_mask = 0u;
+    uint32_t primitive_mask = 0u;
+    bool errors_only = false;
+
+    [[nodiscard]] constexpr bool matches(TraceEventView ev) const noexcept {
+        if (!ev.valid()) {
+            return false;
+        }
+        if (ticket_id != 0u && ev.ticket_id() != ticket_id) {
+            return false;
+        }
+        if (cause_id != 0u && ev.cause_id() != cause_id) {
+            return false;
+        }
+        if (trace_id != 0u && ev.trace_id() != trace_id) {
+            return false;
+        }
+        if (obj_id != 0u && ev.obj_id() != obj_id) {
+            return false;
+        }
+        if (group_id != 0u && ev.group_id() != group_id) {
+            return false;
+        }
+        if (kind_mask != 0u && (kind_mask & trace_kind_bit(ev.kind())) == 0u) {
+            return false;
+        }
+        if (primitive_mask != 0u && (primitive_mask & trace_primitive_bit(ev.primitive())) == 0u) {
+            return false;
+        }
+        if (errors_only && ev.status_code() >= 0) {
+            return false;
+        }
+        return true;
+    }
+};
+
 /// @SLUICE_1.6 Result summary of Engine::drain_trace.
 struct TraceDrainResult {
     std::size_t count = 0u;
@@ -662,6 +935,41 @@ struct is_nothrow_typed_hook_impl<Fn, T, Ctx, true>
           (!std::is_void_v<Ctx> && is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&, Ctx*>)> {};
 
 } // namespace detail
+
+/// @SLUICE_1.6 Zero-allocation trace event visitor over a drained span.
+template <typename Fn>
+inline std::size_t for_each_trace_event(Span<const slc_trace_event_t> events,
+                                        const TraceFilter& filter,
+                                        Fn&& fn) noexcept {
+    static_assert(detail::is_nothrow_invocable_exact_v<void, Fn&, TraceEventView>,
+                  "for_each_trace_event callback must be noexcept and return void(TraceEventView)");
+    std::size_t matched = 0u;
+    for (const slc_trace_event_t& raw : events) {
+        const TraceEventView view(raw);
+        if (filter.matches(view)) {
+            fn(view);
+            ++matched;
+        }
+    }
+    return matched;
+}
+
+/// @SLUICE_1.6 Zero-allocation copy of matching trace events from src into dst.
+[[nodiscard]] inline std::size_t copy_matching_trace_events(
+    Span<const slc_trace_event_t> src,
+    Span<slc_trace_event_t> dst,
+    const TraceFilter& filter) noexcept {
+    std::size_t written = 0u;
+    for (const slc_trace_event_t& raw : src) {
+        if (written >= dst.size()) {
+            break;
+        }
+        if (filter.matches(TraceEventView(raw))) {
+            dst[written++] = raw;
+        }
+    }
+    return written;
+}
 
 template <typename T, typename = void>
 struct slot_type_tag {

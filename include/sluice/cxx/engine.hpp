@@ -558,6 +558,45 @@ public:
         return res;
     }
 
+    /// @SLUICE_1.6 Non-destructive query of TraceRing dropped_total and MORE flag.
+    [[nodiscard]] Expected<TraceDrainResult, Error> query_trace_status() const noexcept {
+        TraceDrainResult res{};
+        uint32_t raw_flags = 0u;
+        const slc_err_t rc = slc_engine_drain_trace(
+            handle_,
+            nullptr,
+            0u,
+            &res.count,
+            &res.dropped_total,
+            &raw_flags);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        res.flags = static_cast<TraceDrainFlags>(raw_flags);
+        return res;
+    }
+
+    /// @SLUICE_1.6 Zero-allocation single-batch trace drain and filter.
+    /// Uses `scratch` as a staging buffer, invokes `on_match(TraceEventView)` for each
+    /// matching event, and returns a TraceDrainResult whose `count` is the matched count
+    /// (while `dropped_total` and `flags` reflect the underlying ring drain).
+    template <typename Fn>
+    [[nodiscard]] Expected<TraceDrainResult, Error> drain_trace_filtered(
+        Span<slc_trace_event_t> scratch,
+        const TraceFilter& filter,
+        Fn&& on_match) noexcept {
+        static_assert(detail::is_nothrow_invocable_exact_v<void, Fn&, TraceEventView>,
+                      "Engine::drain_trace_filtered callback must be noexcept and return void(TraceEventView)");
+        auto drained = drain_trace(scratch);
+        if (!drained) {
+            return drained.error();
+        }
+        const Span<const slc_trace_event_t> batch(
+            drained->count == 0u ? nullptr : scratch.data(), drained->count);
+        drained->count = for_each_trace_event(batch, filter, on_match);
+        return drained;
+    }
+
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] slc_engine_t native_handle() const noexcept { return handle_; }

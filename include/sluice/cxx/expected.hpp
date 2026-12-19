@@ -102,6 +102,113 @@ struct is_unexpected_impl : std::false_type {};
 template <typename E>
 struct is_unexpected_impl<Unexpected<E>> : std::true_type {};
 
+template <typename Fn, typename ErrArg, typename Void, typename... ValArgs>
+struct expected_and_then_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename ErrArg, typename... ValArgs>
+struct expected_and_then_noexcept_impl<
+    Fn, ErrArg, std::void_t<std::invoke_result_t<Fn, ValArgs...>>, ValArgs...> {
+    using RawRet = std::invoke_result_t<Fn, ValArgs...>;
+    using Ret = std::decay_t<RawRet>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ValArgs...> &&
+        (std::is_same_v<Ret, RawRet> || std::is_nothrow_constructible_v<Ret, RawRet>) &&
+        std::is_nothrow_constructible_v<Ret, unexpect_t, ErrArg>;
+};
+
+template <typename Fn, typename ErrArg, typename... ValArgs>
+inline constexpr bool expected_and_then_noexcept_v =
+    expected_and_then_noexcept_impl<Fn, ErrArg, void, ValArgs...>::value;
+
+template <typename Fn, typename E, typename ErrArg, typename Void, typename... ValArgs>
+struct expected_transform_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename E, typename ErrArg, typename... ValArgs>
+struct expected_transform_noexcept_impl<
+    Fn, E, ErrArg, std::void_t<std::invoke_result_t<Fn, ValArgs...>>, ValArgs...> {
+    using RawU = std::invoke_result_t<Fn, ValArgs...>;
+    using U = std::remove_cv_t<RawU>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ValArgs...> &&
+        (std::is_void_v<U> || std::is_nothrow_constructible_v<U, RawU>) &&
+        std::is_nothrow_constructible_v<E, ErrArg>;
+};
+
+template <typename Fn, typename E, typename ErrArg, typename... ValArgs>
+inline constexpr bool expected_transform_noexcept_v =
+    expected_transform_noexcept_impl<Fn, E, ErrArg, void, ValArgs...>::value;
+
+template <typename Fn, typename ErrArg, typename ValArg, typename = void>
+struct expected_or_else_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename ErrArg, typename ValArg>
+struct expected_or_else_noexcept_impl<
+    Fn, ErrArg, ValArg, std::void_t<std::invoke_result_t<Fn, ErrArg>>> {
+    using RawRet = std::invoke_result_t<Fn, ErrArg>;
+    using Ret = std::decay_t<RawRet>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ErrArg> &&
+        (std::is_same_v<Ret, RawRet> || std::is_nothrow_constructible_v<Ret, RawRet>) &&
+        std::is_nothrow_constructible_v<Ret, in_place_t, ValArg>;
+};
+
+template <typename Fn, typename ErrArg, typename ValArg>
+inline constexpr bool expected_or_else_noexcept_v =
+    expected_or_else_noexcept_impl<Fn, ErrArg, ValArg>::value;
+
+template <typename Fn, typename ErrArg, typename = void>
+struct expected_void_or_else_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename ErrArg>
+struct expected_void_or_else_noexcept_impl<
+    Fn, ErrArg, std::void_t<std::invoke_result_t<Fn, ErrArg>>> {
+    using RawRet = std::invoke_result_t<Fn, ErrArg>;
+    using Ret = std::decay_t<RawRet>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ErrArg> &&
+        (std::is_same_v<Ret, RawRet> || std::is_nothrow_constructible_v<Ret, RawRet>) &&
+        std::is_nothrow_default_constructible_v<Ret>;
+};
+
+template <typename Fn, typename ErrArg>
+inline constexpr bool expected_void_or_else_noexcept_v =
+    expected_void_or_else_noexcept_impl<Fn, ErrArg>::value;
+
+template <typename Fn, typename ErrArg, typename ValArg, typename = void>
+struct expected_transform_error_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename ErrArg, typename ValArg>
+struct expected_transform_error_noexcept_impl<
+    Fn, ErrArg, ValArg, std::void_t<std::invoke_result_t<Fn, ErrArg>>> {
+    using RawG = std::invoke_result_t<Fn, ErrArg>;
+    using G = std::remove_cv_t<RawG>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ErrArg> &&
+        std::is_nothrow_constructible_v<G, RawG> &&
+        std::is_nothrow_constructible_v<std::remove_cv_t<std::remove_reference_t<ValArg>>, ValArg>;
+};
+
+template <typename Fn, typename ErrArg, typename ValArg>
+inline constexpr bool expected_transform_error_noexcept_v =
+    expected_transform_error_noexcept_impl<Fn, ErrArg, ValArg>::value;
+
+template <typename Fn, typename ErrArg, typename = void>
+struct expected_void_transform_error_noexcept_impl : std::false_type {};
+
+template <typename Fn, typename ErrArg>
+struct expected_void_transform_error_noexcept_impl<
+    Fn, ErrArg, std::void_t<std::invoke_result_t<Fn, ErrArg>>> {
+    using RawG = std::invoke_result_t<Fn, ErrArg>;
+    using G = std::remove_cv_t<RawG>;
+    static constexpr bool value =
+        std::is_nothrow_invocable_v<Fn, ErrArg> &&
+        std::is_nothrow_constructible_v<G, RawG>;
+};
+
+template <typename Fn, typename ErrArg>
+inline constexpr bool expected_void_transform_error_noexcept_v =
+    expected_void_transform_error_noexcept_impl<Fn, ErrArg>::value;
+
 struct expected_no_init_t {
     explicit expected_no_init_t() = default;
 };
@@ -737,23 +844,50 @@ public:
         return std::move(this->err_);
     }
 
-    template <typename U>
+    template <typename U = T,
+              std::enable_if_t<std::is_copy_constructible_v<T> &&
+                                   std::is_convertible_v<U&&, T>,
+                               int> = 0>
     [[nodiscard]] constexpr T value_or(U&& default_value) const& noexcept(
         std::is_nothrow_copy_constructible_v<T> && std::is_nothrow_constructible_v<T, U&&>) {
         return this->has_val_ ? this->val_ : static_cast<T>(std::forward<U>(default_value));
     }
 
-    template <typename U>
+    template <typename U = T,
+              std::enable_if_t<std::is_move_constructible_v<T> &&
+                                   std::is_convertible_v<U&&, T>,
+                               int> = 0>
     [[nodiscard]] constexpr T value_or(U&& default_value) && noexcept(
         std::is_nothrow_move_constructible_v<T> && std::is_nothrow_constructible_v<T, U&&>) {
         return this->has_val_ ? std::move(this->val_) : static_cast<T>(std::forward<U>(default_value));
     }
 
+    template <typename G = E,
+              std::enable_if_t<std::is_copy_constructible_v<E> &&
+                                   std::is_convertible_v<G&&, E>,
+                               int> = 0>
+    [[nodiscard]] constexpr E error_or(G&& default_error) const& noexcept(
+        std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_constructible_v<E, G&&>) {
+        return this->has_val_ ? static_cast<E>(std::forward<G>(default_error)) : this->err_;
+    }
+
+    template <typename G = E,
+              std::enable_if_t<std::is_move_constructible_v<E> &&
+                                   std::is_convertible_v<G&&, E>,
+                               int> = 0>
+    [[nodiscard]] constexpr E error_or(G&& default_error) && noexcept(
+        std::is_nothrow_move_constructible_v<E> && std::is_nothrow_constructible_v<E, G&&>) {
+        return this->has_val_ ? static_cast<E>(std::forward<G>(default_error)) : std::move(this->err_);
+    }
+
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) & {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) & noexcept(
+        detail::expected_and_then_noexcept_v<Fn, E&, T&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, T&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)(this->val_);
         }
@@ -761,10 +895,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) const& noexcept(
+        detail::expected_and_then_noexcept_v<Fn, const E&, const T&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, const T&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)(this->val_);
         }
@@ -772,10 +909,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) && {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) && noexcept(
+        detail::expected_and_then_noexcept_v<Fn, E&&, T&&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, T&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)(std::move(this->val_));
         }
@@ -783,10 +923,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) const&& {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) const&& noexcept(
+        detail::expected_and_then_noexcept_v<Fn, const E&&, const T&&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, const T&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)(std::move(this->val_));
         }
@@ -794,7 +937,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) & {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) & noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, E&, T&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn, T&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -809,7 +953,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) const& noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, const E&, const T&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn, const T&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -824,7 +969,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) && {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) && noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, E&&, T&&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn, T&&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -839,7 +985,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) const&& {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) const&& noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, const E&&, const T&&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn, const T&&>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -854,10 +1001,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) & {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) & noexcept(
+        detail::expected_or_else_noexcept_v<Fn, E&, T&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
+        static_assert(std::is_same_v<typename Ret::value_type, T>,
+                      "Expected::or_else callable must preserve value_type T");
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
@@ -865,10 +1015,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) const& noexcept(
+        detail::expected_or_else_noexcept_v<Fn, const E&, const T&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, const E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
+        static_assert(std::is_same_v<typename Ret::value_type, T>,
+                      "Expected::or_else callable must preserve value_type T");
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
@@ -876,10 +1029,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) && {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) && noexcept(
+        detail::expected_or_else_noexcept_v<Fn, E&&, T&&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
+        static_assert(std::is_same_v<typename Ret::value_type, T>,
+                      "Expected::or_else callable must preserve value_type T");
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
@@ -887,10 +1043,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) const&& {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) const&& noexcept(
+        detail::expected_or_else_noexcept_v<Fn, const E&&, const T&&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, const E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected::or_else callable must return Expected<T, G>");
+        static_assert(std::is_same_v<typename Ret::value_type, T>,
+                      "Expected::or_else callable must preserve value_type T");
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
@@ -898,7 +1057,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) & {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) & noexcept(
+        detail::expected_transform_error_noexcept_v<Fn, E&, T&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, E&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
@@ -908,7 +1068,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& noexcept(
+        detail::expected_transform_error_noexcept_v<Fn, const E&, const T&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
@@ -918,7 +1079,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) && {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) && noexcept(
+        detail::expected_transform_error_noexcept_v<Fn, E&&, T&&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, E&&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
@@ -928,7 +1090,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const&& {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const&& noexcept(
+        detail::expected_transform_error_noexcept_v<Fn, const E&&, const T&&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&&>>;
         using Ret = Expected<T, G>;
         if (this->has_val_) {
@@ -1047,7 +1210,7 @@ struct expected_void_operations_base : expected_void_storage<E> {
     void copy_construct_from(const expected_void_operations_base& other) noexcept(
         std::is_nothrow_copy_constructible_v<E>) {
         if (!other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(this->err_))) E(other.err_);
+            ::new (const_cast<void*>(static_cast<const void*>(std::addressof(this->err_)))) E(other.err_);
             this->mark_error_active();
         } else {
             this->mark_value_active();
@@ -1057,7 +1220,7 @@ struct expected_void_operations_base : expected_void_storage<E> {
     void move_construct_from(expected_void_operations_base&& other) noexcept(
         std::is_nothrow_move_constructible_v<E>) {
         if (!other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(this->err_))) E(std::move(other.err_));
+            ::new (const_cast<void*>(static_cast<const void*>(std::addressof(this->err_)))) E(std::move(other.err_));
             this->mark_error_active();
         } else {
             this->mark_value_active();
@@ -1067,7 +1230,7 @@ struct expected_void_operations_base : expected_void_storage<E> {
     void copy_assign_from(const expected_void_operations_base& other) noexcept(
         std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_copy_assignable_v<E>) {
         if (this->has_val_ && !other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(this->err_))) E(other.err_);
+            ::new (const_cast<void*>(static_cast<const void*>(std::addressof(this->err_)))) E(other.err_);
             this->has_val_ = false;
         } else if (!this->has_val_ && other.has_val_) {
             this->err_.~E();
@@ -1081,7 +1244,7 @@ struct expected_void_operations_base : expected_void_storage<E> {
     void move_assign_from(expected_void_operations_base&& other) noexcept(
         std::is_nothrow_move_constructible_v<E> && std::is_nothrow_move_assignable_v<E>) {
         if (this->has_val_ && !other.has_val_) {
-            ::new (static_cast<void*>(std::addressof(this->err_))) E(std::move(other.err_));
+            ::new (const_cast<void*>(static_cast<const void*>(std::addressof(this->err_)))) E(std::move(other.err_));
             this->has_val_ = false;
         } else if (!this->has_val_ && other.has_val_) {
             this->err_.~E();
@@ -1344,11 +1507,32 @@ public:
         return std::move(this->err_);
     }
 
+    template <typename G = E,
+              std::enable_if_t<std::is_copy_constructible_v<E> &&
+                                   std::is_convertible_v<G&&, E>,
+                               int> = 0>
+    [[nodiscard]] constexpr E error_or(G&& default_error) const& noexcept(
+        std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_constructible_v<E, G&&>) {
+        return this->has_val_ ? static_cast<E>(std::forward<G>(default_error)) : this->err_;
+    }
+
+    template <typename G = E,
+              std::enable_if_t<std::is_move_constructible_v<E> &&
+                                   std::is_convertible_v<G&&, E>,
+                               int> = 0>
+    [[nodiscard]] constexpr E error_or(G&& default_error) && noexcept(
+        std::is_nothrow_move_constructible_v<E> && std::is_nothrow_constructible_v<E, G&&>) {
+        return this->has_val_ ? static_cast<E>(std::forward<G>(default_error)) : std::move(this->err_);
+    }
+
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) & noexcept(
+        detail::expected_and_then_noexcept_v<Fn, E&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)();
         }
@@ -1356,10 +1540,27 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) && {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) const& noexcept(
+        detail::expected_and_then_noexcept_v<Fn, const E&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected<void, E>::and_then callable must preserve error_type E");
+        if (this->has_val_) {
+            return std::forward<Fn>(fn)();
+        }
+        return Ret(unexpect, this->err_);
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) && noexcept(
+        detail::expected_and_then_noexcept_v<Fn, E&&>) {
+        using Ret = std::decay_t<std::invoke_result_t<Fn>>;
+        static_assert(detail::is_expected_impl<Ret>::value,
+                      "Expected<void, E>::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
             return std::forward<Fn>(fn)();
         }
@@ -1367,7 +1568,22 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) const&& noexcept(
+        detail::expected_and_then_noexcept_v<Fn, const E&&>) {
+        using Ret = std::decay_t<std::invoke_result_t<Fn>>;
+        static_assert(detail::is_expected_impl<Ret>::value,
+                      "Expected<void, E>::and_then callable must return Expected<U, E>");
+        static_assert(std::is_same_v<typename Ret::error_type, E>,
+                      "Expected<void, E>::and_then callable must preserve error_type E");
+        if (this->has_val_) {
+            return std::forward<Fn>(fn)();
+        }
+        return Ret(unexpect, std::move(this->err_));
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto transform(Fn&& fn) & noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, E&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -1382,7 +1598,24 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) && {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) const& noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, const E&>) {
+        using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
+        using Ret = Expected<U, E>;
+        if (!this->has_val_) {
+            return Ret(unexpect, this->err_);
+        }
+        if constexpr (std::is_void_v<U>) {
+            std::forward<Fn>(fn)();
+            return Ret();
+        } else {
+            return Ret(in_place, std::forward<Fn>(fn)());
+        }
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto transform(Fn&& fn) && noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, E&&>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, E>;
         if (!this->has_val_) {
@@ -1397,10 +1630,29 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) & {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) const&& noexcept(
+        detail::expected_transform_noexcept_v<Fn, E, const E&&>) {
+        using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
+        using Ret = Expected<U, E>;
+        if (!this->has_val_) {
+            return Ret(unexpect, std::move(this->err_));
+        }
+        if constexpr (std::is_void_v<U>) {
+            std::forward<Fn>(fn)();
+            return Ret();
+        } else {
+            return Ret(in_place, std::forward<Fn>(fn)());
+        }
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) & noexcept(
+        detail::expected_void_or_else_noexcept_v<Fn, E&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
+        static_assert(std::is_void_v<typename Ret::value_type>,
+                      "Expected<void, E>::or_else callable must preserve void value_type");
         if (this->has_val_) {
             return Ret();
         }
@@ -1408,10 +1660,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) const& noexcept(
+        detail::expected_void_or_else_noexcept_v<Fn, const E&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, const E&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
+        static_assert(std::is_void_v<typename Ret::value_type>,
+                      "Expected<void, E>::or_else callable must preserve void value_type");
         if (this->has_val_) {
             return Ret();
         }
@@ -1419,10 +1674,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) && {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) && noexcept(
+        detail::expected_void_or_else_noexcept_v<Fn, E&&>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, E&&>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Expected<void, E>::or_else callable must return Expected<void, G>");
+        static_assert(std::is_void_v<typename Ret::value_type>,
+                      "Expected<void, E>::or_else callable must preserve void value_type");
         if (this->has_val_) {
             return Ret();
         }
@@ -1430,7 +1688,22 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) & {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) const&& noexcept(
+        detail::expected_void_or_else_noexcept_v<Fn, const E&&>) {
+        using Ret = std::decay_t<std::invoke_result_t<Fn, const E&&>>;
+        static_assert(detail::is_expected_impl<Ret>::value,
+                      "Expected<void, E>::or_else callable must return Expected<void, G>");
+        static_assert(std::is_void_v<typename Ret::value_type>,
+                      "Expected<void, E>::or_else callable must preserve void value_type");
+        if (this->has_val_) {
+            return Ret();
+        }
+        return std::forward<Fn>(fn)(std::move(this->err_));
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) & noexcept(
+        detail::expected_void_transform_error_noexcept_v<Fn, E&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, E&>>;
         using Ret = Expected<void, G>;
         if (this->has_val_) {
@@ -1440,7 +1713,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const& noexcept(
+        detail::expected_void_transform_error_noexcept_v<Fn, const E&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&>>;
         using Ret = Expected<void, G>;
         if (this->has_val_) {
@@ -1450,8 +1724,20 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) && {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) && noexcept(
+        detail::expected_void_transform_error_noexcept_v<Fn, E&&>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, E&&>>;
+        using Ret = Expected<void, G>;
+        if (this->has_val_) {
+            return Ret();
+        }
+        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
+    }
+
+    template <typename Fn>
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const&& noexcept(
+        detail::expected_void_transform_error_noexcept_v<Fn, const E&&>) {
+        using G = std::remove_cv_t<std::invoke_result_t<Fn, const E&&>>;
         using Ret = Expected<void, G>;
         if (this->has_val_) {
             return Ret();
@@ -1504,11 +1790,21 @@ public:
 
     [[nodiscard]] constexpr slc_err_t raw_code() const noexcept { return code_; }
 
+    template <typename G = Error,
+              std::enable_if_t<std::is_convertible_v<G&&, Error>, int> = 0>
+    [[nodiscard]] constexpr Error error_or(G&& default_error) const noexcept(
+        std::is_nothrow_constructible_v<Error, G&&>) {
+        return has_value() ? static_cast<Error>(std::forward<G>(default_error)) : error();
+    }
+
     template <typename Fn>
-    [[nodiscard]] constexpr auto and_then(Fn&& fn) const {
+    [[nodiscard]] constexpr auto and_then(Fn&& fn) const noexcept(
+        detail::expected_and_then_noexcept_v<Fn, Error>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Status::and_then callable must return Expected<U, Error>");
+        static_assert(std::is_same_v<typename Ret::error_type, Error>,
+                      "Status::and_then callable must preserve error_type Error");
         if (has_value()) {
             return std::forward<Fn>(fn)();
         }
@@ -1516,7 +1812,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform(Fn&& fn) const {
+    [[nodiscard]] constexpr auto transform(Fn&& fn) const noexcept(
+        detail::expected_transform_noexcept_v<Fn, Error, Error>) {
         using U = std::remove_cv_t<std::invoke_result_t<Fn>>;
         using Ret = Expected<U, Error>;
         if (!has_value()) {
@@ -1531,10 +1828,13 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto or_else(Fn&& fn) const {
+    [[nodiscard]] constexpr auto or_else(Fn&& fn) const noexcept(
+        detail::expected_void_or_else_noexcept_v<Fn, Error>) {
         using Ret = std::decay_t<std::invoke_result_t<Fn, Error>>;
         static_assert(detail::is_expected_impl<Ret>::value,
                       "Status::or_else callable must return Expected<void, G>");
+        static_assert(std::is_void_v<typename Ret::value_type>,
+                      "Status::or_else callable must preserve void value_type");
         if (has_value()) {
             return Ret();
         }
@@ -1542,7 +1842,8 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const {
+    [[nodiscard]] constexpr auto transform_error(Fn&& fn) const noexcept(
+        detail::expected_void_transform_error_noexcept_v<Fn, Error>) {
         using G = std::remove_cv_t<std::invoke_result_t<Fn, Error>>;
         using Ret = Expected<void, G>;
         if (has_value()) {

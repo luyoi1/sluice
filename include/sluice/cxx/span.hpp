@@ -114,7 +114,9 @@ public:
     using reference = T&;
     using const_reference = const T&;
     using iterator = pointer;
+    using const_iterator = const_pointer;
     using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
     static constexpr std::size_t extent = Extent;
 
@@ -316,8 +318,49 @@ public:
 
     [[nodiscard]] constexpr iterator begin() const noexcept { return data(); }
     [[nodiscard]] constexpr iterator end() const noexcept { return data() + size(); }
+    [[nodiscard]] constexpr const_iterator cbegin() const noexcept { return data(); }
+    [[nodiscard]] constexpr const_iterator cend() const noexcept { return data() + size(); }
     [[nodiscard]] constexpr reverse_iterator rbegin() const noexcept { return reverse_iterator(end()); }
     [[nodiscard]] constexpr reverse_iterator rend() const noexcept { return reverse_iterator(begin()); }
+    [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(cend()); }
+    [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(cbegin()); }
+
+    [[nodiscard]] constexpr Span<const T, Extent> as_const() const noexcept {
+        return Span<const T, Extent>(*this);
+    }
+
+    [[nodiscard]] constexpr pointer try_at(size_type idx) const noexcept {
+        return (idx < size()) ? (data() + idx) : nullptr;
+    }
+
+    [[nodiscard]] constexpr Span<T, dynamic_extent> clamped_first(size_type count) const noexcept {
+        const size_type n = (count < size()) ? count : size();
+        if (n == 0u) {
+            return Span<T, dynamic_extent>{};
+        }
+        return Span<T, dynamic_extent>(data(), n);
+    }
+
+    [[nodiscard]] constexpr Span<T, dynamic_extent> clamped_last(size_type count) const noexcept {
+        const size_type n = (count < size()) ? count : size();
+        if (n == 0u) {
+            return Span<T, dynamic_extent>{};
+        }
+        return Span<T, dynamic_extent>(data() + (size() - n), n);
+    }
+
+    [[nodiscard]] constexpr Span<T, dynamic_extent> clamped_subspan(
+        size_type offset, size_type count = dynamic_extent) const noexcept {
+        if (offset >= size()) {
+            return Span<T, dynamic_extent>{};
+        }
+        const size_type avail = size() - offset;
+        const size_type n = (count == dynamic_extent || count > avail) ? avail : count;
+        if (n == 0u) {
+            return Span<T, dynamic_extent>{};
+        }
+        return Span<T, dynamic_extent>(data() + offset, n);
+    }
 
     template <std::size_t Count>
     [[nodiscard]] constexpr Span<T, Count> first() const noexcept {
@@ -373,12 +416,45 @@ private:
     detail::span_storage<T, Extent> storage_{};
 };
 
+template <typename T, std::size_t N>
+Span(T (&)[N]) -> Span<T, N>;
+
+template <typename T, std::size_t N>
+Span(std::array<T, N>&) -> Span<T, N>;
+
+template <typename T, std::size_t N>
+Span(const std::array<T, N>&) -> Span<const T, N>;
+
+template <typename T>
+Span(T*, std::size_t) -> Span<T>;
+
+template <typename T,
+          typename End,
+          std::enable_if_t<std::is_pointer_v<std::decay_t<End>>, int> = 0>
+Span(T*, End) -> Span<T>;
+
+template <typename Container,
+          typename Ptr = decltype(std::declval<Container&>().data()),
+          std::enable_if_t<
+              !detail::is_cxx_span<std::decay_t<Container>>::value &&
+              !detail::is_std_array<std::decay_t<Container>>::value &&
+              !detail::is_std_span_type<std::decay_t<Container>>::value &&
+              !std::is_array_v<std::remove_reference_t<Container>> &&
+              std::is_pointer_v<Ptr>,
+              int> = 0>
+Span(Container&) -> Span<std::remove_pointer_t<Ptr>>;
+
+#if SLUICE_CXX_HAS_STD_SPAN
+template <typename T, std::size_t E>
+Span(std::span<T, E>) -> Span<T, E>;
+#endif
+
 using ByteSpan = Span<std::byte>;
 using ConstByteSpan = Span<const std::byte>;
 
 template <typename T, std::size_t Extent>
-[[nodiscard]] constexpr Span<const std::byte,
-                             (Extent == dynamic_extent ? dynamic_extent : Extent * sizeof(T))>
+[[nodiscard]] Span<const std::byte,
+                   (Extent == dynamic_extent ? dynamic_extent : Extent * sizeof(T))>
 as_bytes(Span<T, Extent> s) noexcept {
     constexpr std::size_t NewExtent =
         (Extent == dynamic_extent) ? dynamic_extent : (Extent * sizeof(T));
@@ -389,8 +465,8 @@ as_bytes(Span<T, Extent> s) noexcept {
 template <typename T,
           std::size_t Extent,
           std::enable_if_t<!std::is_const_v<T>, int> = 0>
-[[nodiscard]] constexpr Span<std::byte,
-                             (Extent == dynamic_extent ? dynamic_extent : Extent * sizeof(T))>
+[[nodiscard]] Span<std::byte,
+                   (Extent == dynamic_extent ? dynamic_extent : Extent * sizeof(T))>
 as_writable_bytes(Span<T, Extent> s) noexcept {
     constexpr std::size_t NewExtent =
         (Extent == dynamic_extent) ? dynamic_extent : (Extent * sizeof(T));

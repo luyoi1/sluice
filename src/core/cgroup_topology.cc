@@ -179,7 +179,19 @@ bool read_small_file(const char* path, char* out, size_t cap, size_t& out_len) n
         }
         total += n;
     }
+    bool truncated = false;
+    if (total + 1 >= cap) {
+        char extra = 0;
+        if (::fread(&extra, 1, 1, f) != 0) {
+            truncated = true;
+        }
+    }
+    const bool read_err = (::ferror(f) != 0);
     (void)::fclose(f);
+    if (read_err || truncated) {
+        out[0] = '\0';
+        return false;
+    }
     out[total] = '\0';
     out_len = total;
     return true;
@@ -512,9 +524,8 @@ CgroupTopologyResult detect_concurrency(const char* proc_root,
         return res;
     }
 
-    char cgroup_file[kCgroupFileBufSize];
-    size_t file_len = 0;
-    if (!read_small_file(proc_cgroup_path, cgroup_file, sizeof(cgroup_file), file_len)) {
+    FILE* f = ::fopen(proc_cgroup_path, "r");
+    if (f == nullptr) {
         return res;
     }
 
@@ -527,15 +538,24 @@ CgroupTopologyResult detect_concurrency(const char* proc_root,
     char v1_ctrl[256]{};
     bool has_v1 = false;
 
-    size_t pos = 0;
-    while (pos < file_len) {
-        size_t nl = pos;
-        while (nl < file_len && cgroup_file[nl] != '\n') {
-            ++nl;
+    /* Stream /proc/self/cgroup line-by-line so files larger than 8 KiB never silently
+     * truncate the trailing line into a bogus prefix path; over-long lines are skipped. */
+    char line_buf[kCgroupFileBufSize];
+    while (::fgets(line_buf, static_cast<int>(sizeof(line_buf)), f) != nullptr) {
+        const size_t raw_len = std::strlen(line_buf);
+        const bool has_nl = (raw_len > 0 && line_buf[raw_len - 1] == '\n');
+        if (!has_nl && raw_len == sizeof(line_buf) - 1) {
+            const int next_ch = ::fgetc(f);
+            if (next_ch != EOF && next_ch != '\n') {
+                int ch = 0;
+                while ((ch = ::fgetc(f)) != EOF && ch != '\n') {
+                }
+                continue;
+            }
         }
         const char* line = nullptr;
         size_t line_len = 0;
-        trim_span(cgroup_file + pos, nl - pos, line, line_len);
+        trim_span(line_buf, raw_len, line, line_len);
 
         if (line_len > 0) {
             const char* c1 = static_cast<const char*>(std::memchr(line, ':', line_len));
@@ -567,7 +587,11 @@ CgroupTopologyResult detect_concurrency(const char* proc_root,
                 }
             }
         }
-        pos = (nl < file_len) ? (nl + 1) : file_len;
+    }
+    const bool cgroup_read_err = (::ferror(f) != 0);
+    (void)::fclose(f);
+    if (cgroup_read_err) {
+        return res;
     }
 
     uint32_t min_cpus = 0;

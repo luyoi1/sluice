@@ -188,10 +188,26 @@ uint64_t raw_monotonic_now_ns() noexcept {
 
 unsigned __stdcall PlatformThread::win32_trampoline(void* raw) {
     auto* self = static_cast<PlatformThread*>(raw);
-    if (self->cpu_pin_id_ >= 0 &&
-        self->cpu_pin_id_ < static_cast<int32_t>(sizeof(DWORD_PTR) * 8u)) {
-        const DWORD_PTR mask = static_cast<DWORD_PTR>(1) << self->cpu_pin_id_;
-        (void)::SetThreadAffinityMask(::GetCurrentThread(), mask);
+    if (self->cpu_pin_id_ >= 0) {
+        const WORD group_count = ::GetActiveProcessorGroupCount();
+        uint32_t remaining = static_cast<uint32_t>(self->cpu_pin_id_);
+        for (WORD g = 0u; g < group_count; ++g) {
+            const DWORD procs = ::GetActiveProcessorCount(g);
+            if (procs == 0u) {
+                continue;
+            }
+            if (remaining < procs) {
+                if (remaining < static_cast<uint32_t>(sizeof(KAFFINITY) * 8u)) {
+                    GROUP_AFFINITY ga;
+                    std::memset(&ga, 0, sizeof(ga));
+                    ga.Group = g;
+                    ga.Mask = static_cast<KAFFINITY>(1) << remaining;
+                    (void)::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr);
+                }
+                break;
+            }
+            remaining -= procs;
+        }
     }
     self->entry_(self->arg_);
     return 0u;

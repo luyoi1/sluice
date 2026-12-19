@@ -60,6 +60,10 @@ slc_err_t CompletionQueueCore::node_init(slc_cq_node_t* raw, size_t node_size) n
 }
 
 slc_err_t CompletionQueueCore::arm_cq_node(slc_cq_node_t* raw, CqNode** out) noexcept {
+    if (raw == nullptr || out == nullptr ||
+        (reinterpret_cast<uintptr_t>(raw) % alignof(CqNode)) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
     auto* n = std::launder(reinterpret_cast<CqNode*>(raw->storage));
     uint32_t expected = kIdle;
     if (!n->link.state.compare_exchange_strong(

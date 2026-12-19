@@ -373,19 +373,14 @@ SLC_API slc_err_t slc_engine_options_init(slc_engine_options_t* opts, size_t opt
         return SLC_ERR_ABI_MISMATCH;
     }
 
-    slc_engine_options_t defaults{};
+    /* Explicit memset before assigning only non-zero defaults prevents compilers from
+     * eliding zero-initialization of implicit struct padding bytes (GCC PR 71464/107764). */
+    slc_engine_options_t defaults;
+    std::memset(&defaults, 0, sizeof(defaults));
     defaults.struct_size = static_cast<uint32_t>(opts_size);
     defaults.abi_version = (opts_size <= kEngineOptsV10Size) ? SLC_ABI_VERSION_1 : SLC_ABI_VERSION_1_6;
-    defaults.compute_threads = 0;
-    defaults.worker_stack_bytes = 0;
     defaults.fast_slow_weight_ratio = 3;
     defaults.aging_threshold_seq = 64;
-    defaults.reserved_flags = 0;
-    defaults.pin_cpu_ids = nullptr;
-    defaults.pin_cpu_count = 0;
-    defaults.workspace_ops = nullptr;
-    defaults.trace_ring_capacity = 0u;
-    defaults.trace_init_mask = SLC_TRACE_MASK_NONE;
 
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
@@ -962,11 +957,11 @@ SLC_API slc_err_t slc_op_attrs_init(slc_op_attrs_t* attrs, size_t attrs_size) {
     if (attrs_size < sluice::core::kMinStructHeaderBytes) {
         return SLC_ERR_ABI_MISMATCH;
     }
-    slc_op_attrs_t defaults{};
+    slc_op_attrs_t defaults;
+    std::memset(&defaults, 0, sizeof(defaults));
     defaults.struct_size = static_cast<uint32_t>(attrs_size);
     defaults.abi_version = (attrs_size <= kOpAttrsV13Size) ? SLC_ABI_VERSION_1_3 : SLC_ABI_VERSION_1_6;
     defaults.priority_key = SLC_LANE_PRIO_DEFAULT;
-    defaults.trace_id = 0u;
     std::memset(attrs, 0, attrs_size);
     std::memcpy(attrs, &defaults, std::min(attrs_size, sizeof(defaults)));
     return SLC_OK;

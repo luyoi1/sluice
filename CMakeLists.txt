@@ -1560,6 +1560,73 @@ if(SLUICE_BUILD_TESTS)
         set_tests_properties(${_w2_tgt} PROPERTIES TIMEOUT 90)
     endforeach()
 
+    # v0.8.0 Core vulnerability/concurrency regression tests
+    add_executable(test_v08_core_vuln_fixes tests/test_v08_core_vuln_fixes.cc)
+    target_link_libraries(test_v08_core_vuln_fixes PRIVATE sluice Threads::Threads)
+    set_target_properties(test_v08_core_vuln_fixes PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v08_core_vuln_fixes PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    add_test(NAME test_v08_core_vuln_fixes COMMAND test_v08_core_vuln_fixes)
+    set_tests_properties(test_v08_core_vuln_fixes PROPERTIES TIMEOUT 90)
+
+    # v0.8.0 M1: C++17/20 Sluice::cxx modernization & Expected bugfixes
+    foreach(_m1_std 17 20)
+        set(_m1_tgt "test_v08_m1_cxx_modern_cxx${_m1_std}")
+        add_executable(${_m1_tgt}
+            tests/test_v08_m1_cxx_modern.cc
+            tests/test_v02_alloc_interpose.cc
+        )
+        target_link_libraries(${_m1_tgt} PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(${_m1_tgt} PROPERTIES
+            CXX_STANDARD ${_m1_std}
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            ENABLE_EXPORTS ON
+        )
+        target_compile_options(${_m1_tgt} PRIVATE
+            ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+            $<$<BOOL:${MSVC}>:/WX>
+        )
+        target_compile_definitions(${_m1_tgt} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+        add_test(NAME ${_m1_tgt} COMMAND ${_m1_tgt})
+        set_tests_properties(${_m1_tgt} PROPERTIES TIMEOUT 90)
+    endforeach()
+
+    # v0.8.0 M2: C++20 coroutine concepts, zero-alloc when_any & CoroManualPullBridge
+    add_executable(test_v08_m2_coro_modern tests/test_v08_m2_coro_modern.cc)
+    target_link_libraries(test_v08_m2_coro_modern PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v08_m2_coro_modern PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v08_m2_coro_modern PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v08_m2_coro_modern PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_v08_m2_coro_modern)
+    add_test(NAME test_v08_m2_coro_modern COMMAND test_v08_m2_coro_modern)
+    set_tests_properties(test_v08_m2_coro_modern PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v08_m2_coro_modern_exc tests/test_v08_m2_coro_modern.cc)
+    target_link_libraries(test_v08_m2_coro_modern_exc PRIVATE Sluice::cxx_coro Threads::Threads)
+    set_target_properties(test_v08_m2_coro_modern_exc PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v08_m2_coro_modern_exc PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v08_m2_coro_modern_exc)
+    add_test(NAME test_v08_m2_coro_modern_exc COMMAND test_v08_m2_coro_modern_exc)
+    set_tests_properties(test_v08_m2_coro_modern_exc PROPERTIES TIMEOUT 90)
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc
@@ -2344,6 +2411,43 @@ if(SLUICE_BUILD_TESTS)
         endif()
         sluice_apply_coro_ubsan_workaround(test_v05_asio_nortti_mock)
         add_test(NAME test_v05_asio_nortti_mock COMMAND test_v05_asio_nortti_mock)
+
+        # v0.8.0 M3: Asio SLUICE_1.5 parity wrappers & basic_manual_pull_committer
+        add_executable(test_v08_m3_asio_v15_mock_cxx17 tests/test_v08_m3_asio_v15_mock.cc)
+        target_link_libraries(test_v08_m3_asio_v15_mock_cxx17 PRIVATE sluice_asio_mock)
+        set_target_properties(test_v08_m3_asio_v15_mock_cxx17 PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_v08_m3_asio_v15_mock_cxx17 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        add_test(NAME test_v08_m3_asio_v15_mock_cxx17 COMMAND test_v08_m3_asio_v15_mock_cxx17)
+
+        add_executable(test_v08_m3_asio_v15_mock_cxx20 tests/test_v08_m3_asio_v15_mock.cc)
+        target_link_libraries(test_v08_m3_asio_v15_mock_cxx20 PRIVATE sluice_asio_mock)
+        set_target_properties(test_v08_m3_asio_v15_mock_cxx20 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_v08_m3_asio_v15_mock_cxx20 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        sluice_apply_coro_ubsan_workaround(test_v08_m3_asio_v15_mock_cxx20)
+        add_test(NAME test_v08_m3_asio_v15_mock_cxx20 COMMAND test_v08_m3_asio_v15_mock_cxx20)
+
+        add_executable(test_v08_m3_asio_v15_mock_nortti tests/test_v08_m3_asio_v15_mock.cc)
+        target_link_libraries(test_v08_m3_asio_v15_mock_nortti PRIVATE sluice_asio_mock)
+        set_target_properties(test_v08_m3_asio_v15_mock_nortti PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        if(MSVC)
+            target_compile_options(test_v08_m3_asio_v15_mock_nortti PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} /GR-)
+        else()
+            target_compile_options(test_v08_m3_asio_v15_mock_nortti PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS} -fno-rtti)
+        endif()
+        sluice_apply_coro_ubsan_workaround(test_v08_m3_asio_v15_mock_nortti)
+        add_test(NAME test_v08_m3_asio_v15_mock_nortti COMMAND test_v08_m3_asio_v15_mock_nortti)
 
         if(SLUICE_BUILD_SHARED)
             add_executable(test_asio_l2_contract_mock_cxx20 tests/test_asio_l2_contract.cc)

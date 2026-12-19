@@ -549,6 +549,18 @@ jobs:
       - name: Run SLUICE_1.6 TraceRing Mutation Self-Tests
         run: python3 formal/check_trace_ring.py --self-test
 
+      - name: Run CompletionQueue Dekker/ARM64/ww-fence BFS Checker
+        run: python3 formal/check_completion_queue.py
+
+      - name: Run CompletionQueue Mutation Self-Tests
+        run: python3 formal/check_completion_queue.py --self-test
+
+      - name: Run TimerHeap Reverse-Index/Destroy-Rearm BFS Checker
+        run: python3 formal/check_timer_heap.py
+
+      - name: Run TimerHeap Mutation Self-Tests
+        run: python3 formal/check_timer_heap.py --self-test
+
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 

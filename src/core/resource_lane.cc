@@ -1190,27 +1190,31 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
 slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
                                                slc_lane_class_t cls,
                                                slc_lane_permit_t* out_permit) noexcept {
-    if (out_permit != nullptr) {
-        std::memset(out_permit, 0, sizeof(*out_permit));
-    }
     if (out_permit == nullptr || cls > SLC_LANE_SLOW || !token_mode_) {
+        if (out_permit != nullptr) {
+            std::memset(out_permit, 0, sizeof(*out_permit));
+        }
         return SLC_ERR_INVALID_ARG;
     }
     if (engine_->is_fork_poisoned()) {
+        std::memset(out_permit, 0, sizeof(*out_permit));
         return SLC_ERR_FORK_POISONED;
     }
     if (grp != nullptr && grp->engine() != engine_) {
+        std::memset(out_permit, 0, sizeof(*out_permit));
         return SLC_ERR_INVALID_ARG;
     }
 
     /* Global lock order: GroupCore::mu_ -> ResourceLaneCore::mu_ (strict try_lock) */
     if (grp != nullptr) {
         if (!grp->try_lock_mutex()) {
+            std::memset(out_permit, 0, sizeof(*out_permit));
             return SLC_ERR_BUSY;
         }
         slc_err_t admit_rc = SLC_OK;
         if (!grp->check_op_admission_locked(ordinal, &admit_rc)) {
             grp->unlock_mutex();
+            std::memset(out_permit, 0, sizeof(*out_permit));
             return admit_rc;
         }
     }
@@ -1219,6 +1223,7 @@ slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
         if (grp != nullptr) {
             grp->unlock_mutex();
         }
+        std::memset(out_permit, 0, sizeof(*out_permit));
         return SLC_ERR_BUSY;
     }
 
@@ -1227,6 +1232,7 @@ slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
         if (grp != nullptr) {
             grp->unlock_mutex();
         }
+        std::memset(out_permit, 0, sizeof(*out_permit));
         return SLC_ERR_ENGINE_CLOSING;
     }
 
@@ -1235,6 +1241,7 @@ slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
         if (grp != nullptr) {
             grp->unlock_mutex();
         }
+        std::memset(out_permit, 0, sizeof(*out_permit));
         return SLC_ERR_BUSY;
     }
 
@@ -1373,10 +1380,10 @@ slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordina
 }
 
 slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
-    if (engine_->is_fork_poisoned()) {
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
         return SLC_ERR_FORK_POISONED;
     }
-    const uint64_t entry_fork_gen = fork_guard_generation();
     if (!token_mode_ || token == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1406,8 +1413,9 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
-    return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+    return SLC_OK;
 }
 
 slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -1422,10 +1430,10 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
     if (cls > SLC_LANE_SLOW || leaf_fn == nullptr) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (engine_->is_fork_poisoned()) {
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
         return SLC_ERR_FORK_POISONED;
     }
-    const uint64_t entry_fork_gen = fork_guard_generation();
     if (tls_in_any_sluice_callback()) {
         return SLC_ERR_WOULD_DEADLOCK;
     }
@@ -1731,8 +1739,9 @@ slc_err_t ResourceLaneCore::set_limit(uint32_t new_active_limit,
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
-    return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+    return SLC_OK;
 }
 
 slc_err_t ResourceLaneCore::get_stats(slc_lane_stats_t& out) const noexcept {

@@ -200,6 +200,7 @@ public:
     slc_err_t slot_unborrow() noexcept;
 
     bool is_fork_poisoned() const noexcept;
+    uint64_t create_fork_gen() const noexcept { return create_fork_gen_; }
     bool is_closing() const noexcept;
     uint32_t worker_count() const noexcept { return num_threads_; }
     bool in_worker_thread() const noexcept;

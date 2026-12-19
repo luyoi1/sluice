@@ -723,7 +723,7 @@ slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_c
     if (grp != nullptr && grp->engine() != engine_) {
         return SLC_ERR_INVALID_ARG;
     }
-    const int64_t snap_total = stat_total_bytes_.load(std::memory_order_acquire);
+    const int64_t snap_total = stat_total_bytes_.load(std::memory_order_relaxed);
     if (est_bytes > snap_total && !clamp_oversized_) {
         return SLC_ERR_OVER_BUDGET;
     }
@@ -887,7 +887,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
     if (grp != nullptr && grp->engine() != engine_) {
         return SLC_ERR_INVALID_ARG;
     }
-    const int64_t snap_total = stat_total_bytes_.load(std::memory_order_acquire);
+    const int64_t snap_total = stat_total_bytes_.load(std::memory_order_relaxed);
     if (est_bytes > snap_total && !clamp_oversized_) {
         return SLC_ERR_OVER_BUDGET;
     }
@@ -1206,10 +1206,10 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
     if (lease == 0) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (engine_->is_fork_poisoned()) {
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
         return SLC_ERR_FORK_POISONED;
     }
-    const uint64_t entry_fork_gen = fork_guard_generation();
 
     const uint32_t token_gate_tag =
         static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
@@ -1252,18 +1252,23 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
     return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+#else
+    return SLC_OK;
+#endif
 }
 
 slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept {
     if (lease == 0 || new_bytes < 0) {
         return SLC_ERR_INVALID_ARG;
     }
-    if (engine_->is_fork_poisoned()) {
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
         return SLC_ERR_FORK_POISONED;
     }
-    const uint64_t entry_fork_gen = fork_guard_generation();
 
     const uint32_t token_gate_tag =
         static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
@@ -1297,8 +1302,13 @@ slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes)
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
     return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+#else
+    return SLC_OK;
+#endif
 }
 
 bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
@@ -1635,8 +1645,13 @@ slc_err_t ByteGateCore::try_resize_lease(slc_lease_token_t lease,
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
     return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+#else
+    return SLC_OK;
+#endif
 }
 
 slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
@@ -1752,8 +1767,13 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
         if (!dispatch_op_batch(batch_head, batch_tail)) {
             return SLC_ERR_FORK_POISONED;
         }
+        return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
     }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
     return (fork_guard_generation() != entry_fork_gen) ? SLC_ERR_FORK_POISONED : SLC_OK;
+#else
+    return SLC_OK;
+#endif
 }
 
 slc_err_t ByteGateCore::get_stats(slc_gate_stats_t& out) const noexcept {

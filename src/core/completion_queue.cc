@@ -284,6 +284,7 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
 
     for (;;) {
         bool tr = false;
+        size_t batch_popped = 0u;
         while (cnt < max_events) {
             CqLink* t = tail_;
             CqLink* nx = t->next.load(std::memory_order_acquire);
@@ -323,7 +324,10 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
                 }
             }
             fill_event_and_detach(pop, out_events[cnt++]);
-            bs_.fetch_sub(1u, std::memory_order_acq_rel);
+            ++batch_popped;
+        }
+        if (batch_popped != 0u) {
+            bs_.fetch_sub(batch_popped, std::memory_order_acq_rel);
         }
 
         if (cnt == max_events) {

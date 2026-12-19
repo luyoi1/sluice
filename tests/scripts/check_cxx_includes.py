@@ -2,7 +2,7 @@
 """
 Checks direct #include allowlists, acyclic DAG order, two-tier core vs opt-in
 exception header isolation, and absence of unresolved macro #include / forbidden
-C++/Asio/OS-network headers across all 14 Sluice C++ public headers.
+C++/Asio/OS-network headers across all 18 Sluice C++ public headers.
 Standard library internal transitive includes (e.g. inside <span>) are NOT constrained.
 """
 
@@ -142,6 +142,16 @@ CORE_EXPECTED_HEADERS = {
             "utility",
         },
     },
+    "include/sluice/cxx/timer.hpp": {
+        "rank": 7,
+        "internal": {
+            "sluice/cxx/config.hpp",
+            "sluice/cxx/cq.hpp",
+            "sluice/cxx/engine.hpp",
+            "sluice/cxx/op.hpp",
+        },
+        "std": {"cstddef", "cstdint", "type_traits", "utility"},
+    },
     "include/sluice/cxx.hpp": {
         "rank": 8,
         "internal": {
@@ -157,6 +167,7 @@ CORE_EXPECTED_HEADERS = {
             "sluice/cxx/cq.hpp",
             "sluice/cxx/committer.hpp",
             "sluice/cxx/group.hpp",
+            "sluice/cxx/timer.hpp",
         },
         "std": set(),
     },

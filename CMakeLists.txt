@@ -1738,6 +1738,38 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_v082_execution_exc COMMAND test_v082_execution_exc)
     set_tests_properties(test_v082_execution_exc PROPERTIES TIMEOUT 90)
 
+    # v0.9.0 Track 6C: First-class C++17/20 SLUICE_1.7 Timer, CqStats, Engine latency & Coro/Execution timers
+    add_executable(test_v09_cxx_timer_coro tests/test_v09_cxx_timer_coro.cc)
+    target_link_libraries(test_v09_cxx_timer_coro PRIVATE Sluice::cxx_coro Sluice::execution Threads::Threads)
+    set_target_properties(test_v09_cxx_timer_coro PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v09_cxx_timer_coro PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v09_cxx_timer_coro PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    sluice_apply_coro_ubsan_workaround(test_v09_cxx_timer_coro)
+    add_test(NAME test_v09_cxx_timer_coro COMMAND test_v09_cxx_timer_coro)
+    set_tests_properties(test_v09_cxx_timer_coro PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v09_cxx_timer_coro_exc tests/test_v09_cxx_timer_coro.cc)
+    target_link_libraries(test_v09_cxx_timer_coro_exc PRIVATE Sluice::cxx_coro Sluice::execution Threads::Threads)
+    set_target_properties(test_v09_cxx_timer_coro_exc PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v09_cxx_timer_coro_exc PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    sluice_apply_coro_ubsan_workaround(test_v09_cxx_timer_coro_exc)
+    add_test(NAME test_v09_cxx_timer_coro_exc COMMAND test_v09_cxx_timer_coro_exc)
+    set_tests_properties(test_v09_cxx_timer_coro_exc PROPERTIES TIMEOUT 90)
+
     # First-class C++17/C++20 API Phase 1 tests
     add_library(sluice_cxx_standalone_objs OBJECT
         tests/test_cxx_standalone_error.cc

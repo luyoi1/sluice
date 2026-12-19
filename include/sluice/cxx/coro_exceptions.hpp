@@ -28,6 +28,18 @@ namespace coro {
 template <typename T = void>
 class [[nodiscard]] ThrowingTask;
 
+#if SLUICE_CXX_HAS_CONCEPTS
+template <typename Factory>
+concept ExpectedAwaiterFactory =
+    !std::is_void_v<Factory> &&
+    std::is_constructible_v<std::decay_t<Factory>, Factory&&> &&
+    requires(Factory&& f) {
+        { std::forward<Factory>(f)() } -> Awaiter;
+        requires detail::is_sluice_error_expected_v<
+            std::decay_t<decltype(std::forward<Factory>(f)().await_resume())>>;
+    };
+#endif
+
 namespace detail {
 
 template <typename T>
@@ -347,6 +359,9 @@ struct ThrowingTaskPromise : TaskPromiseBase {
               std::enable_if_t<
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires Awaitable<A&&, ThrowingTaskPromise<T>>
+#endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
@@ -425,6 +440,9 @@ struct ThrowingTaskPromise<void> : TaskPromiseBase {
               std::enable_if_t<
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires Awaitable<A&&, ThrowingTaskPromise<void>>
+#endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
@@ -705,6 +723,9 @@ template <typename T>
 
 // Savable in-place pinned-awaiter factory adapter (ctx must outlive await_resume()).
 template <typename Factory>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires ExpectedAwaiterFactory<Factory>
+#endif
 [[nodiscard]] constexpr detail::OrThrowInPlaceTag<std::decay_t<Factory>> or_throw_with(
     Factory&& make_awaiter, const char* ctx = nullptr) noexcept(
     std::is_nothrow_constructible_v<std::decay_t<Factory>, Factory&&>) {

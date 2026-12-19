@@ -332,7 +332,113 @@ struct CheckArenaAlignment<Arena, std::void_t<decltype(Arena::kAlignment)>> {
     static constexpr bool ok = (Arena::kAlignment >= kMaxFrameAlignment);
 };
 
+template <typename A, typename = void>
+struct HasMemberCoAwait : std::false_type {};
+
+template <typename A>
+struct HasMemberCoAwait<A, std::void_t<decltype(std::declval<A>().operator co_await())>>
+    : std::true_type {};
+
+template <typename A, typename = void>
+struct HasAdlCoAwait : std::false_type {};
+
+template <typename A>
+struct HasAdlCoAwait<A, std::void_t<decltype(operator co_await(std::declval<A>()))>>
+    : std::true_type {};
+
+template <typename T>
+struct IsCoroutineHandle : std::false_type {};
+
+template <typename P>
+struct IsCoroutineHandle<std::coroutine_handle<P>> : std::true_type {};
+
+template <typename R>
+inline constexpr bool is_valid_await_suspend_result_v =
+    std::is_void_v<R> ||
+    std::is_same_v<std::remove_cv_t<R>, bool> ||
+    IsCoroutineHandle<std::remove_cv_t<R>>::value;
+
+template <typename T, typename PromiseT, typename = void>
+struct HasAwaitSuspendValidResult : std::false_type {};
+
+template <typename T, typename PromiseT>
+struct HasAwaitSuspendValidResult<
+    T,
+    PromiseT,
+    std::void_t<decltype(std::declval<std::remove_reference_t<T>&>().await_suspend(
+        std::declval<std::coroutine_handle<PromiseT>>()))>>
+    : std::bool_constant<is_valid_await_suspend_result_v<
+          decltype(std::declval<std::remove_reference_t<T>&>().await_suspend(
+              std::declval<std::coroutine_handle<PromiseT>>()))>> {};
+
+template <typename T>
+struct IsRaceableTaskValue : std::bool_constant<
+    !std::is_reference_v<T> &&
+    !std::is_array_v<T> &&
+    !std::is_const_v<T> &&
+    !std::is_volatile_v<T> &&
+    (alignof(T) <= kMaxFrameAlignment) &&
+    std::is_nothrow_move_constructible_v<T>> {};
+
+template <>
+struct IsRaceableTaskValue<void> : std::true_type {};
+
+template <typename U>
+struct IsRaceableTaskValue<Expected<U, Error>>
+    : std::bool_constant<std::is_nothrow_move_constructible_v<Expected<U, Error>>> {};
+
+template <typename U, typename CustomE>
+struct IsRaceableTaskValue<Expected<U, CustomE>> : std::false_type {};
+
 } // namespace detail
+
+#if SLUICE_CXX_HAS_CONCEPTS
+// ============================================================================
+// 0b. C++20 Language-Level Concepts (zero <concepts> header dependency)
+// ============================================================================
+
+template <typename T, typename PromiseT = void>
+concept Awaiter =
+    !std::is_void_v<T> &&
+    requires(std::remove_reference_t<T>& aw, std::coroutine_handle<PromiseT> h) {
+        { aw.await_ready() ? 1 : 0 };
+        aw.await_suspend(std::move(h));
+        aw.await_resume();
+    } &&
+    detail::HasAwaitSuspendValidResult<T, PromiseT>::value;
+
+template <typename T, typename PromiseT = void>
+concept Awaitable =
+    !std::is_void_v<T> &&
+    ((detail::HasMemberCoAwait<T>::value &&
+      requires(T&& t) {
+          { std::forward<T>(t).operator co_await() } -> Awaiter<PromiseT>;
+      }) ||
+     (!detail::HasMemberCoAwait<T>::value && detail::HasAdlCoAwait<T>::value &&
+      requires(T&& t) {
+          { operator co_await(std::forward<T>(t)) } -> Awaiter<PromiseT>;
+      }) ||
+     (!detail::HasMemberCoAwait<T>::value && !detail::HasAdlCoAwait<T>::value &&
+      Awaiter<T, PromiseT>));
+
+template <typename Arena>
+concept CoroFrameArena =
+    !std::is_void_v<Arena> &&
+    !std::is_const_v<std::remove_reference_t<Arena>> &&
+    requires(std::remove_reference_t<Arena>& arena, std::size_t bytes, void* ptr) {
+        { arena.allocate(bytes) } noexcept;
+        { arena.deallocate(ptr, bytes) } noexcept;
+    } &&
+    std::is_same_v<
+        decltype(std::declval<std::remove_reference_t<Arena>&>().allocate(std::size_t{})),
+        void*>;
+
+template <typename Fn, typename... Args>
+concept NothrowCallable = std::is_nothrow_invocable_v<Fn, Args...>;
+
+template <typename T>
+concept RaceableTaskValue = detail::IsRaceableTaskValue<T>::value;
+#endif
 
 // ============================================================================
 // 1. Zero-Polling Cancellation Protocol (CancelSource / CancelToken / StopTokenBridge)
@@ -1019,6 +1125,9 @@ public:
 
     // 1. Free-function custom arena allocator overload
     template <typename Arena, typename... Args>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires CoroFrameArena<Arena>
+#endif
     static void* operator new(std::size_t sz,
                               std::allocator_arg_t,
                               Arena& arena,
@@ -1033,6 +1142,9 @@ public:
               typename Arena,
               typename... Args,
               std::enable_if_t<!std::is_same_v<std::decay_t<Obj>, std::allocator_arg_t>, int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires CoroFrameArena<Arena>
+#endif
     static void* operator new(std::size_t sz,
                               Obj&&,
                               std::allocator_arg_t,
@@ -1120,20 +1232,6 @@ private:
     std::atomic<uint8_t>    lifecycle_{kCoroCreated};
     CompletionMode          mode_ = CompletionMode::none;
 };
-
-template <typename A, typename = void>
-struct HasMemberCoAwait : std::false_type {};
-
-template <typename A>
-struct HasMemberCoAwait<A, std::void_t<decltype(std::declval<A>().operator co_await())>>
-    : std::true_type {};
-
-template <typename A, typename = void>
-struct HasAdlCoAwait : std::false_type {};
-
-template <typename A>
-struct HasAdlCoAwait<A, std::void_t<decltype(operator co_await(std::declval<A>()))>>
-    : std::true_type {};
 
 template <typename A>
 inline constexpr bool kNeedsImmovableAwaiterProxy =
@@ -1227,6 +1325,9 @@ struct TaskPromise : TaskPromiseBase {
               std::enable_if_t<
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires Awaitable<A&&, TaskPromise<T>>
+#endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
@@ -1266,6 +1367,9 @@ struct TaskPromise<void> : TaskPromiseBase {
               std::enable_if_t<
                   !std::is_same_v<std::decay_t<A>, CurrentEnvTag>,
                   int> = 0>
+#if SLUICE_CXX_HAS_CONCEPTS
+        requires Awaitable<A&&, TaskPromise<void>>
+#endif
     [[nodiscard]] decltype(auto) await_transform(A&& a) noexcept {
         using D = std::remove_reference_t<A>;
         if constexpr (kNeedsImmovableAwaiterProxy<A&&>) {
@@ -3454,6 +3558,9 @@ private:
 };
 
 template <typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowLeafCallable<std::decay_t<LeafFn>>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, EngineScheduler, void> run_on_lane(
     LaneRef lane,
     LaneClass cls,
@@ -3468,6 +3575,9 @@ template <typename LeafFn>
 }
 
 template <typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowLeafCallable<std::decay_t<LeafFn>>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, EngineScheduler, void> run_on_lane(
     ResourceLane& lane,
     LaneClass cls,
@@ -3481,6 +3591,9 @@ template <typename LeafFn>
 }
 
 template <typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowLeafCallable<std::decay_t<LeafFn>>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, CoroCqDispatcher*, void> run_on_lane(
     LaneRef lane,
     LaneClass cls,
@@ -3495,6 +3608,9 @@ template <typename LeafFn>
 }
 
 template <typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowLeafCallable<std::decay_t<LeafFn>>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, CoroCqDispatcher*, void> run_on_lane(
     ResourceLane& lane,
     LaneClass cls,
@@ -3508,6 +3624,9 @@ template <typename LeafFn>
 }
 
 template <typename PermitT, typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowTypedLeafCallable<std::decay_t<LeafFn>, PermitT>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, EngineScheduler, PermitT> run_on_lane(
     TypedLaneRef<PermitT> lane,
     LaneClass cls,
@@ -3522,6 +3641,9 @@ template <typename PermitT, typename LeafFn>
 }
 
 template <typename PermitT, typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowTypedLeafCallable<std::decay_t<LeafFn>, PermitT>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, EngineScheduler, PermitT> run_on_lane(
     TypedResourceLane<PermitT>& lane,
     LaneClass cls,
@@ -3535,6 +3657,9 @@ template <typename PermitT, typename LeafFn>
 }
 
 template <typename PermitT, typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowTypedLeafCallable<std::decay_t<LeafFn>, PermitT>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, CoroCqDispatcher*, PermitT> run_on_lane(
     TypedLaneRef<PermitT> lane,
     LaneClass cls,
@@ -3549,6 +3674,9 @@ template <typename PermitT, typename LeafFn>
 }
 
 template <typename PermitT, typename LeafFn>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires NothrowTypedLeafCallable<std::decay_t<LeafFn>, PermitT>
+#endif
 [[nodiscard]] inline LaneRunAwaiter<std::decay_t<LeafFn>, CoroCqDispatcher*, PermitT> run_on_lane(
     TypedResourceLane<PermitT>& lane,
     LaneClass cls,
@@ -4528,6 +4656,9 @@ private:
 
 // Independent Engine fan-out overloads
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<EngineScheduler, false, Ts...> when_all(
     EngineScheduler sched,
     GroupPolicy policy,
@@ -4538,6 +4669,9 @@ template <typename... Ts>
 }
 
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<EngineScheduler, false, Ts...> when_all(
     EngineScheduler sched,
     Task<Ts>&&... tasks) noexcept {
@@ -4546,6 +4680,9 @@ template <typename... Ts>
 
 // TaskGroup-coordinated fan-out overloads (Engine resume)
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<EngineScheduler, true, Ts...> when_all(
     TaskGroup& group,
     Priority prio,
@@ -4558,6 +4695,9 @@ template <typename... Ts>
 }
 
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<EngineScheduler, true, Ts...> when_all(
     TaskGroup& group,
     Priority prio,
@@ -4568,6 +4708,9 @@ template <typename... Ts>
 
 // TaskGroup-coordinated fan-out overloads (CQ resume)
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, true, Ts...> when_all(
     TaskGroup& group,
     Priority prio,
@@ -4580,12 +4723,499 @@ template <typename... Ts>
 }
 
 template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (RaceableTaskValue<Ts> && ...)
+#endif
 [[nodiscard]] inline WhenAllAwaiter<CoroCqDispatcher*, true, Ts...> when_all(
     TaskGroup& group,
     Priority prio,
     CoroCqDispatcher& resume_cq_disp,
     Task<Ts>&&... tasks) noexcept {
     return when_all(group, prio, resume_cq_disp, GroupPolicy::fail_fast, CancelToken{}, std::move(tasks)...);
+}
+
+// --- 8.1b Zero-Allocation Structured Concurrency: when_any ---
+
+enum class RacePolicy : uint8_t {
+    first_settled = 0u,
+    first_success = 1u,
+};
+
+template <typename... Ts>
+struct WhenAnyResult {
+    static constexpr std::size_t kNoWinner = static_cast<std::size_t>(-1);
+
+    std::size_t winner_index = kNoWinner;
+    std::tuple<WhenAllSlotResult<Ts>...> results{};
+
+    [[nodiscard]] constexpr bool has_winner() const noexcept {
+        return winner_index != kNoWinner;
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr bool winner_is() const noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAnyResult::winner_is index out of range");
+        return winner_index == I;
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr auto& get() & noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAnyResult::get index out of range");
+        return std::get<I>(results);
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr const auto& get() const& noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAnyResult::get index out of range");
+        return std::get<I>(results);
+    }
+
+    template <std::size_t I>
+    [[nodiscard]] constexpr auto&& get() && noexcept {
+        static_assert(I < sizeof...(Ts), "WhenAnyResult::get index out of range");
+        return std::get<I>(std::move(results));
+    }
+
+    [[nodiscard]] MinError first_error() const noexcept {
+        bool has_primary = false;
+        uint32_t primary_ord = 0u;
+        Error primary_err = Error::internal;
+        bool has_derived = false;
+        uint32_t derived_ord = 0u;
+        Error derived_err = Error::cancelled;
+        scan_errors(std::make_index_sequence<sizeof...(Ts)>{},
+                    has_primary, primary_ord, primary_err,
+                    has_derived, derived_ord, derived_err);
+        if (has_primary) {
+            return MinError{primary_ord, Status(primary_err)};
+        }
+        if (has_derived) {
+            return MinError{derived_ord, Status(derived_err)};
+        }
+        return MinError{0u, Status::ok()};
+    }
+
+private:
+    template <std::size_t I>
+    void inspect_one_error(bool& has_primary, uint32_t& primary_ord, Error& primary_err,
+                           bool& has_derived, uint32_t& derived_ord, Error& derived_err) const noexcept {
+        const auto& slot = std::get<I>(results);
+        if (!slot.has_value()) {
+            const Error err = slot.error();
+            if (detail::classify_child_error(err) == detail::ErrorReportPolicy::primary_reportable) {
+                if (!has_primary) {
+                    has_primary = true;
+                    primary_ord = static_cast<uint32_t>(I);
+                    primary_err = err;
+                }
+            } else if (!has_derived) {
+                has_derived = true;
+                derived_ord = static_cast<uint32_t>(I);
+                derived_err = err;
+            }
+        }
+    }
+
+    template <std::size_t... Is>
+    void scan_errors(std::index_sequence<Is...>,
+                     bool& has_primary, uint32_t& primary_ord, Error& primary_err,
+                     bool& has_derived, uint32_t& derived_ord, Error& derived_err) const noexcept {
+        (inspect_one_error<Is>(has_primary, primary_ord, primary_err,
+                               has_derived, derived_ord, derived_err), ...);
+    }
+};
+
+template <typename ResumeTarget, typename... Ts>
+class [[nodiscard]] WhenAnyAwaiter {
+    static_assert(sizeof...(Ts) >= 1u, "when_any requires at least one Task");
+    static constexpr std::size_t kCount = sizeof...(Ts);
+    static constexpr std::size_t kNoWinner = WhenAnyResult<Ts...>::kNoWinner;
+    static constexpr bool kIsCq = std::is_same_v<ResumeTarget, CoroCqDispatcher*>;
+
+    struct SlotMeta {
+        TaskNode                launch_node{};
+        CoroEnv                 env{};
+        WhenAnyAwaiter*         parent = nullptr;
+        uint32_t                index = 0u;
+        std::atomic<uint8_t>    settled{0u};
+    };
+
+public:
+    WhenAnyAwaiter(ResumeTarget resume_target,
+                   EngineScheduler launch_sched,
+                   RacePolicy policy,
+                   CancelToken parent_cancel,
+                   Task<Ts>&&... tasks) noexcept
+        : resume_target_(resume_target),
+          launch_sched_(launch_sched),
+          policy_(policy),
+          parent_cancel_(parent_cancel),
+          tasks_(std::move(tasks)...) {}
+
+    WhenAnyAwaiter(const WhenAnyAwaiter&) = delete;
+    WhenAnyAwaiter& operator=(const WhenAnyAwaiter&) = delete;
+    WhenAnyAwaiter(WhenAnyAwaiter&&) = delete;
+    WhenAnyAwaiter& operator=(WhenAnyAwaiter&&) = delete;
+
+    ~WhenAnyAwaiter() noexcept {
+        if (remaining_.load(std::memory_order_acquire) != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("WhenAnyAwaiter", Error::busy);
+        }
+    }
+
+    [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
+        parent_coro_ = caller;
+        if constexpr (kIsCq) {
+            if (!parent_cq_usage_.try_acquire(resume_target_)) {
+                abort_unstarted_children(Error::engine_closing);
+                return false;
+            }
+            if (resume_target_ == nullptr || !resume_target_->valid() || !launch_sched_.valid()) {
+                parent_cq_usage_.release();
+                abort_unstarted_children(Error::invalid_arg);
+                return false;
+            }
+        } else {
+            if (!launch_sched_.valid()) {
+                abort_unstarted_children(Error::invalid_arg);
+                return false;
+            }
+            auto g = TrackedOpGuard::begin(launch_sched_.engine);
+            if (!g) {
+                abort_unstarted_children(g.error());
+                return false;
+            }
+            parent_tracked_ = std::move(*g);
+        }
+
+        if (parent_cancel_.valid()) {
+            if (!parent_cancel_reg_.try_register(
+                    parent_cancel_, &WhenAnyAwaiter::on_parent_cancel_trampoline, this)) {
+                (void)local_cancel_.request_cancel(Error::cancelled);
+            }
+        }
+
+        remaining_.store(1u, std::memory_order_relaxed);
+        launch_all(std::make_index_sequence<kCount>{});
+
+        const uint32_t prev = remaining_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            parent_cancel_reg_.unregister();
+            release_parent_guard();
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] WhenAnyResult<Ts...> await_resume() noexcept {
+        parent_cancel_reg_.unregister();
+        return WhenAnyResult<Ts...>{
+            winner_index_.load(std::memory_order_acquire),
+            take_all_results(std::make_index_sequence<kCount>{})};
+    }
+
+private:
+    void release_parent_guard() noexcept {
+        if constexpr (kIsCq) {
+            parent_cq_usage_.release();
+        } else {
+            (void)parent_tracked_.end();
+        }
+    }
+
+    static void on_parent_cancel_trampoline(void* ctx) noexcept {
+        auto* self = static_cast<WhenAnyAwaiter*>(ctx);
+        (void)self->local_cancel_.request_cancel(Error::cancelled);
+    }
+
+    template <std::size_t I>
+    void try_claim_winner() noexcept {
+        std::size_t expected = kNoWinner;
+        if (winner_index_.compare_exchange_strong(
+                expected, I, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            (void)local_cancel_.request_cancel(Error::cancelled);
+        }
+    }
+
+    template <std::size_t I, typename Val>
+    void finalize_child_success(Val&& val) noexcept {
+        const uint8_t old = slots_[I].settled.exchange(1u, std::memory_order_acq_rel);
+        assert(old == 0u && "WhenAnyAwaiter child settled twice");
+        if (old != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("WhenAnyAwaiter::double_settle", Error::internal);
+        }
+        std::get<I>(results_).emplace(std::forward<Val>(val));
+    }
+
+    template <std::size_t I>
+    void finalize_child_error(Error err, detail::ErrorReportPolicy report_policy) noexcept {
+        const uint8_t old = slots_[I].settled.exchange(1u, std::memory_order_acq_rel);
+        assert(old == 0u && "WhenAnyAwaiter child settled twice");
+        if (old != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error("WhenAnyAwaiter::double_settle", Error::internal);
+        }
+        std::get<I>(results_).emplace(unexpect, err);
+        err_tracker_.record(static_cast<uint32_t>(I), I, err, report_policy);
+    }
+
+    template <std::size_t I>
+    void abort_one_unstarted(Error err) noexcept {
+        if (auto h = detail::TaskAccess::release_handle(std::get<I>(tasks_))) {
+            h.destroy();
+        }
+        finalize_child_error<I>(err, detail::ErrorReportPolicy::derived_local_only);
+    }
+
+    template <std::size_t... Is>
+    void abort_unstarted_impl(Error err, std::index_sequence<Is...>) noexcept {
+        (abort_one_unstarted<Is>(err), ...);
+    }
+
+    void abort_unstarted_children(Error err) noexcept {
+        abort_unstarted_impl(err, std::make_index_sequence<kCount>{});
+    }
+
+    static void parent_resume_cq_dispatch(CoroCqRecord* rec,
+                                          const slc_cq_event_t* /*ev*/) noexcept {
+        if constexpr (kIsCq) {
+            auto* self = static_cast<detail::OwnedCqRecord<WhenAnyAwaiter>*>(rec)->owner;
+            const std::coroutine_handle<> h = self->parent_coro_;
+            self->parent_cq_usage_.release();
+            h.resume();
+        } else {
+            (void)rec;
+        }
+    }
+
+    uint32_t release_unit_and_maybe_resume_parent() noexcept {
+        const uint32_t prev = remaining_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev != 1u) {
+            return prev;
+        }
+        if constexpr (kIsCq) {
+            parent_resume_rec_.owner = this;
+            parent_resume_rec_.dispatch_fn = &WhenAnyAwaiter::parent_resume_cq_dispatch;
+            resume_target_->enqueue_deferred(&parent_resume_rec_);
+        } else {
+            const slc_engine_t eng = parent_tracked_.release();
+            void* const coro_addr = parent_coro_.address();
+            slc_task_node_t* const node_raw = parent_resume_node_.raw();
+            const slc_priority_t raw_prio = to_raw_priority(
+                launch_sched_.priority,
+                launch_sched_.flags | PriorityFlags::completion_drain | PriorityFlags::scoped_slot);
+            const slc_lane_class_t raw_cls =
+                static_cast<slc_lane_class_t>(launch_sched_.lane_class);
+
+            const slc_err_t post_rc = slc_engine_post_node(
+                eng, node_raw, raw_prio, raw_cls, &detail::resume_coro_trampoline, coro_addr, nullptr);
+            (void)slc_engine_track_op_end(eng);
+            if (post_rc != SLC_OK && post_rc != SLC_ERR_FORK_POISONED) {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "coro::when_any_resume", from_raw_error(post_rc));
+            }
+        }
+        return prev;
+    }
+
+    template <std::size_t I>
+    static std::coroutine_handle<> child_finish_fn(void* slot_ctx,
+                                                   std::coroutine_handle<> self_erased) noexcept {
+        using Ti = std::tuple_element_t<I, std::tuple<Ts...>>;
+        using HandleT = typename Task<Ti>::handle_type;
+        auto* slot = static_cast<SlotMeta*>(slot_ctx);
+        WhenAnyAwaiter* const parent = slot->parent;
+        HandleT h = HandleT::from_address(self_erased.address());
+        bool is_success = false;
+
+        // Move result to stack local and destroy child frame immediately before publishing/resuming.
+        if constexpr (std::is_void_v<Ti>) {
+            h.destroy();
+            parent->template finalize_child_success<I>(Status::ok());
+            is_success = true;
+        } else if constexpr (detail::is_sluice_error_expected_v<Ti>) {
+            Ti local_res = h.promise().take_result();
+            h.destroy();
+            if (local_res.has_value()) {
+                parent->template finalize_child_success<I>(std::move(local_res));
+                is_success = true;
+            } else {
+                const Error err = local_res.error();
+                parent->template finalize_child_error<I>(err, detail::classify_child_error(err));
+            }
+        } else {
+            Ti local_val = h.promise().take_result();
+            h.destroy();
+            parent->template finalize_child_success<I>(
+                WhenAllSlotResult<Ti>(in_place, std::move(local_val)));
+            is_success = true;
+        }
+
+        if (parent->policy_ == RacePolicy::first_settled || is_success) {
+            parent->template try_claim_winner<I>();
+        }
+
+        (void)parent->release_unit_and_maybe_resume_parent();
+        return std::noop_coroutine();
+    }
+
+    template <std::size_t I>
+    void launch_one() noexcept {
+        auto& task = std::get<I>(tasks_);
+        const bool oom = detail::TaskAccess::alloc_failed(task);
+        auto child_h = detail::TaskAccess::release_handle(task);
+        SlotMeta& slot = slots_[I];
+        slot.parent = this;
+        slot.index = static_cast<uint32_t>(I);
+
+        if (oom || child_h == nullptr) {
+            finalize_child_error<I>(
+                oom ? Error::no_mem : Error::invalid_arg,
+                detail::ErrorReportPolicy::primary_reportable);
+            if (policy_ == RacePolicy::first_settled) {
+                try_claim_winner<I>();
+            }
+            return;
+        }
+
+        slot.env.group = GroupRef{};
+        slot.env.ordinal = static_cast<uint32_t>(I);
+        slot.env.cancel = local_cancel_.token();
+        if constexpr (kIsCq) {
+            slot.env.cq_disp = resume_target_;
+        } else {
+            slot.env.engine_sched = &launch_sched_;
+        }
+        child_h.promise().set_env(&slot.env);
+        child_h.promise().bind_group_child(
+            detail::GroupChildHook{&WhenAnyAwaiter::child_finish_fn<I>, &slot});
+
+        remaining_.fetch_add(1u, std::memory_order_acq_rel);
+        const slc_priority_t raw_prio = to_raw_priority(
+            launch_sched_.priority,
+            launch_sched_.flags | PriorityFlags::scoped_slot);
+        const slc_lane_class_t raw_cls =
+            static_cast<slc_lane_class_t>(launch_sched_.lane_class);
+        const slc_err_t rc = slc_engine_post_node(
+            launch_sched_.engine,
+            slot.launch_node.raw(),
+            raw_prio,
+            raw_cls,
+            &detail::resume_coro_trampoline,
+            child_h.address(),
+            nullptr);
+        if (rc < 0) {
+            child_h.destroy();
+            const Error err = from_raw_error(rc);
+            finalize_child_error<I>(err, detail::classify_child_error(err));
+            if (policy_ == RacePolicy::first_settled) {
+                try_claim_winner<I>();
+            }
+            remaining_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    template <std::size_t... Is>
+    void launch_all(std::index_sequence<Is...>) noexcept {
+        (launch_one<Is>(), ...);
+    }
+
+    template <std::size_t... Is>
+    std::tuple<WhenAllSlotResult<Ts>...> take_all_results(std::index_sequence<Is...>) noexcept {
+        return std::tuple<WhenAllSlotResult<Ts>...>(std::get<Is>(results_).take()...);
+    }
+
+    ResumeTarget                                              resume_target_{};
+    EngineScheduler                                           launch_sched_{};
+    RacePolicy                                                policy_ = RacePolicy::first_settled;
+    CancelToken                                               parent_cancel_{};
+    std::tuple<Task<Ts>...>                                   tasks_;
+    std::tuple<detail::SlotStorage<WhenAllSlotResult<Ts>>...> results_{};
+    SlotMeta                                                  slots_[kCount]{};
+    CancelSource                                              local_cancel_{};
+    CancelCallbackNode                                        parent_cancel_reg_{};
+    TaskNode                                                  parent_resume_node_{};
+    detail::OwnedCqRecord<WhenAnyAwaiter>                     parent_resume_rec_{};
+    TrackedOpGuard                                            parent_tracked_{};
+    detail::CoroCqUsageGuard                                  parent_cq_usage_{};
+    std::coroutine_handle<>                                   parent_coro_{};
+    std::atomic<uint32_t>                                     remaining_{0u};
+    std::atomic<std::size_t>                                  winner_index_{kNoWinner};
+    detail::TwoTierErrorTracker                               err_tracker_{};
+};
+
+// Engine-resume when_any overloads
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<EngineScheduler, Ts...> when_any(
+    EngineScheduler sched,
+    RacePolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAnyAwaiter<EngineScheduler, Ts...>(
+        sched, sched, policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<EngineScheduler, Ts...> when_any(
+    EngineScheduler sched,
+    RacePolicy policy,
+    Task<Ts>&&... tasks) noexcept {
+    return when_any(sched, policy, CancelToken{}, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<EngineScheduler, Ts...> when_any(
+    EngineScheduler sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_any(sched, RacePolicy::first_settled, CancelToken{}, std::move(tasks)...);
+}
+
+// CQ-resume when_any overloads (children launch on launch_sched, parent resumes on resume_cq_disp)
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<CoroCqDispatcher*, Ts...> when_any(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    RacePolicy policy,
+    CancelToken parent_cancel,
+    Task<Ts>&&... tasks) noexcept {
+    return WhenAnyAwaiter<CoroCqDispatcher*, Ts...>(
+        &resume_cq_disp, launch_sched, policy, parent_cancel, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<CoroCqDispatcher*, Ts...> when_any(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    RacePolicy policy,
+    Task<Ts>&&... tasks) noexcept {
+    return when_any(resume_cq_disp, launch_sched, policy, CancelToken{}, std::move(tasks)...);
+}
+
+template <typename... Ts>
+#if SLUICE_CXX_HAS_CONCEPTS
+    requires (sizeof...(Ts) >= 1u && (RaceableTaskValue<Ts> && ...))
+#endif
+[[nodiscard]] inline WhenAnyAwaiter<CoroCqDispatcher*, Ts...> when_any(
+    CoroCqDispatcher& resume_cq_disp,
+    EngineScheduler launch_sched,
+    Task<Ts>&&... tasks) noexcept {
+    return when_any(resume_cq_disp, launch_sched, RacePolicy::first_settled, CancelToken{}, std::move(tasks)...);
 }
 
 // --- 8.2 ScopeSlot<T> & CoroScope<T> ---
@@ -5821,6 +6451,344 @@ inline void CommitterReadyWaitState::on_done_dispatch(
     // Hard rule: done_dispatched_.store(true, release) MUST be the last access to `self`!
     self->done_dispatched_.store(true, std::memory_order_release);
 }
+
+// ============================================================================
+// 10. Lightweight Pinned CoroManualPullBridge<T, Deleter>
+// ============================================================================
+
+/**
+ * Zero-allocation pinned bridge combining OrderedCommitter + CommitterReadyWaitState +
+ * Wave 1 ArtifactHandoff<T, Deleter> for single-consumer coroutine MANUAL_PULL streaming.
+ *
+ * Destruction & retirement contract:
+ *   All pump coroutines, wait_ready() awaiters, and host awaiters borrowing done_token()
+ *   MUST exit/unregister before calling close_and_begin_retire(), and both ready_disp and
+ *   done_disp must be drained until is_retired() == true before destroying this bridge.
+ */
+template <typename T, typename Deleter = std::default_delete<T>>
+class CoroManualPullBridge {
+    static_assert(::sluice::cxx::detail::is_valid_typed_object_v<T>,
+                  "CoroManualPullBridge requires an unqualified non-void, non-reference, non-array object type T");
+    static_assert(!std::is_reference_v<Deleter> &&
+                      std::is_empty_v<Deleter> &&
+                      std::is_nothrow_default_constructible_v<Deleter> &&
+                      std::is_nothrow_destructible_v<Deleter>,
+                  "CoroManualPullBridge requires an empty, nothrow default-constructible/destructible Deleter");
+    static_assert(std::is_same_v<typename std::unique_ptr<T, Deleter>::pointer, T*>,
+                  "CoroManualPullBridge requires std::unique_ptr<T, Deleter>::pointer == T*");
+    static_assert(::sluice::cxx::detail::is_valid_committer_deleter_v<T, Deleter>,
+                  "CoroManualPullBridge requires nothrow T destruction (default_delete) or nothrow Deleter&(T*)");
+
+public:
+    using element_type = T;
+    using deleter_type = Deleter;
+    using pointer_type = std::unique_ptr<T, Deleter>;
+    using handoff_type = ArtifactHandoff<T, Deleter>;
+
+    CoroManualPullBridge() noexcept = default;
+    CoroManualPullBridge(const CoroManualPullBridge&) = delete;
+    CoroManualPullBridge& operator=(const CoroManualPullBridge&) = delete;
+    CoroManualPullBridge(CoroManualPullBridge&&) = delete;
+    CoroManualPullBridge& operator=(CoroManualPullBridge&&) = delete;
+    ~CoroManualPullBridge() noexcept = default;
+
+    // 1. Non-null function-pointer NTTP start (2-arg or 3-arg with void* nullptr)
+    template <auto SinkFn,
+              std::enable_if_t<
+                  ::sluice::cxx::detail::is_nonnull_fn_nttp_v<SinkFn> &&
+                  (::sluice::cxx::detail::is_nothrow_manual_pull_sink_v<decltype(SinkFn), T, Deleter> ||
+                   ::sluice::cxx::detail::is_nothrow_manual_pull_sink_ctx_v<decltype(SinkFn), T, Deleter, void>),
+                  int> = 0>
+    [[nodiscard]] Status start(Engine& eng,
+                               CoroCqDispatcher& ready_disp,
+                               CoroCqDispatcher& done_disp,
+                               const ManualPullConfig& cfg,
+                               uint64_t ready_tag = 0u,
+                               uint64_t done_tag = 0u) noexcept {
+        return start_impl(
+            eng,
+            ready_disp,
+            done_disp,
+            cfg,
+            &CoroManualPullBridge::template nttp_sink_trampoline<SinkFn>,
+            nullptr,
+            ready_tag,
+            done_tag);
+    }
+
+    // 2. Non-null function-pointer NTTP start with typed Ctx*
+    template <auto SinkFn,
+              typename Ctx,
+              std::enable_if_t<
+                  (std::is_object_v<Ctx> || std::is_void_v<Ctx>) &&
+                  !std::is_volatile_v<Ctx> &&
+                  ::sluice::cxx::detail::is_nonnull_fn_nttp_v<SinkFn> &&
+                  ::sluice::cxx::detail::is_nothrow_manual_pull_sink_ctx_v<decltype(SinkFn), T, Deleter, Ctx>,
+                  int> = 0>
+    [[nodiscard]] Status start(Engine& eng,
+                               CoroCqDispatcher& ready_disp,
+                               CoroCqDispatcher& done_disp,
+                               const ManualPullConfig& cfg,
+                               Ctx* sink_ctx,
+                               uint64_t ready_tag = 0u,
+                               uint64_t done_tag = 0u) noexcept {
+        return start_impl(
+            eng,
+            ready_disp,
+            done_disp,
+            cfg,
+            &CoroManualPullBridge::template nttp_ctx_sink_trampoline<SinkFn, Ctx>,
+            const_cast<void*>(static_cast<const void*>(sink_ctx)),
+            ready_tag,
+            done_tag);
+    }
+
+    // 3. Caller-owned class-type lvalue callable start (forbids rvalues, volatile, & local fn-ptr vars)
+    template <typename SinkFn,
+              std::enable_if_t<
+                  !std::is_volatile_v<SinkFn> &&
+                  std::is_class_v<std::remove_cv_t<SinkFn>> &&
+                  ::sluice::cxx::detail::is_nothrow_manual_pull_sink_v<SinkFn, T, Deleter>,
+                  int> = 0>
+    [[nodiscard]] Status start(Engine& eng,
+                               CoroCqDispatcher& ready_disp,
+                               CoroCqDispatcher& done_disp,
+                               const ManualPullConfig& cfg,
+                               SinkFn& sink,
+                               uint64_t ready_tag = 0u,
+                               uint64_t done_tag = 0u) noexcept {
+        return start_impl(
+            eng,
+            ready_disp,
+            done_disp,
+            cfg,
+            &CoroManualPullBridge::template lvalue_sink_trampoline<SinkFn>,
+            const_cast<void*>(static_cast<const void*>(std::addressof(sink))),
+            ready_tag,
+            done_tag);
+    }
+
+    template <typename SinkFn,
+              std::enable_if_t<!std::is_lvalue_reference_v<SinkFn>, int> = 0>
+    Status start(Engine&,
+                 CoroCqDispatcher&,
+                 CoroCqDispatcher&,
+                 const ManualPullConfig&,
+                 SinkFn&&,
+                 uint64_t = 0u,
+                 uint64_t = 0u) = delete;
+
+    [[nodiscard]] Status try_submit(uint64_t ordinal, pointer_type& artifact) noexcept {
+        T* const ptr = artifact.get();
+        if (ptr == nullptr) {
+            return Error::invalid_arg;
+        }
+        (void)artifact.release();
+        const Status st = comm_.try_submit(ordinal, static_cast<void*>(ptr));
+        if (!st && st.error() != Error::fork_poisoned) {
+            artifact.reset(ptr);
+        }
+        return st;
+    }
+
+    [[nodiscard]] Status try_submit(uint64_t ordinal, pointer_type&& artifact) noexcept {
+        return try_submit(ordinal, artifact);
+    }
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, std::unique_ptr<U, D2>&&) = delete;
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, std::unique_ptr<U, D2>&) = delete;
+
+    template <typename U, typename D2,
+              std::enable_if_t<!std::is_same_v<std::unique_ptr<U, D2>, pointer_type>, int> = 0>
+    Status try_submit(uint64_t, const std::unique_ptr<U, D2>&) = delete;
+
+    Status try_submit(uint64_t, std::nullptr_t) = delete;
+
+    [[nodiscard]] Status try_submit_raw(uint64_t ordinal, T* artifact) noexcept {
+        if (artifact == nullptr) {
+            return Error::invalid_arg;
+        }
+        return comm_.try_submit(ordinal, static_cast<void*>(artifact));
+    }
+
+    [[nodiscard]] Status finish(uint64_t final_total_items) noexcept {
+        return comm_.finish(final_total_items);
+    }
+
+    [[nodiscard]] CommitterDrainResult drain_ready(uint32_t max_items) noexcept {
+        return comm_.drain_ready(max_items);
+    }
+
+    [[nodiscard]] CommitterReadyAwaiter wait_ready(
+        CoroCqDispatcher& resume_disp, CancelToken cancel = {}) noexcept {
+        return wait_committer_ready(resume_disp, wait_state_, cancel);
+    }
+
+    [[nodiscard]] CancelToken done_token() noexcept {
+        return wait_state_.done_token();
+    }
+
+    [[nodiscard]] Status close_and_begin_retire() noexcept {
+        if (comm_.valid()) {
+            const Status cst = comm_.close();
+            if (!cst) {
+                if (cst.error() == Error::fork_poisoned) {
+                    (void)comm_.release();
+                }
+                return cst;
+            }
+        }
+        return wait_state_.begin_retire();
+    }
+
+    [[nodiscard]] bool is_retired() const noexcept {
+        return !comm_.valid() && wait_state_.is_retired();
+    }
+
+    [[nodiscard]] bool is_done() const noexcept { return wait_state_.is_done(); }
+    [[nodiscard]] Status done_status() const noexcept { return wait_state_.done_status(); }
+    [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept { return comm_.stats(); }
+    [[nodiscard]] OrderedCommitter& committer() noexcept { return comm_; }
+    [[nodiscard]] const OrderedCommitter& committer() const noexcept { return comm_; }
+    [[nodiscard]] CommitterReadyWaitState& wait_state() noexcept { return wait_state_; }
+    [[nodiscard]] const CommitterReadyWaitState& wait_state() const noexcept { return wait_state_; }
+    [[nodiscard]] slc_committer_t native_handle() const noexcept { return comm_.native_handle(); }
+
+private:
+    [[nodiscard]] Status start_impl(Engine& eng,
+                                    CoroCqDispatcher& ready_disp,
+                                    CoroCqDispatcher& done_disp,
+                                    const ManualPullConfig& cfg,
+                                    OrderedCommitter::nothrow_sink64_fn_t trampoline,
+                                    void* trampoline_ctx,
+                                    uint64_t ready_tag,
+                                    uint64_t done_tag) noexcept {
+        if (comm_.valid()) {
+            return Error::busy;
+        }
+        // MC-D8 preflight: validate done_disp before binding ready_disp so invalid done_disp
+        // leaves zero half-initialized state.
+        detail::CoroCqUsageGuard done_preflight;
+        if (!done_preflight.try_acquire(&done_disp)) {
+            return Error::engine_closing;
+        }
+        if (!done_disp.valid()) {
+            return Error::invalid_arg;
+        }
+        done_preflight.release();
+
+        CommitterConfig ccfg{};
+        ccfg.total_items = cfg.total_items;
+        ccfg.max_reorder_window = cfg.max_reorder_window;
+        ccfg.drain_mode = CommitterDrainMode::manual_pull;
+        ccfg.flags = cfg.flags;
+
+        const Status bst = wait_state_.bind_config(ccfg, ready_disp, ready_tag);
+        if (!bst) {
+            return bst;
+        }
+        auto r = OrderedCommitter::create_ex(
+            eng, ccfg, trampoline, &CoroManualPullBridge::destroy_trampoline, trampoline_ctx);
+        if (!r) {
+            (void)wait_state_.abort_bind_before_create(ccfg);
+            return r.error();
+        }
+        const Status dst = wait_state_.register_done(r->native_handle(), done_disp, done_tag);
+        if (!dst) {
+            if (dst.error() == Error::fork_poisoned) {
+                (void)r->release();
+                return dst;
+            }
+            comm_ = std::move(*r);
+            return dst;
+        }
+        comm_ = std::move(*r);
+        return Status::ok();
+    }
+
+    template <typename HandoffFn>
+    static slc_err_t invoke_handoff(uint64_t ordinal, void* artifact, HandoffFn&& fn) noexcept {
+        if (artifact == nullptr) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        handoff_type handoff(static_cast<T*>(artifact));
+        const Status st = fn(uint64_t{ordinal}, handoff);
+        if (handoff.was_taken()) {
+            if (st.has_value()) {
+                return SLC_COMMIT_OWNERSHIP_TAKEN;
+            }
+            ::sluice::cxx::detail::fatal_dtor_error(
+                "CoroManualPullBridge::sink_taken_with_error", st.error());
+        }
+        return st.raw_code();
+    }
+
+    template <auto SinkFn>
+    static slc_err_t nttp_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        (void)sink_ctx;
+        using Fn = decltype(SinkFn);
+        if constexpr (::sluice::cxx::detail::is_nothrow_manual_pull_sink_v<Fn, T, Deleter>) {
+            return invoke_handoff(
+                ordinal,
+                artifact,
+                [](uint64_t ord, handoff_type& h) noexcept -> Status {
+                    return SinkFn(ord, h);
+                });
+        } else {
+            return invoke_handoff(
+                ordinal,
+                artifact,
+                [](uint64_t ord, handoff_type& h) noexcept -> Status {
+                    return SinkFn(ord, h, static_cast<void*>(nullptr));
+                });
+        }
+    }
+
+    template <auto SinkFn, typename Ctx>
+    static slc_err_t nttp_ctx_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        return invoke_handoff(
+            ordinal,
+            artifact,
+            [sink_ctx](uint64_t ord, handoff_type& h) noexcept -> Status {
+                return SinkFn(ord, h, static_cast<Ctx*>(sink_ctx));
+            });
+    }
+
+    template <typename SinkFn>
+    static slc_err_t lvalue_sink_trampoline(
+        uint64_t ordinal, void* artifact, void* sink_ctx) noexcept {
+        auto* fn = static_cast<SinkFn*>(sink_ctx);
+        return invoke_handoff(
+            ordinal,
+            artifact,
+            [fn](uint64_t ord, handoff_type& h) noexcept -> Status {
+                return (*fn)(ord, h);
+            });
+    }
+
+    static void destroy_trampoline(void* art) noexcept {
+        if (art == nullptr) {
+            return;
+        }
+        if constexpr (std::is_same_v<Deleter, std::default_delete<T>>) {
+            delete static_cast<T*>(art);
+        } else {
+            Deleter d{};
+            d(static_cast<T*>(art));
+        }
+    }
+
+    // Declaration order ensures comm_ is destroyed before wait_state_.
+    CommitterReadyWaitState wait_state_{};
+    OrderedCommitter        comm_{};
+};
 
 } // namespace coro
 } // namespace cxx

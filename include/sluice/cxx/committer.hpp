@@ -1441,6 +1441,11 @@ class RawManualPullSession;
 template <typename T, typename Deleter>
 class ManualPullSession;
 
+namespace coro {
+template <typename T, typename Deleter>
+class CoroManualPullBridge;
+} // namespace coro
+
 /**
  * Non-copyable, non-movable ownership handoff token for RawManualPullSession sinks.
  * The sink MUST return Status; calling take() automatically translates Status::ok() into
@@ -1529,6 +1534,8 @@ public:
 private:
     template <typename, typename>
     friend class ManualPullSession;
+    template <typename, typename>
+    friend class coro::CoroManualPullBridge;
 
     explicit ArtifactHandoff(T* p) noexcept : orig_ptr_(p), ptr_(p), taken_(false) {}
 

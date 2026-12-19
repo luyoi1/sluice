@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-19
+
+### Added
+- **9/9 Formal BFS Model Checker Coverage (`formal/check_byte_gate.py`, `formal/check_task_group.py`, `.github/workflows/ci.yml`)**:
+  - Added 8th BFS model checker `formal/check_byte_gate.py` covering `ByteGate` fast-reserve/FIFO bypass fairness, `try_resize_lease` and slot accounting, `GroupCancelSnapshotTable` hash/overflow/drain-gen wrap reuse, and 2-pass group cancel + wakeup (**12,101** reachable states, 0 violations; `--self-test` **10/10** mutations caught).
+  - Added 9th BFS model checker `formal/check_task_group.py` covering `TaskGroup` lifecycle/drain/submit-rollback/notify, `cancel_seq` seqlock snapshot and diagnostic metadata consistency, min-ordinal error/stats ordering, and fork poison / destroy callback guards (**1,114** reachable states, 0 violations; `--self-test` **10/10** mutations caught).
+  - Registered both checkers and their `--self-test` gates in `.github/workflows/ci.yml` immediately after `check_timer_heap.py`.
+- **Deterministic Model-Driven Fuzz/Soak Suite (`tests/fuzz/`, `CMakeLists.txt`)**:
+  - Added deterministic PRNG harness (`tests/fuzz/fuzz_harness.h`) and 4 fuzz/soak suites covering `ByteGate`/`ResourceLane` (`fuzz_gate_lane.cc`), `OrderedCommitter` (`fuzz_ordered_committer.cc`), `TraceRing` (`fuzz_trace_ring.cc`), and cgroup topology parsing (`fuzz_cgroup_topology.cc`).
+
+### Fixed
+- **Darwin Worker & Timer Startup TLS Determinism (`src/core/priority_pool.{h,cc}`, `src/core/timer_heap.cc`, `tests/test_v02_alloc_interpose.cc`)**:
+  - Synchronized worker and timer thread startup completion before returning from initialization (starting the timer thread before capacity checks in `TimerHeap`) so Darwin TLV initialization completes deterministically off the hot/measured path.
+  - Warmed main-thread TLS and switched `test_v02_alloc_interpose.cc` counter loads to `seq_cst` across `test_p1_deadline_rbtree`, `test_v04_wave1_cxx_runtime`, and `test_v07_opt2_cancel_table`.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added

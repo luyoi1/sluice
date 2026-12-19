@@ -561,6 +561,18 @@ jobs:
       - name: Run TimerHeap Mutation Self-Tests
         run: python3 formal/check_timer_heap.py --self-test
 
+      - name: Run ByteGate/GroupCancelSnapshotTable BFS Checker
+        run: python3 formal/check_byte_gate.py
+
+      - name: Run ByteGate/GroupCancelSnapshotTable Mutation Self-Tests
+        run: python3 formal/check_byte_gate.py --self-test
+
+      - name: Run TaskGroup Lifecycle/Seqlock BFS Checker
+        run: python3 formal/check_task_group.py
+
+      - name: Run TaskGroup Mutation Self-Tests
+        run: python3 formal/check_task_group.py --self-test
+
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 

@@ -4080,19 +4080,27 @@ private:
                     throw;
                 }
             }
-            using Rebound = typename std::allocator_traits<HandlerAlloc>::template rebind_alloc<Impl>;
-            using Traits = std::allocator_traits<Rebound>;
-            Rebound rebound(h_alloc);
-            typename Traits::pointer p = Traits::allocate(rebound, 1u);
-            Impl* raw_impl = detail::to_raw_address(p);
-            try {
-                Traits::construct(rebound, raw_impl, std::forward<Args>(args)...);
-            } catch (...) {
-                Traits::deallocate(rebound, p, 1u);
-                throw;
+            if constexpr (Impl::use_assoc_alloc()) {
+                using Rebound = typename std::allocator_traits<HandlerAlloc>::template rebind_alloc<Impl>;
+                using Traits = std::allocator_traits<Rebound>;
+                Rebound rebound(h_alloc);
+                typename Traits::pointer p = Traits::allocate(rebound, 1u);
+                Impl* raw_impl = detail::to_raw_address(p);
+                try {
+                    Traits::construct(rebound, raw_impl, std::forward<Args>(args)...);
+                } catch (...) {
+                    Traits::deallocate(rebound, p, 1u);
+                    throw;
+                }
+                // Keep BatchWaitPools alive until after custom_destroy_fn runs so pooled
+                // BatchCancelState slots referenced by BatchCancelRef cannot UAF.
+                return WaiterPtr(raw_impl, WaiterDeleter{this->shared_from_this(), sizeof(Impl), alignof(Impl),
+                                                         &Impl::destroy_via_handler_alloc});
+            } else {
+                Impl* raw_impl = new Impl(std::forward<Args>(args)...);
+                return WaiterPtr(raw_impl, WaiterDeleter{this->shared_from_this(), sizeof(Impl), alignof(Impl),
+                                                         &Impl::destroy_via_global_new});
             }
-            return WaiterPtr(raw_impl, WaiterDeleter{nullptr, sizeof(Impl), alignof(Impl),
-                                                     &Impl::destroy_via_handler_alloc});
         }
     };
 
@@ -4800,18 +4808,48 @@ private:
             this->pre_batch = std::move(pb);
         }
 
-        static void destroy_via_handler_alloc(PendingBatchWaiterBase* base) noexcept {
-            auto* impl = static_cast<PendingBatchWaiterImpl*>(base);
-            HandlerAlloc local_alloc = impl->h_alloc;
+        static constexpr bool use_assoc_alloc() noexcept {
             using Rebound = typename std::allocator_traits<HandlerAlloc>::template rebind_alloc<PendingBatchWaiterImpl>;
             using Traits = std::allocator_traits<Rebound>;
-            Rebound rebound(local_alloc);
-            Traits::destroy(rebound, impl);
+            using Ptr = typename Traits::pointer;
+            return std::is_nothrow_copy_constructible_v<HandlerAlloc> &&
+                   std::is_nothrow_move_constructible_v<HandlerAlloc> &&
+                   std::is_nothrow_destructible_v<HandlerAlloc> &&
+                   std::is_nothrow_constructible_v<Rebound, const HandlerAlloc&> &&
+                   std::is_nothrow_move_constructible_v<Rebound> &&
+                   std::is_nothrow_destructible_v<Rebound> &&
+                   std::is_nothrow_destructible_v<PendingBatchWaiterImpl> &&
+                   detail::is_alloc_destroy_nothrow<Rebound, PendingBatchWaiterImpl>() &&
+                   detail::is_alloc_deallocate_nothrow<Rebound, PendingBatchWaiterImpl>() &&
+                   (std::is_same_v<Ptr, PendingBatchWaiterImpl*> ||
+                    (std::is_nothrow_copy_constructible_v<Ptr> &&
+                     std::is_nothrow_move_constructible_v<Ptr> &&
+                     std::is_nothrow_destructible_v<Ptr> &&
+                     noexcept(detail::to_raw_address(std::declval<const Ptr&>())) &&
+                     noexcept(std::pointer_traits<Ptr>::pointer_to(
+                         std::declval<PendingBatchWaiterImpl&>()))));
+        }
+
+        static void destroy_via_handler_alloc(PendingBatchWaiterBase* base) noexcept {
+            auto* impl = static_cast<PendingBatchWaiterImpl*>(base);
+            using Rebound = typename std::allocator_traits<HandlerAlloc>::template rebind_alloc<PendingBatchWaiterImpl>;
+            using Traits = std::allocator_traits<Rebound>;
+            // Rebind from impl->h_alloc and obtain any fancy pointer BEFORE Traits::destroy
+            // ends *impl's lifetime (avoids use-after-destroy UB under [basic.life]).
+            Rebound rebound(static_cast<const HandlerAlloc&>(impl->h_alloc));
             if constexpr (std::is_same_v<typename Traits::pointer, PendingBatchWaiterImpl*>) {
+                Traits::destroy(rebound, impl);
                 Traits::deallocate(rebound, impl, 1u);
             } else {
-                Traits::deallocate(rebound, std::pointer_traits<typename Traits::pointer>::pointer_to(*impl), 1u);
+                typename Traits::pointer ptr =
+                    std::pointer_traits<typename Traits::pointer>::pointer_to(*impl);
+                Traits::destroy(rebound, impl);
+                Traits::deallocate(rebound, ptr, 1u);
             }
+        }
+
+        static void destroy_via_global_new(PendingBatchWaiterBase* base) noexcept {
+            delete static_cast<PendingBatchWaiterImpl*>(base);
         }
 
         void clear_owned_slot() noexcept {

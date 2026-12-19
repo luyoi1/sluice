@@ -5,6 +5,7 @@
 #include "core/fork_guard.h"
 #include "core/group_core.h"
 #include "core/platform_thread.h"
+#include "core/priority_pool.h"
 #include "core/resource_lane.h"
 #include "core/worker_slot.h"
 
@@ -184,9 +185,10 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 void* const permit_ctx = c->payload.lane.permit_ctx;
                 const slc_lane_done_fn_t done_cb = c->payload.lane.mode.legacy.lane_done_cb;
                 void* const done_ctx = c->cb_ctx;
+                const uint64_t trace_tid = c->trace_ticket_id;
                 /* NEVER access `c` after waking sync waiter! */
                 if (op_ec == SLC_OK) {
-                    ResourceLaneCore::complete_sync_handoff(done_ctx, permit_id, permit_ctx);
+                    ResourceLaneCore::complete_sync_handoff(done_ctx, permit_id, permit_ctx, trace_tid);
                 } else {
                     {
                         TlsCallbackScope cb_scope;
@@ -210,6 +212,13 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
 
             GroupCore* const g = unlink_group_op(c);
             auto* const lane = static_cast<ResourceLaneCore*>(c->owner);
+            EngineCore* const eng = lane->engine();
+            const uint32_t lane_obj_id = lane->obj_id();
+            const uint32_t grp_obj_id = (c->group != nullptr) ? c->group->obj_id() : 0u;
+            const uint32_t ord = c->ordinal;
+            const uint64_t trace_tid = c->trace_ticket_id;
+            const uint64_t trace_id = c->trace_id;
+            const uint8_t lane_cls = c->lane_cls;
             const slc_err_t op_ec = static_cast<slc_err_t>(c->result_code);
             const uint32_t permit_id = c->payload.lane.permit_id;
             void* const permit_ctx = c->payload.lane.permit_ctx;
@@ -223,6 +232,21 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
 
             slc_err_t leaf_rc = SLC_OK;
             if (op_ec == SLC_OK && leaf_fn != nullptr) {
+                if (trace_tid != 0u && eng->trace_enabled(SLC_TRACE_MASK_LANE)) {
+                    slc_trace_event_t ev{};
+                    ev.ts_ns = monotonic_now_ns();
+                    ev.ticket_id = trace_tid;
+                    ev.trace_id = trace_id;
+                    ev.obj_id = lane_obj_id;
+                    ev.group_id = grp_obj_id;
+                    ev.ordinal = ord;
+                    ev.status_code = SLC_OK;
+                    ev.kind = SLC_TRACE_EV_STARTED;
+                    ev.primitive = SLC_TRACE_PRIM_LANE;
+                    ev.lane_cls = lane_cls;
+                    ev.prio = 0xFFu;
+                    eng->trace_emit(ev);
+                }
                 const uint64_t t0 = track_lat ? monotonic_now_ns() : 0u;
                 {
                     TlsCallbackScope cb_scope;
@@ -230,6 +254,21 @@ bool dispatch_op_batch(OpState* batch_head, OpState* batch_tail) noexcept {
                 }
                 if (fork_guard_generation() != saved_fork_gen) {
                     return false;
+                }
+                if (trace_tid != 0u && eng->trace_enabled(SLC_TRACE_MASK_LANE)) {
+                    slc_trace_event_t ev{};
+                    ev.ts_ns = monotonic_now_ns();
+                    ev.ticket_id = trace_tid;
+                    ev.trace_id = trace_id;
+                    ev.obj_id = lane_obj_id;
+                    ev.group_id = grp_obj_id;
+                    ev.ordinal = ord;
+                    ev.status_code = leaf_rc;
+                    ev.kind = SLC_TRACE_EV_FINISHED;
+                    ev.primitive = SLC_TRACE_PRIM_LANE;
+                    ev.lane_cls = lane_cls;
+                    ev.prio = 0xFFu;
+                    eng->trace_emit(ev);
                 }
                 if (track_lat) {
                     const uint64_t t1 = monotonic_now_ns();

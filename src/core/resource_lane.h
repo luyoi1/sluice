@@ -60,16 +60,21 @@ public:
 
     bool cancel_op_from_api(OpState* op) noexcept;
     bool cancel_op_from_group(OpState* op, slc_err_t reason,
-                              OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail) noexcept;
+                              OpState*& batch_head, OpState*& batch_tail,
+                              uint64_t cause_id = 0u,
+                              uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
+    void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail,
+                                  uint64_t cause_id = 0u) noexcept;
     void on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail,
+                           uint64_t close_cause_id = 0u) noexcept;
 
     void release_permit_and_append_batch(uint32_t permit_id,
                                          OpState*& batch_head,
                                          OpState*& batch_tail) noexcept;
     [[nodiscard]] bool release_permit_and_dispatch(uint32_t permit_id) noexcept;
-    static void complete_sync_handoff(void* waiter_ctx, uint32_t permit_id, void* permit_ctx) noexcept;
+    static void complete_sync_handoff(void* waiter_ctx, uint32_t permit_id, void* permit_ctx,
+                                      uint64_t trace_ticket_id = 0u) noexcept;
 
     void record_exec_latency_ns(uint32_t permit_id, uint64_t start_ns, uint64_t end_ns) noexcept {
         if (exec_hist_shards_ != nullptr) {
@@ -92,6 +97,7 @@ public:
 
     slc_err_t get_stats(slc_lane_stats_t& out) const noexcept;
     slc_err_t get_latency(slc_latency_hist_t* out_wait, slc_latency_hist_t* out_exec) const noexcept;
+    uint32_t obj_id() const noexcept { return obj_id_; }
     EngineCore* engine() const noexcept { return engine_; }
 
 private:
@@ -104,7 +110,7 @@ private:
         bool     is_slow = false;
     };
 
-    ResourceLaneCore(EngineCore* engine, const slc_lane_options_t& opts,
+    ResourceLaneCore(EngineCore* engine, uint32_t obj_id, const slc_lane_options_t& opts,
                      bool has_ops, const slc_lane_ops_t& ops, uint32_t lane_tag) noexcept;
     ~ResourceLaneCore() noexcept;
 
@@ -132,22 +138,30 @@ private:
                                  slc_op_t* out_op) noexcept;
     uint32_t alloc_permit_locked(slc_lane_class_t cls, uint64_t now_ns = 0u) noexcept;
     void free_permit_locked(uint32_t permit_id) noexcept;
-    void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail,
+                                uint8_t wake_reason, uint64_t wake_cause_id = 0u) noexcept;
     void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
-                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
+                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u,
+                           uint8_t wake_reason = SLC_WAKE_REASON_LANE_RELEASE,
+                           uint64_t wake_cause_id = 0u) noexcept;
     void drain_fifo_with_gen_locked(uint64_t drain_gen,
                                     OpState*& batch_head, OpState*& batch_tail,
                                     bool has_now_snapshot = false,
-                                    uint64_t now_snapshot_ms = 0u) noexcept;
+                                    uint64_t now_snapshot_ms = 0u,
+                                    uint8_t wake_reason = SLC_WAKE_REASON_LANE_RELEASE,
+                                    uint64_t wake_cause_id = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                  OpState*& batch_head, OpState*& batch_tail,
-                                 bool is_deadline_expire = false) noexcept;
+                                 bool is_deadline_expire = false,
+                                 uint64_t cause_id = 0u,
+                                 uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
 
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
 
     /* Zone 0: Read-only / rare-write (set_limit) configuration + immutable shard pointer */
     EngineCore* const     engine_;
+    const uint32_t        obj_id_;
     const uint32_t        capacity_k_;
     const uint32_t        lane_tag_;
     const bool            token_mode_;

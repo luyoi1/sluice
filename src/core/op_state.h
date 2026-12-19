@@ -134,6 +134,10 @@ struct OpState {
     uint64_t             deadline_abs_ms = 0;
     CompletionQueueCore* cq = nullptr;
     uint64_t             cq_user_tag = 0;
+
+    /* SLUICE_1.6 trace correlation fields (16B; total 248B / 256B, 8B headroom) */
+    uint64_t             trace_ticket_id = 0u;
+    uint64_t             trace_id = 0u;
 };
 
 static_assert(offsetof(OpState, cq_link) == 0u,
@@ -149,8 +153,8 @@ static_assert(sizeof(OpState::LaneFields::ModeData) == 24u || sizeof(void*) != 8
               "ModeData must be 24 bytes on 64-bit platforms");
 static_assert(sizeof(OpState::LaneFields) == 80u || sizeof(void*) != 8u,
               "LaneFields must remain 80 bytes on 64-bit platforms");
-static_assert(sizeof(void*) != 8u || sizeof(OpState) == 232u,
-              "OpState must remain 232 bytes on 64-bit platforms");
+static_assert(sizeof(void*) != 8u || sizeof(OpState) == 248u,
+              "OpState must remain 248 bytes on 64-bit platforms");
 static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),

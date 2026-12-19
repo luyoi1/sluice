@@ -21,7 +21,42 @@ static_assert(sizeof(slc_cq_node_t) == 48, "slc_cq_node_t must be 48 bytes");
 static_assert(alignof(slc_cq_node_t) == 8, "slc_cq_node_t must be 8-byte aligned");
 static_assert(sizeof(slc_cq_event_t) == 40, "slc_cq_event_t must be 40 bytes");
 static_assert(sizeof(slc_cq_options_t) == 32, "slc_cq_options_t must be 32 bytes");
-static_assert(sizeof(slc_op_attrs_t) == 40, "slc_op_attrs_t must be 40 bytes");
+static_assert(sizeof(slc_op_attrs_t) == 48, "slc_op_attrs_t must be 48 bytes in SLUICE_1.6");
+constexpr size_t kOpAttrsV13Size =
+    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t);
+static_assert(kOpAttrsV13Size == 40u, "SLUICE_1.3 slc_op_attrs_t prefix must remain 40 bytes");
+static_assert(offsetof(slc_op_attrs_t, trace_id) == 40u,
+              "slc_op_attrs_t::trace_id must be at offset 40");
+constexpr size_t kEngineOptsV10Size =
+    offsetof(slc_engine_options_t, workspace_ops) + sizeof(const slc_slot_workspace_ops_t*);
+static_assert((sizeof(void*) == 8u && kEngineOptsV10Size == 64u &&
+               offsetof(slc_engine_options_t, trace_ring_capacity) == 64u &&
+               offsetof(slc_engine_options_t, trace_init_mask) == 68u &&
+               sizeof(slc_engine_options_t) == 72u) ||
+              (sizeof(void*) == 4u && kEngineOptsV10Size == 40u &&
+               offsetof(slc_engine_options_t, trace_ring_capacity) == 40u &&
+               offsetof(slc_engine_options_t, trace_init_mask) == 44u &&
+               sizeof(slc_engine_options_t) == 48u),
+              "slc_engine_options_t must have zero implicit padding on 32/64-bit ABIs");
+static_assert(sizeof(slc_trace_event_t) == 64u && alignof(slc_trace_event_t) == 8u,
+              "slc_trace_event_t must be fixed 64 bytes with 8-byte alignment");
+static_assert(offsetof(slc_trace_event_t, event_seq) == 0u, "event_seq @0");
+static_assert(offsetof(slc_trace_event_t, ts_ns) == 8u, "ts_ns @8");
+static_assert(offsetof(slc_trace_event_t, ticket_id) == 16u, "ticket_id @16");
+static_assert(offsetof(slc_trace_event_t, cause_id) == 24u, "cause_id @24");
+static_assert(offsetof(slc_trace_event_t, trace_id) == 32u, "trace_id @32");
+static_assert(offsetof(slc_trace_event_t, obj_id) == 40u, "obj_id @40");
+static_assert(offsetof(slc_trace_event_t, group_id) == 44u, "group_id @44");
+static_assert(offsetof(slc_trace_event_t, ordinal) == 48u, "ordinal @48");
+static_assert(offsetof(slc_trace_event_t, status_code) == 52u, "status_code @52");
+static_assert(offsetof(slc_trace_event_t, kind) == 56u, "kind @56");
+static_assert(offsetof(slc_trace_event_t, primitive) == 57u, "primitive @57");
+static_assert(offsetof(slc_trace_event_t, wait_reason) == 58u, "wait_reason @58");
+static_assert(offsetof(slc_trace_event_t, wake_reason) == 59u, "wake_reason @59");
+static_assert(offsetof(slc_trace_event_t, cancel_source) == 60u, "cancel_source @60");
+static_assert(offsetof(slc_trace_event_t, lane_cls) == 61u, "lane_cls @61");
+static_assert(offsetof(slc_trace_event_t, prio) == 62u, "prio @62");
+static_assert(offsetof(slc_trace_event_t, flags) == 63u, "flags @63");
 constexpr size_t kGateOptsV13Size =
     offsetof(slc_gate_options_t, reserved0) + sizeof(uint32_t);
 static_assert(kGateOptsV13Size == 56u, "SLUICE_1.3 slc_gate_options_t prefix must remain 56 bytes");
@@ -151,6 +186,8 @@ constexpr size_t kEngineOptsBoundaries[] = {
     offsetof(slc_engine_options_t, reserved_flags) + sizeof(uint32_t),
     offsetof(slc_engine_options_t, pin_cpu_ids) + sizeof(const int32_t*),
     offsetof(slc_engine_options_t, pin_cpu_count) + sizeof(uint32_t),
+    kEngineOptsV10Size,
+    offsetof(slc_engine_options_t, trace_ring_capacity) + sizeof(uint32_t),
     sizeof(slc_engine_options_t),
 };
 
@@ -300,7 +337,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_5;
+    return SLC_ABI_VERSION_1_6;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -338,7 +375,7 @@ SLC_API slc_err_t slc_engine_options_init(slc_engine_options_t* opts, size_t opt
 
     slc_engine_options_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = SLC_ABI_VERSION_1;
+    defaults.abi_version = (opts_size <= kEngineOptsV10Size) ? SLC_ABI_VERSION_1 : SLC_ABI_VERSION_1_6;
     defaults.compute_threads = 0;
     defaults.worker_stack_bytes = 0;
     defaults.fast_slow_weight_ratio = 3;
@@ -347,6 +384,8 @@ SLC_API slc_err_t slc_engine_options_init(slc_engine_options_t* opts, size_t opt
     defaults.pin_cpu_ids = nullptr;
     defaults.pin_cpu_count = 0;
     defaults.workspace_ops = nullptr;
+    defaults.trace_ring_capacity = 0u;
+    defaults.trace_init_mask = SLC_TRACE_MASK_NONE;
 
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
@@ -399,6 +438,11 @@ SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine
     }
 
     if (local_opts.reserved_flags != 0) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if ((local_opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
+        !sluice::core::is_valid_trace_ring_capacity(local_opts.trace_ring_capacity) ||
+        (local_opts.trace_ring_capacity == 0u && local_opts.trace_init_mask != 0u)) {
         return SLC_ERR_INVALID_ARG;
     }
 
@@ -920,8 +964,9 @@ SLC_API slc_err_t slc_op_attrs_init(slc_op_attrs_t* attrs, size_t attrs_size) {
     }
     slc_op_attrs_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(attrs_size);
-    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    defaults.abi_version = (attrs_size <= kOpAttrsV13Size) ? SLC_ABI_VERSION_1_3 : SLC_ABI_VERSION_1_6;
     defaults.priority_key = SLC_LANE_PRIO_DEFAULT;
+    defaults.trace_id = 0u;
     std::memset(attrs, 0, attrs_size);
     std::memcpy(attrs, &defaults, std::min(attrs_size, sizeof(defaults)));
     return SLC_OK;
@@ -1270,6 +1315,48 @@ SLC_API slc_err_t slc_lane_set_limit(slc_lane_t lane, uint32_t new_active_limit,
 
 SLC_API uint32_t slc_thread_context_flags(void) {
     return sluice::core::tls_thread_context_flags();
+}
+
+/* --- SLUICE_1.6 Lightweight Single-Ticket TraceRing & Wait/Wake Attribution --- */
+
+SLC_API slc_err_t slc_engine_set_trace_mask(slc_engine_t engine, uint32_t mask) {
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->set_trace_mask(mask);
+}
+
+SLC_API slc_err_t slc_engine_get_trace_mask(slc_engine_t engine, uint32_t* out_mask) {
+    if (out_mask != nullptr) {
+        *out_mask = 0u;
+    }
+    if (engine == nullptr || out_mask == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->get_trace_mask(out_mask);
+}
+
+SLC_API slc_err_t slc_engine_drain_trace(slc_engine_t engine,
+                                         slc_trace_event_t* out_events,
+                                         size_t max_events,
+                                         size_t* out_count,
+                                         uint64_t* out_dropped_total,
+                                         uint32_t* out_flags) {
+    if (out_count != nullptr) {
+        *out_count = 0u;
+    }
+    if (out_dropped_total != nullptr) {
+        *out_dropped_total = 0u;
+    }
+    if (out_flags != nullptr) {
+        *out_flags = 0u;
+    }
+    if (engine == nullptr || out_count == nullptr ||
+        (max_events > 0u && out_events == nullptr)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->drain_trace(
+        out_events, max_events, out_count, out_dropped_total, out_flags);
 }
 
 } // extern "C"

@@ -43,6 +43,58 @@ constexpr size_t kCommitterOptsBoundaries[] = {
     sizeof(slc_committer_options_t),
 };
 
+inline void emit_committer_trace(EngineCore* engine,
+                                 uint32_t mask_bit,
+                                 uint8_t kind,
+                                 uint32_t comm_obj_id,
+                                 uint64_t ord64,
+                                 uint64_t ticket_id,
+                                 uint64_t cause_id,
+                                 slc_err_t status_code,
+                                 uint8_t wait_reason,
+                                 uint8_t wake_reason,
+                                 uint8_t cancel_src,
+                                 uint32_t drain_mode) noexcept {
+    if (!engine->trace_enabled(mask_bit)) {
+        return;
+    }
+    slc_trace_event_t ev{};
+    ev.ts_ns = monotonic_now_ns();
+    ev.ticket_id = ticket_id;
+    ev.cause_id = cause_id;
+    ev.trace_id = ord64;
+    uint8_t flags = SLC_TRACE_FLAG_ORD64_IN_TRACE_ID;
+    ev.ordinal = trace_saturate_ord32(ord64, flags);
+    ev.obj_id = comm_obj_id;
+    ev.status_code = status_code;
+    ev.kind = kind;
+    ev.primitive = SLC_TRACE_PRIM_COMMITTER;
+    ev.wait_reason = wait_reason;
+    ev.wake_reason = wake_reason;
+    ev.cancel_source = cancel_src;
+    ev.lane_cls = 0xFFu;
+    ev.prio = (drain_mode == SLC_COMMITTER_DRAIN_ENGINE_P0) ? SLC_PRIO_P0_EGRESS : 0xFFu;
+    ev.flags = flags;
+    engine->trace_emit(ev);
+}
+
+inline uint64_t emit_committer_cancel_trigger(EngineCore* engine,
+                                              uint32_t comm_obj_id,
+                                              uint64_t ord64,
+                                              uint64_t ticket_id,
+                                              slc_err_t status_code,
+                                              uint8_t cancel_src,
+                                              uint32_t drain_mode) noexcept {
+    if (!engine->trace_enabled(SLC_TRACE_MASK_CANCEL)) {
+        return 0u;
+    }
+    const uint64_t cause_id = engine->trace_next_cause_id();
+    emit_committer_trace(engine, SLC_TRACE_MASK_CANCEL, SLC_TRACE_EV_CANCEL_TRIGGER,
+                         comm_obj_id, ord64, ticket_id, cause_id, status_code,
+                         SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE, cancel_src, drain_mode);
+    return cause_id;
+}
+
 } // namespace
 
 size_t OrderedCommitterCore::compute_slot_cap(uint32_t window_size) noexcept {
@@ -64,13 +116,14 @@ size_t OrderedCommitterCore::compute_slot_cap(uint32_t window_size) noexcept {
 }
 
 OrderedCommitterCore::OrderedCommitterCore(
-    EngineCore* engine, uint64_t total_items, uint32_t window_size,
+    EngineCore* engine, uint32_t obj_id, uint64_t total_items, uint32_t window_size,
     size_t slot_cap, uint32_t drain_mode, bool unbounded,
     slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
     void (*destroy_artifact)(void*), void* sink_ctx,
     CompletionQueueCore* ready_cq, slc_cq_node_t* ready_node_raw,
     void* ready_user_ctx, uint64_t ready_user_tag) noexcept
     : engine_(engine),
+      obj_id_(obj_id),
       slot_cap_(slot_cap),
       slot_mask_(static_cast<uint64_t>(slot_cap - 1u)),
       window_size_(window_size),
@@ -153,7 +206,7 @@ slc_err_t OrderedCommitterCore::create(EngineCore* engine, uint32_t total_items,
         return SLC_ERR_NO_MEM;
     }
     auto* comm = new (std::nothrow) OrderedCommitterCore(
-        engine, static_cast<uint64_t>(total_items), win, slot_cap,
+        engine, engine->alloc_obj_id(), static_cast<uint64_t>(total_items), win, slot_cap,
         SLC_COMMITTER_DRAIN_ENGINE_P0, /*unbounded=*/false,
         sink_fn, nullptr, destroy_artifact, sink_ctx,
         nullptr, nullptr, nullptr, 0u);
@@ -240,7 +293,7 @@ slc_err_t OrderedCommitterCore::create_ex(EngineCore* engine,
     }
 
     auto* comm = new (std::nothrow) OrderedCommitterCore(
-        engine, local_opts.total_items, win, slot_cap, local_opts.drain_mode, unbounded,
+        engine, engine->alloc_obj_id(), local_opts.total_items, win, slot_cap, local_opts.drain_mode, unbounded,
         nullptr, local_opts.sink_fn, local_opts.destroy_artifact, local_opts.sink_ctx,
         ready_cq, local_opts.ready_node_or_null,
         local_opts.ready_user_ctx, local_opts.ready_user_tag);
@@ -354,6 +407,8 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
             /* Always pass requires_p0=true (BOTH ENGINE_P0 and MANUAL_PULL) so a full-window
              * blocking submit() NEVER parks the last unblocked worker of its Engine. */
             BlockedWorkerScope block_scope(EngineCore::current_worker_engine(), true);
+            uint64_t wait_ticket_id = 0u;
+            bool emitted_waiting = false;
             while (!failed_ && !closing_ &&
                    (!finished_ || ord64 < total_items_) &&
                    ord64 >= next_commit_ord_ &&
@@ -367,6 +422,14 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
                 if (!block_scope.enter_if_needed()) {
                     return SLC_ERR_WOULD_DEADLOCK;
                 }
+                if (!emitted_waiting && engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)) {
+                    emitted_waiting = true;
+                    wait_ticket_id = engine_->trace_next_ticket_id();
+                    emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                         SLC_TRACE_EV_WAITING, obj_id_, ord64, wait_ticket_id,
+                                         0u, SLC_PENDING, SLC_WAIT_REASON_COMMITTER_WINDOW,
+                                         SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
+                }
                 ++waiters_;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
                 if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
@@ -377,6 +440,27 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
                 --waiters_;
                 if (waiters_ == 0u && (closing_ || destroying_)) {
                     cv_.notify_all();
+                }
+            }
+            if (emitted_waiting) {
+                if (failed_) {
+                    emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER | SLC_TRACE_MASK_CANCEL,
+                                         SLC_TRACE_EV_CANCELLED, obj_id_, ord64, wait_ticket_id,
+                                         closing_cause_id_, err_, SLC_WAIT_REASON_NONE,
+                                         SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_COMMITTER_SINK_ERROR,
+                                         drain_mode_);
+                } else if (closing_) {
+                    emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER | SLC_TRACE_MASK_CANCEL,
+                                         SLC_TRACE_EV_CANCELLED, obj_id_, ord64, wait_ticket_id,
+                                         closing_cause_id_, SLC_ERR_ENGINE_CLOSING,
+                                         SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                         SLC_CANCEL_SRC_ENGINE_CLOSING, drain_mode_);
+                } else {
+                    emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                         SLC_TRACE_EV_WOKEN, obj_id_, ord64, wait_ticket_id,
+                                         0u, SLC_OK, SLC_WAIT_REASON_NONE,
+                                         SLC_WAKE_REASON_COMMITTER_ADVANCE,
+                                         SLC_CANCEL_SRC_NONE, drain_mode_);
                 }
             }
         }
@@ -458,6 +542,13 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
         stat_buffered_items_.store(buffered_items_, std::memory_order_relaxed);
         if (ord64 + 1u > max_accepted_total_) {
             max_accepted_total_ = ord64 + 1u;
+        }
+        if (ord64 > next_commit_ord_ && engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)) {
+            emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                 SLC_TRACE_EV_WAITING, obj_id_, ord64,
+                                 engine_->trace_next_ticket_id(), 0u, SLC_OK,
+                                 SLC_WAIT_REASON_COMMITTER_REORDER_GAP,
+                                 SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
         }
 
         if (drain_mode_ == SLC_COMMITTER_DRAIN_MANUAL_PULL &&
@@ -592,6 +683,15 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         in_flight_ = true;
         in_flight_ord_ = ord;
         drain_cb_active_ = true;
+        const uint64_t sink_ticket_id = engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)
+            ? engine_->trace_next_ticket_id()
+            : 0u;
+        if (sink_ticket_id != 0u) {
+            emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                 SLC_TRACE_EV_STARTED, obj_id_, ord, sink_ticket_id,
+                                 0u, SLC_OK, SLC_WAIT_REASON_NONE,
+                                 SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
+        }
         mu_.unlock();
 
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -620,6 +720,12 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
                     return SLC_ERR_FORK_POISONED;
                 }
             }
+        }
+        if (sink_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)) {
+            emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                 SLC_TRACE_EV_FINISHED, obj_id_, ord, sink_ticket_id,
+                                 0u, sink_rc, SLC_WAIT_REASON_NONE,
+                                 SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
         }
 
         mu_.lock();
@@ -651,6 +757,9 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         stat_failed_.store(1u, std::memory_order_relaxed);
         err_ord_ = ord;
         err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
+        closing_cause_id_ = emit_committer_cancel_trigger(
+            engine_, obj_id_, ord, sink_ticket_id, err_,
+            SLC_CANCEL_SRC_COMMITTER_SINK_ERROR, drain_mode_);
         ret_rc = err_;
         break;
     }
@@ -709,6 +818,17 @@ bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {
     for (uint64_t k = 0u; k < static_cast<uint64_t>(window_size_); ++k) {
         const size_t idx = static_cast<size_t>((base_ord + k) & slot_mask_);
         if (slots_[idx].present) {
+            const uint64_t ord = base_ord + k;
+            if (engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER | SLC_TRACE_MASK_CANCEL)) {
+                const uint8_t csrc = failed_
+                    ? SLC_CANCEL_SRC_COMMITTER_SINK_ERROR
+                    : SLC_CANCEL_SRC_ENGINE_CLOSING;
+                const slc_err_t crc = failed_ ? err_ : SLC_ERR_ENGINE_CLOSING;
+                emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER | SLC_TRACE_MASK_CANCEL,
+                                     SLC_TRACE_EV_CANCELLED, obj_id_, ord, 0u,
+                                     closing_cause_id_, crc, SLC_WAIT_REASON_NONE,
+                                     SLC_WAKE_REASON_NONE, csrc, drain_mode_);
+            }
             void* const art = slots_[idx].artifact;
             slots_[idx].present = false;
             slots_[idx].artifact = nullptr;
@@ -766,6 +886,15 @@ void OrderedCommitterCore::drain_loop() noexcept {
         in_flight_ord_ = ord;
         drain_tid_ = platform_current_thread_id();
         drain_cb_active_ = true;
+        const uint64_t sink_ticket_id = engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)
+            ? engine_->trace_next_ticket_id()
+            : 0u;
+        if (sink_ticket_id != 0u) {
+            emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                 SLC_TRACE_EV_STARTED, obj_id_, ord, sink_ticket_id,
+                                 0u, SLC_OK, SLC_WAIT_REASON_NONE,
+                                 SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
+        }
 
         mu_.unlock();
         slc_err_t sink_rc = SLC_OK;
@@ -784,6 +913,12 @@ void OrderedCommitterCore::drain_loop() noexcept {
                 }
             }
         }
+        if (sink_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_COMMITTER)) {
+            emit_committer_trace(engine_, SLC_TRACE_MASK_COMMITTER,
+                                 SLC_TRACE_EV_FINISHED, obj_id_, ord, sink_ticket_id,
+                                 0u, sink_rc, SLC_WAIT_REASON_NONE,
+                                 SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
+        }
         mu_.lock();
         drain_cb_active_ = false;
         in_flight_ = false;
@@ -794,6 +929,9 @@ void OrderedCommitterCore::drain_loop() noexcept {
             stat_failed_.store(1u, std::memory_order_relaxed);
             err_ord_ = ord;
             err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
+            closing_cause_id_ = emit_committer_cancel_trigger(
+                engine_, obj_id_, ord, sink_ticket_id, err_,
+                SLC_CANCEL_SRC_COMMITTER_SINK_ERROR, drain_mode_);
             break;
         }
 
@@ -931,12 +1069,13 @@ slc_err_t OrderedCommitterCore::wait_all(uint32_t* out_err_ord, slc_err_t* out_e
     return SLC_OK;
 }
 
-bool OrderedCommitterCore::try_claim_closing_cleanup() noexcept {
+bool OrderedCommitterCore::try_claim_closing_cleanup(uint64_t close_cause_id) noexcept {
     LockGuard lk(mu_);
     if (closing_ || done_) {
         return false;
     }
     closing_ = true;
+    closing_cause_id_ = close_cause_id;
     cv_.notify_all();
     if (!drain_scheduled_ && !drain_active_) {
         closing_cleanup_active_ = true;

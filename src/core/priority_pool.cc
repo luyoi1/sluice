@@ -44,6 +44,9 @@ EngineCore::~EngineCore() noexcept {
                   "EngineCore Zone 1 (mu_) must start on a fresh cache line after Zone 0");
     static_assert(offsetof(EngineCore, atomic_closing_) < offsetof(EngineCore, mu_),
                   "EngineCore atomic_closing_ must reside in Zone 0 before mu_");
+    static_assert(offsetof(EngineCore, trace_mask_) < offsetof(EngineCore, mu_) &&
+                  offsetof(EngineCore, trace_ring_) < offsetof(EngineCore, mu_),
+                  "EngineCore trace_mask_ and trace_ring_ must reside in Zone 0 before mu_");
     static_assert(offsetof(EngineCore, work_cv_) >=
                   offsetof(EngineCore, mu_) + kCacheLineBytes &&
                   (offsetof(EngineCore, work_cv_) % kCacheLineBytes) == 0u,
@@ -78,6 +81,8 @@ EngineCore::~EngineCore() noexcept {
     start_args_ = nullptr;
     delete[] pin_cpus_;
     pin_cpus_ = nullptr;
+    delete trace_ring_;
+    trace_ring_ = nullptr;
 }
 
 slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out) noexcept {
@@ -99,6 +104,12 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         return SLC_ERR_NO_MEM;
     }
 
+    if ((opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
+        !is_valid_trace_ring_capacity(opts.trace_ring_capacity) ||
+        (opts.trace_ring_capacity == 0u && opts.trace_init_mask != 0u)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+
     uint32_t n_threads = opts.compute_threads;
     if (n_threads == 0) {
         CgroupTopologyResult topo = detect_concurrency();
@@ -114,6 +125,14 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
     }
 
     eng->create_fork_gen_ = fork_guard_generation();
+    if (opts.trace_ring_capacity > 0u) {
+        eng->trace_ring_ = TraceRing::create(opts.trace_ring_capacity, eng->create_fork_gen_);
+        if (eng->trace_ring_ == nullptr) {
+            delete eng;
+            return SLC_ERR_NO_MEM;
+        }
+        eng->trace_mask_.store(opts.trace_init_mask, std::memory_order_release);
+    }
     eng->num_threads_ = n_threads;
     eng->fast_slow_weight_ratio_ = (opts.fast_slow_weight_ratio == 0)
         ? kDefaultFastSlowRatio
@@ -334,6 +353,21 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
 
     BroadcastOwner self_owner;
     self_owner.tid = platform_current_thread_id();
+    uint64_t close_cause_id = 0u;
+    if (trace_enabled(SLC_TRACE_MASK_CANCEL)) {
+        close_cause_id = trace_next_cause_id();
+        slc_trace_event_t ev{};
+        ev.ts_ns = monotonic_now_ns();
+        ev.cause_id = close_cause_id;
+        ev.obj_id = kEngineObjId;
+        ev.status_code = SLC_ERR_ENGINE_CLOSING;
+        ev.kind = SLC_TRACE_EV_CANCEL_TRIGGER;
+        ev.primitive = SLC_TRACE_PRIM_ENGINE;
+        ev.cancel_source = SLC_CANCEL_SRC_ENGINE_CLOSING;
+        ev.lane_cls = 0xFFu;
+        ev.prio = 0xFFu;
+        trace_emit(ev);
+    }
     OpState* batch_head = nullptr;
     OpState* batch_tail = nullptr;
     OrderedCommitterCore* claimed_head = nullptr;
@@ -353,17 +387,17 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
         /* Close Gates and Lanes BEFORE Groups so Gate/Lane closing_ is set and queued ops are
          * cancelled with ENGINE_CLOSING before any Group cancel scan runs (prevents MAJOR-12). */
         for (size_t i = 0u; i < gates_.count; ++i) {
-            gates_.items[i]->on_engine_closing(batch_head, batch_tail);
+            gates_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
         for (size_t i = 0u; i < lanes_.count; ++i) {
-            lanes_.items[i]->on_engine_closing(batch_head, batch_tail);
+            lanes_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
         for (size_t i = 0u; i < groups_.count; ++i) {
-            groups_.items[i]->on_engine_closing(batch_head, batch_tail);
+            groups_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
         for (size_t i = 0u; i < committers_.count; ++i) {
             OrderedCommitterCore* c = committers_.items[i];
-            if (c->try_claim_closing_cleanup()) {
+            if (c->try_claim_closing_cleanup(close_cause_id)) {
                 c->closing_next_ = nullptr;
                 if (claimed_tail != nullptr) {
                     claimed_tail->closing_next_ = c;
@@ -591,6 +625,25 @@ bool EngineCore::enqueue_task_locked(TaskNode* node,
                                      slc_priority_t prio,
                                      slc_lane_class_t lane_cls) noexcept {
     node->enqueue_seq = ++enqueue_seq_;
+    if (trace_enabled(SLC_TRACE_MASK_ENGINE)) {
+        const uint64_t tid = trace_next_ticket_id();
+        node->trace_ticket_id = tid;
+        slc_trace_event_t ev{};
+        ev.ts_ns = monotonic_now_ns();
+        ev.ticket_id = tid;
+        ev.obj_id = kEngineObjId;
+        ev.group_id = (node->group != nullptr) ? node->group->obj_id() : 0u;
+        ev.ordinal = (node->group != nullptr) ? node->ordinal : 0u;
+        ev.status_code = SLC_OK;
+        ev.kind = SLC_TRACE_EV_ENQUEUED;
+        ev.primitive = SLC_TRACE_PRIM_ENGINE;
+        ev.wait_reason = SLC_WAIT_REASON_ENGINE_QUEUE;
+        ev.lane_cls = lane_cls;
+        ev.prio = prio;
+        trace_emit(ev);
+    } else {
+        node->trace_ticket_id = 0u;
+    }
     ++active_tasks_;
     stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
     if (prio == SLC_PRIO_P0_EGRESS) {
@@ -967,6 +1020,9 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         uint32_t          ordinal = 0u;
         ByteGateCore*     release_gate = nullptr;
         slc_lease_token_t release_lease = 0u;
+        uint64_t          trace_ticket_id = 0u;
+        slc_priority_t    prio = SLC_PRIO_P1_COMPUTE;
+        slc_lane_class_t  lane_cls = SLC_LANE_FAST;
         bool              pass_raw_slot_ws = true;
     };
 
@@ -1031,6 +1087,9 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                     exec.ordinal          = popped->ordinal;
                     exec.release_gate     = popped->release_gate;
                     exec.release_lease    = popped->release_lease;
+                    exec.trace_ticket_id  = popped->trace_ticket_id;
+                    exec.prio             = popped->prio;
+                    exec.lane_cls         = popped->lane_cls;
                     exec.pass_raw_slot_ws = popped->pass_raw_slot_ws;
                     have_task = true;
 
@@ -1076,9 +1135,40 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
 
         GroupCore* grp = exec.group;
         const bool pass_raw = exec.pass_raw_slot_ws;
+        const uint32_t trace_grp_id = (grp != nullptr) ? grp->obj_id() : 0u;
+        const uint32_t trace_ord = (grp != nullptr) ? exec.ordinal : 0u;
+        if (trace_enabled(SLC_TRACE_MASK_ENGINE) && exec.trace_ticket_id != 0u) {
+            slc_trace_event_t ev{};
+            ev.ts_ns = monotonic_now_ns();
+            ev.ticket_id = exec.trace_ticket_id;
+            ev.obj_id = kEngineObjId;
+            ev.group_id = trace_grp_id;
+            ev.ordinal = trace_ord;
+            ev.status_code = SLC_OK;
+            ev.kind = SLC_TRACE_EV_RUNNABLE;
+            ev.primitive = SLC_TRACE_PRIM_ENGINE;
+            ev.wake_reason = SLC_WAKE_REASON_WORKER_DEQUEUE;
+            ev.lane_cls = exec.lane_cls;
+            ev.prio = exec.prio;
+            trace_emit(ev);
+        }
         const bool should_run = (grp == nullptr) || grp->try_begin_task(exec.ordinal);
 
         if (should_run) {
+            if (trace_enabled(SLC_TRACE_MASK_ENGINE) && exec.trace_ticket_id != 0u) {
+                slc_trace_event_t ev{};
+                ev.ts_ns = monotonic_now_ns();
+                ev.ticket_id = exec.trace_ticket_id;
+                ev.obj_id = kEngineObjId;
+                ev.group_id = trace_grp_id;
+                ev.ordinal = trace_ord;
+                ev.status_code = SLC_OK;
+                ev.kind = SLC_TRACE_EV_STARTED;
+                ev.primitive = SLC_TRACE_PRIM_ENGINE;
+                ev.lane_cls = exec.lane_cls;
+                ev.prio = exec.prio;
+                trace_emit(ev);
+            }
             tls.pass_raw_ws = pass_raw ? 1u : 0u;
             if (!slots_[slot_id].on_task_enter(pass_raw, create_fork_gen_) || is_fork_poisoned()) {
                 break;
@@ -1090,6 +1180,20 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                  * touching inherited mutexes, queues, or shared Engine/Group state. */
                 break;
             }
+            if (trace_enabled(SLC_TRACE_MASK_ENGINE) && exec.trace_ticket_id != 0u) {
+                slc_trace_event_t ev{};
+                ev.ts_ns = monotonic_now_ns();
+                ev.ticket_id = exec.trace_ticket_id;
+                ev.obj_id = kEngineObjId;
+                ev.group_id = trace_grp_id;
+                ev.ordinal = trace_ord;
+                ev.status_code = SLC_OK;
+                ev.kind = SLC_TRACE_EV_FINISHED;
+                ev.primitive = SLC_TRACE_PRIM_ENGINE;
+                ev.lane_cls = exec.lane_cls;
+                ev.prio = exec.prio;
+                trace_emit(ev);
+            }
             if (tls.borrowed != 0) {
                 (void)slots_[slot_id].unborrow();
             }
@@ -1097,6 +1201,20 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
                 break;
             }
             tls.pass_raw_ws = 0u;
+        } else if (trace_enabled(SLC_TRACE_MASK_ENGINE) && exec.trace_ticket_id != 0u) {
+            slc_trace_event_t ev{};
+            ev.ts_ns = monotonic_now_ns();
+            ev.ticket_id = exec.trace_ticket_id;
+            ev.obj_id = kEngineObjId;
+            ev.group_id = trace_grp_id;
+            ev.ordinal = trace_ord;
+            ev.status_code = SLC_ERR_CANCELLED;
+            ev.kind = SLC_TRACE_EV_FINISHED;
+            ev.primitive = SLC_TRACE_PRIM_ENGINE;
+            ev.lane_cls = exec.lane_cls;
+            ev.prio = exec.prio;
+            ev.flags = SLC_TRACE_FLAG_SKIPPED_CANCELLED;
+            trace_emit(ev);
         }
 
         if (exec.destroy_ctx != nullptr) {
@@ -1185,6 +1303,65 @@ slc_err_t EngineCore::get_stats(slc_engine_stats_t& out) const noexcept {
     out.queued_p2_slow = stat_queued_p2_slow_.load(std::memory_order_relaxed);
     out.completed_tasks = stat_completed_tasks_.load(std::memory_order_relaxed);
     return SLC_OK;
+}
+
+slc_err_t EngineCore::set_trace_mask(uint32_t mask) noexcept {
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if ((mask & ~SLC_TRACE_MASK_ALL) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (trace_ring_ == nullptr) {
+        return (mask == 0u) ? SLC_OK : SLC_ERR_INVALID_ARG;
+    }
+    trace_mask_.store(mask, std::memory_order_release);
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::get_trace_mask(uint32_t* out_mask) const noexcept {
+    if (out_mask == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_mask = 0u;
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    *out_mask = trace_mask_.load(std::memory_order_acquire);
+    return SLC_OK;
+}
+
+slc_err_t EngineCore::drain_trace(slc_trace_event_t* out_events,
+                                  size_t max_events,
+                                  size_t* out_count,
+                                  uint64_t* out_dropped_total,
+                                  uint32_t* out_flags) noexcept {
+    if (out_count == nullptr || (max_events > 0u && out_events == nullptr)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_count = 0u;
+    if (out_dropped_total != nullptr) {
+        *out_dropped_total = 0u;
+    }
+    if (out_flags != nullptr) {
+        *out_flags = 0u;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if (trace_ring_ == nullptr) {
+        return SLC_OK;
+    }
+    return trace_ring_->drain(out_events, max_events, out_count, out_dropped_total, out_flags);
 }
 
 } // namespace core

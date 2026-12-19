@@ -113,7 +113,7 @@ int main(void) {
     uint32_t err_ord = 0u;
     slc_err_t err_code = SLC_OK;
 
-    CHECK(slc_abi_version() == TEST_ABI_VERSION_1_5);
+    CHECK(slc_abi_version() >= TEST_ABI_VERSION_1_5);
     CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
 
     CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);

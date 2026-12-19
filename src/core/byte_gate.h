@@ -116,10 +116,14 @@ public:
 
     bool cancel_op_from_api(OpState* op) noexcept;
     bool cancel_op_from_group(OpState* op, slc_err_t reason,
-                              OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail) noexcept;
+                              OpState*& batch_head, OpState*& batch_tail,
+                              uint64_t cause_id = 0u,
+                              uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
+    void drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail,
+                                  uint64_t cause_id = 0u) noexcept;
     void on_deadline_timer(OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail,
+                           uint64_t close_cause_id = 0u) noexcept;
 
     void on_op_retired() noexcept {
         pending_ops_.fetch_sub(1, std::memory_order_acq_rel);
@@ -138,7 +142,8 @@ private:
         bool     is_slow = false;
     };
 
-    ByteGateCore(EngineCore* engine, const slc_gate_options_t& opts, uint32_t salt) noexcept;
+    ByteGateCore(EngineCore* engine, uint32_t obj_id,
+                 const slc_gate_options_t& opts, uint32_t salt) noexcept;
     ~ByteGateCore() noexcept;
 
     slc_err_t acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
@@ -156,17 +161,24 @@ private:
     bool can_grant_fast_during_slow_bypass_locked(int64_t eff_bytes) const noexcept;
     bool can_grant_slow_locked(int64_t eff_bytes) const noexcept;
     bool is_slow_head_blocked_by_slow_locked(int64_t slow_head_bytes) const noexcept;
-    void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void grant_queued_op_locked(OpState* op, OpState*& batch_head, OpState*& batch_tail,
+                                uint8_t wake_reason, uint64_t wake_cause_id = 0u) noexcept;
     void drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
-                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u) noexcept;
+                           bool has_now_snapshot = false, uint64_t now_snapshot_ms = 0u,
+                           uint8_t wake_reason = SLC_WAKE_REASON_GATE_RELEASE,
+                           uint64_t wake_cause_id = 0u) noexcept;
     void drain_fifo_with_gen_locked(uint64_t drain_gen,
                                     OpState*& batch_head, OpState*& batch_tail,
                                     bool has_now_snapshot = false,
-                                    uint64_t now_snapshot_ms = 0u) noexcept;
+                                    uint64_t now_snapshot_ms = 0u,
+                                    uint8_t wake_reason = SLC_WAKE_REASON_GATE_RELEASE,
+                                    uint64_t wake_cause_id = 0u) noexcept;
     void cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                  OpState*& batch_head, OpState*& batch_tail,
                                  bool is_deadline_expire = false,
-                                 bool count_cancellation = true) noexcept;
+                                 bool count_cancellation = true,
+                                 uint64_t cause_id = 0u,
+                                 uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
 
     static constexpr uint32_t kMaxFastSkips = 4u;
     static constexpr uint32_t kMaxSlowSkips = 4u;
@@ -179,6 +191,7 @@ private:
     /* Zone 0: Read-only / rare-write (set_budget) configuration line */
     EngineCore* const     engine_;
     std::atomic<int64_t>  stat_total_bytes_{0}; /* Standalone acquire mirror for admission early-reject */
+    const uint32_t        obj_id_;
     const uint32_t        gate_tag_;
     const uint32_t        gate_salt_;
     const bool            clamp_oversized_;

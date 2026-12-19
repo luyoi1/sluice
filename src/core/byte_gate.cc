@@ -58,8 +58,79 @@ constexpr size_t kGateOpAttrsBoundaries[] = {
     offsetof(slc_op_attrs_t, priority_key) + sizeof(uint64_t),
     offsetof(slc_op_attrs_t, queue_deadline_ms) + sizeof(uint64_t),
     offsetof(slc_op_attrs_t, cq_or_null) + sizeof(slc_cq_t),
+    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t),
     sizeof(slc_op_attrs_t),
 };
+
+inline void emit_gate_trace(EngineCore* engine,
+                            uint32_t mask_bit,
+                            uint8_t kind,
+                            uint32_t gate_obj_id,
+                            uint32_t grp_obj_id,
+                            uint32_t ordinal,
+                            uint64_t ticket_id,
+                            uint64_t cause_id,
+                            uint64_t trace_id,
+                            slc_err_t status_code,
+                            uint8_t wait_reason,
+                            uint8_t wake_reason,
+                            uint8_t cancel_src,
+                            uint8_t lane_cls,
+                            uint8_t flags,
+                            uint8_t primitive = SLC_TRACE_PRIM_GATE) noexcept {
+    if (!engine->trace_enabled(mask_bit)) {
+        return;
+    }
+    slc_trace_event_t ev{};
+    ev.ts_ns = monotonic_now_ns();
+    ev.ticket_id = ticket_id;
+    ev.cause_id = cause_id;
+    ev.trace_id = trace_id;
+    ev.obj_id = gate_obj_id;
+    ev.group_id = grp_obj_id;
+    ev.ordinal = ordinal;
+    ev.status_code = status_code;
+    ev.kind = kind;
+    ev.primitive = primitive;
+    ev.wait_reason = wait_reason;
+    ev.wake_reason = wake_reason;
+    ev.cancel_source = cancel_src;
+    ev.lane_cls = lane_cls;
+    ev.prio = 0xFFu;
+    ev.flags = flags;
+    engine->trace_emit(ev);
+}
+
+inline uint64_t emit_gate_cancel_trigger(EngineCore* engine,
+                                         uint8_t primitive,
+                                         uint32_t gate_obj_id,
+                                         uint32_t grp_obj_id,
+                                         uint32_t ordinal,
+                                         uint64_t ticket_id,
+                                         uint64_t trace_id,
+                                         slc_err_t status_code,
+                                         uint8_t cancel_src) noexcept {
+    if (!engine->trace_enabled(SLC_TRACE_MASK_CANCEL)) {
+        return 0u;
+    }
+    const uint64_t cause_id = engine->trace_next_cause_id();
+    slc_trace_event_t ev{};
+    ev.ts_ns = monotonic_now_ns();
+    ev.ticket_id = ticket_id;
+    ev.cause_id = cause_id;
+    ev.trace_id = trace_id;
+    ev.obj_id = gate_obj_id;
+    ev.group_id = grp_obj_id;
+    ev.ordinal = ordinal;
+    ev.status_code = status_code;
+    ev.kind = SLC_TRACE_EV_CANCEL_TRIGGER;
+    ev.primitive = primitive;
+    ev.cancel_source = cancel_src;
+    ev.lane_cls = 0xFFu;
+    ev.prio = 0xFFu;
+    engine->trace_emit(ev);
+    return cause_id;
+}
 
 inline uint64_t saturating_add_ms(uint64_t now_ms, uint64_t delta_ms) noexcept {
     return (delta_ms > UINT64_MAX - now_ms) ? UINT64_MAX : (now_ms + delta_ms);
@@ -105,8 +176,10 @@ void sync_gate_complete_cb(void* ctx, slc_err_t ec, slc_lease_token_t lease) noe
 
 } // namespace
 
-ByteGateCore::ByteGateCore(EngineCore* engine, const slc_gate_options_t& opts, uint32_t salt) noexcept
+ByteGateCore::ByteGateCore(EngineCore* engine, uint32_t obj_id,
+                           const slc_gate_options_t& opts, uint32_t salt) noexcept
     : engine_(engine),
+      obj_id_(obj_id),
       gate_tag_(compute_gate_tag(salt)),
       gate_salt_(salt == 0u ? 1u : salt),
       clamp_oversized_(opts.clamp_oversized != 0u),
@@ -215,7 +288,7 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
     }
 
     const uint32_t salt = engine->next_gate_salt();
-    auto* gate = new (std::nothrow) ByteGateCore(engine, local_opts, salt);
+    auto* gate = new (std::nothrow) ByteGateCore(engine, engine->alloc_obj_id(), local_opts, salt);
     if (gate == nullptr) {
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();
@@ -353,7 +426,9 @@ bool ByteGateCore::can_grant_fast_during_slow_bypass_locked(int64_t eff_bytes) c
 
 void ByteGateCore::grant_queued_op_locked(OpState* op,
                                           OpState*& batch_head,
-                                          OpState*& batch_tail) noexcept {
+                                          OpState*& batch_tail,
+                                          uint8_t wake_reason,
+                                          uint64_t wake_cause_id) noexcept {
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     --queued_ops_;
     queued_bytes_.sub(static_cast<uint64_t>(op->payload.gate.eff_bytes));
@@ -373,6 +448,16 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
     op->payload.gate.lease_token = alloc_lease_locked(op->payload.gate.eff_bytes, op->lane_cls);
     inc_stat_locked(stat_total_grants_);
     op->result_code = SLC_OK;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_GATE)) {
+        const uint8_t flags = ((op->op_flags & OpState::kFlagSyncWaiter) != 0u)
+            ? SLC_TRACE_FLAG_SYNC_WAITER
+            : 0u;
+        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WOKEN,
+                        obj_id_, (op->group != nullptr) ? op->group->obj_id() : 0u,
+                        op->ordinal, op->trace_ticket_id, wake_cause_id, op->trace_id,
+                        SLC_OK, SLC_WAIT_REASON_NONE, wake_reason,
+                        SLC_CANCEL_SRC_NONE, op->lane_cls, flags);
+    }
     append_batch_node(batch_head, batch_tail, op);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_drain_op_granted); fn != nullptr) {
@@ -382,24 +467,31 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
 }
 
 void ByteGateCore::drain_fifo_locked(OpState*& batch_head, OpState*& batch_tail,
-                                     bool has_now_snapshot, uint64_t now_snapshot_ms) noexcept {
+                                     bool has_now_snapshot, uint64_t now_snapshot_ms,
+                                     uint8_t wake_reason, uint64_t wake_cause_id) noexcept {
     if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
     drain_fifo_with_gen_locked(snap_scope.gen, batch_head, batch_tail,
-                               has_now_snapshot, now_snapshot_ms);
+                               has_now_snapshot, now_snapshot_ms,
+                               wake_reason, wake_cause_id);
 }
 
 void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                                               OpState*& batch_head, OpState*& batch_tail,
                                               bool has_now_snapshot,
-                                              uint64_t now_snapshot_ms) noexcept {
+                                              uint64_t now_snapshot_ms,
+                                              uint8_t wake_reason,
+                                              uint64_t wake_cause_id) noexcept {
     if (queued_ops_ == 0u || closing_ || engine_->is_closing()) {
         return;
     }
     bool has_now = has_now_snapshot;
     uint64_t now_ms = now_snapshot_ms;
+    uint8_t cur_wake_reason = wake_reason;
+    uint64_t cur_wake_cause_id = wake_cause_id;
+    uint64_t lazy_dl_cause_id = 0u;
     auto get_now_ms = [&]() noexcept -> uint64_t {
         if (!has_now) {
             now_ms = monotonic_now_ms();
@@ -418,14 +510,33 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, fast_q_.head, &cancel_reason,
                                                      OverflowSlotKind::Gate)) {
-                cancel_queued_op_locked(fast_q_.head, cancel_reason, batch_head, batch_tail, false);
+                uint64_t gc = 0u;
+                uint8_t gs = SLC_CANCEL_SRC_NONE;
+                if (fast_q_.head->group != nullptr) {
+                    fast_q_.head->group->load_cancel_diag_meta(gc, gs);
+                }
+                cancel_queued_op_locked(fast_q_.head, cancel_reason, batch_head, batch_tail,
+                                        false, true, gc, gs);
+                cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
+                cur_wake_cause_id = gc;
                 continue;
             }
             if (active_deadline_ops_ > 0u &&
                 (fast_q_.head->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= fast_q_.head->deadline_abs_ms) {
+                if (lazy_dl_cause_id == 0u) {
+                    lazy_dl_cause_id = emit_gate_cancel_trigger(
+                        engine_, SLC_TRACE_PRIM_GATE, obj_id_,
+                        (fast_q_.head->group != nullptr) ? fast_q_.head->group->obj_id() : 0u,
+                        fast_q_.head->ordinal, fast_q_.head->trace_ticket_id,
+                        fast_q_.head->trace_id, SLC_ERR_DEADLINE_EXCEEDED,
+                        SLC_CANCEL_SRC_OP_DEADLINE_LAZY);
+                }
                 cancel_queued_op_locked(fast_q_.head, SLC_ERR_DEADLINE_EXCEEDED,
-                                        batch_head, batch_tail, true);
+                                        batch_head, batch_tail, true, true,
+                                        lazy_dl_cause_id, SLC_CANCEL_SRC_OP_DEADLINE_LAZY);
+                cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
+                cur_wake_cause_id = lazy_dl_cause_id;
                 continue;
             }
         }
@@ -437,14 +548,33 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
 #endif
             if (cancel_table_.is_op_cancelled_locked(drain_gen, slow_q_.head, &cancel_reason,
                                                      OverflowSlotKind::Gate)) {
-                cancel_queued_op_locked(slow_q_.head, cancel_reason, batch_head, batch_tail, false);
+                uint64_t gc = 0u;
+                uint8_t gs = SLC_CANCEL_SRC_NONE;
+                if (slow_q_.head->group != nullptr) {
+                    slow_q_.head->group->load_cancel_diag_meta(gc, gs);
+                }
+                cancel_queued_op_locked(slow_q_.head, cancel_reason, batch_head, batch_tail,
+                                        false, true, gc, gs);
+                cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
+                cur_wake_cause_id = gc;
                 continue;
             }
             if (active_deadline_ops_ > 0u &&
                 (slow_q_.head->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= slow_q_.head->deadline_abs_ms) {
+                if (lazy_dl_cause_id == 0u) {
+                    lazy_dl_cause_id = emit_gate_cancel_trigger(
+                        engine_, SLC_TRACE_PRIM_GATE, obj_id_,
+                        (slow_q_.head->group != nullptr) ? slow_q_.head->group->obj_id() : 0u,
+                        slow_q_.head->ordinal, slow_q_.head->trace_ticket_id,
+                        slow_q_.head->trace_id, SLC_ERR_DEADLINE_EXCEEDED,
+                        SLC_CANCEL_SRC_OP_DEADLINE_LAZY);
+                }
                 cancel_queued_op_locked(slow_q_.head, SLC_ERR_DEADLINE_EXCEEDED,
-                                        batch_head, batch_tail, true);
+                                        batch_head, batch_tail, true, true,
+                                        lazy_dl_cause_id, SLC_CANCEL_SRC_OP_DEADLINE_LAZY);
+                cur_wake_reason = SLC_WAKE_REASON_OP_CANCEL_UNBLOCK;
+                cur_wake_cause_id = lazy_dl_cause_id;
                 continue;
             }
         }
@@ -459,7 +589,8 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
             if (!slow_throttled && can_grant_slow_locked(slow_q_.head->payload.gate.eff_bytes)) {
                 OpState* op = slow_q_.pop_front();
                 stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
-                grant_queued_op_locked(op, batch_head, batch_tail);
+                grant_queued_op_locked(op, batch_head, batch_tail,
+                                       cur_wake_reason, cur_wake_cause_id);
                 fast_skip_count_ = 0;
                 if (!fast_q_.empty()) {
                     ++slow_skip_count_;
@@ -480,7 +611,8 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
         if (can_grant_fast) {
             OpState* op = fast_q_.pop_front();
             stat_queued_fast_.store(fast_q_.count, std::memory_order_relaxed);
-            grant_queued_op_locked(op, batch_head, batch_tail);
+            grant_queued_op_locked(op, batch_head, batch_tail,
+                                   cur_wake_reason, cur_wake_cause_id);
             slow_skip_count_ = 0;
             if (!slow_q_.empty()) {
                 if (fast_skip_count_ < UINT32_MAX) {
@@ -497,7 +629,8 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
             can_grant_slow_locked(slow_q_.head->payload.gate.eff_bytes)) {
             OpState* op = slow_q_.pop_front();
             stat_queued_slow_.store(slow_q_.count, std::memory_order_relaxed);
-            grant_queued_op_locked(op, batch_head, batch_tail);
+            grant_queued_op_locked(op, batch_head, batch_tail,
+                                   cur_wake_reason, cur_wake_cause_id);
             fast_skip_count_ = 0;
             if (!fast_q_.empty()) {
                 ++slow_skip_count_;
@@ -515,7 +648,9 @@ void ByteGateCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
                                            OpState*& batch_head,
                                            OpState*& batch_tail,
                                            bool is_deadline_expire,
-                                           bool count_cancellation) noexcept {
+                                           bool count_cancellation,
+                                           uint64_t cause_id,
+                                           uint8_t cancel_src) noexcept {
     if (op->lane_cls == SLC_LANE_FAST) {
         fast_q_.remove(op);
         stat_queued_fast_.store(fast_q_.count, std::memory_order_relaxed);
@@ -547,6 +682,17 @@ void ByteGateCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
     op->payload.gate.lease_token = 0;
     op->result_code = reason;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_GATE | SLC_TRACE_MASK_CANCEL)) {
+        const uint8_t flags = ((op->op_flags & OpState::kFlagSyncWaiter) != 0u)
+            ? SLC_TRACE_FLAG_SYNC_WAITER
+            : 0u;
+        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE | SLC_TRACE_MASK_CANCEL,
+                        SLC_TRACE_EV_CANCELLED, obj_id_,
+                        (op->group != nullptr) ? op->group->obj_id() : 0u,
+                        op->ordinal, op->trace_ticket_id, cause_id, op->trace_id,
+                        reason, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                        cancel_src, op->lane_cls, flags);
+    }
     append_batch_node(batch_head, batch_tail, op);
 }
 
@@ -692,6 +838,13 @@ slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_c
     if (track_latency_) {
         wait_hist_.record_zero_locked();
     }
+    if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
+        emit_gate_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
+                        ordinal, engine_->trace_next_ticket_id(), 0u, 0u,
+                        SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                        SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_FAST_PATH);
+    }
     mu_.unlock();
     if (grp != nullptr) {
         grp->unlock_mutex();
@@ -723,6 +876,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
     local_attrs.struct_size = static_cast<uint32_t>(sizeof(local_attrs));
     local_attrs.abi_version = SLC_ABI_VERSION_1_3;
     local_attrs.priority_key = SLC_LANE_PRIO_DEFAULT;
+    local_attrs.trace_id = 0u;
     if (attrs_or_null != nullptr) {
         if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kGateOpAttrsBoundaries)) {
             return SLC_ERR_ABI_MISMATCH;
@@ -836,6 +990,15 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
         if (track_latency_) {
             wait_hist_.record_zero_locked();
         }
+        if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
+            const uint8_t flags = static_cast<uint8_t>(
+                SLC_TRACE_FLAG_FAST_PATH | (is_sync_waiter ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
+            emit_gate_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                            obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
+                            ordinal, engine_->trace_next_ticket_id(), 0u, local_attrs.trace_id,
+                            SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                            SLC_CANCEL_SRC_NONE, cls, flags);
+        }
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -920,6 +1083,34 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
         : 0u;
     op->cq = cq;
     op->cq_user_tag = (cq != nullptr) ? local_attrs.user_tag : 0u;
+    op->trace_id = local_attrs.trace_id;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_GATE)) {
+        const uint64_t tid = engine_->trace_next_ticket_id();
+        op->trace_ticket_id = tid;
+        bool fifo_or_throttle = false;
+        if (cls == SLC_LANE_FAST) {
+            const bool bypass =
+                !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips &&
+                is_slow_head_blocked_by_slow_locked(slow_q_.head->payload.gate.eff_bytes);
+            const bool throttled = !slow_q_.empty() && fast_skip_count_ >= kMaxFastSkips && !bypass;
+            fifo_or_throttle = !fast_q_.empty() || throttled;
+        } else {
+            const bool slow_throttled =
+                !fast_q_.empty() && used_bytes_ > 0 && slow_skip_count_ >= kMaxSlowSkips;
+            fifo_or_throttle = !slow_q_.empty() || slow_throttled;
+        }
+        const uint8_t wait_reason = fifo_or_throttle
+            ? SLC_WAIT_REASON_GATE_FIFO_OR_THROTTLE
+            : SLC_WAIT_REASON_GATE_BUDGET;
+        const uint8_t ev_flags = is_sync_waiter ? SLC_TRACE_FLAG_SYNC_WAITER : 0u;
+        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WAITING,
+                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
+                        ordinal, tid, 0u, local_attrs.trace_id,
+                        SLC_PENDING, wait_reason, SLC_WAKE_REASON_NONE,
+                        SLC_CANCEL_SRC_NONE, cls, ev_flags);
+    } else {
+        op->trace_ticket_id = 0u;
+    }
     op->sync_word.store(OpState::kPhaseQueued, std::memory_order_release);
 
     /* Publish out-params BEFORE linking/enqueueing op and unlocking mu_ */
@@ -1104,7 +1295,8 @@ slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes)
             return SLC_OK;
         }
         debit_lease_bytes_locked(slot, slot.bytes - new_bytes);
-        drain_fifo_locked(batch_head, batch_tail);
+        drain_fifo_locked(batch_head, batch_tail, false, 0u,
+                          SLC_WAKE_REASON_GATE_SHRINK_OR_RESIZE, 0u);
     }
 
     if (batch_head != nullptr) {
@@ -1129,8 +1321,15 @@ bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
         LockGuard lk(mu_);
         if ((op->sync_word.load(std::memory_order_acquire) & OpState::kPhaseMask) ==
             OpState::kPhaseQueued) {
-            cancel_queued_op_locked(op, SLC_ERR_CANCELLED, batch_head, batch_tail, false);
-            drain_fifo_locked(batch_head, batch_tail);
+            const uint64_t cause_id = emit_gate_cancel_trigger(
+                engine_, SLC_TRACE_PRIM_GATE, obj_id_,
+                (op->group != nullptr) ? op->group->obj_id() : 0u,
+                op->ordinal, op->trace_ticket_id, op->trace_id,
+                SLC_ERR_CANCELLED, SLC_CANCEL_SRC_OP_CANCEL_API);
+            cancel_queued_op_locked(op, SLC_ERR_CANCELLED, batch_head, batch_tail,
+                                    false, true, cause_id, SLC_CANCEL_SRC_OP_CANCEL_API);
+            drain_fifo_locked(batch_head, batch_tail, false, 0u,
+                              SLC_WAKE_REASON_OP_CANCEL_UNBLOCK, cause_id);
             cancelled = true;
         }
     }
@@ -1146,22 +1345,26 @@ bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
 }
 
 bool ByteGateCore::cancel_op_from_group(OpState* op, slc_err_t reason,
-                                        OpState*& batch_head, OpState*& batch_tail) noexcept {
+                                        OpState*& batch_head, OpState*& batch_tail,
+                                        uint64_t cause_id, uint8_t cancel_src) noexcept {
     LockGuard lk(mu_);
     if ((op->sync_word.load(std::memory_order_acquire) & OpState::kPhaseMask) ==
         OpState::kPhaseQueued) {
-        cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
+        cancel_queued_op_locked(op, reason, batch_head, batch_tail,
+                                false, true, cause_id, cancel_src);
         group_drain_pending_ = true;
         return true;
     }
     return false;
 }
 
-void ByteGateCore::drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail) noexcept {
+void ByteGateCore::drain_after_group_cancel(OpState*& batch_head, OpState*& batch_tail,
+                                            uint64_t cause_id) noexcept {
     LockGuard lk(mu_);
     if (group_drain_pending_) {
         group_drain_pending_ = false;
-        drain_fifo_locked(batch_head, batch_tail);
+        drain_fifo_locked(batch_head, batch_tail, false, 0u,
+                          SLC_WAKE_REASON_OP_CANCEL_UNBLOCK, cause_id);
     }
 }
 
@@ -1189,6 +1392,8 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
     {
         GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
         const uint64_t drain_gen = snap_scope.gen;
+        uint64_t active_dl_cause_id = 0u;
+        uint64_t last_grp_cause_id = 0u;
 
         /* O(k log Q) expiry pop via DeadlineRbTree min() instead of O(Q) full queue scan */
         while (OpState* op = dl_tree_.min()) {
@@ -1198,16 +1403,35 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
             slc_err_t reason = SLC_OK;
             if (cancel_table_.is_op_cancelled_locked(drain_gen, op, &reason,
                                                      OverflowSlotKind::Gate)) {
-                cancel_queued_op_locked(op, reason, batch_head, batch_tail, false);
+                uint64_t gc = 0u;
+                uint8_t gs = SLC_CANCEL_SRC_NONE;
+                if (op->group != nullptr) {
+                    op->group->load_cancel_diag_meta(gc, gs);
+                }
+                last_grp_cause_id = gc;
+                cancel_queued_op_locked(op, reason, batch_head, batch_tail,
+                                        false, true, gc, gs);
             } else {
+                if (active_dl_cause_id == 0u) {
+                    active_dl_cause_id = emit_gate_cancel_trigger(
+                        engine_, SLC_TRACE_PRIM_TIMER, obj_id_,
+                        (op->group != nullptr) ? op->group->obj_id() : 0u,
+                        op->ordinal, op->trace_ticket_id, op->trace_id,
+                        SLC_ERR_DEADLINE_EXCEEDED, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
+                }
                 cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
-                                        batch_head, batch_tail, true);
+                                        batch_head, batch_tail, true, true,
+                                        active_dl_cause_id, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
             }
             removed_any = true;
         }
 
         if (removed_any) {
-            drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail, true, now_ms);
+            const uint64_t wake_cid = (active_dl_cause_id != 0u)
+                ? active_dl_cause_id
+                : last_grp_cause_id;
+            drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail, true, now_ms,
+                                       SLC_WAKE_REASON_OP_CANCEL_UNBLOCK, wake_cid);
         }
     }
 
@@ -1223,7 +1447,8 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
     }
 }
 
-void ByteGateCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept {
+void ByteGateCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail,
+                                     uint64_t close_cause_id) noexcept {
     LockGuard lk(mu_);
     closing_ = true;
     armed_timer_deadline_ms_ = 0u;
@@ -1231,10 +1456,12 @@ void ByteGateCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail)
         engine_->timer_heap().disarm_target(this, TimerTargetKind::Gate, &timer_heap_idx_);
     }
     while (!fast_q_.empty()) {
-        cancel_queued_op_locked(fast_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail, false);
+        cancel_queued_op_locked(fast_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail,
+                                false, true, close_cause_id, SLC_CANCEL_SRC_ENGINE_CLOSING);
     }
     while (!slow_q_.empty()) {
-        cancel_queued_op_locked(slow_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail, false);
+        cancel_queued_op_locked(slow_q_.head, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail,
+                                false, true, close_cause_id, SLC_CANCEL_SRC_ENGINE_CLOSING);
     }
     assert(dl_tree_.empty());
 }
@@ -1407,7 +1634,8 @@ slc_err_t ByteGateCore::try_resize_lease(slc_lease_token_t lease,
 
         if (used_bytes_ < prev_used || used_slow_bytes_ < prev_slow ||
             (dst_is_slow != old_is_slow && queued_ops_ > 0u)) {
-            drain_fifo_locked(batch_head, batch_tail);
+            drain_fifo_locked(batch_head, batch_tail, false, 0u,
+                              SLC_WAKE_REASON_GATE_SHRINK_OR_RESIZE, 0u);
         }
     }
 
@@ -1466,6 +1694,7 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
         GroupCancelSnapshotTable::DrainScope snap_scope(cancel_table_, OverflowSlotKind::Gate);
         const uint64_t drain_gen = snap_scope.gen;
 
+        uint64_t evict_cause_id = 0u;
         if (new_total_bytes < old_total && queued_ops_ > 0u) {
             if (!clamp_oversized_) {
                 auto evict_queue = [&](IntrusiveOpQueue& q) noexcept {
@@ -1478,15 +1707,31 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
                             const bool grp_cancelled =
                                 cancel_table_.is_op_cancelled_locked(drain_gen, cur, &grp_reason,
                                                                      OverflowSlotKind::Gate);
+                            uint64_t cid = 0u;
+                            uint8_t csrc = SLC_CANCEL_SRC_NONE;
                             if (grp_cancelled) {
                                 reason = grp_reason;
+                                if (cur->group != nullptr) {
+                                    cur->group->load_cancel_diag_meta(cid, csrc);
+                                }
+                            } else {
+                                if (evict_cause_id == 0u) {
+                                    evict_cause_id = emit_gate_cancel_trigger(
+                                        eng, SLC_TRACE_PRIM_GATE, obj_id_,
+                                        (cur->group != nullptr) ? cur->group->obj_id() : 0u,
+                                        cur->ordinal, cur->trace_ticket_id, cur->trace_id,
+                                        SLC_ERR_OVER_BUDGET, SLC_CANCEL_SRC_GATE_BUDGET_SHRINK);
+                                }
+                                cid = evict_cause_id;
+                                csrc = SLC_CANCEL_SRC_GATE_BUDGET_SHRINK;
                             }
                             /* D-B3: cancel_queued_op_locked unlinks cur from fast_q_/slow_q_,
                              * decrements queued_ops_ & queued_bytes_, erases dl_tree_, and
                              * increments total_cancellations ONLY when grp_cancelled == true. */
                             cancel_queued_op_locked(cur, reason, batch_head, batch_tail,
                                                     /*is_deadline_expire=*/false,
-                                                    /*count_cancellation=*/grp_cancelled);
+                                                    /*count_cancellation=*/grp_cancelled,
+                                                    cid, csrc);
                         }
                         cur = next;
                     }
@@ -1509,7 +1754,8 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
             }
         }
 
-        drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail);
+        drain_fifo_with_gen_locked(drain_gen, batch_head, batch_tail, false, 0u,
+                                   SLC_WAKE_REASON_GATE_SET_BUDGET, evict_cause_id);
     }
 
     /* WC-MC1 / MC-D5: NEVER dereference `this` or `eng` after unlocking mu_ / dispatching callbacks. */

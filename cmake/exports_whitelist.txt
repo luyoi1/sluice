@@ -19,12 +19,15 @@ slc_cq_options_init @@SLUICE_1.3
 slc_cq_post @@SLUICE_1.3
 slc_engine_create @@SLUICE_1.0
 slc_engine_destroy @@SLUICE_1.0
+slc_engine_drain_trace @@SLUICE_1.6
 slc_engine_get_stats @@SLUICE_1.1
+slc_engine_get_trace_mask @@SLUICE_1.6
 slc_engine_in_worker_thread @@SLUICE_1.0
 slc_engine_options_init @@SLUICE_1.0
 slc_engine_post @@SLUICE_1.0
 slc_engine_post_node @@SLUICE_1.4
 slc_engine_request_close @@SLUICE_1.0
+slc_engine_set_trace_mask @@SLUICE_1.6
 slc_engine_track_op_begin @@SLUICE_1.0
 slc_engine_track_op_clone @@SLUICE_1.0
 slc_engine_track_op_end @@SLUICE_1.0

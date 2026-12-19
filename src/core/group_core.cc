@@ -43,10 +43,38 @@ inline void unpack_err_ord(uint64_t packed, slc_err_t& out_err, uint32_t& out_or
     out_ord = static_cast<uint32_t>(packed >> 32);
 }
 
+inline uint64_t emit_group_cancel_trigger(EngineCore* engine,
+                                          uint8_t primitive,
+                                          uint32_t emitter_obj_id,
+                                          uint32_t grp_obj_id,
+                                          uint32_t from_ordinal,
+                                          slc_err_t reason,
+                                          uint8_t cancel_src) noexcept {
+    if (!engine->trace_enabled(SLC_TRACE_MASK_CANCEL)) {
+        return 0u;
+    }
+    const uint64_t cause_id = engine->trace_next_cause_id();
+    slc_trace_event_t ev{};
+    ev.ts_ns = monotonic_now_ns();
+    ev.cause_id = cause_id;
+    ev.obj_id = emitter_obj_id;
+    ev.group_id = grp_obj_id;
+    ev.ordinal = from_ordinal;
+    ev.status_code = reason;
+    ev.kind = SLC_TRACE_EV_CANCEL_TRIGGER;
+    ev.primitive = primitive;
+    ev.cancel_source = cancel_src;
+    ev.lane_cls = 0xFFu;
+    ev.prio = 0xFFu;
+    engine->trace_emit(ev);
+    return cause_id;
+}
+
 } // namespace
 
-GroupCore::GroupCore(EngineCore* engine, slc_lane_class_t cls, uint64_t soft_deadline_ms) noexcept
+GroupCore::GroupCore(EngineCore* engine, uint32_t obj_id, slc_lane_class_t cls, uint64_t soft_deadline_ms) noexcept
     : engine_(engine),
+      obj_id_(obj_id),
       lane_cls_(cls),
       soft_deadline_ms_(soft_deadline_ms),
       deadline_abs_ms_(soft_deadline_ms > 0 ? saturating_add_ms(monotonic_now_ms(), soft_deadline_ms) : 0) {
@@ -54,8 +82,9 @@ GroupCore::GroupCore(EngineCore* engine, slc_lane_class_t cls, uint64_t soft_dea
                   "GroupCore must remain standard-layout for offsetof layout verification");
     static_assert(alignof(GroupCore) >= kCacheLineBytes,
                   "GroupCore must be aligned to kCacheLineBytes");
-    static_assert(offsetof(GroupCore, cancel_snapshot_) < offsetof(GroupCore, mu_),
-                  "GroupCore cancel_snapshot_ must reside in Zone 0 before mu_");
+    static_assert(offsetof(GroupCore, cancel_snapshot_) < offsetof(GroupCore, mu_) &&
+                  offsetof(GroupCore, cancel_diag_meta_) < offsetof(GroupCore, mu_),
+                  "GroupCore cancel_snapshot_ and cancel_diag_meta_ must reside in Zone 0 before mu_");
     static_assert(offsetof(GroupCore, mu_) >= kCacheLineBytes &&
                   (offsetof(GroupCore, mu_) % kCacheLineBytes) == 0u,
                   "GroupCore Zone 1 (mu_) must be isolated from Zone 0 (cancel_snapshot_)");
@@ -82,7 +111,7 @@ slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
         return SLC_ERR_ENGINE_CLOSING;
     }
 
-    auto* grp = new (std::nothrow) GroupCore(engine, cls, soft_deadline_ms);
+    auto* grp = new (std::nothrow) GroupCore(engine, engine->alloc_obj_id(), cls, soft_deadline_ms);
     if (grp == nullptr) {
         return SLC_ERR_NO_MEM;
     }
@@ -116,7 +145,9 @@ slc_err_t GroupCore::create(EngineCore* engine, slc_lane_class_t cls,
     return SLC_OK;
 }
 
-void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t reason) noexcept {
+void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t reason,
+                                                uint64_t cause_id,
+                                                uint8_t cancel_src) noexcept {
     if (reason >= 0) {
         reason = SLC_ERR_CANCELLED;
     }
@@ -139,6 +170,13 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
         }
     }
     const uint64_t next_packed = pack_err_ord(effective_reason, next_ord);
+    if (cause_id != 0u && cancel_src != SLC_CANCEL_SRC_NONE &&
+        (next_packed != cur || wm_tightened || cancel_diag_meta_.load(std::memory_order_relaxed) == 0u)) {
+        /* Write cancel_diag_meta_ strictly BEFORE cancel_snapshot_ release-store so lazy
+         * ByteGate/ResourceLane drainers acquire-loading cancel_snapshot_ see matching metadata. */
+        cancel_diag_meta_.store(pack_cancel_diag_meta(cause_id, cancel_src),
+                                std::memory_order_relaxed);
+    }
     if (next_packed != cur) {
         cancel_snapshot_.store(next_packed, std::memory_order_release);
     }
@@ -154,7 +192,8 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
 #endif
 }
 
-void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) noexcept {
+void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason,
+                                     uint64_t cause_id, uint8_t cancel_src) noexcept {
     cancel_active_ = true;
     cancel_from_ordinal_ = std::min(cancel_from_ordinal_, from_ordinal);
     stat_cancel_active_.store(1u, std::memory_order_relaxed);
@@ -194,13 +233,19 @@ void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) no
     if (stat_term_updated) {
         stat_term_pair_.store(pack_err_ord(term_reason_, stat_term_ord_), std::memory_order_release);
     }
-    publish_cancel_watermark_locked(from_ordinal, reason);
+    publish_cancel_watermark_locked(from_ordinal, reason, cause_id, cancel_src);
 }
 
 void GroupCore::check_deadline_at_locked(uint64_t now_ms) noexcept {
     if (soft_deadline_ms_ > 0 && (state_ != State::Drained || pending_list_ops_ > 0u)) {
         if (now_ms >= deadline_abs_ms_) {
-            record_cancel_locked(0u, SLC_ERR_TIMEOUT);
+            uint64_t cause_id = 0u;
+            if (!has_term_reason_ || term_reason_ != SLC_ERR_TIMEOUT) {
+                cause_id = emit_group_cancel_trigger(
+                    engine_, SLC_TRACE_PRIM_TIMER, obj_id_, obj_id_, 0u,
+                    SLC_ERR_TIMEOUT, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
+            }
+            record_cancel_locked(0u, SLC_ERR_TIMEOUT, cause_id, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
         }
     }
 }
@@ -325,8 +370,9 @@ void GroupCore::on_op_delivered(CqNode*& pbn_head, CqNode*& pbn_tail) noexcept {
 }
 
 void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
-                                           OpState*& batch_head, OpState*& batch_tail) noexcept {
-    publish_cancel_watermark_locked(from_ordinal, reason);
+                                           OpState*& batch_head, OpState*& batch_tail,
+                                           uint64_t cause_id, uint8_t cancel_src) noexcept {
+    publish_cancel_watermark_locked(from_ordinal, reason, cause_id, cancel_src);
 
     OpState* cur = pending_ops_head_;
     while (cur != nullptr) {
@@ -335,11 +381,11 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
             cur->grp_cancel_sent = true;
             if (cur->owner_kind == OpOwnerKind::ByteGate && cur->owner != nullptr) {
                 cur->grp_drain_check = static_cast<ByteGateCore*>(cur->owner)->cancel_op_from_group(
-                    cur, reason, batch_head, batch_tail);
+                    cur, reason, batch_head, batch_tail, cause_id, cancel_src);
             } else if (cur->owner_kind == OpOwnerKind::ResourceLane && cur->owner != nullptr) {
                 cur->grp_drain_check =
                     static_cast<ResourceLaneCore*>(cur->owner)->cancel_op_from_group(
-                        cur, reason, batch_head, batch_tail);
+                        cur, reason, batch_head, batch_tail, cause_id, cancel_src);
             }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
             if (cur->grp_drain_check) {
@@ -360,10 +406,10 @@ void GroupCore::cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reas
             cur->grp_drain_check = false;
             if (cur->owner_kind == OpOwnerKind::ByteGate && cur->owner != nullptr) {
                 static_cast<ByteGateCore*>(cur->owner)->drain_after_group_cancel(
-                    batch_head, batch_tail);
+                    batch_head, batch_tail, cause_id);
             } else if (cur->owner_kind == OpOwnerKind::ResourceLane && cur->owner != nullptr) {
                 static_cast<ResourceLaneCore*>(cur->owner)->drain_after_group_cancel(
-                    batch_head, batch_tail);
+                    batch_head, batch_tail, cause_id);
             }
         }
         cur = next;
@@ -375,16 +421,23 @@ void GroupCore::on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noex
     if (state_ == State::Drained && pending_list_ops_ == 0u) {
         return;
     }
-    record_cancel_locked(0u, SLC_ERR_TIMEOUT);
-    cancel_matching_ops_locked(0u, SLC_ERR_TIMEOUT, batch_head, batch_tail);
+    const uint64_t cause_id = emit_group_cancel_trigger(
+        engine_, SLC_TRACE_PRIM_TIMER, obj_id_, obj_id_, 0u,
+        SLC_ERR_TIMEOUT, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
+    record_cancel_locked(0u, SLC_ERR_TIMEOUT, cause_id, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
+    cancel_matching_ops_locked(0u, SLC_ERR_TIMEOUT, batch_head, batch_tail,
+                               cause_id, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
     drained_cv_.notify_all();
 }
 
-void GroupCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept {
+void GroupCore::on_engine_closing(OpState*& batch_head, OpState*& batch_tail,
+                                  uint64_t close_cause_id) noexcept {
     LockGuard lk(mu_);
     if (state_ != State::Drained || pending_list_ops_ > 0u) {
-        record_cancel_locked(0u, SLC_ERR_ENGINE_CLOSING);
-        cancel_matching_ops_locked(0u, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail);
+        record_cancel_locked(0u, SLC_ERR_ENGINE_CLOSING,
+                             close_cause_id, SLC_CANCEL_SRC_ENGINE_CLOSING);
+        cancel_matching_ops_locked(0u, SLC_ERR_ENGINE_CLOSING, batch_head, batch_tail,
+                                   close_cause_id, SLC_CANCEL_SRC_ENGINE_CLOSING);
     }
     drained_cv_.notify_all();
 }
@@ -712,8 +765,13 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
                         if (poll_rc < 0) {
                             OpState* batch_head = nullptr;
                             OpState* batch_tail = nullptr;
-                            record_cancel_locked(0u, poll_rc);
-                            cancel_matching_ops_locked(0u, poll_rc, batch_head, batch_tail);
+                            const uint64_t cause_id = emit_group_cancel_trigger(
+                                engine_, SLC_TRACE_PRIM_GROUP, obj_id_, obj_id_, 0u,
+                                poll_rc, SLC_CANCEL_SRC_GROUP_POLL_CALLBACK);
+                            record_cancel_locked(0u, poll_rc,
+                                                 cause_id, SLC_CANCEL_SRC_GROUP_POLL_CALLBACK);
+                            cancel_matching_ops_locked(0u, poll_rc, batch_head, batch_tail,
+                                                       cause_id, SLC_CANCEL_SRC_GROUP_POLL_CALLBACK);
                             if (batch_head != nullptr) {
                                 mu_.unlock();
                                 if (!dispatch_op_batch(batch_head, batch_tail)) {
@@ -751,8 +809,12 @@ slc_err_t GroupCore::request_cancel(uint32_t from_ordinal, slc_err_t reason) noe
     OpState* batch_tail = nullptr;
     {
         LockGuard lk(mu_);
-        record_cancel_locked(from_ordinal, reason);
-        cancel_matching_ops_locked(from_ordinal, reason, batch_head, batch_tail);
+        const uint64_t cause_id = emit_group_cancel_trigger(
+            engine_, SLC_TRACE_PRIM_GROUP, obj_id_, obj_id_, from_ordinal,
+            reason, SLC_CANCEL_SRC_GROUP_CANCEL_API);
+        record_cancel_locked(from_ordinal, reason, cause_id, SLC_CANCEL_SRC_GROUP_CANCEL_API);
+        cancel_matching_ops_locked(from_ordinal, reason, batch_head, batch_tail,
+                                   cause_id, SLC_CANCEL_SRC_GROUP_CANCEL_API);
         drained_cv_.notify_all();
     }
     if (batch_head != nullptr) {
@@ -792,12 +854,16 @@ slc_err_t GroupCore::report_error(uint32_t failing_ordinal, slc_err_t err) noexc
             stat_min_err_pair_.store(pack_err_ord(err, failing_ordinal), std::memory_order_release);
         }
         if (failing_ordinal < UINT32_MAX) {
+            const uint64_t cause_id = emit_group_cancel_trigger(
+                engine_, SLC_TRACE_PRIM_GROUP, obj_id_, obj_id_, failing_ordinal + 1u,
+                err, SLC_CANCEL_SRC_GROUP_REPORT_ERROR);
             cancel_active_ = true;
             cancel_from_ordinal_ = std::min(cancel_from_ordinal_, failing_ordinal + 1u);
             stat_cancel_active_.store(1u, std::memory_order_relaxed);
             stat_cancel_from_ordinal_.store(cancel_from_ordinal_, std::memory_order_relaxed);
             cancel_matching_ops_locked(failing_ordinal + 1u, SLC_ERR_CANCELLED,
-                                       batch_head, batch_tail);
+                                       batch_head, batch_tail,
+                                       cause_id, SLC_CANCEL_SRC_GROUP_REPORT_ERROR);
         }
     }
     if (batch_head != nullptr) {
@@ -857,7 +923,11 @@ slc_err_t GroupCore::destroy() noexcept {
     {
         LockGuard lk(mu_);
         if (pending_list_ops_ > 0u) {
-            cancel_matching_ops_locked(0u, SLC_ERR_CANCELLED, batch_head, batch_tail);
+            const uint64_t cause_id = emit_group_cancel_trigger(
+                engine_, SLC_TRACE_PRIM_GROUP, obj_id_, obj_id_, 0u,
+                SLC_ERR_CANCELLED, SLC_CANCEL_SRC_GROUP_DESTROY_CLEANUP);
+            cancel_matching_ops_locked(0u, SLC_ERR_CANCELLED, batch_head, batch_tail,
+                                       cause_id, SLC_CANCEL_SRC_GROUP_DESTROY_CLEANUP);
         }
     }
     if (batch_head != nullptr) {

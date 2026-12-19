@@ -31,6 +31,7 @@ extern "C" {
 #define SLC_ABI_VERSION_1_3             0x00010300u
 #define SLC_ABI_VERSION_1_4             0x00010400u
 #define SLC_ABI_VERSION_1_5             0x00010500u
+#define SLC_ABI_VERSION_1_6             0x00010600u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_5 /* 1.1(32B) -> 1.5(56B) */
@@ -193,6 +194,8 @@ typedef struct slc_op_attrs_s {
     uint64_t queue_deadline_ms;
     slc_cq_t cq_or_null;
     uint64_t user_tag;
+    /* SLUICE_1.6 tail extension (bytes [40, 48)) */
+    uint64_t trace_id;
 } slc_op_attrs_t;
 
 typedef struct slc_gate_options_s {
@@ -265,6 +268,9 @@ typedef struct slc_engine_options_s {
     const int32_t* pin_cpu_ids;        /* Deep-copied during create */
     uint32_t pin_cpu_count;
     const slc_slot_workspace_ops_t* workspace_ops; /* Pointer, not inline value, for ABI extensibility */
+    /* SLUICE_1.6 tail extensions (bytes [64, 72) on LP64/LLP64, [40, 48) on ILP32) */
+    uint32_t trace_ring_capacity; /* 0 = disabled (0 alloc); else power-of-2 in [64, 1u << 20] */
+    uint32_t trace_init_mask;     /* Initial SLC_TRACE_MASK_*; MUST be 0 when trace_ring_capacity == 0 */
 } slc_engine_options_t;
 
 /* Version & diagnostics */
@@ -1195,6 +1201,127 @@ SLC_API slc_err_t slc_lane_set_limit(slc_lane_t lane, uint32_t new_active_limit,
  *   Class A destroy/wait calls are also forbidden whenever (flags & SLC_THREAD_CTX_IN_WORKER) != 0;
  *   normal Engine worker task bodies (exec.fn) report IN_WORKER with IN_CALLBACK clear (0). */
 SLC_API uint32_t slc_thread_context_flags(void);
+
+/* --- SLUICE_1.6 Lightweight Single-Ticket TraceRing & Wait/Wake Attribution --- */
+
+#define SLC_TRACE_RING_MIN_CAPACITY     ((uint32_t)64u)
+#define SLC_TRACE_RING_MAX_CAPACITY     ((uint32_t)(1u << 20))
+
+/* Bitmask controlling which event categories are recorded into Engine TraceRing */
+#define SLC_TRACE_MASK_NONE             ((uint32_t)0u)
+#define SLC_TRACE_MASK_ENGINE           ((uint32_t)(1u << 0))
+#define SLC_TRACE_MASK_GATE             ((uint32_t)(1u << 1))
+#define SLC_TRACE_MASK_LANE             ((uint32_t)(1u << 2))
+#define SLC_TRACE_MASK_COMMITTER        ((uint32_t)(1u << 3))
+#define SLC_TRACE_MASK_CANCEL           ((uint32_t)(1u << 4))
+#define SLC_TRACE_MASK_FAST_PATH        ((uint32_t)(1u << 5))
+#define SLC_TRACE_MASK_WAIT_DIAG        ((uint32_t)0x1Fu)
+#define SLC_TRACE_MASK_ALL              ((uint32_t)0x3Fu)
+
+/* Trace event kinds */
+#define SLC_TRACE_EV_ENQUEUED           ((uint8_t)1u)
+#define SLC_TRACE_EV_RUNNABLE           ((uint8_t)2u)
+#define SLC_TRACE_EV_STARTED            ((uint8_t)3u)
+#define SLC_TRACE_EV_FINISHED           ((uint8_t)4u)
+#define SLC_TRACE_EV_WAITING            ((uint8_t)5u)
+#define SLC_TRACE_EV_WOKEN              ((uint8_t)6u)
+#define SLC_TRACE_EV_CANCEL_TRIGGER     ((uint8_t)7u)
+#define SLC_TRACE_EV_CANCELLED          ((uint8_t)8u)
+#define SLC_TRACE_EV_FAST_GRANT         ((uint8_t)9u)
+
+/* Trace primitive identifiers */
+#define SLC_TRACE_PRIM_ENGINE           ((uint8_t)1u)
+#define SLC_TRACE_PRIM_GATE             ((uint8_t)2u)
+#define SLC_TRACE_PRIM_LANE             ((uint8_t)3u)
+#define SLC_TRACE_PRIM_COMMITTER        ((uint8_t)4u)
+#define SLC_TRACE_PRIM_GROUP            ((uint8_t)5u)
+#define SLC_TRACE_PRIM_TIMER            ((uint8_t)6u)
+
+/* Wait attribution reasons */
+#define SLC_WAIT_REASON_NONE                  ((uint8_t)0u)
+#define SLC_WAIT_REASON_ENGINE_QUEUE          ((uint8_t)1u)
+#define SLC_WAIT_REASON_GATE_BUDGET           ((uint8_t)2u)
+#define SLC_WAIT_REASON_GATE_FIFO_OR_THROTTLE ((uint8_t)3u)
+#define SLC_WAIT_REASON_LANE_PERMIT           ((uint8_t)4u)
+#define SLC_WAIT_REASON_LANE_FIFO_OR_THROTTLE ((uint8_t)5u)
+#define SLC_WAIT_REASON_COMMITTER_WINDOW      ((uint8_t)6u)
+#define SLC_WAIT_REASON_COMMITTER_REORDER_GAP ((uint8_t)7u)
+
+/* Wake attribution reasons */
+#define SLC_WAKE_REASON_NONE                  ((uint8_t)0u)
+#define SLC_WAKE_REASON_WORKER_DEQUEUE        ((uint8_t)1u)
+#define SLC_WAKE_REASON_GATE_RELEASE          ((uint8_t)2u)
+#define SLC_WAKE_REASON_GATE_SHRINK_OR_RESIZE ((uint8_t)3u)
+#define SLC_WAKE_REASON_GATE_SET_BUDGET       ((uint8_t)4u)
+#define SLC_WAKE_REASON_LANE_RELEASE          ((uint8_t)5u)
+#define SLC_WAKE_REASON_LANE_SET_LIMIT        ((uint8_t)6u)
+#define SLC_WAKE_REASON_COMMITTER_ADVANCE     ((uint8_t)7u)
+#define SLC_WAKE_REASON_OP_CANCEL_UNBLOCK     ((uint8_t)8u)
+
+/* Cancellation / eviction / timeout sources */
+#define SLC_CANCEL_SRC_NONE                   ((uint8_t)0u)
+#define SLC_CANCEL_SRC_OP_CANCEL_API          ((uint8_t)1u)
+#define SLC_CANCEL_SRC_GROUP_CANCEL_API       ((uint8_t)2u)
+#define SLC_CANCEL_SRC_GROUP_REPORT_ERROR     ((uint8_t)3u)
+#define SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE    ((uint8_t)4u)
+#define SLC_CANCEL_SRC_GROUP_POLL_CALLBACK    ((uint8_t)5u)
+#define SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE     ((uint8_t)6u)
+#define SLC_CANCEL_SRC_OP_DEADLINE_LAZY       ((uint8_t)7u)
+#define SLC_CANCEL_SRC_GATE_BUDGET_SHRINK     ((uint8_t)8u)
+#define SLC_CANCEL_SRC_ENGINE_CLOSING         ((uint8_t)9u)
+#define SLC_CANCEL_SRC_COMMITTER_SINK_ERROR   ((uint8_t)10u)
+#define SLC_CANCEL_SRC_GROUP_DESTROY_CLEANUP  ((uint8_t)11u)
+
+/* Per-event flag bits */
+#define SLC_TRACE_FLAG_ORD64_IN_TRACE_ID      ((uint8_t)(1u << 0))
+#define SLC_TRACE_FLAG_ORDINAL_SATURATED      ((uint8_t)(1u << 1))
+#define SLC_TRACE_FLAG_FAST_PATH              ((uint8_t)(1u << 2))
+#define SLC_TRACE_FLAG_TOKEN_MODE             ((uint8_t)(1u << 3))
+#define SLC_TRACE_FLAG_SYNC_WAITER            ((uint8_t)(1u << 4))
+#define SLC_TRACE_FLAG_SKIPPED_CANCELLED      ((uint8_t)(1u << 5))
+
+/* Flags returned by slc_engine_drain_trace() */
+#define SLC_TRACE_DRAIN_FLAG_MORE             ((uint32_t)(1u << 0))
+#define SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP    ((uint32_t)(1u << 1))
+
+/* Fixed 64-byte trace event record (align 8, zero implicit padding on 32/64-bit ABIs) */
+typedef struct slc_trace_event_s {
+    uint64_t  event_seq;     /* +0  (8B): 1-based strictly monotonic ring sequence */
+    uint64_t  ts_ns;         /* +8  (8B): monotonic_now_ns() at emission */
+    uint64_t  ticket_id;     /* +16 (8B): non-reusable per-Engine op/task ticket ID (0 for pure trigger) */
+    uint64_t  cause_id;      /* +24 (8B): 1-to-N trigger/wake correlation ID (0 if none) */
+    uint64_t  trace_id;      /* +32 (8B): caller trace_id (or exact 64-bit ordinal when FLAG_ORD64_IN_TRACE_ID set) */
+    uint32_t  obj_id;        /* +40 (4B): non-reusable primitive instance ID (Engine=1, children>=2) */
+    uint32_t  group_id;      /* +44 (4B): owning TaskGroup obj_id (0 if ungrouped) */
+    uint32_t  ordinal;       /* +48 (4B): task/op ordinal (saturates to UINT32_MAX if > UINT32_MAX) */
+    slc_err_t status_code;   /* +52 (4B): SLC_OK or negative slc_err_t */
+    uint8_t   kind;          /* +56 (1B): SLC_TRACE_EV_* */
+    uint8_t   primitive;     /* +57 (1B): SLC_TRACE_PRIM_* */
+    uint8_t   wait_reason;   /* +58 (1B): SLC_WAIT_REASON_* */
+    uint8_t   wake_reason;   /* +59 (1B): SLC_WAKE_REASON_* */
+    uint8_t   cancel_source; /* +60 (1B): SLC_CANCEL_SRC_* */
+    uint8_t   lane_cls;      /* +61 (1B): SLC_LANE_FAST(0) / SLC_LANE_SLOW(1) / 0xFF(N/A) */
+    uint8_t   prio;          /* +62 (1B): SLC_PRIO_P0..P2 / 0xFF(N/A) */
+    uint8_t   flags;         /* +63 (1B): SLC_TRACE_FLAG_* */
+} slc_trace_event_t;
+
+/*
+ * Lock-free, allocation-free trace controls and single-consumer ring drain.
+ * - Safe to call from any thread (including worker/callback threads), EXCEPT inside
+ *   CompletionQueue wake_fn (SLC_THREAD_CTX_IN_WAKE_FN -> returns SLC_ERR_WOULD_DEADLOCK).
+ * - In a forked child process, returns SLC_ERR_FORK_POISONED.
+ * - Calling slc_engine_drain_trace(eng, NULL, 0, &cnt, &dropped, &flags) queries
+ *   dropped_total and MORE flag without consuming events.
+ * - Concurrent slc_engine_drain_trace() calls return SLC_ERR_BUSY immediately without blocking.
+ */
+SLC_API slc_err_t slc_engine_set_trace_mask(slc_engine_t engine, uint32_t mask);
+SLC_API slc_err_t slc_engine_get_trace_mask(slc_engine_t engine, uint32_t* out_mask);
+SLC_API slc_err_t slc_engine_drain_trace(slc_engine_t engine,
+                                         slc_trace_event_t* out_events,
+                                         size_t max_events,
+                                         size_t* out_count,
+                                         uint64_t* out_dropped_total,
+                                         uint32_t* out_flags);
 
 #ifdef __cplusplus
 }

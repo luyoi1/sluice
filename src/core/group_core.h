@@ -68,7 +68,18 @@ public:
     bool unlink_pending_op(OpState* op) noexcept;
     void on_op_delivered(CqNode*& pbn_head, CqNode*& pbn_tail) noexcept;
     void on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noexcept;
-    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void on_engine_closing(OpState*& batch_head, OpState*& batch_tail,
+                           uint64_t close_cause_id = 0u) noexcept;
+
+    uint32_t obj_id() const noexcept { return obj_id_; }
+
+    /* Lock-free cancel diagnostic metadata written in GroupCore::mu_ BEFORE cancel_snapshot_
+     * release-store; read after acquire-loading cancel_snapshot_. */
+    void load_cancel_diag_meta(uint64_t& out_cause_id, uint8_t& out_cancel_src) const noexcept {
+        const uint64_t meta = cancel_diag_meta_.load(std::memory_order_relaxed);
+        out_cause_id = meta >> 8;
+        out_cancel_src = static_cast<uint8_t>(meta & 0xFFu);
+    }
 
     /* D-M7: Single 64-bit atomic (watermark, reason) snapshot — tear-free, impossible to mix
      * watermark from one cancel with reason from another. Packed value 0 == not cancelled. */
@@ -90,20 +101,27 @@ public:
     EngineCore* engine() const noexcept { return engine_; }
 
 private:
-    GroupCore(EngineCore* engine, slc_lane_class_t cls, uint64_t soft_deadline_ms) noexcept;
+    GroupCore(EngineCore* engine, uint32_t obj_id, slc_lane_class_t cls, uint64_t soft_deadline_ms) noexcept;
     ~GroupCore() noexcept = default;
 
     void check_deadline_at_locked(uint64_t now_ms) noexcept;
     void check_deadline_locked() noexcept;
-    void publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t reason) noexcept;
-    void record_cancel_locked(uint32_t from_ordinal, slc_err_t reason) noexcept;
+    void publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t reason,
+                                         uint64_t cause_id = 0u,
+                                         uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
+    void record_cancel_locked(uint32_t from_ordinal, slc_err_t reason,
+                              uint64_t cause_id = 0u,
+                              uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
     void cancel_matching_ops_locked(uint32_t from_ordinal, slc_err_t reason,
-                                    OpState*& batch_head, OpState*& batch_tail) noexcept;
+                                    OpState*& batch_head, OpState*& batch_tail,
+                                    uint64_t cause_id = 0u,
+                                    uint8_t cancel_src = SLC_CANCEL_SRC_NONE) noexcept;
     slc_err_t compute_min_error_locked() const noexcept;
     CqNode* take_notify_if_ready_locked(CompletionQueueCore** out_cq) noexcept;
 
     /* Zone 0: Read-only config + hot-read / rare-write lock-free cancel_snapshot_ */
     EngineCore* const      engine_;
+    const uint32_t         obj_id_;
     const slc_lane_class_t lane_cls_;
     const uint64_t         soft_deadline_ms_;
     const uint64_t         deadline_abs_ms_;
@@ -111,6 +129,9 @@ private:
      * drain_fifo_locked() linearizes against group cancellation without locking GroupCore::mu_.
      * 0 = uncancelled; non-zero = [63:32]=uint32_t(watermark), [31:0]=uint32_t(slc_err_t reason < 0). */
     std::atomic<uint64_t>  cancel_snapshot_{0u};
+    /* Written strictly under GroupCore::mu_ BEFORE cancel_snapshot_.store(..., release).
+     * Layout: [63:8]=low 56 bits of cause_id, [7:0]=SLC_CANCEL_SRC_*. */
+    std::atomic<uint64_t>  cancel_diag_meta_{0u};
 
     /* Zone 1: mu_-protected lifecycle, pending ops list, and cancellation/error state */
     alignas(kCacheLineBytes) mutable Mutex mu_;

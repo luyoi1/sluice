@@ -5,6 +5,7 @@
 #include "core/platform_thread.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
+#include "core/trace_ring.h"
 #include "core/worker_slot.h"
 
 #include <sluice/sluice_c.h>
@@ -47,6 +48,8 @@ struct TaskNode {
     uint32_t              reserved_pad = 0;
     ByteGateCore*         release_gate = nullptr;
     slc_lease_token_t     release_lease = 0;
+    /* SLUICE_1.6 trace ticket ID (88B / 120B) */
+    uint64_t              trace_ticket_id = 0u;
 };
 
 static constexpr uint64_t kTaskNodeInitMagic = UINT64_C(0x534C544E494E4954); /* "SLTNINIT" */
@@ -55,8 +58,8 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(std::atomic<u
               "TaskNode::state must be a 4-byte lock-free atomic");
 static_assert(sizeof(TaskNode) <= sizeof(slc_task_node_t::opaque_storage),
               "TaskNode must fit inside 120-byte slc_task_node_t::opaque_storage");
-static_assert(sizeof(TaskNode) == 80u || sizeof(void*) != 8u,
-              "LP64/LLP64 TaskNode must remain 80 bytes with zero bloat");
+static_assert(sizeof(TaskNode) == 88u || sizeof(void*) != 8u,
+              "LP64/LLP64 TaskNode must remain 88 bytes with zero bloat");
 static_assert(alignof(TaskNode) <= alignof(slc_task_node_t),
               "TaskNode alignment must not exceed slc_task_node_t");
 static_assert((offsetof(slc_task_node_t, opaque_storage) % alignof(TaskNode)) == 0u,
@@ -204,7 +207,44 @@ public:
     static EngineCore* current_worker_engine() noexcept {
         return static_cast<EngineCore*>(g_tls_slot.engine);
     }
+    static constexpr uint32_t kEngineObjId = 1u;
+
     slc_err_t get_stats(slc_engine_stats_t& out) const noexcept;
+    slc_err_t set_trace_mask(uint32_t mask) noexcept;
+    slc_err_t get_trace_mask(uint32_t* out_mask) const noexcept;
+    slc_err_t drain_trace(slc_trace_event_t* out_events,
+                          size_t max_events,
+                          size_t* out_count,
+                          uint64_t* out_dropped_total,
+                          uint32_t* out_flags) noexcept;
+
+    inline bool trace_enabled(uint32_t bit) const noexcept {
+        return SLUICE_UNLIKELY(
+            (trace_mask_.load(std::memory_order_relaxed) & bit) != 0u);
+    }
+
+    inline uint64_t trace_next_ticket_id() noexcept {
+        return (trace_ring_ != nullptr) ? trace_ring_->next_ticket_id() : 0u;
+    }
+
+    inline uint64_t trace_next_cause_id() noexcept {
+        return (trace_ring_ != nullptr) ? trace_ring_->next_cause_id() : 0u;
+    }
+
+    inline void trace_emit(slc_trace_event_t& ev) noexcept {
+        if (trace_ring_ != nullptr) {
+            trace_ring_->emit(ev);
+        }
+    }
+
+    uint32_t alloc_obj_id() noexcept {
+        for (;;) {
+            const uint32_t id = next_obj_id_.fetch_add(1u, std::memory_order_relaxed);
+            if (id >= 2u) {
+                return id;
+            }
+        }
+    }
 
     /*
      * Unified worker-parking accounting across Committer submit, Gate acquire_sync,
@@ -302,7 +342,9 @@ private:
     uint32_t          num_threads_ = 0;
     uint32_t          fast_slow_weight_ratio_ = 3;
     uint32_t          aging_threshold_seq_ = 64;
-    std::atomic<bool> atomic_closing_{false};
+    std::atomic<bool>     atomic_closing_{false};
+    std::atomic<uint32_t> trace_mask_{0u};
+    TraceRing*            trace_ring_ = nullptr;
 
     /* Zone 1: Hot pool mutex and primary P1-FAST scheduling state */
     alignas(kCacheLineBytes) mutable Mutex mu_;
@@ -353,6 +395,7 @@ private:
     /* Zone 4: Cold governance, child registries, worker threads, and TimerHeap */
     alignas(kCacheLineBytes) std::atomic<uint64_t> worker_block_state_{0};
     std::atomic<uint64_t>            live_children_{0};
+    std::atomic<uint32_t>            next_obj_id_{2u};
     Mutex                            registry_mu_;
     BroadcastOwner*                  active_broadcasters_ = nullptr;
     RawPtrList<GroupCore>            groups_;

@@ -37,7 +37,7 @@ public:
     slc_err_t destroy() noexcept;
 
     /* Two-phase engine closing cleanup (L0 -> L2 claim under registry_mu_, Step 2/3 outside) */
-    bool try_claim_closing_cleanup() noexcept;
+    bool try_claim_closing_cleanup(uint64_t close_cause_id = 0u) noexcept;
     [[nodiscard]] bool finish_claimed_closing_cleanup(CqNode*& cq_batch_head,
                                                       CqNode*& cq_batch_tail) noexcept;
 
@@ -51,7 +51,7 @@ private:
         void* artifact = nullptr;
     };
 
-    OrderedCommitterCore(EngineCore* engine, uint64_t total_items, uint32_t window_size,
+    OrderedCommitterCore(EngineCore* engine, uint32_t obj_id, uint64_t total_items, uint32_t window_size,
                          size_t slot_cap, uint32_t drain_mode, bool unbounded,
                          slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
                          void (*destroy_artifact)(void*), void* sink_ctx,
@@ -75,6 +75,7 @@ private:
 
     /* Zone 0: Read-only immutable creation config + ring buffer pointer & power-of-2 mask */
     EngineCore* const            engine_;
+    const uint32_t               obj_id_;
     Slot*                        slots_ = nullptr;
     const size_t                 slot_cap_;          /* Power-of-2 physical capacity >= window_size_ */
     const uint64_t               slot_mask_;         /* slot_cap_ - 1u (replaces 64-bit idiv %) */
@@ -96,6 +97,7 @@ private:
     uint64_t         total_items_ = 0u;         /* Exact bound when finished_ == true */
     uint64_t         max_accepted_total_ = 0u;  /* max(ord + 1) over all accepted items */
     uint64_t         in_flight_ord_ = 0u;
+    uint64_t         closing_cause_id_ = 0u;
     uint32_t         buffered_items_ = 0u;
     uint32_t         waiters_ = 0u;
     bool             finished_ = false;         /* true immediately for bounded; set by finish() */

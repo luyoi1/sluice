@@ -103,3 +103,10 @@ SLUICE_1.5 {
     slc_lane_set_limit;
     slc_thread_context_flags;
 } SLUICE_1.4;
+
+SLUICE_1.6 {
+  global:
+    slc_engine_drain_trace;
+    slc_engine_get_trace_mask;
+    slc_engine_set_trace_mask;
+} SLUICE_1.5;

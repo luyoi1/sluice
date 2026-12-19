@@ -868,6 +868,36 @@ void test_m5_zero_alloc_and_backlog_controls() {
     U_CHECK(eng_r.has_value());
     Engine eng = std::move(*eng_r);
 
+    // Warm up every compute worker so Darwin pthread_setname_np / TLS initialization
+    // completes before the process-global malloc/free interposition windows below.
+    {
+        struct WorkerWarmupState {
+            std::atomic<int> entered{0};
+            std::atomic<bool> release{false};
+            std::atomic<int> done{0};
+        } warmup;
+        constexpr int kWorkers = 2;
+        auto warmup_fn = [](uint32_t, void*, void* ctx) noexcept {
+            auto* st = static_cast<WorkerWarmupState*>(ctx);
+            st->entered.fetch_add(1, std::memory_order_release);
+            while (!st->release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            st->done.fetch_add(1, std::memory_order_release);
+        };
+        for (int i = 0; i < kWorkers; ++i) {
+            U_CHECK(slc_engine_post(eng.native_handle(), SLC_PRIO_P0_EGRESS, SLC_LANE_FAST,
+                                    warmup_fn, &warmup, nullptr) == SLC_OK);
+        }
+        while (warmup.entered.load(std::memory_order_acquire) < kWorkers) {
+            std::this_thread::yield();
+        }
+        warmup.release.store(true, std::memory_order_release);
+        while (warmup.done.load(std::memory_order_acquire) < kWorkers) {
+            std::this_thread::yield();
+        }
+    }
+
     // 5b. Steady-state async_acquire_ex with op_pool + 1-slot assoc alloc -> delta_malloc == 0 && delta_free == 0
     {
         GateConfig gcfg{};

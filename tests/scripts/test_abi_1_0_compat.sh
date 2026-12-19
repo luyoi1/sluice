@@ -720,6 +720,10 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_0" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_0" >&2
+  exit 1
+fi
 
 # Run the un-relinked SLUICE_1.0 binary against the isolated SLUICE_1.3 shared library symlink
 if command -v timeout >/dev/null 2>&1; then
@@ -950,6 +954,10 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_1_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_1" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_1_1_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_1" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_1" > "$WORK_DIR/consumer_1_1.log" 2>&1
 cat "$WORK_DIR/consumer_1_1.log"
 OBSERVED_ABI_HEX="$(grep -oE '0x[0-9a-fA-F]+' "$WORK_DIR/consumer_1_1.log" | head -n1 || true)"
@@ -984,6 +992,10 @@ if grep -q 'SLUICE_1\.4' <<<"$ORIG_VER_OUT"; then
 fi
 if grep -q 'SLUICE_1\.5' <<<"$ORIG_VER_OUT"; then
   echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.5" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.6' <<<"$ORIG_VER_OUT"; then
+  echo "[FAIL] orig_v010_consumer_c99 unexpectedly references SLUICE_1.6" >&2
   exit 1
 fi
 set +e
@@ -1058,6 +1070,10 @@ verify_elf_1_0_version_only() {
   fi
   if grep -q 'SLUICE_1\.5' <<<"$ver_out"; then
     echo "[FAIL] $bin unexpectedly requires SLUICE_1.5!" >&2
+    return 1
+  fi
+  if grep -q 'SLUICE_1\.6' <<<"$ver_out"; then
+    echo "[FAIL] $bin unexpectedly requires SLUICE_1.6!" >&2
     return 1
   fi
   return 0
@@ -1947,8 +1963,12 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_2_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_2" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_1_2_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_2" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_2"
-echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.5 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3/1.4/1.5, LD_BIND_NOW=1)"
+echo "Frozen v0.2.0 header SLUICE_1.2 -> SLUICE_1.6 compatibility probe passed (3/3 SLUICE_1.2 exports verified, ZERO SLUICE_1.3/1.4/1.5/1.6, LD_BIND_NOW=1)"
 
 # ==============================================================================
 # Part 5: Frozen v0.3.0 (SLUICE_1.3) 56B slc_gate_options_t header probe
@@ -2154,8 +2174,12 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_3_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_3" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_1_3_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_3" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_3"
-echo "Frozen v0.3.0 header SLUICE_1.3 -> SLUICE_1.5 compatibility probe passed (${SLC_1_3_COUNT}/18 SLUICE_1.3 UND exports diff-verified, ZERO SLUICE_1.4/1.5, LD_BIND_NOW=1)"
+echo "Frozen v0.3.0 header SLUICE_1.3 -> SLUICE_1.6 compatibility probe passed (${SLC_1_3_COUNT}/18 SLUICE_1.3 UND exports diff-verified, ZERO SLUICE_1.4/1.5/1.6, LD_BIND_NOW=1)"
 
 # ==============================================================================
 # Part 6: Frozen v0.4.0 (SLUICE_1.4) 71-symbol header probe
@@ -2497,6 +2521,10 @@ if grep -q 'SLUICE_1\.5' <<<"$VER_1_4_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version requirement found in consumer_1_4" >&2
   exit 1
 fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_1_4_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version requirement found in consumer_1_4" >&2
+  exit 1
+fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4"
 
 # Also link frozen v1.4 consumer directly against TARGET_REAL to verify ZERO SLUICE_1.5 version creep
@@ -2521,6 +2549,10 @@ fi
 VER_1_4_DIRECT_OUT="$(readelf -W --version-info "$WORK_DIR/consumer_1_4_direct")"
 if grep -q 'SLUICE_1\.5' <<<"$VER_1_4_DIRECT_OUT"; then
   echo "[FAIL] Forbidden SLUICE_1.5 version creep found in consumer_1_4_direct (linked against TARGET_REAL)" >&2
+  exit 1
+fi
+if grep -q 'SLUICE_1\.6' <<<"$VER_1_4_DIRECT_OUT"; then
+  echo "[FAIL] Forbidden SLUICE_1.6 version creep found in consumer_1_4_direct (linked against TARGET_REAL)" >&2
   exit 1
 fi
 env -u LD_PRELOAD LD_BIND_NOW=1 LD_LIBRARY_PATH="$RUN_LIB_DIR" "$WORK_DIR/consumer_1_4_direct"
@@ -2550,7 +2582,7 @@ if [[ "$V14_71_COUNT" -ne 71 ]]; then
   echo "[FAIL] Part 6 TARGET_REAL expected 71 frozen v1.4 defined exports, found $V14_71_COUNT" >&2
   exit 1
 fi
-echo "Frozen v0.4.0 header SLUICE_1.4 -> SLUICE_1.5 compatibility probe passed (${SLC_1_4_COUNT}/7 SLUICE_1.4 UND exports + ${V14_71_COUNT}/71 TARGET_REAL name@@version diff-verified, direct TARGET_REAL link ZERO SLUICE_1.5 creep, deterministic 4-mod-8 & 36B/40B probes, LD_BIND_NOW=1)"
+echo "Frozen v0.4.0 header SLUICE_1.4 -> SLUICE_1.6 compatibility probe passed (${SLC_1_4_COUNT}/7 SLUICE_1.4 UND exports + ${V14_71_COUNT}/71 TARGET_REAL name@@version diff-verified, direct TARGET_REAL link ZERO SLUICE_1.5/1.6 creep, deterministic 4-mod-8 & 36B/40B probes, LD_BIND_NOW=1)"
 
 # Part 7: Frozen v0.7.0 (SLUICE_1.5) 80-symbol header -> SLUICE_1.6 (83-symbol) compatibility probe
 if [[ -f "$REPO_ROOT/tests/abi/v1_5/sluice/sluice_c.h" ]]; then

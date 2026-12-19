@@ -99,7 +99,7 @@ if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
 endif()
 
-if(BUILD_TESTING)
+if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
     set(_sluice_py_env
         "PYTHONPATH=${_py_stage_dir}"
         "SLUICE_REPO_ROOT=${_slc_repo_root}"

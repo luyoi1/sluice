@@ -732,7 +732,7 @@ public:
                                                     : cfg_.keepalive_idle_ms;                       \
             auto wr = co_await net::with_timeout(                                                   \
                 loop, timer_backend, cxx::coro::DurationMs::from_ms(wait_ms),                       \
-                stream.async_wait_readable(stop_tok));                                              \
+                stream.async_wait_readable(), stop_tok);                                            \
             if (!wr) {                                                                              \
                 break;                                                                              \
             }                                                                                       \
@@ -858,10 +858,12 @@ public:
         cxx::coro::CancelToken stop_tok = {}) const noexcept {
         SLUICE_NET_HTTP_SERVE_BODY(
             stream.async_writev_all(
-                std::allocator_arg, arena, cxx::Span<const IoVec>(iovs, iov_n), stop_tok),
-            stream.async_write_all(std::allocator_arg, arena, ebuf, stop_tok),
+                std::allocator_arg, arena, cxx::Span<const IoVec>(iovs, iov_n),
+                cxx::coro::CancelToken{}),
+            stream.async_write_all(std::allocator_arg, arena, ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf<Arena>(
-                std::allocator_arg, arena, stream, slab, hdr_cap, tail_len, allow_ka, stop_tok))
+                std::allocator_arg, arena, stream, slab, hdr_cap, tail_len, allow_ka,
+                cxx::coro::CancelToken{}))
     }
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
@@ -877,10 +879,11 @@ public:
         uint32_t conn_slot = 0u,
         cxx::coro::CancelToken stop_tok = {}) const noexcept {
         SLUICE_NET_HTTP_SERVE_BODY(
-            stream.async_writev_all(cxx::Span<const IoVec>(iovs, iov_n), stop_tok),
-            stream.async_write_all(ebuf, stop_tok),
+            stream.async_writev_all(
+                cxx::Span<const IoVec>(iovs, iov_n), cxx::coro::CancelToken{}),
+            stream.async_write_all(ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf(
-                stream, slab, hdr_cap, tail_len, allow_ka, stop_tok))
+                stream, slab, hdr_cap, tail_len, allow_ka, cxx::coro::CancelToken{}))
     }
 #endif
 

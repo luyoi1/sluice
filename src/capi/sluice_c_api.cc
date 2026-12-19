@@ -8,6 +8,7 @@
 #include "core/ordered_committer.h"
 #include "core/priority_pool.h"
 #include "core/resource_lane.h"
+#include "core/timer_core.h"
 #include "core/worker_slot.h"
 
 #include <algorithm>
@@ -29,15 +30,46 @@ static_assert(offsetof(slc_op_attrs_t, trace_id) == 40u,
               "slc_op_attrs_t::trace_id must be at offset 40");
 constexpr size_t kEngineOptsV10Size =
     offsetof(slc_engine_options_t, workspace_ops) + sizeof(const slc_slot_workspace_ops_t*);
+constexpr size_t kEngineOptsV16Size =
+    offsetof(slc_engine_options_t, trace_init_mask) + sizeof(uint32_t);
 static_assert((sizeof(void*) == 8u && kEngineOptsV10Size == 64u &&
                offsetof(slc_engine_options_t, trace_ring_capacity) == 64u &&
                offsetof(slc_engine_options_t, trace_init_mask) == 68u &&
-               sizeof(slc_engine_options_t) == 72u) ||
+               kEngineOptsV16Size == 72u &&
+               offsetof(slc_engine_options_t, flags) == 72u &&
+               offsetof(slc_engine_options_t, reserved0) == 76u &&
+               sizeof(slc_engine_options_t) == 80u) ||
               (sizeof(void*) == 4u && kEngineOptsV10Size == 40u &&
                offsetof(slc_engine_options_t, trace_ring_capacity) == 40u &&
                offsetof(slc_engine_options_t, trace_init_mask) == 44u &&
-               sizeof(slc_engine_options_t) == 48u),
+               kEngineOptsV16Size == 48u &&
+               offsetof(slc_engine_options_t, flags) == 48u &&
+               offsetof(slc_engine_options_t, reserved0) == 52u &&
+               sizeof(slc_engine_options_t) == 56u),
               "slc_engine_options_t must have zero implicit padding on 32/64-bit ABIs");
+static_assert((sizeof(void*) == 8u && sizeof(slc_timer_options_t) == 32u &&
+               offsetof(slc_timer_options_t, cb_or_null) == 8u &&
+               offsetof(slc_timer_options_t, cq_or_null) == 16u &&
+               offsetof(slc_timer_options_t, flags) == 24u &&
+               offsetof(slc_timer_options_t, reserved0) == 28u) ||
+              (sizeof(void*) == 4u && sizeof(slc_timer_options_t) == 24u &&
+               offsetof(slc_timer_options_t, cb_or_null) == 8u &&
+               offsetof(slc_timer_options_t, cq_or_null) == 12u &&
+               offsetof(slc_timer_options_t, flags) == 16u &&
+               offsetof(slc_timer_options_t, reserved0) == 20u),
+              "slc_timer_options_t must have zero implicit padding on 32/64-bit ABIs");
+static_assert(sizeof(slc_cq_stats_t) == 72u && alignof(slc_cq_stats_t) == 8u,
+              "slc_cq_stats_t must be fixed 72 bytes with 8-byte alignment");
+static_assert(offsetof(slc_cq_stats_t, closed) == 8u &&
+              offsetof(slc_cq_stats_t, reserved0) == 12u &&
+              offsetof(slc_cq_stats_t, active_bindings) == 16u &&
+              offsetof(slc_cq_stats_t, pending_events) == 24u &&
+              offsetof(slc_cq_stats_t, posted_events) == 32u &&
+              offsetof(slc_cq_stats_t, popped_events) == 40u &&
+              offsetof(slc_cq_stats_t, dropped_events) == 48u &&
+              offsetof(slc_cq_stats_t, wake_count) == 56u &&
+              offsetof(slc_cq_stats_t, transient_empty_count) == 64u,
+              "slc_cq_stats_t field offsets must match SLUICE_1.7 ABI");
 static_assert(sizeof(slc_trace_event_t) == 64u && alignof(slc_trace_event_t) == 8u,
               "slc_trace_event_t must be fixed 64 bytes with 8-byte alignment");
 static_assert(offsetof(slc_trace_event_t, event_seq) == 0u, "event_seq @0");
@@ -177,6 +209,14 @@ inline slc_cq_t to_cq_handle(sluice::core::CompletionQueueCore* p) noexcept {
     return reinterpret_cast<slc_cq_t>(p);
 }
 
+inline sluice::core::TimerCore* as_timer(slc_timer_t h) noexcept {
+    return reinterpret_cast<sluice::core::TimerCore*>(h);
+}
+
+inline slc_timer_t to_timer_handle(sluice::core::TimerCore* p) noexcept {
+    return reinterpret_cast<slc_timer_t>(p);
+}
+
 constexpr size_t kEngineOptsBoundaries[] = {
     offsetof(slc_engine_options_t, abi_version) + sizeof(uint32_t),
     offsetof(slc_engine_options_t, compute_threads) + sizeof(uint32_t),
@@ -188,7 +228,22 @@ constexpr size_t kEngineOptsBoundaries[] = {
     offsetof(slc_engine_options_t, pin_cpu_count) + sizeof(uint32_t),
     kEngineOptsV10Size,
     offsetof(slc_engine_options_t, trace_ring_capacity) + sizeof(uint32_t),
+    kEngineOptsV16Size,
+    offsetof(slc_engine_options_t, flags) + sizeof(uint32_t),
     sizeof(slc_engine_options_t),
+};
+
+constexpr size_t kCqStatsBoundaries[] = {
+    offsetof(slc_cq_stats_t, abi_version) + sizeof(uint32_t),
+    offsetof(slc_cq_stats_t, closed) + sizeof(uint32_t),
+    offsetof(slc_cq_stats_t, reserved0) + sizeof(uint32_t),
+    offsetof(slc_cq_stats_t, active_bindings) + sizeof(uint64_t),
+    offsetof(slc_cq_stats_t, pending_events) + sizeof(uint64_t),
+    offsetof(slc_cq_stats_t, posted_events) + sizeof(uint64_t),
+    offsetof(slc_cq_stats_t, popped_events) + sizeof(uint64_t),
+    offsetof(slc_cq_stats_t, dropped_events) + sizeof(uint64_t),
+    offsetof(slc_cq_stats_t, wake_count) + sizeof(uint64_t),
+    sizeof(slc_cq_stats_t),
 };
 
 constexpr size_t kEngineStatsBoundaries[] = {
@@ -337,7 +392,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_6;
+    return SLC_ABI_VERSION_1_7;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -378,7 +433,13 @@ SLC_API slc_err_t slc_engine_options_init(slc_engine_options_t* opts, size_t opt
     slc_engine_options_t defaults;
     std::memset(&defaults, 0, sizeof(defaults));
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = (opts_size <= kEngineOptsV10Size) ? SLC_ABI_VERSION_1 : SLC_ABI_VERSION_1_6;
+    if (opts_size <= kEngineOptsV10Size) {
+        defaults.abi_version = SLC_ABI_VERSION_1;
+    } else if (opts_size <= kEngineOptsV16Size) {
+        defaults.abi_version = SLC_ABI_VERSION_1_6;
+    } else {
+        defaults.abi_version = SLC_ABI_VERSION_1_7;
+    }
     defaults.fast_slow_weight_ratio = 3;
     defaults.aging_threshold_seq = 64;
 
@@ -437,7 +498,9 @@ SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine
     }
     if ((local_opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
         !sluice::core::is_valid_trace_ring_capacity(local_opts.trace_ring_capacity) ||
-        (local_opts.trace_ring_capacity == 0u && local_opts.trace_init_mask != 0u)) {
+        (local_opts.trace_ring_capacity == 0u && local_opts.trace_init_mask != 0u) ||
+        (local_opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u ||
+        local_opts.reserved0 != 0u) {
         return SLC_ERR_INVALID_ARG;
     }
 
@@ -725,6 +788,9 @@ SLC_API bool slc_op_cancel(slc_op_t op) {
     }
     if (kind == sluice::core::OpOwnerKind::ResourceLane && owner != nullptr) {
         return static_cast<sluice::core::ResourceLaneCore*>(owner)->cancel_op_from_api(state);
+    }
+    if (kind == sluice::core::OpOwnerKind::UserTimer && owner != nullptr) {
+        return static_cast<sluice::core::EngineCore*>(owner)->cancel_timer_op_from_api(state);
     }
 
     state->sync_word.fetch_sub(sluice::core::OpState::kCancelStep, std::memory_order_acq_rel);
@@ -1352,6 +1418,164 @@ SLC_API slc_err_t slc_engine_drain_trace(slc_engine_t engine,
     }
     return as_engine(engine)->drain_trace(
         out_events, max_events, out_count, out_dropped_total, out_flags);
+}
+
+/* --- SLUICE_1.7 Public One-Shot Timers, CQ Stats & Opt-In Engine Latency Histograms --- */
+
+SLC_API uint64_t slc_monotonic_now_ns(void) {
+    return sluice::core::monotonic_now_ns();
+}
+
+SLC_API slc_err_t slc_timer_options_init(slc_timer_options_t* opts, size_t opts_size) {
+    if (opts == nullptr || opts_size > UINT32_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (opts_size < sluice::core::kMinStructHeaderBytes) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_timer_options_t defaults;
+    std::memset(&defaults, 0, sizeof(defaults));
+    defaults.struct_size = static_cast<uint32_t>(opts_size);
+    defaults.abi_version = SLC_ABI_VERSION_1_7;
+    std::memset(opts, 0, opts_size);
+    std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_timer_create(slc_engine_t eng,
+                                   const slc_timer_options_t* opts,
+                                   slc_timer_t* out_timer) {
+    if (out_timer != nullptr) {
+        *out_timer = nullptr;
+    }
+    if (eng == nullptr || opts == nullptr || out_timer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::core::TimerCore* timer = nullptr;
+    const slc_err_t rc = sluice::core::TimerCore::create(as_engine(eng), opts, &timer);
+    if (rc == SLC_OK) {
+        *out_timer = to_timer_handle(timer);
+    }
+    return rc;
+}
+
+SLC_API slc_err_t slc_timer_arm_after_ms(slc_timer_t timer,
+                                         uint64_t delay_ms,
+                                         void* user_ctx,
+                                         uint64_t user_tag) {
+    if (timer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_timer(timer)->arm_after_ms(delay_ms, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_timer_arm_at_ns(slc_timer_t timer,
+                                      uint64_t deadline_abs_ns,
+                                      void* user_ctx,
+                                      uint64_t user_tag) {
+    if (timer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_timer(timer)->arm_at_ns(deadline_abs_ns, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_timer_cancel(slc_timer_t timer, bool* out_was_armed) {
+    if (out_was_armed != nullptr) {
+        *out_was_armed = false;
+    }
+    if (timer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_timer(timer)->cancel(out_was_armed);
+}
+
+SLC_API slc_err_t slc_timer_destroy(slc_timer_t timer) {
+    if (timer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_timer(timer)->destroy();
+}
+
+SLC_API slc_err_t slc_timer_arm_op(slc_engine_t eng,
+                                   uint64_t delay_ms_or_abs_ns,
+                                   uint32_t arm_mode,
+                                   const slc_op_attrs_t* attrs_or_null,
+                                   slc_op_storage_t* storage,
+                                   slc_timer_fire_fn_t cb_or_null,
+                                   void* cb_or_cq_ctx,
+                                   slc_op_t* out_op) {
+    if (out_op != nullptr) {
+        *out_op = nullptr;
+    }
+    if (eng == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(eng)->timer_arm_op(
+        delay_ms_or_abs_ns, arm_mode, attrs_or_null, storage, cb_or_null, cb_or_cq_ctx, out_op);
+}
+
+SLC_API slc_err_t slc_cq_get_stats(slc_cq_t cq, slc_cq_stats_t* out_stats) {
+    if (cq == nullptr || out_stats == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    uint32_t caller_size = 0u;
+    if (!sluice::core::validate_struct_header(out_stats, &caller_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_cq_stats_t local{};
+    const slc_err_t rc = as_cq(cq)->get_stats(local);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    const size_t copy_bytes = sluice::core::floor_struct_size(
+        static_cast<size_t>(caller_size), sizeof(local), kCqStatsBoundaries);
+    local.struct_size = caller_size;
+    local.abi_version = SLC_CQ_STATS_ABI_VERSION;
+    std::memcpy(static_cast<unsigned char*>(static_cast<void*>(out_stats)), &local, copy_bytes);
+    return SLC_OK;
+}
+
+SLC_API slc_err_t slc_engine_get_latency(slc_engine_t engine,
+                                         slc_latency_hist_t* out_queue_wait_hist,
+                                         slc_latency_hist_t* out_exec_hist) {
+    if (engine == nullptr || (out_queue_wait_hist == nullptr && out_exec_hist == nullptr)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    uint32_t wait_size = 0u;
+    uint32_t exec_size = 0u;
+    if (out_queue_wait_hist != nullptr &&
+        !sluice::core::validate_struct_header(out_queue_wait_hist, &wait_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    if (out_exec_hist != nullptr &&
+        !sluice::core::validate_struct_header(out_exec_hist, &exec_size)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    slc_latency_hist_t local_wait{};
+    slc_latency_hist_t local_exec{};
+    const slc_err_t rc = as_engine(engine)->get_latency(
+        out_queue_wait_hist != nullptr ? &local_wait : nullptr,
+        out_exec_hist != nullptr ? &local_exec : nullptr);
+    if (rc != SLC_OK) {
+        return rc;
+    }
+    if (out_queue_wait_hist != nullptr) {
+        const size_t copy_bytes = sluice::core::floor_struct_size(
+            static_cast<size_t>(wait_size), sizeof(local_wait), kLatencyHistBoundaries);
+        local_wait.struct_size = wait_size;
+        local_wait.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        std::memcpy(static_cast<unsigned char*>(static_cast<void*>(out_queue_wait_hist)),
+                    &local_wait, copy_bytes);
+    }
+    if (out_exec_hist != nullptr) {
+        const size_t copy_bytes = sluice::core::floor_struct_size(
+            static_cast<size_t>(exec_size), sizeof(local_exec), kLatencyHistBoundaries);
+        local_exec.struct_size = exec_size;
+        local_exec.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+        std::memcpy(static_cast<unsigned char*>(static_cast<void*>(out_exec_hist)),
+                    &local_exec, copy_bytes);
+    }
+    return SLC_OK;
 }
 
 } // extern "C"

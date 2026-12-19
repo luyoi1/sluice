@@ -110,3 +110,17 @@ SLUICE_1.6 {
     slc_engine_get_trace_mask;
     slc_engine_set_trace_mask;
 } SLUICE_1.5;
+
+SLUICE_1.7 {
+  global:
+    slc_cq_get_stats;
+    slc_engine_get_latency;
+    slc_monotonic_now_ns;
+    slc_timer_arm_after_ms;
+    slc_timer_arm_at_ns;
+    slc_timer_arm_op;
+    slc_timer_cancel;
+    slc_timer_create;
+    slc_timer_destroy;
+    slc_timer_options_init;
+} SLUICE_1.6;

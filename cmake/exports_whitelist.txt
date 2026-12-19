@@ -14,12 +14,14 @@ slc_cq_close @@SLUICE_1.3
 slc_cq_create @@SLUICE_1.3
 slc_cq_destroy @@SLUICE_1.3
 slc_cq_drain @@SLUICE_1.3
+slc_cq_get_stats @@SLUICE_1.7
 slc_cq_node_init @@SLUICE_1.3
 slc_cq_options_init @@SLUICE_1.3
 slc_cq_post @@SLUICE_1.3
 slc_engine_create @@SLUICE_1.0
 slc_engine_destroy @@SLUICE_1.0
 slc_engine_drain_trace @@SLUICE_1.6
+slc_engine_get_latency @@SLUICE_1.7
 slc_engine_get_stats @@SLUICE_1.1
 slc_engine_get_trace_mask @@SLUICE_1.6
 slc_engine_in_worker_thread @@SLUICE_1.0
@@ -74,6 +76,7 @@ slc_lane_run_sync @@SLUICE_1.0
 slc_lane_run_sync_prio @@SLUICE_1.2
 slc_lane_set_limit @@SLUICE_1.5
 slc_lane_try_acquire_permit @@SLUICE_1.4
+slc_monotonic_now_ns @@SLUICE_1.7
 slc_op_attrs_init @@SLUICE_1.3
 slc_op_cancel @@SLUICE_1.0
 slc_slot_borrow @@SLUICE_1.0
@@ -81,3 +84,10 @@ slc_slot_unborrow @@SLUICE_1.0
 slc_slot_workspace_ops_init @@SLUICE_1.0
 slc_task_node_init @@SLUICE_1.4
 slc_thread_context_flags @@SLUICE_1.5
+slc_timer_arm_after_ms @@SLUICE_1.7
+slc_timer_arm_at_ns @@SLUICE_1.7
+slc_timer_arm_op @@SLUICE_1.7
+slc_timer_cancel @@SLUICE_1.7
+slc_timer_create @@SLUICE_1.7
+slc_timer_destroy @@SLUICE_1.7
+slc_timer_options_init @@SLUICE_1.7

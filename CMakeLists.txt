@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.8.2 LANGUAGES C CXX)
+project(sluice VERSION 0.9.0 LANGUAGES C CXX)
 
 option(SLUICE_BUILD_SHARED "Build libsluice as a shared library" ON)
 option(SLUICE_BUILD_TESTS "Build Sluice unit and ABI tests" ON)
@@ -30,6 +30,7 @@ set(SLUICE_CORE_SOURCES
     src/core/priority_pool.cc
     src/core/completion_queue.cc
     src/core/op_state.cc
+    src/core/timer_core.cc
     src/core/timer_heap.cc
     src/core/byte_gate.cc
     src/core/resource_lane.cc
@@ -288,7 +289,7 @@ if(SLUICE_BUILD_SHARED)
         endif()
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.6.0
+            MACHO_CURRENT_VERSION 1.7.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
@@ -1545,6 +1546,46 @@ if(SLUICE_BUILD_TESTS)
     )
     target_compile_options(test_v08_abi_v15_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
     add_test(NAME test_v08_abi_v15_compat COMMAND test_v08_abi_v15_compat)
+
+    # SLUICE_1.7 (v0.9.0) Timer, CQ stats, Engine latency & v1.6 compat tests
+    add_executable(test_v09_sluice17_core
+        tests/test_v09_sluice17_core.cc
+        tests/test_v02_alloc_interpose.cc
+    )
+    target_link_libraries(test_v09_sluice17_core PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(test_v09_sluice17_core PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(test_v09_sluice17_core PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    add_test(NAME test_v09_sluice17_core COMMAND test_v09_sluice17_core)
+    set_tests_properties(test_v09_sluice17_core PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v09_c99_timer_stats tests/test_v09_c99_timer_stats.c)
+    target_link_libraries(test_v09_c99_timer_stats PRIVATE Sluice::c)
+    set_target_properties(test_v09_c99_timer_stats PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_v09_c99_timer_stats PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+    add_test(NAME test_v09_c99_timer_stats COMMAND test_v09_c99_timer_stats)
+
+    add_executable(test_v09_abi_v16_compat tests/test_v09_abi_v16_compat.c)
+    target_include_directories(test_v09_abi_v16_compat BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/v1_6)
+    target_link_libraries(test_v09_abi_v16_compat PRIVATE sluice ${CMAKE_DL_LIBS})
+    set_target_properties(test_v09_abi_v16_compat PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_compile_options(test_v09_abi_v16_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+    add_test(NAME test_v09_abi_v16_compat COMMAND test_v09_abi_v16_compat)
 
     foreach(_w2_std 17 20)
         set(_w2_tgt "test_v08_cxx_trace_cxx${_w2_std}")

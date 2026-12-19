@@ -32,12 +32,14 @@ extern "C" {
 #define SLC_ABI_VERSION_1_4             0x00010400u
 #define SLC_ABI_VERSION_1_5             0x00010500u
 #define SLC_ABI_VERSION_1_6             0x00010600u
+#define SLC_ABI_VERSION_1_7             0x00010700u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_5 /* 1.1(32B) -> 1.5(56B) */
 #define SLC_GROUP_STATS_ABI_VERSION     SLC_ABI_VERSION_1_5 /* 1.1(56B) -> 1.5(96B) */
 #define SLC_GATE_STATS_ABI_VERSION      SLC_ABI_VERSION_1_3
 #define SLC_LANE_STATS_ABI_VERSION      SLC_ABI_VERSION_1_5 /* 1.1(56B) -> 1.3(72B) -> 1.5(80B) */
+#define SLC_CQ_STATS_ABI_VERSION        SLC_ABI_VERSION_1_7
 #define SLC_LATENCY_HIST_ABI_VERSION    SLC_ABI_VERSION_1_3
 #define SLC_ABI_MAJOR(ver)              (((uint32_t)(ver)) >> 16)
 #define SLC_LANE_PRIO_DEFAULT           UINT64_C(0x7FFFFFFFFFFFFFFF) /* UINT64_MAX / 2 */
@@ -53,6 +55,7 @@ extern "C" {
 #define SLC_CQ_EVENT_COMMITTER_DONE  ((uint32_t)5u)
 #define SLC_CQ_EVENT_LANE_PERMIT     ((uint32_t)6u)
 #define SLC_CQ_EVENT_COMMITTER_READY ((uint32_t)7u) /* SLUICE_1.5 MANUAL_PULL ready edge */
+#define SLC_CQ_EVENT_TIMER           ((uint32_t)8u) /* SLUICE_1.7 one-shot timer fire/cancel/close */
 
 #define SLC_CQ_FLAG_MORE            ((uint32_t)(1u << 0))
 #define SLC_CQ_FLAG_TRANSIENT_EMPTY ((uint32_t)(1u << 1))
@@ -146,6 +149,7 @@ typedef struct slc_group_s*      slc_group_t;      /* Open -> Sealed -> Drained 
 typedef struct slc_committer_s*  slc_committer_t;  /* Library-owned OrderedCommitter */
 typedef struct slc_op_s*         slc_op_t;         /* Cancellable async operation handle */
 typedef struct slc_cq_s*         slc_cq_t;         /* Lock-free MPSC CompletionQueue (SLUICE_1.3) */
+typedef struct slc_timer_s*      slc_timer_t;      /* Reusable one-shot Timer handle (SLUICE_1.7) */
 
 typedef void (*slc_cq_wake_fn_t)(void* wake_ctx);
 
@@ -271,6 +275,9 @@ typedef struct slc_engine_options_s {
     /* SLUICE_1.6 tail extensions (bytes [64, 72) on LP64/LLP64, [40, 48) on ILP32) */
     uint32_t trace_ring_capacity; /* 0 = disabled (0 alloc); else power-of-2 in [64, 1u << 20] */
     uint32_t trace_init_mask;     /* Initial SLC_TRACE_MASK_*; MUST be 0 when trace_ring_capacity == 0 */
+    /* SLUICE_1.7 tail extensions (bytes [72, 80) on LP64/LLP64, [48, 56) on ILP32) */
+    uint32_t flags;               /* 0 or SLC_FLAG_LATENCY_HIST (1u << 0) */
+    uint32_t reserved0;           /* Must be 0 */
 } slc_engine_options_t;
 
 /* Version & diagnostics */
@@ -1322,6 +1329,93 @@ SLC_API slc_err_t slc_engine_drain_trace(slc_engine_t engine,
                                          size_t* out_count,
                                          uint64_t* out_dropped_total,
                                          uint32_t* out_flags);
+
+/* --- SLUICE_1.7 Public One-Shot Timers, CQ Stats & Opt-In Engine Latency Histograms --- */
+
+#define SLC_TIMER_ARM_RELATIVE_MS ((uint32_t)0u)
+#define SLC_TIMER_ARM_ABSOLUTE_NS ((uint32_t)1u)
+
+/*
+ * Monotonic clock in nanoseconds matching slc_trace_event_t::ts_ns and slc_timer_arm_at_ns.
+ * Lock-free, 0-alloc, safe inside CompletionQueue wake_fn and after POSIX fork().
+ */
+SLC_API uint64_t slc_monotonic_now_ns(void);
+
+typedef void (*slc_timer_fire_fn_t)(void* user_ctx, slc_err_t ec, uint64_t user_tag);
+
+typedef struct slc_timer_options_s {
+    uint32_t            struct_size; /* +0  (4B) */
+    uint32_t            abi_version; /* +4  (4B): SLC_ABI_VERSION_1_7 */
+    slc_timer_fire_fn_t cb_or_null;  /* +8  (8B/4B): mutually exclusive with cq_or_null */
+    slc_cq_t            cq_or_null;  /* +16 (8B/4B): mutually exclusive with cb_or_null */
+    uint32_t            flags;       /* +24 (4B) / +16 (4B): MUST be 0 in 1.7 */
+    uint32_t            reserved0;   /* +28 (4B) / +20 (4B): MUST be 0 */
+} slc_timer_options_t;
+
+/*
+ * Reusable handle-based one-shot timer backed by Engine's single TimerHeap (0 hidden threads).
+ * Pre-reserves one TimerHeap slot on create so arm/cancel/fire perform zero heap allocations.
+ * - Never invokes cb synchronously inside arm_* (even for delay == 0 or past deadline).
+ * - Re-arming from inside callback cb succeeds (0-alloc).
+ * - slc_timer_cancel is Class C (forbidden in wake_fn).
+ * - slc_timer_destroy is Class A (forbidden in IN_WORKER | IN_CALLBACK | IN_TIMER -> WOULD_DEADLOCK).
+ *   Returns SLC_ERR_BUSY while a close notification is in flight or a CQ timer event is undrained.
+ */
+SLC_API slc_err_t slc_timer_options_init(slc_timer_options_t* opts, size_t opts_size);
+SLC_API slc_err_t slc_timer_create(slc_engine_t eng,
+                                   const slc_timer_options_t* opts,
+                                   slc_timer_t* out_timer);
+SLC_API slc_err_t slc_timer_arm_after_ms(slc_timer_t timer,
+                                         uint64_t delay_ms,
+                                         void* user_ctx,
+                                         uint64_t user_tag);
+SLC_API slc_err_t slc_timer_arm_at_ns(slc_timer_t timer,
+                                      uint64_t deadline_abs_ns,
+                                      void* user_ctx,
+                                      uint64_t user_tag);
+SLC_API slc_err_t slc_timer_cancel(slc_timer_t timer, bool* out_was_armed);
+SLC_API slc_err_t slc_timer_destroy(slc_timer_t timer);
+
+/*
+ * Zero-alloc inline one-shot timer operation backed by Engine's single DeadlineRbTree.
+ * Supports concurrent sleeps via caller-owned slc_op_storage_t and cancellation via slc_op_cancel().
+ * Delivers SLC_OK on fire, SLC_ERR_CANCELLED on cancel, SLC_ERR_ENGINE_CLOSING on Engine close.
+ * Always returns SLC_PENDING on acceptance (never invokes cb synchronously).
+ */
+SLC_API slc_err_t slc_timer_arm_op(slc_engine_t eng,
+                                   uint64_t delay_ms_or_abs_ns,
+                                   uint32_t arm_mode,
+                                   const slc_op_attrs_t* attrs_or_null,
+                                   slc_op_storage_t* storage,
+                                   slc_timer_fire_fn_t cb_or_null,
+                                   void* cb_or_cq_ctx,
+                                   slc_op_t* out_op);
+
+/* Lock-free CompletionQueue observation snapshot (72B, align 8, zero implicit padding). */
+typedef struct slc_cq_stats_s {
+    uint32_t struct_size;           /* +0  (4B): caller sizeof(slc_cq_stats_t) */
+    uint32_t abi_version;           /* +4  (4B): in/out SLC_ABI_VERSION_1_7 */
+    uint32_t closed;                /* +8  (4B): 1 if slc_cq_close() called, else 0 */
+    uint32_t reserved0;             /* +12 (4B): always 0 */
+    uint64_t active_bindings;       /* +16 (8B): live bindings + undrained events */
+    uint64_t pending_events;        /* +24 (8B): saturating(posted_events - popped_events) */
+    uint64_t posted_events;         /* +32 (8B): total enqueue_link() commits */
+    uint64_t popped_events;         /* +40 (8B): total events drained via slc_cq_drain() */
+    uint64_t dropped_events;        /* +48 (8B): always 0 for unbounded intrusive MPSC */
+    uint64_t wake_count;            /* +56 (8B): total wake_fn edge triggers */
+    uint64_t transient_empty_count; /* +64 (8B): drain calls returning TRANSIENT_EMPTY */
+} slc_cq_stats_t;
+
+SLC_API slc_err_t slc_cq_get_stats(slc_cq_t cq, slc_cq_stats_t* out_stats);
+
+/*
+ * Lock-free Engine queue-wait and task-execution latency histograms.
+ * Returns zeroed histograms with SLC_OK when SLC_FLAG_LATENCY_HIST was not enabled at create time.
+ * Either output pointer may be NULL, but not both (returns SLC_ERR_INVALID_ARG).
+ */
+SLC_API slc_err_t slc_engine_get_latency(slc_engine_t engine,
+                                         slc_latency_hist_t* out_queue_wait_hist,
+                                         slc_latency_hist_t* out_exec_hist);
 
 #ifdef __cplusplus
 }

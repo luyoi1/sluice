@@ -15,12 +15,14 @@ EXPORTS
     slc_cq_create
     slc_cq_destroy
     slc_cq_drain
+    slc_cq_get_stats
     slc_cq_node_init
     slc_cq_options_init
     slc_cq_post
     slc_engine_create
     slc_engine_destroy
     slc_engine_drain_trace
+    slc_engine_get_latency
     slc_engine_get_stats
     slc_engine_get_trace_mask
     slc_engine_in_worker_thread
@@ -75,6 +77,7 @@ EXPORTS
     slc_lane_run_sync_prio
     slc_lane_set_limit
     slc_lane_try_acquire_permit
+    slc_monotonic_now_ns
     slc_op_attrs_init
     slc_op_cancel
     slc_slot_borrow
@@ -82,3 +85,10 @@ EXPORTS
     slc_slot_workspace_ops_init
     slc_task_node_init
     slc_thread_context_flags
+    slc_timer_arm_after_ms
+    slc_timer_arm_at_ns
+    slc_timer_arm_op
+    slc_timer_cancel
+    slc_timer_create
+    slc_timer_destroy
+    slc_timer_options_init

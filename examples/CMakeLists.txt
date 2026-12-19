@@ -188,3 +188,16 @@ if(SLUICE_BUILD_ASIO_TESTS)
     sluice_apply_coro_ubsan_workaround(example_asio_coro_pipeline)
     add_test(NAME example_asio_coro_pipeline COMMAND example_asio_coro_pipeline)
 endif()
+
+if(TARGET Sluice::net AND TARGET Sluice::micro AND TARGET Sluice::coro_ext AND TARGET Sluice::telemetry AND TARGET Sluice::control)
+    add_executable(example_fullstack_edge_gateway "${PROJECT_SOURCE_DIR}/examples/fullstack_edge_gateway_demo.cc")
+    target_link_libraries(example_fullstack_edge_gateway PRIVATE
+        Sluice::net Sluice::micro Sluice::coro_ext Sluice::telemetry Sluice::control Threads::Threads)
+    set_target_properties(example_fullstack_edge_gateway PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(example_fullstack_edge_gateway PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS} $<$<BOOL:${MSVC}>:/WX>)
+    sluice_apply_coro_ubsan_workaround(example_fullstack_edge_gateway)
+    add_test(NAME example_fullstack_edge_gateway COMMAND example_fullstack_edge_gateway)
+    set_tests_properties(example_fullstack_edge_gateway PROPERTIES LABELS "mod_fullstack" TIMEOUT 30)
+endif()

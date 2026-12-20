@@ -375,13 +375,16 @@ template <std::size_t SlabBytes, std::size_t RingEntries>
     if (!pr) {
         co_return pr.error();
     }
-    if (!pr->from_pbuf_ring) {
-        co_return cxx::Error::invalid_arg;
-    }
     if (pr->bytes == 0u) {
-        ring.release_raw(pr->bid);
+        if (pr->from_pbuf_ring) {
+            ring.release_raw(pr->bid);
+        }
         (void)lease.reset();
         co_return LeasedBuf{};
+    }
+    if (!pr->from_pbuf_ring) {
+        (void)lease.reset();
+        co_return cxx::Error::invalid_arg;
     }
 
     LeasedBuf buf = ring.make_leased_buf(pr->bid, pr->bytes, std::move(lease));

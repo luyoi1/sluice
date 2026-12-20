@@ -152,15 +152,25 @@ struct InFlightReq {
     bool                    in_use = false;
     bool                    is_read = false;
     bool                    cancel_submitted = false;
+    bool                    cancel_retry_counted = false;
+    bool                    cancel_unlinked = false;
+    bool                    cqe_done = false;
+    bool                    closed_by_fd = false;
+    bool                    suspend_cancelling = false;
+    bool                    rearm_after_suspend_cancel = false;
+    bool                    suspended_cqe_held = false;
     bool                    used_send_zc = false;
     bool                    awaiting_notif = false;
+    bool                    notif_done = false;
     bool                    primary_done = false;
     bool                    primary_has_err = false;
     cxx::Error              primary_err = cxx::Error::internal;
     int32_t                 primary_os_err = 0;
     std::size_t             primary_bytes = 0u;
+    int32_t                 primary_accepted_fd = -1;
     uint16_t                primary_flags = 0u;
     uint16_t                primary_bid = 0u;
+    uint16_t                pbuf_bgid = 0u;
     struct sockaddr_storage addr_ss{};
     socklen_t               addr_len = 0u;
     struct iovec            iov{};
@@ -174,6 +184,7 @@ struct PbufRingSlot {
     uint16_t                mask = 0u;
     uint16_t                tail = 0u;
     uint32_t                buf_bytes = 0u;
+    std::byte*              base_addr = nullptr;
     void*                   ring_mem = nullptr;
     std::size_t             ring_mem_sz = 0u;
     struct io_uring_buf_ring* br = nullptr;
@@ -212,6 +223,7 @@ struct UringState {
     uint32_t                req_cap = 0u;
     uint32_t                req_free_head = kInvalidReq;
     uint32_t                req_in_use = 0u;
+    uint32_t                pending_cancel_retries = 0u;
 
     PbufRingSlot            pbufs[kMaxPbufGroups]{};
 
@@ -283,15 +295,25 @@ struct UringState {
         r.in_use = true;
         r.is_read = false;
         r.cancel_submitted = false;
+        r.cancel_retry_counted = false;
+        r.cancel_unlinked = false;
+        r.cqe_done = false;
+        r.closed_by_fd = false;
+        r.suspend_cancelling = false;
+        r.rearm_after_suspend_cancel = false;
+        r.suspended_cqe_held = false;
         r.used_send_zc = false;
         r.awaiting_notif = false;
+        r.notif_done = false;
         r.primary_done = false;
         r.primary_has_err = false;
         r.primary_err = cxx::Error::internal;
         r.primary_os_err = 0;
         r.primary_bytes = 0u;
+        r.primary_accepted_fd = -1;
         r.primary_flags = 0u;
         r.primary_bid = 0u;
+        r.pbuf_bgid = 0u;
         r.addr_len = 0u;
         r.user_data = encode_req_udata(r.gen, idx);
         ++req_in_use;
@@ -303,15 +325,47 @@ struct UringState {
             return;
         }
         InFlightReq& r = reqs[idx];
+        if (r.cancel_retry_counted) {
+            r.cancel_retry_counted = false;
+            if (pending_cancel_retries > 0u) {
+                --pending_cancel_retries;
+            }
+        }
         r.in_use = false;
         r.op = nullptr;
         r.cancel_submitted = false;
+        r.cancel_unlinked = false;
+        r.cqe_done = false;
+        r.closed_by_fd = false;
+        r.suspend_cancelling = false;
+        r.rearm_after_suspend_cancel = false;
+        r.suspended_cqe_held = false;
         r.awaiting_notif = false;
+        r.notif_done = false;
         r.primary_done = false;
+        r.primary_accepted_fd = -1;
         r.gen = next_req_generation(r.gen);
         r.next_free = req_free_head;
         req_free_head = idx;
         --req_in_use;
+    }
+
+    void replenish_orphan_pbuf(uint16_t bgid, uint16_t bid) noexcept {
+        PbufRingSlot* ps = find_pbuf(bgid);
+        if (ps == nullptr || ps->br == nullptr || ps->base_addr == nullptr || bid >= ps->entries) {
+            return;
+        }
+        auto* br_bufs = static_cast<struct io_uring_buf*>(ps->ring_mem);
+        auto* br_tail = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ps->ring_mem) + 14u);
+        const uint16_t idx = static_cast<uint16_t>(ps->tail & ps->mask);
+        struct io_uring_buf& b = br_bufs[idx];
+        b.addr = reinterpret_cast<uint64_t>(
+            ps->base_addr + static_cast<std::size_t>(bid) * ps->buf_bytes);
+        b.len = ps->buf_bytes;
+        b.bid = bid;
+        ps->tail = static_cast<uint16_t>(ps->tail + 1u);
+        __atomic_store_n(br_tail, ps->tail, __ATOMIC_RELEASE);
+        zc_stats.pbuf_replenishes += 1u;
     }
 
     uint32_t find_req_for_op(const IoOpNode* target) const noexcept {
@@ -378,6 +432,32 @@ struct UringState {
         sqe->addr = target_udata;
         sqe->user_data = kCancelTagBit | static_cast<uint64_t>(req_idx);
         return true;
+    }
+
+    bool retry_pending_cancels(int ring_fd) noexcept {
+        if (pending_cancel_retries == 0u) {
+            return false;
+        }
+        bool any = false;
+        for (uint32_t i = 0u; i < req_cap && pending_cancel_retries > 0u; ++i) {
+            InFlightReq& r = reqs[i];
+            if (!r.in_use || !r.cancel_retry_counted) {
+                continue;
+            }
+            if (r.cancel_submitted || r.cqe_done || r.primary_done) {
+                r.cancel_retry_counted = false;
+                --pending_cancel_retries;
+                continue;
+            }
+            if (!submit_async_cancel(ring_fd, r.user_data, i)) {
+                break;
+            }
+            r.cancel_submitted = true;
+            r.cancel_retry_counted = false;
+            --pending_cancel_retries;
+            any = true;
+        }
+        return any;
     }
 
     void probe_capabilities(int ring_fd) noexcept {
@@ -452,6 +532,21 @@ struct UringState {
 
 inline bool prepare_sqe_for_op(
     UringState& st, int ring_fd, FdSlot& slot, InFlightReq& req, IoOpNode& op) noexcept {
+    if (op.kind == IoOpKind::none) {
+        return false;
+    }
+    socklen_t pre_slen = 0u;
+    if (op.kind == IoOpKind::send_to) {
+        if (op.addr_ptr == nullptr) {
+            return false;
+        }
+        const SocketAddr peer = *static_cast<const SocketAddr*>(op.addr_ptr);
+        std::memset(&req.addr_ss, 0, sizeof(req.addr_ss));
+        if (!detail::endpoint_to_sockaddr(peer, req.addr_ss, pre_slen)) {
+            return false;
+        }
+    }
+
     struct io_uring_sqe* sqe = st.get_sqe();
     if (sqe == nullptr) {
         (void)st.flush_sq(ring_fd);
@@ -489,6 +584,7 @@ inline bool prepare_sqe_for_op(
         if ((op.flags & kIoOpFlagUsePbufRing) != 0u && st.caps.has_pbuf_ring) {
             const PbufRingSlot* ps = st.find_pbuf(op.pbuf_bgid);
             if (ps != nullptr) {
+                req.pbuf_bgid = op.pbuf_bgid;
                 sqe->opcode = IORING_OP_RECV;
                 sqe->flags |= IOSQE_BUFFER_SELECT;
                 sqe->buf_group = op.pbuf_bgid;
@@ -556,21 +652,12 @@ inline bool prepare_sqe_for_op(
         return true;
 
     case IoOpKind::send_to: {
-        if (op.addr_ptr == nullptr) {
-            return false;
-        }
-        const SocketAddr peer = *static_cast<const SocketAddr*>(op.addr_ptr);
-        std::memset(&req.addr_ss, 0, sizeof(req.addr_ss));
-        socklen_t slen = 0u;
-        if (!detail::endpoint_to_sockaddr(peer, req.addr_ss, slen)) {
-            return false;
-        }
-        req.addr_len = slen;
+        req.addr_len = pre_slen;
         req.iov.iov_base = const_cast<void*>(op.buf_ptr);
         req.iov.iov_len = op.buf_len;
         std::memset(&req.msg, 0, sizeof(req.msg));
         req.msg.msg_name = &req.addr_ss;
-        req.msg.msg_namelen = slen;
+        req.msg.msg_namelen = pre_slen;
         req.msg.msg_iov = &req.iov;
         req.msg.msg_iovlen = 1u;
         sqe->opcode = IORING_OP_SENDMSG;
@@ -582,6 +669,8 @@ inline bool prepare_sqe_for_op(
 
     case IoOpKind::none:
     default:
+        --st.sq_pending_tail;
+        --st.sq_unsubmitted;
         return false;
     }
 }
@@ -624,53 +713,161 @@ void process_single_cqe(
     InFlightReq& req = st.reqs[req_idx];
     IoOpNode* const op = req.op;
 
+    auto retire_terminal_req = [&]() noexcept {
+        req.cqe_done = true;
+        if (op == nullptr) {
+            if (req.primary_accepted_fd >= 0) {
+                int32_t ce = 0;
+                (void)SocketApi::close_raw(req.primary_accepted_fd, ce);
+                req.primary_accepted_fd = -1;
+            }
+            if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                st.replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+            }
+            st.free_req(req_idx);
+            return;
+        }
+
+        // Check read-suspension state before unlinking/retiring an active read op.
+        if (!req.closed_by_fd && req.is_read &&
+            slots != nullptr && req.slot_idx < slot_cap) {
+            FdSlot& slot = slots[req.slot_idx];
+            if ((slot.flags & kSlotInUse) != 0u &&
+                slot.generation == req.slot_gen &&
+                slot.read_op == op &&
+                op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                const bool is_suspend_ecanceled =
+                    req.suspend_cancelling && req.primary_has_err && req.primary_os_err == ECANCELED;
+                if ((slot.flags & kSlotReadSuspended) != 0u) {
+                    if (is_suspend_ecanceled) {
+                        // In-flight read SQE cleanly aborted for suspend_read(): free req & wait for resume_read().
+                        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                        st.free_req(req_idx);
+                        return;
+                    }
+                    // Data/EOF arrived before ASYNC_CANCEL took effect: hold CQE until resume_read()!
+                    req.suspended_cqe_held = true;
+                    return;
+                }
+                if (is_suspend_ecanceled && req.rearm_after_suspend_cancel) {
+                    // resume_read() already ran before the suspend-cancel CQE arrived: re-issue SQE!
+                    st.free_req(req_idx);
+                    const uint32_t nidx = st.alloc_req();
+                    if (nidx != kInvalidReq) {
+                        InFlightReq& nreq = st.reqs[nidx];
+                        nreq.slot_idx = slot.fd >= 0 ? op->slot_idx : kInvalidSlot;
+                        nreq.slot_gen = op->slot_gen;
+                        nreq.op = op;
+                        nreq.is_read = true;
+                        if (prepare_sqe_for_op(st, reactor.native_kq_fd(), slot, nreq, *op)) {
+                            slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
+                            st.publish_sq_tail();
+                            return;
+                        }
+                        st.free_req(nidx);
+                    }
+                }
+            }
+        }
+
+        // Unlink from FdSlot now that the kernel SQE (and any SEND_ZC NOTIF) has terminated.
+        if (slots != nullptr && req.slot_idx < slot_cap) {
+            FdSlot& slot = slots[req.slot_idx];
+            if ((slot.flags & kSlotInUse) != 0u && slot.generation == req.slot_gen) {
+                if (slot.read_op == op) {
+                    slot.read_op = nullptr;
+                    slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                } else if (slot.write_op == op) {
+                    slot.write_op = nullptr;
+                    slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
+                }
+            }
+        }
+
+        if (req.closed_by_fd) {
+            if (req.primary_accepted_fd >= 0) {
+                int32_t ce = 0;
+                (void)SocketApi::close_raw(req.primary_accepted_fd, ce);
+                req.primary_accepted_fd = -1;
+            }
+            if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                st.replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+            }
+            op->cancel_reg.unregister();
+            op->has_error = true;
+            op->result_err = cxx::Error::cancelled;
+            op->result_os_err = ECANCELED;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            reactor_sub(active_ops, uint32_t{1u});
+            st.free_req(req_idx);
+            reactor.enqueue_local_ready(op);
+            return;
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            op->cancel_reg.unregister();
+            op->has_error = req.primary_has_err;
+            op->result_err = req.primary_err;
+            op->result_os_err = req.primary_os_err;
+            op->result_bytes = req.primary_bytes;
+            op->accepted_fd = req.primary_accepted_fd;
+            op->result_flags = req.primary_flags;
+            op->result_buf_id = req.primary_bid;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            reactor_sub(active_ops, uint32_t{1u});
+            st.free_req(req_idx);
+            reactor.enqueue_local_ready(op);
+            return;
+        }
+
+        if (expected == static_cast<uint8_t>(IoOpState::cancelled)) {
+            // Dual-end rendezvous: ONLY retire & resume if drain_cancel_queue() ALREADY unlinked
+            // `op` from `cancel_head_`! Otherwise leave `req` parked with `cqe_done = true` so
+            // `drain_cancel_queue()` will retire `op` safely after unlinking it.
+            if (!req.cancel_unlinked) {
+                return;
+            }
+            op->cancel_reg.unregister();
+            if (!req.primary_has_err && (req.primary_bytes > 0u || req.primary_accepted_fd >= 0)) {
+                op->has_error = false;
+                op->result_bytes = req.primary_bytes;
+                op->accepted_fd = req.primary_accepted_fd;
+                op->result_flags = req.primary_flags;
+                op->result_buf_id = req.primary_bid;
+                op->io_transferred_before_cancel = true;
+            } else if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                st.replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+            }
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            reactor_sub(active_ops, uint32_t{1u});
+            reactor_add(ops_cancelled, uint64_t{1u});
+            st.free_req(req_idx);
+            reactor.enqueue_local_ready(op);
+            return;
+        }
+
+        if (req.primary_accepted_fd >= 0) {
+            int32_t ce = 0;
+            (void)SocketApi::close_raw(req.primary_accepted_fd, ce);
+            req.primary_accepted_fd = -1;
+        }
+        if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+            st.replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+        }
+        st.free_req(req_idx);
+    };
+
     // Secondary notification CQE for IORING_OP_SEND_ZC:
     // ONLY NOW is it safe to release the caller's frame/buffer and retire the op!
     if ((cqe.flags & IORING_CQE_F_NOTIF) != 0u) {
         st.zc_stats.send_zc_notifs += 1u;
         req.awaiting_notif = false;
+        req.notif_done = true;
         if (req.primary_done) {
-            if (op != nullptr) {
-                const uint8_t cur_state = op->state.load(std::memory_order_acquire);
-                if (slots != nullptr && req.slot_idx < slot_cap) {
-                    FdSlot& slot = slots[req.slot_idx];
-                    if ((slot.flags & kSlotInUse) != 0u && slot.generation == req.slot_gen) {
-                        if (slot.read_op == op) {
-                            slot.read_op = nullptr;
-                            slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
-                        } else if (slot.write_op == op) {
-                            slot.write_op = nullptr;
-                            slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
-                        }
-                    }
-                }
-                if (cur_state == static_cast<uint8_t>(IoOpState::cancelled)) {
-                    if (!req.primary_has_err && req.primary_bytes > 0u) {
-                        op->has_error = false;
-                        op->result_bytes = req.primary_bytes;
-                        op->io_transferred_before_cancel = true;
-                    }
-                    op->cancel_reg.unregister();
-                    op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-                    reactor_sub(active_ops, uint32_t{1u});
-                    reactor_add(ops_cancelled, uint64_t{1u});
-                    st.free_req(req_idx);
-                    reactor.enqueue_local_ready(op);
-                } else {
-                    op->has_error = req.primary_has_err;
-                    op->result_err = req.primary_err;
-                    op->result_os_err = req.primary_os_err;
-                    op->result_bytes = req.primary_bytes;
-                    op->result_flags = req.primary_flags;
-                    op->cancel_reg.unregister();
-                    op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-                    reactor_sub(active_ops, uint32_t{1u});
-                    st.free_req(req_idx);
-                    reactor.enqueue_local_ready(op);
-                }
-            } else {
-                st.free_req(req_idx);
-            }
+            retire_terminal_req();
         }
         return;
     }
@@ -686,13 +883,13 @@ void process_single_cqe(
 
     const int32_t res = cqe.res;
     if (op == nullptr) {
-        if ((cqe.flags & IORING_CQE_F_MORE) != 0u) {
+        if ((cqe.flags & IORING_CQE_F_MORE) != 0u && !req.notif_done) {
             req.primary_done = true;
             req.awaiting_notif = true;
             return;
         }
         if (res >= 0 && (cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
-            // Buffer group was consumed without an owner; replenish wouldn't know addr without lookup.
+            st.replenish_orphan_pbuf(req.pbuf_bgid, static_cast<uint16_t>(cqe.flags >> 16u));
         }
         st.free_req(req_idx);
         return;
@@ -815,68 +1012,22 @@ void process_single_cqe(
         }
     }
 
-    // If kernel signaled IORING_CQE_F_MORE on SEND_ZC, defer retirement until IORING_CQE_F_NOTIF!
-    if (req.used_send_zc && (cqe.flags & IORING_CQE_F_MORE) != 0u) {
-        req.primary_done = true;
+    req.primary_done = true;
+    req.primary_has_err = has_err;
+    req.primary_err = local_err;
+    req.primary_os_err = os_err;
+    req.primary_bytes = bytes;
+    req.primary_accepted_fd = accepted_fd;
+    req.primary_flags = res_flags;
+    req.primary_bid = res_bid;
+
+    // If kernel signaled IORING_CQE_F_MORE on SEND_ZC (and NOTIF hasn't arrived early), defer retirement!
+    if (req.used_send_zc && (cqe.flags & IORING_CQE_F_MORE) != 0u && !req.notif_done) {
         req.awaiting_notif = true;
-        req.primary_has_err = has_err;
-        req.primary_err = local_err;
-        req.primary_os_err = os_err;
-        req.primary_bytes = bytes;
-        req.primary_flags = res_flags;
-        req.primary_bid = res_bid;
         return;
     }
 
-    // Terminal CQE for this op: unlink from FdSlot first.
-    if (slots != nullptr && req.slot_idx < slot_cap) {
-        FdSlot& slot = slots[req.slot_idx];
-        if ((slot.flags & kSlotInUse) != 0u && slot.generation == req.slot_gen) {
-            if (slot.read_op == op) {
-                slot.read_op = nullptr;
-                slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
-            } else if (slot.write_op == op) {
-                slot.write_op = nullptr;
-                slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
-            }
-        }
-    }
-
-    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-    if (op->state.compare_exchange_strong(
-            expected, static_cast<uint8_t>(IoOpState::completed),
-            std::memory_order_acq_rel, std::memory_order_acquire)) {
-        op->has_error = has_err;
-        op->result_err = local_err;
-        op->result_os_err = os_err;
-        op->result_bytes = bytes;
-        op->accepted_fd = accepted_fd;
-        op->result_flags = res_flags;
-        op->result_buf_id = res_bid;
-        op->cancel_reg.unregister();
-        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        reactor_sub(active_ops, uint32_t{1u});
-        st.free_req(req_idx);
-        reactor.enqueue_local_ready(op);
-    } else if (expected == static_cast<uint8_t>(IoOpState::cancelled)) {
-        // CQE arrived for a cancelled op: NOW it is safe to retire & resume!
-        if (!has_err && (bytes > 0u || accepted_fd >= 0)) {
-            op->has_error = false;
-            op->result_bytes = bytes;
-            op->accepted_fd = accepted_fd;
-            op->result_flags = res_flags;
-            op->result_buf_id = res_bid;
-            op->io_transferred_before_cancel = true;
-        }
-        op->cancel_reg.unregister();
-        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        reactor_sub(active_ops, uint32_t{1u});
-        reactor_add(ops_cancelled, uint64_t{1u});
-        st.free_req(req_idx);
-        reactor.enqueue_local_ready(op);
-    } else {
-        st.free_req(req_idx);
-    }
+    retire_terminal_req();
 }
 
 } // namespace
@@ -1197,7 +1348,6 @@ cxx::Status Reactor::register_pbuf_ring(
         b.addr = reinterpret_cast<uint64_t>(base_addr + static_cast<std::size_t>(i) * buf_bytes);
         b.len = buf_bytes;
         b.bid = i;
-        b.resv = 0u;
     }
     __atomic_store_n(br_tail, entries, __ATOMIC_RELEASE);
 
@@ -1222,6 +1372,7 @@ cxx::Status Reactor::register_pbuf_ring(
     ps->mask = mask;
     ps->tail = entries;
     ps->buf_bytes = buf_bytes;
+    ps->base_addr = base_addr;
     ps->ring_mem = mem;
     ps->ring_mem_sz = ring_sz;
     ps->br = static_cast<struct io_uring_buf_ring*>(mem);
@@ -1264,7 +1415,6 @@ void Reactor::replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint3
     b.addr = reinterpret_cast<uint64_t>(addr);
     b.len = buf_bytes;
     b.bid = bid;
-    b.resv = 0u;
     ps->tail = static_cast<uint16_t>(ps->tail + 1u);
     __atomic_store_n(br_tail, ps->tail, __ATOMIC_RELEASE);
     st->zc_stats.pbuf_replenishes += 1u;
@@ -1398,17 +1548,15 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
             return;
         }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-        const bool won_cas = op->state.compare_exchange_strong(
-            expected, static_cast<uint8_t>(IoOpState::cancelled),
+        const bool close_won_cas = op->state.compare_exchange_strong(
+            expected, static_cast<uint8_t>(IoOpState::completed),
             std::memory_order_acq_rel, std::memory_order_acquire);
-        if (won_cas) {
-            op->has_error = true;
-            op->result_err = cxx::Error::cancelled;
-            op->result_os_err = ECANCELED;
-        }
         if (st == nullptr) {
-            if (won_cas) {
+            if (close_won_cas) {
                 op->cancel_reg.unregister();
+                op->has_error = true;
+                op->result_err = cxx::Error::cancelled;
+                op->result_os_err = ECANCELED;
                 op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
                 reactor_sub(active_ops_, uint32_t{1u});
                 enqueue_local_ready(op);
@@ -1418,8 +1566,11 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 
         const uint32_t req_idx = st->find_req_for_op(op);
         if (req_idx == kInvalidReq) {
-            if (won_cas) {
+            if (close_won_cas) {
                 op->cancel_reg.unregister();
+                op->has_error = true;
+                op->result_err = cxx::Error::cancelled;
+                op->result_os_err = ECANCELED;
                 op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
                 reactor_sub(active_ops_, uint32_t{1u});
                 enqueue_local_ready(op);
@@ -1427,14 +1578,51 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
             return;
         }
 
-        if (!st->reqs[req_idx].cancel_submitted) {
-            st->reqs[req_idx].cancel_submitted = true;
-            (void)st->submit_async_cancel(kq_fd_, st->reqs[req_idx].user_data, req_idx);
+        const uint32_t req_gen = st->reqs[req_idx].gen;
+        if (close_won_cas) {
+            st->reqs[req_idx].closed_by_fd = true;
+            if (st->reqs[req_idx].cqe_done) {
+                InFlightReq& req = st->reqs[req_idx];
+                if (req.primary_accepted_fd >= 0) {
+                    int32_t ce = 0;
+                    (void)SocketApi::close_raw(req.primary_accepted_fd, ce);
+                    req.primary_accepted_fd = -1;
+                }
+                if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                    st->replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+                }
+                op->cancel_reg.unregister();
+                op->has_error = true;
+                op->result_err = cxx::Error::cancelled;
+                op->result_os_err = ECANCELED;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                reactor_sub(active_ops_, uint32_t{1u});
+                st->free_req(req_idx);
+                enqueue_local_ready(op);
+                return;
+            }
         }
-        (void)st->flush_sq(kq_fd_);
 
-        // Synchronously reap CQEs until this op's kernel SQE (and any SEND_ZC notif) is retired.
-        while (st->find_req_for_op(op) != kInvalidReq) {
+        // Synchronously submit ASYNC_CANCEL (retrying if SQ was full) and reap CQEs until
+        // the kernel SQE (and any SEND_ZC NOTIF) has terminated (`cqe_done`).
+        // Note: if `close_won_cas == false` (`cancel_head_` owns `op`), `process_single_cqe`
+        // leaves `op` unretired until `drain_cancel_queue()` unlinks it from `cancel_head_`.
+        while (st->reqs[req_idx].in_use &&
+               st->reqs[req_idx].gen == req_gen &&
+               !st->reqs[req_idx].cqe_done) {
+            InFlightReq& req = st->reqs[req_idx];
+            if (!req.cancel_submitted && !req.primary_done) {
+                if (st->submit_async_cancel(kq_fd_, req.user_data, req_idx)) {
+                    req.cancel_submitted = true;
+                    if (req.cancel_retry_counted) {
+                        req.cancel_retry_counted = false;
+                        if (st->pending_cancel_retries > 0u) {
+                            --st->pending_cancel_retries;
+                        }
+                    }
+                }
+            }
+            (void)st->flush_sq(kq_fd_);
             uint32_t cq_head = *st->cq_khead;
             const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
             if (cq_head == cq_tail) {
@@ -1503,6 +1691,21 @@ cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
         reactor_add(read_throttles_, uint64_t{1u});
     }
     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadSuspended);
+    auto* st = static_cast<UringState*>(backend_state_);
+    if (st != nullptr && slot->read_op != nullptr) {
+        const uint32_t req_idx = st->find_req_for_op(slot->read_op);
+        if (req_idx != kInvalidReq) {
+            InFlightReq& req = st->reqs[req_idx];
+            req.rearm_after_suspend_cancel = false;
+            if (!req.cqe_done && !req.cancel_submitted && !req.suspend_cancelling) {
+                if (st->submit_async_cancel(kq_fd_, req.user_data, req_idx)) {
+                    req.suspend_cancelling = true;
+                    req.cancel_submitted = true;
+                    st->publish_sq_tail();
+                }
+            }
+        }
+    }
     return cxx::Status::ok();
 }
 
@@ -1518,6 +1721,57 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
         reactor_add(read_resumes_, uint64_t{1u});
     }
     slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadSuspended);
+
+    auto* st = static_cast<UringState*>(backend_state_);
+    IoOpNode* const op = slot->read_op;
+    if (st != nullptr && op != nullptr &&
+        op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+        const uint32_t req_idx = st->find_req_for_op(op);
+        if (req_idx != kInvalidReq) {
+            InFlightReq& req = st->reqs[req_idx];
+            if (req.suspended_cqe_held) {
+                req.suspended_cqe_held = false;
+                uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                if (op->state.compare_exchange_strong(
+                        expected, static_cast<uint8_t>(IoOpState::completed),
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    slot->read_op = nullptr;
+                    slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
+                    op->cancel_reg.unregister();
+                    op->has_error = req.primary_has_err;
+                    op->result_err = req.primary_err;
+                    op->result_os_err = req.primary_os_err;
+                    op->result_bytes = req.primary_bytes;
+                    op->accepted_fd = req.primary_accepted_fd;
+                    op->result_flags = req.primary_flags;
+                    op->result_buf_id = req.primary_bid;
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    reactor_sub(active_ops_, uint32_t{1u});
+                    st->free_req(req_idx);
+                    enqueue_local_ready(op);
+                }
+            } else if (req.suspend_cancelling && !req.cqe_done) {
+                req.rearm_after_suspend_cancel = true;
+            }
+        } else {
+            // Re-arm SQE for read_op whose prior SQE was cancelled by suspend_read().
+            const uint32_t nidx = st->alloc_req();
+            if (nidx != kInvalidReq) {
+                InFlightReq& nreq = st->reqs[nidx];
+                nreq.slot_idx = slot_idx;
+                nreq.slot_gen = gen;
+                nreq.op = op;
+                nreq.is_read = true;
+                if (prepare_sqe_for_op(*st, kq_fd_, *slot, nreq, *op)) {
+                    slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadRegistered | kSlotReadInKq);
+                    st->publish_sq_tail();
+                } else {
+                    st->free_req(nidx);
+                }
+            }
+        }
+    }
     return cxx::Status::ok();
 }
 
@@ -1567,6 +1821,22 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
         return false;
     }
 
+    InFlightReq& req = st->reqs[req_idx];
+    req.slot_idx = slot_idx;
+    req.slot_gen = gen;
+    req.op = op;
+    req.is_read = is_read;
+
+    // Validate & allocate unsubmitted tip SQE BEFORE registering cancel_reg so a failed
+    // arm_op() can NEVER leave `op` pushed onto `cancel_head_`.
+    if (!prepare_sqe_for_op(*st, kq_fd_, *slot, req, *op)) {
+        st->free_req(req_idx);
+        op->has_error = true;
+        op->result_err = cxx::Error::invalid_arg;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+
     op->reactor = this;
     op->slot_idx = slot_idx;
     op->slot_gen = gen;
@@ -1577,6 +1847,13 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
     if (op->cancel_token.valid()) {
         if (!op->cancel_reg.try_register(
                 op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
+            // Token was pre-cancelled (`on_op_cancel_trampoline` did NOT fire).
+            // Roll back the unsubmitted tip SQE (`publish_sq_tail()` has not been called yet).
+            if (req.used_send_zc && st->zc_stats.send_zc_ops > 0u) {
+                --st->zc_stats.send_zc_ops;
+            }
+            --st->sq_pending_tail;
+            --st->sq_unsubmitted;
             *slot_op = nullptr;
             st->free_req(req_idx);
             reactor_sub(active_ops_, uint32_t{1u});
@@ -1585,23 +1862,6 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
             op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
             return false;
         }
-    }
-
-    InFlightReq& req = st->reqs[req_idx];
-    req.slot_idx = slot_idx;
-    req.slot_gen = gen;
-    req.op = op;
-    req.is_read = is_read;
-
-    if (!prepare_sqe_for_op(*st, kq_fd_, *slot, req, *op)) {
-        op->cancel_reg.unregister();
-        *slot_op = nullptr;
-        st->free_req(req_idx);
-        reactor_sub(active_ops_, uint32_t{1u});
-        op->has_error = true;
-        op->result_err = cxx::Error::invalid_arg;
-        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        return false;
     }
 
     if (is_read) {
@@ -1655,31 +1915,65 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
     auto* st = static_cast<UringState*>(backend_state_);
     std::size_t count = 0u;
     bool submitted_cancel = false;
+    if (st != nullptr && st->pending_cancel_retries > 0u) {
+        if (st->retry_pending_cancels(kq_fd_)) {
+            submitted_cancel = true;
+        }
+    }
 
     while (rev != nullptr) {
         IoOpNode* const op = rev;
         rev = op->next_cancel;
         op->next_cancel = nullptr;
 
-        // If this op was already retired by a CQE (or close_fd), skip safely.
-        const uint8_t cur_state = op->state.load(std::memory_order_acquire);
-        if (cur_state != static_cast<uint8_t>(IoOpState::cancelled)) {
-            continue;
-        }
-
         if (st != nullptr) {
             const uint32_t req_idx = st->find_req_for_op(op);
             if (req_idx != kInvalidReq) {
-                // Zero-UAF rule: DO NOT resume/retire `op` while its kernel SQE is in flight!
-                // Submit IORING_OP_ASYNC_CANCEL; the original SQE's terminal CQE will retire `op`.
-                if (!st->reqs[req_idx].cancel_submitted) {
-                    st->reqs[req_idx].cancel_submitted = true;
-                    (void)st->submit_async_cancel(kq_fd_, st->reqs[req_idx].user_data, req_idx);
-                    submitted_cancel = true;
+                InFlightReq& req = st->reqs[req_idx];
+                req.cancel_unlinked = true;
+                if (req.cqe_done) {
+                    // Kernel terminal CQE already arrived earlier while waiting for cancel_head_ unlink!
+                    op->cancel_reg.unregister();
+                    if (!req.primary_has_err &&
+                        (req.primary_bytes > 0u || req.primary_accepted_fd >= 0)) {
+                        op->has_error = false;
+                        op->result_bytes = req.primary_bytes;
+                        op->accepted_fd = req.primary_accepted_fd;
+                        op->result_flags = req.primary_flags;
+                        op->result_buf_id = req.primary_bid;
+                        op->io_transferred_before_cancel = true;
+                    } else if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                        st->replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
+                    }
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    reactor_sub(active_ops_, uint32_t{1u});
+                    reactor_add(ops_cancelled_, uint64_t{1u});
+                    st->free_req(req_idx);
+                    ++count;
+                    op->dispatch_completion();
+                    continue;
+                }
+
+                // Kernel SQE (or SEND_ZC NOTIF) is still in flight: submit ASYNC_CANCEL;
+                // process_single_cqe() will observe `req.cancel_unlinked == true` and retire `op`.
+                if (!req.cancel_submitted && !req.primary_done) {
+                    if (st->submit_async_cancel(kq_fd_, req.user_data, req_idx)) {
+                        req.cancel_submitted = true;
+                        submitted_cancel = true;
+                    } else if (!req.cancel_retry_counted) {
+                        req.cancel_retry_counted = true;
+                        ++st->pending_cancel_retries;
+                    }
                 }
                 ++count;
                 continue;
             }
+        }
+
+        const uint8_t cur_state = op->state.load(std::memory_order_acquire);
+        if (cur_state != static_cast<uint8_t>(IoOpState::cancelled)) {
+            continue;
         }
 
         // No in-flight kernel SQE exists for `op`: unlink and retire immediately.
@@ -1750,6 +2044,10 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         return cxx::Error::fork_poisoned;
     }
 
+    if (st->pending_cancel_retries > 0u) {
+        (void)st->retry_pending_cancels(kq_fd_);
+    }
+
     // Ensure eventfd wake poll is armed before potentially blocking.
     st->arm_wake_poll(wake_efd_);
 
@@ -1771,8 +2069,14 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             }
             const uint32_t cq_tail_after = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
             if (*st->cq_khead == cq_tail_after) {
+                constexpr uint64_t kMaxPollMs =
+                    static_cast<uint64_t>(std::numeric_limits<int>::max());
+                const uint64_t clamped_ms =
+                    (static_cast<uint64_t>(timeout_ms) > kMaxPollMs)
+                        ? kMaxPollMs
+                        : static_cast<uint64_t>(timeout_ms);
                 const uint64_t now0 = slc_monotonic_now_ns();
-                const uint64_t delta_ns = static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+                const uint64_t delta_ns = clamped_ms * 1000000ULL;
                 const uint64_t deadline_ns =
                     (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
                         ? std::numeric_limits<uint64_t>::max()
@@ -1783,7 +2087,10 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
                 for (;;) {
                     const uint64_t cur = slc_monotonic_now_ns();
                     const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
-                    int rem_ms = static_cast<int>((rem_ns + 999999ULL) / 1000000ULL);
+                    const uint64_t rem_ms_u64 = (rem_ns + 999999ULL) / 1000000ULL;
+                    int rem_ms = (rem_ms_u64 > kMaxPollMs)
+                        ? std::numeric_limits<int>::max()
+                        : static_cast<int>(rem_ms_u64);
                     if (rem_ns == 0u) {
                         rem_ms = 0;
                     }

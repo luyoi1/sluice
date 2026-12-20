@@ -79,15 +79,23 @@ inline void sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint3
         desired_bits = static_cast<uint8_t>(desired_bits | kEpollArmedWrite);
     }
 
-    uint32_t events = 0u;
+    if (desired_bits == 0u) {
+        if (slot.reserved[0] != 0u) {
+            if (::epoll_ctl(epfd, EPOLL_CTL_DEL, slot.fd, nullptr) == 0 ||
+                errno == ENOENT || errno == EBADF) {
+                slot.reserved[0] = 0u;
+                slot.reserved[1] = 0u;
+            }
+        }
+        return;
+    }
+
+    uint32_t events = EPOLLONESHOT;
     if ((desired_bits & kEpollArmedRead) != 0u) {
         events |= (EPOLLIN | EPOLLRDHUP);
     }
     if ((desired_bits & kEpollArmedWrite) != 0u) {
         events |= EPOLLOUT;
-    }
-    if (events != 0u) {
-        events |= EPOLLONESHOT;
     }
 
     struct epoll_event ev{};
@@ -95,10 +103,8 @@ inline void sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint3
     ev.data.u64 = encode_slot_udata(gen, slot_idx);
 
     if (slot.reserved[0] == 0u) {
-        if (desired_bits == 0u) {
-            return;
-        }
-        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
+        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0 ||
+            (errno == EEXIST && ::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0)) {
             slot.reserved[0] = 1u;
             slot.reserved[1] = desired_bits;
         }
@@ -651,8 +657,14 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             nev = ::epoll_wait(kq_fd_, ev_buf, static_cast<int>(kPollEventBatchSize), 0);
         } while (nev < 0 && errno == EINTR);
     } else {
+        constexpr uint64_t kMaxEpollMs =
+            static_cast<uint64_t>(std::numeric_limits<int>::max());
+        const uint64_t clamped_ms =
+            (static_cast<uint64_t>(timeout_ms) > kMaxEpollMs)
+                ? kMaxEpollMs
+                : static_cast<uint64_t>(timeout_ms);
         const uint64_t now0 = slc_monotonic_now_ns();
-        const uint64_t delta_ns = static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+        const uint64_t delta_ns = clamped_ms * 1000000ULL;
         const uint64_t deadline_ns =
             (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
                 ? std::numeric_limits<uint64_t>::max()
@@ -660,7 +672,10 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         for (;;) {
             const uint64_t cur = slc_monotonic_now_ns();
             const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
-            int rem_ms = static_cast<int>((rem_ns + 999999ULL) / 1000000ULL);
+            const uint64_t rem_ms_u64 = (rem_ns + 999999ULL) / 1000000ULL;
+            int rem_ms = (rem_ms_u64 > kMaxEpollMs)
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(rem_ms_u64);
             if (rem_ns == 0u) {
                 rem_ms = 0;
             }
@@ -718,6 +733,7 @@ void Reactor::dispatch_ready_event(
     const bool err_or_hup = (events & (EPOLLERR | EPOLLHUP)) != 0u;
     const bool want_read =
         ((slot->flags & kSlotReadInKq) != 0u) &&
+        ((slot->flags & kSlotReadSuspended) == 0u) &&
         (((events & (EPOLLIN | EPOLLRDHUP)) != 0u) || err_or_hup);
     const bool want_write =
         ((slot->flags & kSlotWriteInKq) != 0u) &&

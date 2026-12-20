@@ -1,6 +1,7 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -215,10 +216,136 @@ void test_lifetime_c_teardown() noexcept {
     NET_TEST_CHECK(!loop.reactor().valid());
 }
 
+cxx::coro::ExpectedTask<std::size_t> read_some_cancel(
+    TcpStream& s, std::byte* b, std::size_t n, cxx::coro::CancelToken tok) noexcept {
+    co_return co_await s.async_read(cxx::Span<std::byte>(b, n), tok);
+}
+
+void test_cancelled_or_suspended_no_hup_spin() noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+    acc_r.start(accept_one(*lres));
+    con_r.start(connect_one(loop, *ep));
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv = acc_r.take_result();
+    auto cli = con_r.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    // Arm an async_read so the fd is registered in epoll/kqueue, then cancel it.
+    cxx::coro::CancelSource csrc;
+    std::byte buf[16]{};
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
+    rd_r.start(read_some_cancel(*srv, buf, sizeof(buf), csrc.token()));
+    NET_TEST_CHECK(!rd_r.is_done());
+    csrc.request_cancel();
+    while (!rd_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto rres = rd_r.take_result();
+    NET_TEST_CHECK(!rres.has_value() && rres.error() == cxx::Error::cancelled);
+
+    // Close peer to trigger EPOLLHUP/EV_EOF while srv has 0 armed operations.
+    NET_TEST_CHECK(cli->close().has_value());
+
+    // A timed poll_once(20) MUST sleep cleanly (0 events dispatched) instead of 100% CPU busy-spin!
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = loop.poll_once(20);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    NET_TEST_CHECK(p.has_value() && *p == 0u);
+    NET_TEST_CHECK(elapsed_ms >= 12);
+
+    // A subsequent read immediately observes EOF (0 bytes).
+    auto eof = drive_task(loop, read_some(*srv, buf, sizeof(buf)));
+    NET_TEST_CHECK(eof.has_value() && *eof == 0u);
+
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+void test_suspend_read_blocks_during_write_and_hup() noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+    acc_r.start(accept_one(*lres));
+    con_r.start(connect_one(loop, *ep));
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv = acc_r.take_result();
+    auto cli = con_r.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    // Arm async_read on srv (EAGAIN -> armed in reactor), then immediately suspend_read().
+    std::byte rbuf[16]{};
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
+    rd_r.start(read_some(*srv, rbuf, sizeof(rbuf)));
+    NET_TEST_CHECK(!rd_r.is_done());
+    NET_TEST_CHECK(loop.reactor().suspend_read(srv->slot_index(), srv->slot_generation()).has_value());
+
+    // Peer sends data AND half-closes write side, while srv also performs writes on the same fd.
+    const char msg[] = "BACKPRESSURE";
+    const std::size_t mlen = sizeof(msg) - 1u;
+    auto cw = drive_task(loop, write_all_coro(*cli, reinterpret_cast<const std::byte*>(msg), mlen));
+    NET_TEST_CHECK(cw.has_value() && *cw == mlen);
+    NET_TEST_CHECK(cli->shutdown_write().has_value());
+
+    // Drive a large write from srv -> cli (forces write readiness / poll activity on srv's fd).
+    std::byte big[65536]{};
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+    wr_r.start(write_all_coro(*srv, big, sizeof(big)));
+    std::size_t drained_cli = 0u;
+    std::byte sink[16384]{};
+    while (!wr_r.is_done() || drained_cli < sizeof(big)) {
+        (void)loop.poll_once(2);
+        auto cr = cli->try_read(cxx::Span<std::byte>(sink, sizeof(sink)));
+        if (cr.has_value() && *cr > 0u) {
+            drained_cli += *cr;
+        }
+    }
+    NET_TEST_CHECK(wr_r.take_result().has_value());
+
+    // Even after write events and peer half-close (EPOLLRDHUP), suspended read MUST NOT have fired!
+    (void)loop.poll_once(10);
+    NET_TEST_CHECK(!rd_r.is_done());
+
+    // Once resume_read() is called, the armed read completes cleanly with the buffered bytes!
+    NET_TEST_CHECK(loop.reactor().resume_read(srv->slot_index(), srv->slot_generation()).has_value());
+    while (!rd_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto rr = rd_r.take_result();
+    NET_TEST_CHECK(rr.has_value() && *rr == mlen);
+    NET_TEST_CHECK(std::memcmp(rbuf, msg, mlen) == 0);
+
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/4] echo_and_half_close\n");
+    std::fprintf(stderr, "  [1/6] echo_and_half_close\n");
     {
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
@@ -227,12 +354,16 @@ int main() {
         NET_TEST_CHECK(loop.active_ops() == 0u);
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
-    std::fprintf(stderr, "  [2/4] fd_aba_and_changelist_burst\n");
+    std::fprintf(stderr, "  [2/6] fd_aba_and_changelist_burst\n");
     test_fd_aba_and_changelist_burst();
-    std::fprintf(stderr, "  [3/4] evfilt_user_wake_coalescing\n");
+    std::fprintf(stderr, "  [3/6] evfilt_user_wake_coalescing\n");
     test_evfilt_user_wake_coalescing();
-    std::fprintf(stderr, "  [4/4] lifetime_c_teardown\n");
+    std::fprintf(stderr, "  [4/6] lifetime_c_teardown\n");
     test_lifetime_c_teardown();
+    std::fprintf(stderr, "  [5/6] cancelled_or_suspended_no_hup_spin\n");
+    test_cancelled_or_suspended_no_hup_spin();
+    std::fprintf(stderr, "  [6/6] suspend_read_blocks_during_write_and_hup\n");
+    test_suspend_read_blocks_during_write_and_hup();
     std::printf("test_net_kqueue_unit PASS\n");
     return 0;
 }

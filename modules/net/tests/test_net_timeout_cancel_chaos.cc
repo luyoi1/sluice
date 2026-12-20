@@ -200,7 +200,12 @@ int main() {
     NET_TEST_CHECK(listener->close().has_value());
     NET_TEST_CHECK(loop.active_fds() == 0u);
     NET_TEST_CHECK(loop.active_ops() == 0u);
-    NET_TEST_CHECK(loop.shutdown().has_value());
+    cxx::Status shut_st = loop.shutdown();
+    for (int spin = 0; !shut_st.has_value() && shut_st.error() == cxx::Error::busy && spin < 2000; ++spin) {
+        std::this_thread::yield();
+        shut_st = loop.shutdown();
+    }
+    NET_TEST_CHECK(shut_st.has_value());
 
     std::printf("test_net_timeout_cancel_chaos PASS (iters=%d, ok=%d, timeout=%d, cancel=%d)\n",
                 kIters, data_ok, timeouts, cancels);

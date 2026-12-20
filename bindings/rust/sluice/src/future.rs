@@ -13,16 +13,17 @@ use core::task::{Context, Poll, Waker};
 use sluice_sys::*;
 
 use crate::error::{Result, SluiceError};
-use crate::{ByteGate, LaneClass, Lease, Permit, TokenLane};
+use crate::{ByteGate, LaneClass, Lease, Permit, ResourceLane};
 
 const STATE_UNINIT: u8 = 0;
 const STATE_ARMED: u8 = 1;
-const STATE_COMPLETING: u8 = 2;
-const STATE_DONE: u8 = 3;
+const STATE_DONE: u8 = 2;
 
-/// Tiny non-blocking spinlock protecting `Option<Waker>` without allocating.
+/// Tiny non-blocking spinlock protecting `(completed, Option<Waker>)` without
+/// allocating. Prevents lost wakeups when `poll()` races with completion.
 struct WakerSlot {
     locked: AtomicBool,
+    completed: UnsafeCell<bool>,
     waker: UnsafeCell<Option<Waker>>,
 }
 
@@ -33,6 +34,7 @@ impl WakerSlot {
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
+            completed: UnsafeCell::new(false),
             waker: UnsafeCell::new(None),
         }
     }
@@ -51,20 +53,48 @@ impl WakerSlot {
         self.locked.store(false, Ordering::Release);
     }
 
-    fn set(&self, waker: &Waker) {
+    /// Registers `waker` unless completion has already been published inside
+    /// `WakerSlot`. Returns `false` if already completed (caller must spin
+    /// briefly until `state == STATE_DONE` and return `Poll::Ready`).
+    fn try_set(&self, waker: &Waker) -> bool {
         self.lock();
-        unsafe {
-            *self.waker.get() = Some(waker.clone());
+        let done = unsafe { *self.completed.get() };
+        if !done {
+            unsafe {
+                *self.waker.get() = Some(waker.clone());
+            }
         }
         self.unlock();
+        !done
     }
 
-    fn wake(&self) {
+    /// Marks the slot completed and takes any registered waker while holding
+    /// the lock. Caller must store `STATE_DONE` (Release) before invoking
+    /// `wake_abort_on_panic` on the returned waker so the future is never
+    /// touched after `STATE_DONE` is visible.
+    fn complete_and_take_waker(&self) -> Option<Waker> {
         self.lock();
+        unsafe {
+            *self.completed.get() = true;
+        }
         let w = unsafe { (*self.waker.get()).take() };
         self.unlock();
-        if let Some(waker) = w {
-            waker.wake();
+        w
+    }
+}
+
+#[inline]
+fn wait_for_done(state: &AtomicU8) {
+    while state.load(Ordering::Acquire) != STATE_DONE {
+        core::hint::spin_loop();
+    }
+}
+
+#[inline]
+fn wake_abort_on_panic(waker: Option<Waker>) {
+    if let Some(w) = waker {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.wake())).is_err() {
+            std::process::abort();
         }
     }
 }
@@ -85,7 +115,7 @@ pub struct GateAcquireFuture<'g> {
     state: AtomicU8,
     result_ec: UnsafeCell<slc_err_t>,
     result_lease: UnsafeCell<slc_lease_token_t>,
-    consumed: bool,
+    consumed: UnsafeCell<bool>,
     waker: WakerSlot,
     _pin: PhantomPinned,
 }
@@ -115,7 +145,7 @@ impl<'g> GateAcquireFuture<'g> {
             state: AtomicU8::new(STATE_UNINIT),
             result_ec: UnsafeCell::new(SLC_OK),
             result_lease: UnsafeCell::new(0),
-            consumed: false,
+            consumed: UnsafeCell::new(false),
             waker: WakerSlot::new(),
             _pin: PhantomPinned,
         }
@@ -126,14 +156,27 @@ impl<'g> GateAcquireFuture<'g> {
         ec: slc_err_t,
         lease: slc_lease_token_t,
     ) {
-        let this = &*(user_ctx as *const GateAcquireFuture<'_>);
-        // Write result before publishing DONE.
-        *this.result_ec.get() = ec;
-        *this.result_lease.get() = lease;
-        this.state.store(STATE_COMPLETING, Ordering::Release);
-        this.waker.wake();
+        let this = user_ctx as *const GateAcquireFuture<'_>;
+        // Write result before publishing completion.
+        *(*ptr::addr_of!((*this).result_ec)).get() = ec;
+        *(*ptr::addr_of!((*this).result_lease)).get() = lease;
+        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
         // VERY LAST instruction touching `this`:
-        this.state.store(STATE_DONE, Ordering::Release);
+        (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
+        wake_abort_on_panic(waker);
+    }
+
+    #[inline]
+    unsafe fn finish_ready(this: *mut Self) -> Poll<Result<Lease<'g>>> {
+        *(*ptr::addr_of!((*this).consumed)).get() = true;
+        let ec = *(*ptr::addr_of!((*this).result_ec)).get();
+        let tok = *(*ptr::addr_of!((*this).result_lease)).get();
+        let gate = *ptr::addr_of!((*this).gate);
+        if ec == SLC_OK {
+            Poll::Ready(Ok(Lease::from_raw(gate, tok)))
+        } else {
+            Poll::Ready(Err(SluiceError::new(ec)))
+        }
     }
 }
 
@@ -141,124 +184,108 @@ impl<'g> Future for GateAcquireFuture<'g> {
     type Output = Result<Lease<'g>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this.state.load(Ordering::Acquire) {
-            STATE_UNINIT => {
-                this.waker.set(cx.waker());
-                let mut attrs = unsafe { core::mem::zeroed::<slc_op_attrs_t>() };
-                let init_rc = unsafe { slc_op_attrs_init(&mut attrs, core::mem::size_of_val(&attrs)) };
-                if init_rc != SLC_OK {
-                    this.state.store(STATE_DONE, Ordering::Release);
-                    this.consumed = true;
-                    return Poll::Ready(Err(SluiceError::new(init_rc)));
-                }
-                attrs.priority_key = this.priority_key;
-                attrs.queue_deadline_ms = this.queue_deadline_ms;
-                attrs.trace_id = this.trace_id;
-                attrs.cq_or_null = ptr::null_mut();
+        let this: *mut Self = unsafe { Pin::into_inner_unchecked(self) as *mut Self };
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            match state.load(Ordering::Acquire) {
+                STATE_UNINIT => {
+                    let _ = (*ptr::addr_of!((*this).waker)).try_set(cx.waker());
+                    let mut attrs = core::mem::zeroed::<slc_op_attrs_t>();
+                    let init_rc = slc_op_attrs_init(&mut attrs, core::mem::size_of_val(&attrs));
+                    if init_rc != SLC_OK {
+                        state.store(STATE_DONE, Ordering::Release);
+                        *(*ptr::addr_of!((*this).consumed)).get() = true;
+                        return Poll::Ready(Err(SluiceError::new(init_rc)));
+                    }
+                    attrs.priority_key = *ptr::addr_of!((*this).priority_key);
+                    attrs.queue_deadline_ms = *ptr::addr_of!((*this).queue_deadline_ms);
+                    attrs.trace_id = *ptr::addr_of!((*this).trace_id);
+                    attrs.cq_or_null = ptr::null_mut();
 
-                this.state.store(STATE_ARMED, Ordering::Release);
-                let mut out_lease: slc_lease_token_t = 0;
-                let mut out_op: slc_op_t = ptr::null_mut();
-                let ctx_ptr = (this as *mut Self).cast::<c_void>();
-                let rc = unsafe {
-                    slc_gate_acquire_async_ex(
-                        this.gate.raw(),
+                    let gate = *ptr::addr_of!((*this).gate);
+                    let ordinal = *ptr::addr_of!((*this).ordinal);
+                    let cls = *ptr::addr_of!((*this).cls);
+                    let est_bytes = *ptr::addr_of!((*this).est_bytes);
+                    let storage_ptr = (*ptr::addr_of!((*this).storage)).get();
+                    let ctx_ptr = this.cast::<c_void>();
+
+                    state.store(STATE_ARMED, Ordering::Release);
+                    let mut out_lease: slc_lease_token_t = 0;
+                    let mut out_op: slc_op_t = ptr::null_mut();
+                    let rc = slc_gate_acquire_async_ex(
+                        gate.raw(),
                         ptr::null_mut(),
-                        this.ordinal,
-                        this.cls as slc_lane_class_t,
-                        this.est_bytes,
+                        ordinal,
+                        cls as slc_lane_class_t,
+                        est_bytes,
                         &attrs,
-                        this.storage.get(),
+                        storage_ptr,
                         Some(Self::trampoline),
                         ctx_ptr,
                         &mut out_lease,
                         &mut out_op,
-                    )
-                };
-                match rc {
-                    SLC_OK => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        this.consumed = true;
-                        Poll::Ready(Ok(Lease::from_raw(this.gate, out_lease)))
-                    }
-                    SLC_PENDING => {
-                        // Store op handle only if callback hasn't already finished.
-                        unsafe {
-                            *this.op.get() = out_op;
+                    );
+                    match rc {
+                        SLC_OK => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            *(*ptr::addr_of!((*this).consumed)).get() = true;
+                            Poll::Ready(Ok(Lease::from_raw(gate, out_lease)))
                         }
-                        if this.state.load(Ordering::Acquire) == STATE_DONE {
-                            this.consumed = true;
-                            let ec = unsafe { *this.result_ec.get() };
-                            let tok = unsafe { *this.result_lease.get() };
-                            if ec == SLC_OK {
-                                Poll::Ready(Ok(Lease::from_raw(this.gate, tok)))
+                        SLC_PENDING => {
+                            *(*ptr::addr_of!((*this).op)).get() = out_op;
+                            if state.load(Ordering::Acquire) == STATE_DONE {
+                                Self::finish_ready(this)
                             } else {
-                                Poll::Ready(Err(SluiceError::new(ec)))
+                                Poll::Pending
                             }
-                        } else {
-                            Poll::Pending
+                        }
+                        err => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            *(*ptr::addr_of!((*this).consumed)).get() = true;
+                            Poll::Ready(Err(SluiceError::new(err)))
                         }
                     }
-                    err => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        this.consumed = true;
-                        Poll::Ready(Err(SluiceError::new(err)))
-                    }
                 }
-            }
-            STATE_ARMED | STATE_COMPLETING => {
-                this.waker.set(cx.waker());
-                if this.state.load(Ordering::Acquire) == STATE_DONE {
-                    this.consumed = true;
-                    let ec = unsafe { *this.result_ec.get() };
-                    let tok = unsafe { *this.result_lease.get() };
-                    if ec == SLC_OK {
-                        Poll::Ready(Ok(Lease::from_raw(this.gate, tok)))
+                STATE_ARMED => {
+                    if !(*ptr::addr_of!((*this).waker)).try_set(cx.waker()) {
+                        wait_for_done(state);
+                        Self::finish_ready(this)
+                    } else if state.load(Ordering::Acquire) == STATE_DONE {
+                        Self::finish_ready(this)
                     } else {
-                        Poll::Ready(Err(SluiceError::new(ec)))
+                        Poll::Pending
                     }
-                } else {
-                    Poll::Pending
                 }
+                STATE_DONE => Self::finish_ready(this),
+                _ => unreachable!(),
             }
-            STATE_DONE => {
-                this.consumed = true;
-                let ec = unsafe { *this.result_ec.get() };
-                let tok = unsafe { *this.result_lease.get() };
-                if ec == SLC_OK {
-                    Poll::Ready(Ok(Lease::from_raw(this.gate, tok)))
-                } else {
-                    Poll::Ready(Err(SluiceError::new(ec)))
-                }
-            }
-            _ => unreachable!(),
         }
     }
 }
 
 impl Drop for GateAcquireFuture<'_> {
     fn drop(&mut self) {
-        let s = self.state.load(Ordering::Acquire);
-        if s == STATE_ARMED || s == STATE_COMPLETING {
-            let op = unsafe { *self.op.get() };
-            if !op.is_null() {
-                unsafe {
+        let this: *mut Self = self as *mut Self;
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            if state.load(Ordering::Acquire) == STATE_ARMED {
+                let op = *(*ptr::addr_of!((*this).op)).get();
+                if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
+                while state.load(Ordering::Acquire) != STATE_DONE {
+                    core::hint::spin_loop();
+                    std::thread::yield_now();
+                }
             }
-            while self.state.load(Ordering::Acquire) != STATE_DONE {
-                core::hint::spin_loop();
-                std::thread::yield_now();
-            }
-        }
-        // Release any lease that won the cancel-vs-grant race before poll consumed it.
-        if !self.consumed && self.state.load(Ordering::Acquire) == STATE_DONE {
-            let ec = unsafe { *self.result_ec.get() };
-            let tok = unsafe { *self.result_lease.get() };
-            if ec == SLC_OK && tok != 0 {
-                unsafe {
-                    let _ = slc_gate_release(self.gate.raw(), tok);
+            // Release any lease that won the cancel-vs-grant race before poll consumed it.
+            let consumed = *(*ptr::addr_of!((*this).consumed)).get();
+            if !consumed && state.load(Ordering::Acquire) == STATE_DONE {
+                let ec = *(*ptr::addr_of!((*this).result_ec)).get();
+                let tok = *(*ptr::addr_of!((*this).result_lease)).get();
+                if ec == SLC_OK && tok != 0 {
+                    let gate = *ptr::addr_of!((*this).gate);
+                    let _ = slc_gate_release(gate.raw(), tok);
                 }
             }
         }
@@ -266,25 +293,19 @@ impl Drop for GateAcquireFuture<'_> {
 }
 
 /* --------------------------------------------------------------------------
- * LaneAcquireFuture<'l> (callback-mode via TokenLane CQ bridge? Note:
- * slc_lane_acquire_permit_async is CQ-only in SLUICE_1.4, so we provide a
- * callback-mode Permit acquire built over a tiny thread-local/stack-free
- * one-shot CompletionQueue OR via slc_lane_run_async_ex leaf trampoline.
- * Actually, the prompt specifies callback-mode GateAcquireFuture,
- * LaneAcquireFuture, TimerSleepFuture — using slc_lane_run_async_ex with a
- * zero-cost callback wrapper!)
+ * LaneRunFuture<'l, F> (callback-mode via ResourceLane + slc_lane_run_async_ex)
  * -------------------------------------------------------------------------- */
 pub struct LaneRunFuture<'l, F>
 where
     F: FnOnce(u32) -> Result<()> + Send,
 {
-    lane: &'l TokenLane,
+    lane: &'l ResourceLane,
     cls: LaneClass,
     ordinal: u32,
     priority_key: u64,
     queue_deadline_ms: u64,
     trace_id: u64,
-    leaf: Option<F>,
+    leaf: UnsafeCell<Option<F>>,
     storage: UnsafeCell<slc_op_storage_t>,
     op: UnsafeCell<slc_op_t>,
     state: AtomicU8,
@@ -298,7 +319,7 @@ unsafe impl<F: FnOnce(u32) -> Result<()> + Send> Send for LaneRunFuture<'_, F> {
 
 impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
     pub fn new(
-        lane: &'l TokenLane,
+        lane: &'l ResourceLane,
         cls: LaneClass,
         ordinal: u32,
         priority_key: u64,
@@ -313,7 +334,7 @@ impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
             priority_key,
             queue_deadline_ms,
             trace_id,
-            leaf: Some(leaf),
+            leaf: UnsafeCell::new(Some(leaf)),
             storage: UnsafeCell::new(slc_op_storage_t { opaque: [0; 32] }),
             op: UnsafeCell::new(ptr::null_mut()),
             state: AtomicU8::new(STATE_UNINIT),
@@ -329,8 +350,9 @@ impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
         _permit_ctx: *mut c_void,
         leaf_ctx: *mut c_void,
     ) -> slc_err_t {
-        let this = &mut *(leaf_ctx as *mut Self);
-        if let Some(f) = this.leaf.take() {
+        let this = leaf_ctx as *const Self;
+        let f_opt = (*(*ptr::addr_of!((*this).leaf)).get()).take();
+        if let Some(f) = f_opt {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(permit_id))) {
                 Ok(Ok(())) => SLC_OK,
                 Ok(Err(e)) => e.code,
@@ -346,12 +368,25 @@ impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
         op_ec: slc_err_t,
         leaf_rc: slc_err_t,
     ) {
-        let this = &*(user_ctx as *const Self);
-        *this.result_ec.get() = op_ec;
-        *this.leaf_rc.get() = leaf_rc;
-        this.state.store(STATE_COMPLETING, Ordering::Release);
-        this.waker.wake();
-        this.state.store(STATE_DONE, Ordering::Release);
+        let this = user_ctx as *const Self;
+        *(*ptr::addr_of!((*this).result_ec)).get() = op_ec;
+        *(*ptr::addr_of!((*this).leaf_rc)).get() = leaf_rc;
+        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
+        (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
+        wake_abort_on_panic(waker);
+    }
+
+    #[inline]
+    unsafe fn finish_ready(this: *mut Self) -> Poll<Result<()>> {
+        let ec = *(*ptr::addr_of!((*this).result_ec)).get();
+        let lrc = *(*ptr::addr_of!((*this).leaf_rc)).get();
+        if ec == SLC_OK && lrc == SLC_OK {
+            Poll::Ready(Ok(()))
+        } else if ec != SLC_OK {
+            Poll::Ready(Err(SluiceError::new(ec)))
+        } else {
+            Poll::Ready(Err(SluiceError::new(lrc)))
+        }
     }
 }
 
@@ -359,119 +394,100 @@ impl<F: FnOnce(u32) -> Result<()> + Send> Future for LaneRunFuture<'_, F> {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this.state.load(Ordering::Acquire) {
-            STATE_UNINIT => {
-                this.waker.set(cx.waker());
-                let mut attrs = unsafe { core::mem::zeroed::<slc_op_attrs_t>() };
-                let init_rc = unsafe { slc_op_attrs_init(&mut attrs, core::mem::size_of_val(&attrs)) };
-                if init_rc != SLC_OK {
-                    this.state.store(STATE_DONE, Ordering::Release);
-                    return Poll::Ready(Err(SluiceError::new(init_rc)));
-                }
-                attrs.priority_key = this.priority_key;
-                attrs.queue_deadline_ms = this.queue_deadline_ms;
-                attrs.trace_id = this.trace_id;
-                attrs.cq_or_null = ptr::null_mut();
+        let this: *mut Self = unsafe { Pin::into_inner_unchecked(self) as *mut Self };
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            match state.load(Ordering::Acquire) {
+                STATE_UNINIT => {
+                    let _ = (*ptr::addr_of!((*this).waker)).try_set(cx.waker());
+                    let mut attrs = core::mem::zeroed::<slc_op_attrs_t>();
+                    let init_rc = slc_op_attrs_init(&mut attrs, core::mem::size_of_val(&attrs));
+                    if init_rc != SLC_OK {
+                        state.store(STATE_DONE, Ordering::Release);
+                        return Poll::Ready(Err(SluiceError::new(init_rc)));
+                    }
+                    attrs.priority_key = *ptr::addr_of!((*this).priority_key);
+                    attrs.queue_deadline_ms = *ptr::addr_of!((*this).queue_deadline_ms);
+                    attrs.trace_id = *ptr::addr_of!((*this).trace_id);
+                    attrs.cq_or_null = ptr::null_mut();
 
-                this.state.store(STATE_ARMED, Ordering::Release);
-                let mut out_leaf_rc: slc_err_t = SLC_OK;
-                let mut out_op: slc_op_t = ptr::null_mut();
-                let ctx_ptr = (this as *mut Self).cast::<c_void>();
-                let rc = unsafe {
-                    slc_lane_run_async_ex(
-                        this.lane.raw(),
+                    let lane = *ptr::addr_of!((*this).lane);
+                    let ordinal = *ptr::addr_of!((*this).ordinal);
+                    let cls = *ptr::addr_of!((*this).cls);
+                    let storage_ptr = (*ptr::addr_of!((*this).storage)).get();
+                    let ctx_ptr = this.cast::<c_void>();
+
+                    state.store(STATE_ARMED, Ordering::Release);
+                    let mut out_leaf_rc: slc_err_t = SLC_OK;
+                    let mut out_op: slc_op_t = ptr::null_mut();
+                    let rc = slc_lane_run_async_ex(
+                        lane.raw(),
                         ptr::null_mut(),
-                        this.ordinal,
-                        this.cls as slc_lane_class_t,
+                        ordinal,
+                        cls as slc_lane_class_t,
                         &attrs,
-                        this.storage.get(),
+                        storage_ptr,
                         Some(Self::leaf_trampoline),
                         ctx_ptr,
                         Some(Self::done_trampoline),
                         ctx_ptr,
                         &mut out_leaf_rc,
                         &mut out_op,
-                    )
-                };
-                match rc {
-                    SLC_OK => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        if out_leaf_rc == SLC_OK {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            Poll::Ready(Err(SluiceError::new(out_leaf_rc)))
-                        }
-                    }
-                    SLC_PENDING => {
-                        unsafe {
-                            *this.op.get() = out_op;
-                        }
-                        if this.state.load(Ordering::Acquire) == STATE_DONE {
-                            let ec = unsafe { *this.result_ec.get() };
-                            let lrc = unsafe { *this.leaf_rc.get() };
-                            if ec == SLC_OK && lrc == SLC_OK {
+                    );
+                    match rc {
+                        SLC_OK => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            if out_leaf_rc == SLC_OK {
                                 Poll::Ready(Ok(()))
-                            } else if ec != SLC_OK {
-                                Poll::Ready(Err(SluiceError::new(ec)))
                             } else {
-                                Poll::Ready(Err(SluiceError::new(lrc)))
+                                Poll::Ready(Err(SluiceError::new(out_leaf_rc)))
                             }
-                        } else {
-                            Poll::Pending
+                        }
+                        SLC_PENDING => {
+                            *(*ptr::addr_of!((*this).op)).get() = out_op;
+                            if state.load(Ordering::Acquire) == STATE_DONE {
+                                Self::finish_ready(this)
+                            } else {
+                                Poll::Pending
+                            }
+                        }
+                        err => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            Poll::Ready(Err(SluiceError::new(err)))
                         }
                     }
-                    err => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        Poll::Ready(Err(SluiceError::new(err)))
-                    }
                 }
-            }
-            STATE_ARMED | STATE_COMPLETING => {
-                this.waker.set(cx.waker());
-                if this.state.load(Ordering::Acquire) == STATE_DONE {
-                    let ec = unsafe { *this.result_ec.get() };
-                    let lrc = unsafe { *this.leaf_rc.get() };
-                    if ec == SLC_OK && lrc == SLC_OK {
-                        Poll::Ready(Ok(()))
-                    } else if ec != SLC_OK {
-                        Poll::Ready(Err(SluiceError::new(ec)))
+                STATE_ARMED => {
+                    if !(*ptr::addr_of!((*this).waker)).try_set(cx.waker()) {
+                        wait_for_done(state);
+                        Self::finish_ready(this)
+                    } else if state.load(Ordering::Acquire) == STATE_DONE {
+                        Self::finish_ready(this)
                     } else {
-                        Poll::Ready(Err(SluiceError::new(lrc)))
+                        Poll::Pending
                     }
-                } else {
-                    Poll::Pending
                 }
+                STATE_DONE => Self::finish_ready(this),
+                _ => unreachable!(),
             }
-            STATE_DONE => {
-                let ec = unsafe { *this.result_ec.get() };
-                let lrc = unsafe { *this.leaf_rc.get() };
-                if ec == SLC_OK && lrc == SLC_OK {
-                    Poll::Ready(Ok(()))
-                } else if ec != SLC_OK {
-                    Poll::Ready(Err(SluiceError::new(ec)))
-                } else {
-                    Poll::Ready(Err(SluiceError::new(lrc)))
-                }
-            }
-            _ => unreachable!(),
         }
     }
 }
 
 impl<F: FnOnce(u32) -> Result<()> + Send> Drop for LaneRunFuture<'_, F> {
     fn drop(&mut self) {
-        let s = self.state.load(Ordering::Acquire);
-        if s == STATE_ARMED || s == STATE_COMPLETING {
-            let op = unsafe { *self.op.get() };
-            if !op.is_null() {
-                unsafe {
+        let this: *mut Self = self as *mut Self;
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            if state.load(Ordering::Acquire) == STATE_ARMED {
+                let op = *(*ptr::addr_of!((*this).op)).get();
+                if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
-            }
-            while self.state.load(Ordering::Acquire) != STATE_DONE {
-                core::hint::spin_loop();
-                std::thread::yield_now();
+                while state.load(Ordering::Acquire) != STATE_DONE {
+                    core::hint::spin_loop();
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -510,11 +526,21 @@ impl<'e> TimerSleepFuture<'e> {
     }
 
     unsafe extern "C" fn trampoline(user_ctx: *mut c_void, ec: slc_err_t, _user_tag: u64) {
-        let this = &*(user_ctx as *const Self);
-        *this.result_ec.get() = ec;
-        this.state.store(STATE_COMPLETING, Ordering::Release);
-        this.waker.wake();
-        this.state.store(STATE_DONE, Ordering::Release);
+        let this = user_ctx as *const Self;
+        *(*ptr::addr_of!((*this).result_ec)).get() = ec;
+        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
+        (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
+        wake_abort_on_panic(waker);
+    }
+
+    #[inline]
+    unsafe fn finish_ready(this: *mut Self) -> Poll<Result<()>> {
+        let ec = *(*ptr::addr_of!((*this).result_ec)).get();
+        if ec == SLC_OK {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(SluiceError::new(ec)))
+        }
     }
 }
 
@@ -522,90 +548,80 @@ impl Future for TimerSleepFuture<'_> {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this.state.load(Ordering::Acquire) {
-            STATE_UNINIT => {
-                this.waker.set(cx.waker());
-                this.state.store(STATE_ARMED, Ordering::Release);
-                let mut out_op: slc_op_t = ptr::null_mut();
-                let ctx_ptr = (this as *mut Self).cast::<c_void>();
-                let rc = unsafe {
-                    slc_timer_arm_op(
-                        this.engine.raw(),
-                        this.delay_ms_or_abs_ns,
-                        this.arm_mode,
+        let this: *mut Self = unsafe { Pin::into_inner_unchecked(self) as *mut Self };
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            match state.load(Ordering::Acquire) {
+                STATE_UNINIT => {
+                    let _ = (*ptr::addr_of!((*this).waker)).try_set(cx.waker());
+                    let engine = *ptr::addr_of!((*this).engine);
+                    let delay = *ptr::addr_of!((*this).delay_ms_or_abs_ns);
+                    let arm_mode = *ptr::addr_of!((*this).arm_mode);
+                    let storage_ptr = (*ptr::addr_of!((*this).storage)).get();
+                    let ctx_ptr = this.cast::<c_void>();
+
+                    state.store(STATE_ARMED, Ordering::Release);
+                    let mut out_op: slc_op_t = ptr::null_mut();
+                    let rc = slc_timer_arm_op(
+                        engine.raw(),
+                        delay,
+                        arm_mode,
                         ptr::null(),
-                        this.storage.get(),
+                        storage_ptr,
                         Some(Self::trampoline),
                         ctx_ptr,
                         &mut out_op,
-                    )
-                };
-                match rc {
-                    SLC_PENDING => {
-                        unsafe {
-                            *this.op.get() = out_op;
-                        }
-                        if this.state.load(Ordering::Acquire) == STATE_DONE {
-                            let ec = unsafe { *this.result_ec.get() };
-                            if ec == SLC_OK {
-                                Poll::Ready(Ok(()))
+                    );
+                    match rc {
+                        SLC_PENDING => {
+                            *(*ptr::addr_of!((*this).op)).get() = out_op;
+                            if state.load(Ordering::Acquire) == STATE_DONE {
+                                Self::finish_ready(this)
                             } else {
-                                Poll::Ready(Err(SluiceError::new(ec)))
+                                Poll::Pending
                             }
-                        } else {
-                            Poll::Pending
+                        }
+                        SLC_OK => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            Poll::Ready(Ok(()))
+                        }
+                        err => {
+                            state.store(STATE_DONE, Ordering::Release);
+                            Poll::Ready(Err(SluiceError::new(err)))
                         }
                     }
-                    SLC_OK => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        Poll::Ready(Ok(()))
-                    }
-                    err => {
-                        this.state.store(STATE_DONE, Ordering::Release);
-                        Poll::Ready(Err(SluiceError::new(err)))
-                    }
                 }
-            }
-            STATE_ARMED | STATE_COMPLETING => {
-                this.waker.set(cx.waker());
-                if this.state.load(Ordering::Acquire) == STATE_DONE {
-                    let ec = unsafe { *this.result_ec.get() };
-                    if ec == SLC_OK {
-                        Poll::Ready(Ok(()))
+                STATE_ARMED => {
+                    if !(*ptr::addr_of!((*this).waker)).try_set(cx.waker()) {
+                        wait_for_done(state);
+                        Self::finish_ready(this)
+                    } else if state.load(Ordering::Acquire) == STATE_DONE {
+                        Self::finish_ready(this)
                     } else {
-                        Poll::Ready(Err(SluiceError::new(ec)))
+                        Poll::Pending
                     }
-                } else {
-                    Poll::Pending
                 }
+                STATE_DONE => Self::finish_ready(this),
+                _ => unreachable!(),
             }
-            STATE_DONE => {
-                let ec = unsafe { *this.result_ec.get() };
-                if ec == SLC_OK {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Ready(Err(SluiceError::new(ec)))
-                }
-            }
-            _ => unreachable!(),
         }
     }
 }
 
 impl Drop for TimerSleepFuture<'_> {
     fn drop(&mut self) {
-        let s = self.state.load(Ordering::Acquire);
-        if s == STATE_ARMED || s == STATE_COMPLETING {
-            let op = unsafe { *self.op.get() };
-            if !op.is_null() {
-                unsafe {
+        let this: *mut Self = self as *mut Self;
+        unsafe {
+            let state = &*ptr::addr_of!((*this).state);
+            if state.load(Ordering::Acquire) == STATE_ARMED {
+                let op = *(*ptr::addr_of!((*this).op)).get();
+                if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
-            }
-            while self.state.load(Ordering::Acquire) != STATE_DONE {
-                core::hint::spin_loop();
-                std::thread::yield_now();
+                while state.load(Ordering::Acquire) != STATE_DONE {
+                    core::hint::spin_loop();
+                    std::thread::yield_now();
+                }
             }
         }
     }

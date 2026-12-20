@@ -151,6 +151,12 @@ impl Engine {
         self.inner.raw
     }
 
+    #[cfg(feature = "tokio")]
+    #[inline]
+    pub(crate) fn inner(&self) -> &Arc<EngineInner> {
+        &self.inner
+    }
+
     #[inline]
     pub fn worker_count(&self) -> u32 {
         unsafe { slc_engine_worker_count(self.inner.raw) }
@@ -663,20 +669,104 @@ impl Drop for Permit<'_> {
 }
 
 /* --------------------------------------------------------------------------
+ * ResourceLane (callback/run mode, without SLC_LANE_FLAG_PERMIT_TOKEN)
+ * -------------------------------------------------------------------------- */
+/// Callback/run-mode `ResourceLane(0..K-1)` (created without
+/// `SLC_LANE_FLAG_PERMIT_TOKEN`) supporting [`LaneRunFuture`] via
+/// `slc_lane_run_async_ex`. Keeps its parent `Engine` alive.
+#[derive(Clone)]
+pub struct ResourceLane {
+    inner: Arc<LaneInner>,
+}
+
+impl ResourceLane {
+    pub fn new(
+        engine: &Engine,
+        capacity_k: u32,
+        fast_reserve_k: u32,
+        deadline_mode: DeadlineMode,
+        enable_latency_hist: bool,
+    ) -> Result<Self> {
+        let mut opts = unsafe { core::mem::zeroed::<slc_lane_options_t>() };
+        error::check(unsafe { slc_lane_options_init(&mut opts, core::mem::size_of_val(&opts)) })?;
+        opts.capacity_k = capacity_k;
+        opts.fast_reserve_k = fast_reserve_k;
+        opts.deadline_mode = deadline_mode as u32;
+        opts.flags = 0;
+        if enable_latency_hist {
+            opts.flags |= SLC_FLAG_LATENCY_HIST;
+        }
+        let mut raw: slc_lane_t = ptr::null_mut();
+        error::check(unsafe { slc_lane_create_ex(engine.raw(), &opts, &mut raw) })?;
+        Ok(Self {
+            inner: Arc::new(LaneInner {
+                raw,
+                _engine: Arc::clone(&engine.inner),
+            }),
+        })
+    }
+
+    #[inline]
+    pub fn raw(&self) -> slc_lane_t {
+        self.inner.raw
+    }
+
+    /// Returns a `!Unpin` callback-mode future running `leaf` with a lane permit.
+    pub fn run_async<F>(
+        &self,
+        cls: LaneClass,
+        ordinal: u32,
+        leaf: F,
+    ) -> LaneRunFuture<'_, F>
+    where
+        F: FnOnce(u32) -> Result<()> + Send,
+    {
+        LaneRunFuture::new(self, cls, ordinal, SLC_LANE_PRIO_DEFAULT, 0, 0, leaf)
+    }
+
+    pub fn set_limit(&self, new_active_limit: u32, new_fast_reserve_k: u32) -> Result<()> {
+        error::check(unsafe {
+            slc_lane_set_limit(self.inner.raw, new_active_limit, new_fast_reserve_k)
+        })
+    }
+
+    pub fn stats(&self) -> Result<LaneStats> {
+        let mut s = LaneStats {
+            struct_size: core::mem::size_of::<LaneStats>() as u32,
+            abi_version: SLC_LANE_STATS_ABI_VERSION,
+            ..Default::default()
+        };
+        error::check(unsafe { slc_lane_get_stats(self.inner.raw, &mut s) })?;
+        Ok(s)
+    }
+
+    pub fn latency(&self) -> Result<(LatencyHist, LatencyHist)> {
+        let mut w = LatencyHist {
+            struct_size: core::mem::size_of::<LatencyHist>() as u32,
+            abi_version: SLC_LATENCY_HIST_ABI_VERSION,
+            ..Default::default()
+        };
+        let mut e = w;
+        error::check(unsafe { slc_lane_get_latency(self.inner.raw, &mut w, &mut e) })?;
+        Ok((w, e))
+    }
+}
+
+/* --------------------------------------------------------------------------
  * OrderedCommitter<T> (MANUAL_PULL zero-copy ownership transfer)
  * -------------------------------------------------------------------------- */
 pub struct OrderedCommitter<T> {
     raw: slc_committer_t,
     _engine: Arc<EngineInner>,
-    // Boxed to keep a stable pointer address when passed as user_ctx to C.
-    #[allow(clippy::box_collection)]
-    drain_out: Box<Vec<(u64, Box<T>)>>,
+    // Raw pointer allocated via Box::into_raw to avoid Box `noalias` UB while
+    // C holds `sink_ctx`, freed in Drop strictly after slc_committer_destroy.
+    drain_out: *mut Vec<(u64, Box<T>)>,
     _marker: PhantomData<T>,
 }
 
 unsafe impl<T: Send> Send for OrderedCommitter<T> {}
 
-impl<T> OrderedCommitter<T> {
+impl<T: Send> OrderedCommitter<T> {
     unsafe extern "C" fn destroy_artifact_trampoline(ptr: *mut c_void) {
         if ptr.is_null() {
             return;
@@ -710,20 +800,32 @@ impl<T> OrderedCommitter<T> {
         total_items: u64,
         max_reorder_window: u32,
     ) -> Result<Self> {
-        let mut drain_out = Box::new(Vec::<(u64, Box<T>)>::new());
+        let drain_out = Box::into_raw(Box::new(Vec::<(u64, Box<T>)>::new()));
         let mut opts = unsafe { core::mem::zeroed::<slc_committer_options_t>() };
-        error::check(unsafe {
+        if let Err(e) = error::check(unsafe {
             slc_committer_options_init(&mut opts, core::mem::size_of_val(&opts))
-        })?;
+        }) {
+            unsafe {
+                drop(Box::from_raw(drain_out));
+            }
+            return Err(e);
+        }
         opts.total_items = total_items;
         opts.max_reorder_window = max_reorder_window;
         opts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
         opts.sink_fn = Some(Self::sink_trampoline);
         opts.destroy_artifact = Some(Self::destroy_artifact_trampoline);
-        opts.sink_ctx = (&mut *drain_out as *mut Vec<(u64, Box<T>)>).cast::<c_void>();
+        opts.sink_ctx = drain_out.cast::<c_void>();
 
         let mut raw: slc_committer_t = ptr::null_mut();
-        error::check(unsafe { slc_committer_create_ex(engine.raw(), &opts, &mut raw) })?;
+        if let Err(e) =
+            error::check(unsafe { slc_committer_create_ex(engine.raw(), &opts, &mut raw) })
+        {
+            unsafe {
+                drop(Box::from_raw(drain_out));
+            }
+            return Err(e);
+        }
         Ok(Self {
             raw,
             _engine: Arc::clone(&engine.inner),
@@ -758,10 +860,12 @@ impl<T> OrderedCommitter<T> {
 
     /// Pulls up to `max_items` contiguous ready `(ordinal, Box<T>)` items with zero copies.
     pub fn drain_ready(&mut self, max_items: u32) -> Result<Vec<(u64, Box<T>)>> {
-        self.drain_out.clear();
+        unsafe {
+            (*self.drain_out).clear();
+        }
         let mut drained = 0u32;
         let rc = unsafe { slc_committer_drain_ready(self.raw, max_items, &mut drained) };
-        let items = core::mem::take(&mut *self.drain_out);
+        let items = unsafe { core::mem::take(&mut *self.drain_out) };
         if rc == SLC_OK {
             Ok(items)
         } else {
@@ -789,6 +893,12 @@ impl<T> Drop for OrderedCommitter<T> {
                     debug_assert_eq!(rc, SLC_OK, "slc_committer_destroy failed: {rc}");
                 }
             }
+        }
+        if !self.drain_out.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.drain_out));
+            }
+            self.drain_out = ptr::null_mut();
         }
     }
 }
@@ -862,6 +972,7 @@ impl Drop for TaskGroup {
  * -------------------------------------------------------------------------- */
 pub struct Timer {
     raw: slc_timer_t,
+    _cq: CqHandle,
     _engine: Arc<EngineInner>,
 }
 
@@ -878,6 +989,7 @@ impl Timer {
         error::check(unsafe { slc_timer_create(engine.raw(), &opts, &mut raw) })?;
         Ok(Self {
             raw,
+            _cq: cq.clone(),
             _engine: Arc::clone(&engine.inner),
         })
     }

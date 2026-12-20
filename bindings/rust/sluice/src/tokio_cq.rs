@@ -10,14 +10,17 @@ use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sluice_sys::*;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::error::{Result, SluiceError};
-use crate::{ByteGate, Engine, GateInner, LaneClass, LaneInner, Lease, Permit, TokenLane};
+use crate::{
+    ByteGate, Engine, EngineInner, GateInner, LaneClass, LaneInner, Lease, Permit, TokenLane,
+};
 
 // Minimal POSIX extern declarations (avoids adding `libc` dependency).
 extern "C" {
@@ -36,6 +39,30 @@ extern "C" {
 const EFD_NONBLOCK: i32 = 0o4000;
 #[cfg(target_os = "linux")]
 const EFD_CLOEXEC: i32 = 0o2000000;
+
+#[cfg(all(
+    not(target_os = "linux"),
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+const O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+compile_error!("Unsupported Unix target for O_NONBLOCK in tokio_cq");
 
 struct WakeTransport {
     rfd: RawFd,
@@ -68,7 +95,6 @@ impl WakeTransport {
             const F_GETFL: i32 = 3;
             const F_SETFL: i32 = 4;
             const FD_CLOEXEC: i32 = 1;
-            const O_NONBLOCK: i32 = 0o4000;
             for fd in fds {
                 unsafe {
                     let fd_fl = fcntl(fd, F_GETFD);
@@ -163,28 +189,48 @@ enum SlotCleanup {
     None,
     Gate(Arc<GateInner>),
     Lane(Arc<LaneInner>),
-    Timer,
+    #[allow(dead_code)]
+    Timer(Arc<EngineInner>),
 }
 
 struct OpSlot {
-    storage: Box<slc_op_storage_t>,
+    // Raw heap allocation to avoid `Box` `noalias` UB while C holds pointers
+    // into `slc_op_storage_t`. Freed strictly in `OpSlot::drop`.
+    storage: *mut slc_op_storage_t,
     op: slc_op_t,
-    generation: u64,
+    generation: u32,
     in_use: bool,
     abandoned: bool,
+    cq_done: bool,
+    cancelling: bool,
     waker: Option<Waker>,
     result: Option<SlotResult>,
     cleanup: SlotCleanup,
 }
 
+unsafe impl Send for OpSlot {}
+
+impl Drop for OpSlot {
+    fn drop(&mut self) {
+        if !self.storage.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.storage));
+            }
+            self.storage = ptr::null_mut();
+        }
+    }
+}
+
 impl OpSlot {
     fn new() -> Self {
         Self {
-            storage: Box::new(slc_op_storage_t { opaque: [0; 32] }),
+            storage: Box::into_raw(Box::new(slc_op_storage_t { opaque: [0; 32] })),
             op: ptr::null_mut(),
             generation: 1,
             in_use: false,
             abandoned: false,
+            cq_done: false,
+            cancelling: false,
             waker: None,
             result: None,
             cleanup: SlotCleanup::None,
@@ -192,13 +238,13 @@ impl OpSlot {
     }
 
     #[inline]
-    fn encode_tag(idx: usize, generation: u64) -> u64 {
-        ((generation & 0xFFFF_FFFF) << 32) | (idx as u64 & 0xFFFF_FFFF)
+    fn encode_tag(idx: usize, generation: u32) -> u64 {
+        ((generation as u64) << 32) | (idx as u64 & 0xFFFF_FFFF)
     }
 
     #[inline]
-    fn decode_tag(tag: u64) -> (usize, u64) {
-        ((tag & 0xFFFF_FFFF) as usize, (tag >> 32) & 0xFFFF_FFFF)
+    fn decode_tag(tag: u64) -> (usize, u32) {
+        ((tag & 0xFFFF_FFFF) as usize, (tag >> 32) as u32)
     }
 }
 
@@ -218,17 +264,19 @@ impl SlabInner {
         Self { slots, free }
     }
 
-    fn alloc(&mut self, cleanup: SlotCleanup) -> Option<(usize, u64, *mut slc_op_storage_t)> {
+    fn alloc(&mut self, cleanup: SlotCleanup) -> Option<(usize, u32, *mut slc_op_storage_t)> {
         let idx = self.free.pop_front()?;
         let slot = &mut self.slots[idx];
         slot.in_use = true;
         slot.abandoned = false;
+        slot.cq_done = false;
+        slot.cancelling = false;
         slot.op = ptr::null_mut();
         slot.waker = None;
         slot.result = None;
         slot.cleanup = cleanup;
         let gen = slot.generation;
-        let storage_ptr: *mut slc_op_storage_t = &mut *slot.storage;
+        let storage_ptr = slot.storage;
         Some((idx, gen, storage_ptr))
     }
 
@@ -236,29 +284,48 @@ impl SlabInner {
         let slot = &mut self.slots[idx];
         slot.in_use = false;
         slot.abandoned = false;
+        slot.cq_done = false;
+        slot.cancelling = false;
         slot.op = ptr::null_mut();
         slot.waker = None;
         slot.result = None;
         slot.cleanup = SlotCleanup::None;
-        slot.generation = slot.generation.wrapping_add(1).max(1);
+        let next = slot.generation.wrapping_add(1);
+        slot.generation = if next == 0 { 1 } else { next };
         self.free.push_back(idx);
     }
 }
 
 struct CqSlabInner {
     cq: slc_cq_t,
-    // Kept alive until after slc_cq_destroy() returns SLC_OK (Lifetime C).
-    _wake: Box<WakeTransport>,
+    // Kept alive until after slc_cq_destroy() returns (Lifetime C).
+    // Shared with drain_task so the fd stays valid with no reference cycle.
+    wake: Arc<WakeTransport>,
+    shutdown: Arc<Notify>,
+    // Serializes all calls to slc_cq_drain (single-consumer C contract).
+    drain_mu: Mutex<()>,
     slab: Mutex<SlabInner>,
     closing: AtomicBool,
-    destroyed: AtomicBool,
 }
 
 unsafe impl Send for CqSlabInner {}
 unsafe impl Sync for CqSlabInner {}
 
+impl Drop for CqSlabInner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = slc_cq_close(self.cq);
+        }
+        let _ = self.drain_events();
+        unsafe {
+            let _ = slc_cq_destroy(self.cq);
+        }
+    }
+}
+
 impl CqSlabInner {
     fn drain_events(&self) -> usize {
+        let _drain_guard = self.drain_mu.lock().expect("drain mutex poisoned");
         let mut evs = [slc_cq_event_t {
             kind: 0,
             op_ec: 0,
@@ -284,8 +351,9 @@ impl CqSlabInner {
                     if idx < slab.slots.len() {
                         let slot = &mut slab.slots[idx];
                         if slot.in_use && slot.generation == gen {
+                            slot.cq_done = true;
                             if slot.abandoned {
-                                // Cancel-vs-grant race: release immediately (0 leaks!).
+                                // Cancel-vs-grant race: extract resource to release outside lock.
                                 match core::mem::replace(&mut slot.cleanup, SlotCleanup::None) {
                                     SlotCleanup::Gate(g)
                                         if ev.kind == SLC_CQ_EVENT_GATE
@@ -313,7 +381,9 @@ impl CqSlabInner {
                                     }
                                     _ => {}
                                 }
-                                slab.release_slot(idx);
+                                if !slot.cancelling {
+                                    slab.release_slot(idx);
+                                }
                             } else {
                                 let res = match ev.kind {
                                     SLC_CQ_EVENT_GATE => SlotResult::Gate {
@@ -354,7 +424,7 @@ impl CqSlabInner {
                     }
                 }
 
-                // Release any raced resource outside slab mutex.
+                // Release any raced resource strictly outside the slab mutex.
                 if let Some((g, tok)) = gate_release {
                     unsafe {
                         let _ = slc_gate_release(g.raw, tok);
@@ -375,13 +445,100 @@ impl CqSlabInner {
         }
         total
     }
+
+    /// Cancels an abandoned slot safely: marks `cancelling = true` under the
+    /// slab lock so `drain_events` cannot reuse `slc_op_storage_t` while
+    /// `slc_op_cancel(op)` runs, then releases any already-drained resource
+    /// strictly outside the slab lock.
+    fn abandon_and_cancel(&self, idx: usize, gen: u32) {
+        let mut gate_release: Option<(Arc<GateInner>, slc_lease_token_t)> = None;
+        let mut lane_release: Option<(Arc<LaneInner>, slc_permit_token_t)> = None;
+        let op_to_cancel: slc_op_t;
+
+        {
+            let mut slab = self.slab.lock().expect("slab mutex poisoned");
+            if idx >= slab.slots.len()
+                || !slab.slots[idx].in_use
+                || slab.slots[idx].generation != gen
+            {
+                return;
+            }
+            let slot = &mut slab.slots[idx];
+            slot.abandoned = true;
+            slot.waker = None;
+
+            if let Some(res) = slot.result.take() {
+                slot.cq_done = true;
+                let cleanup = core::mem::replace(&mut slot.cleanup, SlotCleanup::None);
+                match (res, cleanup) {
+                    (SlotResult::Gate { ec: SLC_OK, lease }, SlotCleanup::Gate(g))
+                        if lease != 0 =>
+                    {
+                        gate_release = Some((g, lease));
+                    }
+                    (
+                        SlotResult::Lane {
+                            ec: SLC_OK,
+                            permit_token,
+                            ..
+                        },
+                        SlotCleanup::Lane(l),
+                    ) if permit_token != 0 => {
+                        lane_release = Some((l, permit_token));
+                    }
+                    _ => {}
+                }
+                if !slot.cancelling {
+                    slab.release_slot(idx);
+                }
+                op_to_cancel = ptr::null_mut();
+            } else if slot.cq_done {
+                if !slot.cancelling {
+                    slab.release_slot(idx);
+                }
+                op_to_cancel = ptr::null_mut();
+            } else if !slot.op.is_null() {
+                slot.cancelling = true;
+                op_to_cancel = slot.op;
+            } else {
+                op_to_cancel = ptr::null_mut();
+            }
+        }
+
+        // Perform resource releases and slc_op_cancel strictly outside the slab lock.
+        if let Some((g, tok)) = gate_release {
+            unsafe {
+                let _ = slc_gate_release(g.raw, tok);
+            }
+        }
+        if let Some((l, tok)) = lane_release {
+            unsafe {
+                let _ = slc_lane_release_permit(l.raw, tok);
+            }
+        }
+        if !op_to_cancel.is_null() {
+            unsafe {
+                let _ = slc_op_cancel(op_to_cancel);
+            }
+            let mut slab = self.slab.lock().expect("slab mutex poisoned");
+            if idx < slab.slots.len()
+                && slab.slots[idx].in_use
+                && slab.slots[idx].generation == gen
+            {
+                let slot = &mut slab.slots[idx];
+                slot.cancelling = false;
+                if slot.cq_done {
+                    slab.release_slot(idx);
+                }
+            }
+        }
+    }
 }
 
 /// Tokio `AsyncFd` driver wrapping a Sluice `CompletionQueue` and a fixed
 /// pre-allocated `OpSlot` slab.
 pub struct TokioCqDriver {
     inner: Arc<CqSlabInner>,
-    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     drain_task: Option<JoinHandle<()>>,
 }
 
@@ -390,10 +547,10 @@ impl TokioCqDriver {
     /// Must be called from inside a Tokio runtime.
     pub fn new(slot_capacity: usize) -> Result<Self> {
         let cap = slot_capacity.max(1);
-        let wake = Box::new(
+        let wake = Arc::new(
             WakeTransport::new().map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?,
         );
-        let wake_ptr = (&*wake as *const WakeTransport) as *mut WakeTransport as *mut c_void;
+        let wake_ptr = Arc::as_ptr(&wake) as *mut WakeTransport as *mut c_void;
 
         let mut opts = unsafe { core::mem::zeroed::<slc_cq_options_t>() };
         let rc = unsafe { slc_cq_options_init(&mut opts, core::mem::size_of_val(&opts)) };
@@ -409,41 +566,42 @@ impl TokioCqDriver {
             return Err(SluiceError::new(rc));
         }
 
+        let shutdown = Arc::new(Notify::new());
         let inner = Arc::new(CqSlabInner {
             cq,
-            _wake: wake,
+            wake: Arc::clone(&wake),
+            shutdown: Arc::clone(&shutdown),
+            drain_mu: Mutex::new(()),
             slab: Mutex::new(SlabInner::new(cap)),
             closing: AtomicBool::new(false),
-            destroyed: AtomicBool::new(false),
         });
 
         #[allow(deprecated)]
-        let fd = AsyncFd::new(inner._wake.as_raw_fd())
-            .map_err(|_| {
-                unsafe {
-                    let _ = slc_cq_close(inner.cq);
-                    let _ = slc_cq_destroy(inner.cq);
-                }
-                SluiceError::new(SLC_ERR_INTERNAL)
-            })?;
+        let fd = AsyncFd::new(wake).map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
 
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let task_inner = Arc::clone(&inner);
+        let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
         let drain_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    _ = &mut stop_rx => {
-                        task_inner._wake.drain_fd();
-                        task_inner.drain_events();
+                    _ = shutdown.notified() => {
+                        if let Some(inner) = weak_inner.upgrade() {
+                            inner.wake.drain_fd();
+                            inner.drain_events();
+                        }
                         break;
                     }
                     ready = fd.readable() => {
                         match ready {
                             Ok(mut guard) => {
-                                task_inner._wake.drain_fd();
-                                task_inner.drain_events();
+                                // Clear readiness FIRST so any edge arriving during
+                                // drain_fd()/drain_events() triggers a fresh wakeup.
                                 guard.clear_ready();
+                                let Some(inner) = weak_inner.upgrade() else {
+                                    break;
+                                };
+                                inner.wake.drain_fd();
+                                inner.drain_events();
                             }
                             Err(_) => break,
                         }
@@ -454,7 +612,6 @@ impl TokioCqDriver {
 
         Ok(Self {
             inner,
-            stop_tx: Some(stop_tx),
             drain_task: Some(drain_task),
         })
     }
@@ -479,7 +636,7 @@ impl TokioCqDriver {
     }
 
     pub fn sleep_ms(&self, engine: &Engine, delay_ms: u64) -> TokioSleepFuture {
-        TokioSleepFuture::new(Arc::clone(&self.inner), engine.raw(), delay_ms)
+        TokioSleepFuture::new(Arc::clone(&self.inner), Arc::clone(engine.inner()), delay_ms)
     }
 
     /// Returns the number of currently free slots in the fixed slab.
@@ -502,17 +659,39 @@ impl TokioCqDriver {
         }
     }
 
-    /// Gracefully shuts down the background drain task, closes the CQ, drains
-    /// remaining events (releasing any raced resources), and destroys the CQ.
+    /// Gracefully shuts down the background drain task, cancels active slots,
+    /// closes the CQ, and drains remaining events. Actual `slc_cq_destroy` is
+    /// deferred until the last `Tokio*Future` and `TokioCqDriver` drop.
     pub async fn close(mut self) -> Result<()> {
-        self.inner.closing.store(true, Ordering::Release);
-        // Mark & cancel all still-active slots.
+        let mut to_cancel: Vec<(usize, u32, slc_op_t)> = Vec::new();
         {
-            let slab = self.inner.slab.lock().expect("slab mutex poisoned");
-            for slot in &slab.slots {
-                if slot.in_use && !slot.op.is_null() {
-                    unsafe {
-                        let _ = slc_op_cancel(slot.op);
+            let mut slab = self.inner.slab.lock().expect("slab mutex poisoned");
+            self.inner.closing.store(true, Ordering::Release);
+            for (idx, slot) in slab.slots.iter_mut().enumerate() {
+                if slot.in_use && !slot.cq_done && !slot.op.is_null() && !slot.cancelling {
+                    slot.abandoned = true;
+                    slot.cancelling = true;
+                    slot.waker = None;
+                    to_cancel.push((idx, slot.generation, slot.op));
+                }
+            }
+        }
+        for (_, _, op) in &to_cancel {
+            unsafe {
+                let _ = slc_op_cancel(*op);
+            }
+        }
+        if !to_cancel.is_empty() {
+            let mut slab = self.inner.slab.lock().expect("slab mutex poisoned");
+            for (idx, gen, _) in to_cancel {
+                if idx < slab.slots.len()
+                    && slab.slots[idx].in_use
+                    && slab.slots[idx].generation == gen
+                {
+                    let slot = &mut slab.slots[idx];
+                    slot.cancelling = false;
+                    if slot.cq_done {
+                        slab.release_slot(idx);
                     }
                 }
             }
@@ -520,44 +699,27 @@ impl TokioCqDriver {
         unsafe {
             let _ = slc_cq_close(self.inner.cq);
         }
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
+        self.inner.shutdown.notify_waiters();
         if let Some(handle) = self.drain_task.take() {
             let _ = handle.await;
         }
         self.inner.drain_events();
-        let rc = if !self.inner.destroyed.swap(true, Ordering::AcqRel) {
-            unsafe { slc_cq_destroy(self.inner.cq) }
-        } else {
-            SLC_OK
-        };
-        if rc == SLC_OK || rc == SLC_ERR_FORK_POISONED {
-            Ok(())
-        } else {
-            Err(SluiceError::new(rc))
-        }
+        Ok(())
     }
 }
 
 impl Drop for TokioCqDriver {
     fn drop(&mut self) {
-        self.inner.closing.store(true, Ordering::Release);
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+        {
+            let _slab = self.inner.slab.lock().expect("slab mutex poisoned");
+            self.inner.closing.store(true, Ordering::Release);
         }
+        self.inner.shutdown.notify_waiters();
         if let Some(handle) = self.drain_task.take() {
             handle.abort();
         }
-        if !self.inner.destroyed.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let _ = slc_cq_close(self.inner.cq);
-            }
-            self.inner.drain_events();
-            unsafe {
-                let _ = slc_cq_destroy(self.inner.cq);
-            }
-        }
+        // `slc_cq_close`, final `drain_events`, and `slc_cq_destroy` run in
+        // `CqSlabInner::drop` once all futures and upgraded drain refs exit.
     }
 }
 
@@ -570,7 +732,7 @@ pub struct TokioGateFuture<'g> {
     est_bytes: i64,
     cls: LaneClass,
     ordinal: u32,
-    slot: Option<(usize, u64)>,
+    slot: Option<(usize, u32)>,
     done: bool,
 }
 
@@ -618,7 +780,7 @@ impl<'g> Future for TokioGateFuture<'g> {
                         return Poll::Pending;
                     }
                 } else {
-                    Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                 }
             };
             if let Some(res) = outcome {
@@ -628,16 +790,21 @@ impl<'g> Future for TokioGateFuture<'g> {
             }
         }
 
-        // Allocate slab slot and submit async CQ acquire.
+        // Check closing flag and allocate slab slot atomically under slab lock.
         let alloc = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.alloc(SlotCleanup::Gate(Arc::clone(self.gate.inner())))
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                Err(SLC_ERR_ENGINE_CLOSING)
+            } else {
+                slab.alloc(SlotCleanup::Gate(Arc::clone(self.gate.inner())))
+                    .ok_or(SLC_ERR_OVERLOADED)
+            }
         };
         let (idx, gen, storage_ptr) = match alloc {
-            Some(t) => t,
-            None => {
+            Ok(t) => t,
+            Err(code) => {
                 self.done = true;
-                return Poll::Ready(Err(SluiceError::new(SLC_ERR_OVERLOADED)));
+                return Poll::Ready(Err(SluiceError::new(code)));
             }
         };
 
@@ -655,9 +822,19 @@ impl<'g> Future for TokioGateFuture<'g> {
         attrs.cq_or_null = self.cq_inner.cq;
         attrs.user_tag = OpSlot::encode_tag(idx, gen);
 
-        {
+        let closing = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.slots[idx].waker = Some(cx.waker().clone());
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                slab.release_slot(idx);
+                true
+            } else {
+                slab.slots[idx].waker = Some(cx.waker().clone());
+                false
+            }
+        };
+        if closing {
+            self.done = true;
+            return Poll::Ready(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)));
         }
 
         let mut out_lease: slc_lease_token_t = 0;
@@ -704,7 +881,7 @@ impl<'g> Future for TokioGateFuture<'g> {
                             None
                         }
                     } else {
-                        Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                     }
                 };
                 match outcome {
@@ -734,39 +911,7 @@ impl<'g> Future for TokioGateFuture<'g> {
 impl Drop for TokioGateFuture<'_> {
     fn drop(&mut self) {
         if let Some((idx, gen)) = self.slot.take() {
-            let op_to_cancel = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                if idx < slab.slots.len()
-                    && slab.slots[idx].in_use
-                    && slab.slots[idx].generation == gen
-                {
-                    let slot = &mut slab.slots[idx];
-                    // Non-blocking: mark abandoned and issue slc_op_cancel without spinning!
-                    slot.abandoned = true;
-                    slot.waker = None;
-                    let op = slot.op;
-                    if let Some(SlotResult::Gate { ec, lease }) = slot.result.take() {
-                        let cleanup = core::mem::replace(&mut slot.cleanup, SlotCleanup::None);
-                        slab.release_slot(idx);
-                        if ec == SLC_OK && lease != 0 {
-                            if let SlotCleanup::Gate(g) = cleanup {
-                                unsafe {
-                                    let _ = slc_gate_release(g.raw, lease);
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    op
-                } else {
-                    ptr::null_mut()
-                }
-            };
-            if !op_to_cancel.is_null() {
-                unsafe {
-                    let _ = slc_op_cancel(op_to_cancel);
-                }
-            }
+            self.cq_inner.abandon_and_cancel(idx, gen);
         }
     }
 }
@@ -779,7 +924,7 @@ pub struct TokioLaneFuture<'l> {
     lane: &'l TokenLane,
     cls: LaneClass,
     ordinal: u32,
-    slot: Option<(usize, u64)>,
+    slot: Option<(usize, u32)>,
     done: bool,
 }
 
@@ -830,7 +975,7 @@ impl<'l> Future for TokioLaneFuture<'l> {
                         return Poll::Pending;
                     }
                 } else {
-                    Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                 }
             };
             if let Some(res) = outcome {
@@ -842,13 +987,18 @@ impl<'l> Future for TokioLaneFuture<'l> {
 
         let alloc = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.alloc(SlotCleanup::Lane(Arc::clone(self.lane.inner())))
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                Err(SLC_ERR_ENGINE_CLOSING)
+            } else {
+                slab.alloc(SlotCleanup::Lane(Arc::clone(self.lane.inner())))
+                    .ok_or(SLC_ERR_OVERLOADED)
+            }
         };
         let (idx, gen, storage_ptr) = match alloc {
-            Some(t) => t,
-            None => {
+            Ok(t) => t,
+            Err(code) => {
                 self.done = true;
-                return Poll::Ready(Err(SluiceError::new(SLC_ERR_OVERLOADED)));
+                return Poll::Ready(Err(SluiceError::new(code)));
             }
         };
 
@@ -866,9 +1016,19 @@ impl<'l> Future for TokioLaneFuture<'l> {
         attrs.cq_or_null = self.cq_inner.cq;
         attrs.user_tag = OpSlot::encode_tag(idx, gen);
 
-        {
+        let closing = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.slots[idx].waker = Some(cx.waker().clone());
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                slab.release_slot(idx);
+                true
+            } else {
+                slab.slots[idx].waker = Some(cx.waker().clone());
+                false
+            }
+        };
+        if closing {
+            self.done = true;
+            return Poll::Ready(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)));
         }
 
         let mut out_permit = slc_lane_permit_t {
@@ -926,7 +1086,7 @@ impl<'l> Future for TokioLaneFuture<'l> {
                             None
                         }
                     } else {
-                        Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                     }
                 };
                 match outcome {
@@ -956,41 +1116,7 @@ impl<'l> Future for TokioLaneFuture<'l> {
 impl Drop for TokioLaneFuture<'_> {
     fn drop(&mut self) {
         if let Some((idx, gen)) = self.slot.take() {
-            let op_to_cancel = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                if idx < slab.slots.len()
-                    && slab.slots[idx].in_use
-                    && slab.slots[idx].generation == gen
-                {
-                    let slot = &mut slab.slots[idx];
-                    slot.abandoned = true;
-                    slot.waker = None;
-                    let op = slot.op;
-                    if let Some(SlotResult::Lane {
-                        ec, permit_token, ..
-                    }) = slot.result.take()
-                    {
-                        let cleanup = core::mem::replace(&mut slot.cleanup, SlotCleanup::None);
-                        slab.release_slot(idx);
-                        if ec == SLC_OK && permit_token != 0 {
-                            if let SlotCleanup::Lane(l) = cleanup {
-                                unsafe {
-                                    let _ = slc_lane_release_permit(l.raw, permit_token);
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    op
-                } else {
-                    ptr::null_mut()
-                }
-            };
-            if !op_to_cancel.is_null() {
-                unsafe {
-                    let _ = slc_op_cancel(op_to_cancel);
-                }
-            }
+            self.cq_inner.abandon_and_cancel(idx, gen);
         }
     }
 }
@@ -1000,16 +1126,16 @@ impl Drop for TokioLaneFuture<'_> {
  * -------------------------------------------------------------------------- */
 pub struct TokioSleepFuture {
     cq_inner: Arc<CqSlabInner>,
-    engine: slc_engine_t,
+    engine: Arc<EngineInner>,
     delay_ms: u64,
-    slot: Option<(usize, u64)>,
+    slot: Option<(usize, u32)>,
     done: bool,
 }
 
 unsafe impl Send for TokioSleepFuture {}
 
 impl TokioSleepFuture {
-    fn new(cq_inner: Arc<CqSlabInner>, engine: slc_engine_t, delay_ms: u64) -> Self {
+    fn new(cq_inner: Arc<CqSlabInner>, engine: Arc<EngineInner>, delay_ms: u64) -> Self {
         Self {
             cq_inner,
             engine,
@@ -1044,7 +1170,7 @@ impl Future for TokioSleepFuture {
                         return Poll::Pending;
                     }
                 } else {
-                    Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                 }
             };
             if let Some(res) = outcome {
@@ -1056,13 +1182,18 @@ impl Future for TokioSleepFuture {
 
         let alloc = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.alloc(SlotCleanup::Timer)
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                Err(SLC_ERR_ENGINE_CLOSING)
+            } else {
+                slab.alloc(SlotCleanup::Timer(Arc::clone(&self.engine)))
+                    .ok_or(SLC_ERR_OVERLOADED)
+            }
         };
         let (idx, gen, storage_ptr) = match alloc {
-            Some(t) => t,
-            None => {
+            Ok(t) => t,
+            Err(code) => {
                 self.done = true;
-                return Poll::Ready(Err(SluiceError::new(SLC_ERR_OVERLOADED)));
+                return Poll::Ready(Err(SluiceError::new(code)));
             }
         };
 
@@ -1080,15 +1211,25 @@ impl Future for TokioSleepFuture {
         attrs.cq_or_null = self.cq_inner.cq;
         attrs.user_tag = OpSlot::encode_tag(idx, gen);
 
-        {
+        let closing = {
             let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            slab.slots[idx].waker = Some(cx.waker().clone());
+            if self.cq_inner.closing.load(Ordering::Acquire) {
+                slab.release_slot(idx);
+                true
+            } else {
+                slab.slots[idx].waker = Some(cx.waker().clone());
+                false
+            }
+        };
+        if closing {
+            self.done = true;
+            return Poll::Ready(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)));
         }
 
         let mut out_op: slc_op_t = ptr::null_mut();
         let rc = unsafe {
             slc_timer_arm_op(
-                self.engine,
+                self.engine.raw,
                 self.delay_ms,
                 SLC_TIMER_ARM_RELATIVE_MS,
                 &attrs,
@@ -1115,7 +1256,7 @@ impl Future for TokioSleepFuture {
                             None
                         }
                     } else {
-                        Some(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
                     }
                 };
                 match outcome {
@@ -1154,30 +1295,7 @@ impl Future for TokioSleepFuture {
 impl Drop for TokioSleepFuture {
     fn drop(&mut self) {
         if let Some((idx, gen)) = self.slot.take() {
-            let op_to_cancel = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                if idx < slab.slots.len()
-                    && slab.slots[idx].in_use
-                    && slab.slots[idx].generation == gen
-                {
-                    let slot = &mut slab.slots[idx];
-                    slot.abandoned = true;
-                    slot.waker = None;
-                    let op = slot.op;
-                    if slot.result.take().is_some() {
-                        slab.release_slot(idx);
-                        return;
-                    }
-                    op
-                } else {
-                    ptr::null_mut()
-                }
-            };
-            if !op_to_cancel.is_null() {
-                unsafe {
-                    let _ = slc_op_cancel(op_to_cancel);
-                }
-            }
+            self.cq_inner.abandon_and_cancel(idx, gen);
         }
     }
 }

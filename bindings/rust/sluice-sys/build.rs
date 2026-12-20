@@ -111,9 +111,9 @@ fn main() {
         return;
     }
 
-    // 3. Fallback to ../../build relative to CARGO_MANIFEST_DIR
+    // 3. Fallback to ../../../build relative to CARGO_MANIFEST_DIR
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let fallback = manifest_dir.join("..").join("..").join("build");
+    let fallback = manifest_dir.join("..").join("..").join("..").join("build");
     if fallback.is_dir() {
         emit_link_for_dir(&fallback, is_static);
         return;

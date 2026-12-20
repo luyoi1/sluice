@@ -392,6 +392,158 @@ void check_group_cancel_reason_and_diag_consistency() {
     std::printf("[PASS] check_group_cancel_reason_and_diag_consistency\n");
 }
 
+struct CountedArtifact {
+    std::atomic<uint64_t>* destroyed_count = nullptr;
+    uint64_t ord = 0u;
+};
+
+void destroy_counted_artifact(void* ptr) {
+    auto* art = static_cast<CountedArtifact*>(ptr);
+    if (art != nullptr) {
+        art->destroyed_count->fetch_add(1u, std::memory_order_relaxed);
+        delete art;
+    }
+}
+
+slc_err_t manual_pull_noop_sink64(uint64_t /*ord*/, void* /*art*/, void* /*ctx*/) {
+    return SLC_OK;
+}
+
+void check_manual_pull_rearm_close_race() {
+    constexpr int kIterations = 250;
+    constexpr uint64_t kItemsPerIter = 16u;
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        slc_engine_options_t eopts{};
+        T_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+        eopts.compute_threads = 2u;
+        slc_engine_t eng = nullptr;
+        T_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+        slc_cq_options_t cq_opts{};
+        T_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+        slc_cq_t cq = nullptr;
+        T_CHECK(slc_cq_create(&cq_opts, &cq) == SLC_OK);
+
+        alignas(slc_cq_node_t) slc_cq_node_t ready_node{};
+        T_CHECK(slc_cq_node_init(&ready_node, sizeof(ready_node)) == SLC_OK);
+        alignas(slc_cq_node_t) slc_cq_node_t done_node{};
+        T_CHECK(slc_cq_node_init(&done_node, sizeof(done_node)) == SLC_OK);
+
+        slc_committer_options_t copts{};
+        T_CHECK(slc_committer_options_init(&copts, sizeof(copts)) == SLC_OK);
+        copts.total_items = 0u; /* unbounded */
+        copts.max_reorder_window = 32u;
+        copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+        copts.sink_fn = &manual_pull_noop_sink64;
+        copts.destroy_artifact = &destroy_counted_artifact;
+        copts.ready_cq_or_null = cq;
+        copts.ready_node_or_null = &ready_node;
+        copts.ready_user_tag = 0x52454144ULL;
+
+        slc_committer_t comm = nullptr;
+        T_CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+        T_CHECK(slc_committer_notify_on_done(comm, cq, &done_node, nullptr, 0x444F4E45ULL) == SLC_OK);
+
+        std::atomic<uint64_t> submitted{0u};
+        std::atomic<uint64_t> destroyed{0u};
+
+        /* Submit out-of-order pairs first so ready_node re-arms repeatedly with max_items = 1. */
+        for (uint64_t base = 0u; base < kItemsPerIter; base += 2u) {
+            if (base + 1u < kItemsPerIter) {
+                auto* a1 = new CountedArtifact{&destroyed, base + 1u};
+                if (slc_committer_try_submit(comm, base + 1u, a1) == SLC_OK) {
+                    submitted.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    delete a1;
+                }
+            }
+            auto* a0 = new CountedArtifact{&destroyed, base};
+            if (slc_committer_try_submit(comm, base, a0) == SLC_OK) {
+                submitted.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                delete a0;
+            }
+        }
+
+        std::atomic<bool> stop_drain{false};
+        std::atomic<bool> saw_done_event{false};
+
+        std::thread drainer([&]() {
+            slc_cq_event_t evs[8]{};
+            while (!stop_drain.load(std::memory_order_acquire)) {
+                uint32_t out_flags = 0u;
+                const uint32_t n = slc_cq_drain(cq, evs, 8u, &out_flags);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (evs[i].kind == SLC_CQ_EVENT_COMMITTER_DONE) {
+                        saw_done_event.store(true, std::memory_order_release);
+                    }
+                }
+                uint32_t drained = 0u;
+                const slc_err_t drc = slc_committer_drain_ready(comm, 1u, &drained);
+                if (drc == SLC_ERR_ENGINE_CLOSING || drc == SLC_ERR_INTERNAL) {
+                    break;
+                }
+                if (drained == 0u && n == 0u) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        /* Vary when close hits relative to the drainer's max_items=1 re-arm loop. */
+        if ((iter & 1) == 0) {
+            for (int spin = 0; spin < (iter % 16); ++spin) {
+                std::this_thread::yield();
+            }
+        }
+        T_CHECK(slc_engine_request_close(eng) == SLC_OK);
+
+        uint32_t err_ord = 0u;
+        slc_err_t err = SLC_OK;
+        const slc_err_t wrc = slc_committer_wait_all(comm, &err_ord, &err);
+        T_CHECK(wrc == SLC_ERR_ENGINE_CLOSING);
+        T_CHECK(err == SLC_ERR_ENGINE_CLOSING);
+
+        stop_drain.store(true, std::memory_order_release);
+        drainer.join();
+
+        /* Drain remaining CQ events and verify COMMITTER_DONE was delivered. */
+        slc_cq_event_t evs[16]{};
+        for (int tries = 0; tries < 64 && !saw_done_event.load(std::memory_order_acquire); ++tries) {
+            uint32_t out_flags = 0u;
+            const uint32_t n = slc_cq_drain(cq, evs, 16u, &out_flags);
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (evs[i].kind == SLC_CQ_EVENT_COMMITTER_DONE) {
+                    T_CHECK(evs[i].user_tag == 0x444F4E45ULL);
+                    T_CHECK(evs[i].op_ec == SLC_ERR_ENGINE_CLOSING);
+                    saw_done_event.store(true, std::memory_order_release);
+                }
+            }
+            if (!saw_done_event.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
+        T_CHECK(saw_done_event.load(std::memory_order_acquire));
+
+        T_CHECK(slc_committer_destroy(comm) == SLC_OK);
+        /* Drain any remaining READY event after destroy before closing CQ. */
+        for (int tries = 0; tries < 4; ++tries) {
+            uint32_t out_flags = 0u;
+            if (slc_cq_drain(cq, evs, 16u, &out_flags) == 0u) {
+                break;
+            }
+        }
+        T_CHECK(slc_cq_close(cq) == SLC_OK);
+        T_CHECK(slc_cq_destroy(cq) == SLC_OK);
+        T_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+
+        T_CHECK(destroyed.load(std::memory_order_relaxed) ==
+                submitted.load(std::memory_order_relaxed));
+    }
+
+    std::printf("[PASS] check_manual_pull_rearm_close_race (%d iterations)\n", kIterations);
+}
+
 } // namespace
 
 int main() {
@@ -399,6 +551,7 @@ int main() {
     check_cq_post_unaligned_node_rejected();
     check_committer_stats_terminal_snapshot_no_tear();
     check_group_cancel_reason_and_diag_consistency();
+    check_manual_pull_rearm_close_race();
     std::printf("[PASS] test_v08_core_vuln_fixes ALL OK\n");
     return 0;
 }

@@ -58,6 +58,7 @@ SCENARIOS: Tuple[CommitterConfig, ...] = (
             "destroy_waited_active_drain",
             "destroy_while_done_detached_in_batch",
             "host_payload_retired_after_dispatch",
+            "rearm_unlock_close_handoff",
         ),
     ),
     CommitterConfig(
@@ -131,6 +132,7 @@ class CommitterState:
     destroyed: bool
     done_slots: Tuple[DoneSlotState, DoneSlotState]
     ready_node_state: str  # "Idle" | "PendingInCq"
+    ready_enqueuing: bool
     ready_popped_undispatched: int  # D-M4: count >= 0 (supports >= 2 in-flight async dispatches)
     consumer_ready_pending: bool
     retire_fence_state: str  # "Unposted" | "PendingInCq" | "PoppedUndispatched" | "Dispatched"
@@ -167,6 +169,7 @@ def make_initial_state(cfg: CommitterConfig) -> CommitterState:
         destroyed=False,
         done_slots=(empty_done, empty_done),
         ready_node_state="Idle",
+        ready_enqueuing=False,
         ready_popped_undispatched=0,
         consumer_ready_pending=False,
         retire_fence_state="Unposted",
@@ -244,6 +247,7 @@ def finalize_to_done_and_detach(
         "destroyed": s.destroyed,
         "done_slots": s.done_slots,
         "ready_node_state": s.ready_node_state,
+        "ready_enqueuing": s.ready_enqueuing,
         "ready_popped_undispatched": s.ready_popped_undispatched,
         "consumer_ready_pending": s.consumer_ready_pending,
         "retire_fence_state": s.retire_fence_state,
@@ -290,6 +294,7 @@ def replace_state(s: CommitterState, **overrides) -> CommitterState:
         destroyed=overrides.get("destroyed", s.destroyed),
         done_slots=overrides.get("done_slots", s.done_slots),
         ready_node_state=overrides.get("ready_node_state", s.ready_node_state),
+        ready_enqueuing=overrides.get("ready_enqueuing", s.ready_enqueuing),
         ready_popped_undispatched=overrides.get(
             "ready_popped_undispatched", s.ready_popped_undispatched
         ),
@@ -416,6 +421,19 @@ def check_invariants(cfg: CommitterConfig, s: CommitterState) -> Optional[str]:
                     f"[ERR_COMMITTER_EARLY_RETIRE] ready_node={s.ready_node_state} "
                     f"popped_undisp={s.ready_popped_undispatched} fence={s.retire_fence_state}"
                 )
+
+    # 12. [ERR_COMMITTER_CLOSING_STRANDED]
+    if (
+        s.closing
+        and not s.done
+        and not s.drain_active
+        and not s.drain_scheduled
+        and not s.destroyed
+        and not s.destroy_requested
+    ):
+        return (
+            "[ERR_COMMITTER_CLOSING_STRANDED] closing=True with done=False and no active/scheduled drain"
+        )
 
     return None
 
@@ -741,6 +759,7 @@ def verify_scenario(
                                 )
                             else:
                                 new_ready = s.ready_node_state
+                                enter_ready_enq = False
                                 if new_rem == 0 and s.slots[next_idx] is not None:
                                     if (
                                         cfg.has_ready_cq
@@ -748,6 +767,7 @@ def verify_scenario(
                                         and mut != "mut_max_items_drops_ready_cq"
                                     ):
                                         new_ready = "PendingInCq"
+                                        enter_ready_enq = True
                                         if outcome == "TAKEN":
                                             mark("max_items1_taken_rearmed_ready")
                                         else:
@@ -761,9 +781,10 @@ def verify_scenario(
                                     destroy_count=new_dst,
                                     host_owned_count=new_host,
                                     in_flight=None,
-                                    drain_active=False,
+                                    drain_active=enter_ready_enq,
                                     drain_rem=0,
                                     ready_node_state=new_ready,
+                                    ready_enqueuing=enter_ready_enq,
                                 )
                             err = enqueue_next(ns)
                             if err:
@@ -919,6 +940,41 @@ def verify_scenario(
                 err = enqueue_next(ns)
                 if err:
                     return err, len(visited), witnesses
+
+        # 6b. ReadyEnqueueComplete (MANUAL_PULL Step B/C/D after re-locking mu_)
+        if s.ready_enqueuing:
+            if (s.closing or s.failed) and not s.done:
+                if mut == "mut_rearm_unlock_skips_closing_recheck":
+                    ns = replace_state(
+                        s,
+                        drain_active=False,
+                        ready_enqueuing=False,
+                    )
+                else:
+                    mark("rearm_unlock_close_handoff")
+                    next_complete = s.finished and s.next_commit_ord >= s.total_items
+                    new_slots = s.slots
+                    extra_dst = 0
+                    if s.failed or (s.closing and not next_complete):
+                        new_slots, extra_dst = clear_slots_and_count(s.slots)
+                    ns = finalize_to_done_and_detach(
+                        s,
+                        "PendingInCq",
+                        mut,
+                        slots=new_slots,
+                        destroy_count=s.destroy_count + extra_dst,
+                        drain_active=False,
+                        ready_enqueuing=False,
+                    )
+            else:
+                ns = replace_state(
+                    s,
+                    drain_active=False,
+                    ready_enqueuing=False,
+                )
+            err = enqueue_next(ns)
+            if err:
+                return err, len(visited), witnesses
 
         # 7. RegisterDoneCq (2-slot)
         if not s.destroyed and not s.destroy_requested:
@@ -1083,6 +1139,7 @@ MUTATIONS: Tuple[Tuple[str, str, int], ...] = (
     ("mut_unbounded_close_reports_ok", "[ERR_COMMITTER_DONE_EC_MISMATCH]", 1),
     ("mut_retire_on_pop_before_dispatch", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
     ("mut_retire_ignores_inflight_ready", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
+    ("mut_rearm_unlock_skips_closing_recheck", "[ERR_COMMITTER_CLOSING_STRANDED]", 0),
 )
 
 

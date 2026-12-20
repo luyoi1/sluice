@@ -788,30 +788,40 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         }
     }
 
-    if (done_node != nullptr || ready_node != nullptr) {
+    bool enqueue_ok = true;
+    if (ready_node != nullptr) {
+        assert(ready_cq != nullptr);
         mu_.unlock();
-        bool enqueue_ok = true;
-        if (done_node != nullptr) {
-            assert(done_cq != nullptr);
-            done_node->aux_ptr = nullptr;
-            if (!done_cq->enqueue_link(&done_node->link)) {
-                enqueue_ok = false;
-            }
-        }
-        if (enqueue_ok && ready_node != nullptr) {
-            assert(ready_cq != nullptr);
-            if (!ready_cq->enqueue_link(&ready_node->link)) {
-                enqueue_ok = false;
-            }
+        if (!ready_cq->enqueue_link(&ready_node->link)) {
+            enqueue_ok = false;
         }
         mu_.lock();
-        drain_active_ = false;
-        cv_.notify_all();
-        mu_.unlock();
-        if (out_drained != nullptr) {
-            *out_drained = drained;
+        if (enqueue_ok && (closing_ || failed_) && !done_) {
+            if (ret_rc == SLC_OK && closing_ && !is_stream_complete_locked()) {
+                ret_rc = SLC_ERR_ENGINE_CLOSING;
+            }
+            if (failed_ || (closing_ && !is_stream_complete_locked())) {
+                if (!destroy_remaining_slots_locked()) {
+                    if (out_drained != nullptr) {
+                        *out_drained = drained;
+                    }
+                    return SLC_ERR_FORK_POISONED;
+                }
+            }
+            done_ = true;
+            stat_done_.store(1u, std::memory_order_release);
+            done_node = take_notify_if_done_locked(&done_cq);
         }
-        return enqueue_ok ? ret_rc : SLC_ERR_FORK_POISONED;
+    }
+
+    if (enqueue_ok && done_node != nullptr) {
+        assert(done_cq != nullptr);
+        done_node->aux_ptr = nullptr;
+        mu_.unlock();
+        if (!done_cq->enqueue_link(&done_node->link)) {
+            enqueue_ok = false;
+        }
+        mu_.lock();
     }
 
     drain_active_ = false;
@@ -821,7 +831,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     if (out_drained != nullptr) {
         *out_drained = drained;
     }
-    return ret_rc;
+    return enqueue_ok ? ret_rc : SLC_ERR_FORK_POISONED;
 }
 
 bool OrderedCommitterCore::destroy_remaining_slots_locked() noexcept {

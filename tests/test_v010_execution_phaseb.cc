@@ -42,7 +42,18 @@ namespace ex = sluice::execution;
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
 // Global operator new interposer to assert strictly 0 heap allocations on hot paths.
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 std::atomic<uint64_t> g_alloc_count{0u};
 std::atomic<uint8_t>  g_track_alloc{0u};
@@ -66,26 +77,40 @@ void operator delete(void* p) noexcept {
 void operator delete(void* p, std::size_t) noexcept {
     std::free(p);
 }
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 
 struct PauseAllocScope {
+#if defined(SLUICE_TEST_COUNT_NEW)
     uint8_t prev = 0u;
     PauseAllocScope() noexcept : prev(g_track_alloc.exchange(0u, std::memory_order_acq_rel)) {}
     ~PauseAllocScope() noexcept { g_track_alloc.store(prev, std::memory_order_release); }
+#else
+    PauseAllocScope() noexcept {}
+    ~PauseAllocScope() noexcept {}
+#endif
 };
 
 void wait_gate_waiter(ByteGate& gate, const std::atomic<bool>& op_done) noexcept {

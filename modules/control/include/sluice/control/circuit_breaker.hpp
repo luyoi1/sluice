@@ -219,8 +219,7 @@ public:
                     rejected_open_.fetch_add(1u, std::memory_order_relaxed);
                     return BreakerPermit{};
                 }
-                const uint64_t until_ns = open_until_ns_.load(std::memory_order_relaxed);
-                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint64_t until_ns = open_until_ns_.load(std::memory_order_acquire);
                 if (open_until_gen_.load(std::memory_order_relaxed) != gen) {
                     rejected_open_.fetch_add(1u, std::memory_order_relaxed);
                     return BreakerPermit{};

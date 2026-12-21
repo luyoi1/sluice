@@ -49,7 +49,7 @@ inline void dispatch_work_callable(DecayFn& fn, uint32_t slot_id, void* slot_ws)
         (void)slot_ws;
         fn();
     } else {
-        fn(uint32_t{slot_id}, static_cast<void*>(slot_ws));
+        fn(static_cast<uint32_t&&>(slot_id), static_cast<void*>(slot_ws));
     }
 }
 
@@ -237,7 +237,7 @@ public:
     template <typename... Args,
               std::enable_if_t<
                   !(sizeof...(Args) == 1 &&
-                    (std::is_same_v<std::decay_t<Args>, InPlaceTask> || ...)) &&
+                    std::disjunction_v<std::is_same<std::decay_t<Args>, InPlaceTask>...>) &&
                   std::is_nothrow_constructible_v<Fn, Args&&...>,
                   int> = 0>
     explicit InPlaceTask(Args&&... args) noexcept {

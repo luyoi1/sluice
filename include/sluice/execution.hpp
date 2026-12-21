@@ -60,6 +60,12 @@
 #  define SLUICE_EXEC_STD_INTEROP 0
 #endif
 
+#if defined(_MSC_VER)
+#  define SLUICE_EXEC_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#  define SLUICE_EXEC_NO_UNIQUE_ADDRESS [[no_unique_address]]
+#endif
+
 namespace sluice {
 namespace execution {
 
@@ -656,7 +662,7 @@ private:
         self->fn_();
     }
 
-    [[no_unique_address]] Fn fn_;
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS Fn fn_;
 };
 
 template <typename C>
@@ -823,8 +829,8 @@ static_assert(!forwarding_query(get_forward_progress_guarantee));
 // Composable zero-alloc queryable environments: prop<Q, V> & env<Envs...>
 template <typename Q, typename V>
 struct prop {
-    [[no_unique_address]] Q query_tag{};
-    [[no_unique_address]] V value;
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS Q query_tag{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS V value;
 
     constexpr prop(Q q, V v) noexcept(
         std::is_nothrow_move_constructible_v<Q> &&
@@ -847,7 +853,7 @@ struct env<> {};
 
 template <typename E0>
 struct env<E0> {
-    [[no_unique_address]] E0 head;
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS E0 head;
 
     constexpr env() = default;
     constexpr explicit env(E0 e0) noexcept(std::is_nothrow_move_constructible_v<E0>)
@@ -862,8 +868,8 @@ struct env<E0> {
 
 template <typename E0, typename... Rest>
 struct env<E0, Rest...> {
-    [[no_unique_address]] E0          head;
-    [[no_unique_address]] env<Rest...> tail;
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS E0          head;
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS env<Rest...> tail;
 
     constexpr env() = default;
     constexpr env(E0 e0, Rest... rest) noexcept(
@@ -901,7 +907,7 @@ namespace detail {
 template <typename ParentEnv>
 struct OverrideStopTokenEnv {
     inplace_stop_token              stop_tok{};
-    [[no_unique_address]] ParentEnv parent{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS ParentEnv parent{};
 
     [[nodiscard]] constexpr inplace_stop_token query(get_stop_token_t) const noexcept {
         return stop_tok;
@@ -1153,7 +1159,7 @@ private:
 
     std::atomic<uint32_t>                                       state_refs_{0u};
     slc_op_t                                                    op_handle_ = nullptr;
-    [[no_unique_address]] StopCallbackSlot<StopToken, CancelCb> stop_cb_{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS StopCallbackSlot<StopToken, CancelCb> stop_cb_{};
 };
 
 } // namespace detail
@@ -3296,7 +3302,7 @@ private:
 
     Rcvr                                                     rcvr_;
     inplace_stop_source                                      stop_src_{};
-    [[no_unique_address]] StopCallbackSlot<ParentST, ForwardStop> parent_stop_cb_{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS StopCallbackSlot<ParentST, ForwardStop> parent_stop_cb_{};
     std::tuple<SlotStorage<ValueTupleOf<Sndrs, ChildEnv>>...> values_{};
     std::atomic<uint32_t>                                    remaining_{
         static_cast<uint32_t>(sizeof...(Sndrs) + 1u)};
@@ -3907,20 +3913,20 @@ class NestOp {
         template <typename... Args>
         void set_value(Args&&... args) && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
             sc->disassociate();
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
         }
 
         void set_error(Error e) && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_error(std::move(op->rcvr_), e);
             sc->disassociate();
+            ::sluice::execution::set_error(std::move(op->rcvr_), e);
         }
 
         void set_stopped() && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_stopped(std::move(op->rcvr_));
             sc->disassociate();
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
         }
     };
 

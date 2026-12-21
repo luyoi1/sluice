@@ -93,39 +93,43 @@ struct is_dereferenceable : std::false_type {};
 template <typename T>
 struct is_dereferenceable<T, std::void_t<decltype(*std::declval<T>())>> : std::true_type {};
 
+template <typename Pmf, typename Obj, typename... Rest>
+constexpr decltype(auto) invoke_monadic_pmf(Pmf pmf, Obj&& obj, Rest&&... rest) noexcept(
+    std::is_nothrow_invocable_v<Pmf, Obj, Rest...>) {
+    using ClassT = typename member_ptr_class<std::decay_t<Pmf>>::type;
+    using ObjD = std::decay_t<Obj>;
+    if constexpr (std::is_base_of_v<ClassT, ObjD>) {
+        return (std::forward<Obj>(obj).*pmf)(std::forward<Rest>(rest)...);
+    } else if constexpr (is_dereferenceable<Obj>::value) {
+        return ((*std::forward<Obj>(obj)).*pmf)(std::forward<Rest>(rest)...);
+    } else {
+        return (std::forward<Obj>(obj).get().*pmf)(std::forward<Rest>(rest)...);
+    }
+}
+
+template <typename Pmd, typename Obj>
+constexpr decltype(auto) invoke_monadic_pmd(Pmd pmd, Obj&& obj) noexcept(
+    std::is_nothrow_invocable_v<Pmd, Obj>) {
+    using ClassT = typename member_ptr_class<std::decay_t<Pmd>>::type;
+    using ObjD = std::decay_t<Obj>;
+    if constexpr (std::is_base_of_v<ClassT, ObjD>) {
+        return std::forward<Obj>(obj).*pmd;
+    } else if constexpr (is_dereferenceable<Obj>::value) {
+        return (*std::forward<Obj>(obj)).*pmd;
+    } else {
+        return std::forward<Obj>(obj).get().*pmd;
+    }
+}
+
 template <typename Fn, typename... Args>
 constexpr decltype(auto) invoke_monadic(Fn&& fn, Args&&... args) noexcept(
     std::is_nothrow_invocable_v<Fn, Args...>) {
     if constexpr (std::is_member_function_pointer_v<std::decay_t<Fn>>) {
         static_assert(sizeof...(Args) >= 1u, "Member function pointer requires receiver argument");
-        return [](auto pmf, auto&& obj, auto&&... rest) constexpr noexcept(
-                   std::is_nothrow_invocable_v<Fn, Args...>) -> decltype(auto) {
-            using ClassT = typename member_ptr_class<std::decay_t<Fn>>::type;
-            using ObjD = std::decay_t<decltype(obj)>;
-            if constexpr (std::is_base_of_v<ClassT, ObjD>) {
-                return (std::forward<decltype(obj)>(obj).*pmf)(
-                    std::forward<decltype(rest)>(rest)...);
-            } else if constexpr (is_dereferenceable<decltype(obj)>::value) {
-                return ((*std::forward<decltype(obj)>(obj)).*pmf)(
-                    std::forward<decltype(rest)>(rest)...);
-            } else {
-                return (std::forward<decltype(obj)>(obj).get().*pmf)(
-                    std::forward<decltype(rest)>(rest)...);
-            }
-        }(fn, std::forward<Args>(args)...);
+        return invoke_monadic_pmf(fn, std::forward<Args>(args)...);
     } else if constexpr (std::is_member_object_pointer_v<std::decay_t<Fn>>) {
         static_assert(sizeof...(Args) == 1u, "Member object pointer requires exactly one receiver argument");
-        return [](auto pmd, auto&& obj) constexpr noexcept(std::is_nothrow_invocable_v<Fn, Args...>) -> decltype(auto) {
-            using ClassT = typename member_ptr_class<std::decay_t<Fn>>::type;
-            using ObjD = std::decay_t<decltype(obj)>;
-            if constexpr (std::is_base_of_v<ClassT, ObjD>) {
-                return std::forward<decltype(obj)>(obj).*pmd;
-            } else if constexpr (is_dereferenceable<decltype(obj)>::value) {
-                return (*std::forward<decltype(obj)>(obj)).*pmd;
-            } else {
-                return std::forward<decltype(obj)>(obj).get().*pmd;
-            }
-        }(fn, std::forward<Args>(args)...);
+        return invoke_monadic_pmd(fn, std::forward<Args>(args)...);
     } else {
         return std::forward<Fn>(fn)(std::forward<Args>(args)...);
     }

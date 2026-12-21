@@ -333,13 +333,13 @@ template <typename Fn, typename T>
 inline slc_err_t dispatch_typed_sink(Fn&& fn, uint32_t ordinal, T* ptr) noexcept {
     using F = std::remove_reference_t<Fn>;
     if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint32_t, T&>) {
-        return fn(uint32_t{ordinal}, *ptr).raw_code();
+        return fn(static_cast<uint32_t&&>(ordinal), *ptr).raw_code();
     } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, F&, uint32_t, T&>) {
-        return fn(uint32_t{ordinal}, *ptr);
+        return fn(static_cast<uint32_t&&>(ordinal), *ptr);
     } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint32_t, T*>) {
-        return fn(uint32_t{ordinal}, static_cast<T*>(ptr)).raw_code();
+        return fn(static_cast<uint32_t&&>(ordinal), static_cast<T*>(ptr)).raw_code();
     } else {
-        return fn(uint32_t{ordinal}, static_cast<T*>(ptr));
+        return fn(static_cast<uint32_t&&>(ordinal), static_cast<T*>(ptr));
     }
 }
 
@@ -347,13 +347,13 @@ template <typename Fn, typename T, typename Ctx>
 inline slc_err_t dispatch_typed_sink_ctx(Fn&& fn, uint32_t ordinal, T* ptr, Ctx* ctx) noexcept {
     using F = std::remove_reference_t<Fn>;
     if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint32_t, T&, Ctx*>) {
-        return fn(uint32_t{ordinal}, *ptr, static_cast<Ctx*>(ctx)).raw_code();
+        return fn(static_cast<uint32_t&&>(ordinal), *ptr, static_cast<Ctx*>(ctx)).raw_code();
     } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, F&, uint32_t, T&, Ctx*>) {
-        return fn(uint32_t{ordinal}, *ptr, static_cast<Ctx*>(ctx));
+        return fn(static_cast<uint32_t&&>(ordinal), *ptr, static_cast<Ctx*>(ctx));
     } else if constexpr (is_nothrow_invocable_exact_v<Status, F&, uint32_t, T*, Ctx*>) {
-        return fn(uint32_t{ordinal}, static_cast<T*>(ptr), static_cast<Ctx*>(ctx)).raw_code();
+        return fn(static_cast<uint32_t&&>(ordinal), static_cast<T*>(ptr), static_cast<Ctx*>(ctx)).raw_code();
     } else {
-        return fn(uint32_t{ordinal}, static_cast<T*>(ptr), static_cast<Ctx*>(ctx));
+        return fn(static_cast<uint32_t&&>(ordinal), static_cast<T*>(ptr), static_cast<Ctx*>(ctx));
     }
 }
 
@@ -904,15 +904,15 @@ private:
         using Fn = decltype(SinkFn);
         if constexpr (is_nothrow_typed_sink_ref_v<Fn, T>) {
             if constexpr (detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>) {
-                return SinkFn(uint32_t{ordinal}, *val).raw_code();
+                return SinkFn(static_cast<uint32_t&&>(ordinal), *val).raw_code();
             } else {
-                return SinkFn(uint32_t{ordinal}, *val);
+                return SinkFn(static_cast<uint32_t&&>(ordinal), *val);
             }
         } else {
             if constexpr (detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&, void*>) {
-                return SinkFn(uint32_t{ordinal}, *val, static_cast<void*>(nullptr)).raw_code();
+                return SinkFn(static_cast<uint32_t&&>(ordinal), *val, static_cast<void*>(nullptr)).raw_code();
             } else {
-                return SinkFn(uint32_t{ordinal}, *val, static_cast<void*>(nullptr));
+                return SinkFn(static_cast<uint32_t&&>(ordinal), *val, static_cast<void*>(nullptr));
             }
         }
     }
@@ -927,9 +927,9 @@ private:
         T* const val = std::launder(reinterpret_cast<T*>(node->storage));
         using Fn = decltype(SinkFn);
         if constexpr (detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&, Ctx*>) {
-            return SinkFn(uint32_t{ordinal}, *val, static_cast<Ctx*>(sink_ctx)).raw_code();
+            return SinkFn(static_cast<uint32_t&&>(ordinal), *val, static_cast<Ctx*>(sink_ctx)).raw_code();
         } else {
-            return SinkFn(uint32_t{ordinal}, *val, static_cast<Ctx*>(sink_ctx));
+            return SinkFn(static_cast<uint32_t&&>(ordinal), *val, static_cast<Ctx*>(sink_ctx));
         }
     }
 
@@ -943,9 +943,9 @@ private:
         T* const val = std::launder(reinterpret_cast<T*>(node->storage));
         auto* fn = static_cast<SinkFn*>(sink_ctx);
         if constexpr (detail::is_nothrow_invocable_exact_v<Status, SinkFn&, uint32_t, T&>) {
-            return (*fn)(uint32_t{ordinal}, *val).raw_code();
+            return (*fn)(static_cast<uint32_t&&>(ordinal), *val).raw_code();
         } else {
-            return (*fn)(uint32_t{ordinal}, *val);
+            return (*fn)(static_cast<uint32_t&&>(ordinal), *val);
         }
     }
 

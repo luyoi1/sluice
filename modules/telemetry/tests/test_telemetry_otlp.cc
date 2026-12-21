@@ -71,7 +71,8 @@ std::vector<WireField> decode_all(const std::string& data) {
             SLC_TEL_CHECK(static_cast<std::size_t>(end - p) >= 4u);
             p += 4u;
         } else {
-            SLC_TEL_CHECK(false && "invalid protobuf wire type");
+            std::fprintf(stderr, "SLC_TEL_CHECK failed: invalid protobuf wire type\n");
+            std::abort();
         }
         fields.push_back(std::move(wf));
     }
@@ -172,7 +173,10 @@ void test_otlp_metrics_json_and_protobuf() {
                         if (dpf.field == 4u) { SLC_TEL_CHECK(dpf.wt == 1u); count = dpf.i64; }
                         if (dpf.field == 6u) { SLC_TEL_CHECK(dpf.wt == 2u); bucket_bytes = dpf.bytes.size(); }
                         if (dpf.field == 7u) { SLC_TEL_CHECK(dpf.wt == 2u); bound_bytes = dpf.bytes.size(); }
-                        if (dpf.field == 10u) SLC_TEL_CHECK(false && "max must NOT be on field 10");
+                        if (dpf.field == 10u) {
+                            std::fprintf(stderr, "SLC_TEL_CHECK failed: max must NOT be on field 10\n");
+                            std::abort();
+                        }
                         if (dpf.field == 12u) { SLC_TEL_CHECK(dpf.wt == 1u); max_val = bits_to_double(dpf.i64); }
                     }
                     SLC_TEL_CHECK(count == 3u);

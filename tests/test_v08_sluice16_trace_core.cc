@@ -447,7 +447,7 @@ void test_four_primitives_and_cancel_sources() {
     }
 
     TR_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
-    (void)lane_done_cb;
+    (void)&lane_done_cb;
 }
 
 void test_overflow_and_dynamic_toggle() {

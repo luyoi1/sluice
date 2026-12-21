@@ -737,9 +737,9 @@ template <typename T, typename Fn>
         return Error::type_mismatch;
     }
     if constexpr (detail::is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>) {
-        return fn(uint32_t{slot_id}, *static_cast<T*>(ws));
+        return fn(static_cast<uint32_t&&>(slot_id), *static_cast<T*>(ws));
     } else {
-        fn(uint32_t{slot_id}, *static_cast<T*>(ws));
+        fn(static_cast<uint32_t&&>(slot_id), *static_cast<T*>(ws));
         return Status::ok();
     }
 }

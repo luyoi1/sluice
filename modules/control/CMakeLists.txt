@@ -39,13 +39,18 @@ if(SLUICE_BUILD_TESTS)
         if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
             target_compile_options(${base_name} PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
         elseif(MSVC)
-            target_compile_options(${base_name} PRIVATE /W4 /WX /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+            target_compile_options(${base_name} PRIVATE /W4 /WX /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
         else()
             target_compile_options(${base_name} PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
         endif()
         target_compile_definitions(${base_name} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
         add_test(NAME ${base_name} COMMAND ${base_name})
         set_tests_properties(${base_name} PROPERTIES LABELS "mod_control" TIMEOUT 60)
+        if(WIN32 AND SLUICE_BUILD_SHARED AND TARGET sluice AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${base_name} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+            )
+        endif()
 
         # Standard / exceptions-enabled parity variant
         set(exc_name "${base_name}_exc")
@@ -62,12 +67,17 @@ if(SLUICE_BUILD_TESTS)
                 $<$<BOOL:${MSVC}>:/WX>
             )
         elseif(MSVC)
-            target_compile_options(${exc_name} PRIVATE /W4 /WX)
+            target_compile_options(${exc_name} PRIVATE /W4 /WX /utf-8)
         else()
             target_compile_options(${exc_name} PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
         add_test(NAME ${exc_name} COMMAND ${exc_name})
         set_tests_properties(${exc_name} PROPERTIES LABELS "mod_control" TIMEOUT 60)
+        if(WIN32 AND SLUICE_BUILD_SHARED AND TARGET sluice AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${exc_name} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+            )
+        endif()
     endfunction()
 
     _sluice_control_add_test_pair(test_control_gcra "tests/test_control_gcra.cc")

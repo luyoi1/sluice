@@ -28,8 +28,20 @@ static int run_readelf_check(const char* so_path) {
         "trace_ring_drop",
     };
 
+    std::string escaped_path;
+    escaped_path.reserve(std::strlen(so_path) + 2);
+    escaped_path.push_back('\'');
+    for (const char* ch = so_path; *ch != '\0'; ++ch) {
+        if (*ch == '\'') {
+            escaped_path += "'\\''";
+        } else {
+            escaped_path.push_back(*ch);
+        }
+    }
+    escaped_path.push_back('\'');
+
     std::string cmd = "readelf -n ";
-    cmd += so_path;
+    cmd += escaped_path;
     cmd += " 2>/dev/null";
     FILE* pipe = ::popen(cmd.c_str(), "r");
     if (pipe == nullptr) {

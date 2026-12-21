@@ -18,8 +18,10 @@
 ./build/core_net_bench --runs 9 --out-json ./core_net_bench.json
 ./build/example_flagship_streaming_pipeline
 ./build_mods/example_fullstack_edge_gateway
-taskset -c 0,1 ./build/test_v012_linux_cgroup_rss_stress
+./build/test_v081_fuzz_cgroup_topology
 ```
+
+> **Note:** The 64/128 MiB RSS stress table in §5 was collected by a standalone verification harness run under `taskset -c 0,1`.
 
 ---
 

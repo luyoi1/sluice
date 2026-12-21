@@ -291,6 +291,30 @@ struct SocketResult {
     bool       has_error = false;
 };
 
+struct UringCapabilities {
+    bool is_io_uring = false;
+    bool has_pbuf_ring = false;
+    bool has_send_zc = false;
+    bool has_poll_multi = false;
+};
+
+struct ZeroCopyConfig {
+    bool        enable_pbuf_ring = false;
+    bool        enable_send_zc = false;
+    std::size_t send_zc_threshold_bytes = 4096u;
+    uint16_t    pbuf_ring_bgid = 1u;
+    uint16_t    pbuf_ring_entries = 64u;
+    uint32_t    pbuf_buffer_bytes = 4096u;
+};
+
+struct ZeroCopyStats {
+    uint64_t pbuf_recvs = 0u;
+    uint64_t pbuf_replenishes = 0u;
+    uint64_t send_zc_ops = 0u;
+    uint64_t send_zc_notifs = 0u;
+    uint64_t send_zc_fallbacks = 0u;
+};
+
 } // namespace net
 } // namespace sluice
 

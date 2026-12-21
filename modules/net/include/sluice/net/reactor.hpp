@@ -91,6 +91,15 @@ public:
 
     [[nodiscard]] NetLoopStats stats() const noexcept;
 
+    // Optional io_uring zero-copy controls (runtime-probed; safe no-op/unsupported on epoll/kqueue).
+    [[nodiscard]] UringCapabilities uring_capabilities() const noexcept;
+    [[nodiscard]] cxx::Status       configure_zero_copy(const ZeroCopyConfig& cfg) noexcept;
+    [[nodiscard]] ZeroCopyStats     zero_copy_stats() const noexcept;
+    [[nodiscard]] cxx::Status       register_pbuf_ring(
+        uint16_t bgid, uint16_t entries, std::byte* base_addr, uint32_t buf_bytes) noexcept;
+    void unregister_pbuf_ring(uint16_t bgid) noexcept;
+    void replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint32_t buf_bytes) noexcept;
+
     // T_reactor-only relaxed counter hooks (TSan-clean against concurrent stats() scrapes).
     void record_bytes_read(std::size_t n) noexcept {
         if (n > 0u) {

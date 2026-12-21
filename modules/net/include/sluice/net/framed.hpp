@@ -181,6 +181,12 @@ public:
     [[nodiscard]] const StreamSocket& stream() const noexcept { return *stream_; }
     [[nodiscard]] std::size_t carry_buffered() const noexcept { return carry_len_ - carry_pos_; }
     [[nodiscard]] std::size_t carry_capacity() const noexcept { return carry_.size(); }
+    [[nodiscard]] bool is_desynchronized() const noexcept {
+        return (state_flags_ & kFlagDesynced) != 0u;
+    }
+    [[nodiscard]] bool has_pending_header() const noexcept {
+        return (state_flags_ & kFlagPendingHdr) != 0u;
+    }
 
     void clear_carry() noexcept {
         carry_pos_ = 0u;
@@ -218,10 +224,15 @@ public:
     // ========================================================================
 
 #define SLUICE_NET_FRAMED_LP_BODY                                                                \
+    if (is_desynchronized()) {                                                                   \
+        co_return cxx::Error::cancelled;                                                         \
+    }                                                                                            \
     const std::size_t hdr_len = framed_detail::header_size(cfg.format);                          \
     const std::size_t max_payload =                                                              \
         (cfg.max_frame_bytes < SlabBytes) ? cfg.max_frame_bytes : SlabBytes;                     \
-    if (cfg.policy == LengthPrefixedPolicy::speculative_shrink && carry_buffered() < hdr_len) {  \
+    if (!has_pending_header() &&                                                                 \
+        cfg.policy == LengthPrefixedPolicy::speculative_shrink &&                                \
+        carry_buffered() < hdr_len) {                                                            \
         const std::size_t est = cfg.speculative_bytes;                                           \
         if (est <= hdr_len || est > SlabBytes || est > carry_.size()) {                          \
             co_return cxx::Error::invalid_arg;                                                   \
@@ -271,11 +282,19 @@ public:
             } else if (tr.error() == cxx::Error::busy) {                                         \
                 auto ar = co_await stream_->async_read(dst, cancel);                             \
                 if (!ar) {                                                                       \
+                    if (have > 0u &&                                                             \
+                        !stash_carry(cxx::Span<const std::byte>(slab, have))) {                  \
+                        mark_desynchronized();                                                   \
+                    }                                                                            \
                     buf.reset();                                                                 \
                     co_return ar.error();                                                        \
                 }                                                                                \
                 r = *ar;                                                                         \
             } else {                                                                             \
+                if (have > 0u &&                                                                 \
+                    !stash_carry(cxx::Span<const std::byte>(slab, have))) {                      \
+                    mark_desynchronized();                                                       \
+                }                                                                                \
                 buf.reset();                                                                     \
                 co_return tr.error();                                                            \
             }                                                                                    \
@@ -284,6 +303,7 @@ public:
                 if (have == 0u) {                                                                \
                     co_return FramedReadResult{LeasedBuf{}, /*eof=*/true, 0u};                   \
                 }                                                                                \
+                mark_desynchronized();                                                           \
                 co_return cxx::Error::cancelled;                                                 \
             }                                                                                    \
             have += r;                                                                           \
@@ -291,6 +311,7 @@ public:
         const std::size_t payload_len = framed_detail::decode_length(cfg.format, slab);          \
         if (payload_len > max_payload) {                                                         \
             buf.reset();                                                                         \
+            mark_desynchronized();                                                               \
             co_return cxx::Error::over_budget;                                                   \
         }                                                                                        \
         const std::size_t body_have = have - hdr_len;                                            \
@@ -327,6 +348,7 @@ public:
                     (void)stash_carry(cxx::Span<const std::byte>(slab + hdr_len, body_have));    \
                 }                                                                                \
                 buf.reset();                                                                     \
+                set_pending_header(payload_len);                                                 \
                 cxx::Lease exact_lease{};                                                        \
                 auto eprobe = gate.try_acquire(                                                  \
                     cfg.gate_lane, static_cast<int64_t>(payload_len), ordinal, group);           \
@@ -365,15 +387,23 @@ public:
                     auto dst = new_buf.writable_span().subspan(got, payload_len - got);          \
                     auto ar = co_await stream_->async_read(dst, cancel);                         \
                     if (!ar) {                                                                   \
+                        if (got > 0u &&                                                          \
+                            !stash_carry(cxx::Span<const std::byte>(new_slab, got))) {           \
+                            clear_pending_header();                                              \
+                            mark_desynchronized();                                               \
+                        }                                                                        \
                         new_buf.reset();                                                         \
                         co_return ar.error();                                                    \
                     }                                                                            \
                     if (*ar == 0u) {                                                             \
+                        clear_pending_header();                                                  \
+                        mark_desynchronized();                                                   \
                         new_buf.reset();                                                         \
                         co_return cxx::Error::cancelled;                                         \
                     }                                                                            \
                     got += *ar;                                                                  \
                 }                                                                                \
+                clear_pending_header();                                                          \
                 new_buf.set_size(payload_len);                                                   \
                 co_return FramedReadResult{std::move(new_buf), false, payload_len};              \
             }                                                                                    \
@@ -385,10 +415,17 @@ public:
             auto dst = cxx::Span<std::byte>(slab + got, payload_len - got);                      \
             auto ar = co_await stream_->async_read(dst, cancel);                                 \
             if (!ar) {                                                                           \
+                if (got <= carry_.size() &&                                                      \
+                    stash_carry(cxx::Span<const std::byte>(slab, got))) {                        \
+                    set_pending_header(payload_len);                                             \
+                } else {                                                                         \
+                    mark_desynchronized();                                                       \
+                }                                                                                \
                 buf.reset();                                                                     \
                 co_return ar.error();                                                            \
             }                                                                                    \
             if (*ar == 0u) {                                                                     \
+                mark_desynchronized();                                                           \
                 buf.reset();                                                                     \
                 co_return cxx::Error::cancelled;                                                 \
             }                                                                                    \
@@ -397,43 +434,64 @@ public:
         buf.set_size(payload_len);                                                               \
         co_return FramedReadResult{std::move(buf), false, payload_len};                          \
     }                                                                                            \
-    if (carry_buffered() == 0u) {                                                                \
-        const cxx::Status wr = co_await stream_->async_wait_readable(cancel);                    \
-        if (!wr) {                                                                               \
-            co_return wr.error();                                                                \
+    std::size_t payload_len = 0u;                                                                \
+    if (has_pending_header()) {                                                                  \
+        payload_len = pending_payload_len_;                                                      \
+        if (payload_len > max_payload) {                                                         \
+            clear_pending_header();                                                              \
+            mark_desynchronized();                                                               \
+            co_return cxx::Error::over_budget;                                                   \
         }                                                                                        \
-    }                                                                                            \
-    std::byte hdr[4]{};                                                                          \
-    std::size_t hdr_got = drain_carry(cxx::Span<std::byte>(hdr, hdr_len));                       \
-    while (hdr_got < hdr_len) {                                                                  \
-        auto dst = cxx::Span<std::byte>(hdr + hdr_got, hdr_len - hdr_got);                       \
-        auto tr = stream_->try_read(dst);                                                        \
-        std::size_t r = 0u;                                                                      \
-        if (tr.has_value()) {                                                                    \
-            r = *tr;                                                                             \
-        } else if (tr.error() == cxx::Error::busy) {                                             \
-            auto ar = co_await stream_->async_read(dst, cancel);                                 \
-            if (!ar) {                                                                           \
-                co_return ar.error();                                                            \
+    } else {                                                                                     \
+        if (carry_buffered() == 0u) {                                                            \
+            const cxx::Status wr = co_await stream_->async_wait_readable(cancel);                \
+            if (!wr) {                                                                           \
+                co_return wr.error();                                                            \
             }                                                                                    \
-            r = *ar;                                                                             \
-        } else {                                                                                 \
-            co_return tr.error();                                                                \
         }                                                                                        \
-        if (r == 0u) {                                                                           \
-            if (hdr_got == 0u) {                                                                 \
-                co_return FramedReadResult{LeasedBuf{}, /*eof=*/true, 0u};                       \
+        std::byte hdr[4]{};                                                                      \
+        std::size_t hdr_got = drain_carry(cxx::Span<std::byte>(hdr, hdr_len));                   \
+        while (hdr_got < hdr_len) {                                                              \
+            auto dst = cxx::Span<std::byte>(hdr + hdr_got, hdr_len - hdr_got);                   \
+            auto tr = stream_->try_read(dst);                                                    \
+            std::size_t r = 0u;                                                                  \
+            if (tr.has_value()) {                                                                \
+                r = *tr;                                                                         \
+            } else if (tr.error() == cxx::Error::busy) {                                         \
+                auto ar = co_await stream_->async_read(dst, cancel);                             \
+                if (!ar) {                                                                       \
+                    if (hdr_got > 0u &&                                                          \
+                        !stash_carry(cxx::Span<const std::byte>(hdr, hdr_got))) {                \
+                        mark_desynchronized();                                                   \
+                    }                                                                            \
+                    co_return ar.error();                                                        \
+                }                                                                                \
+                r = *ar;                                                                         \
+            } else {                                                                             \
+                if (hdr_got > 0u &&                                                              \
+                    !stash_carry(cxx::Span<const std::byte>(hdr, hdr_got))) {                    \
+                    mark_desynchronized();                                                       \
+                }                                                                                \
+                co_return tr.error();                                                            \
             }                                                                                    \
-            co_return cxx::Error::cancelled;                                                     \
+            if (r == 0u) {                                                                       \
+                if (hdr_got == 0u) {                                                             \
+                    co_return FramedReadResult{LeasedBuf{}, /*eof=*/true, 0u};                   \
+                }                                                                                \
+                mark_desynchronized();                                                           \
+                co_return cxx::Error::cancelled;                                                 \
+            }                                                                                    \
+            hdr_got += r;                                                                        \
         }                                                                                        \
-        hdr_got += r;                                                                            \
-    }                                                                                            \
-    const std::size_t payload_len = framed_detail::decode_length(cfg.format, hdr);               \
-    if (payload_len > max_payload) {                                                             \
-        co_return cxx::Error::over_budget;                                                       \
-    }                                                                                            \
-    if (payload_len == 0u) {                                                                     \
-        co_return FramedReadResult{LeasedBuf{}, /*eof=*/false, 0u};                              \
+        payload_len = framed_detail::decode_length(cfg.format, hdr);                             \
+        if (payload_len > max_payload) {                                                         \
+            mark_desynchronized();                                                               \
+            co_return cxx::Error::over_budget;                                                   \
+        }                                                                                        \
+        if (payload_len == 0u) {                                                                 \
+            co_return FramedReadResult{LeasedBuf{}, /*eof=*/false, 0u};                          \
+        }                                                                                        \
+        set_pending_header(payload_len);                                                         \
     }                                                                                            \
     cxx::Lease lease{};                                                                          \
     auto probe = gate.try_acquire(                                                               \
@@ -477,20 +535,33 @@ public:
         } else if (tr.error() == cxx::Error::busy) {                                             \
             auto ar = co_await stream_->async_read(dst, cancel);                                 \
             if (!ar) {                                                                           \
+                if (got > 0u &&                                                                  \
+                    !stash_carry(cxx::Span<const std::byte>(slab, got))) {                       \
+                    clear_pending_header();                                                      \
+                    mark_desynchronized();                                                       \
+                }                                                                                \
                 buf.reset();                                                                     \
                 co_return ar.error();                                                            \
             }                                                                                    \
             r = *ar;                                                                             \
         } else {                                                                                 \
+            if (got > 0u &&                                                                      \
+                !stash_carry(cxx::Span<const std::byte>(slab, got))) {                           \
+                clear_pending_header();                                                          \
+                mark_desynchronized();                                                           \
+            }                                                                                    \
             buf.reset();                                                                         \
             co_return tr.error();                                                                \
         }                                                                                        \
         if (r == 0u) {                                                                           \
+            clear_pending_header();                                                              \
+            mark_desynchronized();                                                               \
             buf.reset();                                                                         \
             co_return cxx::Error::cancelled;                                                     \
         }                                                                                        \
         got += r;                                                                                \
     }                                                                                            \
+    clear_pending_header();                                                                      \
     buf.set_size(payload_len);                                                                   \
     co_return FramedReadResult{std::move(buf), false, payload_len};
 
@@ -530,6 +601,9 @@ public:
     // ========================================================================
 
 #define SLUICE_NET_FRAMED_DELIM_BODY                                                             \
+    if (is_desynchronized() || has_pending_header()) {                                           \
+        co_return cxx::Error::cancelled;                                                         \
+    }                                                                                            \
     const std::size_t dlen = cfg.delim_len;                                                      \
     if (dlen == 0u || dlen > 4u || cfg.max_frame_bytes == 0u || carry_.empty()) {                \
         co_return cxx::Error::invalid_arg;                                                       \
@@ -609,6 +683,7 @@ public:
                 carry_pos_ = 0u;                                                                 \
                 carry_len_ = 0u;                                                                 \
             }                                                                                    \
+            mark_desynchronized();                                                               \
             buf.reset();                                                                         \
             co_return cxx::Error::over_budget;                                                   \
         }                                                                                        \
@@ -617,6 +692,7 @@ public:
     for (;;) {                                                                                   \
         const std::size_t rem = budget - pos;                                                    \
         if (rem == 0u) {                                                                         \
+            mark_desynchronized();                                                               \
             buf.reset();                                                                         \
             co_return cxx::Error::over_budget;                                                   \
         }                                                                                        \
@@ -629,11 +705,19 @@ public:
         } else if (tr.error() == cxx::Error::busy) {                                             \
             auto ar = co_await stream_->async_read(dst, cancel);                                 \
             if (!ar) {                                                                           \
+                if (pos > 0u &&                                                                  \
+                    !stash_carry(cxx::Span<const std::byte>(slab, pos))) {                       \
+                    mark_desynchronized();                                                       \
+                }                                                                                \
                 buf.reset();                                                                     \
                 co_return ar.error();                                                            \
             }                                                                                    \
             r = *ar;                                                                             \
         } else {                                                                                 \
+            if (pos > 0u &&                                                                      \
+                !stash_carry(cxx::Span<const std::byte>(slab, pos))) {                           \
+                mark_desynchronized();                                                           \
+            }                                                                                    \
             buf.reset();                                                                         \
             co_return tr.error();                                                                \
         }                                                                                        \
@@ -642,6 +726,7 @@ public:
             if (pos == 0u) {                                                                     \
                 co_return FramedReadResult{LeasedBuf{}, /*eof=*/true, 0u};                       \
             }                                                                                    \
+            mark_desynchronized();                                                               \
             co_return cxx::Error::cancelled;                                                     \
         }                                                                                        \
         const std::size_t scan_from = (pos >= dlen - 1u) ? (pos - (dlen - 1u)) : 0u;             \
@@ -778,10 +863,29 @@ public:
 #endif
 
 private:
+    static constexpr uint8_t kFlagPendingHdr = 1u << 0u;
+    static constexpr uint8_t kFlagDesynced   = 1u << 1u;
+
+    void set_pending_header(std::size_t payload_len) noexcept {
+        pending_payload_len_ = static_cast<uint32_t>(payload_len);
+        state_flags_ |= kFlagPendingHdr;
+    }
+
+    void clear_pending_header() noexcept {
+        pending_payload_len_ = 0u;
+        state_flags_ &= static_cast<uint8_t>(~kFlagPendingHdr);
+    }
+
+    void mark_desynchronized() noexcept {
+        state_flags_ |= kFlagDesynced;
+    }
+
     StreamSocket*        stream_ = nullptr;
     cxx::Span<std::byte> carry_{};
     std::size_t          carry_pos_ = 0u;
     std::size_t          carry_len_ = 0u;
+    uint32_t             pending_payload_len_ = 0u;
+    uint8_t              state_flags_ = 0u;
 };
 
 static_assert(sizeof(FramedStream) <= 48u, "FramedStream must stay compact for coroutine frames");

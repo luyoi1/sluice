@@ -180,7 +180,9 @@ public:
                 break;
             }
         }
-        open_until_ns_.store(0u, std::memory_order_relaxed);
+        // Do not overwrite open_until_ns_ here: try_enter() strictly gates
+        // reads on open_until_gen_ == gen, so skipping the store avoids a
+        // lagging reset() clobbering a newer force_open()/trip deadline to 0.
         advance_half_open_success_gen(next_gen);
         clear_buckets_for_gen(next_gen);
         reset_counters();

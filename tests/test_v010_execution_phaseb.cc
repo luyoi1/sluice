@@ -1124,6 +1124,228 @@ void test_counting_scope(Engine& eng) {
     std::printf("  [PASS] test_counting_scope\n");
 }
 
+// ============================================================================
+// 6. Issue #74 Regressions: upon_error / upon_stopped signatures, Error&&-only
+//    callable, copyable lvalue combinator arguments, and Clang 18 get_env
+// ============================================================================
+struct ErrorOnlySender {
+    using sender_concept = ex::sender_t;
+    Error err = Error::timeout;
+
+    template <typename Env>
+    static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> ex::completion_signatures<ex::set_error_t(Error)> {
+        return {};
+    }
+
+    template <ex::receiver R>
+    struct Op {
+        using operation_state_concept = ex::operation_state_t;
+        Error err;
+        R rcvr;
+        Op(Error e, R&& r) noexcept : err(e), rcvr(std::move(r)) {}
+        Op(const Op&) = delete;
+        Op& operator=(const Op&) = delete;
+        Op(Op&&) = delete;
+        Op& operator=(Op&&) = delete;
+        void start() noexcept { ex::set_error(std::move(rcvr), err); }
+    };
+
+    template <ex::receiver R>
+    auto connect(R&& r) const noexcept -> Op<std::remove_cvref_t<R>> {
+        return Op<std::remove_cvref_t<R>>(err, std::forward<R>(r));
+    }
+};
+
+struct VoidOrFailSender {
+    using sender_concept = ex::sender_t;
+    bool stopped = false;
+
+    template <typename Env>
+    static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> ex::completion_signatures<ex::set_value_t(), ex::set_error_t(Error), ex::set_stopped_t()> {
+        return {};
+    }
+
+    template <ex::receiver R>
+    struct Op {
+        using operation_state_concept = ex::operation_state_t;
+        bool stopped;
+        R rcvr;
+        Op(bool st, R&& r) noexcept : stopped(st), rcvr(std::move(r)) {}
+        Op(const Op&) = delete;
+        Op& operator=(const Op&) = delete;
+        Op(Op&&) = delete;
+        Op& operator=(Op&&) = delete;
+        void start() noexcept {
+            if (stopped) {
+                ex::set_stopped(std::move(rcvr));
+            } else {
+                ex::set_value(std::move(rcvr));
+            }
+        }
+    };
+
+    template <ex::receiver R>
+    auto connect(R&& r) const noexcept -> Op<std::remove_cvref_t<R>> {
+        return Op<std::remove_cvref_t<R>>(stopped, std::forward<R>(r));
+    }
+};
+
+struct StoppedOnlySender {
+    using sender_concept = ex::sender_t;
+
+    template <typename Env>
+    static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> ex::completion_signatures<ex::set_stopped_t()> {
+        return {};
+    }
+
+    template <ex::receiver R>
+    struct Op {
+        using operation_state_concept = ex::operation_state_t;
+        R rcvr;
+        explicit Op(R&& r) noexcept : rcvr(std::move(r)) {}
+        Op(const Op&) = delete;
+        Op& operator=(const Op&) = delete;
+        Op(Op&&) = delete;
+        Op& operator=(Op&&) = delete;
+        void start() noexcept { ex::set_stopped(std::move(rcvr)); }
+    };
+
+    template <ex::receiver R>
+    auto connect(R&& r) const noexcept -> Op<std::remove_cvref_t<R>> {
+        return Op<std::remove_cvref_t<R>>(std::forward<R>(r));
+    }
+};
+
+struct RvalueErrorOnlyIntFn {
+    int operator()(Error&& e) && noexcept {
+        return (e == Error::timeout) ? 42 : -1;
+    }
+    int operator()(Error&) = delete;
+    int operator()(const Error&) = delete;
+};
+
+struct RvalueErrorOnlyVoidFn {
+    int* out = nullptr;
+    void operator()(Error&& e) && noexcept {
+        if (out != nullptr) {
+            *out = (e == Error::busy) ? 1 : 0;
+        }
+    }
+    void operator()(Error&) = delete;
+    void operator()(const Error&) = delete;
+};
+
+void test_issue74_regressions(Engine& eng) {
+    AllocScope alloc;
+
+    // 6a. upon_error completion signatures include recovery value type & remove set_error_t(Error)
+    {
+        auto s_err_only = ErrorOnlySender{Error::timeout}
+            | ex::upon_error([](Error) noexcept -> int { return 42; });
+        using Sigs = ex::detail::CompletionSigsOf<decltype(s_err_only)>;
+        static_assert(std::is_same_v<Sigs, ex::completion_signatures<ex::set_value_t(int)>>);
+        auto r = ex::sync_wait(std::move(s_err_only));
+        CHECK(r.has_value() && *r == 42);
+
+        auto s_void_plus_int = VoidOrFailSender{false}
+            | ex::upon_error([](Error) noexcept -> int { return 99; });
+        using Sigs2 = ex::detail::CompletionSigsOf<decltype(s_void_plus_int)>;
+        static_assert(std::is_same_v<
+            Sigs2,
+            ex::completion_signatures<ex::set_value_t(), ex::set_stopped_t(), ex::set_value_t(int)>>);
+
+        auto s_dedup = FailingSender{Error::timeout, false}
+            | ex::upon_error([](Error) noexcept -> int { return 55; });
+        using Sigs3 = ex::detail::CompletionSigsOf<decltype(s_dedup)>;
+        static_assert(std::is_same_v<
+            Sigs3,
+            ex::completion_signatures<ex::set_value_t(int), ex::set_stopped_t()>>);
+        auto r3 = ex::sync_wait(std::move(s_dedup));
+        CHECK(r3.has_value() && *r3 == 55);
+    }
+
+    // 6b. upon_stopped preserves upstream set_value_t() while merging set_value_t(Ret) (deduped)
+    {
+        auto s_void_stopped = VoidOrFailSender{false}
+            | ex::upon_stopped([]() noexcept -> int { return 77; });
+        using Sigs = ex::detail::CompletionSigsOf<decltype(s_void_stopped)>;
+        static_assert(std::is_same_v<
+            Sigs,
+            ex::completion_signatures<ex::set_value_t(), ex::set_error_t(Error), ex::set_value_t(int)>>);
+
+        auto s_dedup = FailingSender{Error::timeout, true}
+            | ex::upon_stopped([]() noexcept -> int { return 77; });
+        using Sigs2 = ex::detail::CompletionSigsOf<decltype(s_dedup)>;
+        static_assert(std::is_same_v<
+            Sigs2,
+            ex::completion_signatures<ex::set_value_t(int), ex::set_error_t(Error)>>);
+
+        auto s_stopped_only = StoppedOnlySender{}
+            | ex::upon_stopped([]() noexcept -> int { return 88; });
+        using Sigs3 = ex::detail::CompletionSigsOf<decltype(s_stopped_only)>;
+        static_assert(std::is_same_v<Sigs3, ex::completion_signatures<ex::set_value_t(int)>>);
+        auto r3 = ex::sync_wait(std::move(s_stopped_only));
+        CHECK(r3.has_value() && *r3 == 88);
+    }
+
+    // 6c. upon_error supports Error&&-only callables (non-void and void)
+    {
+        auto r1 = ex::sync_wait(ErrorOnlySender{Error::timeout} | ex::upon_error(RvalueErrorOnlyIntFn{}));
+        CHECK(r1.has_value() && *r1 == 42);
+
+        int observed = 0;
+        auto r2 = ex::sync_wait(ErrorOnlySender{Error::busy} | ex::upon_error(RvalueErrorOnlyVoidFn{&observed}));
+        CHECK(r2.has_value() && observed == 1);
+    }
+
+    // 6d. Combinators accept copyable lvalue callables and lvalue senders
+    {
+        auto fn_then = [](int v) noexcept -> int { return v + 10; };
+        auto fn_err  = [](Error) noexcept -> int { return -7; };
+        auto fn_stop = []() noexcept -> int { return -9; };
+        auto fn_let  = [](int& v) noexcept { return JustSender<int>{v * 3}; };
+
+        JustSender<int> lval_sndr{5};
+        auto r1 = ex::sync_wait(ex::then(lval_sndr, fn_then));
+        CHECK(r1.has_value() && *r1 == 15);
+
+        FailingSender lval_fail{Error::timeout, false};
+        auto r2 = ex::sync_wait(ex::upon_error(lval_fail, fn_err));
+        CHECK(r2.has_value() && *r2 == -7);
+
+        FailingSender lval_stop{Error::timeout, true};
+        auto r3 = ex::sync_wait(ex::upon_stopped(lval_stop, fn_stop));
+        CHECK(r3.has_value() && *r3 == -9);
+
+        auto r4 = ex::sync_wait(ex::let_value(lval_sndr, fn_let));
+        CHECK(r4.has_value() && *r4 == 15);
+
+        auto r5 = ex::sync_wait(lval_sndr | ex::then(fn_then) | ex::upon_error(fn_err) | ex::upon_stopped(fn_stop));
+        CHECK(r5.has_value() && *r5 == 15);
+
+        JustSender<int> s_a{2};
+        JustSender<int> s_b{3};
+        auto r6 = ex::sync_wait(ex::when_all(s_a, s_b));
+        CHECK(r6.has_value() && std::get<0>(*r6) == 2 && std::get<1>(*r6) == 3);
+
+        auto sch = ex::EngineScheduler{eng.native_handle(), ex::ScheduleOpts{}};
+        auto r7 = ex::sync_wait(ex::continues_on(lval_sndr, sch));
+        CHECK(r7.has_value() && *r7 == 5);
+
+        ex::counting_scope scope;
+        auto r8 = ex::sync_wait(ex::nest(lval_sndr, scope.get_token()));
+        CHECK(r8.has_value() && *r8 == 5);
+        scope.close();
+        CHECK(ex::sync_wait(scope.join()).has_value());
+    }
+
+    CHECK(alloc.count() == 0u);
+    std::printf("  [PASS] test_issue74_regressions\n");
+}
+
 } // namespace
 
 int main() {
@@ -1141,6 +1363,7 @@ int main() {
     test_cancellation_bridge(eng, cq_disp);
     test_combinators(eng);
     test_counting_scope(eng);
+    test_issue74_regressions(eng);
 
     CHECK(cq_disp.shutdown().has_value());
     CHECK(eng.close().has_value());

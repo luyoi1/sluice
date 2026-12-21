@@ -38,6 +38,8 @@ class [[nodiscard]] MicroBatchOffloadAwaiter
     static_assert(std::is_nothrow_invocable_r_v<
                       void, WorkFn&, std::size_t, ::sluice::cxx::coro::CancelToken>,
                   "WorkFn must be noexcept invocable as (std::size_t slice_idx, CancelToken)");
+    static_assert(alignof(WorkFn) <= ::sluice::cxx::coro::kMaxFrameAlignment,
+                  "WorkFn alignment must not exceed cxx::coro::kMaxFrameAlignment");
 
     struct SliceCtx {
         MicroBatchOffloadAwaiter* owner = nullptr;

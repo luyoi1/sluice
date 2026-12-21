@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -118,6 +119,10 @@ void test_latency_hist() {
     REQ(h.bucket_count(0u) == 2u);
     REQ(h.percentile_upper_ns(0.0) == 16u);
     REQ(h.percentile_upper_ns(1.0) >= 1000000u);
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    REQ(h.percentile_upper_ns(nan_val) == 0u);
+    REQ(h.percentile_upper_ns(-1.0) == 16u);
+    REQ(h.percentile_upper_ns(2.0) >= 1000000u);
 
     MicroLatencyHist h2;
     h2.record_ns(50u);

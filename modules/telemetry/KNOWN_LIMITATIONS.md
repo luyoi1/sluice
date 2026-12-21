@@ -28,8 +28,13 @@
    - `PftraceBuilder` (and `tools/sluice_trace_analyze.py --pftrace`) emit unique per-edge flow
      IDs (`(cause_id << 20) | (victim_idx + 1)`, chunked at 1024 edges per trigger packet) to
      render a clean 1-to-N causal star without prematurely closing `terminating_flow_ids`.
-   - `PftraceStreamWriter` uses O(1) memory and emits linear `flow_ids = [cause_id]` chains
-     without `terminating_flow_ids` (no buffering required).
+   - `PftraceStreamWriter` uses fixed-capacity, zero-heap-allocation 4-way set-associative
+     `FixedUuidCache` deduplication caches (`256` primitive slots / `64 sets × 4 ways` and
+     `512` counter slots / `128 sets × 4 ways`) to guarantee strict `O(1)` memory and `O(1)`
+     lookup/insert. If unique active tracks exceed cache capacity and evict an entry, the next
+     event for that UUID idempotently re-emits its `TrackDescriptor`. It emits linear
+     `flow_ids = [cause_id]` on trigger and cancelled events without `terminating_flow_ids`
+     (no event buffering required).
    - When a `CANCEL_TRIGGER` event was dropped from `TraceRing`, batch emitters synthesize a root
      marker tagged `synthetic_root=true` at the earliest victim timestamp so no dangling
      `terminating_flow_ids` are emitted.

@@ -14,9 +14,11 @@ namespace sluice {
 namespace core {
 
 class EngineCore;
+class TimerCore;
 
 struct TimerFireInfo {
     bool                 should_dispatch = false;
+    TimerCore*           timer = nullptr;
     slc_timer_fire_fn_t  cb = nullptr;
     CompletionQueueCore* cq = nullptr;
     CqNode*              cq_node = nullptr;
@@ -49,6 +51,9 @@ public:
     /* Called by TimerHeap::run_loop() outside TimerHeap::mu_ (with firing_target_ == this). */
     void on_timer_fire(uint64_t fired_gen, TimerFireInfo& out) noexcept;
 
+    /* Called by TimerHeap::run_loop() after user_fire.cb returns (outside any lock). */
+    void on_timer_callback_done() noexcept;
+
     /* Called by EngineCore::broadcast_closing_to_children() under registry_mu_. */
     void on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_tail) noexcept;
 
@@ -77,6 +82,7 @@ private:
     bool     closing_ = false;
     bool     destroying_ = false;
     uint32_t pending_close_dispatch_ = 0u;
+    uint32_t callback_inflight_ = 0u;
     uint64_t arm_gen_ = 0u;
     size_t   timer_heap_idx_ = kInvalidTimerHeapIndex;
     void*    user_ctx_ = nullptr;

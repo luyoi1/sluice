@@ -103,9 +103,8 @@ public:
                 platform_yield();
                 continue;
             }
-            packed = cancel_snapshot_.load(std::memory_order_relaxed);
-            meta = cancel_diag_meta_.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
+            packed = cancel_snapshot_.load(std::memory_order_acquire);
+            meta = cancel_diag_meta_.load(std::memory_order_acquire);
             const uint64_t s2 = cancel_seq_.load(std::memory_order_relaxed);
             if (s1 == s2) {
                 break;

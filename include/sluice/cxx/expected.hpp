@@ -60,12 +60,14 @@ private:
 };
 
 template <typename E1, typename E2>
-[[nodiscard]] constexpr bool operator==(const Unexpected<E1>& lhs, const Unexpected<E2>& rhs) noexcept {
-    return lhs.error() == rhs.error();
+[[nodiscard]] constexpr bool operator==(const Unexpected<E1>& lhs, const Unexpected<E2>& rhs) noexcept(
+    noexcept(static_cast<bool>(lhs.error() == rhs.error()))) {
+    return static_cast<bool>(lhs.error() == rhs.error());
 }
 
 template <typename E1, typename E2>
-[[nodiscard]] constexpr bool operator!=(const Unexpected<E1>& lhs, const Unexpected<E2>& rhs) noexcept {
+[[nodiscard]] constexpr bool operator!=(const Unexpected<E1>& lhs, const Unexpected<E2>& rhs) noexcept(
+    noexcept(lhs == rhs)) {
     return !(lhs == rhs);
 }
 
@@ -76,6 +78,58 @@ template <typename E>
 }
 
 namespace detail {
+
+template <typename T>
+struct member_ptr_class;
+
+template <typename M, typename C>
+struct member_ptr_class<M C::*> {
+    using type = C;
+};
+
+template <typename T, typename = void>
+struct is_dereferenceable : std::false_type {};
+
+template <typename T>
+struct is_dereferenceable<T, std::void_t<decltype(*std::declval<T>())>> : std::true_type {};
+
+template <typename Fn, typename... Args>
+constexpr decltype(auto) invoke_monadic(Fn&& fn, Args&&... args) noexcept(
+    std::is_nothrow_invocable_v<Fn, Args...>) {
+    if constexpr (std::is_member_function_pointer_v<std::decay_t<Fn>>) {
+        static_assert(sizeof...(Args) >= 1u, "Member function pointer requires receiver argument");
+        return [](auto pmf, auto&& obj, auto&&... rest) constexpr noexcept(
+                   std::is_nothrow_invocable_v<Fn, Args...>) -> decltype(auto) {
+            using ClassT = typename member_ptr_class<std::decay_t<Fn>>::type;
+            using ObjD = std::decay_t<decltype(obj)>;
+            if constexpr (std::is_base_of_v<ClassT, ObjD>) {
+                return (std::forward<decltype(obj)>(obj).*pmf)(
+                    std::forward<decltype(rest)>(rest)...);
+            } else if constexpr (is_dereferenceable<decltype(obj)>::value) {
+                return ((*std::forward<decltype(obj)>(obj)).*pmf)(
+                    std::forward<decltype(rest)>(rest)...);
+            } else {
+                return (std::forward<decltype(obj)>(obj).get().*pmf)(
+                    std::forward<decltype(rest)>(rest)...);
+            }
+        }(fn, std::forward<Args>(args)...);
+    } else if constexpr (std::is_member_object_pointer_v<std::decay_t<Fn>>) {
+        static_assert(sizeof...(Args) == 1u, "Member object pointer requires exactly one receiver argument");
+        return [](auto pmd, auto&& obj) constexpr noexcept(std::is_nothrow_invocable_v<Fn, Args...>) -> decltype(auto) {
+            using ClassT = typename member_ptr_class<std::decay_t<Fn>>::type;
+            using ObjD = std::decay_t<decltype(obj)>;
+            if constexpr (std::is_base_of_v<ClassT, ObjD>) {
+                return std::forward<decltype(obj)>(obj).*pmd;
+            } else if constexpr (is_dereferenceable<decltype(obj)>::value) {
+                return (*std::forward<decltype(obj)>(obj)).*pmd;
+            } else {
+                return std::forward<decltype(obj)>(obj).get().*pmd;
+            }
+        }(fn, std::forward<Args>(args)...);
+    } else {
+        return std::forward<Fn>(fn)(std::forward<Args>(args)...);
+    }
+}
 
 template <typename T>
 struct is_rvalue_arrow_disabled : std::false_type {};
@@ -889,7 +943,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)(this->val_);
+            return detail::invoke_monadic(std::forward<Fn>(fn), this->val_);
         }
         return Ret(unexpect, this->err_);
     }
@@ -903,7 +957,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)(this->val_);
+            return detail::invoke_monadic(std::forward<Fn>(fn), this->val_);
         }
         return Ret(unexpect, this->err_);
     }
@@ -917,7 +971,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)(std::move(this->val_));
+            return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_));
         }
         return Ret(unexpect, std::move(this->err_));
     }
@@ -931,7 +985,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)(std::move(this->val_));
+            return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_));
         }
         return Ret(unexpect, std::move(this->err_));
     }
@@ -945,10 +999,10 @@ public:
             return Ret(unexpect, this->err_);
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)(this->val_);
+            detail::invoke_monadic(std::forward<Fn>(fn), this->val_);
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)(this->val_));
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn), this->val_));
         }
     }
 
@@ -961,10 +1015,10 @@ public:
             return Ret(unexpect, this->err_);
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)(this->val_);
+            detail::invoke_monadic(std::forward<Fn>(fn), this->val_);
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)(this->val_));
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn), this->val_));
         }
     }
 
@@ -977,10 +1031,10 @@ public:
             return Ret(unexpect, std::move(this->err_));
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)(std::move(this->val_));
+            detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)(std::move(this->val_)));
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_)));
         }
     }
 
@@ -993,10 +1047,10 @@ public:
             return Ret(unexpect, std::move(this->err_));
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)(std::move(this->val_));
+            detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)(std::move(this->val_)));
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->val_)));
         }
     }
 
@@ -1011,7 +1065,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
-        return std::forward<Fn>(fn)(this->err_);
+        return detail::invoke_monadic(std::forward<Fn>(fn), this->err_);
     }
 
     template <typename Fn>
@@ -1025,7 +1079,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
-        return std::forward<Fn>(fn)(this->err_);
+        return detail::invoke_monadic(std::forward<Fn>(fn), this->err_);
     }
 
     template <typename Fn>
@@ -1039,7 +1093,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
-        return std::forward<Fn>(fn)(std::move(this->err_));
+        return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_));
     }
 
     template <typename Fn>
@@ -1053,7 +1107,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
-        return std::forward<Fn>(fn)(std::move(this->err_));
+        return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_));
     }
 
     template <typename Fn>
@@ -1064,7 +1118,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), this->err_));
     }
 
     template <typename Fn>
@@ -1075,7 +1129,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, this->val_);
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), this->err_));
     }
 
     template <typename Fn>
@@ -1086,7 +1140,7 @@ public:
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_)));
     }
 
     template <typename Fn>
@@ -1097,20 +1151,24 @@ public:
         if (this->has_val_) {
             return Ret(in_place, std::move(this->val_));
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_)));
     }
 };
 
 template <typename T, typename E>
-[[nodiscard]] constexpr bool operator==(const Expected<T, E>& lhs, const Expected<T, E>& rhs) noexcept {
+[[nodiscard]] constexpr bool operator==(const Expected<T, E>& lhs, const Expected<T, E>& rhs) noexcept(
+    noexcept(static_cast<bool>(*lhs == *rhs)) &&
+    noexcept(static_cast<bool>(lhs.error() == rhs.error()))) {
     if (lhs.has_value() != rhs.has_value()) {
         return false;
     }
-    return lhs.has_value() ? (*lhs == *rhs) : (lhs.error() == rhs.error());
+    return lhs.has_value() ? static_cast<bool>(*lhs == *rhs)
+                           : static_cast<bool>(lhs.error() == rhs.error());
 }
 
 template <typename T, typename E>
-[[nodiscard]] constexpr bool operator!=(const Expected<T, E>& lhs, const Expected<T, E>& rhs) noexcept {
+[[nodiscard]] constexpr bool operator!=(const Expected<T, E>& lhs, const Expected<T, E>& rhs) noexcept(
+    noexcept(lhs == rhs)) {
     return !(lhs == rhs);
 }
 
@@ -1534,7 +1592,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)();
+            return detail::invoke_monadic(std::forward<Fn>(fn));
         }
         return Ret(unexpect, this->err_);
     }
@@ -1548,7 +1606,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)();
+            return detail::invoke_monadic(std::forward<Fn>(fn));
         }
         return Ret(unexpect, this->err_);
     }
@@ -1562,7 +1620,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)();
+            return detail::invoke_monadic(std::forward<Fn>(fn));
         }
         return Ret(unexpect, std::move(this->err_));
     }
@@ -1576,7 +1634,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, E>,
                       "Expected<void, E>::and_then callable must preserve error_type E");
         if (this->has_val_) {
-            return std::forward<Fn>(fn)();
+            return detail::invoke_monadic(std::forward<Fn>(fn));
         }
         return Ret(unexpect, std::move(this->err_));
     }
@@ -1590,10 +1648,10 @@ public:
             return Ret(unexpect, this->err_);
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)();
+            detail::invoke_monadic(std::forward<Fn>(fn));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)());
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn)));
         }
     }
 
@@ -1606,10 +1664,10 @@ public:
             return Ret(unexpect, this->err_);
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)();
+            detail::invoke_monadic(std::forward<Fn>(fn));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)());
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn)));
         }
     }
 
@@ -1622,10 +1680,10 @@ public:
             return Ret(unexpect, std::move(this->err_));
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)();
+            detail::invoke_monadic(std::forward<Fn>(fn));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)());
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn)));
         }
     }
 
@@ -1638,10 +1696,10 @@ public:
             return Ret(unexpect, std::move(this->err_));
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)();
+            detail::invoke_monadic(std::forward<Fn>(fn));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)());
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn)));
         }
     }
 
@@ -1656,7 +1714,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(this->err_);
+        return detail::invoke_monadic(std::forward<Fn>(fn), this->err_);
     }
 
     template <typename Fn>
@@ -1670,7 +1728,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(this->err_);
+        return detail::invoke_monadic(std::forward<Fn>(fn), this->err_);
     }
 
     template <typename Fn>
@@ -1684,7 +1742,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(std::move(this->err_));
+        return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_));
     }
 
     template <typename Fn>
@@ -1698,7 +1756,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(std::move(this->err_));
+        return detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_));
     }
 
     template <typename Fn>
@@ -1709,7 +1767,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), this->err_));
     }
 
     template <typename Fn>
@@ -1720,7 +1778,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(this->err_));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), this->err_));
     }
 
     template <typename Fn>
@@ -1731,7 +1789,7 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_)));
     }
 
     template <typename Fn>
@@ -1742,20 +1800,22 @@ public:
         if (this->has_val_) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(std::move(this->err_)));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), std::move(this->err_)));
     }
 };
 
 template <typename E>
-[[nodiscard]] constexpr bool operator==(const Expected<void, E>& lhs, const Expected<void, E>& rhs) noexcept {
+[[nodiscard]] constexpr bool operator==(const Expected<void, E>& lhs, const Expected<void, E>& rhs) noexcept(
+    noexcept(static_cast<bool>(lhs.error() == rhs.error()))) {
     if (lhs.has_value() != rhs.has_value()) {
         return false;
     }
-    return lhs.has_value() || (lhs.error() == rhs.error());
+    return lhs.has_value() || static_cast<bool>(lhs.error() == rhs.error());
 }
 
 template <typename E>
-[[nodiscard]] constexpr bool operator!=(const Expected<void, E>& lhs, const Expected<void, E>& rhs) noexcept {
+[[nodiscard]] constexpr bool operator!=(const Expected<void, E>& lhs, const Expected<void, E>& rhs) noexcept(
+    noexcept(lhs == rhs)) {
     return !(lhs == rhs);
 }
 
@@ -1806,7 +1866,7 @@ public:
         static_assert(std::is_same_v<typename Ret::error_type, Error>,
                       "Status::and_then callable must preserve error_type Error");
         if (has_value()) {
-            return std::forward<Fn>(fn)();
+            return detail::invoke_monadic(std::forward<Fn>(fn));
         }
         return Ret(unexpect, error());
     }
@@ -1820,10 +1880,10 @@ public:
             return Ret(unexpect, error());
         }
         if constexpr (std::is_void_v<U>) {
-            std::forward<Fn>(fn)();
+            detail::invoke_monadic(std::forward<Fn>(fn));
             return Ret();
         } else {
-            return Ret(in_place, std::forward<Fn>(fn)());
+            return Ret(in_place, detail::invoke_monadic(std::forward<Fn>(fn)));
         }
     }
 
@@ -1838,7 +1898,7 @@ public:
         if (has_value()) {
             return Ret();
         }
-        return std::forward<Fn>(fn)(error());
+        return detail::invoke_monadic(std::forward<Fn>(fn), error());
     }
 
     template <typename Fn>
@@ -1849,7 +1909,7 @@ public:
         if (has_value()) {
             return Ret();
         }
-        return Ret(unexpect, std::forward<Fn>(fn)(error()));
+        return Ret(unexpect, detail::invoke_monadic(std::forward<Fn>(fn), error()));
     }
 
 private:

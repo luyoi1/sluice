@@ -5,6 +5,7 @@
 #include <sluice/net/framed.hpp>
 #include <sluice/net/http.hpp>
 #include <sluice/net/io_op.hpp>
+#include <sluice/net/io_uring_zc.hpp>
 #include <sluice/net/reactor.hpp>
 #include <sluice/net/kqueue_reactor.hpp>
 #include <sluice/net/leased_io.hpp>

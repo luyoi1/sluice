@@ -149,7 +149,7 @@ public:
 
     // Returns approximate upper bound (in nanoseconds) of bucket holding quantile p in [0, 1].
     [[nodiscard]] uint64_t percentile_upper_ns(double p) const noexcept {
-        if (total_ == 0u) {
+        if (total_ == 0u || !(p == p)) {
             return 0u;
         }
         if (p <= 0.0) {

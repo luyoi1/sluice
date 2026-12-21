@@ -6,6 +6,7 @@
 #include <sluice/telemetry/wire.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -29,6 +30,16 @@ inline constexpr std::size_t kFlowChunkSize = 1024u;
 
 inline constexpr uint64_t kProcUuid = (uint64_t{1} << 60u) | uint64_t{1};
 
+inline constexpr uint8_t kVirtualPrimMicroPool = 128u;
+inline constexpr uint8_t kVirtualPrimByteCache = 129u;
+inline constexpr uint8_t kVirtualPrimNetLoop   = 130u;
+
+inline uint64_t mix64(uint64_t v) noexcept {
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    return v ^ (v >> 31u);
+}
+
 inline uint64_t safe_prim_u64(uint8_t prim) noexcept {
     return (prim > 0u) ? static_cast<uint64_t>(prim) : uint64_t{0xFF};
 }
@@ -37,9 +48,16 @@ inline uint64_t prim_uuid(uint8_t prim, uint32_t obj_id) noexcept {
     return (uint64_t{2} << 60u) | (safe_prim_u64(prim) << 40u) | static_cast<uint64_t>(obj_id);
 }
 
+// 4-bit tag (3) | 8-bit prim | 32-bit obj_id | 20-bit lane_idx (1,048,576 collision-free lanes).
+// For lane_idx >= 2^20, spill into disjoint tag 6 with a 60-bit SplitMix64 hash.
 inline uint64_t lane_uuid(uint8_t prim, uint32_t obj_id, uint32_t lane_idx) noexcept {
-    return (uint64_t{3} << 60u) | (safe_prim_u64(prim) << 44u) |
-           (static_cast<uint64_t>(obj_id) << 12u) | (static_cast<uint64_t>(lane_idx) & 0xFFFu);
+    if (lane_idx < (uint32_t{1u} << 20u)) {
+        return (uint64_t{3} << 60u) | (safe_prim_u64(prim) << 52u) |
+               (static_cast<uint64_t>(obj_id) << 20u) | static_cast<uint64_t>(lane_idx);
+    }
+    const uint64_t h = mix64((safe_prim_u64(prim) << 32u) ^ static_cast<uint64_t>(obj_id)) ^
+                       mix64(static_cast<uint64_t>(lane_idx) + 0x9E3779B97F4A7C15ULL);
+    return (uint64_t{6} << 60u) | (h & ((uint64_t{1u} << 60u) - 1u));
 }
 
 inline uint64_t marker_uuid(uint8_t prim, uint32_t obj_id) noexcept {
@@ -47,17 +65,88 @@ inline uint64_t marker_uuid(uint8_t prim, uint32_t obj_id) noexcept {
 }
 
 inline uint64_t counter_uuid(uint8_t prim, uint32_t obj_id, uint32_t counter_idx) noexcept {
-    return (uint64_t{5} << 60u) | (safe_prim_u64(prim) << 44u) |
-           (static_cast<uint64_t>(obj_id) << 12u) | (static_cast<uint64_t>(counter_idx) & 0xFFFu);
+    if (counter_idx < (uint32_t{1u} << 20u)) {
+        return (uint64_t{5} << 60u) | (safe_prim_u64(prim) << 52u) |
+               (static_cast<uint64_t>(obj_id) << 20u) | static_cast<uint64_t>(counter_idx);
+    }
+    const uint64_t h = mix64((safe_prim_u64(prim) << 32u) ^ static_cast<uint64_t>(obj_id)) ^
+                       mix64(static_cast<uint64_t>(counter_idx) + 0x517CC1B727220A95ULL);
+    return (uint64_t{7} << 60u) | (h & ((uint64_t{1u} << 60u) - 1u));
 }
 
+// Positive 31-bit logical ThreadDescriptor.tid.
+// Known primitives map injectively into [1..9] << 27 | obj_id for obj_id < 2^27 (zero LSB aliasing);
+// higher obj_id or unknown primitives hash into disjoint range [0x78000001, 0x7FFFFFFF].
 inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
-    return (static_cast<uint32_t>(safe_prim_u64(prim)) << 20u) | (obj_id & 0xFFFFFu) | 1u;
+    uint32_t compact = 0u;
+    switch (prim) {
+        case SLC_TRACE_PRIM_ENGINE:    compact = 1u; break;
+        case SLC_TRACE_PRIM_GATE:      compact = 2u; break;
+        case SLC_TRACE_PRIM_LANE:      compact = 3u; break;
+        case SLC_TRACE_PRIM_COMMITTER: compact = 4u; break;
+        case SLC_TRACE_PRIM_GROUP:     compact = 5u; break;
+        case SLC_TRACE_PRIM_TIMER:     compact = 6u; break;
+        case kVirtualPrimMicroPool:    compact = 7u; break;
+        case kVirtualPrimByteCache:    compact = 8u; break;
+        case kVirtualPrimNetLoop:      compact = 9u; break;
+        default:                       compact = 0u; break;
+    }
+    if (compact != 0u && obj_id < (uint32_t{1u} << 27u)) {
+        return (compact << 27u) | obj_id;
+    }
+    const uint64_t h = mix64((safe_prim_u64(prim) << 32u) | static_cast<uint64_t>(obj_id));
+    uint32_t lo = static_cast<uint32_t>(h & 0x07FFFFFFu);
+    if (lo == 0u) {
+        lo = 1u;
+    }
+    return 0x78000000u | lo;
 }
 
-inline constexpr uint8_t kVirtualPrimMicroPool = 128u;
-inline constexpr uint8_t kVirtualPrimByteCache = 129u;
-inline constexpr uint8_t kVirtualPrimNetLoop   = 130u;
+// Fixed-capacity, zero-heap-allocation 4-way set-associative UUID deduplication cache.
+// Guarantees strict O(1) memory and O(1) lookup/insert for PftraceStreamWriter.
+// Sentinel 0 is unused because all TrackDescriptor UUIDs have non-zero top nibble.
+template <std::size_t NumSets, std::size_t Ways = 4u>
+class FixedUuidCache {
+public:
+    static_assert((NumSets & (NumSets - 1u)) == 0u && NumSets > 0u,
+                  "NumSets must be a power of two");
+    static_assert(Ways >= 1u, "Ways must be >= 1");
+
+    static constexpr std::size_t kCapacity = NumSets * Ways;
+
+    void clear() noexcept {
+        slots_.fill(0u);
+        evict_cursor_.fill(0u);
+    }
+
+    // Returns true if `key` was not present in the cache (caller should emit descriptor).
+    bool insert(uint64_t key) noexcept {
+        if (key == 0u) {
+            return true;
+        }
+        const std::size_t set_idx = static_cast<std::size_t>(mix64(key)) & (NumSets - 1u);
+        const std::size_t base = set_idx * Ways;
+        for (std::size_t w = 0u; w < Ways; ++w) {
+            if (slots_[base + w] == key) {
+                return false;
+            }
+        }
+        for (std::size_t w = 0u; w < Ways; ++w) {
+            if (slots_[base + w] == 0u) {
+                slots_[base + w] = key;
+                return true;
+            }
+        }
+        const uint8_t victim = evict_cursor_[set_idx];
+        evict_cursor_[set_idx] = static_cast<uint8_t>((victim + 1u) % Ways);
+        slots_[base + victim] = key;
+        return true;
+    }
+
+private:
+    std::array<uint64_t, NumSets * Ways> slots_{};
+    std::array<uint8_t, NumSets> evict_cursor_{};
+};
 
 inline std::string_view prim_name(uint8_t prim) noexcept {
     switch (prim) {
@@ -369,12 +458,12 @@ private:
             out_.write_trace_packet(pkt0);
             pftrace_detail::emit_process_descriptor(out_, mono_ts);
         }
-        const auto pk = std::make_pair(prim, obj_id);
-        if (seen_prims_.insert(pk).second) {
+        const uint64_t puuid = pftrace_detail::prim_uuid(prim, obj_id);
+        if (seen_prims_.insert(puuid)) {
             pftrace_detail::emit_prim_descriptor(out_, mono_ts, prim, obj_id);
             pftrace_detail::emit_child_track_descriptor(
                 out_, mono_ts, pftrace_detail::marker_uuid(prim, obj_id),
-                pftrace_detail::prim_uuid(prim, obj_id), "Events");
+                puuid, "Events");
         }
         return mono_ts;
     }
@@ -382,7 +471,7 @@ private:
     void emit_counter(uint64_t ts_ns, uint8_t prim, uint32_t obj_id,
                       uint32_t cidx, std::string_view name, uint32_t unit, int64_t value) {
         const uint64_t cuuid = pftrace_detail::counter_uuid(prim, obj_id, cidx);
-        if (seen_counters_.insert(cuuid).second) {
+        if (seen_counters_.insert(cuuid)) {
             pftrace_detail::emit_counter_track_descriptor(
                 out_, ts_ns, cuuid, pftrace_detail::prim_uuid(prim, obj_id), name, unit);
         }
@@ -421,8 +510,8 @@ private:
     }
 
     WireWriter out_;
-    std::set<std::pair<uint8_t, uint32_t>> seen_prims_;
-    std::set<uint64_t> seen_counters_;
+    pftrace_detail::FixedUuidCache<64u, 4u> seen_prims_;    // 256-slot O(1) cache
+    pftrace_detail::FixedUuidCache<128u, 4u> seen_counters_; // 512-slot O(1) cache
     bool header_emitted_ = false;
     uint64_t last_ts_ns_ = 0u;
 };
@@ -962,6 +1051,10 @@ public:
         for (const auto& kv : triggers_by_cause) all_causes.insert(kv.first);
         for (const auto& kv : victims_by_cause) all_causes.insert(kv.first);
 
+        // Monotonic per-edge flow IDs avoid bit-truncation collisions for arbitrary 64-bit cause_id
+        // and large fan-out victim counts.
+        uint64_t next_edge_id = 1u;
+
         for (uint64_t cause : all_causes) {
             auto& victims = victims_by_cause[cause];
             std::sort(victims.begin(), victims.end(),
@@ -989,10 +1082,7 @@ public:
             std::vector<uint64_t> edge_ids;
             edge_ids.reserve(victims.size());
             for (std::size_t vi = 0u; vi < victims.size(); ++vi) {
-                uint64_t eid = ((cause & 0xFFFFFFFFFFFULL) << 20u) |
-                               (static_cast<uint64_t>(vi + 1u) & 0xFFFFFULL);
-                if (eid == 0u) eid = static_cast<uint64_t>(vi + 1u);
-                edge_ids.push_back(eid);
+                edge_ids.push_back(next_edge_id++);
             }
 
             if (edge_ids.empty()) {

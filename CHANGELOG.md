@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Opt-In `modules/micro` (`Sluice::micro`, `-DSLUICE_BUILD_MODULE_MICRO=ON`, default `OFF`)**:
-  - Added Apple Silicon 128 B cache-line-isolated work-stealing `MicroPool` (`BoundedChaseLevDeque` with C++20 release-sequence `bottom_.store(b, release)`, linearizable single-CAS `steal_batch`, owner-private LIFO slot, Vyukov/Intrusive MPSC inboxes, `post_batch()`, Dekker `EventCount`/`parked_mask_` wakeup via Darwin `<os/os_sync_wait_on_address.h>`, and zero-alloc `drain()`/`close()` quiesce).
+  - Added Apple Silicon 128 B cache-line-isolated work-stealing `MicroPool` (`BoundedChaseLevDeque` with C++20 release-sequence `bottom_.store(b, release)`, bounded linearizable `steal_batch` looping single-element single-CAS `steal()` up to `min(max_steal, avail / 2)`, owner-private LIFO slot, Vyukov/Intrusive MPSC inboxes, `post_batch()`, Dekker `EventCount`/`parked_mask_` wakeup via Darwin `<os/os_sync_wait_on_address.h>`, and zero-alloc `drain()`/`close()` quiesce).
   - Added `ShardedByteCache` over public `Sluice::cxx::ByteGate` (0 core ABI changes, exact byte conservation, `pthread_atfork`/`getpid()` guard returning `SLC_ERR_FORK_POISONED`).
   - Wired `Sluice::micro` curves (`micro_post`, `micro_post_batch`, `sharded_byte_cache`) into `benchmarks/micro_vs_core_bench.cc` (`benchmarks/CMakeLists.txt`).
   - Added `modules/micro/formal/check_micro_deque.py` (4 scenarios, 25,055 states + 6 `--self-test` mutations), `check_micro_includes.py`, and 7 `mod_micro` CTest suites (totaling **11/11** formal BFS checkers across the repository).

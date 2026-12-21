@@ -32,6 +32,17 @@ using namespace sluice::coro_ext;
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 
 std::atomic<uint64_t> g_alloc_count{0u};
@@ -100,19 +111,28 @@ void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept 
     aligned_free_raw(p);
 }
 #endif
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 
@@ -475,10 +495,11 @@ void test_watch_basics_and_reload(Engine& eng) noexcept {
             std::this_thread::yield();
             CHECK(cfg_w.send(RuntimeConfig{800, 400, true}).has_value());
         };
+        auto cfg_rx = cfg_w.subscribe();
         AsyncWorkerTask ut;
         ut.launch(eng, updater);
         const Status st = coro::sync_wait(coro_budget_reloader(
-            std::allocator_arg, g_pool, gate, cfg_w.subscribe(), work_ch, sched, &applied));
+            std::allocator_arg, g_pool, gate, std::move(cfg_rx), work_ch, sched, &applied));
         ut.wait();
         CHECK(st.has_value());
         CHECK(applied >= 1);
@@ -770,6 +791,293 @@ void test_batch_channel_recv(Engine& eng, CoroCqDispatcher& cq) noexcept {
     std::fflush(stdout);
 }
 
+// ============================================================================
+// 3. Issue #73 Regressions:
+//    - #73-3: SpanBatchSink::accept_raw with nothrow_copy_constructible +
+//             nothrow_move_assignable, non-copy-assignable type (Release-safe)
+//    - #73-4: InlineBatch::take_at compacts slots and decrements count_
+//    - #73-6: Watch same-thread nested borrow()/get() while writer is waiting
+//    - #73-7: BatchRecvAwaiter::on_timer_cb preserves SLC_ERR_ENGINE_CLOSING
+//    - #73-2: BatchRecvAwaiter & WatchChangedAwaiter cancel-vs-peer races
+// ============================================================================
+struct CopyCtorMoveAssignOnly {
+    int val = -1;
+
+    constexpr CopyCtorMoveAssignOnly() noexcept = default;
+    constexpr explicit CopyCtorMoveAssignOnly(int v) noexcept : val(v) {}
+    constexpr CopyCtorMoveAssignOnly(const CopyCtorMoveAssignOnly&) noexcept = default;
+    CopyCtorMoveAssignOnly& operator=(const CopyCtorMoveAssignOnly&) = delete;
+    constexpr CopyCtorMoveAssignOnly(CopyCtorMoveAssignOnly&& other) noexcept
+        : val(other.val) {
+        other.val = -2;
+    }
+    constexpr CopyCtorMoveAssignOnly& operator=(CopyCtorMoveAssignOnly&& other) noexcept {
+        if (this != &other) {
+            val = other.val;
+            other.val = -2;
+        }
+        return *this;
+    }
+    ~CopyCtorMoveAssignOnly() noexcept = default;
+};
+
+static_assert(std::is_nothrow_copy_constructible_v<CopyCtorMoveAssignOnly>);
+static_assert(std::is_nothrow_move_assignable_v<CopyCtorMoveAssignOnly>);
+static_assert(!std::is_copy_assignable_v<CopyCtorMoveAssignOnly>);
+
+Task<BatchResult> coro_batch_copy_ctor_only(
+    std::allocator_arg_t, TestPool&,
+    AsyncChannel<CopyCtorMoveAssignOnly, 4u>& ch,
+    Span<CopyCtorMoveAssignOnly> out,
+    MockTimerBackend& mock,
+    EngineScheduler sched,
+    DurationMs timeout) noexcept {
+    co_return co_await batch_channel_recv(ch, out, mock, timeout, sched);
+}
+
+Task<BatchResult> coro_batch_span_mock4(
+    std::allocator_arg_t, TestPool&,
+    AsyncChannel<int, 4u>& ch,
+    Span<int> out,
+    MockTimerBackend& mock,
+    EngineScheduler sched,
+    DurationMs timeout,
+    CancelToken cancel = {}) noexcept {
+    co_return co_await batch_channel_recv(ch, out, mock, timeout, sched, cancel);
+}
+
+Task<Status> coro_watch_changed_cancel(
+    std::allocator_arg_t, TestPool&,
+    WatchReceiver<int>& rx,
+    EngineScheduler sched,
+    CancelToken tok) noexcept {
+    co_return co_await rx.changed(sched, tok);
+}
+
+void test_issue73_regressions(Engine& eng) noexcept {
+    const EngineScheduler sched(eng);
+
+    // 3a (#73-3): SpanBatchSink::accept_raw with CopyCtorMoveAssignOnly via
+    // try_send(const T&) direct handoff to suspended BatchRecvAwaiter (Release-safe!).
+    {
+        MockTimerBackend mock;
+        AsyncChannel<CopyCtorMoveAssignOnly, 4u> ch;
+        CopyCtorMoveAssignOnly out[4]{};
+        const CopyCtorMoveAssignOnly items[4] = {
+            CopyCtorMoveAssignOnly(11),
+            CopyCtorMoveAssignOnly(22),
+            CopyCtorMoveAssignOnly(33),
+            CopyCtorMoveAssignOnly(44),
+        };
+
+        auto feeder = [&ch, &mock, &items]() noexcept {
+            mock.wait_armed();
+            for (int i = 0; i < 4; ++i) {
+                // Const lvalue forces try_send(const T&) -> is_copy = true
+                CHECK(ch.try_send(items[i]).has_value());
+            }
+        };
+        AsyncWorkerTask wt;
+        wt.launch(eng, feeder);
+        const BatchResult br = coro::sync_wait(coro_batch_copy_ctor_only(
+            std::allocator_arg, g_pool, ch,
+            Span<CopyCtorMoveAssignOnly>(out, 4u),
+            mock, sched, DurationMs{5000u}));
+        wt.wait();
+        CHECK(br.is_full());
+        CHECK(br.count == 4u);
+        CHECK(out[0].val == 11);
+        CHECK(out[1].val == 22);
+        CHECK(out[2].val == 33);
+        CHECK(out[3].val == 44);
+        // Source const items untouched
+        CHECK(items[0].val == 11 && items[3].val == 44);
+    }
+
+    // 3b (#73-4): InlineBatch::take_at compacts slots and updates count_
+    {
+        CHECK(TrackedMoveOnly::live.load(std::memory_order_acquire) == 0);
+        InlineBatch<TrackedMoveOnly, 4u> batch;
+        batch.emplace_back(10);
+        batch.emplace_back(20);
+        batch.emplace_back(30);
+        batch.emplace_back(40);
+        CHECK(batch.size() == 4u);
+        CHECK(batch.full());
+
+        TrackedMoveOnly v1 = batch.take_at(1u);
+        CHECK(v1.val == 20);
+        CHECK(batch.size() == 3u);
+        CHECK(!batch.full());
+        CHECK(batch[0].val == 10 && batch[1].val == 30 && batch[2].val == 40);
+
+        TrackedMoveOnly v0 = batch.take_at(0u);
+        CHECK(v0.val == 10);
+        CHECK(batch.size() == 2u);
+        CHECK(batch[0].val == 30 && batch[1].val == 40);
+
+        batch.emplace_back(50);
+        CHECK(batch.size() == 3u);
+        CHECK(batch[0].val == 30 && batch[1].val == 40 && batch[2].val == 50);
+
+        TrackedMoveOnly v_back = batch.take_at(2u);
+        CHECK(v_back.val == 50);
+        CHECK(batch.size() == 2u);
+
+        TrackedMoveOnly v_a = batch.take_at(0u);
+        TrackedMoveOnly v_b = batch.take_at(0u);
+        CHECK(v_a.val == 30 && v_b.val == 40);
+        CHECK(batch.empty());
+        CHECK(batch.size() == 0u);
+    }
+    CHECK(TrackedMoveOnly::live.load(std::memory_order_acquire) == 0);
+
+    // 3c (#73-6): Watch same-thread nested borrow()/get() while a writer is waiting
+    {
+        Watch<int> w(7);
+        WatchReceiver<int> rx = w.subscribe_initial();
+        std::atomic<bool> reader_holding{false};
+        std::atomic<bool> writer_started{false};
+        std::atomic<bool> writer_done{false};
+
+        std::thread writer([&]() noexcept {
+            while (!reader_holding.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            writer_started.store(true, std::memory_order_release);
+            CHECK(w.send(99).has_value());
+            writer_done.store(true, std::memory_order_release);
+        });
+
+        {
+            auto g1 = w.borrow();
+            CHECK(*g1 == 7);
+            reader_holding.store(true, std::memory_order_release);
+            while (!writer_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Give writer time to enter lock_exclusive() and increment pending_writers_.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+            // Nested reads on the same thread MUST NOT deadlock!
+            auto g2 = w.borrow();
+            CHECK(*g2 == 7);
+            CHECK(w.get() == 7);
+            auto g3 = rx.borrow_and_update();
+            CHECK(*g3 == 7);
+            CHECK(rx.get_and_update() == 7);
+            CHECK(!writer_done.load(std::memory_order_acquire));
+        }
+
+        writer.join();
+        CHECK(writer_done.load(std::memory_order_acquire));
+        CHECK(w.get() == 99);
+    }
+
+    // 3d (#73-7): BatchRecvAwaiter::on_timer_cb preserves SLC_ERR_ENGINE_CLOSING
+    {
+        MockTimerBackend mock;
+        AsyncChannel<int, 4u> ch;
+        int buf[4]{};
+        auto fire_closing = [&mock]() noexcept {
+            mock.wait_armed();
+            CHECK(mock.fire_last(SLC_ERR_ENGINE_CLOSING));
+        };
+        AsyncWorkerTask wt;
+        wt.launch(eng, fire_closing);
+        const BatchResult br = coro::sync_wait(coro_batch_span_mock4(
+            std::allocator_arg, g_pool, ch, Span<int>(buf, 4u),
+            mock, sched, DurationMs{5000u}));
+        wt.wait();
+        CHECK(br.is_closed());
+        CHECK(!br.timed_out());
+        CHECK(br.err == Error::engine_closing);
+        CHECK(br.count == 0u);
+    }
+
+    // 3e (#73-2): BatchRecvAwaiter cancel-vs-send conservation (500 iters)
+    {
+        std::atomic<uint64_t> sent_ok{0u};
+        std::atomic<uint64_t> recv_ok{0u};
+        for (int iter = 0; iter < 500; ++iter) {
+            MockTimerBackend mock;
+            AsyncChannel<int, 4u> ch;
+            CancelSource cs;
+            int buf[4]{};
+
+            auto cancel_fn = [&cs, iter]() noexcept {
+                if ((iter & 1) == 0) {
+                    std::this_thread::yield();
+                }
+                (void)cs.request_cancel(Error::cancelled);
+            };
+            auto peer_fn = [&ch, iter, &sent_ok]() noexcept {
+                if (ch.try_send(iter).has_value()) {
+                    sent_ok.fetch_add(1u, std::memory_order_relaxed);
+                }
+            };
+            AsyncWorkerTask t1;
+            AsyncWorkerTask t2;
+            t1.launch(eng, cancel_fn);
+            t2.launch(eng, peer_fn);
+
+            const BatchResult br = coro::sync_wait(coro_batch_span_mock4(
+                std::allocator_arg, g_pool, ch, Span<int>(buf, 4u),
+                mock, sched, DurationMs{5000u}, cs.token()));
+            t1.wait();
+            t2.wait();
+            recv_ok.fetch_add(br.count, std::memory_order_relaxed);
+            while (ch.try_recv().has_value()) {
+                recv_ok.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        CHECK(sent_ok.load() == recv_ok.load());
+    }
+
+    // 3f (#73-2): WatchChangedAwaiter cancel-vs-send never advances seen_version on cancel
+    {
+        for (int iter = 0; iter < 500; ++iter) {
+            Watch<int> w(0);
+            WatchReceiver<int> rx = w.subscribe();
+            const uint64_t ver_before = rx.seen_version();
+            CancelSource cs;
+
+            auto cancel_fn = [&cs, iter]() noexcept {
+                if ((iter & 1) == 0) {
+                    std::this_thread::yield();
+                }
+                (void)cs.request_cancel(Error::cancelled);
+            };
+            auto pub_fn = [&w, iter]() noexcept {
+                CHECK(w.send(iter + 1).has_value());
+            };
+            AsyncWorkerTask t1;
+            AsyncWorkerTask t2;
+            t1.launch(eng, cancel_fn);
+            t2.launch(eng, pub_fn);
+
+            const Status st = coro::sync_wait(coro_watch_changed_cancel(
+                std::allocator_arg, g_pool, rx, sched, cs.token()));
+            t1.wait();
+            t2.wait();
+
+            if (!st.has_value()) {
+                CHECK(st.error() == Error::cancelled);
+                // Cancelled op MUST NOT advance rx.seen_version()
+                CHECK(rx.seen_version() == ver_before);
+                auto hc = rx.has_changed();
+                CHECK(hc.has_value() && *hc == true);
+            } else {
+                CHECK(rx.seen_version() > ver_before);
+            }
+        }
+    }
+
+    CHECK(g_pool.in_use() == 0u);
+    std::printf("  [PASS] test_issue73_regressions\n");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main() {
@@ -784,6 +1092,7 @@ int main() {
 
     test_watch_basics_and_reload(eng);
     test_batch_channel_recv(eng, cq);
+    test_issue73_regressions(eng);
 
     CHECK(cq.shutdown().has_value());
     CHECK(g_pool.in_use() == 0u);

@@ -129,6 +129,28 @@ if(SLUICE_BUILD_TESTS)
     )
     set_tests_properties(test_v012_coro_select_empty_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
 
+    add_library(sluice_coro_ext_select_align_neg OBJECT EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v012_coro_select_align_neg.cc"
+    )
+    target_link_libraries(sluice_coro_ext_select_align_neg PRIVATE Sluice::coro_ext)
+    set_target_properties(sluice_coro_ext_select_align_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(sluice_coro_ext_select_align_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    target_compile_definitions(sluice_coro_ext_select_align_neg PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(
+        NAME test_v012_coro_select_align_neg
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_coro_ext_select_align_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=SelectBranchTraits::state_type alignment exceeds kMaxFrameAlignment"
+                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+    set_tests_properties(test_v012_coro_select_align_neg PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+
     # Formal BFS lifecycle checkers
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)

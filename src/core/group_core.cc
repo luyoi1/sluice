@@ -182,8 +182,7 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
          * load_cancel_snapshot_with_diag() always observe a consistent (snapshot, diag_meta)
          * pair, and guarantees release-acquire synchronization even when only diag_meta changes. */
         const uint64_t s0 = cancel_seq_.load(std::memory_order_relaxed);
-        cancel_seq_.store(s0 + 1u, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
+        cancel_seq_.store(s0 + 1u, std::memory_order_seq_cst);
         if (update_diag) {
             cancel_diag_meta_.store(pack_cancel_diag_meta(cause_id, cancel_src),
                                     std::memory_order_release);

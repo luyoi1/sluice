@@ -56,6 +56,16 @@ private:
     std::atomic_flag& flag_;
 };
 
+// Per-thread shared-read nesting depth for RwSpinLock.
+// WatchReadGuard and RwReadLockGuard are non-movable and never held across
+// co_await suspension points, so lock_shared/unlock_shared always pair on the
+// same thread. Allowing already-active readers to bypass pending_writers_
+// prevents same-thread nested borrow()/get() from deadlocking against a waiting writer.
+inline uint32_t& rw_spinlock_tls_read_depth() noexcept {
+    thread_local uint32_t depth = 0u;
+    return depth;
+}
+
 // Writer-preferring RW spinlock (TSan-clean release/acquire on state_).
 class RwSpinLock {
     static constexpr uint32_t kWriterActive = 0x80000000u;
@@ -67,12 +77,15 @@ public:
     RwSpinLock& operator=(const RwSpinLock&) = delete;
 
     void lock_shared() noexcept {
+        uint32_t& tls_depth = rw_spinlock_tls_read_depth();
+        const bool is_nested = (tls_depth > 0u);
         for (;;) {
-            if (pending_writers_.load(std::memory_order_acquire) == 0u) {
+            if (is_nested || pending_writers_.load(std::memory_order_acquire) == 0u) {
                 uint32_t s = state_.load(std::memory_order_relaxed);
                 if ((s & kWriterActive) == 0u && s < kReaderMask) {
                     if (state_.compare_exchange_weak(
                             s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+                        ++tls_depth;
                         return;
                     }
                     continue;
@@ -83,6 +96,9 @@ public:
     }
 
     void unlock_shared() noexcept {
+        uint32_t& tls_depth = rw_spinlock_tls_read_depth();
+        assert(tls_depth > 0u && "RwSpinLock::unlock_shared without matching lock_shared on thread");
+        --tls_depth;
         state_.fetch_sub(1u, std::memory_order_release);
     }
 

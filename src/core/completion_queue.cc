@@ -267,19 +267,22 @@ size_t CompletionQueueCore::drain(slc_cq_event_t* out_events, size_t max_events,
     if (out_events == nullptr || max_events == 0u || is_fork_poisoned()) {
         return 0u;
     }
+    const bool prev_draining = draining_guard_.exchange(true, std::memory_order_acq_rel);
+    if (prev_draining) {
 #if !defined(NDEBUG)
+        assert(!prev_draining && "slc_cq_drain is single-consumer only");
+#endif
+        if (out_flags != nullptr) {
+            *out_flags = SLC_CQ_FLAG_TRANSIENT_EMPTY;
+        }
+        return 0u;
+    }
     struct DrainGuard {
         std::atomic<bool>& g;
-        explicit DrainGuard(std::atomic<bool>& x) noexcept : g(x) {
-            const bool prev = g.exchange(true, std::memory_order_acq_rel);
-            assert(!prev && "slc_cq_drain is single-consumer only");
-            (void)prev;
-        }
         ~DrainGuard() noexcept {
             g.store(false, std::memory_order_release);
         }
-    } dg(draining_guard_);
-#endif
+    } dg{draining_guard_};
 
     size_t cnt = 0u;
     uint32_t fl = 0u;

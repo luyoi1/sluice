@@ -42,11 +42,20 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     message(STATUS "Sluice::net Linux backend: ${_sluice_net_linux_backend_upper} (${_sluice_net_reactor_src})")
 elseif(WIN32)
-    set(SLUICE_NET_WIN32_BACKEND "WSAPOLL" CACHE STRING
+    set(SLUICE_NET_WIN32_BACKEND "IOCP" CACHE STRING
         "Windows Sluice::net reactor backend (IOCP or WSAPOLL)")
     set_property(CACHE SLUICE_NET_WIN32_BACKEND PROPERTY STRINGS IOCP WSAPOLL)
     string(TOUPPER "${SLUICE_NET_WIN32_BACKEND}" _sluice_net_win32_backend_upper)
-    if(_sluice_net_win32_backend_upper STREQUAL "WSAPOLL")
+    if(_sluice_net_win32_backend_upper STREQUAL "IOCP")
+        set(_sluice_net_sources
+            src/fork_guard_net.cc
+            src/reactor_common.cc
+            src/win32_socket.cc
+            src/iocp_reactor.cc
+        )
+        list(APPEND _sluice_net_win32_libs ws2_32 mswsock)
+        list(APPEND _sluice_net_pc_libs_private -lws2_32 -lmswsock)
+    elseif(_sluice_net_win32_backend_upper STREQUAL "WSAPOLL")
         set(_sluice_net_sources
             src/fork_guard_net.cc
             src/reactor_common.cc
@@ -57,7 +66,7 @@ elseif(WIN32)
         list(APPEND _sluice_net_pc_libs_private -lws2_32)
     else()
         message(FATAL_ERROR
-            "Unsupported SLUICE_NET_WIN32_BACKEND='${SLUICE_NET_WIN32_BACKEND}' (expected WSAPOLL)")
+            "Unsupported SLUICE_NET_WIN32_BACKEND='${SLUICE_NET_WIN32_BACKEND}' (expected IOCP or WSAPOLL)")
     endif()
     message(STATUS "Sluice::net Windows backend: ${_sluice_net_win32_backend_upper}")
 else()
@@ -252,6 +261,10 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_net_io_uring_zc COMMAND test_net_io_uring_zc)
     set_tests_properties(test_net_io_uring_zc PROPERTIES LABELS "mod_net" TIMEOUT 60)
 
+    add_executable(test_net_cancel_close_stress tests/test_net_cancel_close_stress.cc)
+    _sluice_net_configure_exe(test_net_cancel_close_stress)
+    add_test(NAME test_net_cancel_close_stress COMMAND test_net_cancel_close_stress)
+    set_tests_properties(test_net_cancel_close_stress PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(net_linux_backend_bench benchmarks/net_linux_backend_bench.cc)

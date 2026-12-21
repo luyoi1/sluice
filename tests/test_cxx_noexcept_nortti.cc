@@ -361,6 +361,86 @@ void test_expected_and_span() noexcept {
     auto s2 = s.transform([]() { return 7; });
     CXX_CHECK(s2.has_value() && *s2 == 7);
 
+    // Issue #74: Expected monadic helpers support pointer-to-member-function & pointer-to-data-member
+    struct MemberItem {
+        int val = 0;
+        Expected<int, Error> cached_next{99};
+        int doubled() const noexcept { return val * 2; }
+        Expected<int, Error> plus_one() const noexcept { return val + 1; }
+    };
+    struct MemberErr {
+        int code = 0;
+        Expected<int, int> fallback_int{in_place, 77};
+        Expected<void, int> fallback_void{};
+        int negated() const noexcept { return -code; }
+        Expected<int, int> recover_int() const noexcept { return Expected<int, int>(in_place, code * 10); }
+        Expected<void, int> recover_void() const noexcept { return {}; }
+    };
+    {
+        Expected<MemberItem, Error> ok_item(in_place, MemberItem{21});
+        auto t_fn = ok_item.transform(&MemberItem::doubled);
+        CXX_CHECK(t_fn.has_value() && *t_fn == 42);
+        auto a_fn = ok_item.and_then(&MemberItem::plus_one);
+        CXX_CHECK(a_fn.has_value() && *a_fn == 22);
+        auto a_data = ok_item.and_then(&MemberItem::cached_next);
+        CXX_CHECK(a_data.has_value() && *a_data == 99);
+
+        const Expected<MemberItem, Error> cok_item(in_place, MemberItem{5});
+        auto ct_fn = cok_item.transform(&MemberItem::doubled);
+        auto ca_fn = cok_item.and_then(&MemberItem::plus_one);
+        auto ca_data = cok_item.and_then(&MemberItem::cached_next);
+        CXX_CHECK(ct_fn.has_value() && *ct_fn == 10);
+        CXX_CHECK(ca_fn.has_value() && *ca_fn == 6);
+        CXX_CHECK(ca_data.has_value() && *ca_data == 99);
+
+        auto rt_fn = Expected<MemberItem, Error>(in_place, MemberItem{7}).transform(&MemberItem::doubled);
+        auto ra_fn = Expected<MemberItem, Error>(in_place, MemberItem{7}).and_then(&MemberItem::plus_one);
+        CXX_CHECK(rt_fn.has_value() && *rt_fn == 14);
+        CXX_CHECK(ra_fn.has_value() && *ra_fn == 8);
+
+        MemberItem raw_item{11};
+        Expected<MemberItem*, Error> ptr_item(in_place, &raw_item);
+        auto pt_fn = ptr_item.transform(&MemberItem::doubled);
+        auto pa_data = ptr_item.and_then(&MemberItem::cached_next);
+        CXX_CHECK(pt_fn.has_value() && *pt_fn == 22);
+        CXX_CHECK(pa_data.has_value() && *pa_data == 99);
+
+        Expected<int, MemberErr> bad_int(unexpect, MemberErr{3});
+        auto te_fn = bad_int.transform_error(&MemberErr::negated);
+        CXX_CHECK(!te_fn.has_value() && te_fn.error() == -3);
+        auto oe_fn = bad_int.or_else(&MemberErr::recover_int);
+        CXX_CHECK(oe_fn.has_value() && *oe_fn == 30);
+        auto oe_data = bad_int.or_else(&MemberErr::fallback_int);
+        CXX_CHECK(oe_data.has_value() && *oe_data == 77);
+
+        Expected<void, MemberErr> bad_void(unexpect, MemberErr{4});
+        auto vte_fn = bad_void.transform_error(&MemberErr::negated);
+        CXX_CHECK(!vte_fn.has_value() && vte_fn.error() == -4);
+        auto voe_fn = bad_void.or_else(&MemberErr::recover_void);
+        CXX_CHECK(voe_fn.has_value());
+        auto voe_data = bad_void.or_else(&MemberErr::fallback_void);
+        CXX_CHECK(voe_data.has_value());
+    }
+
+    // Issue #74: Conditional noexcept on Unexpected::operator==/!= and Expected::operator==/!=
+    struct NothrowEq {
+        int v = 0;
+        bool operator==(const NothrowEq& o) const noexcept { return v == o.v; }
+    };
+    struct ThrowingEq {
+        int v = 0;
+        bool operator==(const ThrowingEq& o) const { return v == o.v; }
+    };
+    static_assert(noexcept(Unexpected<NothrowEq>{NothrowEq{1}} == Unexpected<NothrowEq>{NothrowEq{1}}));
+    static_assert(!noexcept(Unexpected<ThrowingEq>{ThrowingEq{1}} == Unexpected<ThrowingEq>{ThrowingEq{1}}));
+    static_assert(noexcept(Unexpected<NothrowEq>{NothrowEq{1}} != Unexpected<NothrowEq>{NothrowEq{1}}));
+    static_assert(!noexcept(Unexpected<ThrowingEq>{ThrowingEq{1}} != Unexpected<ThrowingEq>{ThrowingEq{1}}));
+    static_assert(noexcept(Expected<NothrowEq, NothrowEq>{in_place, NothrowEq{1}} == Expected<NothrowEq, NothrowEq>{in_place, NothrowEq{1}}));
+    static_assert(!noexcept(Expected<ThrowingEq, NothrowEq>{in_place, ThrowingEq{1}} == Expected<ThrowingEq, NothrowEq>{in_place, ThrowingEq{1}}));
+    static_assert(!noexcept(Expected<NothrowEq, ThrowingEq>{in_place, NothrowEq{1}} == Expected<NothrowEq, ThrowingEq>{in_place, NothrowEq{1}}));
+    static_assert(noexcept(Expected<void, NothrowEq>{} == Expected<void, NothrowEq>{}));
+    static_assert(!noexcept(Expected<void, ThrowingEq>{} == Expected<void, ThrowingEq>{}));
+
     std::array<uint32_t, 4> arr{{1u, 2u, 3u, 4u}};
     Span<uint32_t> dyn(arr);
     Span<uint32_t> pair_span(arr.data(), arr.data() + arr.size());

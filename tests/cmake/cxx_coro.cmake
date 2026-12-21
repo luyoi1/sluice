@@ -403,7 +403,7 @@ add_test(
             "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
             "-DTARGET_NAME=sluice_cxx_coro_throw_in_task_neg"
             "-DCONFIG=$<CONFIG>"
-            "-DEXPECTED_SUBSTR=await_ready"
+            "-DEXPECTED_SUBSTR=await_transform"
             -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
 )
 

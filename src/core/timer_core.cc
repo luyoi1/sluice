@@ -6,6 +6,7 @@
 #include "core/worker_slot.h"
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -80,6 +81,21 @@ slc_err_t TimerCore::create(EngineCore* engine,
         return SLC_ERR_NO_MEM;
     }
 
+    /* Hold a parent child handle BEFORE reserving a timer slot or registering into
+     * EngineCore::timers_ (matching ByteGate/ResourceLane/Group/Committer) so a
+     * concurrent EngineCore::destroy() cannot observe live_children_ == 0 while
+     * this TimerCore is registered or rolling back. */
+    engine->add_child_handle();
+    struct ChildHandleGuard {
+        EngineCore* eng;
+        bool        active = true;
+        ~ChildHandleGuard() noexcept {
+            if (active) {
+                eng->release_child_handle();
+            }
+        }
+    } child_guard{engine};
+
     slc_err_t rc = engine->timer_heap().reserve_slot();
     if (rc != SLC_OK) {
         delete timer;
@@ -93,7 +109,7 @@ slc_err_t TimerCore::create(EngineCore* engine,
         return rc;
     }
 
-    engine->add_child_handle();
+    child_guard.active = false;
     *out = timer;
     return SLC_OK;
 }
@@ -201,7 +217,7 @@ slc_err_t TimerCore::destroy() noexcept {
 
     {
         LockGuard lk(mu_);
-        if (pending_close_dispatch_ > 0u) {
+        if (pending_close_dispatch_ > 0u || callback_inflight_ > 0u) {
             return SLC_ERR_BUSY;
         }
         if (!armed_ && cq_ != nullptr &&
@@ -235,11 +251,15 @@ slc_err_t TimerCore::destroy() noexcept {
 void TimerCore::on_timer_fire(uint64_t fired_gen, TimerFireInfo& out) noexcept {
     out = TimerFireInfo{};
     LockGuard lk(mu_);
-    if (!armed_ || closing_ || fired_gen != arm_gen_) {
+    if (!armed_ || closing_ || destroying_ || fired_gen != arm_gen_) {
         return;
     }
     armed_ = false;
+    if (cb_ != nullptr) {
+        ++callback_inflight_;
+    }
     out.should_dispatch = true;
+    out.timer = this;
     out.cb = cb_;
     out.cq = cq_;
     out.user_ctx = user_ctx_;
@@ -254,6 +274,14 @@ void TimerCore::on_timer_fire(uint64_t fired_gen, TimerFireInfo& out) noexcept {
         cq_node_.user_tag = user_tag_;
         cq_node_.aux_ptr = nullptr;
         out.cq_node = &cq_node_;
+    }
+}
+
+void TimerCore::on_timer_callback_done() noexcept {
+    LockGuard lk(mu_);
+    assert(callback_inflight_ > 0u);
+    if (callback_inflight_ > 0u) {
+        --callback_inflight_;
     }
 }
 

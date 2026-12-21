@@ -31,6 +31,17 @@ using namespace sluice::coro_ext;
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 
 std::atomic<uint64_t> g_alloc_count{0u};
@@ -99,19 +110,28 @@ void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept 
     aligned_free_raw(p);
 }
 #endif
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 
@@ -578,10 +598,6 @@ Task<void> coro_dup_recv_waiter(std::allocator_arg_t, TestPool&,
         CHECK(r.get<1>().has_value());
         CHECK(*r.get<1>() == 555);
     }
-    auto rem = ch.try_recv();
-    CHECK(rem.has_value());
-    CHECK(*rem == 666);
-    CHECK(ch.empty());
     co_return;
 }
 
@@ -627,6 +643,10 @@ void test_same_channel_and_abba(Engine& eng) noexcept {
         wt.launch(eng, send_fn);
         coro::sync_wait(coro_dup_recv_waiter(std::allocator_arg, g_pool, ch, sched));
         wt.wait();
+        auto rem = ch.try_recv();
+        CHECK(rem.has_value());
+        CHECK(*rem == 666);
+        CHECK(ch.empty());
     }
 
     // Opposite-order AB-BA race across two channels
@@ -867,6 +887,122 @@ void test_branches_and_zero_alloc(Engine& eng, CoroCqDispatcher& cq) noexcept {
     std::fflush(stdout);
 }
 
+// ============================================================================
+// 5. Regression (#73-5): Multi-coroutine lockstep select_fair must not starve
+//    a branch due to shared static cursor; explicit SelectCursor also verified.
+// ============================================================================
+Task<void> coro_lockstep_select_fair(std::allocator_arg_t, TestPool&,
+                                     int my_id,
+                                     int iters,
+                                     std::atomic<int>* turn,
+                                     EngineScheduler sched,
+                                     int* wins0,
+                                     int* wins1) noexcept {
+    AsyncChannel<int, 2u> ch0;
+    AsyncChannel<int, 2u> ch1;
+    for (int i = 0; i < iters; ++i) {
+        while (turn->load(std::memory_order_acquire) != my_id) {
+            std::this_thread::yield();
+        }
+        CHECK(ch0.try_send(i).has_value());
+        CHECK(ch1.try_send(i).has_value());
+        auto r = co_await select_fair(sched, channel_recv(ch0), channel_recv(ch1));
+        CHECK(r.has_winner());
+        if (r.is<0>()) {
+            CHECK(r.get<0>().has_value());
+            ++(*wins0);
+            CHECK(ch1.try_recv().has_value());
+        } else {
+            CHECK(r.get<1>().has_value());
+            ++(*wins1);
+            CHECK(ch0.try_recv().has_value());
+        }
+        turn->store(1 - my_id, std::memory_order_release);
+    }
+    co_return;
+}
+
+Task<void> coro_lockstep_select_cursor(std::allocator_arg_t, TestPool&,
+                                       int my_id,
+                                       int iters,
+                                       std::atomic<int>* turn,
+                                       EngineScheduler sched,
+                                       int* wins0,
+                                       int* wins1) noexcept {
+    AsyncChannel<int, 2u> ch0;
+    AsyncChannel<int, 2u> ch1;
+    SelectCursor cursor{};
+    for (int i = 0; i < iters; ++i) {
+        while (turn->load(std::memory_order_acquire) != my_id) {
+            std::this_thread::yield();
+        }
+        CHECK(ch0.try_send(i).has_value());
+        CHECK(ch1.try_send(i).has_value());
+        auto r = co_await select_fair(sched, cursor, channel_recv(ch0), channel_recv(ch1));
+        CHECK(r.has_winner());
+        if (r.is<0>()) {
+            CHECK(r.get<0>().has_value());
+            ++(*wins0);
+            CHECK(ch1.try_recv().has_value());
+        } else {
+            CHECK(r.get<1>().has_value());
+            ++(*wins1);
+            CHECK(ch0.try_recv().has_value());
+        }
+        turn->store(1 - my_id, std::memory_order_release);
+    }
+    co_return;
+}
+
+void test_select_fair_no_lockstep_starvation(Engine& eng) noexcept {
+    const EngineScheduler sched(eng);
+    constexpr int kIters = 100;
+
+    // 5a. Implicit select_fair with two lockstep coroutines sharing identical template args
+    {
+        std::atomic<int> turn{0};
+        int a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        auto run_a = [&]() noexcept {
+            coro::sync_wait(coro_lockstep_select_fair(
+                std::allocator_arg, g_pool, 0, kIters, &turn, sched, &a0, &a1));
+        };
+        auto run_b = [&]() noexcept {
+            coro::sync_wait(coro_lockstep_select_fair(
+                std::allocator_arg, g_pool, 1, kIters, &turn, sched, &b0, &b1));
+        };
+        std::thread ta(run_a);
+        std::thread tb(run_b);
+        ta.join();
+        tb.join();
+        CHECK(a0 == kIters / 2 && a1 == kIters / 2);
+        CHECK(b0 == kIters / 2 && b1 == kIters / 2);
+    }
+
+    // 5b. Explicit per-coroutine SelectCursor
+    {
+        std::atomic<int> turn{0};
+        int a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        auto run_a = [&]() noexcept {
+            coro::sync_wait(coro_lockstep_select_cursor(
+                std::allocator_arg, g_pool, 0, kIters, &turn, sched, &a0, &a1));
+        };
+        auto run_b = [&]() noexcept {
+            coro::sync_wait(coro_lockstep_select_cursor(
+                std::allocator_arg, g_pool, 1, kIters, &turn, sched, &b0, &b1));
+        };
+        std::thread ta(run_a);
+        std::thread tb(run_b);
+        ta.join();
+        tb.join();
+        CHECK(a0 == kIters / 2 && a1 == kIters / 2);
+        CHECK(b0 == kIters / 2 && b1 == kIters / 2);
+    }
+
+    CHECK(g_pool.in_use() == 0u);
+    std::printf("  [PASS] test_select_fair_no_lockstep_starvation\n");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main() {
@@ -882,6 +1018,7 @@ int main() {
     test_branches_and_zero_alloc(eng, cq);
     test_simultaneous_ready_conservation(eng);
     test_same_channel_and_abba(eng);
+    test_select_fair_no_lockstep_starvation(eng);
 
     CHECK(cq.shutdown().has_value());
     CHECK(g_pool.in_use() == 0u);

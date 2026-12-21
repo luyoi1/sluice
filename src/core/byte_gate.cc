@@ -7,6 +7,7 @@
 #include "core/priority_pool.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
+#include "core/usdt_probes.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1011,6 +1012,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
          queued_bytes_.exceeds_budget(static_cast<uint64_t>(eff_bytes), max_queued_bytes_));
     if (overloaded) {
         inc_stat_locked(stat_total_overloaded_);
+        SLUICE_USDT_PROBE4(gate_overloaded, obj_id_, cls, eff_bytes, queued_ops_);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1420,6 +1422,8 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
                         op->ordinal, op->trace_ticket_id, op->trace_id,
                         SLC_ERR_DEADLINE_EXCEEDED, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
                 }
+                SLUICE_USDT_PROBE3(deadline_exceeded, SLC_TRACE_PRIM_GATE, obj_id_,
+                                   SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
                 cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
                                         batch_head, batch_tail, true, true,
                                         active_dl_cause_id, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
@@ -1681,6 +1685,7 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
         const int64_t old_total = total_bytes_;
         total_bytes_ = new_total_bytes;
         fast_reserve_bytes_ = new_fast_reserve_bytes;
+        SLUICE_USDT_PROBE3(gate_budget_changed, obj_id_, total_bytes_, fast_reserve_bytes_);
         /* D-M8: Release-store stat_total_bytes_ BEFORE flipping stat_budget_ver_ so any caller
          * observing the updated total_bytes via get_stats() is guaranteed to observe it on early-reject. */
         stat_total_bytes_.store(total_bytes_, std::memory_order_release);

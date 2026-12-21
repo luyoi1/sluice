@@ -183,42 +183,56 @@ typedef struct py_cq_wake_ctx_s {
 } py_cq_wake_ctx_t;
 
 /* --------------------------------------------------------------------------
- * Python object structs.
+ * Refcounted C handle control blocks.
+ *
+ * Each Python wrapper owns 1 ref to its C control block. Child wrappers
+ * (Lease, Permit, ByteGate, ResourceLane, Timer, OrderedCommitter, _OpBox)
+ * and pending CQ op pins retain C refs to parent control blocks.
+ *
+ * - Wrapper *_dealloc() never frees a guard/handle while active calls or
+ *   child handles still reference it (zero UAF).
+ * - If slc_*_destroy() would return SLC_ERR_BUSY during Python wrapper
+ *   dealloc, the C control block stays alive until the last child ref drops
+ *   to 0, at which point slc_*_destroy() succeeds cleanly (zero leaks, zero
+ *   background threads, zero global mutable state).
  * -------------------------------------------------------------------------- */
-typedef struct PySluiceEngine_s {
-    PyObject_HEAD
-    slc_py_guard_t guard;
-    slc_engine_t   engine;
-    uint32_t       trace_enabled;
-    uint32_t       latency_enabled;
-} PySluiceEngine;
+typedef struct py_engine_ctrl_s {
+    _Atomic uint32_t refcnt;
+    slc_py_guard_t   guard;
+    slc_engine_t     engine;
+} py_engine_ctrl_t;
 
-typedef struct PySluiceGate_s {
-    PyObject_HEAD
-    slc_py_guard_t guard;
-    slc_gate_t     gate;
-    PyObject      *engine_obj;
-} PySluiceGate;
+typedef struct py_cq_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    slc_py_guard_t    guard;
+    slc_cq_t          cq;
+    py_cq_wake_ctx_t *wake_ctx;
+    _Atomic uintptr_t retired_boxes; /* lock-free Treiber stack of py_ready_node_box_t* */
+    _Atomic uint32_t  cq_closed;     /* 1 after slc_cq_close() invoked */
+    _Atomic uint32_t  drain_busy;    /* single-consumer guard for MPSC slc_cq_drain() on 3.13t */
+} py_cq_ctrl_t;
 
-typedef struct PySluiceLease_s {
-    PyObject_HEAD
-    _Atomic uint64_t token;
-    PyObject        *gate_obj;
-} PySluiceLease;
+typedef struct py_gate_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    slc_py_guard_t    guard;
+    slc_gate_t        gate;
+    py_engine_ctrl_t *engine_ctrl;
+} py_gate_ctrl_t;
 
-typedef struct PySluiceLane_s {
-    PyObject_HEAD
-    slc_py_guard_t guard;
-    slc_lane_t     lane;
-    PyObject      *engine_obj;
-} PySluiceLane;
+typedef struct py_lane_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    slc_py_guard_t    guard;
+    slc_lane_t        lane;
+    py_engine_ctrl_t *engine_ctrl;
+} py_lane_ctrl_t;
 
-typedef struct PySluicePermit_s {
-    PyObject_HEAD
-    _Atomic uint64_t token;
-    uint32_t         permit_id;
-    PyObject        *lane_obj;
-} PySluicePermit;
+typedef struct py_timer_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    slc_py_guard_t    guard;
+    slc_timer_t       timer;
+    py_engine_ctrl_t *engine_ctrl;
+    py_cq_ctrl_t     *cq_ctrl;
+} py_timer_ctrl_t;
 
 typedef struct py_commit_entry_s {
     uint64_t ordinal;
@@ -232,37 +246,15 @@ typedef struct py_commit_sink_buf_s {
     size_t             count;
 } py_commit_sink_buf_t;
 
-typedef struct PySluiceCommitter_s {
-    PyObject_HEAD
-    slc_py_guard_t       guard;
-    slc_committer_t      comm;
-    PyObject            *engine_obj;
-    PyObject            *cq_obj;
-    uint32_t             window;
-    uint32_t             free_top;
-    PyObject           **items;       /* length = window + 1 (1-based: 1..window) */
-    uint32_t            *free_stack;  /* length = window */
-    _Atomic uint32_t     drain_busy;
-    py_commit_sink_buf_t sink_buf;
-    py_ready_node_box_t *ready_box;   /* heap-allocated if ready_cq attached */
-} PySluiceCommitter;
-
-typedef struct PySluiceCQ_s {
-    PyObject_HEAD
-    slc_py_guard_t       guard;
-    slc_cq_t             cq;
-    py_cq_wake_ctx_t    *wake_ctx;
-    py_ready_node_box_t *retired_boxes; /* protected by Py_BEGIN_CRITICAL_SECTION */
-    uint32_t             cq_closed;     /* 1 after slc_cq_close() invoked */
-} PySluiceCQ;
-
-typedef struct PySluiceTimer_s {
-    PyObject_HEAD
-    slc_py_guard_t guard;
-    slc_timer_t    timer;
-    PyObject      *engine_obj;
-    PyObject      *cq_obj;
-} PySluiceTimer;
+typedef struct py_committer_ctrl_s {
+    _Atomic uint32_t      refcnt;
+    slc_py_guard_t        guard;
+    slc_committer_t       comm;
+    py_engine_ctrl_t     *engine_ctrl;
+    py_cq_ctrl_t         *cq_ctrl;
+    py_ready_node_box_t  *ready_box; /* heap-allocated if ready_cq attached */
+    py_commit_sink_buf_t  sink_buf;
+} py_committer_ctrl_t;
 
 typedef enum py_op_kind_e {
     PY_OP_KIND_GATE  = 1,
@@ -270,16 +262,85 @@ typedef enum py_op_kind_e {
     PY_OP_KIND_TIMER = 3
 } py_op_kind_t;
 
+/* --------------------------------------------------------------------------
+ * C-side refcounted pin for pending CQ-backed async operations.
+ *
+ * Holds slc_op_storage_t on the C heap so Python GC/dealloc of _OpBox while
+ * SLC_PENDING never causes UAF. Freed strictly on a Python thread after BOTH
+ * slc_cq_drain() pops the completion event AND all slc_op_cancel() calls
+ * return. Never calls Python C-API on Sluice worker threads.
+ * -------------------------------------------------------------------------- */
+typedef struct py_op_pin_s {
+    slc_op_storage_t   storage;
+    _Atomic uintptr_t  op;           /* slc_op_t */
+    _Atomic uint32_t   refcnt;       /* 1 for _OpBox + 1 for CQ (when pending) + temp cancel refs */
+    _Atomic uint32_t   drained;      /* 0 -> 1 on CQ drain */
+    _Atomic uint32_t   orphaned;     /* 1 if _OpBox deallocated while pending */
+    uint32_t           kind;         /* py_op_kind_t */
+    void              *target_ctrl;  /* py_gate_ctrl_t* / py_lane_ctrl_t* / py_engine_ctrl_t* */
+} py_op_pin_t;
+
+/* --------------------------------------------------------------------------
+ * Python object structs.
+ * -------------------------------------------------------------------------- */
+typedef struct PySluiceEngine_s {
+    PyObject_HEAD
+    py_engine_ctrl_t *ctrl;
+    uint32_t          trace_enabled;
+    uint32_t          latency_enabled;
+} PySluiceEngine;
+
+typedef struct PySluiceGate_s {
+    PyObject_HEAD
+    py_gate_ctrl_t *ctrl;
+} PySluiceGate;
+
+typedef struct PySluiceLease_s {
+    PyObject_HEAD
+    _Atomic uint64_t  token;
+    py_gate_ctrl_t   *gate_ctrl;
+} PySluiceLease;
+
+typedef struct PySluiceLane_s {
+    PyObject_HEAD
+    py_lane_ctrl_t *ctrl;
+} PySluiceLane;
+
+typedef struct PySluicePermit_s {
+    PyObject_HEAD
+    _Atomic uint64_t  token;
+    uint32_t          permit_id;
+    py_lane_ctrl_t   *lane_ctrl;
+} PySluicePermit;
+
+typedef struct PySluiceCommitter_s {
+    PyObject_HEAD
+    py_committer_ctrl_t *ctrl;
+    uint32_t             window;
+    uint32_t             free_top;
+    uint32_t             slots_closed;
+    /* Atomic pointer to (_Atomic uintptr_t[window+1]) storing PyObject* (1-based: 1..window).
+     * Never freed until committer_dealloc() so tp_traverse is lock-free and UAF-free on 3.13t. */
+    _Atomic uintptr_t    items;
+    uint32_t            *free_stack;  /* length = window */
+    _Atomic uint32_t     drain_busy;
+} PySluiceCommitter;
+
+typedef struct PySluiceCQ_s {
+    PyObject_HEAD
+    py_cq_ctrl_t *ctrl;
+} PySluiceCQ;
+
+typedef struct PySluiceTimer_s {
+    PyObject_HEAD
+    py_timer_ctrl_t *ctrl;
+} PySluiceTimer;
+
 typedef struct PySluiceOpBox_s {
     PyObject_HEAD
-    slc_op_storage_t storage;
-    slc_op_t         op;
-    PyObject        *cq_obj;
-    PyObject        *target_obj;
-    uint64_t         op_id;
-    uint32_t         kind;
-    _Atomic uint32_t drained;
-    _Atomic uint32_t cancelling;
+    py_op_pin_t  *pin;
+    py_cq_ctrl_t *cq_ctrl;
+    uint64_t      op_id;
 } PySluiceOpBox;
 
 /* --------------------------------------------------------------------------
@@ -292,13 +353,51 @@ PyObject *slc_py_set_closed_err(sluice_mod_state_t *st, const char *what);
 PyObject *slc_py_latency_hist_to_dict(const slc_latency_hist_t *h);
 void slc_py_sleep_ms(uint32_t ms);
 
+/* Control block retain / release helpers. */
+static inline void py_engine_ctrl_retain(py_engine_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_engine_ctrl_release(py_engine_ctrl_t *c);
+
+static inline void py_cq_ctrl_retain(py_cq_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_cq_ctrl_release(py_cq_ctrl_t *c);
+
+static inline void py_gate_ctrl_retain(py_gate_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_gate_ctrl_release(py_gate_ctrl_t *c);
+void py_gate_ctrl_release_token_blocking(py_gate_ctrl_t *c, slc_lease_token_t tok);
+
+static inline void py_lane_ctrl_retain(py_lane_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_lane_ctrl_release(py_lane_ctrl_t *c);
+void py_lane_ctrl_release_token_blocking(py_lane_ctrl_t *c, slc_permit_token_t tok);
+
+static inline void py_timer_ctrl_retain(py_timer_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_timer_ctrl_release(py_timer_ctrl_t *c);
+
+static inline void py_committer_ctrl_retain(py_committer_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_committer_ctrl_release(py_committer_ctrl_t *c);
+
+static inline void py_op_pin_retain(py_op_pin_t *p) {
+    atomic_fetch_add_explicit(&p->refcnt, 1u, memory_order_relaxed);
+}
+void py_op_pin_release(py_op_pin_t *p);
+
 /* Internal cross-TU constructors & CQ retirement helpers. */
-PyObject *slc_py_lease_new(sluice_mod_state_t *st, PyObject *gate_obj, slc_lease_token_t tok);
-PyObject *slc_py_permit_new(sluice_mod_state_t *st, PyObject *lane_obj, const slc_lane_permit_t *p);
-PySluiceOpBox *slc_py_op_box_new(sluice_mod_state_t *st, PyObject *cq_obj,
-                                 PyObject *target_obj, uint64_t op_id, uint32_t kind);
-void slc_py_cq_retire_ready_box(PySluiceCQ *cq_obj, py_ready_node_box_t *box);
-void slc_py_cq_drain_fences_raw(PySluiceCQ *cq_obj);
+PyObject *slc_py_lease_new(sluice_mod_state_t *st, py_gate_ctrl_t *gate_ctrl, slc_lease_token_t tok);
+PyObject *slc_py_permit_new(sluice_mod_state_t *st, py_lane_ctrl_t *lane_ctrl, const slc_lane_permit_t *p);
+PySluiceOpBox *slc_py_op_box_new(sluice_mod_state_t *st, py_cq_ctrl_t *cq_ctrl,
+                                 void *target_ctrl, uint64_t op_id, uint32_t kind);
+void slc_py_cq_retire_ready_box(py_cq_ctrl_t *cq_ctrl, py_ready_node_box_t *box);
+void slc_py_cq_drain_raw(py_cq_ctrl_t *cq_ctrl);
 
 /* Type specs initialized in sluice_mod_exec(). */
 extern PyType_Spec slc_py_gate_spec;

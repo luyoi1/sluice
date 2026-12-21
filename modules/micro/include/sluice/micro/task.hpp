@@ -54,7 +54,12 @@ struct MicroPoolImpl;
 // Do not place MicroLatch as a local variable inside a C++20 coroutine frame.
 class SLUICE_MICRO_API MicroLatch {
 public:
-    explicit MicroLatch(uint32_t initial_count = 0u) noexcept : count_(initial_count) {}
+    static constexpr uint32_t kWaiterBit = uint32_t{1u} << 31;
+    static constexpr uint32_t kWakingBit = uint32_t{1u} << 30;
+    static constexpr uint32_t kCountMask = ~(kWaiterBit | kWakingBit);
+
+    explicit MicroLatch(uint32_t initial_count = 0u) noexcept
+        : state_(initial_count & kCountMask) {}
 
     MicroLatch(const MicroLatch&) = delete;
     MicroLatch& operator=(const MicroLatch&) = delete;
@@ -62,15 +67,15 @@ public:
     MicroLatch& operator=(MicroLatch&&) = delete;
 
     void reset(uint32_t count) noexcept {
-        count_.store(count, std::memory_order_release);
+        state_.store(count & kCountMask, std::memory_order_release);
     }
 
     [[nodiscard]] uint32_t count() const noexcept {
-        return count_.load(std::memory_order_acquire);
+        return state_.load(std::memory_order_acquire) & kCountMask;
     }
 
     [[nodiscard]] bool done() const noexcept {
-        return count_.load(std::memory_order_acquire) == 0u;
+        return state_.load(std::memory_order_acquire) == 0u;
     }
 
     void count_down(uint32_t n = 1u) noexcept;
@@ -81,8 +86,7 @@ private:
     friend class MicroPoolRef;
     friend struct detail::MicroPoolImpl;
 
-    alignas(kMicroCacheLineBytes) std::atomic<uint32_t> count_{0u};
-    std::atomic<uint32_t> waiters_{0u};
+    alignas(kMicroCacheLineBytes) std::atomic<uint32_t> state_{0u};
 };
 
 static_assert(alignof(MicroLatch) >= kMicroCacheLineBytes,

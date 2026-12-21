@@ -56,6 +56,7 @@ class CacheState:
     core_backing: int
     core_direct: int
     active_direct_leases: int
+    active_releases: int
     local_avail: int
     remote_returned: int
     backing_bytes: int
@@ -104,6 +105,12 @@ def check_invariants(s: CacheState, sc: Scenario, mutation: str) -> None:
             f"double release of Core backing token in {sc.name}",
         )
 
+    if s.local_avail < 0:
+        raise InvariantViolation(
+            "ERR_CACHE_OVER_BUDGET",
+            f"negative local_avail={s.local_avail}",
+        )
+
     if s.impl_freed:
         if s.local_avail > 0:
             raise InvariantViolation(
@@ -111,10 +118,10 @@ def check_invariants(s: CacheState, sc: Scenario, mutation: str) -> None:
                 f"impl freed with unzeroed local_avail={s.local_avail} (plain load race)",
             )
         for i, w in enumerate(s.workers):
-            if w.pc in ("HOLD_CACHED", "HOLD_DIRECT") or w.leased_bytes > 0:
+            if w.pc in ("HOLD_CACHED", "HOLD_DIRECT", "RELEASE_POST_PUBLISH") or w.leased_bytes > 0:
                 raise InvariantViolation(
                     "ERR_CACHE_UAF_AFTER_CLOSE",
-                    f"impl freed while w{i} holds/acquires live lease in pc={w.pc} "
+                    f"impl freed while w{i} holds/acquires/releases lease in pc={w.pc} "
                     f"(leased={w.leased_bytes})",
                 )
 
@@ -138,19 +145,16 @@ def check_invariants(s: CacheState, sc: Scenario, mutation: str) -> None:
             f"negative backing_bytes={s.backing_bytes}",
         )
 
-    # Check cached budget conservation (excluding transient rollback/refill-mid-step)
-    mid_rollback = any(w.pc == "FAST_SUBBED" for w in s.workers)
-    if not mid_rollback:
-        held_cached = sum(
-            w.leased_bytes for w in s.workers if w.pc in ("HOLD_CACHED", "REFILL_BORROWED")
+    held_cached = sum(
+        w.leased_bytes for w in s.workers if w.pc in ("HOLD_CACHED", "REFILL_BORROWED")
+    )
+    accounted = held_cached + s.local_avail + s.remote_returned
+    if accounted > s.core_backing:
+        raise InvariantViolation(
+            "ERR_CACHE_OVER_BUDGET",
+            f"accounted={accounted} > core_backing={s.core_backing} "
+            f"(held={held_cached}, local={s.local_avail}, remote={s.remote_returned})",
         )
-        accounted = held_cached + max(0, s.local_avail) + s.remote_returned
-        if accounted > s.core_backing:
-            raise InvariantViolation(
-                "ERR_CACHE_OVER_BUDGET",
-                f"accounted={accounted} > core_backing={s.core_backing} "
-                f"(held={held_cached}, local={s.local_avail}, remote={s.remote_returned})",
-            )
 
     if mutation == "mut_close_skip_remote_harvest":
         all_done = all(w.pc == "DONE" for w in s.workers)
@@ -196,27 +200,16 @@ def next_states(s: CacheState, sc: Scenario, mutation: str) -> List[CacheState]:
 
         elif w.pc == "FAST_CHK_CLOSING":
             # Thread already observed closing == false (or will check now).
-            # Model local_avail.fetch_sub(REQ_BYTES) executing against current local_avail.
-            prev = s.local_avail
-            emit(
-                replace(
-                    s,
-                    local_avail=prev - REQ_BYTES,
-                    workers=_replace_worker(
-                        s.workers,
-                        i,
-                        WorkerState("FAST_SUBBED", leased_bytes=REQ_BYTES if prev >= REQ_BYTES else 0),
-                    ),
-                )
-            )
-
-        elif w.pc == "FAST_SUBBED":
-            if w.leased_bytes > 0:
+            # Model balance-checked CAS on local_avail (never drives local_avail negative).
+            if s.local_avail >= REQ_BYTES:
                 emit(
                     replace(
                         s,
+                        local_avail=s.local_avail - REQ_BYTES,
                         workers=_replace_worker(
-                            s.workers, i, WorkerState("HOLD_CACHED", leased_bytes=w.leased_bytes)
+                            s.workers,
+                            i,
+                            WorkerState("HOLD_CACHED", leased_bytes=REQ_BYTES),
                         ),
                     )
                 )
@@ -225,7 +218,6 @@ def next_states(s: CacheState, sc: Scenario, mutation: str) -> List[CacheState]:
                 emit(
                     replace(
                         s,
-                        local_avail=s.local_avail + REQ_BYTES,
                         workers=_replace_worker(s.workers, i, WorkerState(next_pc)),
                     )
                 )
@@ -335,22 +327,36 @@ def next_states(s: CacheState, sc: Scenario, mutation: str) -> List[CacheState]:
                 )
 
         elif w.pc == "HOLD_CACHED":
+            inc_rel = 0 if mutation == "mut_release_skip_inflight_ref" else 1
             if w.is_remote_return:
                 emit(
                     replace(
                         s,
+                        active_releases=s.active_releases + inc_rel,
                         remote_returned=s.remote_returned + w.leased_bytes,
-                        workers=_replace_worker(s.workers, i, WorkerState("DONE")),
+                        workers=_replace_worker(s.workers, i, WorkerState("RELEASE_POST_PUBLISH")),
                     )
                 )
             else:
                 emit(
                     replace(
                         s,
+                        active_releases=s.active_releases + inc_rel,
                         local_avail=s.local_avail + w.leased_bytes,
-                        workers=_replace_worker(s.workers, i, WorkerState("DONE")),
+                        workers=_replace_worker(s.workers, i, WorkerState("RELEASE_POST_PUBLISH")),
                     )
                 )
+
+        elif w.pc == "RELEASE_POST_PUBLISH":
+            # Models post-publish reads of cfg / core_has_waiters / try_shrink_shard / stat_remote_returns.
+            dec_rel = 0 if mutation == "mut_release_skip_inflight_ref" else 1
+            emit(
+                replace(
+                    s,
+                    active_releases=s.active_releases - dec_rel,
+                    workers=_replace_worker(s.workers, i, WorkerState("DONE")),
+                )
+            )
 
         elif w.pc == "HOLD_DIRECT":
             emit(
@@ -402,7 +408,8 @@ def next_states(s: CacheState, sc: Scenario, mutation: str) -> List[CacheState]:
                 dbl = True
             else:
                 new_core = s.core_backing - s.backing_bytes
-        if s.close_any_in_use:
+        busy = s.close_any_in_use or (s.active_releases != 0)
+        if busy:
             emit(
                 replace(
                     s,
@@ -468,6 +475,7 @@ MUTATIONS: Tuple[Tuple[str, str], ...] = (
     ("mut_direct_check_closing_before_inc", "ERR_CACHE_UAF_AFTER_CLOSE"),
     ("mut_refill_publish_before_deduct", "ERR_CACHE_OVER_BUDGET"),
     ("mut_close_skip_remote_harvest", "ERR_CACHE_FALSE_BUSY_OR_LEAK"),
+    ("mut_release_skip_inflight_ref", "ERR_CACHE_UAF_AFTER_CLOSE"),
 )
 
 
@@ -479,6 +487,7 @@ def run_bfs(sc: Scenario, mutation: str = "", max_states: int = 80_000) -> int:
             core_backing=sc.initial_backing,
             core_direct=0,
             active_direct_leases=0,
+            active_releases=0,
             local_avail=sc.initial_local,
             remote_returned=0,
             backing_bytes=sc.initial_backing,

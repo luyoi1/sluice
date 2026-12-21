@@ -351,11 +351,172 @@ static void test_engine_latency_and_trace_wrappers() {
     }
 }
 
+struct PreResolveProbeState {
+    std::atomic<int> require_never_calls{0};
+    std::atomic<int> execute_q_calls{0};
+    std::thread::id last_require_tid{};
+};
+
+struct PreResolveProbeQ {
+    PreResolveProbeState* st = nullptr;
+    sa::executor inner{};
+
+    template <typename F>
+    void execute(F&& f) const {
+        st->execute_q_calls.fetch_add(1, std::memory_order_acq_rel);
+        inner.execute(std::forward<F>(f));
+    }
+
+    [[maybe_unused]] friend bool operator==(const PreResolveProbeQ& a, const PreResolveProbeQ& b) noexcept {
+        return a.st == b.st && a.inner == b.inner;
+    }
+    [[maybe_unused]] friend bool operator!=(const PreResolveProbeQ& a, const PreResolveProbeQ& b) noexcept {
+        return !(a == b);
+    }
+};
+
+struct PreResolveProbeExec {
+    PreResolveProbeState* st = nullptr;
+    sa::executor inner{};
+
+    slc_engine_t query(sa::engine_handle_t) const noexcept {
+        return inner.engine();
+    }
+
+    ::asio::execution::outstanding_work_t query(::asio::execution::outstanding_work_t) const noexcept {
+        return ::asio::query(inner, ::asio::execution::outstanding_work);
+    }
+
+    PreResolveProbeExec require(sa::detail::clone_tracked_t) const {
+        return PreResolveProbeExec{st, ::asio::require(inner, sa::detail::clone_tracked)};
+    }
+
+    PreResolveProbeQ require(::asio::execution::blocking_t::never_t) const {
+        st->last_require_tid = std::this_thread::get_id();
+        st->require_never_calls.fetch_add(1, std::memory_order_acq_rel);
+        return PreResolveProbeQ{st, ::asio::require(inner, ::asio::execution::blocking.never)};
+    }
+
+    template <typename F>
+    void execute(F&& f) const {
+        inner.execute(std::forward<F>(f));
+    }
+
+    [[maybe_unused]] friend bool operator==(const PreResolveProbeExec& a, const PreResolveProbeExec& b) noexcept {
+        return a.st == b.st && a.inner == b.inner;
+    }
+    [[maybe_unused]] friend bool operator!=(const PreResolveProbeExec& a, const PreResolveProbeExec& b) noexcept {
+        return !(a == b);
+    }
+};
+
+static void test_batch_waiter_preresolves_blocking_never() {
+    sc::EngineConfig ecfg{};
+    ecfg.compute_threads = 1u;
+    auto eng_r = sc::Engine::create(ecfg);
+    V17_CHECK(eng_r.has_value());
+
+    ::asio::io_context bridge_ioc;
+    auto bridge_work = ::asio::make_work_guard(bridge_ioc);
+
+    std::thread bridge_thr([&]() { bridge_ioc.run(); });
+
+    sa::CqBridgeConfig bcfg{};
+    bcfg.mode = sa::CqBridgeMode::batch_wait;
+    auto br_r = sa::make_cq_bridge(bridge_ioc, bcfg);
+    V17_CHECK(br_r.has_value());
+    auto& br = *br_r;
+
+    PreResolveProbeState probe{};
+    PreResolveProbeExec probe_ex{&probe, sa::make_executor(*eng_r)};
+
+    const std::thread::id init_tid = std::this_thread::get_id();
+
+    // 1. Error-delivery path (empty buffer): require(blocking.never) runs once on initiating thread.
+    {
+        std::atomic<bool> done{false};
+        std::error_code got_ec{};
+        br.async_wait_batch(
+            sc::Span<slc_cq_event_t>{},
+            ::asio::bind_executor(
+                probe_ex,
+                [&](std::error_code ec, sc::CqRawDrainResult) {
+                    got_ec = ec;
+                    done.store(true, std::memory_order_release);
+                }));
+        V17_CHECK(probe.require_never_calls.load(std::memory_order_acquire) == 1);
+        V17_CHECK(probe.last_require_tid == init_tid);
+
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!done.load(std::memory_order_acquire)) {
+            V17_CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+        V17_CHECK(got_ec == sa::make_error_code(SLC_ERR_INVALID_ARG));
+        V17_CHECK(probe.require_never_calls.load(std::memory_order_acquire) == 1);
+        V17_CHECK(probe.execute_q_calls.load(std::memory_order_acquire) == 1);
+    }
+
+    // 2. Normal batch-delivery path: require(blocking.never) runs once on initiating thread,
+    //    never on bridge_thr during deliver_batch().
+    {
+        std::array<slc_cq_event_t, 4> buf{};
+        std::atomic<bool> done{false};
+        std::atomic<std::size_t> got_count{0u};
+        std::error_code got_ec{};
+
+        br.async_wait_batch(
+            sc::Span<slc_cq_event_t>(buf.data(), buf.size()),
+            ::asio::bind_executor(
+                probe_ex,
+                [&](std::error_code ec, sc::CqRawDrainResult res) {
+                    got_ec = ec;
+                    got_count.store(res.events.size(), std::memory_order_release);
+                    done.store(true, std::memory_order_release);
+                }));
+        V17_CHECK(probe.require_never_calls.load(std::memory_order_acquire) == 2);
+        V17_CHECK(probe.last_require_tid == init_tid);
+
+        slc_cq_node_t cq_node{};
+        V17_CHECK(slc_cq_node_init(&cq_node, sizeof(cq_node)) == SLC_OK);
+        V17_CHECK(slc_cq_post(br.native_cq(), &cq_node, nullptr, 0x74u, SLC_OK) == SLC_OK);
+
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!done.load(std::memory_order_acquire)) {
+            V17_CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+        V17_CHECK(!got_ec);
+        V17_CHECK(got_count.load(std::memory_order_acquire) == 1u);
+        V17_CHECK(buf[0].user_tag == 0x74u);
+        V17_CHECK(probe.require_never_calls.load(std::memory_order_acquire) == 2);
+        V17_CHECK(probe.execute_q_calls.load(std::memory_order_acquire) == 2);
+
+        std::atomic<bool> close_done{false};
+        std::error_code close_ec{};
+        br.async_shutdown(
+            [&](std::error_code ec) {
+                close_ec = ec;
+                close_done.store(true, std::memory_order_release);
+            });
+        while (!close_done.load(std::memory_order_acquire)) {
+            V17_CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(1ms);
+        }
+        V17_CHECK(!close_ec);
+    }
+
+    bridge_work.reset();
+    bridge_thr.join();
+    V17_CHECK(eng_r->close().has_value());
+}
+
 } // namespace
 
 int main() {
     test_cq_stats_non_exposing();
     test_engine_latency_and_trace_wrappers();
+    test_batch_waiter_preresolves_blocking_never();
     std::printf("test_v010_asio_v17_mock PASSED\n");
     return 0;
 }

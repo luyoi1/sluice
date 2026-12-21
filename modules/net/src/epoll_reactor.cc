@@ -294,6 +294,28 @@ bool Reactor::try_stats(NetLoopStats& out) const noexcept {
     return true;
 }
 
+UringCapabilities Reactor::uring_capabilities() const noexcept {
+    return UringCapabilities{};
+}
+
+cxx::Status Reactor::configure_zero_copy(const ZeroCopyConfig& /*cfg*/) noexcept {
+    return cxx::Error::invalid_arg;
+}
+
+ZeroCopyStats Reactor::zero_copy_stats() const noexcept {
+    return ZeroCopyStats{};
+}
+
+cxx::Status Reactor::register_pbuf_ring(
+    uint16_t /*bgid*/, uint16_t /*entries*/, std::byte* /*base_addr*/, uint32_t /*buf_bytes*/) noexcept {
+    return cxx::Error::invalid_arg;
+}
+
+void Reactor::unregister_pbuf_ring(uint16_t /*bgid*/) noexcept {}
+
+void Reactor::replenish_pbuf(
+    uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
+
 cxx::Status Reactor::shutdown() noexcept {
     if (closed_.load(std::memory_order_acquire) ||
         kq_fd_.load(std::memory_order_acquire) < 0) {

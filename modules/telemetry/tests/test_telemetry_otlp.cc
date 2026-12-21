@@ -271,11 +271,143 @@ void test_otlp_traces_cause_links() {
     }
 }
 
+void test_wire_writer_self_aliasing() {
+    sluice::telemetry::WireWriter w;
+    // Populate beyond SSO so subsequent tag+varint appends can trigger reallocation.
+    w.write_string(1u, "0123456789abcdef0123456789abcdef");
+    const std::string snap1 = w.data();
+
+    // Self-reference via write_message(field, w)
+    w.write_message(2u, w);
+    const auto f1 = decode_all(w.data());
+    SLC_TEL_CHECK(f1.size() == 2u);
+    SLC_TEL_CHECK(f1[1].field == 2u && f1[1].wt == 2u);
+    SLC_TEL_CHECK(f1[1].bytes == snap1);
+
+    // Self-reference via write_string(field, w.data())
+    const std::string snap2 = w.data();
+    w.write_string(3u, w.data());
+    const auto f2 = decode_all(w.data());
+    SLC_TEL_CHECK(f2.size() == 3u);
+    SLC_TEL_CHECK(f2[2].field == 3u && f2[2].bytes == snap2);
+
+    // Self-reference sub-slice via write_bytes
+    const std::string sub = w.data().substr(4u, 16u);
+    w.write_bytes(4u, w.data().data() + 4u, 16u);
+    const auto f3 = decode_all(w.data());
+    SLC_TEL_CHECK(f3.size() == 4u);
+    SLC_TEL_CHECK(f3[3].field == 4u && f3[3].bytes == sub);
+
+    // Self-reference via write_raw
+    const std::string snap3 = w.data();
+    w.write_raw(w.data().data(), w.size());
+    SLC_TEL_CHECK(w.size() == snap3.size() * 2u);
+    SLC_TEL_CHECK(w.data().substr(0u, snap3.size()) == snap3);
+    SLC_TEL_CHECK(w.data().substr(snap3.size()) == snap3);
+}
+
+void test_otlp_bounds_version_committer_and_ids() {
+    // 1) Verify inclusive bounds (2^i - 1 us) and scope version 0.12.0 in metrics JSON/Protobuf.
+    sluice::telemetry::TelemetrySnapshot snap;
+    snap.service_name = "sluice-ver";
+    sluice::telemetry::TelemetrySnapshot::GateEntry ge;
+    ge.name = "g0";
+    ge.has_latency = true;
+    ge.wait_hist.buckets[0] = 1u;
+    snap.gates.push_back(ge);
+
+    const std::string mjson = sluice::telemetry::format_otlp_metrics_json(snap);
+    SLC_TEL_CHECK(mjson.find("\"version\":\"0.12.0\"") != std::string::npos);
+    SLC_TEL_CHECK(mjson.find("\"explicitBounds\":[0,1,3,7,") != std::string::npos);
+    SLC_TEL_CHECK(mjson.find(",4194303]") != std::string::npos);
+
+    // 2) OrderedCommitter CommitWindow vs CommitReorder pairing + ORD64 not used as business traceId.
+    slc_trace_event_t comm[6]{};
+    // CommitWindow: WAITING(WINDOW) -> WOKEN
+    comm[0].event_seq = 10u;
+    comm[0].ts_ns = 1000u;
+    comm[0].primitive = SLC_TRACE_PRIM_COMMITTER;
+    comm[0].obj_id = 7u;
+    comm[0].ticket_id = 50u;
+    comm[0].trace_id = 0x1234ULL;
+    comm[0].flags = SLC_TRACE_FLAG_ORD64_IN_TRACE_ID;
+    comm[0].kind = SLC_TRACE_EV_WAITING;
+    comm[0].wait_reason = SLC_WAIT_REASON_COMMITTER_WINDOW;
+
+    comm[1] = comm[0];
+    comm[1].event_seq = 11u;
+    comm[1].ts_ns = 1500u;
+    comm[1].kind = SLC_TRACE_EV_WOKEN;
+    comm[1].wait_reason = 0u;
+    comm[1].wake_reason = SLC_WAKE_REASON_COMMITTER_ADVANCE;
+
+    // CommitReorder: WAITING(REORDER_GAP) -> STARTED -> FINISHED (Exec)
+    comm[2].event_seq = 12u;
+    comm[2].ts_ns = 1600u;
+    comm[2].primitive = SLC_TRACE_PRIM_COMMITTER;
+    comm[2].obj_id = 7u;
+    comm[2].ticket_id = 0u; // reorder gap may have ticket_id == 0
+    comm[2].trace_id = 0x1234ULL;
+    comm[2].flags = SLC_TRACE_FLAG_ORD64_IN_TRACE_ID;
+    comm[2].kind = SLC_TRACE_EV_WAITING;
+    comm[2].wait_reason = SLC_WAIT_REASON_COMMITTER_REORDER_GAP;
+
+    comm[3] = comm[2];
+    comm[3].event_seq = 13u;
+    comm[3].ts_ns = 2000u;
+    comm[3].ticket_id = 51u;
+    comm[3].kind = SLC_TRACE_EV_STARTED;
+    comm[3].wait_reason = 0u;
+
+    comm[4] = comm[3];
+    comm[4].event_seq = 14u;
+    comm[4].ts_ns = 2500u;
+    comm[4].kind = SLC_TRACE_EV_FINISHED;
+
+    // Business trace_id event (without ORD64 flag)
+    comm[5].event_seq = 15u;
+    comm[5].ts_ns = 3000u;
+    comm[5].primitive = SLC_TRACE_PRIM_GATE;
+    comm[5].obj_id = 2u;
+    comm[5].ticket_id = 60u;
+    comm[5].trace_id = 0xDEADBEEFCAFEBABEULL;
+    comm[5].cause_id = 99u;
+    comm[5].kind = SLC_TRACE_EV_CANCELLED;
+
+    const std::string tjson = sluice::telemetry::format_otlp_traces_json(comm, 6u);
+    SLC_TEL_CHECK(tjson.find("\"version\":\"0.12.0\"") != std::string::npos);
+    SLC_TEL_CHECK(tjson.find("\"name\":\"CommitWindow\"") != std::string::npos);
+    SLC_TEL_CHECK(tjson.find("\"name\":\"CommitReorder\"") != std::string::npos);
+    SLC_TEL_CHECK(tjson.find("\"name\":\"Exec\"") != std::string::npos);
+    // ORD64 ordinal 0x1234 MUST NOT appear as raw business traceId suffix 0000000000001234!
+    SLC_TEL_CHECK(tjson.find("0000000000001234\"") == std::string::npos);
+    // Real business trace_id MUST be preserved!
+    SLC_TEL_CHECK(tjson.find("deadbeefcafebabe\"") != std::string::npos);
+
+    // 3) Cross-batch span_id distinctness (different timestamps/seqs or different instance_salt).
+    const std::string pb1 = sluice::telemetry::encode_otlp_traces_protobuf(comm, 5u, "sluice", 1u);
+    const std::string pb2 = sluice::telemetry::encode_otlp_traces_protobuf(comm, 5u, "sluice", 2u);
+    SLC_TEL_CHECK(pb1 != pb2);
+
+    slc_trace_event_t comm_b2[2]{comm[0], comm[1]};
+    comm_b2[0].event_seq = 110u;
+    comm_b2[0].ts_ns = 11000u;
+    comm_b2[1].event_seq = 111u;
+    comm_b2[1].ts_ns = 11500u;
+    const auto spans_a = sluice::telemetry::otlp_detail::build_trace_spans(comm, 2u);
+    const auto spans_b = sluice::telemetry::otlp_detail::build_trace_spans(comm_b2, 2u);
+    SLC_TEL_CHECK(spans_a.size() == 1u && spans_b.size() == 1u);
+    SLC_TEL_CHECK(spans_a[0].span_id != spans_b[0].span_id);
+    SLC_TEL_CHECK(spans_a[0].trace_id != spans_b[0].trace_id);
+}
+
 } // namespace
 
 int main() {
     test_otlp_metrics_json_and_protobuf();
     test_otlp_traces_cause_links();
+    test_wire_writer_self_aliasing();
+    test_otlp_bounds_version_committer_and_ids();
     std::printf("test_telemetry_otlp: PASS\n");
     return 0;
 }

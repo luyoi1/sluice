@@ -4,6 +4,7 @@
 #include "core/cacheline.h"
 #include "core/fork_guard.h"
 #include "core/platform_thread.h"
+#include "core/usdt_probes.h"
 
 #include <sluice/sluice_c.h>
 
@@ -171,8 +172,8 @@ public:
         for (;;) {
             TraceSlot& slot = slots_[pos & mask_];
             const uint64_t seq = slot.seq.load(std::memory_order_acquire);
-            const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
-            if (diff == 0) {
+            const uint64_t diff = seq - pos;
+            if (diff == 0u) {
                 if (enqueue_pos_.compare_exchange_weak(
                         pos, pos + 1u,
                         std::memory_order_relaxed, std::memory_order_relaxed)) {
@@ -181,8 +182,11 @@ public:
                     slot.seq.store(pos + 1u, std::memory_order_release);
                     return;
                 }
-            } else if (diff < 0) {
-                dropped_events_.fetch_add(1u, std::memory_order_relaxed);
+            } else if ((diff >> 63) != 0u) {
+                const uint64_t total_dropped =
+                    dropped_events_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                SLUICE_USDT_PROBE2(trace_ring_drop, total_dropped, cap_);
+                (void)total_dropped;
                 return;
             } else {
                 pos = enqueue_pos_.load(std::memory_order_relaxed);
@@ -210,7 +214,9 @@ public:
         size_t count = 0u;
 
         if (max_events == 0u) {
-            if (enqueue_pos_.load(std::memory_order_acquire) > dequeue_pos_) {
+            const uint64_t enq = enqueue_pos_.load(std::memory_order_acquire);
+            const uint64_t pending = enq - dequeue_pos_;
+            if (pending != 0u && (pending >> 63) == 0u) {
                 flags |= SLC_TRACE_DRAIN_FLAG_MORE;
             }
             *out_count = 0u;
@@ -227,8 +233,9 @@ public:
         while (count < max_events) {
             TraceSlot& slot = slots_[pos & mask_];
             const uint64_t seq = slot.seq.load(std::memory_order_acquire);
-            const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos + 1u);
-            if (diff == 0) {
+            const uint64_t expected_seq = pos + 1u;
+            const uint64_t diff = seq - expected_seq;
+            if (diff == 0u) {
                 /* Align-safe copy into caller buffer (even if caller cast an unaligned buffer) */
                 std::memcpy(static_cast<void*>(out_events + count),
                             &slot.ev, sizeof(slc_trace_event_t));
@@ -237,15 +244,16 @@ public:
                 ++pos;
                 continue;
             }
-            if (diff < 0) {
-                if (enqueue_pos_.load(std::memory_order_acquire) <= pos) {
+            if ((diff >> 63) != 0u) {
+                const uint64_t enq = enqueue_pos_.load(std::memory_order_acquire);
+                const uint64_t ahead = enq - pos;
+                if (ahead == 0u || (ahead >> 63) != 0u) {
                     break;
                 }
                 bool ready = false;
                 for (int iter = 0; iter < 16; ++iter) {
                     trace_cpu_relax_or_yield(iter);
-                    const uint64_t retry_seq = slot.seq.load(std::memory_order_acquire);
-                    if (static_cast<int64_t>(retry_seq) - static_cast<int64_t>(pos + 1u) == 0) {
+                    if (slot.seq.load(std::memory_order_acquire) == expected_seq) {
                         ready = true;
                         break;
                     }
@@ -260,8 +268,12 @@ public:
         }
 
         dequeue_pos_ = pos;
-        if (count == max_events && enqueue_pos_.load(std::memory_order_acquire) > pos) {
-            flags |= SLC_TRACE_DRAIN_FLAG_MORE;
+        if (count == max_events) {
+            const uint64_t enq = enqueue_pos_.load(std::memory_order_acquire);
+            const uint64_t pending = enq - pos;
+            if (pending != 0u && (pending >> 63) == 0u) {
+                flags |= SLC_TRACE_DRAIN_FLAG_MORE;
+            }
         }
 
         *out_count = count;

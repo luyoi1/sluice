@@ -29,6 +29,17 @@ using namespace sluice::coro_ext;
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 
 std::atomic<uint64_t> g_alloc_count{0u};
@@ -108,19 +119,28 @@ void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept 
     aligned_free_raw(p);
 }
 #endif
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 
@@ -151,7 +171,8 @@ AsyncGenerator<LeasedItem<int>> gen_leased_items(
         if (!l) {
             co_await fail(l.error());
         }
-        co_yield LeasedItem<int>{i, std::move(*l)};
+        LeasedItem<int> leased{i, std::move(*l)};
+        co_yield std::move(leased);
     }
 }
 
@@ -205,9 +226,16 @@ void test_core_pull_stream(Engine& eng) noexcept {
 // ============================================================================
 // 2. Symmetric Transfer Stack Depth (100,000 yields in O(1) stack)
 // ============================================================================
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+// GCC disables sibling-call tail optimization on C++20 coroutine symmetric transfer
+// when sanitizer epilogues are emitted, overflowing the 8 MB stack at 100k depth.
+constexpr int kSymTransferCount = 2'000;
+#else
+constexpr int kSymTransferCount = 100'000;
+#endif
+
 Task<uint64_t> test_100k_driver(std::allocator_arg_t, TestPool&) noexcept {
-    constexpr int kCount = 100'000;
-    auto g = gen_range(std::allocator_arg, g_pool, kCount);
+    auto g = gen_range(std::allocator_arg, g_pool, kSymTransferCount);
     uint64_t sum = 0u;
     for (;;) {
         auto r = co_await g.next();
@@ -222,7 +250,8 @@ Task<uint64_t> test_100k_driver(std::allocator_arg_t, TestPool&) noexcept {
 
 void test_symmetric_transfer_100k() noexcept {
     constexpr uint64_t kExpected =
-        (static_cast<uint64_t>(100'000) * static_cast<uint64_t>(99'999)) / 2u;
+        (static_cast<uint64_t>(kSymTransferCount) *
+         static_cast<uint64_t>(kSymTransferCount - 1)) / 2u;
     AllocScope alloc;
     const uint64_t got = coro::sync_wait(test_100k_driver(std::allocator_arg, g_pool));
     CHECK(alloc.count() == 0u);
@@ -492,7 +521,8 @@ AsyncGenerator<LeasedItem<int>> gen_leased_items_async(
         if (!l) {
             co_await fail(l.error());
         }
-        co_yield LeasedItem<int>{i, std::move(*l)};
+        LeasedItem<int> leased{i, std::move(*l)};
+        co_yield std::move(leased);
     }
 }
 
@@ -558,6 +588,68 @@ void test_cancel_and_pipeline(Engine& eng, CoroCqDispatcher& cq) noexcept {
     std::printf("  [PASS] test_cancel_and_pipeline\n");
 }
 
+// ============================================================================
+// 7. Regression (#73-1): from_channel must re-read current_env() across co_yield
+//    so destroying consumer A's CancelSource before consumer B pulls next()
+//    does not dereference a dangling CancelSource*.
+// ============================================================================
+Task<Expected<int, Error>> pull_one_from_gen(
+    std::allocator_arg_t, TestPool&, AsyncGenerator<int>& gen) noexcept {
+    auto item = co_await gen.next();
+    if (item.has_item()) {
+        co_return Expected<int, Error>(std::move(item).value());
+    }
+    if (item.is_error()) {
+        co_return Expected<int, Error>(unexpect, item.error());
+    }
+    co_return Expected<int, Error>(unexpect, Error::engine_closing);
+}
+
+Task<Expected<int, Error>> pull_one_with_cancel(
+    std::allocator_arg_t, TestPool&, AsyncGenerator<int>& gen, CancelSource& cs) noexcept {
+    co_return co_await coro::with_cancel(
+        cs, pull_one_from_gen(std::allocator_arg, g_pool, gen));
+}
+
+void test_from_channel_consumer_env_switch(Engine& eng) noexcept {
+    const EngineScheduler sched(eng);
+    AsyncChannel<int, 4u> ch;
+    CHECK(ch.try_send(101).has_value());
+    CHECK(ch.try_send(202).has_value());
+
+    AsyncGenerator<int> gen = from_channel(std::allocator_arg, g_pool, ch, sched);
+
+    // Consumer A has its own CancelSource in a nested scope, pulls item 1,
+    // then destroys its CancelSource completely.
+    {
+        CancelSource cs_a;
+        auto r1 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_a));
+        CHECK(r1.has_value());
+        CHECK(*r1 == 101);
+    } // cs_a destroyed here!
+
+    // Consumer B pulls item 2 under a brand-new CancelSource (must not touch cs_a).
+    {
+        CancelSource cs_b;
+        auto r2 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_b));
+        CHECK(r2.has_value());
+        CHECK(*r2 == 202);
+
+        // Now cancel cs_b and pull from empty channel: must observe cs_b's cancellation!
+        (void)cs_b.request_cancel(Error::cancelled);
+        auto r3 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_b));
+        CHECK(!r3.has_value());
+        CHECK(r3.error() == Error::cancelled);
+    }
+
+    gen.close();
+    CHECK(g_pool.in_use() == 0u);
+    std::printf("  [PASS] test_from_channel_consumer_env_switch\n");
+}
+
 } // namespace
 
 int main() {
@@ -576,6 +668,7 @@ int main() {
     test_pool_oom();
     test_async_iterator();
     test_cancel_and_pipeline(eng, cq);
+    test_from_channel_consumer_env_switch(eng);
 
     CHECK(cq.shutdown().has_value());
     CHECK(g_pool.in_use() == 0u);

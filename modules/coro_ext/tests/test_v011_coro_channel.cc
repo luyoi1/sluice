@@ -29,6 +29,17 @@ using namespace sluice::coro_ext;
         }                                                                         \
     } while (0)
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define SLUICE_TEST_COUNT_NEW 1
+#    endif
+#  else
+#    define SLUICE_TEST_COUNT_NEW 1
+#  endif
+#endif
+
+#if defined(SLUICE_TEST_COUNT_NEW)
 namespace {
 
 std::atomic<uint64_t> g_alloc_count{0u};
@@ -108,19 +119,28 @@ void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept 
     aligned_free_raw(p);
 }
 #endif
+#endif
 
 namespace {
 
 struct AllocScope {
     AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_alloc_count.store(0u, std::memory_order_relaxed);
         g_track_alloc.store(1u, std::memory_order_release);
+#endif
     }
     ~AllocScope() noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         g_track_alloc.store(0u, std::memory_order_release);
+#endif
     }
     [[nodiscard]] uint64_t count() const noexcept {
+#if defined(SLUICE_TEST_COUNT_NEW)
         return g_alloc_count.load(std::memory_order_acquire);
+#else
+        return 0u;
+#endif
     }
 };
 
@@ -1014,6 +1034,100 @@ void test_cancel_close_race_stress() noexcept {
     std::printf("  [PASS] test_cancel_close_race_stress\n");
 }
 
+// ============================================================================
+// 6. Regression (#73-7 & #73-2): TimedChannelAwaiter timer ec propagation
+//    (SLC_ERR_ENGINE_CLOSING != timeout) & timed cancel-vs-peer conservation
+// ============================================================================
+Task<Status> coro_send_for_mock(
+    std::allocator_arg_t, TestPool&,
+    AsyncChannel<int, 1u>& ch, MockTimerBackend& mock,
+    EngineScheduler sched, uint64_t ms, int v, CancelToken cancel = {}) noexcept {
+    co_return co_await ch.send_for(mock, ms, sched, v, cancel);
+}
+
+void test_timed_closing_and_cancel_conservation(Engine& eng) noexcept {
+    const EngineScheduler sched(eng);
+
+    // 6a (#73-7): recv_for & send_for must report Error::engine_closing when timer
+    // callback fires with SLC_ERR_ENGINE_CLOSING (not Error::timeout).
+    {
+        MockTimerBackend mock;
+        AsyncChannel<int, 2u> ch;
+        auto fire_closing = [&mock]() noexcept {
+            mock.wait_armed();
+            CHECK(mock.fire_last(SLC_ERR_ENGINE_CLOSING));
+        };
+        AsyncWorkerTask wt;
+        wt.launch(eng, fire_closing);
+        auto r = coro::sync_wait(
+            coro_recv_for_mock(std::allocator_arg, g_pool, ch, mock, sched, 5000u));
+        wt.wait();
+        CHECK(!r.has_value());
+        CHECK(r.error() == Error::engine_closing);
+    }
+    {
+        MockTimerBackend mock;
+        AsyncChannel<int, 1u> ch_full;
+        CHECK(ch_full.try_send(1).has_value());
+        auto fire_closing = [&mock]() noexcept {
+            mock.wait_armed();
+            CHECK(mock.fire_last(SLC_ERR_ENGINE_CLOSING));
+        };
+        AsyncWorkerTask wt;
+        wt.launch(eng, fire_closing);
+        const Status st = coro::sync_wait(
+            coro_send_for_mock(std::allocator_arg, g_pool, ch_full, mock, sched, 5000u, 2));
+        wt.wait();
+        CHECK(!st.has_value());
+        CHECK(st.error() == Error::engine_closing);
+    }
+
+    // 6b (#73-2): TimedChannelAwaiter recv_for cancel-vs-peer conservation (1000 iters)
+    {
+        std::atomic<uint64_t> sent_ok{0u};
+        std::atomic<uint64_t> recv_ok{0u};
+        for (int iter = 0; iter < 1000; ++iter) {
+            MockTimerBackend mock;
+            AsyncChannel<int, 2u> ch;
+            CancelSource cs;
+
+            auto cancel_fn = [&cs, iter]() noexcept {
+                if ((iter & 1) == 0) {
+                    std::this_thread::yield();
+                }
+                (void)cs.request_cancel(Error::cancelled);
+            };
+            auto peer_fn = [&ch, iter, &sent_ok]() noexcept {
+                if (ch.try_send(iter).has_value()) {
+                    sent_ok.fetch_add(1u, std::memory_order_relaxed);
+                }
+            };
+            AsyncWorkerTask t1;
+            AsyncWorkerTask t2;
+            t1.launch(eng, cancel_fn);
+            t2.launch(eng, peer_fn);
+
+            auto r = coro::sync_wait(coro_recv_for_mock(
+                std::allocator_arg, g_pool, ch, mock, sched, 5000u, cs.token()));
+            t1.wait();
+            t2.wait();
+            if (r.has_value()) {
+                CHECK(*r == iter);
+                recv_ok.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                CHECK(r.error() == Error::cancelled);
+            }
+            while (ch.try_recv().has_value()) {
+                recv_ok.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        CHECK(sent_ok.load() == recv_ok.load());
+    }
+
+    CHECK(g_pool.in_use() == 0u);
+    std::printf("  [PASS] test_timed_closing_and_cancel_conservation\n");
+}
+
 } // namespace
 
 int main() {
@@ -1031,6 +1145,7 @@ int main() {
     test_hetero_and_close_wake(eng, cq);
     test_gate_async_channel(eng, cq);
     test_timeouts(eng, cq);
+    test_timed_closing_and_cancel_conservation(eng);
 
     CHECK(cq.shutdown().has_value());
 

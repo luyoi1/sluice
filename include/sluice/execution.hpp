@@ -787,12 +787,16 @@ struct schedule_t {
 
 struct get_env_t {
     template <typename Obj>
-    constexpr auto operator()(const Obj& obj) const noexcept {
-        if constexpr (requires { obj.get_env(); }) {
-            return obj.get_env();
-        } else {
-            return empty_env{};
-        }
+        requires requires(const Obj& obj) { obj.get_env(); }
+    constexpr auto operator()(const Obj& obj) const noexcept
+        -> decltype(obj.get_env()) {
+        return obj.get_env();
+    }
+
+    template <typename Obj>
+        requires (!requires(const Obj& obj) { obj.get_env(); })
+    constexpr empty_env operator()(const Obj&) const noexcept {
+        return empty_env{};
     }
 };
 
@@ -2634,6 +2638,103 @@ struct ThenSig<Fn, Tuple, false> {
         set_stopped_t()>;
 };
 
+template <typename Sig, typename List>
+struct SigListContains : std::false_type {};
+
+template <typename Sig, typename... Sigs>
+struct SigListContains<Sig, completion_signatures<Sigs...>>
+    : std::bool_constant<(std::is_same_v<Sig, Sigs> || ...)> {};
+
+template <typename List, typename Sig, bool Present = SigListContains<Sig, List>::value>
+struct SigListAppendUnique;
+
+template <typename... Sigs, typename Sig>
+struct SigListAppendUnique<completion_signatures<Sigs...>, Sig, true> {
+    using type = completion_signatures<Sigs...>;
+};
+
+template <typename... Sigs, typename Sig>
+struct SigListAppendUnique<completion_signatures<Sigs...>, Sig, false> {
+    using type = completion_signatures<Sigs..., Sig>;
+};
+
+template <typename Sig>
+struct IsErrorSig : std::false_type {};
+
+template <typename... Args>
+struct IsErrorSig<set_error_t(Args...)> : std::true_type {};
+
+template <typename Sig>
+struct IsStoppedSig : std::false_type {};
+
+template <>
+struct IsStoppedSig<set_stopped_t()> : std::true_type {};
+
+template <template <typename> class Pred, typename List>
+struct SigListHasMatch : std::false_type {};
+
+template <template <typename> class Pred, typename... Sigs>
+struct SigListHasMatch<Pred, completion_signatures<Sigs...>>
+    : std::bool_constant<(Pred<Sigs>::value || ...)> {};
+
+template <template <typename> class Pred, typename Acc, typename... Sigs>
+struct SigListFilterOutImpl {
+    using type = Acc;
+};
+
+template <template <typename> class Pred, typename... Kept, typename Head, typename... Tail>
+struct SigListFilterOutImpl<Pred, completion_signatures<Kept...>, Head, Tail...>
+    : SigListFilterOutImpl<
+          Pred,
+          std::conditional_t<
+              Pred<Head>::value,
+              completion_signatures<Kept...>,
+              completion_signatures<Kept..., Head>>,
+          Tail...> {};
+
+template <template <typename> class Pred, typename List>
+struct SigListFilterOut;
+
+template <template <typename> class Pred, typename... Sigs>
+struct SigListFilterOut<Pred, completion_signatures<Sigs...>>
+    : SigListFilterOutImpl<Pred, completion_signatures<>, Sigs...> {};
+
+template <typename Ret>
+struct ValueSigFor {
+    using type = set_value_t(Ret);
+};
+
+template <>
+struct ValueSigFor<void> {
+    using type = set_value_t();
+};
+
+template <typename PrevSigs, typename Fn, bool HasError = SigListHasMatch<IsErrorSig, PrevSigs>::value>
+struct UponErrorSigs {
+    using type = PrevSigs;
+};
+
+template <typename PrevSigs, typename Fn>
+struct UponErrorSigs<PrevSigs, Fn, true> {
+    using Ret = std::invoke_result_t<Fn, Error>;
+    using AddedSig = typename ValueSigFor<Ret>::type;
+    using WithoutError = typename SigListFilterOut<IsErrorSig, PrevSigs>::type;
+    using type = typename SigListAppendUnique<WithoutError, AddedSig>::type;
+};
+
+template <typename PrevSigs, typename Fn, bool HasStopped = SigListHasMatch<IsStoppedSig, PrevSigs>::value>
+struct UponStoppedSigs {
+    using type = PrevSigs;
+};
+
+template <typename PrevSigs, typename Fn>
+struct UponStoppedSigs<PrevSigs, Fn, true> {
+    using Ret = std::invoke_result_t<Fn>;
+    using AddedSig = typename ValueSigFor<Ret>::type;
+    using WithoutStopped = typename SigListFilterOut<IsStoppedSig, PrevSigs>::type;
+    using type = typename SigListAppendUnique<WithoutStopped, AddedSig>::type;
+};
+
 // --- then ---
 
 template <typename Rcvr, typename Fn>
@@ -2698,7 +2799,9 @@ class ThenSender {
 public:
     using sender_concept = sender_t;
 
-    ThenSender(PrevSndr&& prev, Fn&& fn) noexcept
+    ThenSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
     template <typename Env>
@@ -2724,7 +2827,9 @@ struct ThenAdaptor {
     Fn fn;
 
     template <sender S>
-    [[nodiscard]] friend auto operator|(S&& sndr, ThenAdaptor&& ad) noexcept {
+    [[nodiscard]] friend auto operator|(S&& sndr, ThenAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
         static_assert(
             InvokeResultFromTuple<Fn, ValueTupleOf<std::remove_cvref_t<S>>>::is_nothrow,
             "sluice::execution::then callable must be noexcept for sender's value types");
@@ -2756,10 +2861,10 @@ struct UponErrorReceiver {
                       "sluice::execution::upon_error callable must be noexcept");
         using Ret = std::invoke_result_t<Fn, Error>;
         if constexpr (std::is_void_v<Ret>) {
-            std::move(fn)(e);
+            std::move(fn)(std::move(e));
             ::sluice::execution::set_value(std::move(rcvr));
         } else {
-            ::sluice::execution::set_value(std::move(rcvr), std::move(fn)(e));
+            ::sluice::execution::set_value(std::move(rcvr), std::move(fn)(std::move(e)));
         }
     }
 
@@ -2796,12 +2901,15 @@ class UponErrorSender {
 public:
     using sender_concept = sender_t;
 
-    UponErrorSender(PrevSndr&& prev, Fn&& fn) noexcept
+    UponErrorSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        return CompletionSigsOf<PrevSndr, Env>{};
+        using PrevSigs = CompletionSigsOf<PrevSndr, Env>;
+        return typename UponErrorSigs<PrevSigs, Fn>::type{};
     }
 
     template <receiver R>
@@ -2820,7 +2928,9 @@ struct UponErrorAdaptor {
     Fn fn;
 
     template <sender S>
-    [[nodiscard]] friend auto operator|(S&& sndr, UponErrorAdaptor&& ad) noexcept {
+    [[nodiscard]] friend auto operator|(S&& sndr, UponErrorAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
         static_assert(std::is_nothrow_invocable_v<Fn, Error>,
                       "sluice::execution::upon_error callable must be noexcept(Error)");
         return UponErrorSender<std::remove_cvref_t<S>, Fn>(
@@ -2891,18 +3001,15 @@ class UponStoppedSender {
 public:
     using sender_concept = sender_t;
 
-    UponStoppedSender(PrevSndr&& prev, Fn&& fn) noexcept
+    UponStoppedSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
         using PrevSigs = CompletionSigsOf<PrevSndr, Env>;
-        using Ret = std::invoke_result_t<Fn>;
-        if constexpr (SenderSigTraits<PrevSigs>::is_void && !std::is_void_v<Ret>) {
-            return completion_signatures<set_value_t(Ret), set_error_t(Error)>{};
-        } else {
-            return PrevSigs{};
-        }
+        return typename UponStoppedSigs<PrevSigs, Fn>::type{};
     }
 
     template <receiver R>
@@ -2921,7 +3028,9 @@ struct UponStoppedAdaptor {
     Fn fn;
 
     template <sender S>
-    [[nodiscard]] friend auto operator|(S&& sndr, UponStoppedAdaptor&& ad) noexcept {
+    [[nodiscard]] friend auto operator|(S&& sndr, UponStoppedAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
         static_assert(std::is_nothrow_invocable_v<Fn>,
                       "sluice::execution::upon_stopped callable must be noexcept()");
         return UponStoppedSender<std::remove_cvref_t<S>, Fn>(
@@ -2964,7 +3073,7 @@ class LetValueOp {
         using receiver_concept = receiver_t;
         LetValueOp* op;
 
-        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
             return ::sluice::execution::get_env(op->rcvr_);
         }
 
@@ -3038,7 +3147,9 @@ class LetValueSender {
 public:
     using sender_concept = sender_t;
 
-    LetValueSender(PrevSndr&& prev, Fn&& fn) noexcept
+    LetValueSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
     template <typename Env>
@@ -3064,7 +3175,9 @@ struct LetValueAdaptor {
     Fn fn;
 
     template <sender S>
-    [[nodiscard]] friend auto operator|(S&& sndr, LetValueAdaptor&& ad) noexcept {
+    [[nodiscard]] friend auto operator|(S&& sndr, LetValueAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
         using ValTuple = ValueTupleOf<std::remove_cvref_t<S>>;
         static_assert(LetValueInvokeTraits<Fn, ValTuple>::is_valid,
                       "sluice::execution::let_value callable must be noexcept and return a sender");
@@ -3198,7 +3311,8 @@ class WhenAllSender {
 public:
     using sender_concept = sender_t;
 
-    explicit WhenAllSender(Sndrs&&... sndrs) noexcept
+    explicit WhenAllSender(Sndrs... sndrs) noexcept(
+        (std::is_nothrow_move_constructible_v<Sndrs> && ...))
         : sndrs_(std::move(sndrs)...) {}
 
     template <typename Env>
@@ -3232,7 +3346,7 @@ class ContinuesOnOp {
         using receiver_concept = receiver_t;
         ContinuesOnOp* op;
 
-        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
             return ::sluice::execution::get_env(op->rcvr_);
         }
 
@@ -3273,7 +3387,7 @@ class ContinuesOnOp {
         using receiver_concept = receiver_t;
         ContinuesOnOp* op;
 
-        [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
             return ::sluice::execution::get_env(op->rcvr_);
         }
 
@@ -3339,7 +3453,9 @@ class ContinuesOnSender {
 public:
     using sender_concept = sender_t;
 
-    ContinuesOnSender(PrevSndr&& prev, Sch sch) noexcept
+    ContinuesOnSender(PrevSndr prev, Sch sch) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Sch>)
         : prev_(std::move(prev)), sch_(std::move(sch)) {}
 
     [[nodiscard]] constexpr auto get_env() const noexcept {
@@ -3367,7 +3483,9 @@ struct ContinuesOnAdaptor {
     Sch sch;
 
     template <sender S>
-    [[nodiscard]] friend auto operator|(S&& sndr, ContinuesOnAdaptor&& ad) noexcept {
+    [[nodiscard]] friend auto operator|(S&& sndr, ContinuesOnAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Sch>) {
         return ContinuesOnSender<std::remove_cvref_t<S>, Sch>(
             std::forward<S>(sndr), std::move(ad.sch));
     }
@@ -3377,7 +3495,9 @@ struct ContinuesOnAdaptor {
 
 template <sender S, typename Fn>
 [[nodiscard]] inline detail::ThenSender<std::remove_cvref_t<S>, std::decay_t<Fn>> then(
-    S&& sndr, Fn&& fn) noexcept {
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     static_assert(
         detail::InvokeResultFromTuple<std::decay_t<Fn>, detail::ValueTupleOf<std::remove_cvref_t<S>>>::is_nothrow,
         "sluice::execution::then callable must be noexcept for sender's value types");
@@ -3386,13 +3506,16 @@ template <sender S, typename Fn>
 }
 
 template <typename Fn>
-[[nodiscard]] inline detail::ThenAdaptor<std::decay_t<Fn>> then(Fn&& fn) noexcept {
+[[nodiscard]] inline detail::ThenAdaptor<std::decay_t<Fn>> then(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     return detail::ThenAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
 template <sender S, typename Fn>
 [[nodiscard]] inline detail::UponErrorSender<std::remove_cvref_t<S>, std::decay_t<Fn>> upon_error(
-    S&& sndr, Fn&& fn) noexcept {
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     static_assert(std::is_nothrow_invocable_v<std::decay_t<Fn>, Error>,
                   "sluice::execution::upon_error callable must be noexcept(Error)");
     return detail::UponErrorSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
@@ -3400,13 +3523,16 @@ template <sender S, typename Fn>
 }
 
 template <typename Fn>
-[[nodiscard]] inline detail::UponErrorAdaptor<std::decay_t<Fn>> upon_error(Fn&& fn) noexcept {
+[[nodiscard]] inline detail::UponErrorAdaptor<std::decay_t<Fn>> upon_error(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     return detail::UponErrorAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
 template <sender S, typename Fn>
 [[nodiscard]] inline detail::UponStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>> upon_stopped(
-    S&& sndr, Fn&& fn) noexcept {
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     static_assert(std::is_nothrow_invocable_v<std::decay_t<Fn>>,
                   "sluice::execution::upon_stopped callable must be noexcept()");
     return detail::UponStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
@@ -3414,13 +3540,16 @@ template <sender S, typename Fn>
 }
 
 template <typename Fn>
-[[nodiscard]] inline detail::UponStoppedAdaptor<std::decay_t<Fn>> upon_stopped(Fn&& fn) noexcept {
+[[nodiscard]] inline detail::UponStoppedAdaptor<std::decay_t<Fn>> upon_stopped(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     return detail::UponStoppedAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
 template <sender S, typename Fn>
 [[nodiscard]] inline detail::LetValueSender<std::remove_cvref_t<S>, std::decay_t<Fn>> let_value(
-    S&& sndr, Fn&& fn) noexcept {
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     using ValTuple = detail::ValueTupleOf<std::remove_cvref_t<S>>;
     static_assert(detail::LetValueInvokeTraits<std::decay_t<Fn>, ValTuple>::is_valid,
                   "sluice::execution::let_value callable must be noexcept and return a sender");
@@ -3429,19 +3558,22 @@ template <sender S, typename Fn>
 }
 
 template <typename Fn>
-[[nodiscard]] inline detail::LetValueAdaptor<std::decay_t<Fn>> let_value(Fn&& fn) noexcept {
+[[nodiscard]] inline detail::LetValueAdaptor<std::decay_t<Fn>> let_value(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
     return detail::LetValueAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
 template <sender... Sndrs>
     requires (sizeof...(Sndrs) >= 1u)
 [[nodiscard]] inline detail::WhenAllSender<std::remove_cvref_t<Sndrs>...> when_all(
-    Sndrs&&... sndrs) noexcept {
+    Sndrs&&... sndrs) noexcept(
+    (std::is_nothrow_constructible_v<std::remove_cvref_t<Sndrs>, Sndrs&&> && ...)) {
     return detail::WhenAllSender<std::remove_cvref_t<Sndrs>...>(std::forward<Sndrs>(sndrs)...);
 }
 
 template <scheduler Sch, sender S>
-[[nodiscard]] inline auto starts_on(Sch&& sch, S&& sndr) noexcept {
+[[nodiscard]] inline auto starts_on(Sch&& sch, S&& sndr) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
     return let_value(
         schedule_cpo(std::forward<Sch>(sch)),
         [s = std::forward<S>(sndr)]() mutable noexcept {
@@ -3451,13 +3583,16 @@ template <scheduler Sch, sender S>
 
 template <sender S, scheduler Sch>
 [[nodiscard]] inline detail::ContinuesOnSender<std::remove_cvref_t<S>, std::decay_t<Sch>>
-continues_on(S&& sndr, Sch&& sch) noexcept {
+continues_on(S&& sndr, Sch&& sch) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch&&>) {
     return detail::ContinuesOnSender<std::remove_cvref_t<S>, std::decay_t<Sch>>(
         std::forward<S>(sndr), std::forward<Sch>(sch));
 }
 
 template <scheduler Sch>
-[[nodiscard]] inline detail::ContinuesOnAdaptor<std::decay_t<Sch>> continues_on(Sch&& sch) noexcept {
+[[nodiscard]] inline detail::ContinuesOnAdaptor<std::decay_t<Sch>> continues_on(Sch&& sch) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch&&>) {
     return detail::ContinuesOnAdaptor<std::decay_t<Sch>>{std::forward<Sch>(sch)};
 }
 
@@ -3823,7 +3958,8 @@ class NestSender {
 public:
     using sender_concept = sender_t;
 
-    NestSender(Sndr&& sndr, counting_scope* scope) noexcept
+    NestSender(Sndr sndr, counting_scope* scope) noexcept(
+        std::is_nothrow_move_constructible_v<Sndr>)
         : sndr_(std::move(sndr)), scope_(scope) {}
 
     template <typename Env>
@@ -3857,8 +3993,8 @@ class SlabSpawnOp {
         using receiver_concept = receiver_t;
         SlabSpawnOp* op;
 
-        [[nodiscard]] auto get_env() const noexcept {
-            return prop{get_stop_token, op->scope_->stop_token()};
+        [[nodiscard]] prop<get_stop_token_t, inplace_stop_token> get_env() const noexcept {
+            return prop<get_stop_token_t, inplace_stop_token>{get_stop_token, op->scope_->stop_token()};
         }
 
         template <typename... Args>
@@ -3915,8 +4051,8 @@ class HeapSpawnOp {
         using receiver_concept = receiver_t;
         HeapSpawnOp* op;
 
-        [[nodiscard]] auto get_env() const noexcept {
-            return prop{get_stop_token, op->scope_->stop_token()};
+        [[nodiscard]] prop<get_stop_token_t, inplace_stop_token> get_env() const noexcept {
+            return prop<get_stop_token_t, inplace_stop_token>{get_stop_token, op->scope_->stop_token()};
         }
 
         template <typename... Args>
@@ -3972,7 +4108,8 @@ private:
 
 template <sender S>
 [[nodiscard]] inline detail::NestSender<std::remove_cvref_t<S>> nest(
-    S&& sndr, counting_scope::token tok) noexcept {
+    S&& sndr, counting_scope::token tok) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
     return detail::NestSender<std::remove_cvref_t<S>>(std::forward<S>(sndr), tok.scope());
 }
 
@@ -3982,8 +4119,8 @@ class SpawnSlot {
         using receiver_concept = receiver_t;
         SpawnSlot* slot;
 
-        [[nodiscard]] auto get_env() const noexcept {
-            return prop{get_stop_token, slot->scope_->stop_token()};
+        [[nodiscard]] prop<get_stop_token_t, inplace_stop_token> get_env() const noexcept {
+            return prop<get_stop_token_t, inplace_stop_token>{get_stop_token, slot->scope_->stop_token()};
         }
 
         template <typename... Args>

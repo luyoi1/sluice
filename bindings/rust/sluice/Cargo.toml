@@ -1,0 +1,15 @@
+[package]
+name = "sluice"
+description = "Safe RAII, Pin<OpFuture>, and Tokio AsyncFd bindings for the Sluice concurrency runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+sluice-sys = { path = "../sluice-sys" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

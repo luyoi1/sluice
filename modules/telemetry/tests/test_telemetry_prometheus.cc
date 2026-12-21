@@ -62,8 +62,10 @@ void test_relaxed_snapshot_consistency_fix() {
     SLC_TEL_CHECK(text.find("# TYPE sluice_gate_wait_duration_seconds histogram\n") != std::string::npos);
     SLC_TEL_CHECK(count_occurrences(text, "sluice_gate_wait_duration_seconds_bucket{") == 24u);
     SLC_TEL_CHECK(text.find("gate=\"in\\\"bound\\\\line\\n1\"") != std::string::npos);
+    SLC_TEL_CHECK(text.find(",le=\"0\"} 2\n") != std::string::npos);
     SLC_TEL_CHECK(text.find(",le=\"0.000001\"} 2\n") != std::string::npos);
-    SLC_TEL_CHECK(text.find(",le=\"4.194304\"} 10\n") != std::string::npos);
+    SLC_TEL_CHECK(text.find(",le=\"0.000003\"} 2\n") != std::string::npos);
+    SLC_TEL_CHECK(text.find(",le=\"4.194303\"} 10\n") != std::string::npos);
     SLC_TEL_CHECK(text.find(",le=\"+Inf\"} 11\n") != std::string::npos);
     SLC_TEL_CHECK(text.find("_count{gate=\"in\\\"bound\\\\line\\n1\"} 11\n") != std::string::npos);
     SLC_TEL_CHECK(text.find("sluice_gate_wait_duration_seconds_max_seconds{") != std::string::npos);

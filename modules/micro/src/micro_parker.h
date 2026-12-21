@@ -9,6 +9,7 @@
 #if defined(__APPLE__)
 #  include <AvailabilityMacros.h>
 #  include <cerrno>
+#  include <ctime>
 #  include <pthread.h>
 #  include <pthread/qos.h>
 #  include <sched.h>
@@ -21,6 +22,7 @@
 #elif defined(__linux__)
 #  include <cerrno>
 #  include <climits>
+#  include <ctime>
 #  include <linux/futex.h>
 #  include <pthread.h>
 #  include <sched.h>
@@ -93,6 +95,20 @@ inline void micro_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noe
     }
 }
 
+inline void micro_futex_wait_timeout(
+    std::atomic<uint32_t>* addr, uint32_t expected, uint64_t timeout_ns) noexcept {
+    if (addr->load(std::memory_order_acquire) != expected) {
+        return;
+    }
+    (void)::os_sync_wait_on_address_with_timeout(
+        static_cast<void*>(addr),
+        static_cast<uint64_t>(expected),
+        sizeof(uint32_t),
+        OS_SYNC_WAIT_ON_ADDRESS_NONE,
+        OS_CLOCK_MACH_ABSOLUTE_TIME,
+        timeout_ns);
+}
+
 inline void micro_futex_wake_one(std::atomic<uint32_t>* addr) noexcept {
     // ENOENT means no waiter blocked; benign/expected.
     (void)::os_sync_wake_by_address_any(
@@ -127,6 +143,22 @@ inline void micro_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noe
     ::pthread_mutex_lock(&b.mu);
     if (addr->load(std::memory_order_acquire) == expected) {
         (void)::pthread_cond_wait(&b.cv, &b.mu);
+    }
+    ::pthread_mutex_unlock(&b.mu);
+}
+
+inline void micro_futex_wait_timeout(
+    std::atomic<uint32_t>* addr, uint32_t expected, uint64_t timeout_ns) noexcept {
+    FallbackWaitBucket& b = micro_wait_bucket(addr);
+    ::pthread_mutex_lock(&b.mu);
+    if (addr->load(std::memory_order_acquire) == expected) {
+        struct timespec ts{};
+        if (::clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            const uint64_t total_ns = static_cast<uint64_t>(ts.tv_nsec) + timeout_ns;
+            ts.tv_sec += static_cast<time_t>(total_ns / 1000000000ULL);
+            ts.tv_nsec = static_cast<long>(total_ns % 1000000000ULL);
+            (void)::pthread_cond_timedwait(&b.cv, &b.mu, &ts);
+        }
     }
     ::pthread_mutex_unlock(&b.mu);
 }
@@ -167,6 +199,24 @@ inline void micro_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noe
     }
 }
 
+inline void micro_futex_wait_timeout(
+    std::atomic<uint32_t>* addr, uint32_t expected, uint64_t timeout_ns) noexcept {
+    if (addr->load(std::memory_order_acquire) != expected) {
+        return;
+    }
+    struct timespec ts{};
+    ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000ULL);
+    ts.tv_nsec = static_cast<long>(timeout_ns % 1000000000ULL);
+    (void)::syscall(
+        SYS_futex,
+        static_cast<void*>(addr),
+        FUTEX_WAIT_PRIVATE,
+        expected,
+        &ts,
+        nullptr,
+        0);
+}
+
 inline void micro_futex_wake_one(std::atomic<uint32_t>* addr) noexcept {
     (void)::syscall(SYS_futex, static_cast<void*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
@@ -183,6 +233,19 @@ inline void micro_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noe
     (void)::WaitOnAddress(static_cast<void*>(addr), &cmp, sizeof(uint32_t), INFINITE);
 }
 
+inline void micro_futex_wait_timeout(
+    std::atomic<uint32_t>* addr, uint32_t expected, uint64_t timeout_ns) noexcept {
+    if (addr->load(std::memory_order_acquire) != expected) {
+        return;
+    }
+    uint32_t cmp = expected;
+    DWORD ms = static_cast<DWORD>((timeout_ns + 999999ULL) / 1000000ULL);
+    if (ms == 0u) {
+        ms = 1u;
+    }
+    (void)::WaitOnAddress(static_cast<void*>(addr), &cmp, sizeof(uint32_t), ms);
+}
+
 inline void micro_futex_wake_one(std::atomic<uint32_t>* addr) noexcept {
     ::WakeByAddressSingle(static_cast<void*>(addr));
 }
@@ -197,6 +260,14 @@ inline void micro_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) noe
     while (addr->load(std::memory_order_acquire) == expected) {
         micro_thread_yield();
     }
+}
+
+inline void micro_futex_wait_timeout(
+    std::atomic<uint32_t>* addr, uint32_t expected, uint64_t timeout_ns) noexcept {
+    (void)addr;
+    (void)expected;
+    (void)timeout_ns;
+    micro_thread_yield();
 }
 
 inline void micro_futex_wake_one(std::atomic<uint32_t>*) noexcept {}

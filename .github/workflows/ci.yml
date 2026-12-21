@@ -814,7 +814,7 @@ jobs:
           target_link_libraries(consumer_c PRIVATE Sluice::c)
           add_executable(consumer_cxx main_cxx.cc)
           target_link_libraries(consumer_cxx PRIVATE Sluice::cxx)
-          target_compile_options(consumer_cxx PRIVATE /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+          target_compile_options(consumer_cxx PRIVATE /utf-8 /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
           target_compile_definitions(consumer_cxx PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
           if(EXPECT_STATIC)
               target_compile_definitions(consumer PRIVATE EXPECT_STATIC=1)

@@ -1,0 +1,178 @@
+name: Windows Binding - Rust
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/rust/**'
+      - 'include/sluice/sluice_c.h'
+      - 'cmake/exports_whitelist.txt'
+      - 'cmake/sluice.def'
+      - 'src/**'
+      - '.github/workflows/win-binding-rust.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/rust/**'
+      - 'include/sluice/sluice_c.h'
+      - 'cmake/exports_whitelist.txt'
+      - 'cmake/sluice.def'
+      - 'src/**'
+      - '.github/workflows/win-binding-rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-msvc:
+    name: Windows Rust x86_64-pc-windows-msvc (Shared + Static)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC Toolchain & Clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "rustup install failed (exit $LASTEXITCODE)" }
+          rustup run stable-x86_64-pc-windows-msvc rustc --version
+          rustup run stable-x86_64-pc-windows-msvc cargo --version
+
+      - name: Build & Install Core Sluice (MSVC Shared & Static Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cmake -S . -B build-msvc-shared -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=ON `
+            -DSLUICE_BUILD_TESTS=OFF `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared configure failed (exit $LASTEXITCODE)" }
+          & cmake --build build-msvc-shared --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared build failed (exit $LASTEXITCODE)" }
+          & cmake --install build-msvc-shared --config Release --prefix install-msvc-shared
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared install failed (exit $LASTEXITCODE)" }
+
+          & cmake -S . -B build-msvc-static -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=OFF `
+            -DSLUICE_BUILD_TESTS=OFF `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Static configure failed (exit $LASTEXITCODE)" }
+          & cmake --build build-msvc-static --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Static build failed (exit $LASTEXITCODE)" }
+          & cmake --install build-msvc-static --config Release --prefix install-msvc-static
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Static install failed (exit $LASTEXITCODE)" }
+
+      - name: Test & Clippy (MSVC Shared)
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: 'C:\t\ms'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SLUICE_LIB_DIR = (Resolve-Path "install-msvc-shared/lib").Path
+          $coreBin = (Resolve-Path "install-msvc-shared/bin").Path
+          $env:PATH = "$coreBin;$env:PATH"
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test failed (exit $LASTEXITCODE)" }
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy failed (exit $LASTEXITCODE)" }
+
+      - name: Test & Clippy (MSVC Static, SLUICE_STATIC=1)
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: 'C:\t\mt'
+          SLUICE_STATIC: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SLUICE_LIB_DIR = (Resolve-Path "install-msvc-static/lib").Path
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Static cargo test failed (exit $LASTEXITCODE)" }
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Static cargo clippy failed (exit $LASTEXITCODE)" }
+
+  rust-mingw:
+    name: Windows Rust x86_64-pc-windows-gnu (Shared + Static)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      - name: Install Rust GNU Toolchain & Clippy
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          rustup run stable-x86_64-pc-windows-gnu rustc --version
+          rustup run stable-x86_64-pc-windows-gnu cargo --version
+
+      - name: Build & Install Core Sluice (MinGW Shared & Static Release)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-mingw-shared -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-mingw-shared -j 4
+          cmake --install build-mingw-shared --prefix install-mingw-shared
+
+          cmake -S . -B build-mingw-static -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=OFF \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-mingw-static -j 4
+          cmake --install build-mingw-static --prefix install-mingw-static
+
+      # Use a short CARGO_TARGET_DIR (e.g. C:\t\...) to avoid MinGW dlltool.exe MAX_PATH failures.
+      - name: Test & Clippy (MinGW Shared)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: 'C:\t\gs'
+        run: |
+          set -euo pipefail
+          export PATH="$(pwd)/install-mingw-shared/bin:$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+          export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-shared/lib")"
+          mkdir -p /c/t/gs
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Test & Clippy (MinGW Static, SLUICE_STATIC=1)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: 'C:\t\gt'
+          SLUICE_STATIC: '1'
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+          export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-static/lib")"
+          mkdir -p /c/t/gt
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings

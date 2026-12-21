@@ -79,8 +79,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Python binding configure failed (exit $LASTEXITCODE)" }
           & cmake --build build-py --config Release --parallel
           if ($LASTEXITCODE -ne 0) { throw "Python binding build failed (exit $LASTEXITCODE)" }
-          & ctest --test-dir build-py -C Release -L binding_python --no-tests=error --timeout 120 --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw "Python binding CTest failed (exit $LASTEXITCODE)" }
+          $coreBin = (Resolve-Path "install-core/bin").Path
+          $origPath = $env:PATH
+          try {
+            $env:PATH = "$coreBin;$origPath"
+            & ctest --test-dir build-py -C Release -L binding_python --no-tests=error --timeout 120 --output-on-failure
+            if ($LASTEXITCODE -ne 0) { throw "Python binding CTest failed (exit $LASTEXITCODE)" }
+          } finally {
+            $env:PATH = $origPath
+          }
 
       - name: Run unittest Suite (-W error) & ProactorEventLoop TestAsyncioCQ
         shell: pwsh

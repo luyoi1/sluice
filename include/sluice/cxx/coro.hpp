@@ -965,6 +965,152 @@ struct GroupChildHook {
     void*    slot_ctx = nullptr;
 };
 
+// Defers group-child destruction & completion callback until AFTER
+// FinalAwaiter::await_suspend / UnwrapAwaiter::await_suspend has returned.
+// Destroying `self` before returning std::coroutine_handle<> from await_suspend
+// is UB in C++20 and triggers a real heap-UAF on MSVC x64 Debug (sret in frame).
+struct GroupChildDestroyTrampoline {
+    struct Node {
+        Node*                    next = nullptr;
+        void*                    self_addr = nullptr;
+        GroupChildHook::FinishFn fn = nullptr;
+        void*                    slot_ctx = nullptr;
+    };
+
+    struct State;
+
+    struct Coro {
+        struct Promise {
+            static void* operator new(std::size_t sz, State* st) noexcept;
+            static void operator delete(void*, std::size_t) noexcept {}
+
+            static Coro get_return_object_on_allocation_failure() noexcept {
+                return Coro{};
+            }
+            Coro get_return_object() noexcept {
+                return Coro{std::coroutine_handle<Promise>::from_promise(*this)};
+            }
+            [[nodiscard]] constexpr std::suspend_always initial_suspend() const noexcept {
+                return {};
+            }
+            [[nodiscard]] constexpr std::suspend_always final_suspend() const noexcept {
+                return {};
+            }
+            void unhandled_exception() noexcept {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "GroupChildDestroyTrampoline", Error::internal);
+            }
+            void return_void() noexcept {}
+        };
+
+        using promise_type = Promise;
+        std::coroutine_handle<Promise> h{};
+    };
+
+    struct TransferAwaiter {
+        std::coroutine_handle<> target{};
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+        [[nodiscard]] std::coroutine_handle<> await_suspend(
+            std::coroutine_handle<>) const noexcept {
+            return target != nullptr ? target : std::noop_coroutine();
+        }
+        constexpr void await_resume() const noexcept {}
+    };
+
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
+    struct State {
+        alignas(64) unsigned char            storage[4096]{};
+        Node*                                head = nullptr;
+        Node*                                tail = nullptr;
+        std::coroutine_handle<Coro::Promise> h{};
+        bool                                 running = false;
+
+        ~State() noexcept {
+            if (h != nullptr) {
+                h.destroy();
+                h = {};
+            }
+        }
+
+        void push(Node* node) noexcept {
+            node->next = nullptr;
+            if (tail != nullptr) {
+                tail->next = node;
+                tail = node;
+            } else {
+                head = node;
+                tail = node;
+            }
+        }
+
+        Node* pop() noexcept {
+            Node* n = head;
+            if (n != nullptr) {
+                head = n->next;
+                n->next = nullptr;
+                if (head == nullptr) {
+                    tail = nullptr;
+                }
+            }
+            return n;
+        }
+    };
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
+
+    static Coro make_coro(State* st) noexcept {
+        for (;;) {
+            st->running = true;
+            std::coroutine_handle<> transfer = std::noop_coroutine();
+            while (st->head != nullptr) {
+                Node* n = st->pop();
+                const auto fn = n->fn;
+                void* const ctx = n->slot_ctx;
+                const auto self = std::coroutine_handle<>::from_address(n->self_addr);
+                std::coroutine_handle<> next = fn(ctx, self);
+                if (next != nullptr && next != std::noop_coroutine()) {
+                    if (st->head == nullptr) {
+                        transfer = next;
+                        break;
+                    }
+                    next.resume();
+                }
+            }
+            st->running = false;
+            co_await TransferAwaiter{transfer};
+        }
+    }
+
+    [[nodiscard]] static std::coroutine_handle<> enqueue(Node* node) noexcept {
+        thread_local State st{};
+        st.push(node);
+        if (st.running) {
+            return std::noop_coroutine();
+        }
+        if (st.h == nullptr) {
+            Coro c = make_coro(&st);
+            if (c.h == nullptr) {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "GroupChildDestroyTrampoline::alloc", Error::no_mem);
+            }
+            st.h = c.h;
+        }
+        return st.h;
+    }
+};
+
+inline void* GroupChildDestroyTrampoline::Coro::Promise::operator new(
+    std::size_t sz, State* st) noexcept {
+    if (st == nullptr || sz > sizeof(st->storage)) {
+        return nullptr;
+    }
+    return st->storage;
+}
+
 struct FinalAwaiter {
     [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
 
@@ -1085,7 +1231,10 @@ public:
     }
 
     void bind_group_child(GroupChildHook hook) noexcept {
-        group_hook_ = hook;
+        group_node_.next = nullptr;
+        group_node_.self_addr = nullptr;
+        group_node_.fn = hook.fn;
+        group_node_.slot_ctx = hook.slot_ctx;
         mode_ = CompletionMode::group_child;
         lifecycle_.store(kCoroRunning, std::memory_order_release);
     }
@@ -1112,9 +1261,8 @@ public:
                 return std::noop_coroutine();
             }
             case CompletionMode::group_child: {
-                const auto fn = group_hook_.fn;
-                void* const ctx = group_hook_.slot_ctx;
-                return fn(ctx, self);
+                group_node_.self_addr = self.address();
+                return GroupChildDestroyTrampoline::enqueue(&group_node_);
             }
             case CompletionMode::none:
             default:
@@ -1229,9 +1377,9 @@ private:
         fn(ctx, ptr, total);
     }
 
-    std::coroutine_handle<> continuation_{};
-    SyncWaitSignal*         sync_signal_ = nullptr;
-    GroupChildHook          group_hook_{};
+    std::coroutine_handle<>           continuation_{};
+    SyncWaitSignal*                   sync_signal_ = nullptr;
+    GroupChildDestroyTrampoline::Node group_node_{};
     const CoroEnv*          env_ = nullptr;
     std::atomic<uint8_t>    lifecycle_{kCoroCreated};
     CompletionMode          mode_ = CompletionMode::none;

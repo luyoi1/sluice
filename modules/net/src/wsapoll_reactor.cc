@@ -3,6 +3,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <new>
 
 namespace sluice {
@@ -307,24 +308,25 @@ bool handle_write_ready(Reactor& r, FdSlot& slot, bool hup_only) noexcept {
         return false;
     }
 
-    // WSAPoll reports POLLHUP even on peer half-close (SD_SEND) while our send buffer
-    // is still full. For non-connect writes with POLLHUP only (no POLLOUT/POLLERR),
-    // avoid spinning when SO_ERROR == 0.
+    // WSAPoll reports POLLHUP on peer half-close (SD_SEND) AND on some full closes.
+    // On hup_only (no POLLOUT/POLLERR) for non-connect writes, fail immediately if
+    // SO_ERROR != 0; otherwise fall through and attempt the non-blocking send so a
+    // fully closed peer is detected immediately while a half-closed peer with a full
+    // send buffer returns Error::busy (handled by wake-only backoff in wait_and_dispatch).
     if (hup_only && op->kind != IoOpKind::connect && op->kind != IoOpKind::connect_uds) {
         int32_t so_err = 0;
         const cxx::Status sst = SocketApi::check_so_error(slot.fd, so_err);
-        if (sst.has_value()) {
+        if (!sst.has_value()) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ReactorAccess::complete_op_won_by_reactor(
+                    r, slot, op, false, true, sst.error(), so_err, 0u, kInvalidSocket);
+                return true;
+            }
             return false;
         }
-        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-        if (op->state.compare_exchange_strong(
-                expected, static_cast<uint8_t>(IoOpState::completed),
-                std::memory_order_acq_rel, std::memory_order_acquire)) {
-            ReactorAccess::complete_op_won_by_reactor(
-                r, slot, op, false, true, sst.error(), so_err, 0u, kInvalidSocket);
-            return true;
-        }
-        return false;
     }
 
     if (op->kind == IoOpKind::wait_writable) {
@@ -749,6 +751,94 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
         }
     }
 
+    constexpr uint64_t kNsPerMs = 1000000ULL;
+    constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
+    const uint64_t now0 = (timeout_ms > 0) ? slc_monotonic_now_ns() : 0u;
+    uint64_t deadline_ns = 0u;
+    if (timeout_ms < 0) {
+        deadline_ns = std::numeric_limits<uint64_t>::max();
+    } else if (timeout_ms > 0) {
+        const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
+        const uint64_t delta_ns =
+            (req_ms >= kMaxDeltaMs) ? std::numeric_limits<uint64_t>::max() : (req_ms * kNsPerMs);
+        deadline_ns = (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
+                          ? std::numeric_limits<uint64_t>::max()
+                          : (now0 + delta_ns);
+    }
+
+    auto dispatch_revents = [&](std::size_t& out_dispatched) noexcept -> cxx::Status {
+        const SHORT wake_rev = b->poll_fds[0].revents;
+        if ((wake_rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return cxx::Error::internal;
+        }
+        if ((wake_rev & POLLIN) != 0) {
+            char drain[64];
+            while (::recv(b->wake_rx, drain, static_cast<int>(sizeof(drain)), 0) > 0) {
+            }
+            ReactorAccess::add_wake_events(r, uint64_t{1u});
+            ++out_dispatched;
+        }
+
+        for (ULONG i = 1u; i < nfds; ++i) {
+            const SHORT rev = b->poll_fds[i].revents;
+            if (rev == 0) {
+                continue;
+            }
+            const uint32_t sidx = b->poll_slot_idx[i];
+            const uint32_t sgen = b->poll_slot_gen[i];
+            if ((rev & POLLNVAL) != 0) {
+                FdSlot* const slot = r.get_slot(sidx, sgen);
+                if (slot != nullptr) {
+                    if (slot->read_op != nullptr) {
+                        IoOpNode* const op = slot->read_op;
+                        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                        if (op->state.compare_exchange_strong(
+                                expected, static_cast<uint8_t>(IoOpState::completed),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            ReactorAccess::complete_op_won_by_reactor(
+                                r, *slot, op, true, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
+                            ++out_dispatched;
+                        }
+                    }
+                    if (slot->write_op != nullptr) {
+                        IoOpNode* const op = slot->write_op;
+                        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                        if (op->state.compare_exchange_strong(
+                                expected, static_cast<uint8_t>(IoOpState::completed),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            ReactorAccess::complete_op_won_by_reactor(
+                                r, *slot, op, false, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
+                            ++out_dispatched;
+                        }
+                    }
+                }
+                ReactorAccess::add_stale_drops(r, uint64_t{1u});
+                continue;
+            }
+            // Always check POLLERR|POLLHUP for both read and write so Windows WSAPoll
+            // failed non-blocking connect() (reported as POLLERR without POLLOUT) dispatches.
+            if ((rev & (POLLIN | POLLERR | POLLHUP)) != 0) {
+                FdSlot* const slot = r.get_slot(sidx, sgen);
+                if (slot != nullptr && slot->read_op != nullptr &&
+                    (slot->flags & kSlotReadSuspended) == 0u) {
+                    if (handle_read_ready(r, *slot)) {
+                        ++out_dispatched;
+                    }
+                }
+            }
+            if ((rev & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+                FdSlot* const slot = r.get_slot(sidx, sgen);
+                if (slot != nullptr && slot->write_op != nullptr) {
+                    const bool hup_only = (rev & (POLLOUT | POLLERR)) == 0 && (rev & POLLHUP) != 0;
+                    if (handle_write_ready(r, *slot, hup_only)) {
+                        ++out_dispatched;
+                    }
+                }
+            }
+        }
+        return cxx::Status::ok();
+    };
+
     int timeout_arg = 0;
     if (timeout_ms < 0) {
         timeout_arg = -1;
@@ -758,7 +848,7 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
         timeout_arg = static_cast<int>(timeout_ms);
     }
 
-    const int rc = ::WSAPoll(b->poll_fds, nfds, timeout_arg);
+    int rc = ::WSAPoll(b->poll_fds, nfds, timeout_arg);
     if (rc == SOCKET_ERROR) {
         return map_wsa_error(::WSAGetLastError());
     }
@@ -769,72 +859,50 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
     }
 
     std::size_t dispatched = 0u;
-    const SHORT wake_rev = b->poll_fds[0].revents;
-    if ((wake_rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return cxx::Error::internal;
-    }
-    if ((wake_rev & POLLIN) != 0) {
-        char drain[64];
-        while (::recv(b->wake_rx, drain, static_cast<int>(sizeof(drain)), 0) > 0) {
-        }
-        ReactorAccess::add_wake_events(r, uint64_t{1u});
-        ++dispatched;
+    cxx::Status dst = dispatch_revents(dispatched);
+    if (!dst) {
+        return dst.error();
     }
 
-    for (ULONG i = 1u; i < nfds; ++i) {
-        const SHORT rev = b->poll_fds[i].revents;
-        if (rev == 0) {
-            continue;
+    // If WSAPoll returned immediately with zero progress (e.g., spurious POLLHUP on a
+    // half-closed socket with a full send buffer), wait on wake_rx only in 1ms slices
+    // so notify_wake() wakes instantaneously without 100% CPU busy-spinning.
+    while (dispatched == 0u && timeout_ms != 0) {
+        if (timeout_ms > 0 && slc_monotonic_now_ns() >= deadline_ns) {
+            break;
         }
-        const uint32_t sidx = b->poll_slot_idx[i];
-        const uint32_t sgen = b->poll_slot_gen[i];
-        if ((rev & POLLNVAL) != 0) {
-            FdSlot* const slot = r.get_slot(sidx, sgen);
-            if (slot != nullptr) {
-                if (slot->read_op != nullptr) {
-                    IoOpNode* const op = slot->read_op;
-                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-                    if (op->state.compare_exchange_strong(
-                            expected, static_cast<uint8_t>(IoOpState::completed),
-                            std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        ReactorAccess::complete_op_won_by_reactor(
-                            r, *slot, op, true, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
-                        ++dispatched;
-                    }
-                }
-                if (slot->write_op != nullptr) {
-                    IoOpNode* const op = slot->write_op;
-                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-                    if (op->state.compare_exchange_strong(
-                            expected, static_cast<uint8_t>(IoOpState::completed),
-                            std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        ReactorAccess::complete_op_won_by_reactor(
-                            r, *slot, op, false, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
-                        ++dispatched;
-                    }
-                }
+        b->poll_fds[0].revents = 0;
+        const int wrc = ::WSAPoll(&b->poll_fds[0], 1u, 1);
+        if (wrc == SOCKET_ERROR) {
+            return map_wsa_error(::WSAGetLastError());
+        }
+        if (wrc > 0) {
+            const SHORT wake_rev = b->poll_fds[0].revents;
+            if ((wake_rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                return cxx::Error::internal;
             }
-            ReactorAccess::add_stale_drops(r, uint64_t{1u});
-            continue;
-        }
-        // Always check POLLERR|POLLHUP for both read and write so Windows WSAPoll
-        // failed non-blocking connect() (reported as POLLERR without POLLOUT) dispatches.
-        if ((rev & (POLLIN | POLLERR | POLLHUP)) != 0) {
-            FdSlot* const slot = r.get_slot(sidx, sgen);
-            if (slot != nullptr && slot->read_op != nullptr &&
-                (slot->flags & kSlotReadSuspended) == 0u) {
-                if (handle_read_ready(r, *slot)) {
-                    ++dispatched;
+            if ((wake_rev & POLLIN) != 0) {
+                char drain[64];
+                while (::recv(b->wake_rx, drain, static_cast<int>(sizeof(drain)), 0) > 0) {
                 }
+                ReactorAccess::add_wake_events(r, uint64_t{1u});
+                ++dispatched;
+                break;
             }
         }
-        if ((rev & (POLLOUT | POLLERR | POLLHUP)) != 0) {
-            FdSlot* const slot = r.get_slot(sidx, sgen);
-            if (slot != nullptr && slot->write_op != nullptr) {
-                const bool hup_only = (rev & (POLLOUT | POLLERR)) == 0 && (rev & POLLHUP) != 0;
-                if (handle_write_ready(r, *slot, hup_only)) {
-                    ++dispatched;
-                }
+
+        for (ULONG i = 0u; i < nfds; ++i) {
+            b->poll_fds[i].revents = 0;
+        }
+        rc = ::WSAPoll(b->poll_fds, nfds, 0);
+        if (rc == SOCKET_ERROR) {
+            return map_wsa_error(::WSAGetLastError());
+        }
+        ReactorAccess::add_polls(r, uint64_t{1u});
+        if (rc > 0) {
+            dst = dispatch_revents(dispatched);
+            if (!dst) {
+                return dst.error();
             }
         }
     }

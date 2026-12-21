@@ -553,10 +553,105 @@ void test_large_timeout_ms_no_overflow() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_half_close_saturated_write_no_hup_spin() noexcept {
+    // Regression for WSAPoll POLLHUP busy-spin when a socket has an armed non-connect
+    // write_op, the peer half-closed (SD_SEND), and our send buffer is full.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+    acc_r.start(accept_one(*lres));
+    con_r.start(connect_one(loop, *ep));
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv = acc_r.take_result();
+    auto cli = con_r.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    (void)srv->set_sndbuf(16384);
+    (void)cli->set_rcvbuf(16384);
+    NET_TEST_CHECK(cli->shutdown_write().has_value());
+
+    // Saturate srv's send buffer until try_write() returns Error::busy.
+    static const std::byte kFill[16384]{};
+    bool saturated = false;
+    std::size_t filled_bytes = 0u;
+    for (int i = 0; i < 2048; ++i) {
+        auto wr = srv->try_write(cxx::Span<const std::byte>(kFill, sizeof(kFill)));
+        if (wr.has_value()) {
+            filled_bytes += *wr;
+            continue;
+        }
+        if (wr.error() == cxx::Error::busy) {
+            saturated = true;
+            break;
+        }
+        NET_TEST_CHECK(false);
+    }
+    NET_TEST_CHECK(saturated);
+
+    // Ensure the peer FIN / POLLHUP is delivered before timing.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    static const std::byte kPayload[4096]{};
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_task;
+    wr_task.start(write_all_coro(*srv, kPayload, sizeof(kPayload)));
+    NET_TEST_CHECK(!wr_task.is_done());
+
+    // Timed poll_once(30) must back off instead of 0ms 100% CPU spinning on POLLHUP.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = loop.poll_once(30);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    NET_TEST_CHECK(p.has_value());
+    NET_TEST_CHECK(elapsed_ms >= 15);
+    NET_TEST_CHECK(!wr_task.is_done());
+
+    // Verify cross-thread wake still wakes immediately even with POLLHUP active.
+    std::thread waker([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        loop.request_stop();
+    });
+    const auto tw0 = std::chrono::steady_clock::now();
+    auto pw = loop.poll_once(200);
+    const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tw0).count();
+    waker.join();
+    NET_TEST_CHECK(pw.has_value());
+    NET_TEST_CHECK(wake_ms < 100);
+    loop.clear_stop();
+
+    // Once cli drains, the armed write on the half-closed socket completes cleanly.
+    std::byte sink[32768]{};
+    std::size_t drained = 0u;
+    const std::size_t target = filled_bytes + sizeof(kPayload);
+    while (!wr_task.is_done() || drained < target) {
+        (void)loop.poll_once(2);
+        auto cr = cli->try_read(cxx::Span<std::byte>(sink, sizeof(sink)));
+        if (cr.has_value() && *cr > 0u) {
+            drained += *cr;
+        }
+    }
+    auto wr_res = wr_task.take_result();
+    NET_TEST_CHECK(wr_res.has_value() && *wr_res == sizeof(kPayload));
+
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/11] echo_and_half_close\n");
+    std::fprintf(stderr, "  [1/12] echo_and_half_close\n");
     {
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
@@ -565,26 +660,28 @@ int main() {
         NET_TEST_CHECK(loop.active_ops() == 0u);
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
-    std::fprintf(stderr, "  [2/11] fd_aba_and_changelist_burst\n");
+    std::fprintf(stderr, "  [2/12] fd_aba_and_changelist_burst\n");
     test_fd_aba_and_changelist_burst();
-    std::fprintf(stderr, "  [3/11] evfilt_user_wake_coalescing\n");
+    std::fprintf(stderr, "  [3/12] evfilt_user_wake_coalescing\n");
     test_evfilt_user_wake_coalescing();
-    std::fprintf(stderr, "  [4/11] lifetime_c_teardown\n");
+    std::fprintf(stderr, "  [4/12] lifetime_c_teardown\n");
     test_lifetime_c_teardown();
-    std::fprintf(stderr, "  [5/11] cancelled_or_suspended_no_hup_spin\n");
+    std::fprintf(stderr, "  [5/12] cancelled_or_suspended_no_hup_spin\n");
     test_cancelled_or_suspended_no_hup_spin();
-    std::fprintf(stderr, "  [6/11] suspend_read_blocks_during_write_and_hup\n");
+    std::fprintf(stderr, "  [6/12] suspend_read_blocks_during_write_and_hup\n");
     test_suspend_read_blocks_during_write_and_hup();
-    std::fprintf(stderr, "  [7/11] ipv6_loopback_echo\n");
+    std::fprintf(stderr, "  [7/12] ipv6_loopback_echo\n");
     test_ipv6_loopback_echo();
-    std::fprintf(stderr, "  [8/11] socket_dtor_deferred_completion_no_uaf\n");
+    std::fprintf(stderr, "  [8/12] socket_dtor_deferred_completion_no_uaf\n");
     test_socket_dtor_deferred_completion_no_uaf();
-    std::fprintf(stderr, "  [9/11] shutdown_rejects_fd_registration_during_drain\n");
+    std::fprintf(stderr, "  [9/12] shutdown_rejects_fd_registration_during_drain\n");
     test_shutdown_rejects_fd_registration_during_drain();
-    std::fprintf(stderr, "  [10/11] multithread_request_stop_and_stats_vs_shutdown\n");
+    std::fprintf(stderr, "  [10/12] multithread_request_stop_and_stats_vs_shutdown\n");
     test_multithread_request_stop_and_stats_vs_shutdown();
-    std::fprintf(stderr, "  [11/11] large_timeout_ms_no_overflow\n");
+    std::fprintf(stderr, "  [11/12] large_timeout_ms_no_overflow\n");
     test_large_timeout_ms_no_overflow();
+    std::fprintf(stderr, "  [12/12] half_close_saturated_write_no_hup_spin\n");
+    test_half_close_saturated_write_no_hup_spin();
     std::printf("test_net_kqueue_unit PASS (%s)\n", Reactor::backend_name());
     return 0;
 }

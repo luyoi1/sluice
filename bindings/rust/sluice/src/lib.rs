@@ -1,4 +1,4 @@
-//! Safe RAII, `Pin<OpFuture>`, and optional Tokio `AsyncFd` bindings for Sluice.
+//! Safe RAII, `Pin<OpFuture>`, and optional cross-platform Tokio CQ bindings for Sluice.
 
 pub mod error;
 pub mod future;

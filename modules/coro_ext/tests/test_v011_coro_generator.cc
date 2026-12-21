@@ -588,6 +588,68 @@ void test_cancel_and_pipeline(Engine& eng, CoroCqDispatcher& cq) noexcept {
     std::printf("  [PASS] test_cancel_and_pipeline\n");
 }
 
+// ============================================================================
+// 7. Regression (#73-1): from_channel must re-read current_env() across co_yield
+//    so destroying consumer A's CancelSource before consumer B pulls next()
+//    does not dereference a dangling CancelSource*.
+// ============================================================================
+Task<Expected<int, Error>> pull_one_from_gen(
+    std::allocator_arg_t, TestPool&, AsyncGenerator<int>& gen) noexcept {
+    auto item = co_await gen.next();
+    if (item.has_item()) {
+        co_return Expected<int, Error>(std::move(item).value());
+    }
+    if (item.is_error()) {
+        co_return Expected<int, Error>(unexpect, item.error());
+    }
+    co_return Expected<int, Error>(unexpect, Error::engine_closing);
+}
+
+Task<Expected<int, Error>> pull_one_with_cancel(
+    std::allocator_arg_t, TestPool&, AsyncGenerator<int>& gen, CancelSource& cs) noexcept {
+    co_return co_await coro::with_cancel(
+        cs, pull_one_from_gen(std::allocator_arg, g_pool, gen));
+}
+
+void test_from_channel_consumer_env_switch(Engine& eng) noexcept {
+    const EngineScheduler sched(eng);
+    AsyncChannel<int, 4u> ch;
+    CHECK(ch.try_send(101).has_value());
+    CHECK(ch.try_send(202).has_value());
+
+    AsyncGenerator<int> gen = from_channel(std::allocator_arg, g_pool, ch, sched);
+
+    // Consumer A has its own CancelSource in a nested scope, pulls item 1,
+    // then destroys its CancelSource completely.
+    {
+        CancelSource cs_a;
+        auto r1 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_a));
+        CHECK(r1.has_value());
+        CHECK(*r1 == 101);
+    } // cs_a destroyed here!
+
+    // Consumer B pulls item 2 under a brand-new CancelSource (must not touch cs_a).
+    {
+        CancelSource cs_b;
+        auto r2 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_b));
+        CHECK(r2.has_value());
+        CHECK(*r2 == 202);
+
+        // Now cancel cs_b and pull from empty channel: must observe cs_b's cancellation!
+        (void)cs_b.request_cancel(Error::cancelled);
+        auto r3 = coro::sync_wait(
+            pull_one_with_cancel(std::allocator_arg, g_pool, gen, cs_b));
+        CHECK(!r3.has_value());
+        CHECK(r3.error() == Error::cancelled);
+    }
+
+    gen.close();
+    CHECK(g_pool.in_use() == 0u);
+    std::printf("  [PASS] test_from_channel_consumer_env_switch\n");
+}
+
 } // namespace
 
 int main() {
@@ -606,6 +668,7 @@ int main() {
     test_pool_oom();
     test_async_iterator();
     test_cancel_and_pipeline(eng, cq);
+    test_from_channel_consumer_env_switch(eng);
 
     CHECK(cq.shutdown().has_value());
     CHECK(g_pool.in_use() == 0u);

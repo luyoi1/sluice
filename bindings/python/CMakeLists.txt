@@ -6,14 +6,28 @@ set(Python3_FIND_FRAMEWORK LAST)
 set(Python3_FIND_VIRTUALENV FIRST)
 find_package(Python3 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
 
-# Dual-mode Sluice::c resolution:
+# CMake 3.20 compatible top-level check (PROJECT_IS_TOP_LEVEL was added in 3.21).
+set(_slc_py_top_level OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_slc_py_top_level ON)
+endif()
+
+option(SLUICE_BUNDLE_LIB "Bundle libsluice runtime library inside installed sluice Python package" ${_slc_py_top_level})
+
+# Multi-mode Sluice::c resolution:
 #   1. In-tree build (add_subdirectory from root CMakeLists.txt with SLUICE_BUILD_PYTHON=ON)
 #   2. Standalone build against prebuilt libsluice (-DSLUICE_ROOT=... -DSLUICE_LIB_DIR=...)
-#   3. Standalone build via find_package(Sluice CONFIG REQUIRED)
+#   3. Standalone / wheel build from Sluice source tree (builds shared libsluice via add_subdirectory)
+#   4. Standalone build via find_package(Sluice CONFIG REQUIRED)
+set(_slc_bundle_target "")
+set(_slc_bundle_file "")
+set(_slc_bundle_soname "")
+
 if(TARGET Sluice::c AND TARGET sluice)
     set(_slc_link_target Sluice::c)
     set(_slc_build_rpath "$<TARGET_FILE_DIR:sluice>")
     set(_slc_repo_root "${CMAKE_SOURCE_DIR}")
+    set(_slc_bundle_target sluice)
 else()
     set(SLUICE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Path to Sluice repository root")
     set(SLUICE_LIB_DIR "" CACHE PATH "Directory containing built libsluice")
@@ -26,12 +40,47 @@ else()
         )
         set(_slc_link_target _sluice_prebuilt)
         get_filename_component(_slc_build_rpath "${SLUICE_LIBRARY}" DIRECTORY)
+        if(SLUICE_BUNDLE_LIB AND NOT SLUICE_LIBRARY MATCHES "\\.(a|lib)$")
+            file(REAL_PATH "${SLUICE_LIBRARY}" _slc_bundle_file)
+            if(APPLE)
+                file(GLOB _slc_soname_matches "${_slc_build_rpath}/libsluice.[0-9]*.dylib")
+                list(FILTER _slc_soname_matches INCLUDE REGEX "/libsluice\\.[0-9]+\\.dylib$")
+                if(_slc_soname_matches)
+                    list(GET _slc_soname_matches 0 _slc_soname_path)
+                    get_filename_component(_slc_bundle_soname "${_slc_soname_path}" NAME)
+                else()
+                    get_filename_component(_slc_bundle_soname "${SLUICE_LIBRARY}" NAME)
+                endif()
+            elseif(UNIX)
+                file(GLOB _slc_soname_matches "${_slc_build_rpath}/libsluice.so.[0-9]*")
+                list(FILTER _slc_soname_matches INCLUDE REGEX "/libsluice\\.so\\.[0-9]+$")
+                if(_slc_soname_matches)
+                    list(GET _slc_soname_matches 0 _slc_soname_path)
+                    get_filename_component(_slc_bundle_soname "${_slc_soname_path}" NAME)
+                else()
+                    get_filename_component(_slc_bundle_soname "${SLUICE_LIBRARY}" NAME)
+                endif()
+            else()
+                get_filename_component(_slc_bundle_soname "${_slc_bundle_file}" NAME)
+            endif()
+        endif()
+    elseif(EXISTS "${SLUICE_ROOT}/CMakeLists.txt" AND EXISTS "${SLUICE_ROOT}/src/capi/sluice_c_api.cc")
+        set(SLUICE_BUILD_SHARED ON CACHE BOOL "Build libsluice as a shared library" FORCE)
+        set(SLUICE_BUILD_TESTS OFF CACHE BOOL "Build Sluice unit and ABI tests" FORCE)
+        set(SLUICE_INSTALL OFF CACHE BOOL "Install Sluice libraries" FORCE)
+        set(SLUICE_BUILD_PYTHON OFF CACHE BOOL "Build optional CPython C-API binding" FORCE)
+        enable_language(CXX)
+        add_subdirectory("${SLUICE_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/sluice_core" EXCLUDE_FROM_ALL)
+        set(_slc_link_target Sluice::c)
+        set(_slc_build_rpath "$<TARGET_FILE_DIR:sluice>")
+        set(_slc_bundle_target sluice)
     else()
         find_package(Sluice CONFIG REQUIRED)
         set(_slc_link_target Sluice::c)
         set(_slc_build_rpath "")
         if(TARGET Sluice::sluice)
             set(_slc_build_rpath "$<TARGET_FILE_DIR:Sluice::sluice>")
+            set(_slc_bundle_target Sluice::sluice)
         endif()
     endif()
     set(_slc_repo_root "${SLUICE_ROOT}")
@@ -51,6 +100,14 @@ Python3_add_library(_sluice_ext MODULE WITH_SOABI
 
 target_link_libraries(_sluice_ext PRIVATE "${_slc_link_target}")
 target_include_directories(_sluice_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+include(CheckSymbolExists)
+if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    check_symbol_exists(pipe2 "fcntl.h;unistd.h" SLC_PY_HAVE_PIPE2)
+    if(SLC_PY_HAVE_PIPE2)
+        target_compile_definitions(_sluice_ext PRIVATE SLC_PY_HAVE_PIPE2=1)
+    endif()
+endif()
 
 set_target_properties(_sluice_ext PROPERTIES
     C_STANDARD 11
@@ -94,8 +151,43 @@ foreach(_py_file IN ITEMS __init__.py asyncio.py)
     )
 endforeach()
 
+# Install rules for CMake install & scikit-build-core wheel builds.
+install(TARGETS _sluice_ext
+    LIBRARY DESTINATION sluice
+    RUNTIME DESTINATION sluice
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/__init__.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
+    DESTINATION sluice
+)
+
+# Bundle shared libsluice inside sluice/ for self-contained wheel installs.
+if(SLUICE_BUNDLE_LIB)
+    if(_slc_bundle_target)
+        get_target_property(_slc_target_type "${_slc_bundle_target}" TYPE)
+        if(_slc_target_type STREQUAL "SHARED_LIBRARY")
+            if(WIN32)
+                install(FILES "$<TARGET_FILE:${_slc_bundle_target}>"
+                    DESTINATION sluice
+                )
+            else()
+                install(FILES "$<TARGET_FILE:${_slc_bundle_target}>"
+                    DESTINATION sluice
+                    RENAME "$<TARGET_SONAME_FILE_NAME:${_slc_bundle_target}>"
+                )
+            endif()
+        endif()
+    elseif(_slc_bundle_file AND _slc_bundle_soname)
+        install(FILES "${_slc_bundle_file}"
+            DESTINATION sluice
+            RENAME "${_slc_bundle_soname}"
+        )
+    endif()
+endif()
+
 # Standalone builds need enable_testing() / include(CTest).
-if(PROJECT_IS_TOP_LEVEL)
+if(_slc_py_top_level)
     include(CTest)
 endif()
 
@@ -111,6 +203,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_asyncio_cq:TestAsyncioCQ"
         "test_python_mt_stress:TestMTStressAndFork"
         "test_python_trace_e2e:TestTraceE2E"
+        "test_python_lifetime_hardening:TestLifetimeAndHardening"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

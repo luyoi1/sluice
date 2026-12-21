@@ -408,12 +408,105 @@ void test_retry_budget() noexcept {
     CHECK(!strict.try_consume_retry(1000u));
 }
 
+void test_breaker_cross_gen_and_reset_isolation() noexcept {
+    // 1) validate() rejects unreachable min_requests > bucket_count * 1,048,575.
+    CircuitBreakerConfig cap_cfg{};
+    cap_cfg.bucket_count = 2u;
+    cap_cfg.min_requests = 2u * 1'048'575u;
+    CHECK(CircuitBreaker::validate(cap_cfg));
+    cap_cfg.min_requests = 2u * 1'048'575u + 1u;
+    CHECK(!CircuitBreaker::validate(cap_cfg));
+
+    // 2) reset() monotonically advances open_gen so pre-reset permits cannot affect post-reset state.
+    CircuitBreakerConfig cfg{};
+    cfg.bucket_duration_ns = 100u;
+    cfg.bucket_count = 2u;
+    cfg.min_requests = 2u;
+    cfg.failure_rate_permille = 500u;
+    cfg.open_duration_ns = 500u;
+    cfg.max_half_open_probes = 2u;
+    cfg.half_open_success_threshold = 1u;
+
+    CircuitBreaker cb;
+    CHECK(cb.init(cfg).has_value());
+    auto pre_reset_closed = cb.try_enter(100u);
+    CHECK(pre_reset_closed.allowed());
+    CHECK(pre_reset_closed.generation() == 0u);
+
+    cb.reset();
+    CHECK(cb.state() == BreakerState::closed);
+    CHECK(cb.stats().open_gen == 1u);
+
+    // Pre-reset Closed permit failing MUST NOT pollute gen=1 buckets or trip gen=1.
+    pre_reset_closed.record_failure(100u);
+    auto post_reset_1 = cb.try_enter(100u);
+    CHECK(post_reset_1.allowed());
+    CHECK(post_reset_1.generation() == 1u);
+    post_reset_1.record_failure(100u);
+    // Only 1 failure in gen=1 (< min_requests=2): must remain Closed!
+    CHECK(cb.state() == BreakerState::closed);
+    CHECK(cb.stats().open_gen == 1u);
+
+    // 3) Stale HalfOpen probe from gen=2 MUST NOT wipe gen=3's live Closed buckets.
+    cb.force_open(200u); // open_gen = 2
+    auto stale_ho = cb.try_enter(700u);
+    CHECK(stale_ho.allowed() && stale_ho.is_half_open_probe() && stale_ho.generation() == 2u);
+    auto ho_fail = cb.try_enter(700u);
+    CHECK(ho_fail.allowed() && ho_fail.is_half_open_probe());
+    ho_fail.record_failure(700u); // reopens to gen=3
+    CHECK(cb.state() == BreakerState::open);
+    CHECK(cb.stats().open_gen == 3u);
+
+    auto ho_ok = cb.try_enter(1200u);
+    CHECK(ho_ok.allowed() && ho_ok.generation() == 3u);
+    ho_ok.record_success(1200u); // Closed at gen=3
+    CHECK(cb.state() == BreakerState::closed);
+
+    // Record 1 failure in gen=3 at t=1300.
+    auto g3_f1 = cb.try_enter(1300u);
+    CHECK(g3_f1.allowed());
+    g3_f1.record_failure(1300u);
+    CHECK(cb.state() == BreakerState::closed);
+
+    // Stale HalfOpen probe (gen=2) completes now; MUST NOT clear gen=3's bucket!
+    stale_ho.record_success(1300u);
+    CHECK(cb.state() == BreakerState::closed);
+
+    // Second failure in gen=3 at t=1300 must see the first failure and trip immediately!
+    auto g3_f2 = cb.try_enter(1300u);
+    CHECK(g3_f2.allowed());
+    g3_f2.record_failure(1300u);
+    CHECK(cb.state() == BreakerState::open);
+    CHECK(cb.stats().open_gen == 4u);
+
+    // 4) Out-of-order stale time-slice outcome MUST NOT overwrite a newer bucket in the same slot.
+    cb.reset(); // Closed at gen=5
+    auto late_p = cb.try_enter(100u); // abs_bucket = 1, slot = 1
+    CHECK(late_p.allowed());
+
+    // Advance to abs_bucket = 3 (same slot 1, bucket_count = 2) and record 1 failure.
+    auto cur_p1 = cb.try_enter(300u);
+    CHECK(cur_p1.allowed());
+    cur_p1.record_failure(300u);
+    CHECK(cb.state() == BreakerState::closed);
+
+    // Late outcome from abs_bucket = 1 (older time slice) arrives; must NOT overwrite abs_bucket = 3.
+    late_p.record_success(100u);
+
+    // Second failure at abs_bucket = 3 must still see the first failure and trip!
+    auto cur_p2 = cb.try_enter(300u);
+    CHECK(cur_p2.allowed());
+    cur_p2.record_failure(300u);
+    CHECK(cb.state() == BreakerState::open);
+}
+
 } // namespace
 
 int main() {
     test_breaker_validation_and_trip();
     test_breaker_stale_probe_aba();
     test_breaker_concurrent_stress();
+    test_breaker_cross_gen_and_reset_isolation();
     test_retry_budget();
     std::printf("PASS: test_control_breaker\n");
     return 0;

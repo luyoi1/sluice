@@ -147,6 +147,32 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_micro_coro_offload COMMAND test_micro_coro_offload)
     set_tests_properties(test_micro_coro_offload PROPERTIES LABELS "mod_micro" TIMEOUT 60)
 
+    # Negative-compile guard: WorkFn alignment > cxx::coro::kMaxFrameAlignment (64B)
+    add_library(sluice_micro_coro_offload_align_neg OBJECT EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_micro_coro_offload_align_neg.cc"
+    )
+    target_link_libraries(sluice_micro_coro_offload_align_neg PRIVATE Sluice::micro Sluice::cxx_coro)
+    set_target_properties(sluice_micro_coro_offload_align_neg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
+        target_compile_options(sluice_micro_coro_offload_align_neg PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    else()
+        target_compile_options(sluice_micro_coro_offload_align_neg PRIVATE ${_slc_micro_test_opts})
+    endif()
+    add_test(
+        NAME test_micro_coro_offload_align_neg
+        COMMAND "${CMAKE_COMMAND}"
+                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+                "-DTARGET_NAME=sluice_micro_coro_offload_align_neg"
+                "-DCONFIG=$<CONFIG>"
+                "-DEXPECTED_SUBSTR=WorkFn alignment must not exceed"
+                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    )
+    set_tests_properties(test_micro_coro_offload_align_neg PROPERTIES LABELS "mod_micro" TIMEOUT 90)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

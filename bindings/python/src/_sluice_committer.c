@@ -25,69 +25,127 @@ static slc_err_t py_committer_collect_sink(uint64_t ord, void *art, void *ctx) {
     return SLC_OK;
 }
 
-static void committer_release_slot_table(PySluiceCommitter *self) {
-    PyObject **old_items = NULL;
-    uint32_t *old_free = NULL;
-    uint32_t win = self->window;
-
-    Py_BEGIN_CRITICAL_SECTION(self);
-    old_items = self->items;
-    old_free = self->free_stack;
-    self->items = NULL;
-    self->free_stack = NULL;
-    self->free_top = 0u;
-    Py_END_CRITICAL_SECTION();
-
-    if (old_items != NULL) {
-        for (uint32_t i = 1u; i <= win; ++i) {
-            Py_XDECREF(old_items[i]);
-        }
-        PyMem_Free(old_items);
+/* --------------------------------------------------------------------------
+ * OrderedCommitter control block helpers
+ * -------------------------------------------------------------------------- */
+void py_committer_ctrl_release(py_committer_ctrl_t *c) {
+    if (c == NULL) {
+        return;
     }
-    if (old_free != NULL) {
-        PyMem_Free(old_free);
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->comm != NULL) {
+        slc_committer_t comm = c->comm;
+        c->comm = NULL;
+        (void)slc_committer_destroy(comm);
+        slc_py_guard_finish_closed(&c->guard);
+    }
+    if (c->ready_box != NULL) {
+        py_ready_node_box_t *box = c->ready_box;
+        c->ready_box = NULL;
+        if (c->cq_ctrl != NULL) {
+            slc_py_cq_retire_ready_box(c->cq_ctrl, box);
+        } else {
+            PyMem_RawFree(box);
+        }
+    }
+    py_cq_ctrl_t *cqc = c->cq_ctrl;
+    c->cq_ctrl = NULL;
+    py_cq_ctrl_release(cqc);
+    py_engine_ctrl_t *ec = c->engine_ctrl;
+    c->engine_ctrl = NULL;
+    py_engine_ctrl_release(ec);
+    PyMem_RawFree(c);
+}
+
+/* --------------------------------------------------------------------------
+ * 3.13t GC-safe slot table management:
+ * - self->items (atomic pointer to _Atomic uintptr_t[window+1]) is allocated
+ *   once in committer_init() and NEVER freed until committer_dealloc() (after
+ *   PyObject_GC_UnTrack when refcount == 0).
+ * - committer_traverse() reads self->items and each slot atomically with
+ *   acquire ordering and ZERO locks (deadlock-free during STW GC, race-free
+ *   and UAF-free against concurrent close() / gc.get_referents() on 3.13t).
+ * - committer_release_slot_table() clears slots inside Py_BEGIN_CRITICAL_SECTION
+ *   and Py_XDECREFs them outside the critical section.
+ * -------------------------------------------------------------------------- */
+static void committer_release_slot_table(PySluiceCommitter *self) {
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_load_explicit(
+        &self->items, memory_order_acquire);
+    uint32_t win = self->window;
+    if (items == NULL || win == 0u) {
+        Py_BEGIN_CRITICAL_SECTION(self);
+        self->slots_closed = 1u;
+        self->free_top = 0u;
+        Py_END_CRITICAL_SECTION();
+        return;
+    }
+
+    PyObject *stack_tmp[64];
+    PyObject **tmp = stack_tmp;
+    int tmp_heap = 0;
+    if (win > 64u) {
+        tmp = (PyObject **)PyMem_Malloc((size_t)win * sizeof(PyObject *));
+        if (tmp != NULL) {
+            tmp_heap = 1;
+        }
+    }
+
+    if (tmp != NULL) {
+        size_t count = 0u;
+        Py_BEGIN_CRITICAL_SECTION(self);
+        self->slots_closed = 1u;
+        self->free_top = 0u;
+        for (uint32_t i = 1u; i <= win; ++i) {
+            PyObject *obj = (PyObject *)atomic_exchange_explicit(
+                &items[i], (uintptr_t)0, memory_order_acq_rel);
+            if (obj != NULL) {
+                tmp[count++] = obj;
+            }
+        }
+        Py_END_CRITICAL_SECTION();
+
+        for (size_t i = 0u; i < count; ++i) {
+            Py_DECREF(tmp[i]);
+        }
+        if (tmp_heap) {
+            PyMem_Free(tmp);
+        }
+    } else {
+        /* OOM fallback: pop slots one-by-one outside critical section. */
+        Py_BEGIN_CRITICAL_SECTION(self);
+        self->slots_closed = 1u;
+        self->free_top = 0u;
+        Py_END_CRITICAL_SECTION();
+        for (uint32_t i = 1u; i <= win; ++i) {
+            PyObject *obj = NULL;
+            Py_BEGIN_CRITICAL_SECTION(self);
+            obj = (PyObject *)atomic_exchange_explicit(
+                &items[i], (uintptr_t)0, memory_order_acq_rel);
+            Py_END_CRITICAL_SECTION();
+            Py_XDECREF(obj);
+        }
     }
 }
 
 static int committer_traverse(PySluiceCommitter *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
-    Py_VISIT(self->engine_obj);
-    Py_VISIT(self->cq_obj);
-    if (self->items != NULL) {
-        for (uint32_t i = 1u; i <= self->window; ++i) {
-            Py_VISIT(self->items[i]);
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_load_explicit(
+        &self->items, memory_order_acquire);
+    if (items != NULL) {
+        uint32_t win = self->window;
+        for (uint32_t i = 1u; i <= win; ++i) {
+            PyObject *obj = (PyObject *)atomic_load_explicit(
+                &items[i], memory_order_acquire);
+            Py_VISIT(obj);
         }
     }
     return 0;
 }
 
 static int committer_clear(PySluiceCommitter *self) {
-    if (self->comm != NULL) {
-        if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
-            slc_err_t rc = slc_committer_destroy(self->comm);
-            if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-                self->comm = NULL;
-                if (self->ready_box != NULL) {
-                    py_ready_node_box_t *box = self->ready_box;
-                    self->ready_box = NULL;
-                    if (self->cq_obj != NULL) {
-                        slc_py_cq_retire_ready_box((PySluiceCQ *)self->cq_obj, box);
-                    } else {
-                        PyMem_RawFree(box);
-                    }
-                }
-                committer_release_slot_table(self);
-                slc_py_guard_finish_closed(&self->guard);
-            } else {
-                slc_py_guard_abort_close(&self->guard);
-            }
-        }
-    }
-    if (self->comm == NULL) {
-        committer_release_slot_table(self);
-        Py_CLEAR(self->cq_obj);
-        Py_CLEAR(self->engine_obj);
-    }
+    committer_release_slot_table(self);
     return 0;
 }
 
@@ -95,19 +153,21 @@ static void committer_dealloc(PySluiceCommitter *self) {
     PyObject_GC_UnTrack(self);
     PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
     PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-    (void)committer_clear(self);
-    if (self->ready_box != NULL) {
-        py_ready_node_box_t *box = self->ready_box;
-        self->ready_box = NULL;
-        if (self->cq_obj != NULL) {
-            slc_py_cq_retire_ready_box((PySluiceCQ *)self->cq_obj, box);
-        } else {
-            PyMem_RawFree(box);
-        }
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_committer_ctrl_release(ctrl);
     }
     committer_release_slot_table(self);
-    Py_CLEAR(self->cq_obj);
-    Py_CLEAR(self->engine_obj);
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_exchange_explicit(
+        &self->items, (uintptr_t)0, memory_order_acq_rel);
+    if (items != NULL) {
+        PyMem_Free(items);
+    }
+    if (self->free_stack != NULL) {
+        PyMem_Free(self->free_stack);
+        self->free_stack = NULL;
+    }
     PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
@@ -117,17 +177,13 @@ static void committer_dealloc(PySluiceCommitter *self) {
 static PyObject *committer_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PySluiceCommitter *self = (PySluiceCommitter *)type->tp_alloc(type, 0);
     if (self != NULL) {
-        slc_py_guard_init(&self->guard);
-        self->comm = NULL;
-        self->engine_obj = NULL;
-        self->cq_obj = NULL;
+        self->ctrl = NULL;
         self->window = 0u;
         self->free_top = 0u;
-        self->items = NULL;
+        self->slots_closed = 0u;
+        atomic_init(&self->items, (uintptr_t)0);
         self->free_stack = NULL;
         atomic_init(&self->drain_busy, 0u);
-        memset(&self->sink_buf, 0, sizeof(self->sink_buf));
-        self->ready_box = NULL;
     }
     return (PyObject *)self;
 }
@@ -144,7 +200,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     unsigned long long ready_user_tag = 0ULL;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
-    if (self->comm != NULL) {
+    if (self->ctrl != NULL) {
         PyErr_SetString(PyExc_RuntimeError, "OrderedCommitter is already initialized");
         return -1;
     }
@@ -166,13 +222,17 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         return -1;
     }
 
-    PyObject **items = (PyObject **)PyMem_Calloc((size_t)window + 1u, sizeof(PyObject *));
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)PyMem_Calloc(
+        (size_t)window + 1u, sizeof(_Atomic uintptr_t));
     uint32_t *free_stack = (uint32_t *)PyMem_Malloc((size_t)window * sizeof(uint32_t));
     if (items == NULL || free_stack == NULL) {
         if (items != NULL) PyMem_Free(items);
         if (free_stack != NULL) PyMem_Free(free_stack);
         PyErr_NoMemory();
         return -1;
+    }
+    for (uint32_t i = 0u; i <= window; ++i) {
+        atomic_init(&items[i], (uintptr_t)0);
     }
     for (uint32_t i = 0u; i < window; ++i) {
         free_stack[i] = window - i; /* pop order: 1, 2, ..., window */
@@ -200,18 +260,31 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         }
     }
 
-    PySluiceEngine *eng = (PySluiceEngine *)eng_obj;
-    PySluiceCQ *cq = (cq_obj != Py_None) ? (PySluiceCQ *)cq_obj : NULL;
+    py_committer_ctrl_t *ctrl = (py_committer_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_committer_ctrl_t));
+    if (ctrl == NULL) {
+        if (box != NULL) PyMem_RawFree(box);
+        PyMem_Free(items);
+        PyMem_Free(free_stack);
+        PyErr_NoMemory();
+        return -1;
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    slc_py_guard_init(&ctrl->guard);
 
-    if (!slc_py_guard_enter(&eng->guard)) {
+    py_engine_ctrl_t *eng_ctrl = ((PySluiceEngine *)eng_obj)->ctrl;
+    py_cq_ctrl_t *cq_ctrl = (cq_obj != Py_None) ? ((PySluiceCQ *)cq_obj)->ctrl : NULL;
+
+    if (eng_ctrl == NULL || !slc_py_guard_enter(&eng_ctrl->guard)) {
+        PyMem_RawFree(ctrl);
         if (box != NULL) PyMem_RawFree(box);
         PyMem_Free(items);
         PyMem_Free(free_stack);
         slc_py_set_closed_err(st, "Engine is closed");
         return -1;
     }
-    if (cq != NULL && !slc_py_guard_enter(&cq->guard)) {
-        slc_py_guard_leave(&eng->guard);
+    if (cq_obj != Py_None && (cq_ctrl == NULL || !slc_py_guard_enter(&cq_ctrl->guard))) {
+        slc_py_guard_leave(&eng_ctrl->guard);
+        PyMem_RawFree(ctrl);
         PyMem_RawFree(box);
         PyMem_Free(items);
         PyMem_Free(free_stack);
@@ -227,24 +300,25 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         opts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
         opts.sink_fn = py_committer_collect_sink;
         opts.destroy_artifact = NULL; /* ZERO Py_DECREF on Sluice threads! */
-        opts.sink_ctx = &self->sink_buf;
-        if (cq != NULL) {
-            opts.ready_cq_or_null = cq->cq;
+        opts.sink_ctx = &ctrl->sink_buf;
+        if (cq_ctrl != NULL) {
+            opts.ready_cq_or_null = cq_ctrl->cq;
             opts.ready_node_or_null = &box->ready_node;
             opts.ready_user_ctx = NULL;
             opts.ready_user_tag = (uint64_t)ready_user_tag;
         }
         slc_committer_t comm = NULL;
-        rc = slc_committer_create_ex(eng->engine, &opts, &comm);
+        rc = slc_committer_create_ex(eng_ctrl->engine, &opts, &comm);
         if (rc == SLC_OK) {
-            self->comm = comm;
+            ctrl->comm = comm;
         }
     }
 
-    if (cq != NULL) slc_py_guard_leave(&cq->guard);
-    slc_py_guard_leave(&eng->guard);
+    if (cq_ctrl != NULL) slc_py_guard_leave(&cq_ctrl->guard);
+    slc_py_guard_leave(&eng_ctrl->guard);
 
     if (rc != SLC_OK) {
+        PyMem_RawFree(ctrl);
         if (box != NULL) PyMem_RawFree(box);
         PyMem_Free(items);
         PyMem_Free(free_stack);
@@ -252,19 +326,27 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         return -1;
     }
 
+    py_engine_ctrl_retain(eng_ctrl);
+    ctrl->engine_ctrl = eng_ctrl;
+    if (cq_ctrl != NULL) {
+        py_cq_ctrl_retain(cq_ctrl);
+        ctrl->cq_ctrl = cq_ctrl;
+    }
+    ctrl->ready_box = box;
+
+    /* Publish window before items (release) so committer_traverse() sees valid window. */
     self->window = window;
     self->free_top = window;
-    self->items = items;
+    self->slots_closed = 0u;
     self->free_stack = free_stack;
-    self->ready_box = box;
-    self->engine_obj = Py_NewRef(eng_obj);
-    self->cq_obj = (cq_obj != Py_None) ? Py_NewRef(cq_obj) : NULL;
-    slc_py_guard_init(&self->guard);
+    atomic_store_explicit(&self->items, (uintptr_t)items, memory_order_release);
+    self->ctrl = ctrl;
     return 0;
 }
 
 static PyObject *committer_get_closed(PySluiceCommitter *self, void *closure) {
-    return PyBool_FromLong(slc_py_guard_is_closed(&self->guard) ? 1 : 0);
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
 
 static PyObject *committer_try_submit(PySluiceCommitter *self, PyObject *args) {
@@ -275,7 +357,8 @@ static PyObject *committer_try_submit(PySluiceCommitter *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "KO:try_submit", &ordinal, &obj)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "OrderedCommitter is closed");
     }
 
@@ -283,25 +366,27 @@ static PyObject *committer_try_submit(PySluiceCommitter *self, PyObject *args) {
     PyObject *rollback = NULL;
     int full = 0;
     int closed_inner = 0;
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_load_explicit(
+        &self->items, memory_order_acquire);
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    if (self->items == NULL || self->free_stack == NULL) {
+    if (self->slots_closed != 0u || items == NULL || self->free_stack == NULL) {
         closed_inner = 1;
     } else if (self->free_top == 0u) {
         full = 1;
     } else {
         uint32_t sid = self->free_stack[--self->free_top];
-        self->items[sid] = Py_NewRef(obj);
-        rc = slc_committer_try_submit(self->comm, (uint64_t)ordinal, (void *)(uintptr_t)sid);
+        atomic_store_explicit(&items[sid], (uintptr_t)Py_NewRef(obj), memory_order_release);
+        rc = slc_committer_try_submit(ctrl->comm, (uint64_t)ordinal, (void *)(uintptr_t)sid);
         if (rc != SLC_OK) {
-            rollback = self->items[sid];
-            self->items[sid] = NULL;
+            rollback = (PyObject *)atomic_exchange_explicit(
+                &items[sid], (uintptr_t)0, memory_order_acq_rel);
             self->free_stack[self->free_top++] = sid;
         }
     }
     Py_END_CRITICAL_SECTION();
 
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
     Py_XDECREF(rollback);
 
     if (closed_inner) {
@@ -322,11 +407,12 @@ static PyObject *committer_finish(PySluiceCommitter *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "K:finish", &final_total)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "OrderedCommitter is closed");
     }
-    slc_err_t rc = slc_committer_finish(self->comm, (uint64_t)final_total);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_committer_finish(ctrl->comm, (uint64_t)final_total);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_committer_finish");
     }
@@ -341,7 +427,8 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:drain_ready", kwlist, &max_obj)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "OrderedCommitter is closed");
     }
 
@@ -349,11 +436,11 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
     if (max_obj != Py_None) {
         long long m = PyLong_AsLongLong(max_obj);
         if (m == -1 && PyErr_Occurred()) {
-            slc_py_guard_leave(&self->guard);
+            slc_py_guard_leave(&ctrl->guard);
             return NULL;
         }
         if (m < 1) {
-            slc_py_guard_leave(&self->guard);
+            slc_py_guard_leave(&ctrl->guard);
             PyErr_SetString(PyExc_ValueError, "max_items must be >= 1");
             return NULL;
         }
@@ -363,7 +450,7 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
     }
 
     if (atomic_exchange_explicit(&self->drain_busy, 1u, memory_order_acq_rel) != 0u) {
-        slc_py_guard_leave(&self->guard);
+        slc_py_guard_leave(&ctrl->guard);
         return slc_py_set_err(st, SLC_ERR_BUSY, "concurrent drain_ready() in progress");
     }
 
@@ -374,22 +461,25 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
         entries = (py_commit_entry_t *)PyMem_Malloc((size_t)cap * sizeof(py_commit_entry_t));
         if (entries == NULL) {
             atomic_store_explicit(&self->drain_busy, 0u, memory_order_release);
-            slc_py_guard_leave(&self->guard);
+            slc_py_guard_leave(&ctrl->guard);
             return PyErr_NoMemory();
         }
         entries_heap = 1;
     }
 
-    self->sink_buf.entries = entries;
-    self->sink_buf.cap = (size_t)cap;
-    self->sink_buf.count = 0u;
+    ctrl->sink_buf.entries = entries;
+    ctrl->sink_buf.cap = (size_t)cap;
+    ctrl->sink_buf.count = 0u;
 
     uint32_t drained = 0u;
-    slc_err_t rc = slc_committer_drain_ready(self->comm, cap, &drained);
-    size_t got = self->sink_buf.count;
-    self->sink_buf.entries = NULL;
-    self->sink_buf.cap = 0u;
-    self->sink_buf.count = 0u;
+    slc_err_t rc = slc_committer_drain_ready(ctrl->comm, cap, &drained);
+    size_t got = ctrl->sink_buf.count;
+    ctrl->sink_buf.entries = NULL;
+    ctrl->sink_buf.cap = 0u;
+    ctrl->sink_buf.count = 0u;
+
+    _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_load_explicit(
+        &self->items, memory_order_acquire);
 
     PyObject *stack_popped[64];
     PyObject **popped = stack_popped;
@@ -402,17 +492,17 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
                 PyObject *tmp = NULL;
                 uint32_t sid = entries[i].slot_id;
                 Py_BEGIN_CRITICAL_SECTION(self);
-                if (self->items != NULL && self->free_stack != NULL &&
+                if (self->slots_closed == 0u && items != NULL && self->free_stack != NULL &&
                     sid >= 1u && sid <= self->window) {
-                    tmp = self->items[sid];
-                    self->items[sid] = NULL;
+                    tmp = (PyObject *)atomic_exchange_explicit(
+                        &items[sid], (uintptr_t)0, memory_order_acq_rel);
                     self->free_stack[self->free_top++] = sid;
                 }
                 Py_END_CRITICAL_SECTION();
                 Py_XDECREF(tmp);
             }
             atomic_store_explicit(&self->drain_busy, 0u, memory_order_release);
-            slc_py_guard_leave(&self->guard);
+            slc_py_guard_leave(&ctrl->guard);
             if (entries_heap) PyMem_Free(entries);
             return PyErr_NoMemory();
         }
@@ -422,10 +512,10 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
     Py_BEGIN_CRITICAL_SECTION(self);
     for (size_t i = 0u; i < got; ++i) {
         uint32_t sid = entries[i].slot_id;
-        if (self->items != NULL && self->free_stack != NULL &&
+        if (self->slots_closed == 0u && items != NULL && self->free_stack != NULL &&
             sid >= 1u && sid <= self->window) {
-            popped[i] = self->items[sid];
-            self->items[sid] = NULL;
+            popped[i] = (PyObject *)atomic_exchange_explicit(
+                &items[sid], (uintptr_t)0, memory_order_acq_rel);
             self->free_stack[self->free_top++] = sid;
         } else {
             popped[i] = NULL;
@@ -434,7 +524,7 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
     Py_END_CRITICAL_SECTION();
 
     atomic_store_explicit(&self->drain_busy, 0u, memory_order_release);
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (rc != SLC_OK) {
         for (size_t i = 0u; i < got; ++i) {
@@ -484,15 +574,16 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
 
 static PyObject *committer_stats(PySluiceCommitter *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "OrderedCommitter is closed");
     }
     slc_committer_stats_t s;
     memset(&s, 0, sizeof(s));
     s.struct_size = (uint32_t)sizeof(s);
     s.abi_version = SLC_COMMITTER_STATS_ABI_VERSION;
-    slc_err_t rc = slc_committer_get_stats(self->comm, &s);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_committer_get_stats(ctrl->comm, &s);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_committer_get_stats");
     }
@@ -516,7 +607,11 @@ static PyObject *committer_stats(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
 
 static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&self->guard);
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL) {
+        Py_RETURN_NONE;
+    }
+    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&ctrl->guard);
     if (cs == SLC_PY_CLOSE_ALREADY_CLOSED) {
         Py_RETURN_NONE;
     }
@@ -525,26 +620,33 @@ static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
                               "cannot close OrderedCommitter while concurrent operations are in flight");
     }
 
-    slc_err_t rc = slc_committer_destroy(self->comm);
+    slc_err_t rc = slc_committer_destroy(ctrl->comm);
     if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-        self->comm = NULL;
+        ctrl->comm = NULL;
         /* Lifetime A: retire ready_node_box via FIFO fence on ready_cq (or CQ destroy list). */
-        if (self->ready_box != NULL) {
-            py_ready_node_box_t *box = self->ready_box;
-            self->ready_box = NULL;
-            if (self->cq_obj != NULL) {
-                slc_py_cq_retire_ready_box((PySluiceCQ *)self->cq_obj, box);
+        py_ready_node_box_t *box = ctrl->ready_box;
+        ctrl->ready_box = NULL;
+        py_cq_ctrl_t *cqc = ctrl->cq_ctrl;
+        ctrl->cq_ctrl = NULL;
+        py_engine_ctrl_t *ec = ctrl->engine_ctrl;
+        ctrl->engine_ctrl = NULL;
+
+        if (box != NULL) {
+            if (cqc != NULL) {
+                slc_py_cq_retire_ready_box(cqc, box);
             } else {
                 PyMem_RawFree(box);
             }
         }
         /* All Py_DECREF run strictly on the calling Python thread. */
         committer_release_slot_table(self);
-        slc_py_guard_finish_closed(&self->guard);
+        slc_py_guard_finish_closed(&ctrl->guard);
+        py_cq_ctrl_release(cqc);
+        py_engine_ctrl_release(ec);
         Py_RETURN_NONE;
     }
 
-    slc_py_guard_abort_close(&self->guard);
+    slc_py_guard_abort_close(&ctrl->guard);
     return slc_py_set_err(st, rc, "slc_committer_destroy");
 }
 

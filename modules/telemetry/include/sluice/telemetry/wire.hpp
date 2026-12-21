@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -34,6 +35,11 @@ public:
 
     void write_raw(const void* ptr, std::size_t len) {
         if (len != 0u) {
+            if (aliases_buf(ptr, len)) {
+                std::string copy(static_cast<const char*>(ptr), len);
+                buf_.append(copy.data(), copy.size());
+                return;
+            }
             buf_.append(static_cast<const char*>(ptr), len);
         }
     }
@@ -108,6 +114,13 @@ public:
     }
 
     void write_bytes(uint32_t field_number, const void* ptr, std::size_t len) {
+        if (aliases_buf(ptr, len)) {
+            std::string copy(static_cast<const char*>(ptr), len);
+            write_tag(field_number, 2u);
+            write_varint(static_cast<uint64_t>(len));
+            buf_.append(copy.data(), copy.size());
+            return;
+        }
         write_tag(field_number, 2u);
         write_varint(static_cast<uint64_t>(len));
         write_raw(ptr, len);
@@ -129,6 +142,17 @@ public:
         if (count == 0u) {
             return;
         }
+        if (aliases_buf(vals, count * sizeof(uint64_t))) {
+            std::string copy(reinterpret_cast<const char*>(vals), count * sizeof(uint64_t));
+            write_tag(field_number, 2u);
+            write_varint(static_cast<uint64_t>(count * 8u));
+            for (std::size_t i = 0u; i < count; ++i) {
+                uint64_t v = 0u;
+                std::memcpy(&v, copy.data() + i * sizeof(uint64_t), sizeof(uint64_t));
+                write_fixed64_le(v);
+            }
+            return;
+        }
         write_tag(field_number, 2u);
         write_varint(static_cast<uint64_t>(count * 8u));
         for (std::size_t i = 0u; i < count; ++i) {
@@ -138,6 +162,17 @@ public:
 
     void write_packed_double(uint32_t field_number, const double* vals, std::size_t count) {
         if (count == 0u) {
+            return;
+        }
+        if (aliases_buf(vals, count * sizeof(double))) {
+            std::string copy(reinterpret_cast<const char*>(vals), count * sizeof(double));
+            write_tag(field_number, 2u);
+            write_varint(static_cast<uint64_t>(count * 8u));
+            for (std::size_t i = 0u; i < count; ++i) {
+                double v = 0.0;
+                std::memcpy(&v, copy.data() + i * sizeof(double), sizeof(double));
+                write_double_le(v);
+            }
             return;
         }
         write_tag(field_number, 2u);
@@ -153,6 +188,17 @@ public:
     }
 
 private:
+    bool aliases_buf(const void* ptr, std::size_t len) const noexcept {
+        if (ptr == nullptr || len == 0u || buf_.empty()) {
+            return false;
+        }
+        const char* const p = static_cast<const char*>(ptr);
+        const char* const b_begin = buf_.data();
+        const char* const b_end = b_begin + buf_.size();
+        return std::less_equal<const char*>{}(b_begin, p) &&
+               std::less<const char*>{}(p, b_end);
+    }
+
     std::string buf_;
 };
 

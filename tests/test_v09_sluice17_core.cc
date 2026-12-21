@@ -456,16 +456,16 @@ void test_cq_stats_concurrent() {
         }
     });
 
-    std::vector<slc_cq_node_t> nodes(kProducers);
+    std::vector<slc_cq_node_t> prod_nodes(static_cast<size_t>(kProducers));
     for (int p = 0; p < kProducers; ++p) {
-        T17_CHECK(slc_cq_node_init(&nodes[p], sizeof(nodes[p])) == SLC_OK);
+        T17_CHECK(slc_cq_node_init(&prod_nodes[static_cast<size_t>(p)], sizeof(slc_cq_node_t)) == SLC_OK);
     }
 
     std::vector<std::thread> producers;
     producers.reserve(kProducers);
     for (int p = 0; p < kProducers; ++p) {
         producers.emplace_back([&, p]() {
-            slc_cq_node_t& node = nodes[p];
+            slc_cq_node_t& node = prod_nodes[static_cast<size_t>(p)];
             for (int i = 0; i < kPerProducer; ++i) {
                 while (slc_cq_post(cq, &node, nullptr, static_cast<uint64_t>(p * 1000 + i), SLC_OK) ==
                        SLC_ERR_BUSY) {
@@ -622,6 +622,249 @@ void test_fork_poisoning() {
 }
 #endif
 
+void test_issue69_timer_destroy_during_callback_and_rearm() {
+    slc_engine_options_t eopts{};
+    T17_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+    eopts.compute_threads = 2u;
+    slc_engine_t eng = nullptr;
+    T17_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+    /* 1. Deterministic destroy-during-callback MUST return SLC_ERR_BUSY and keep TimerCore alive */
+    {
+        struct BlockCtx {
+            std::atomic<int> entered{0};
+            std::atomic<int> allow_exit{0};
+            std::atomic<int> exited{0};
+        } bctx;
+
+        slc_timer_options_t topts{};
+        T17_CHECK(slc_timer_options_init(&topts, sizeof(topts)) == SLC_OK);
+        topts.cb_or_null = [](void* raw, slc_err_t ec, uint64_t) {
+            auto* c = static_cast<BlockCtx*>(raw);
+            T17_CHECK(ec == SLC_OK);
+            c->entered.store(1, std::memory_order_release);
+            wait_until_atomic(c->allow_exit, 1);
+            c->exited.store(1, std::memory_order_release);
+        };
+        slc_timer_t t = nullptr;
+        T17_CHECK(slc_timer_create(eng, &topts, &t) == SLC_OK);
+        T17_CHECK(slc_timer_arm_after_ms(t, 0u, &bctx, 11u) == SLC_OK);
+
+        wait_until_atomic(bctx.entered, 1);
+        for (int i = 0; i < 8; ++i) {
+            T17_CHECK(slc_timer_destroy(t) == SLC_ERR_BUSY);
+        }
+
+        /* Concurrent cancel + destroy while callback is in flight: cancel succeeds (not armed),
+         * destroy MUST consistently return SLC_ERR_BUSY without freeing TimerCore. */
+        std::atomic<int> cancel_ok{1};
+        std::atomic<int> destroy_busy_ok{1};
+        std::thread t_cancel([t, &cancel_ok]() {
+            for (int i = 0; i < 32; ++i) {
+                bool wa = true;
+                if (slc_timer_cancel(t, &wa) != SLC_OK || wa) {
+                    cancel_ok.store(0, std::memory_order_relaxed);
+                }
+            }
+        });
+        std::thread t_destroy([t, &destroy_busy_ok]() {
+            for (int i = 0; i < 32; ++i) {
+                if (slc_timer_destroy(t) != SLC_ERR_BUSY) {
+                    destroy_busy_ok.store(0, std::memory_order_relaxed);
+                }
+            }
+        });
+        t_cancel.join();
+        t_destroy.join();
+        T17_CHECK(cancel_ok.load() == 1);
+        T17_CHECK(destroy_busy_ok.load() == 1);
+
+        bctx.allow_exit.store(1, std::memory_order_release);
+        wait_until_atomic(bctx.exited, 1);
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        slc_err_t drc = SLC_ERR_BUSY;
+        while ((drc = slc_timer_destroy(t)) == SLC_ERR_BUSY &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::yield();
+        }
+        T17_CHECK(drc == SLC_OK);
+    }
+
+    /* 2. Deterministic callback self-rearm + concurrent destroy:
+     *    destroy() during callback MUST return SLC_ERR_BUSY, MUST NOT disarm the re-armed timer,
+     *    and the second fire MUST still deliver with generation safety. */
+    {
+        struct SelfRearmCtx {
+            slc_timer_t timer = nullptr;
+            std::atomic<int> entered1{0};
+            std::atomic<int> allow_rearm{0};
+            std::atomic<int> rearmed{0};
+            std::atomic<int> allow_exit1{0};
+            std::atomic<int> fires{0};
+            std::atomic<int> rearm_rc{SLC_ERR_INTERNAL};
+            std::atomic<uint64_t> last_tag{0u};
+        } rctx;
+
+        slc_timer_options_t topts{};
+        T17_CHECK(slc_timer_options_init(&topts, sizeof(topts)) == SLC_OK);
+        topts.cb_or_null = [](void* raw, slc_err_t ec, uint64_t tag) {
+            auto* c = static_cast<SelfRearmCtx*>(raw);
+            T17_CHECK(ec == SLC_OK);
+            c->last_tag.store(tag, std::memory_order_relaxed);
+            const int n = c->fires.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                c->entered1.store(1, std::memory_order_release);
+                wait_until_atomic(c->allow_rearm, 1);
+                c->rearm_rc.store(slc_timer_arm_after_ms(c->timer, 1u, c, 202u),
+                                  std::memory_order_relaxed);
+                c->rearmed.store(1, std::memory_order_release);
+                wait_until_atomic(c->allow_exit1, 1);
+            }
+        };
+        slc_timer_t t = nullptr;
+        T17_CHECK(slc_timer_create(eng, &topts, &t) == SLC_OK);
+        rctx.timer = t;
+        T17_CHECK(slc_timer_arm_after_ms(t, 0u, &rctx, 101u) == SLC_OK);
+
+        wait_until_atomic(rctx.entered1, 1);
+        T17_CHECK(slc_timer_destroy(t) == SLC_ERR_BUSY);
+        rctx.allow_rearm.store(1, std::memory_order_release);
+        wait_until_atomic(rctx.rearmed, 1);
+        T17_CHECK(rctx.rearm_rc.load() == SLC_OK);
+        /* Still in flight after self-rearm: destroy MUST return BUSY and leave re-armed timer intact. */
+        T17_CHECK(slc_timer_destroy(t) == SLC_ERR_BUSY);
+        rctx.allow_exit1.store(1, std::memory_order_release);
+
+        wait_until_atomic(rctx.fires, 2);
+        T17_CHECK(rctx.last_tag.load() == 202u);
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        slc_err_t drc = SLC_ERR_BUSY;
+        while ((drc = slc_timer_destroy(t)) == SLC_ERR_BUSY &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::yield();
+        }
+        T17_CHECK(drc == SLC_OK);
+    }
+
+    /* 3. Multi-round chaos: concurrent fire + self-rearm + cancel + destroy */
+    for (int round = 0; round < 64; ++round) {
+        struct ChaosCtx {
+            slc_timer_t timer = nullptr;
+            std::atomic<int> fires{0};
+            std::atomic<int> stop_rearm{0};
+        } cctx;
+
+        slc_timer_options_t topts{};
+        T17_CHECK(slc_timer_options_init(&topts, sizeof(topts)) == SLC_OK);
+        topts.cb_or_null = [](void* raw, slc_err_t ec, uint64_t tag) {
+            auto* c = static_cast<ChaosCtx*>(raw);
+            if (ec != SLC_OK) {
+                return;
+            }
+            const int n = c->fires.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n < 3 && c->stop_rearm.load(std::memory_order_acquire) == 0) {
+                const slc_err_t rc = slc_timer_arm_after_ms(c->timer, 0u, c, tag + 1u);
+                T17_CHECK(rc == SLC_OK || rc == SLC_ERR_ENGINE_CLOSING);
+            }
+        };
+        slc_timer_t t = nullptr;
+        T17_CHECK(slc_timer_create(eng, &topts, &t) == SLC_OK);
+        cctx.timer = t;
+        T17_CHECK(slc_timer_arm_after_ms(t, 0u, &cctx, static_cast<uint64_t>(round * 10)) == SLC_OK);
+
+        if ((round & 1) == 0) {
+            bool wa = false;
+            T17_CHECK(slc_timer_cancel(t, &wa) == SLC_OK);
+        }
+        cctx.stop_rearm.store(1, std::memory_order_release);
+
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        slc_err_t drc = SLC_ERR_BUSY;
+        while ((drc = slc_timer_destroy(t)) == SLC_ERR_BUSY &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::yield();
+        }
+        T17_CHECK(drc == SLC_OK);
+    }
+
+    T17_CHECK(slc_engine_destroy(eng, 2000u) == SLC_OK);
+}
+
+#if defined(NDEBUG)
+void test_issue69_cq_release_concurrent_drain_guard() {
+    slc_cq_options_t opts{};
+    T17_CHECK(slc_cq_options_init(&opts, sizeof(opts)) == SLC_OK);
+    slc_cq_t cq = nullptr;
+    T17_CHECK(slc_cq_create(&opts, &cq) == SLC_OK);
+
+    constexpr size_t kTotal = 2048u;
+    std::vector<slc_cq_node_t> nodes(kTotal);
+    for (size_t i = 0u; i < kTotal; ++i) {
+        T17_CHECK(slc_cq_node_init(&nodes[i], sizeof(nodes[i])) == SLC_OK);
+        T17_CHECK(slc_cq_post(cq, &nodes[i], nullptr, static_cast<uint64_t>(i + 1u), SLC_OK) == SLC_OK);
+    }
+
+    std::vector<std::atomic<int>> seen(kTotal);
+    for (size_t i = 0u; i < kTotal; ++i) {
+        seen[i].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<size_t> total_drained{0u};
+    std::atomic<uint64_t> transient_rejects{0u};
+    std::atomic<int> start_go{0};
+
+    constexpr int kConsumers = 4;
+    std::vector<std::thread> consumers;
+    consumers.reserve(kConsumers);
+    for (int tid = 0; tid < kConsumers; ++tid) {
+        consumers.emplace_back([cq, &seen, &total_drained, &transient_rejects, &start_go]() {
+            while (start_go.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+            slc_cq_event_t evs[4];
+            while (total_drained.load(std::memory_order_acquire) < kTotal) {
+                uint32_t fl = 0u;
+                const size_t n = slc_cq_drain(cq, evs, 4u, &fl);
+                if (n == 0u) {
+                    if ((fl & SLC_CQ_FLAG_TRANSIENT_EMPTY) != 0u) {
+                        transient_rejects.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    std::this_thread::yield();
+                    continue;
+                }
+                for (size_t j = 0u; j < n; ++j) {
+                    const uint64_t tag = evs[j].user_tag;
+                    T17_CHECK(tag >= 1u && tag <= kTotal);
+                    const int prev = seen[tag - 1u].fetch_add(1, std::memory_order_relaxed);
+                    T17_CHECK(prev == 0);
+                }
+                total_drained.fetch_add(n, std::memory_order_acq_rel);
+            }
+        });
+    }
+
+    start_go.store(1, std::memory_order_release);
+    for (auto& th : consumers) {
+        th.join();
+    }
+
+    T17_CHECK(total_drained.load(std::memory_order_acquire) == kTotal);
+    for (size_t i = 0u; i < kTotal; ++i) {
+        T17_CHECK(seen[i].load(std::memory_order_relaxed) == 1);
+    }
+    /* Verify stats and clean destruction after concurrent misuse */
+    slc_cq_stats_t st{};
+    st.struct_size = static_cast<uint32_t>(sizeof(st));
+    st.abi_version = SLC_ABI_VERSION_1_7;
+    T17_CHECK(slc_cq_get_stats(cq, &st) == SLC_OK);
+    T17_CHECK(st.posted_events == kTotal);
+    T17_CHECK(st.popped_events == kTotal);
+    T17_CHECK(st.active_bindings == 0u);
+    T17_CHECK(slc_cq_destroy(cq) == SLC_OK);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -631,6 +874,10 @@ int main() {
     test_timer_arm_op_and_cancel();
     test_cq_stats_concurrent();
     test_engine_latency_hist();
+    test_issue69_timer_destroy_during_callback_and_rearm();
+#if defined(NDEBUG)
+    test_issue69_cq_release_concurrent_drain_guard();
+#endif
 #if !defined(_WIN32)
     test_fork_poisoning();
 #endif

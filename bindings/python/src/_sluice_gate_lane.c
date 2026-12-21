@@ -17,24 +17,67 @@ static int dict_set_i64_gl(PyObject *d, const char *k, int64_t v) {
 }
 
 /* --------------------------------------------------------------------------
+ * ByteGate control block helpers
+ * -------------------------------------------------------------------------- */
+void py_gate_ctrl_release(py_gate_ctrl_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->gate != NULL) {
+        slc_gate_t g = c->gate;
+        c->gate = NULL;
+        (void)slc_gate_destroy(g);
+        slc_py_guard_finish_closed(&c->guard);
+    }
+    py_engine_ctrl_t *ec = c->engine_ctrl;
+    c->engine_ctrl = NULL;
+    py_engine_ctrl_release(ec);
+    PyMem_RawFree(c);
+}
+
+void py_gate_ctrl_release_token_blocking(py_gate_ctrl_t *c, slc_lease_token_t tok) {
+    if (c == NULL || tok == UINT64_C(0)) {
+        return;
+    }
+    for (;;) {
+        if (slc_py_guard_enter(&c->guard)) {
+            (void)slc_gate_release(c->gate, tok);
+            slc_py_guard_leave(&c->guard);
+            return;
+        }
+        if (slc_py_guard_is_closed(&c->guard)) {
+            return;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        slc_py_sleep_ms(1u);
+        Py_END_ALLOW_THREADS
+    }
+}
+
+/* --------------------------------------------------------------------------
  * Lease
  * -------------------------------------------------------------------------- */
 static int lease_traverse(PySluiceLease *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
-    Py_VISIT(self->gate_obj);
     return 0;
 }
 
 static int lease_clear(PySluiceLease *self) {
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok != UINT64_C(0) && self->gate_obj != NULL) {
-        PySluiceGate *g = (PySluiceGate *)self->gate_obj;
-        if (slc_py_guard_enter(&g->guard)) {
-            (void)slc_gate_release(g->gate, (slc_lease_token_t)tok);
-            slc_py_guard_leave(&g->guard);
+    py_gate_ctrl_t *ctrl = self->gate_ctrl;
+    if (ctrl != NULL &&
+        atomic_load_explicit(&self->token, memory_order_acquire) != UINT64_C(0)) {
+        if (slc_py_guard_enter(&ctrl->guard)) {
+            uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+            if (tok != UINT64_C(0)) {
+                (void)slc_gate_release(ctrl->gate, (slc_lease_token_t)tok);
+            }
+            slc_py_guard_leave(&ctrl->guard);
         }
+        /* If guard_enter failed (transient CLOSING), keep token & gate_ctrl intact for dealloc. */
     }
-    Py_CLEAR(self->gate_obj);
     return 0;
 }
 
@@ -42,20 +85,44 @@ static void lease_dealloc(PySluiceLease *self) {
     PyObject_GC_UnTrack(self);
     PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
     PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-    (void)lease_clear(self);
+    py_gate_ctrl_t *ctrl = self->gate_ctrl;
+    self->gate_ctrl = NULL;
+    if (ctrl != NULL) {
+        if (atomic_load_explicit(&self->token, memory_order_acquire) != UINT64_C(0)) {
+            for (;;) {
+                if (slc_py_guard_enter(&ctrl->guard)) {
+                    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+                    if (tok != UINT64_C(0)) {
+                        (void)slc_gate_release(ctrl->gate, (slc_lease_token_t)tok);
+                    }
+                    slc_py_guard_leave(&ctrl->guard);
+                    break;
+                }
+                if (slc_py_guard_is_closed(&ctrl->guard)) {
+                    atomic_store_explicit(&self->token, UINT64_C(0), memory_order_release);
+                    break;
+                }
+                Py_BEGIN_ALLOW_THREADS
+                slc_py_sleep_ms(1u);
+                Py_END_ALLOW_THREADS
+            }
+        }
+        py_gate_ctrl_release(ctrl);
+    }
     PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
     Py_DECREF(tp);
 }
 
-PyObject *slc_py_lease_new(sluice_mod_state_t *st, PyObject *gate_obj, slc_lease_token_t tok) {
+PyObject *slc_py_lease_new(sluice_mod_state_t *st, py_gate_ctrl_t *gate_ctrl, slc_lease_token_t tok) {
     PySluiceLease *self = (PySluiceLease *)st->lease_type->tp_alloc(st->lease_type, 0);
     if (self == NULL) {
         return NULL;
     }
     atomic_init(&self->token, (uint64_t)tok);
-    self->gate_obj = Py_NewRef(gate_obj);
+    py_gate_ctrl_retain(gate_ctrl);
+    self->gate_ctrl = gate_ctrl;
     return (PyObject *)self;
 }
 
@@ -70,22 +137,24 @@ static PyObject *lease_get_active(PySluiceLease *self, void *closure) {
 
 static PyObject *lease_release(PySluiceLease *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    py_gate_ctrl_t *ctrl = self->gate_ctrl;
+    if (atomic_load_explicit(&self->token, memory_order_acquire) == UINT64_C(0) ||
+        ctrl == NULL) {
+        Py_RETURN_FALSE;
+    }
+    if (!slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "ByteGate is closed");
+    }
     uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
     if (tok == UINT64_C(0)) {
+        slc_py_guard_leave(&ctrl->guard);
         Py_RETURN_FALSE;
-    }
-    if (self->gate_obj == NULL) {
-        Py_RETURN_FALSE;
-    }
-    PySluiceGate *g = (PySluiceGate *)self->gate_obj;
-    if (!slc_py_guard_enter(&g->guard)) {
-        return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_release(g->gate, (slc_lease_token_t)tok);
+    rc = slc_gate_release(ctrl->gate, (slc_lease_token_t)tok);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&g->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_release");
     }
@@ -98,19 +167,19 @@ static PyObject *lease_shrink(PySluiceLease *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "L:shrink", &new_bytes)) {
         return NULL;
     }
+    py_gate_ctrl_t *ctrl = self->gate_ctrl;
     uint64_t tok = atomic_load_explicit(&self->token, memory_order_acquire);
-    if (tok == UINT64_C(0) || self->gate_obj == NULL) {
+    if (tok == UINT64_C(0) || ctrl == NULL) {
         return slc_py_set_err(st, SLC_ERR_INVALID_ARG, "Lease already released");
     }
-    PySluiceGate *g = (PySluiceGate *)self->gate_obj;
-    if (!slc_py_guard_enter(&g->guard)) {
+    if (!slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_shrink_lease(g->gate, (slc_lease_token_t)tok, (int64_t)new_bytes);
+    rc = slc_gate_shrink_lease(ctrl->gate, (slc_lease_token_t)tok, (int64_t)new_bytes);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&g->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_shrink_lease");
     }
@@ -126,20 +195,20 @@ static PyObject *lease_try_resize(PySluiceLease *self, PyObject *args, PyObject 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "L|I:try_resize", kwlist, &new_bytes, &new_cls)) {
         return NULL;
     }
+    py_gate_ctrl_t *ctrl = self->gate_ctrl;
     uint64_t tok = atomic_load_explicit(&self->token, memory_order_acquire);
-    if (tok == UINT64_C(0) || self->gate_obj == NULL) {
+    if (tok == UINT64_C(0) || ctrl == NULL) {
         return slc_py_set_err(st, SLC_ERR_INVALID_ARG, "Lease already released");
     }
-    PySluiceGate *g = (PySluiceGate *)self->gate_obj;
-    if (!slc_py_guard_enter(&g->guard)) {
+    if (!slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_try_resize_lease(g->gate, (slc_lease_token_t)tok,
+    rc = slc_gate_try_resize_lease(ctrl->gate, (slc_lease_token_t)tok,
                                    (slc_lane_class_t)new_cls, (int64_t)new_bytes);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&g->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc == SLC_OK) {
         Py_RETURN_TRUE;
     }
@@ -201,25 +270,10 @@ PyType_Spec slc_py_lease_spec = {
  * -------------------------------------------------------------------------- */
 static int gate_traverse(PySluiceGate *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
-    Py_VISIT(self->engine_obj);
     return 0;
 }
 
 static int gate_clear(PySluiceGate *self) {
-    if (self->gate != NULL) {
-        if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
-            slc_err_t rc = slc_gate_destroy(self->gate);
-            if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-                self->gate = NULL;
-                slc_py_guard_finish_closed(&self->guard);
-            } else {
-                slc_py_guard_abort_close(&self->guard);
-            }
-        }
-    }
-    if (self->gate == NULL) {
-        Py_CLEAR(self->engine_obj);
-    }
     return 0;
 }
 
@@ -227,8 +281,11 @@ static void gate_dealloc(PySluiceGate *self) {
     PyObject_GC_UnTrack(self);
     PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
     PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-    (void)gate_clear(self);
-    Py_CLEAR(self->engine_obj);
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_gate_ctrl_release(ctrl);
+    }
     PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
@@ -238,9 +295,7 @@ static void gate_dealloc(PySluiceGate *self) {
 static PyObject *gate_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PySluiceGate *self = (PySluiceGate *)type->tp_alloc(type, 0);
     if (self != NULL) {
-        slc_py_guard_init(&self->guard);
-        self->gate = NULL;
-        self->engine_obj = NULL;
+        self->ctrl = NULL;
     }
     return (PyObject *)self;
 }
@@ -271,7 +326,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     unsigned int prealloc_lease_slots = 0u;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (self->gate != NULL) {
+    if (self->ctrl != NULL) {
         PyErr_SetString(PyExc_RuntimeError, "ByteGate is already initialized");
         return -1;
     }
@@ -294,16 +349,28 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
         return -1;
     }
 
-    PySluiceEngine *eng = (PySluiceEngine *)eng_obj;
-    if (!slc_py_guard_enter(&eng->guard)) {
+    py_engine_ctrl_t *eng_ctrl = ((PySluiceEngine *)eng_obj)->ctrl;
+    if (eng_ctrl == NULL || !slc_py_guard_enter(&eng_ctrl->guard)) {
         slc_py_set_closed_err(st, "Engine is closed");
         return -1;
     }
 
+    py_gate_ctrl_t *ctrl = (py_gate_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_gate_ctrl_t));
+    if (ctrl == NULL) {
+        slc_py_guard_leave(&eng_ctrl->guard);
+        PyErr_NoMemory();
+        return -1;
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    slc_py_guard_init(&ctrl->guard);
+    ctrl->gate = NULL;
+    ctrl->engine_ctrl = NULL;
+
     slc_gate_options_t opts;
     slc_err_t rc = slc_gate_options_init(&opts, sizeof(opts));
     if (rc != SLC_OK) {
-        slc_py_guard_leave(&eng->guard);
+        slc_py_guard_leave(&eng_ctrl->guard);
+        PyMem_RawFree(ctrl);
         slc_py_set_err(st, rc, "slc_gate_options_init");
         return -1;
     }
@@ -318,21 +385,24 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     opts.prealloc_lease_slots = prealloc_lease_slots;
 
     slc_gate_t g = NULL;
-    rc = slc_gate_create_ex(eng->engine, &opts, &g);
-    slc_py_guard_leave(&eng->guard);
+    rc = slc_gate_create_ex(eng_ctrl->engine, &opts, &g);
+    slc_py_guard_leave(&eng_ctrl->guard);
     if (rc != SLC_OK) {
+        PyMem_RawFree(ctrl);
         slc_py_set_err(st, rc, "slc_gate_create_ex");
         return -1;
     }
 
-    self->gate = g;
-    self->engine_obj = Py_NewRef(eng_obj);
-    slc_py_guard_init(&self->guard);
+    py_engine_ctrl_retain(eng_ctrl);
+    ctrl->gate = g;
+    ctrl->engine_ctrl = eng_ctrl;
+    self->ctrl = ctrl;
     return 0;
 }
 
 static PyObject *gate_get_closed(PySluiceGate *self, void *closure) {
-    return PyBool_FromLong(slc_py_guard_is_closed(&self->guard) ? 1 : 0);
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
 
 static PyObject *gate_acquire(PySluiceGate *self, PyObject *args, PyObject *kwds) {
@@ -346,27 +416,25 @@ static PyObject *gate_acquire(PySluiceGate *self, PyObject *args, PyObject *kwds
                                      &est_bytes, &cls, &ordinal)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
 
     slc_lease_token_t tok = 0u;
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_acquire_sync(self->gate, NULL, ordinal, (slc_lane_class_t)cls,
+    rc = slc_gate_acquire_sync(ctrl->gate, NULL, ordinal, (slc_lane_class_t)cls,
                                (int64_t)est_bytes, &tok);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_acquire_sync");
     }
-    PyObject *lease = slc_py_lease_new(st, (PyObject *)self, tok);
+    PyObject *lease = slc_py_lease_new(st, ctrl, tok);
     if (lease == NULL) {
-        if (slc_py_guard_enter(&self->guard)) {
-            (void)slc_gate_release(self->gate, tok);
-            slc_py_guard_leave(&self->guard);
-        }
+        py_gate_ctrl_release_token_blocking(ctrl, tok);
         return NULL;
     }
     return lease;
@@ -383,25 +451,23 @@ static PyObject *gate_try_acquire(PySluiceGate *self, PyObject *args, PyObject *
                                      &est_bytes, &cls, &ordinal)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_lease_token_t tok = 0u;
-    slc_err_t rc = slc_gate_try_acquire(self->gate, NULL, ordinal,
+    slc_err_t rc = slc_gate_try_acquire(ctrl->gate, NULL, ordinal,
                                         (slc_lane_class_t)cls, (int64_t)est_bytes, &tok);
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc == SLC_ERR_BUSY) {
         Py_RETURN_NONE;
     }
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_try_acquire");
     }
-    PyObject *lease = slc_py_lease_new(st, (PyObject *)self, tok);
+    PyObject *lease = slc_py_lease_new(st, ctrl, tok);
     if (lease == NULL) {
-        if (slc_py_guard_enter(&self->guard)) {
-            (void)slc_gate_release(self->gate, tok);
-            slc_py_guard_leave(&self->guard);
-        }
+        py_gate_ctrl_release_token_blocking(ctrl, tok);
         return NULL;
     }
     return lease;
@@ -437,31 +503,34 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
         return NULL;
     }
 
-    PySluiceCQ *cq = (PySluiceCQ *)cq_obj;
-    PySluiceOpBox *box = slc_py_op_box_new(st, cq_obj, (PyObject *)self,
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    py_cq_ctrl_t *cq_ctrl = ((PySluiceCQ *)cq_obj)->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "ByteGate is closed");
+    }
+    if (cq_ctrl == NULL || !slc_py_guard_enter(&cq_ctrl->guard)) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "CompletionQueue is closed");
+    }
+
+    PySluiceOpBox *box = slc_py_op_box_new(st, cq_ctrl, (void *)ctrl,
                                            (uint64_t)op_id, PY_OP_KIND_GATE);
     if (box == NULL) {
+        slc_py_guard_leave(&cq_ctrl->guard);
+        slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
 
-    if (!slc_py_guard_enter(&self->guard)) {
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
-        Py_DECREF(box);
-        return slc_py_set_closed_err(st, "ByteGate is closed");
-    }
-    if (!slc_py_guard_enter(&cq->guard)) {
-        slc_py_guard_leave(&self->guard);
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
-        Py_DECREF(box);
-        return slc_py_set_closed_err(st, "CompletionQueue is closed");
-    }
+    py_op_pin_t *pin = box->pin;
+    /* Retain CQ-owned pin ref BEFORE submitting so concurrent cq.drain() cannot UAF. */
+    py_op_pin_retain(pin);
 
     slc_op_attrs_t attrs;
     slc_err_t rc = slc_op_attrs_init(&attrs, sizeof(attrs));
     if (rc == SLC_OK) {
         attrs.priority_key = (uint64_t)priority_key;
         attrs.queue_deadline_ms = (uint64_t)queue_deadline_ms;
-        attrs.cq_or_null = cq->cq;
+        attrs.cq_or_null = cq_ctrl->cq;
         attrs.user_tag = (uint64_t)op_id;
         attrs.trace_id = (uint64_t)trace_id;
     }
@@ -470,21 +539,19 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
     slc_op_t op = NULL;
     if (rc == SLC_OK) {
         rc = slc_gate_acquire_async_ex(
-            self->gate, NULL, ordinal, (slc_lane_class_t)cls, (int64_t)est_bytes,
-            &attrs, &box->storage, NULL, (void *)box, &tok, &op);
+            ctrl->gate, NULL, ordinal, (slc_lane_class_t)cls, (int64_t)est_bytes,
+            &attrs, &pin->storage, NULL, (void *)pin, &tok, &op);
     }
-    slc_py_guard_leave(&cq->guard);
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&cq_ctrl->guard);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (rc == SLC_OK) {
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
+        atomic_store_explicit(&pin->drained, 1u, memory_order_release);
+        py_op_pin_release(pin); /* release unused CQ ref */
         Py_DECREF(box);
-        PyObject *lease = slc_py_lease_new(st, (PyObject *)self, tok);
+        PyObject *lease = slc_py_lease_new(st, ctrl, tok);
         if (lease == NULL) {
-            if (slc_py_guard_enter(&self->guard)) {
-                (void)slc_gate_release(self->gate, tok);
-                slc_py_guard_leave(&self->guard);
-            }
+            py_gate_ctrl_release_token_blocking(ctrl, tok);
             return NULL;
         }
         PyObject *res = PyTuple_Pack(2, lease, Py_None);
@@ -492,13 +559,14 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
         return res;
     }
     if (rc == SLC_PENDING) {
-        box->op = op;
+        atomic_store_explicit(&pin->op, (uintptr_t)op, memory_order_release);
         PyObject *res = PyTuple_Pack(2, Py_None, (PyObject *)box);
         Py_DECREF(box);
         return res;
     }
 
-    atomic_store_explicit(&box->drained, 1u, memory_order_release);
+    atomic_store_explicit(&pin->drained, 1u, memory_order_release);
+    py_op_pin_release(pin); /* release unused CQ ref */
     Py_DECREF(box);
     return slc_py_set_err(st, rc, "slc_gate_acquire_async_ex");
 }
@@ -510,14 +578,15 @@ static PyObject *gate_set_budget(PySluiceGate *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "LL:set_budget", &total_bytes, &fast_reserve_bytes)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_set_budget(self->gate, (int64_t)total_bytes, (int64_t)fast_reserve_bytes);
+    rc = slc_gate_set_budget(ctrl->gate, (int64_t)total_bytes, (int64_t)fast_reserve_bytes);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_set_budget");
     }
@@ -526,15 +595,16 @@ static PyObject *gate_set_budget(PySluiceGate *self, PyObject *args) {
 
 static PyObject *gate_stats(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_gate_stats_t s;
     memset(&s, 0, sizeof(s));
     s.struct_size = (uint32_t)sizeof(s);
     s.abi_version = SLC_GATE_STATS_ABI_VERSION;
-    slc_err_t rc = slc_gate_get_stats(self->gate, &s);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_gate_get_stats(ctrl->gate, &s);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_get_stats");
     }
@@ -561,15 +631,16 @@ static PyObject *gate_stats(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
 
 static PyObject *gate_latency(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
     slc_latency_hist_t h;
     memset(&h, 0, sizeof(h));
     h.struct_size = (uint32_t)sizeof(h);
     h.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
-    slc_err_t rc = slc_gate_get_latency(self->gate, &h);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_gate_get_latency(ctrl->gate, &h);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_gate_get_latency");
     }
@@ -578,7 +649,11 @@ static PyObject *gate_latency(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) 
 
 static PyObject *gate_close(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&self->guard);
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL) {
+        Py_RETURN_NONE;
+    }
+    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&ctrl->guard);
     if (cs == SLC_PY_CLOSE_ALREADY_CLOSED) {
         Py_RETURN_NONE;
     }
@@ -586,13 +661,16 @@ static PyObject *gate_close(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
         return slc_py_set_err(st, SLC_ERR_BUSY,
                               "cannot close ByteGate while concurrent operations are in flight");
     }
-    slc_err_t rc = slc_gate_destroy(self->gate);
+    slc_err_t rc = slc_gate_destroy(ctrl->gate);
     if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-        self->gate = NULL;
-        slc_py_guard_finish_closed(&self->guard);
+        ctrl->gate = NULL;
+        py_engine_ctrl_t *ec = ctrl->engine_ctrl;
+        ctrl->engine_ctrl = NULL;
+        slc_py_guard_finish_closed(&ctrl->guard);
+        py_engine_ctrl_release(ec);
         Py_RETURN_NONE;
     }
-    slc_py_guard_abort_close(&self->guard);
+    slc_py_guard_abort_close(&ctrl->guard);
     return slc_py_set_err(st, rc, "slc_gate_destroy");
 }
 
@@ -622,7 +700,10 @@ static PyObject *gate_wrap_lease(PySluiceGate *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "lease token must be non-zero");
         return NULL;
     }
-    return slc_py_lease_new(st, (PyObject *)self, (slc_lease_token_t)tok);
+    if (self->ctrl == NULL) {
+        return slc_py_set_closed_err(st, "ByteGate is closed");
+    }
+    return slc_py_lease_new(st, self->ctrl, (slc_lease_token_t)tok);
 }
 
 static PyMethodDef gate_methods[] = {
@@ -665,24 +746,67 @@ PyType_Spec slc_py_gate_spec = {
 };
 
 /* --------------------------------------------------------------------------
+ * ResourceLane control block helpers
+ * -------------------------------------------------------------------------- */
+void py_lane_ctrl_release(py_lane_ctrl_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->lane != NULL) {
+        slc_lane_t ln = c->lane;
+        c->lane = NULL;
+        (void)slc_lane_destroy(ln);
+        slc_py_guard_finish_closed(&c->guard);
+    }
+    py_engine_ctrl_t *ec = c->engine_ctrl;
+    c->engine_ctrl = NULL;
+    py_engine_ctrl_release(ec);
+    PyMem_RawFree(c);
+}
+
+void py_lane_ctrl_release_token_blocking(py_lane_ctrl_t *c, slc_permit_token_t tok) {
+    if (c == NULL || tok == UINT64_C(0)) {
+        return;
+    }
+    for (;;) {
+        if (slc_py_guard_enter(&c->guard)) {
+            (void)slc_lane_release_permit(c->lane, tok);
+            slc_py_guard_leave(&c->guard);
+            return;
+        }
+        if (slc_py_guard_is_closed(&c->guard)) {
+            return;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        slc_py_sleep_ms(1u);
+        Py_END_ALLOW_THREADS
+    }
+}
+
+/* --------------------------------------------------------------------------
  * Permit
  * -------------------------------------------------------------------------- */
 static int permit_traverse(PySluicePermit *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
-    Py_VISIT(self->lane_obj);
     return 0;
 }
 
 static int permit_clear(PySluicePermit *self) {
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok != UINT64_C(0) && self->lane_obj != NULL) {
-        PySluiceLane *ln = (PySluiceLane *)self->lane_obj;
-        if (slc_py_guard_enter(&ln->guard)) {
-            (void)slc_lane_release_permit(ln->lane, (slc_permit_token_t)tok);
-            slc_py_guard_leave(&ln->guard);
+    py_lane_ctrl_t *ctrl = self->lane_ctrl;
+    if (ctrl != NULL &&
+        atomic_load_explicit(&self->token, memory_order_acquire) != UINT64_C(0)) {
+        if (slc_py_guard_enter(&ctrl->guard)) {
+            uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+            if (tok != UINT64_C(0)) {
+                (void)slc_lane_release_permit(ctrl->lane, (slc_permit_token_t)tok);
+            }
+            slc_py_guard_leave(&ctrl->guard);
         }
+        /* If guard_enter failed (transient CLOSING), keep token & lane_ctrl intact for dealloc. */
     }
-    Py_CLEAR(self->lane_obj);
     return 0;
 }
 
@@ -690,21 +814,45 @@ static void permit_dealloc(PySluicePermit *self) {
     PyObject_GC_UnTrack(self);
     PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
     PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-    (void)permit_clear(self);
+    py_lane_ctrl_t *ctrl = self->lane_ctrl;
+    self->lane_ctrl = NULL;
+    if (ctrl != NULL) {
+        if (atomic_load_explicit(&self->token, memory_order_acquire) != UINT64_C(0)) {
+            for (;;) {
+                if (slc_py_guard_enter(&ctrl->guard)) {
+                    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+                    if (tok != UINT64_C(0)) {
+                        (void)slc_lane_release_permit(ctrl->lane, (slc_permit_token_t)tok);
+                    }
+                    slc_py_guard_leave(&ctrl->guard);
+                    break;
+                }
+                if (slc_py_guard_is_closed(&ctrl->guard)) {
+                    atomic_store_explicit(&self->token, UINT64_C(0), memory_order_release);
+                    break;
+                }
+                Py_BEGIN_ALLOW_THREADS
+                slc_py_sleep_ms(1u);
+                Py_END_ALLOW_THREADS
+            }
+        }
+        py_lane_ctrl_release(ctrl);
+    }
     PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
     Py_DECREF(tp);
 }
 
-PyObject *slc_py_permit_new(sluice_mod_state_t *st, PyObject *lane_obj, const slc_lane_permit_t *p) {
+PyObject *slc_py_permit_new(sluice_mod_state_t *st, py_lane_ctrl_t *lane_ctrl, const slc_lane_permit_t *p) {
     PySluicePermit *self = (PySluicePermit *)st->permit_type->tp_alloc(st->permit_type, 0);
     if (self == NULL) {
         return NULL;
     }
     atomic_init(&self->token, (uint64_t)p->token);
     self->permit_id = p->permit_id;
-    self->lane_obj = Py_NewRef(lane_obj);
+    py_lane_ctrl_retain(lane_ctrl);
+    self->lane_ctrl = lane_ctrl;
     return (PyObject *)self;
 }
 
@@ -723,19 +871,24 @@ static PyObject *permit_get_active(PySluicePermit *self, void *closure) {
 
 static PyObject *permit_release(PySluicePermit *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
-    if (tok == UINT64_C(0) || self->lane_obj == NULL) {
+    py_lane_ctrl_t *ctrl = self->lane_ctrl;
+    if (atomic_load_explicit(&self->token, memory_order_acquire) == UINT64_C(0) ||
+        ctrl == NULL) {
         Py_RETURN_FALSE;
     }
-    PySluiceLane *ln = (PySluiceLane *)self->lane_obj;
-    if (!slc_py_guard_enter(&ln->guard)) {
+    if (!slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
+    }
+    uint64_t tok = atomic_exchange_explicit(&self->token, UINT64_C(0), memory_order_acq_rel);
+    if (tok == UINT64_C(0)) {
+        slc_py_guard_leave(&ctrl->guard);
+        Py_RETURN_FALSE;
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_lane_release_permit(ln->lane, (slc_permit_token_t)tok);
+    rc = slc_lane_release_permit(ctrl->lane, (slc_permit_token_t)tok);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&ln->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_lane_release_permit");
     }
@@ -870,25 +1023,10 @@ static void sync_permit_waiter_wait(sync_permit_waiter_t *w) {
  * -------------------------------------------------------------------------- */
 static int lane_traverse(PySluiceLane *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
-    Py_VISIT(self->engine_obj);
     return 0;
 }
 
 static int lane_clear(PySluiceLane *self) {
-    if (self->lane != NULL) {
-        if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
-            slc_err_t rc = slc_lane_destroy(self->lane);
-            if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-                self->lane = NULL;
-                slc_py_guard_finish_closed(&self->guard);
-            } else {
-                slc_py_guard_abort_close(&self->guard);
-            }
-        }
-    }
-    if (self->lane == NULL) {
-        Py_CLEAR(self->engine_obj);
-    }
     return 0;
 }
 
@@ -896,8 +1034,11 @@ static void lane_dealloc(PySluiceLane *self) {
     PyObject_GC_UnTrack(self);
     PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
     PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-    (void)lane_clear(self);
-    Py_CLEAR(self->engine_obj);
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_lane_ctrl_release(ctrl);
+    }
     PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
@@ -907,9 +1048,7 @@ static void lane_dealloc(PySluiceLane *self) {
 static PyObject *lane_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PySluiceLane *self = (PySluiceLane *)type->tp_alloc(type, 0);
     if (self != NULL) {
-        slc_py_guard_init(&self->guard);
-        self->lane = NULL;
-        self->engine_obj = NULL;
+        self->ctrl = NULL;
     }
     return (PyObject *)self;
 }
@@ -934,7 +1073,7 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     int enable_latency = 0;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (self->lane != NULL) {
+    if (self->ctrl != NULL) {
         PyErr_SetString(PyExc_RuntimeError, "ResourceLane is already initialized");
         return -1;
     }
@@ -950,16 +1089,28 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
         return -1;
     }
 
-    PySluiceEngine *eng = (PySluiceEngine *)eng_obj;
-    if (!slc_py_guard_enter(&eng->guard)) {
+    py_engine_ctrl_t *eng_ctrl = ((PySluiceEngine *)eng_obj)->ctrl;
+    if (eng_ctrl == NULL || !slc_py_guard_enter(&eng_ctrl->guard)) {
         slc_py_set_closed_err(st, "Engine is closed");
         return -1;
     }
 
+    py_lane_ctrl_t *ctrl = (py_lane_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_lane_ctrl_t));
+    if (ctrl == NULL) {
+        slc_py_guard_leave(&eng_ctrl->guard);
+        PyErr_NoMemory();
+        return -1;
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    slc_py_guard_init(&ctrl->guard);
+    ctrl->lane = NULL;
+    ctrl->engine_ctrl = NULL;
+
     slc_lane_options_t opts;
     slc_err_t rc = slc_lane_options_init(&opts, sizeof(opts));
     if (rc != SLC_OK) {
-        slc_py_guard_leave(&eng->guard);
+        slc_py_guard_leave(&eng_ctrl->guard);
+        PyMem_RawFree(ctrl);
         slc_py_set_err(st, rc, "slc_lane_options_init");
         return -1;
     }
@@ -972,21 +1123,24 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     opts.flags = SLC_LANE_FLAG_PERMIT_TOKEN | (enable_latency ? SLC_FLAG_LATENCY_HIST : 0u);
 
     slc_lane_t ln = NULL;
-    rc = slc_lane_create_ex(eng->engine, &opts, &ln);
-    slc_py_guard_leave(&eng->guard);
+    rc = slc_lane_create_ex(eng_ctrl->engine, &opts, &ln);
+    slc_py_guard_leave(&eng_ctrl->guard);
     if (rc != SLC_OK) {
+        PyMem_RawFree(ctrl);
         slc_py_set_err(st, rc, "slc_lane_create_ex");
         return -1;
     }
 
-    self->lane = ln;
-    self->engine_obj = Py_NewRef(eng_obj);
-    slc_py_guard_init(&self->guard);
+    py_engine_ctrl_retain(eng_ctrl);
+    ctrl->lane = ln;
+    ctrl->engine_ctrl = eng_ctrl;
+    self->ctrl = ctrl;
     return 0;
 }
 
 static PyObject *lane_get_closed(PySluiceLane *self, void *closure) {
-    return PyBool_FromLong(slc_py_guard_is_closed(&self->guard) ? 1 : 0);
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
 
 static PyObject *lane_try_acquire_permit(PySluiceLane *self, PyObject *args, PyObject *kwds) {
@@ -998,25 +1152,23 @@ static PyObject *lane_try_acquire_permit(PySluiceLane *self, PyObject *args, PyO
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|II:try_acquire_permit", kwlist, &cls, &ordinal)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
     slc_lane_permit_t p;
     memset(&p, 0, sizeof(p));
-    slc_err_t rc = slc_lane_try_acquire_permit(self->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_lane_try_acquire_permit(ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc == SLC_ERR_BUSY) {
         Py_RETURN_NONE;
     }
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_lane_try_acquire_permit");
     }
-    PyObject *obj = slc_py_permit_new(st, (PyObject *)self, &p);
+    PyObject *obj = slc_py_permit_new(st, ctrl, &p);
     if (obj == NULL) {
-        if (slc_py_guard_enter(&self->guard)) {
-            (void)slc_lane_release_permit(self->lane, p.token);
-            slc_py_guard_leave(&self->guard);
-        }
+        py_lane_ctrl_release_token_blocking(ctrl, p.token);
         return NULL;
     }
     return obj;
@@ -1036,7 +1188,8 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
             &cls, &ordinal, &priority_key, &queue_deadline_ms, &trace_id)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
 
@@ -1046,7 +1199,7 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
     int wait_init_err = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_lane_try_acquire_permit(self->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
+    rc = slc_lane_try_acquire_permit(ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
     if (rc == SLC_ERR_BUSY) {
         sync_permit_waiter_t waiter;
         if (sync_permit_waiter_init(&waiter) != 0) {
@@ -1072,7 +1225,7 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
                     attrs.user_tag = UINT64_C(1);
                     attrs.trace_id = (uint64_t)trace_id;
                     rc = slc_lane_acquire_permit_async(
-                        self->lane, NULL, ordinal, (slc_lane_class_t)cls,
+                        ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls,
                         &attrs, &storage, NULL, &p, &op);
                 }
                 if (rc == SLC_PENDING) {
@@ -1106,7 +1259,7 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
     }
     Py_END_ALLOW_THREADS
 
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (wait_init_err) {
         PyErr_SetString(PyExc_RuntimeError, "failed to initialize sync permit waiter");
@@ -1115,12 +1268,9 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "acquire_permit");
     }
-    PyObject *obj = slc_py_permit_new(st, (PyObject *)self, &p);
+    PyObject *obj = slc_py_permit_new(st, ctrl, &p);
     if (obj == NULL) {
-        if (slc_py_guard_enter(&self->guard)) {
-            (void)slc_lane_release_permit(self->lane, p.token);
-            slc_py_guard_leave(&self->guard);
-        }
+        py_lane_ctrl_release_token_blocking(ctrl, p.token);
         return NULL;
     }
     return obj;
@@ -1155,31 +1305,34 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
         return NULL;
     }
 
-    PySluiceCQ *cq = (PySluiceCQ *)cq_obj;
-    PySluiceOpBox *box = slc_py_op_box_new(st, cq_obj, (PyObject *)self,
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    py_cq_ctrl_t *cq_ctrl = ((PySluiceCQ *)cq_obj)->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "ResourceLane is closed");
+    }
+    if (cq_ctrl == NULL || !slc_py_guard_enter(&cq_ctrl->guard)) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "CompletionQueue is closed");
+    }
+
+    PySluiceOpBox *box = slc_py_op_box_new(st, cq_ctrl, (void *)ctrl,
                                            (uint64_t)op_id, PY_OP_KIND_LANE);
     if (box == NULL) {
+        slc_py_guard_leave(&cq_ctrl->guard);
+        slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
 
-    if (!slc_py_guard_enter(&self->guard)) {
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
-        Py_DECREF(box);
-        return slc_py_set_closed_err(st, "ResourceLane is closed");
-    }
-    if (!slc_py_guard_enter(&cq->guard)) {
-        slc_py_guard_leave(&self->guard);
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
-        Py_DECREF(box);
-        return slc_py_set_closed_err(st, "CompletionQueue is closed");
-    }
+    py_op_pin_t *pin = box->pin;
+    /* Retain CQ-owned pin ref BEFORE submitting so concurrent cq.drain() cannot UAF. */
+    py_op_pin_retain(pin);
 
     slc_op_attrs_t attrs;
     slc_err_t rc = slc_op_attrs_init(&attrs, sizeof(attrs));
     if (rc == SLC_OK) {
         attrs.priority_key = (uint64_t)priority_key;
         attrs.queue_deadline_ms = (uint64_t)queue_deadline_ms;
-        attrs.cq_or_null = cq->cq;
+        attrs.cq_or_null = cq_ctrl->cq;
         attrs.user_tag = (uint64_t)op_id;
         attrs.trace_id = (uint64_t)trace_id;
     }
@@ -1189,21 +1342,19 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
     slc_op_t op = NULL;
     if (rc == SLC_OK) {
         rc = slc_lane_acquire_permit_async(
-            self->lane, NULL, ordinal, (slc_lane_class_t)cls,
-            &attrs, &box->storage, (void *)box, &p, &op);
+            ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls,
+            &attrs, &pin->storage, (void *)pin, &p, &op);
     }
-    slc_py_guard_leave(&cq->guard);
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&cq_ctrl->guard);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (rc == SLC_OK) {
-        atomic_store_explicit(&box->drained, 1u, memory_order_release);
+        atomic_store_explicit(&pin->drained, 1u, memory_order_release);
+        py_op_pin_release(pin); /* release unused CQ ref */
         Py_DECREF(box);
-        PyObject *permit = slc_py_permit_new(st, (PyObject *)self, &p);
+        PyObject *permit = slc_py_permit_new(st, ctrl, &p);
         if (permit == NULL) {
-            if (slc_py_guard_enter(&self->guard)) {
-                (void)slc_lane_release_permit(self->lane, p.token);
-                slc_py_guard_leave(&self->guard);
-            }
+            py_lane_ctrl_release_token_blocking(ctrl, p.token);
             return NULL;
         }
         PyObject *res = PyTuple_Pack(2, permit, Py_None);
@@ -1211,13 +1362,14 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
         return res;
     }
     if (rc == SLC_PENDING) {
-        box->op = op;
+        atomic_store_explicit(&pin->op, (uintptr_t)op, memory_order_release);
         PyObject *res = PyTuple_Pack(2, Py_None, (PyObject *)box);
         Py_DECREF(box);
         return res;
     }
 
-    atomic_store_explicit(&box->drained, 1u, memory_order_release);
+    atomic_store_explicit(&pin->drained, 1u, memory_order_release);
+    py_op_pin_release(pin); /* release unused CQ ref */
     Py_DECREF(box);
     return slc_py_set_err(st, rc, "slc_lane_acquire_permit_async");
 }
@@ -1229,14 +1381,15 @@ static PyObject *lane_set_limit(PySluiceLane *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "II:set_limit", &active_limit, &fast_reserve)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_lane_set_limit(self->lane, active_limit, fast_reserve);
+    rc = slc_lane_set_limit(ctrl->lane, active_limit, fast_reserve);
     Py_END_ALLOW_THREADS
-    slc_py_guard_leave(&self->guard);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_lane_set_limit");
     }
@@ -1245,15 +1398,16 @@ static PyObject *lane_set_limit(PySluiceLane *self, PyObject *args) {
 
 static PyObject *lane_stats(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
     slc_lane_stats_t s;
     memset(&s, 0, sizeof(s));
     s.struct_size = (uint32_t)sizeof(s);
     s.abi_version = SLC_LANE_STATS_ABI_VERSION;
-    slc_err_t rc = slc_lane_get_stats(self->lane, &s);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_lane_get_stats(ctrl->lane, &s);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_lane_get_stats");
     }
@@ -1277,7 +1431,8 @@ static PyObject *lane_stats(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
 
 static PyObject *lane_latency(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
     slc_latency_hist_t wh, eh;
@@ -1287,8 +1442,8 @@ static PyObject *lane_latency(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) 
     wh.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
     eh.struct_size = (uint32_t)sizeof(eh);
     eh.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
-    slc_err_t rc = slc_lane_get_latency(self->lane, &wh, &eh);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_lane_get_latency(ctrl->lane, &wh, &eh);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_lane_get_latency");
     }
@@ -1307,7 +1462,11 @@ static PyObject *lane_latency(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) 
 
 static PyObject *lane_close(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&self->guard);
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL) {
+        Py_RETURN_NONE;
+    }
+    slc_py_close_state_t cs = slc_py_guard_try_begin_close(&ctrl->guard);
     if (cs == SLC_PY_CLOSE_ALREADY_CLOSED) {
         Py_RETURN_NONE;
     }
@@ -1315,13 +1474,16 @@ static PyObject *lane_close(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
         return slc_py_set_err(st, SLC_ERR_BUSY,
                               "cannot close ResourceLane while concurrent operations are in flight");
     }
-    slc_err_t rc = slc_lane_destroy(self->lane);
+    slc_err_t rc = slc_lane_destroy(ctrl->lane);
     if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-        self->lane = NULL;
-        slc_py_guard_finish_closed(&self->guard);
+        ctrl->lane = NULL;
+        py_engine_ctrl_t *ec = ctrl->engine_ctrl;
+        ctrl->engine_ctrl = NULL;
+        slc_py_guard_finish_closed(&ctrl->guard);
+        py_engine_ctrl_release(ec);
         Py_RETURN_NONE;
     }
-    slc_py_guard_abort_close(&self->guard);
+    slc_py_guard_abort_close(&ctrl->guard);
     return slc_py_set_err(st, rc, "slc_lane_destroy");
 }
 
@@ -1352,11 +1514,14 @@ static PyObject *lane_wrap_permit(PySluiceLane *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "permit token must be non-zero");
         return NULL;
     }
+    if (self->ctrl == NULL) {
+        return slc_py_set_closed_err(st, "ResourceLane is closed");
+    }
     slc_lane_permit_t p;
     memset(&p, 0, sizeof(p));
     p.token = (slc_permit_token_t)tok;
     p.permit_id = permit_id;
-    return slc_py_permit_new(st, (PyObject *)self, &p);
+    return slc_py_permit_new(st, self->ctrl, &p);
 }
 
 static PyMethodDef lane_methods[] = {

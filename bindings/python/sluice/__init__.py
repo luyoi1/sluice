@@ -2,8 +2,16 @@
 
 from enum import IntEnum, IntFlag
 import json
+import os
 from pathlib import Path
+import sys
 from typing import Any, Iterable, Mapping, Optional, Union
+
+_DLL_DIR_HANDLE = None
+if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+    _pkg_dir = Path(__file__).resolve().parent
+    if _pkg_dir.is_dir():
+        _DLL_DIR_HANDLE = os.add_dll_directory(str(_pkg_dir))
 
 from ._sluice_ext import (
     ByteGate,

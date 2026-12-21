@@ -19,10 +19,29 @@
 #include <utility>
 #include <vector>
 
+#ifndef SLUICE_TELEMETRY_SCOPE_VERSION
+#define SLUICE_TELEMETRY_SCOPE_VERSION "0.12.0"
+#endif
+
 namespace sluice {
 namespace telemetry {
 
 namespace otlp_detail {
+
+inline uint64_t mix64(uint64_t v) noexcept {
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    return v ^ (v >> 31u);
+}
+
+inline uint64_t hash_string_view(std::string_view s) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 0x100000001B3ULL;
+    }
+    return mix64(h);
+}
 
 inline void append_json_escaped(std::string& out, std::string_view s) {
     out.push_back('"');
@@ -496,7 +515,10 @@ struct OtlpSpan {
     std::vector<OtlpSpanLink> links;
 };
 
-inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, std::size_t count) {
+inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events,
+                                               std::size_t count,
+                                               std::string_view service_name = "sluice",
+                                               uint64_t instance_salt = 0u) {
     std::vector<OtlpSpan> spans;
     if (events == nullptr || count == 0u) {
         return spans;
@@ -527,13 +549,35 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, 
         return a < b;
     });
 
+    // Deterministic content-derived batch fingerprint + optional instance_salt
+    // prevents cross-batch span_id/trace_id collisions without global mutable state.
+    uint64_t batch_fp = mix64(hash_string_view(service_name) ^
+                              mix64(instance_salt) ^
+                              (static_cast<uint64_t>(count) * 0x9E3779B97F4A7C15ULL));
+    for (std::size_t idx : order) {
+        const auto& ev = events[idx];
+        const uint64_t ev_sig =
+            mix64(ev.event_seq ^ ev.ts_ns) ^
+            mix64((static_cast<uint64_t>(ev.obj_id) << 32u) |
+                  (static_cast<uint64_t>(ev.primitive) << 16u) |
+                  static_cast<uint64_t>(ev.kind)) ^
+            mix64(ev.ticket_id ^ ev.cause_id ^ pftrace_detail::exact_ordinal64(ev));
+        batch_fp = mix64(batch_fp ^ ev_sig);
+    }
+
     // First pass: map every cause_id -> trigger SpanLink target
     std::map<uint64_t, std::pair<std::array<uint8_t, 16>, std::array<uint8_t, 8>>> cause_targets;
     for (std::size_t idx : order) {
         const auto& ev = events[idx];
         if (ev.kind == SLC_TRACE_EV_CANCEL_TRIGGER && ev.cause_id != 0u) {
-            const auto tid = make_trace_id(0x534C554943450001ULL, ev.cause_id);
-            const auto sid = make_span_id(ev.cause_id ^ (uint64_t{0xC0CA1100} << 32u));
+            const uint64_t trig_mix =
+                mix64(batch_fp ^ ev.ts_ns ^ ev.event_seq ^
+                      (static_cast<uint64_t>(ev.obj_id) << 32u));
+            const auto tid = make_trace_id(
+                0x534C554943450001ULL ^ mix64(instance_salt ^ batch_fp),
+                mix64(ev.cause_id ^ trig_mix));
+            const auto sid = make_span_id(
+                mix64(ev.cause_id) ^ trig_mix ^ (uint64_t{0xC0CA1100} << 32u));
             cause_targets[ev.cause_id] = {tid, sid};
 
             OtlpSpan sp;
@@ -565,17 +609,49 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, 
         sp.links.push_back(std::move(lnk));
     };
 
-    // Second pass: pair stage spans + emit cancelled victim spans with Span.links -> cause trigger
+    // Second pass: pair stage spans + emit cancelled victim spans with Span.links -> cause trigger.
+    // OrderedCommitter uses separate maps for CommitWindow (keyed by ticket_id) and
+    // CommitReorder (keyed by obj_id + exact_ordinal64), matching pftrace.hpp.
     std::map<std::tuple<uint8_t, uint32_t, uint64_t>, slc_trace_event_t> open_wait;
+    std::map<std::tuple<uint8_t, uint32_t, uint64_t>, slc_trace_event_t> commit_window_open;
+    std::map<std::pair<uint32_t, uint64_t>, slc_trace_event_t> commit_reorder_open;
     std::map<std::tuple<uint8_t, uint32_t, uint64_t>, slc_trace_event_t> open_exec;
     uint64_t span_seq = 1u;
 
     auto emit_pair_span = [&](std::string_view name, const slc_trace_event_t& st,
                               const slc_trace_event_t& en) {
         OtlpSpan sp;
-        const uint64_t tlo = (st.trace_id != 0u) ? st.trace_id : (st.ticket_id != 0u ? st.ticket_id : span_seq);
-        sp.trace_id = make_trace_id(static_cast<uint64_t>(st.group_id), tlo);
-        sp.span_id = make_span_id(span_seq++ ^ (static_cast<uint64_t>(st.primitive) << 48u));
+        const uint64_t seq_val = span_seq++;
+        const uint64_t ord64 = pftrace_detail::exact_ordinal64(st);
+        const bool st_has_biz_tid =
+            (st.trace_id != 0u) && ((st.flags & SLC_TRACE_FLAG_ORD64_IN_TRACE_ID) == 0u);
+        const bool en_has_biz_tid =
+            (en.trace_id != 0u) && ((en.flags & SLC_TRACE_FLAG_ORD64_IN_TRACE_ID) == 0u);
+        if (st_has_biz_tid || en_has_biz_tid) {
+            const uint64_t biz_tid = st_has_biz_tid ? st.trace_id : en.trace_id;
+            const uint64_t thi =
+                static_cast<uint64_t>(st.group_id) ^
+                (instance_salt != 0u ? mix64(instance_salt) : 0u);
+            sp.trace_id = make_trace_id(thi, biz_tid);
+        } else {
+            const uint64_t thi =
+                batch_fp ^
+                mix64((static_cast<uint64_t>(st.group_id) << 32u) |
+                      static_cast<uint64_t>(st.obj_id));
+            const uint64_t tlo =
+                mix64((st.ticket_id != 0u ? st.ticket_id : seq_val) ^
+                      st.event_seq ^ st.ts_ns ^
+                      (static_cast<uint64_t>(st.primitive) << 48u));
+            sp.trace_id = make_trace_id(thi, tlo);
+        }
+        const uint64_t span_seed =
+            mix64(batch_fp ^ seq_val) ^
+            mix64(st.ts_ns ^ (en.ts_ns << 1u)) ^
+            mix64(st.event_seq ^
+                  (static_cast<uint64_t>(st.obj_id) << 32u) ^
+                  (static_cast<uint64_t>(st.primitive) << 48u)) ^
+            mix64(st.ticket_id ^ ord64 ^ hash_string_view(name));
+        sp.span_id = make_span_id(span_seed);
         sp.name = std::string(name);
         sp.start_time_unix_nano = st.ts_ns;
         sp.end_time_unix_nano = (en.ts_ns >= st.ts_ns) ? en.ts_ns : st.ts_ns;
@@ -583,7 +659,7 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, 
         sp.status_code = is_err ? 2u : 1u;
         sp.attrs.push_back(ia("sluice.ticket_id", static_cast<int64_t>(st.ticket_id)));
         sp.attrs.push_back(ia("sluice.obj_id", static_cast<int64_t>(st.obj_id)));
-        sp.attrs.push_back(ia("sluice.ordinal", static_cast<int64_t>(pftrace_detail::exact_ordinal64(st))));
+        sp.attrs.push_back(ia("sluice.ordinal", static_cast<int64_t>(ord64)));
         sp.attrs.push_back(ia("sluice.status_code", static_cast<int64_t>(en.status_code)));
         const uint64_t cause = (en.cause_id != 0u) ? en.cause_id : st.cause_id;
         if (cause != 0u) {
@@ -596,6 +672,63 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, 
     for (std::size_t idx : order) {
         const auto& ev = events[idx];
         const auto key = std::make_tuple(ev.primitive, ev.obj_id, ev.ticket_id);
+        if (ev.primitive == SLC_TRACE_PRIM_COMMITTER) {
+            const uint64_t ord64 = pftrace_detail::exact_ordinal64(ev);
+            const auto rkey = std::make_pair(ev.obj_id, ord64);
+            if (ev.kind == SLC_TRACE_EV_WAITING &&
+                ev.wait_reason == SLC_WAIT_REASON_COMMITTER_REORDER_GAP) {
+                commit_reorder_open[rkey] = ev;
+            } else if (ev.kind == SLC_TRACE_EV_WAITING && ev.ticket_id != 0u &&
+                       ev.wait_reason == SLC_WAIT_REASON_COMMITTER_WINDOW) {
+                commit_window_open[key] = ev;
+            } else if (ev.kind == SLC_TRACE_EV_WOKEN && ev.ticket_id != 0u) {
+                auto it = commit_window_open.find(key);
+                if (it != commit_window_open.end()) {
+                    emit_pair_span("CommitWindow", it->second, ev);
+                    commit_window_open.erase(it);
+                }
+            } else if (ev.kind == SLC_TRACE_EV_STARTED) {
+                auto it = commit_reorder_open.find(rkey);
+                if (it != commit_reorder_open.end()) {
+                    emit_pair_span("CommitReorder", it->second, ev);
+                    commit_reorder_open.erase(it);
+                }
+                if (ev.ticket_id != 0u) {
+                    open_exec[key] = ev;
+                }
+            } else if (ev.kind == SLC_TRACE_EV_FINISHED && ev.ticket_id != 0u &&
+                       (ev.flags & SLC_TRACE_FLAG_SKIPPED_CANCELLED) == 0u) {
+                auto it = open_exec.find(key);
+                if (it != open_exec.end()) {
+                    emit_pair_span("Exec", it->second, ev);
+                    open_exec.erase(it);
+                }
+            } else if (ev.kind == SLC_TRACE_EV_CANCELLED) {
+                bool matched = false;
+                if (ev.ticket_id != 0u) {
+                    auto it = commit_window_open.find(key);
+                    if (it != commit_window_open.end()) {
+                        emit_pair_span("CommitWindow", it->second, ev);
+                        commit_window_open.erase(it);
+                        matched = true;
+                    }
+                }
+                if (!matched) {
+                    auto it = commit_reorder_open.find(rkey);
+                    if (it != commit_reorder_open.end()) {
+                        emit_pair_span("CommitReorder", it->second, ev);
+                        commit_reorder_open.erase(it);
+                        matched = true;
+                    }
+                }
+                if (!matched && ev.cause_id != 0u) {
+                    emit_pair_span(std::string(pftrace_detail::prim_name(ev.primitive)) + ":CANCELLED",
+                                   ev, ev);
+                }
+            }
+            continue;
+        }
+
         if (ev.kind == SLC_TRACE_EV_WAITING || ev.kind == SLC_TRACE_EV_ENQUEUED) {
             if (ev.ticket_id != 0u) {
                 open_wait[key] = ev;
@@ -608,7 +741,6 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events, 
                 if (ev.primitive == SLC_TRACE_PRIM_GATE) sname = "GateWait";
                 else if (ev.primitive == SLC_TRACE_PRIM_LANE) sname = "LaneWait";
                 else if (ev.primitive == SLC_TRACE_PRIM_ENGINE) sname = "QueueWait";
-                else if (ev.primitive == SLC_TRACE_PRIM_COMMITTER) sname = "CommitReorder";
                 emit_pair_span(sname, it->second, ev);
                 open_wait.erase(it);
             } else if (ev.kind == SLC_TRACE_EV_CANCELLED && ev.cause_id != 0u) {
@@ -643,7 +775,7 @@ inline std::string format_otlp_metrics_json(const TelemetrySnapshot& snap) {
 
     out.append("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[");
     otlp_detail::append_json_kv_str(out, "service.name", snap.service_name);
-    out.append("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"0.10.0\"},\"metrics\":[");
+    out.append("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"" SLUICE_TELEMETRY_SCOPE_VERSION "\"},\"metrics\":[");
 
     for (std::size_t mi = 0u; mi < metrics.size(); ++mi) {
         if (mi > 0u) out.push_back(',');
@@ -751,7 +883,7 @@ inline std::string encode_otlp_metrics_protobuf(const TelemetrySnapshot& snap) {
     {
         WireWriter scope;
         scope.write_string(1u, "sluice.telemetry");
-        scope.write_string(2u, "0.10.0");
+        scope.write_string(2u, SLUICE_TELEMETRY_SCOPE_VERSION);
         sm.write_message(1u, scope);
     }
 
@@ -826,14 +958,15 @@ inline std::string encode_otlp_metrics_protobuf(const TelemetrySnapshot& snap) {
 // Serialize TraceRing events as OTLP/JSON ExportTraceServiceRequest with cause_id -> Span.links.
 inline std::string format_otlp_traces_json(const slc_trace_event_t* events,
                                            std::size_t count,
-                                           std::string_view service_name = "sluice") {
-    const auto spans = otlp_detail::build_trace_spans(events, count);
+                                           std::string_view service_name = "sluice",
+                                           uint64_t instance_salt = 0u) {
+    const auto spans = otlp_detail::build_trace_spans(events, count, service_name, instance_salt);
     std::string out;
     out.reserve(4096u);
 
     out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
     otlp_detail::append_json_kv_str(out, "service.name", service_name);
-    out.append("]},\"scopeSpans\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"0.10.0\"},\"spans\":[");
+    out.append("]},\"scopeSpans\":[{\"scope\":{\"name\":\"sluice.telemetry\",\"version\":\"" SLUICE_TELEMETRY_SCOPE_VERSION "\"},\"spans\":[");
 
     for (std::size_t si = 0u; si < spans.size(); ++si) {
         if (si > 0u) out.push_back(',');
@@ -893,14 +1026,15 @@ inline std::string format_otlp_traces_json(const slc_trace_event_t* events,
 //   Status: code=3(varint)
 inline std::string encode_otlp_traces_protobuf(const slc_trace_event_t* events,
                                                std::size_t count,
-                                               std::string_view service_name = "sluice") {
-    const auto spans = otlp_detail::build_trace_spans(events, count);
+                                               std::string_view service_name = "sluice",
+                                               uint64_t instance_salt = 0u) {
+    const auto spans = otlp_detail::build_trace_spans(events, count, service_name, instance_salt);
 
     WireWriter ss;
     {
         WireWriter scope;
         scope.write_string(1u, "sluice.telemetry");
-        scope.write_string(2u, "0.10.0");
+        scope.write_string(2u, SLUICE_TELEMETRY_SCOPE_VERSION);
         ss.write_message(1u, scope);
     }
 

@@ -153,7 +153,8 @@ public:
         return StealStatus::success;
     }
 
-    // Bounded linearizable batch steal: loops single-element steal() up to min(max_steal, avail / 2).
+    // Best-effort batch steal: sequentially invokes linearizable single-element steal()
+    // up to min(max_steal, max(1, approx_avail / 2)) times, stopping on first empty or abort.
     [[nodiscard]] std::size_t steal_batch(MicroTask* out, std::size_t max_steal) noexcept {
         if (max_steal == 0u || out == nullptr) {
             return 0u;

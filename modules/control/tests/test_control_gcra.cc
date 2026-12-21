@@ -284,12 +284,39 @@ void test_concurrent_admission() noexcept {
     CHECK(rejected.load(std::memory_order_relaxed) == 800u - kBurst);
 }
 
+void test_sub_ns_burst_rounding() noexcept {
+    // rate=5, period=2, burst=3 => P/R = 0.4 ns/unit.
+    // Previously ceil(3*2/5)=2 ns and ceil(2*2/5)=1 ns allowed two cost=2 acquires (4 > 3)!
+    auto r1 = GcraRateLimiter::create(GcraConfig{5u, 2u, 3u});
+    CHECK(r1.has_value());
+    GcraRateLimiter lim1 = std::move(*r1);
+    CHECK(lim1.try_acquire(100u, 2u).allowed);
+    const GcraDecision d_over = lim1.try_acquire(100u, 2u);
+    CHECK(!d_over.allowed);
+    CHECK(!d_over.exceeds_burst);
+    CHECK(d_over.retry_after_ns > 0u);
+
+    // Full-burst single acquire from idle must still succeed, then block further instantaneous acquires.
+    lim1.reset();
+    CHECK(lim1.try_acquire(200u, 3u).allowed);
+    CHECK(!lim1.try_acquire(200u, 1u).allowed);
+
+    // rate=1000, period=100, burst=11 => P/R = 0.1 ns/unit.
+    // Two cost=10 acquires at the same instant would total 20 > 11 and must be rejected.
+    auto r2 = GcraRateLimiter::create(GcraConfig{1000u, 100u, 11u});
+    CHECK(r2.has_value());
+    GcraRateLimiter lim2 = std::move(*r2);
+    CHECK(lim2.try_acquire(500u, 10u).allowed);
+    CHECK(!lim2.try_acquire(500u, 10u).allowed);
+}
+
 } // namespace
 
 int main() {
     test_validation();
     test_burst_and_pacing();
     test_exceeds_burst_and_u128_precision();
+    test_sub_ns_burst_rounding();
     test_concurrent_admission();
     std::printf("PASS: test_control_gcra\n");
     return 0;

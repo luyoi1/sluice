@@ -5,12 +5,14 @@
 #include <sluice/cxx/expected.hpp>
 #include <sluice/cxx/gate.hpp>
 #include <sluice/cxx/span.hpp>
+#include <sluice/cxx/timer.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/leased_io.hpp>
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/tcp.hpp>
 #include <sluice/net/timeout.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -100,6 +102,129 @@ namespace http_detail {
     }
     out = val;
     return true;
+}
+
+[[nodiscard]] inline bool is_valid_header_value(TextView v) noexcept {
+    for (std::size_t i = 0u; i < v.size; ++i) {
+        const unsigned char c = static_cast<unsigned char>(v.data[i]);
+        if (c == '\r' || c == '\n' || c == '\0' || (c < 0x20u && c != '\t') || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_reserved_response_header(TextView name) noexcept {
+    return name.iequals_ascii(TextView::literal("Content-Length")) ||
+           name.iequals_ascii(TextView::literal("Transfer-Encoding")) ||
+           name.iequals_ascii(TextView::literal("Content-Type")) ||
+           name.iequals_ascii(TextView::literal("Connection")) ||
+           name.iequals_ascii(TextView::literal("Host")) ||
+           name.iequals_ascii(TextView::literal("Trailer")) ||
+           name.iequals_ascii(TextView::literal("Upgrade")) ||
+           name.iequals_ascii(TextView::literal("Keep-Alive")) ||
+           name.iequals_ascii(TextView::literal("TE"));
+}
+
+[[nodiscard]] inline bool is_valid_extra_header_line(TextView line) noexcept {
+    if (line.empty() || !is_valid_header_value(line)) {
+        return false;
+    }
+    const char* const colon = static_cast<const char*>(std::memchr(line.data, ':', line.size));
+    if (colon == nullptr || colon == line.data) {
+        return false;
+    }
+    const std::size_t name_len = static_cast<std::size_t>(colon - line.data);
+    for (std::size_t i = 0u; i < name_len; ++i) {
+        if (!is_tchar(static_cast<unsigned char>(line.data[i]))) {
+            return false;
+        }
+    }
+    const TextView name(line.data, name_len);
+    if (is_reserved_response_header(name)) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_port(TextView port) noexcept {
+    if (port.empty() || port.size > 5u) {
+        return false;
+    }
+    uint64_t val = 0u;
+    if (!parse_decimal_u64(port, val) || val > 65535u) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_host_authority(TextView host) noexcept {
+    if (host.empty()) {
+        return false;
+    }
+    if (host.data[0] == '[') {
+        const char* const rb = static_cast<const char*>(std::memchr(host.data, ']', host.size));
+        if (rb == nullptr || rb == host.data + 1) {
+            return false;
+        }
+        const std::size_t inner_len = static_cast<std::size_t>(rb - (host.data + 1));
+        for (std::size_t i = 0u; i < inner_len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(host.data[1u + i]);
+            const bool hex = (c >= '0' && c <= '9') ||
+                             (c >= 'a' && c <= 'f') ||
+                             (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') {
+                return false;
+            }
+        }
+        const std::size_t after_rb = static_cast<std::size_t>((rb + 1) - host.data);
+        if (after_rb == host.size) {
+            return true;
+        }
+        if (host.data[after_rb] != ':') {
+            return false;
+        }
+        return is_valid_port(TextView(host.data + after_rb + 1u, host.size - after_rb - 1u));
+    }
+
+    const char* const colon = static_cast<const char*>(std::memchr(host.data, ':', host.size));
+    const std::size_t name_len =
+        (colon != nullptr) ? static_cast<std::size_t>(colon - host.data) : host.size;
+    if (name_len == 0u) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < name_len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(host.data[i]);
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    if (colon != nullptr) {
+        const std::size_t port_off = name_len + 1u;
+        return is_valid_port(TextView(host.data + port_off, host.size - port_off));
+    }
+    return true;
+}
+
+[[nodiscard]] inline uint64_t deadline_after_ms_ns(uint64_t now_ns, uint64_t timeout_ms) noexcept {
+    constexpr uint64_t kNsPerMs = 1000000ULL;
+    constexpr uint64_t kMaxU64 = ~static_cast<uint64_t>(0u);
+    if (timeout_ms >= kMaxU64 / kNsPerMs) {
+        return kMaxU64;
+    }
+    const uint64_t delta_ns = timeout_ms * kNsPerMs;
+    return (now_ns > kMaxU64 - delta_ns) ? kMaxU64 : (now_ns + delta_ns);
+}
+
+[[nodiscard]] inline uint64_t remaining_ms_until(uint64_t deadline_ns) noexcept {
+    const uint64_t now_ns = cxx::monotonic_now_ns();
+    if (now_ns >= deadline_ns) {
+        return 0u;
+    }
+    const uint64_t rem_ns = deadline_ns - now_ns;
+    return (rem_ns + 999999ULL) / 1000000ULL;
 }
 
 [[nodiscard]] inline bool append_text(char* dst, std::size_t cap, std::size_t& pos, TextView v) noexcept {
@@ -330,8 +455,8 @@ inline void scan_connection_tokens(TextView val, bool& saw_close, bool& saw_keep
         }
 
         if (name.iequals_ascii(TextView::literal("Host"))) {
-            if (out_req.has_host) {
-                return HttpParseStatus::bad_request; // Duplicate Host rejected
+            if (out_req.has_host || !http_detail::is_valid_host_authority(val)) {
+                return HttpParseStatus::bad_request; // Duplicate or invalid Host authority rejected
             }
             out_req.has_host = true;
             out_req.host = val;
@@ -364,8 +489,13 @@ class HttpResponseWriter {
 public:
     using ExternalReleaseFn = void (*)(void* ctx) noexcept;
 
-    explicit HttpResponseWriter(cxx::Span<std::byte> inline_body_buf) noexcept
-        : inline_buf_(inline_body_buf) {}
+    explicit HttpResponseWriter(
+        cxx::Span<std::byte> inline_body_buf,
+        std::size_t max_response_bytes = ~static_cast<std::size_t>(0u)) noexcept
+        : inline_buf_(inline_body_buf.size() > max_response_bytes
+                          ? inline_body_buf.first(max_response_bytes)
+                          : inline_body_buf),
+          max_response_bytes_(max_response_bytes) {}
 
     HttpResponseWriter(const HttpResponseWriter&) = delete;
     HttpResponseWriter& operator=(const HttpResponseWriter&) = delete;
@@ -374,17 +504,33 @@ public:
         release_external_if_any();
     }
 
-    void set_status(uint16_t code, TextView reason = {}) noexcept {
+    bool set_status(uint16_t code, TextView reason = {}) noexcept {
+        if (code < 100u || code > 599u) {
+            return false;
+        }
+        if (!reason.empty() && !http_detail::is_valid_header_value(reason)) {
+            return false;
+        }
         status_code_ = code;
         reason_ = reason.empty() ? http_detail::default_reason(code) : reason;
+        return true;
     }
 
-    void set_content_type(TextView content_type) noexcept {
+    bool set_content_type(TextView content_type) noexcept {
+        if (!content_type.empty() && !http_detail::is_valid_header_value(content_type)) {
+            return false;
+        }
         content_type_ = content_type;
+        return true;
     }
 
-    void set_extra_header(TextView header_line_without_crlf) noexcept {
+    bool set_extra_header(TextView header_line_without_crlf) noexcept {
+        if (!header_line_without_crlf.empty() &&
+            !http_detail::is_valid_extra_header_line(header_line_without_crlf)) {
+            return false;
+        }
         extra_header_ = header_line_without_crlf;
+        return true;
     }
 
     bool append_body(TextView text) noexcept {
@@ -405,14 +551,24 @@ public:
         return true;
     }
 
-    void set_external_body(cxx::Span<const std::byte> bytes,
+    bool set_external_body(cxx::Span<const std::byte> bytes,
                            ExternalReleaseFn release_fn = nullptr,
                            void* release_ctx = nullptr) noexcept {
         release_external_if_any();
+        if (bytes.size() > max_response_bytes_) {
+            if (release_fn != nullptr) {
+                release_fn(release_ctx);
+            }
+            external_body_ = {};
+            use_external_ = false;
+            overflowed_ = true;
+            return false;
+        }
         external_body_ = bytes;
         external_release_fn_ = release_fn;
         external_release_ctx_ = release_ctx;
         use_external_ = true;
+        return true;
     }
 
     void release_external_if_any() noexcept {
@@ -427,6 +583,7 @@ public:
 
     [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
     [[nodiscard]] uint16_t status_code() const noexcept { return status_code_; }
+    [[nodiscard]] std::size_t max_response_bytes() const noexcept { return max_response_bytes_; }
 
     [[nodiscard]] cxx::Span<const std::byte> body_bytes() const noexcept {
         if (use_external_) {
@@ -441,17 +598,22 @@ public:
         const std::size_t cap = out_hdr_buf.size();
         std::size_t pos = 0u;
         const TextView reason = reason_.empty() ? http_detail::default_reason(status_code_) : reason_;
+        const TextView content_type = content_type_.empty()
+                                          ? TextView::literal("text/plain; charset=utf-8")
+                                          : content_type_;
+
+        if (!http_detail::is_valid_header_value(reason) ||
+            !http_detail::is_valid_header_value(content_type) ||
+            (!extra_header_.empty() && !http_detail::is_valid_extra_header_line(extra_header_))) {
+            return 0u;
+        }
 
         bool ok = http_detail::append_text(dst, cap, pos, TextView::literal("HTTP/1.1 "));
         ok = ok && http_detail::append_u64(dst, cap, pos, status_code_);
         ok = ok && http_detail::append_text(dst, cap, pos, TextView::literal(" "));
         ok = ok && http_detail::append_text(dst, cap, pos, reason);
         ok = ok && http_detail::append_text(dst, cap, pos, TextView::literal("\r\nContent-Type: "));
-        ok = ok && http_detail::append_text(
-                       dst, cap, pos,
-                       content_type_.empty()
-                           ? TextView::literal("text/plain; charset=utf-8")
-                           : content_type_);
+        ok = ok && http_detail::append_text(dst, cap, pos, content_type);
         ok = ok && http_detail::append_text(dst, cap, pos, TextView::literal("\r\nContent-Length: "));
         ok = ok && http_detail::append_u64(dst, cap, pos, body_bytes().size());
         ok = ok && http_detail::append_text(
@@ -469,6 +631,7 @@ public:
 private:
     cxx::Span<std::byte>       inline_buf_{};
     std::size_t                inline_len_ = 0u;
+    std::size_t                max_response_bytes_ = ~static_cast<std::size_t>(0u);
     cxx::Span<const std::byte> external_body_{};
     ExternalReleaseFn          external_release_fn_ = nullptr;
     void*                      external_release_ctx_ = nullptr;
@@ -693,6 +856,34 @@ template <typename Arena>
     }
 }
 
+#if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+[[nodiscard]] inline cxx::coro::ExpectedTask<cxx::Lease> acquire_header_lease(
+    cxx::GateRef gate,
+    cxx::LaneClass lane,
+    int64_t bytes,
+    NetLoop& loop,
+    cxx::OpAttrs attrs) noexcept {
+    const cxx::coro::CoroEnv env = co_await cxx::coro::current_env();
+    co_return co_await cxx::coro::acquire(
+        gate, lane, bytes, loop.cq_dispatcher(), attrs,
+        env.cancel, 0u, {}, /*try_fast_path=*/false);
+}
+#endif
+
+template <typename Arena>
+[[nodiscard]] inline cxx::coro::ExpectedTask<cxx::Lease> acquire_header_lease(
+    std::allocator_arg_t, Arena& /*arena*/,
+    cxx::GateRef gate,
+    cxx::LaneClass lane,
+    int64_t bytes,
+    NetLoop& loop,
+    cxx::OpAttrs attrs) noexcept {
+    const cxx::coro::CoroEnv env = co_await cxx::coro::current_env();
+    co_return co_await cxx::coro::acquire(
+        gate, lane, bytes, loop.cq_dispatcher(), attrs,
+        env.cancel, 0u, {}, /*try_fast_path=*/false);
+}
+
 } // namespace http_detail
 
 /**
@@ -711,15 +902,43 @@ public:
                        void* handler_ctx) noexcept
         : cfg_(cfg), handler_(handler), handler_ctx_(handler_ctx) {}
 
-    [[nodiscard]] const HttpServerConfig& config() const noexcept { return cfg_; }
+    HttpEndpointServer(const HttpEndpointServer&) = delete;
+    HttpEndpointServer& operator=(const HttpEndpointServer&) = delete;
+    HttpEndpointServer(HttpEndpointServer&&) = delete;
+    HttpEndpointServer& operator=(HttpEndpointServer&&) = delete;
 
-#define SLUICE_NET_HTTP_SERVE_BODY(WRITEV_EXPR, WRITE_ERR_EXPR, READ_HDR_EXPR)                      \
+    [[nodiscard]] const HttpServerConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] uint32_t active_connections() const noexcept {
+        return active_conns_.load(std::memory_order_acquire);
+    }
+
+#define SLUICE_NET_HTTP_SERVE_BODY(WRITEV_EXPR, WRITE_ERR_EXPR, READ_HDR_EXPR, ACQ_GATE_EXPR)       \
     const std::size_t hdr_cap =                                                                     \
         (cfg_.max_header_bytes < HeaderSlabBytes) ? cfg_.max_header_bytes : HeaderSlabBytes;        \
-    if (hdr_cap < 16u || handler_ == nullptr) {                                                     \
+    if (hdr_cap < 16u || handler_ == nullptr ||                                                     \
+        cfg_.max_concurrent_conns == 0u || conn_slot >= cfg_.max_concurrent_conns) {                \
         (void)stream.close();                                                                       \
         co_return cxx::Error::invalid_arg;                                                          \
     }                                                                                               \
+    {                                                                                               \
+        uint32_t cur = active_conns_.load(std::memory_order_acquire);                               \
+        for (;;) {                                                                                  \
+            if (cur >= cfg_.max_concurrent_conns) {                                                 \
+                (void)stream.close();                                                               \
+                co_return cxx::Error::busy;                                                         \
+            }                                                                                       \
+            if (active_conns_.compare_exchange_weak(                                                \
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {         \
+                break;                                                                              \
+            }                                                                                       \
+        }                                                                                           \
+    }                                                                                               \
+    struct ConnSlotGuard {                                                                          \
+        const HttpEndpointServer* self;                                                             \
+        ~ConnSlotGuard() noexcept {                                                                 \
+            self->active_conns_.fetch_sub(1u, std::memory_order_release);                           \
+        }                                                                                           \
+    } conn_guard{this};                                                                             \
     std::byte tail_buf[256]{};                                                                      \
     std::size_t tail_len = 0u;                                                                      \
     uint32_t served = 0u;                                                                           \
@@ -727,9 +946,18 @@ public:
         if (stop_tok.valid() && stop_tok.is_cancelled()) {                                          \
             break;                                                                                  \
         }                                                                                           \
+        uint64_t header_deadline_ns = 0u;                                                           \
+        if (served == 0u) {                                                                         \
+            header_deadline_ns = http_detail::deadline_after_ms_ns(                                 \
+                cxx::monotonic_now_ns(), cfg_.header_timeout_ms);                                   \
+        }                                                                                           \
         if (tail_len == 0u) {                                                                       \
-            const uint64_t wait_ms = (served == 0u) ? cfg_.header_timeout_ms                        \
-                                                    : cfg_.keepalive_idle_ms;                       \
+            const uint64_t wait_ms = (served == 0u)                                                 \
+                                         ? http_detail::remaining_ms_until(header_deadline_ns)      \
+                                         : cfg_.keepalive_idle_ms;                                  \
+            if (wait_ms == 0u) {                                                                    \
+                break;                                                                              \
+            }                                                                                       \
             auto wr = co_await net::with_timeout(                                                   \
                 loop, timer_backend, cxx::coro::DurationMs::from_ms(wait_ms),                       \
                 stream.async_wait_readable(), stop_tok);                                            \
@@ -737,15 +965,25 @@ public:
                 break;                                                                              \
             }                                                                                       \
         }                                                                                           \
+        if (served > 0u) {                                                                          \
+            header_deadline_ns = http_detail::deadline_after_ms_ns(                                 \
+                cxx::monotonic_now_ns(), cfg_.header_timeout_ms);                                   \
+        }                                                                                           \
+        const uint64_t gate_rem_ms = http_detail::remaining_ms_until(header_deadline_ns);           \
+        if (gate_rem_ms == 0u) {                                                                    \
+            break;                                                                                  \
+        }                                                                                           \
         cxx::Lease hdr_lease{};                                                                     \
         auto probe = gate.try_acquire(cfg_.gate_lane, static_cast<int64_t>(hdr_cap), 0u, {});       \
         if (probe.has_value()) {                                                                    \
             hdr_lease = std::move(*probe);                                                          \
         } else if (probe.error() == cxx::Error::busy) {                                             \
             (void)stream.suspend_read();                                                            \
-            auto acq = co_await cxx::coro::acquire(                                                 \
-                gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap), loop.cq_dispatcher(),          \
-                {}, stop_tok, 0u, {}, /*try_fast_path=*/false);                                     \
+            cxx::OpAttrs acq_attrs{};                                                               \
+            acq_attrs.queue_deadline_ms = gate_rem_ms;                                              \
+            auto acq = co_await net::with_timeout(                                                  \
+                loop, timer_backend, cxx::coro::DurationMs::from_ms(gate_rem_ms),                   \
+                ACQ_GATE_EXPR, stop_tok);                                                           \
             if (!acq) {                                                                             \
                 if (acq.error() != cxx::Error::overloaded) {                                        \
                     (void)stream.resume_read();                                                     \
@@ -768,13 +1006,18 @@ public:
                           &FixedSlabPool<HeaderSlabBytes, HeaderSlabs>::release_trampoline,         \
                           &hdr_pool, std::move(hdr_lease));                                         \
         (void)stream.resume_read();                                                                 \
+        const uint64_t read_rem_ms = http_detail::remaining_ms_until(header_deadline_ns);           \
+        if (read_rem_ms == 0u) {                                                                    \
+            hdr_buf.reset();                                                                        \
+            break;                                                                                  \
+        }                                                                                           \
         if (tail_len > 0u) {                                                                        \
             std::memcpy(slab, tail_buf, tail_len);                                                  \
         }                                                                                           \
         const bool allow_ka =                                                                       \
             cfg_.enable_keep_alive && (served + 1u < cfg_.max_requests_per_conn);                   \
         auto pr_res = co_await net::with_timeout(                                                   \
-            loop, timer_backend, cxx::coro::DurationMs::from_ms(cfg_.header_timeout_ms),            \
+            loop, timer_backend, cxx::coro::DurationMs::from_ms(read_rem_ms),                       \
             READ_HDR_EXPR, stop_tok);                                                               \
         if (!pr_res.has_value()) {                                                                  \
             hdr_buf.reset();                                                                        \
@@ -801,7 +1044,7 @@ public:
         }                                                                                           \
         HttpRequestView req = pr.req;                                                               \
         req.conn_slot = conn_slot;                                                                  \
-        HttpResponseWriter writer(inline_response_buf);                                             \
+        HttpResponseWriter writer(inline_response_buf, cfg_.max_response_bytes);                    \
         handler_(req, writer, handler_ctx_);                                                        \
         const std::size_t extra = (pr.bytes_in_buf > req.header_bytes)                              \
                                       ? (pr.bytes_in_buf - req.header_bytes)                        \
@@ -812,7 +1055,18 @@ public:
         } else {                                                                                    \
             tail_len = 0u;                                                                          \
         }                                                                                           \
-        hdr_buf.reset();                                                                            \
+        const cxx::Span<const std::byte> body = writer.body_bytes();                                \
+        if (writer.overflowed() || body.size() > cfg_.max_response_bytes) {                         \
+            writer.release_external_if_any();                                                       \
+            hdr_buf.reset();                                                                        \
+            const cxx::Span<const std::byte> ebuf = http_detail::static_error_response(500u);       \
+            (void)co_await net::with_timeout(                                                       \
+                loop, timer_backend, cxx::coro::DurationMs::from_ms(cfg_.write_timeout_ms),         \
+                WRITE_ERR_EXPR, stop_tok);                                                          \
+            break;                                                                                  \
+        }                                                                                           \
+        /* Keep hdr_buf alive across format_header_block() and async_writev_all() so handlers */    \
+        /* borrowing TextViews/spans from req into response headers/external body never UAF. */     \
         char hdr_out[512]{};                                                                        \
         const bool do_ka = req.keep_alive && !(stop_tok.valid() && stop_tok.is_cancelled()) &&      \
                            (extra <= sizeof(tail_buf));                                             \
@@ -820,9 +1074,13 @@ public:
             writer.format_header_block(cxx::Span<char>(hdr_out, sizeof(hdr_out)), do_ka);           \
         if (hdr_out_len == 0u) {                                                                    \
             writer.release_external_if_any();                                                       \
+            hdr_buf.reset();                                                                        \
+            const cxx::Span<const std::byte> ebuf = http_detail::static_error_response(500u);       \
+            (void)co_await net::with_timeout(                                                       \
+                loop, timer_backend, cxx::coro::DurationMs::from_ms(cfg_.write_timeout_ms),         \
+                WRITE_ERR_EXPR, stop_tok);                                                          \
             break;                                                                                  \
         }                                                                                           \
-        const cxx::Span<const std::byte> body = writer.body_bytes();                                \
         IoVec iovs[2]{                                                                              \
             IoVec{hdr_out, hdr_out_len},                                                            \
             IoVec{body.data(), body.size()},                                                        \
@@ -832,6 +1090,7 @@ public:
             loop, timer_backend, cxx::coro::DurationMs::from_ms(cfg_.write_timeout_ms),             \
             WRITEV_EXPR, stop_tok);                                                                 \
         writer.release_external_if_any();                                                           \
+        hdr_buf.reset();                                                                            \
         if (!wr_res.has_value()) {                                                                  \
             break;                                                                                  \
         }                                                                                           \
@@ -863,7 +1122,10 @@ public:
             stream.async_write_all(std::allocator_arg, arena, ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf<Arena>(
                 std::allocator_arg, arena, stream, slab, hdr_cap, tail_len, allow_ka,
-                cxx::coro::CancelToken{}))
+                cxx::coro::CancelToken{}),
+            http_detail::acquire_header_lease<Arena>(
+                std::allocator_arg, arena, gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap),
+                loop, acq_attrs))
     }
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
@@ -883,16 +1145,19 @@ public:
                 cxx::Span<const IoVec>(iovs, iov_n), cxx::coro::CancelToken{}),
             stream.async_write_all(ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf(
-                stream, slab, hdr_cap, tail_len, allow_ka, cxx::coro::CancelToken{}))
+                stream, slab, hdr_cap, tail_len, allow_ka, cxx::coro::CancelToken{}),
+            http_detail::acquire_header_lease(
+                gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap), loop, acq_attrs))
     }
 #endif
 
 #undef SLUICE_NET_HTTP_SERVE_BODY
 
 private:
-    HttpServerConfig cfg_{};
-    HttpHandlerFn    handler_ = nullptr;
-    void*            handler_ctx_ = nullptr;
+    HttpServerConfig              cfg_{};
+    HttpHandlerFn                 handler_ = nullptr;
+    void*                         handler_ctx_ = nullptr;
+    mutable std::atomic<uint32_t> active_conns_{0u};
 };
 
 } // namespace net

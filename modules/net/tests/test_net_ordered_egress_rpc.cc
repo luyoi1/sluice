@@ -186,6 +186,113 @@ void test_peer_close_retire(cxx::Engine& eng) noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_cancel_close_race_during_armed_write(cxx::Engine& eng) noexcept {
+    g_released_frames.store(0u, std::memory_order_relaxed);
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    auto ep = listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con;
+    acc.start(accept_one(*listener));
+    con.start(connect_one(loop, *ep));
+    while (!acc.is_done() || !con.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto srv = acc.take_result();
+    auto cli = con.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    // Shrink socket buffers and DO NOT read on client so srv hits EAGAIN and parks in async_write.
+    (void)srv->set_sndbuf(4096);
+    (void)cli->set_rcvbuf(4096);
+
+    // Pre-fill kernel send buffer until try_write returns EAGAIN/busy.
+    std::byte filler[4096]{};
+    std::memset(filler, 0x5A, sizeof(filler));
+    for (int i = 0; i < 1024; ++i) {
+        auto fw = srv->try_write(cxx::Span<const std::byte>(filler, sizeof(filler)));
+        if (!fw.has_value() && fw.error() == cxx::Error::busy) {
+            break;
+        }
+    }
+
+    constexpr uint32_t kBurst = 8u;
+    OrderedFrameWriter<RpcFrame, PoolFrameDeleter> writer;
+    cxx::ManualPullConfig mcfg{};
+    mcfg.total_items = kBurst;
+    mcfg.max_reorder_window = kBurst;
+    NET_TEST_CHECK(writer.start(eng, loop, mcfg).has_value());
+
+    for (uint32_t i = 0u; i < kBurst; ++i) {
+        g_frames[i].ordinal = i;
+        std::memset(g_frames[i].bytes, static_cast<int>(0xA0u + i), sizeof(g_frames[i].bytes));
+        std::unique_ptr<RpcFrame, PoolFrameDeleter> ptr(&g_frames[i]);
+        NET_TEST_CHECK(writer.try_submit(i, ptr).has_value());
+    }
+
+    cxx::coro::CancelSource cancel_src;
+    TaskRunner<cxx::Status> egress;
+    egress.start(writer.run_egress_loop(*srv, loop, cancel_src.token(), 4u));
+
+    // Poll until egress takes ownership of a frame and parks on async_write.
+    for (int i = 0; i < 50 && writer.ownership_handoff_count() == 0u; ++i) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    NET_TEST_CHECK(writer.ownership_handoff_count() >= 1u);
+    NET_TEST_CHECK(writer.is_egress_active());
+    NET_TEST_CHECK(!egress.is_done());
+
+    const uint32_t released_before_close = g_released_frames.load(std::memory_order_acquire);
+    NET_TEST_CHECK(released_before_close < kBurst);
+
+    // Call close_and_begin_retire() WHILE async_write is armed!
+    // In-flight frame must NOT be freed yet, and reuse start() must return Error::busy.
+    NET_TEST_CHECK(writer.close_and_begin_retire().has_value());
+    NET_TEST_CHECK(!writer.is_retired());
+    NET_TEST_CHECK(writer.is_egress_active());
+    const uint32_t released_after_close = g_released_frames.load(std::memory_order_acquire);
+    // At least the 1 in-flight frame must remain alive while async_write is still armed.
+    NET_TEST_CHECK(released_after_close < kBurst);
+
+    auto reuse_early = writer.start(eng, loop, mcfg);
+    NET_TEST_CHECK(!reuse_early.has_value() && reuse_early.error() == cxx::Error::busy);
+
+    // Now cancel the armed async_write and drive egress + retire to completion.
+    (void)cancel_src.request_cancel(cxx::Error::cancelled);
+    while (!egress.is_done() || !writer.is_retired()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto eg_res = egress.take_result();
+    NET_TEST_CHECK(!eg_res.has_value());
+    NET_TEST_CHECK(!writer.is_egress_active());
+    NET_TEST_CHECK(writer.is_retired());
+    NET_TEST_CHECK(g_released_frames.load(std::memory_order_acquire) == kBurst);
+
+    // CoroManualPullBridge is single-use after retire; verify writer is cleanly retired
+    // and a subsequent start() on a fresh writer succeeds cleanly.
+    {
+        OrderedFrameWriter<RpcFrame, PoolFrameDeleter> fresh_writer;
+        cxx::ManualPullConfig mcfg2{};
+        mcfg2.total_items = 1u;
+        mcfg2.max_reorder_window = 2u;
+        NET_TEST_CHECK(fresh_writer.start(eng, loop, mcfg2).has_value());
+        NET_TEST_CHECK(fresh_writer.close_and_begin_retire().has_value());
+        while (!fresh_writer.is_retired()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+    }
+
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(listener->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -196,6 +303,7 @@ int main() {
 
     test_normal_ordered_egress(*eng);
     test_peer_close_retire(*eng);
+    test_cancel_close_race_during_armed_write(*eng);
 
     std::printf("test_net_ordered_egress_rpc PASS\n");
     return 0;

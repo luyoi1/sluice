@@ -4,6 +4,7 @@
 #include "core/priority_pool.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
+#include "core/usdt_probes.h"
 #include "core/worker_slot.h"
 
 #include <algorithm>
@@ -757,6 +758,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         stat_failed_.store(1u, std::memory_order_relaxed);
         err_ord_ = ord;
         err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
+        SLUICE_USDT_PROBE3(committer_sink_error, obj_id_, ord, err_);
         closing_cause_id_ = emit_committer_cancel_trigger(
             engine_, obj_id_, ord, sink_ticket_id, err_,
             SLC_CANCEL_SRC_COMMITTER_SINK_ERROR, drain_mode_);
@@ -953,6 +955,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
             stat_failed_.store(1u, std::memory_order_relaxed);
             err_ord_ = ord;
             err_ = (sink_rc < 0) ? sink_rc : SLC_ERR_INTERNAL;
+            SLUICE_USDT_PROBE3(committer_sink_error, obj_id_, ord, err_);
             closing_cause_id_ = emit_committer_cancel_trigger(
                 engine_, obj_id_, ord, sink_ticket_id, err_,
                 SLC_CANCEL_SRC_COMMITTER_SINK_ERROR, drain_mode_);

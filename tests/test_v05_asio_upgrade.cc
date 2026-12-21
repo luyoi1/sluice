@@ -792,6 +792,10 @@ void test_b5_rvalue_throwing_ex_and_coro_matrix() {
     //     and ThrowingMoveEx cleanly with INVALID_ARG
     {
         bool done = false;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
         ::asio::co_spawn(
             ioc,
             [&]() -> ::asio::awaitable<void> {
@@ -833,6 +837,9 @@ void test_b5_rvalue_throwing_ex_and_coro_matrix() {
                 done = true;
             },
             ::asio::detached);
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic pop
+#endif
         ioc.run();
         U_CHECK(done);
     }
@@ -2842,6 +2849,10 @@ void test_v051_r1_b1_b4_regressions() {
 #if defined(ASIO_HAS_CO_AWAIT)
         // Public awaitable path via co_spawn on NonForwardingMinimalErasedExecutor
         std::atomic<bool> coro_done{false};
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
         auto coro_fn = [&]() -> ::asio::awaitable<void, NonForwardingMinimalErasedExecutor> {
             sluice::asio::AcquireExOptions copts{};
             copts.target_engine = eng.native_handle();
@@ -2852,6 +2863,9 @@ void test_v051_r1_b1_b4_regressions() {
             U_CHECK(lease.reset().has_value());
             coro_done.store(true, std::memory_order_release);
         };
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic pop
+#endif
         ::asio::co_spawn(erased_tracked, coro_fn(), ::asio::detached);
         const auto coro_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!coro_done.load(std::memory_order_acquire)) {

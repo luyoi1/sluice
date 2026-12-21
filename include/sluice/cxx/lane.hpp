@@ -118,9 +118,9 @@ slc_err_t typed_lane_leaf_trampoline(
     }
     auto* const bridge = static_cast<TypedLeafBridge<PermitT, LeafFn>*>(leaf_ctx);
     if constexpr (is_nothrow_invocable_exact_v<Status, LeafFn&, uint32_t, PermitT&>) {
-        return bridge->fn(uint32_t{permit_id}, *p).raw_code();
+        return bridge->fn(static_cast<uint32_t&&>(permit_id), *p).raw_code();
     } else {
-        return bridge->fn(uint32_t{permit_id}, *p);
+        return bridge->fn(static_cast<uint32_t&&>(permit_id), *p);
     }
 }
 
@@ -135,16 +135,16 @@ slc_err_t typed_lane_async_leaf_trampoline(
     if constexpr (is_nothrow_typed_leaf_callable_v<Fn, PermitT>) {
         (void)leaf_ctx;
         if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, PermitT&>) {
-            return LeafFn(uint32_t{permit_id}, *p).raw_code();
+            return LeafFn(static_cast<uint32_t&&>(permit_id), *p).raw_code();
         } else {
-            return LeafFn(uint32_t{permit_id}, *p);
+            return LeafFn(static_cast<uint32_t&&>(permit_id), *p);
         }
     } else {
         auto* const typed_ctx = static_cast<LeafCtx*>(leaf_ctx);
         if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, PermitT&, LeafCtx*>) {
-            return LeafFn(uint32_t{permit_id}, *p, static_cast<LeafCtx*>(typed_ctx)).raw_code();
+            return LeafFn(static_cast<uint32_t&&>(permit_id), *p, static_cast<LeafCtx*>(typed_ctx)).raw_code();
         } else {
-            return LeafFn(uint32_t{permit_id}, *p, static_cast<LeafCtx*>(typed_ctx));
+            return LeafFn(static_cast<uint32_t&&>(permit_id), *p, static_cast<LeafCtx*>(typed_ctx));
         }
     }
 }
@@ -1659,9 +1659,9 @@ private:
         uint32_t permit_id, void* permit_ctx, void* leaf_ctx) noexcept {
         auto* bridge = static_cast<Bridge*>(leaf_ctx);
         if constexpr (detail::is_nothrow_invocable_exact_v<Status, LeafFn&, uint32_t, void*>) {
-            return bridge->fn(uint32_t{permit_id}, static_cast<void*>(permit_ctx)).raw_code();
+            return bridge->fn(static_cast<uint32_t&&>(permit_id), static_cast<void*>(permit_ctx)).raw_code();
         } else {
-            return bridge->fn(uint32_t{permit_id}, static_cast<void*>(permit_ctx));
+            return bridge->fn(static_cast<uint32_t&&>(permit_id), static_cast<void*>(permit_ctx));
         }
     }
 

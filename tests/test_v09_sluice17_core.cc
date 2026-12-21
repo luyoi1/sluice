@@ -535,7 +535,10 @@ void test_engine_latency_hist() {
     done.store(0, std::memory_order_relaxed);
 
     auto timed_work = [](uint32_t, void*, void* ctx) {
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(250)) {
+            std::this_thread::yield();
+        }
         static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_release);
     };
     constexpr int kTasks = 24;

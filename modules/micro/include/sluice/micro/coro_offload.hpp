@@ -1,7 +1,7 @@
 #ifndef SLUICE_MICRO_CORO_OFFLOAD_HPP
 #define SLUICE_MICRO_CORO_OFFLOAD_HPP
 
-#if __cplusplus >= 202002L
+#if (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L) || (!defined(_MSVC_LANG) && __cplusplus >= 202002L)
 
 #include <sluice/cxx/coro.hpp>
 #include <sluice/cxx/error.hpp>

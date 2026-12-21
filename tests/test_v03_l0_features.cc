@@ -242,6 +242,9 @@ extern "C" SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ms(uint64_
 
 extern "C" SLUICE_TEST_HOOK_EXPORT uint64_t sluice_test_monotonic_now_ns(uint64_t real_now_ns) {
     g_ns_clock_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_use_virtual_clock.load(std::memory_order_acquire)) {
+        return g_virtual_now_ms.load(std::memory_order_acquire) * UINT64_C(1000000);
+    }
     return real_now_ns;
 }
 
@@ -3785,10 +3788,10 @@ void test_cq_mpsc_wake_coalescing_and_w1_w3() {
     slc_cq_t cq = nullptr;
     SLC_CHECK(slc_cq_create(&opts, &cq) == SLC_OK);
 
-    constexpr int kProducers = 4;
-    constexpr int kNodesPerProducer = 500;
-    constexpr int kRounds = 500;
-    constexpr uint64_t kTotalEvents =
+    static constexpr int kProducers = 4;
+    static constexpr int kNodesPerProducer = 500;
+    static constexpr int kRounds = 500;
+    static constexpr uint64_t kTotalEvents =
         static_cast<uint64_t>(kProducers) * kNodesPerProducer * kRounds; /* 1,000,000 */
     static_assert(kTotalEvents == 1000000ULL, "Must deliver >= 1,000,000 events per round");
 

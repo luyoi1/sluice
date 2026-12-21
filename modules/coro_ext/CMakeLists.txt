@@ -39,6 +39,11 @@ if(SLUICE_BUILD_TESTS)
         sluice_apply_coro_ubsan_workaround(${base_name})
         add_test(NAME ${base_name} COMMAND ${base_name})
         set_tests_properties(${base_name} PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+        if(WIN32 AND SLUICE_BUILD_SHARED AND TARGET sluice AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${base_name} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+            )
+        endif()
 
         # Exceptions-enabled parity variant
         set(exc_name "${base_name}_exc")
@@ -56,6 +61,11 @@ if(SLUICE_BUILD_TESTS)
         sluice_apply_coro_ubsan_workaround(${exc_name})
         add_test(NAME ${exc_name} COMMAND ${exc_name})
         set_tests_properties(${exc_name} PROPERTIES LABELS "mod_coro_ext" TIMEOUT 90)
+        if(WIN32 AND SLUICE_BUILD_SHARED AND TARGET sluice AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${exc_name} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+            )
+        endif()
     endfunction()
 
     _sluice_coro_ext_add_test_pair(test_v011_coro_channel "tests/test_v011_coro_channel.cc")

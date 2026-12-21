@@ -1247,8 +1247,8 @@ inline constexpr bool kNeedsImmovableAwaiterProxy =
 template <typename Aw>
 struct ImmovableAwaiterProxy {
     Aw* ptr;
-    [[nodiscard]] decltype(auto) await_ready() noexcept(noexcept(ptr->await_ready())) {
-        return ptr->await_ready();
+    [[nodiscard]] bool await_ready() noexcept(noexcept(static_cast<bool>(ptr->await_ready()))) {
+        return static_cast<bool>(ptr->await_ready());
     }
     template <typename H>
     decltype(auto) await_suspend(H&& h) noexcept(noexcept(ptr->await_suspend(std::forward<H>(h)))) {

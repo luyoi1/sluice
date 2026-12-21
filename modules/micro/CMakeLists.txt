@@ -53,7 +53,7 @@ if(APPLE AND SLUICE_BUILD_SHARED)
 endif()
 
 if(MSVC)
-    target_compile_options(sluice_micro PRIVATE /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+    target_compile_options(sluice_micro PRIVATE /W4 /WX /wd4324 /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
     target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0)
 else()
     target_compile_options(sluice_micro PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
@@ -83,10 +83,19 @@ endif()
 
 if(SLUICE_BUILD_TESTS)
     if(MSVC)
-        set(_slc_micro_test_opts /W4 /WX /wd4324 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+        set(_slc_micro_test_opts /W4 /WX /wd4324 /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
     else()
         set(_slc_micro_test_opts -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
     endif()
+
+    function(_sluice_micro_set_win_dll_path test_name)
+        if(WIN32 AND SLUICE_BUILD_SHARED AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+            set_tests_properties(${test_name} PROPERTIES
+                ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice_micro>;PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+            )
+        endif()
+    endfunction()
 
     function(_sluice_micro_add_test tgt src)
         add_executable(${tgt} "${src}")
@@ -99,6 +108,7 @@ if(SLUICE_BUILD_TESTS)
         target_compile_options(${tgt} PRIVATE ${_slc_micro_test_opts})
         add_test(NAME ${tgt} COMMAND ${tgt})
         set_tests_properties(${tgt} PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+        _sluice_micro_set_win_dll_path(${tgt})
     endfunction()
 
     _sluice_micro_add_test(test_micro_deque tests/test_micro_deque.cc)
@@ -126,6 +136,7 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_micro_pool_zero_alloc COMMAND test_micro_pool_zero_alloc)
     set_tests_properties(test_micro_pool_zero_alloc PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+    _sluice_micro_set_win_dll_path(test_micro_pool_zero_alloc)
 
     # C++20 zero-alloc CoroCqDispatcher offload bridge test
     add_executable(test_micro_coro_offload tests/test_micro_coro_offload.cc)
@@ -146,6 +157,7 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_micro_coro_offload COMMAND test_micro_coro_offload)
     set_tests_properties(test_micro_coro_offload PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+    _sluice_micro_set_win_dll_path(test_micro_coro_offload)
 
     # Negative-compile guard: WorkFn alignment > cxx::coro::kMaxFrameAlignment (64B)
     add_library(sluice_micro_coro_offload_align_neg OBJECT EXCLUDE_FROM_ALL

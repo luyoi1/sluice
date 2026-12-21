@@ -396,7 +396,10 @@ set_target_properties(sluice_cxx_coro_throw_in_task_neg PROPERTIES
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
 )
-target_compile_options(sluice_cxx_coro_throw_in_task_neg PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+target_compile_options(sluice_cxx_coro_throw_in_task_neg PRIVATE
+    ${SLUICE_TEST_COMPILE_OPTIONS}
+    $<$<CXX_COMPILER_ID:GNU>:-fconcepts-diagnostics-depth=2>
+)
 add_test(
     NAME test_cxx_coro_throw_in_task_guard
     COMMAND "${CMAKE_COMMAND}"

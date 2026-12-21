@@ -30,6 +30,9 @@
 #  include <unistd.h>
 #elif defined(_WIN32)
 #  include <windows.h>
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#  endif
 #endif
 
 namespace sluice {

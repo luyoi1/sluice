@@ -141,23 +141,42 @@ class _Win32ProactorBridge:
 
         self._read_ev = read_ev
         self._stop_ev = stop_ev
+        # Use a staticmethod entry with copied local values so the running daemon
+        # thread holds NO strong reference to self (keeping __del__ reachable).
         self._thread = threading.Thread(
             target=self._wait_loop,
+            args=(
+                wintypes.HANDLE,
+                stop_ev,
+                read_ev,
+                k32.WaitForMultipleObjects,
+                ws2.WSAResetEvent,
+                self._WAIT_OBJECT_0,
+                self._WAIT_OBJECT_0 + 1,
+                self._INFINITE,
+                self._loop,
+                self._owner_ref,
+            ),
             name="sluice-cq-proactor-bridge",
             daemon=True,
         )
         self._thread.start()
 
-    def _wait_loop(self) -> None:
-        handle_arr_t = self._wintypes.HANDLE * 2
-        handles = handle_arr_t(self._stop_ev, self._read_ev)
-        wait_fn = self._k32.WaitForMultipleObjects
-        reset_fn = self._ws2.WSAResetEvent
-        wait_stop = self._WAIT_OBJECT_0
-        wait_read = self._WAIT_OBJECT_0 + 1
-        infinite = self._INFINITE
-        loop = self._loop
-        owner_ref = self._owner_ref
+    @staticmethod
+    def _wait_loop(
+        handle_t: Any,
+        stop_ev: Any,
+        read_ev: Any,
+        wait_fn: Any,
+        reset_fn: Any,
+        wait_stop: int,
+        wait_read: int,
+        infinite: int,
+        loop: asyncio.AbstractEventLoop,
+        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
+    ) -> None:
+        handle_arr_t = handle_t * 2
+        handles = handle_arr_t(stop_ev, read_ev)
 
         while True:
             res = wait_fn(2, handles, False, infinite)
@@ -165,14 +184,18 @@ class _Win32ProactorBridge:
                 return
             if res != wait_read:
                 return
-            reset_fn(self._read_ev)
+            reset_fn(read_ev)
             owner = owner_ref()
-            if owner is None or owner.closed or loop.is_closed():
-                return
             try:
-                loop.call_soon_threadsafe(owner._on_readable)
-            except RuntimeError:
-                return
+                if owner is None or owner.closed or loop.is_closed():
+                    return
+                try:
+                    loop.call_soon_threadsafe(owner._on_readable)
+                except RuntimeError:
+                    return
+            finally:
+                # Never keep a strong ref to AsyncCompletionQueue across wait_fn().
+                owner = None
 
     def stop(self) -> None:
         if self._stopped:
@@ -193,7 +216,7 @@ class _Win32ProactorBridge:
             self._stop_ev = None
 
     def __del__(self) -> None:
-        if self._stopped:
+        if getattr(self, "_stopped", True):
             return
         thread = self._thread
         if self._stop_ev is not None:
@@ -204,6 +227,7 @@ class _Win32ProactorBridge:
                 return
         self._stopped = True
         self._thread = None
+        # Skip WSAEventSelect in __del__ because _sock may already be closed.
         if self._read_ev is not None:
             self._ws2.WSACloseEvent(self._read_ev)
             self._read_ev = None

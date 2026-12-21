@@ -520,6 +520,34 @@ class TestAsyncioCQ(unittest.TestCase):
             finally:
                 loop.close()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop bridge GC check")
+    def test_proactor_bridge_no_strong_cycle_after_wakeup(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                ac = AsyncCompletionQueue()
+                self.assertIsNotNone(ac._proactor_bridge)
+                bridge = ac._proactor_bridge
+                bridge_thread = bridge._thread
+                r_ac = weakref.ref(ac)
+                r_bridge = weakref.ref(bridge)
+
+                # Trigger at least one wakeup so _wait_loop runs past owner = owner_ref().
+                await ac.sleep_ms(eng, 1)
+                await asyncio.sleep(0)
+
+                # Drop ac WITHOUT close(): bridge thread must not retain strong ref to ac.
+                del ac
+                gc.collect()
+                self.assertIsNone(r_ac())
+
+                # Drop bridge WITHOUT stop(): __del__ must be reachable and stop thread cleanly.
+                del bridge
+                gc.collect()
+                self.assertIsNone(r_bridge())
+                self.assertFalse(bridge_thread.is_alive())
+
+        asyncio.run(_run())
+
 
 class TestMTStressAndFork(unittest.TestCase):
     """Suite 4: GIL-release concurrency, close-vs-op stress, release race, POSIX fork()."""

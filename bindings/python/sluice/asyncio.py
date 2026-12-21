@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import threading
 from typing import Any, Callable, Optional
+import weakref
 
 from . import (
     ByteGate,
@@ -55,6 +58,160 @@ def _make_error(code: int) -> SluiceError:
     return exc
 
 
+class _Win32ProactorBridge:
+    """Wake bridge for Windows event loops without add_reader() (ProactorEventLoop).
+
+    Uses WSAEventSelect(FD_READ | FD_CLOSE) + WaitForMultipleObjects with a
+    dedicated stop event — zero extra sockets/ports, zero polling, and safe
+    shutdown with no kernel handle leaks.
+    """
+
+    _FD_READ = 0x01
+    _FD_CLOSE = 0x20
+    _WAIT_OBJECT_0 = 0x00000000
+    _INFINITE = 0xFFFFFFFF
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        sock_fd: int,
+        owner: AsyncCompletionQueue,
+    ) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        ws2.WSACreateEvent.argtypes = []
+        ws2.WSACreateEvent.restype = wintypes.HANDLE
+        ws2.WSACloseEvent.argtypes = [wintypes.HANDLE]
+        ws2.WSACloseEvent.restype = wintypes.BOOL
+        ws2.WSAResetEvent.argtypes = [wintypes.HANDLE]
+        ws2.WSAResetEvent.restype = wintypes.BOOL
+        ws2.WSAEventSelect.argtypes = [ctypes.c_size_t, wintypes.HANDLE, ctypes.c_long]
+        ws2.WSAEventSelect.restype = ctypes.c_int
+
+        k32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.WaitForMultipleObjects.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        k32.WaitForMultipleObjects.restype = wintypes.DWORD
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._ws2 = ws2
+        self._k32 = k32
+        self._sock = int(sock_fd)
+        self._loop = loop
+        self._owner_ref: weakref.ReferenceType[AsyncCompletionQueue] = weakref.ref(owner)
+        self._stopped = False
+        self._read_ev: Any = None
+        self._stop_ev: Any = None
+        self._thread: Optional[threading.Thread] = None
+
+        read_ev = ws2.WSACreateEvent()
+        if not read_ev:
+            raise OSError(ctypes.get_last_error(), "WSACreateEvent failed")
+        stop_ev = k32.CreateEventW(None, True, False, None)
+        if not stop_ev:
+            err = ctypes.get_last_error()
+            ws2.WSACloseEvent(read_ev)
+            raise OSError(err, "CreateEventW failed")
+
+        rc = ws2.WSAEventSelect(self._sock, read_ev, self._FD_READ | self._FD_CLOSE)
+        if rc != 0:
+            err = ctypes.get_last_error()
+            ws2.WSACloseEvent(read_ev)
+            k32.CloseHandle(stop_ev)
+            raise OSError(err, "WSAEventSelect failed")
+
+        self._read_ev = read_ev
+        self._stop_ev = stop_ev
+        self._thread = threading.Thread(
+            target=self._wait_loop,
+            name="sluice-cq-proactor-bridge",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _wait_loop(self) -> None:
+        handle_arr_t = self._wintypes.HANDLE * 2
+        handles = handle_arr_t(self._stop_ev, self._read_ev)
+        wait_fn = self._k32.WaitForMultipleObjects
+        reset_fn = self._ws2.WSAResetEvent
+        wait_stop = self._WAIT_OBJECT_0
+        wait_read = self._WAIT_OBJECT_0 + 1
+        infinite = self._INFINITE
+        loop = self._loop
+        owner_ref = self._owner_ref
+
+        while True:
+            res = wait_fn(2, handles, False, infinite)
+            if res == wait_stop:
+                return
+            if res != wait_read:
+                return
+            reset_fn(self._read_ev)
+            owner = owner_ref()
+            if owner is None or owner.closed or loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(owner._on_readable)
+            except RuntimeError:
+                return
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        thread = self._thread
+        self._thread = None
+        if self._stop_ev is not None:
+            self._k32.SetEvent(self._stop_ev)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        if self._read_ev is not None:
+            self._ws2.WSAEventSelect(self._sock, None, 0)
+            self._ws2.WSACloseEvent(self._read_ev)
+            self._read_ev = None
+        if self._stop_ev is not None:
+            self._k32.CloseHandle(self._stop_ev)
+            self._stop_ev = None
+
+    def __del__(self) -> None:
+        if self._stopped:
+            return
+        thread = self._thread
+        if self._stop_ev is not None:
+            self._k32.SetEvent(self._stop_ev)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+            if thread.is_alive():
+                return
+        self._stopped = True
+        self._thread = None
+        if self._read_ev is not None:
+            self._ws2.WSACloseEvent(self._read_ev)
+            self._read_ev = None
+        if self._stop_ev is not None:
+            self._k32.CloseHandle(self._stop_ev)
+            self._stop_ev = None
+
+
 class AsyncCompletionQueue:
     """Binds a Sluice CompletionQueue wake fd to an asyncio event loop."""
 
@@ -71,9 +228,21 @@ class AsyncCompletionQueue:
         self._inflight: dict[int, tuple[Any, asyncio.Future[Any], Any, str]] = {}
         self._next_op_id = 1
         self._reader_installed = False
+        self._proactor_bridge: Optional[_Win32ProactorBridge] = None
         self._closed = False
-        self._loop.add_reader(self._rfd, self._on_readable)
-        self._reader_installed = True
+        try:
+            try:
+                self._loop.add_reader(self._rfd, self._on_readable)
+                self._reader_installed = True
+            except NotImplementedError:
+                if sys.platform != "win32":
+                    raise
+                self._proactor_bridge = _Win32ProactorBridge(self._loop, self._rfd, self)
+        except BaseException:
+            self._cq.begin_close()
+            self._cq.close()
+            self._closed = True
+            raise
 
     @property
     def cq(self) -> CompletionQueue:
@@ -240,13 +409,17 @@ class AsyncCompletionQueue:
             box.cancel()
             if not fut.done():
                 fut.cancel()
-        # 2. Remove reader before closing wake fds.
+        # 2. Remove reader / stop Proactor wake bridge before closing wake fds.
         if self._reader_installed:
             try:
                 if not self._loop.is_closed():
                     self._loop.remove_reader(self._rfd)
             finally:
                 self._reader_installed = False
+        if self._proactor_bridge is not None:
+            bridge = self._proactor_bridge
+            self._proactor_bridge = None
+            bridge.stop()
         # 3. Block new bindings/posts.
         self._cq.begin_close()
         # 4. Drain all remaining events (releasing any raced grants & freeing fences).

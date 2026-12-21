@@ -9,7 +9,9 @@
 #else
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
-#  pragma comment(lib, "ws2_32.lib")
+#  if defined(_MSC_VER)
+#    pragma comment(lib, "ws2_32.lib")
+#  endif
 #  define SLC_PY_USE_WINSOCK 1
 #endif
 
@@ -154,6 +156,8 @@ static int py_cq_wake_create(py_cq_wake_ctx_t **out_w) {
     w->wfd = fds[1];
     w->owner_pid = getpid();
 #elif defined(SLC_PY_USE_WINSOCK)
+    w->rfd = (uintptr_t)INVALID_SOCKET;
+    w->wfd = (uintptr_t)INVALID_SOCKET;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         PyMem_RawFree(w);
@@ -215,14 +219,17 @@ static void py_cq_wake_destroy(py_cq_wake_ctx_t *w) {
         return;
     }
 #if defined(_WIN32)
-    if ((SOCKET)w->rfd != INVALID_SOCKET) {
+    if (w->rfd != (uintptr_t)INVALID_SOCKET) {
         closesocket((SOCKET)w->rfd);
+        w->rfd = (uintptr_t)INVALID_SOCKET;
     }
-    if ((SOCKET)w->wfd != INVALID_SOCKET) {
+    if (w->wfd != (uintptr_t)INVALID_SOCKET) {
         closesocket((SOCKET)w->wfd);
+        w->wfd = (uintptr_t)INVALID_SOCKET;
     }
     if (w->wsa_inited) {
         WSACleanup();
+        w->wsa_inited = 0;
     }
 #else
     if (w->wfd >= 0 && w->wfd != w->rfd) {

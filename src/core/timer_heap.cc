@@ -490,6 +490,9 @@ void TimerHeap::run_loop() noexcept {
                     tls_set_timer_heap(nullptr);
                     return;
                 }
+                if (user_fire.timer != nullptr) {
+                    user_fire.timer->on_timer_callback_done();
+                }
             }
         }
 

@@ -115,7 +115,7 @@ constexpr decltype(auto) invoke_monadic(Fn&& fn, Args&&... args) noexcept(
         }(fn, std::forward<Args>(args)...);
     } else if constexpr (std::is_member_object_pointer_v<std::decay_t<Fn>>) {
         static_assert(sizeof...(Args) == 1u, "Member object pointer requires exactly one receiver argument");
-        return [](auto pmd, auto&& obj) constexpr noexcept -> decltype(auto) {
+        return [](auto pmd, auto&& obj) constexpr noexcept(std::is_nothrow_invocable_v<Fn, Args...>) -> decltype(auto) {
             using ClassT = typename member_ptr_class<std::decay_t<Fn>>::type;
             using ObjD = std::decay_t<decltype(obj)>;
             if constexpr (std::is_base_of_v<ClassT, ObjD>) {

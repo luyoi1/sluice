@@ -3,7 +3,7 @@
 
 #include <sluice/cxx/coro.hpp>
 #include <sluice/net/config.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -13,8 +13,8 @@ namespace sluice {
 namespace net {
 
 /**
- * Single-owner caller-driven networking event loop bridging KqueueReactor and
- * Sluice's CoroCqDispatcher via EVFILT_USER.
+ * Single-owner caller-driven networking event loop bridging Reactor and
+ * Sluice's CoroCqDispatcher via the backend wake primitive.
  *
  * Member declaration order is MANDATORY for Lifetime C teardown:
  *   reactor_ is constructed FIRST and destroyed LAST.
@@ -49,7 +49,7 @@ public:
         if (!rst) {
             return rst;
         }
-        const cxx::Status cst = cq_disp_.init(&KqueueReactor::wake_trampoline, &reactor_);
+        const cxx::Status cst = cq_disp_.init(&Reactor::wake_trampoline, &reactor_);
         if (!cst) {
             (void)reactor_.shutdown();
             return cst;
@@ -87,15 +87,24 @@ public:
             shutdown_done_ = true;
             return cxx::Error::fork_poisoned;
         }
-        // Step 3: Drain local/cross-thread queues once; verify no active fds or ops
+        // Step 3: Drain local/cross-thread queues once; if a proactor backend has
+        // closed slots awaiting aborted kernel completion packets, run one non-blocking
+        // poll + re-drain before failing with Error::busy.
         (void)reactor_.drain_cancel_queue();
         (void)reactor_.drain_resume_queue();
         (void)reactor_.drain_local_ready_queue();
+        if (reactor_.has_draining_slots()) {
+            (void)reactor_.wait_and_dispatch(0);
+            (void)reactor_.drain_cancel_queue();
+            (void)reactor_.drain_resume_queue();
+            (void)reactor_.drain_local_ready_queue();
+        }
         reactor_.recycle_deferred_slots();
-        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u) {
+        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
+            reactor_.has_draining_slots()) {
             return cxx::Error::busy;
         }
-        // Step 4: Destroy CQ strictly BEFORE closing kq_fd (Lifetime C!)
+        // Step 4: Destroy CQ strictly BEFORE closing backend handle (Lifetime C!)
         // Use non-blocking try_shutdown() so active external bindings return Error::busy
         // immediately without deadlocking T_reactor or closing kq_fd.
         const cxx::Status cq_st = cq_disp_.try_shutdown();
@@ -109,8 +118,8 @@ public:
         }
         // Step 5: Wait for all external timer callbacks to exit notify_wake()
         reactor_.spin_drain_external_refs();
-        // Step 6: Close kq_fd and free owned slot storage
-        reactor_.finalize_close_kq();
+        // Step 6: Close backend handle and free owned slot storage
+        reactor_.finalize_close();
         initialized_ = false;
         shutdown_done_ = true;
         return cxx::Status::ok();
@@ -129,8 +138,8 @@ public:
             return cxx::Error::busy;
         }
         struct PollGuard {
-            KqueueReactor& r;
-            explicit PollGuard(KqueueReactor& rx) noexcept : r(rx) { r.set_in_poll(true); }
+            Reactor& r;
+            explicit PollGuard(Reactor& rx) noexcept : r(rx) { r.set_in_poll(true); }
             ~PollGuard() noexcept { r.set_in_poll(false); }
         } guard(reactor_);
 
@@ -223,8 +232,8 @@ public:
         return reactor_.is_fork_poisoned();
     }
 
-    [[nodiscard]] KqueueReactor& reactor() noexcept { return reactor_; }
-    [[nodiscard]] const KqueueReactor& reactor() const noexcept { return reactor_; }
+    [[nodiscard]] Reactor& reactor() noexcept { return reactor_; }
+    [[nodiscard]] const Reactor& reactor() const noexcept { return reactor_; }
     [[nodiscard]] cxx::coro::CoroCqDispatcher& cq_dispatcher() noexcept { return cq_disp_; }
     [[nodiscard]] const cxx::coro::CoroCqDispatcher& cq_dispatcher() const noexcept { return cq_disp_; }
 
@@ -244,7 +253,7 @@ public:
 
 private:
     NetLoopConfig               cfg_{};
-    KqueueReactor               reactor_{};  // Constructed FIRST, destroyed LAST
+    Reactor                     reactor_{};  // Constructed FIRST, destroyed LAST
     cxx::coro::CoroCqDispatcher cq_disp_{};  // Constructed SECOND, destroyed FIRST
     std::atomic<bool>           stop_requested_{false};
     bool                        initialized_ = false;

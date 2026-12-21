@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
-#include <unistd.h>
+#if !defined(_WIN32)
+#  include <unistd.h>
+#endif
 
 namespace {
 
@@ -367,14 +369,29 @@ void test_http_unit_and_server(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         NET_TEST_CHECK(gate.stats()->used_bytes == 0);
     }
 
-    // Live macOS curl check against ephemeral 127.0.0.1:0!
-    if (::access("/usr/bin/curl", X_OK) == 0) {
+    // Live external curl check against ephemeral 127.0.0.1:0 (when curl is installed).
+#if defined(_WIN32)
+    const bool has_curl = (::GetFileAttributesA("C:\\Windows\\System32\\curl.exe") != INVALID_FILE_ATTRIBUTES);
+#else
+    const bool has_curl = (::access("/usr/bin/curl", X_OK) == 0);
+#endif
+    if (has_curl) {
         std::atomic<bool> curl_done{false};
         std::atomic<int> curl_rc{-1};
         const uint16_t port = ep->port;
 
         std::thread curl_thr([port, &curl_done, &curl_rc]() {
             char cmd[512]{};
+#if defined(_WIN32)
+            std::snprintf(
+                cmd, sizeof(cmd),
+                "C:\\Windows\\System32\\curl.exe -sf --max-time 3 http://127.0.0.1:%u/healthz "
+                "http://127.0.0.1:%u/metrics > NUL && "
+                "C:\\Windows\\System32\\curl.exe -sfI --max-time 3 http://127.0.0.1:%u/metrics > NUL",
+                static_cast<unsigned>(port),
+                static_cast<unsigned>(port),
+                static_cast<unsigned>(port));
+#else
             std::snprintf(
                 cmd, sizeof(cmd),
                 "/usr/bin/curl -sf --max-time 3 http://127.0.0.1:%u/healthz "
@@ -383,6 +400,7 @@ void test_http_unit_and_server(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
                 static_cast<unsigned>(port),
                 static_cast<unsigned>(port),
                 static_cast<unsigned>(port));
+#endif
             curl_rc.store(std::system(cmd), std::memory_order_release);
             curl_done.store(true, std::memory_order_release);
         });
@@ -484,14 +502,14 @@ int main() {
     }
 
     // FramedStream over UDS
-    {
+    if (SocketApi::supports_uds()) {
         std::fprintf(stderr, "[framed_http] uds framed\n");
         std::fflush(stderr);
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
-        char path[96]{};
-        std::snprintf(path, sizeof(path), "/tmp/slc_net_framed_%ld.sock", static_cast<long>(::getpid()));
-        (void)::unlink(path);
+        char path[104]{};
+        make_temp_uds_path(path, "framed");
+        unlink_file_raw(path);
         auto addr = UnixAddress::from_cstr(path);
         NET_TEST_CHECK(addr.has_value());
         auto l = UdsListener::bind(loop, *addr);

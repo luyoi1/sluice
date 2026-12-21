@@ -38,7 +38,8 @@ cxx::coro::ExpectedTask<std::size_t> read_exact_coro(
 void test_echo_and_half_close(NetLoop& loop) noexcept {
     auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
     NET_TEST_CHECK(lres.has_value());
-    NET_TEST_CHECK(SocketApi::has_cloexec(loop.reactor().native_kq_fd()));
+    NET_TEST_CHECK(is_valid_reactor_handle(loop.reactor().native_handle()));
+    NET_TEST_CHECK(SocketApi::has_cloexec(loop.reactor().native_handle()));
     NET_TEST_CHECK(SocketApi::has_cloexec(lres->native_fd()));
 
     auto ep = lres->local_endpoint();
@@ -201,15 +202,15 @@ void test_lifetime_c_teardown() noexcept {
 
     // Hold a live CoroCqUsageGuard simulating an external ByteGate/OrderedCommitter binding.
     NET_TEST_CHECK(loop.cq_dispatcher().try_acquire_user());
-    // shutdown() MUST return Error::busy and MUST keep kq_fd open!
-    const int32_t kq_before = loop.reactor().native_kq_fd();
-    NET_TEST_CHECK(kq_before >= 0);
+    // shutdown() MUST return Error::busy and MUST keep backend handle open!
+    const NativeReactorHandle h_before = loop.reactor().native_handle();
+    NET_TEST_CHECK(is_valid_reactor_handle(h_before));
     auto st_busy = loop.shutdown();
     NET_TEST_CHECK(!st_busy.has_value() && st_busy.error() == cxx::Error::busy);
     NET_TEST_CHECK(loop.reactor().valid());
-    NET_TEST_CHECK(loop.reactor().native_kq_fd() == kq_before);
+    NET_TEST_CHECK(loop.reactor().native_handle() == h_before);
 
-    // Release external user ref -> shutdown() succeeds cleanly (CQ destroyed before close(kq_fd)).
+    // Release external user ref -> shutdown() succeeds cleanly (CQ destroyed before backend close).
     loop.cq_dispatcher().release_user();
     auto st_ok = loop.shutdown();
     NET_TEST_CHECK(st_ok.has_value());
@@ -256,6 +257,8 @@ void test_cancelled_or_suspended_no_hup_spin() noexcept {
 
     // Close peer to trigger EPOLLHUP/EV_EOF while srv has 0 armed operations.
     NET_TEST_CHECK(cli->close().has_value());
+    // Drain any in-flight loopback wake byte (WSAPoll) and ensure FIN/HUP reaches srv before timing.
+    (void)loop.poll_once(2);
 
     // A timed poll_once(20) MUST sleep cleanly (0 events dispatched) instead of 100% CPU busy-spin!
     const auto t0 = std::chrono::steady_clock::now();
@@ -342,10 +345,50 @@ void test_suspend_read_blocks_during_write_and_hup() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_ipv6_loopback_echo() noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v6(0u));
+    if (!lres.has_value()) {
+        std::fprintf(stderr, "  [skip] IPv6 loopback unavailable\n");
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        return;
+    }
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value() && ep->is_v6() && ep->port > 0u);
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+    acc_r.start(accept_one(*lres));
+    con_r.start(connect_one(loop, *ep));
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv = acc_r.take_result();
+    auto cli = con_r.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    const char msg[] = "ipv6-ok";
+    constexpr std::size_t kLen = sizeof(msg) - 1u;
+    auto w = drive_task(loop, write_all_coro(
+        *cli, reinterpret_cast<const std::byte*>(msg), kLen));
+    NET_TEST_CHECK(w.has_value() && *w == kLen);
+
+    std::byte buf[16]{};
+    auto r = drive_task(loop, read_exact_coro(*srv, buf, kLen));
+    NET_TEST_CHECK(r.has_value() && *r == kLen && std::memcmp(buf, msg, kLen) == 0);
+
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/6] echo_and_half_close\n");
+    std::fprintf(stderr, "  [1/7] echo_and_half_close\n");
     {
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
@@ -354,16 +397,18 @@ int main() {
         NET_TEST_CHECK(loop.active_ops() == 0u);
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
-    std::fprintf(stderr, "  [2/6] fd_aba_and_changelist_burst\n");
+    std::fprintf(stderr, "  [2/7] fd_aba_and_changelist_burst\n");
     test_fd_aba_and_changelist_burst();
-    std::fprintf(stderr, "  [3/6] evfilt_user_wake_coalescing\n");
+    std::fprintf(stderr, "  [3/7] evfilt_user_wake_coalescing\n");
     test_evfilt_user_wake_coalescing();
-    std::fprintf(stderr, "  [4/6] lifetime_c_teardown\n");
+    std::fprintf(stderr, "  [4/7] lifetime_c_teardown\n");
     test_lifetime_c_teardown();
-    std::fprintf(stderr, "  [5/6] cancelled_or_suspended_no_hup_spin\n");
+    std::fprintf(stderr, "  [5/7] cancelled_or_suspended_no_hup_spin\n");
     test_cancelled_or_suspended_no_hup_spin();
-    std::fprintf(stderr, "  [6/6] suspend_read_blocks_during_write_and_hup\n");
+    std::fprintf(stderr, "  [6/7] suspend_read_blocks_during_write_and_hup\n");
     test_suspend_read_blocks_during_write_and_hup();
-    std::printf("test_net_kqueue_unit PASS\n");
+    std::fprintf(stderr, "  [7/7] ipv6_loopback_echo\n");
+    test_ipv6_loopback_echo();
+    std::printf("test_net_kqueue_unit PASS (%s)\n", Reactor::backend_name());
     return 0;
 }

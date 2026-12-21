@@ -1,10 +1,18 @@
-# Opt-in macOS kqueue networking module (Sluice::net)
+# Opt-in cross-platform async networking module (Sluice::net)
 # Zero modifications to core libsluice ABI/exports; depends strictly on public Sluice::cxx_coro.
 
 include(GNUInstallDirs)
 
+set(_sluice_net_win32_libs)
+set(_sluice_net_pc_libs_private)
+set(_sluice_net_linux_is_io_uring 0)
+
 if(APPLE)
-    set(_sluice_net_reactor_src src/kqueue_reactor.cc)
+    set(_sluice_net_sources
+        src/fork_guard_net.cc
+        src/posix_socket.cc
+        src/kqueue_reactor.cc
+    )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(SLUICE_NET_LINUX_BACKEND "EPOLL" CACHE STRING "Linux reactor backend for Sluice::net (AUTO|EPOLL|IO_URING)")
     set_property(CACHE SLUICE_NET_LINUX_BACKEND PROPERTY STRINGS AUTO EPOLL IO_URING)
@@ -14,9 +22,11 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             message(FATAL_ERROR "SLUICE_NET_LINUX_BACKEND=IO_URING requested but /usr/include/linux/io_uring.h was not found")
         endif()
         set(_sluice_net_reactor_src src/io_uring_reactor.cc)
+        set(_sluice_net_linux_is_io_uring 1)
     elseif(_sluice_net_linux_backend_upper STREQUAL "AUTO")
         if(EXISTS "/usr/include/linux/io_uring.h")
             set(_sluice_net_reactor_src src/io_uring_reactor.cc)
+            set(_sluice_net_linux_is_io_uring 1)
         else()
             set(_sluice_net_reactor_src src/epoll_reactor.cc)
         endif()
@@ -25,16 +35,34 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     else()
         message(FATAL_ERROR "Invalid SLUICE_NET_LINUX_BACKEND='${SLUICE_NET_LINUX_BACKEND}' (expected AUTO, EPOLL, or IO_URING)")
     endif()
+    set(_sluice_net_sources
+        src/fork_guard_net.cc
+        src/posix_socket.cc
+        ${_sluice_net_reactor_src}
+    )
     message(STATUS "Sluice::net Linux backend: ${_sluice_net_linux_backend_upper} (${_sluice_net_reactor_src})")
+elseif(WIN32)
+    set(SLUICE_NET_WIN32_BACKEND "WSAPOLL" CACHE STRING
+        "Windows Sluice::net reactor backend (IOCP or WSAPOLL)")
+    set_property(CACHE SLUICE_NET_WIN32_BACKEND PROPERTY STRINGS IOCP WSAPOLL)
+    string(TOUPPER "${SLUICE_NET_WIN32_BACKEND}" _sluice_net_win32_backend_upper)
+    if(_sluice_net_win32_backend_upper STREQUAL "WSAPOLL")
+        set(_sluice_net_sources
+            src/fork_guard_net.cc
+            src/reactor_common.cc
+            src/win32_socket.cc
+            src/wsapoll_reactor.cc
+        )
+        list(APPEND _sluice_net_win32_libs ws2_32)
+        list(APPEND _sluice_net_pc_libs_private -lws2_32)
+    else()
+        message(FATAL_ERROR
+            "Unsupported SLUICE_NET_WIN32_BACKEND='${SLUICE_NET_WIN32_BACKEND}' (expected WSAPOLL)")
+    endif()
+    message(STATUS "Sluice::net Windows backend: ${_sluice_net_win32_backend_upper}")
 else()
-    message(FATAL_ERROR "Sluice::net currently supports macOS (kqueue) and Linux (epoll/eventfd or io_uring) backends")
+    message(FATAL_ERROR "Sluice::net currently supports macOS (kqueue), Linux (epoll/io_uring), and Windows (IOCP/WSAPoll) backends")
 endif()
-
-set(_sluice_net_sources
-    src/fork_guard_net.cc
-    src/posix_socket.cc
-    ${_sluice_net_reactor_src}
-)
 
 if(SLUICE_BUILD_SHARED)
     add_library(sluice_net SHARED ${_sluice_net_sources})
@@ -56,8 +84,18 @@ set_target_properties(sluice_net PROPERTIES
     CXX_EXTENSIONS OFF
 )
 
+if(_sluice_net_linux_is_io_uring)
+    target_compile_definitions(sluice_net PRIVATE SLUICE_NET_BACKEND_IO_URING=1)
+endif()
+
 if(APPLE AND SLUICE_BUILD_SHARED)
     set_target_properties(sluice_net PROPERTIES INSTALL_NAME_DIR "@rpath")
+endif()
+
+if(WIN32 AND SLUICE_BUILD_SHARED)
+    set_target_properties(sluice_net PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}"
+    )
 endif()
 
 target_include_directories(sluice_net
@@ -69,21 +107,53 @@ target_include_directories(sluice_net
 )
 
 target_compile_features(sluice_net PUBLIC cxx_std_20)
-target_compile_options(sluice_net PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+
+if(MSVC)
+    target_compile_options(sluice_net PRIVATE /W4 /WX /wd4324 /utf-8 /EHs-c- /GR-)
+    target_compile_definitions(sluice_net PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+        _HAS_EXCEPTIONS=0
+        _WIN32_WINNT=0x0A00
+    )
+else()
+    target_compile_options(sluice_net PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+    if(WIN32)
+        target_compile_definitions(sluice_net PRIVATE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+            _WIN32_WINNT=0x0A00
+        )
+    endif()
+endif()
+
 target_link_libraries(sluice_net
     PUBLIC
         Sluice::cxx_coro
     PRIVATE
         Threads::Threads
+        ${_sluice_net_win32_libs}
 )
 
 if(COMMAND sluice_install_module)
-    sluice_install_module(
-        NAME net
-        TARGET sluice_net
-        PC_NAME net
-        DESCRIPTION "Optional macOS kqueue / Linux epoll+eventfd networking module for Sluice (TcpListener, TcpStream, Uds, Udp, ByteGate leased I/O, MANUAL_PULL ordered egress, SLUICE_1.7 timeouts)"
-    )
+    if(_sluice_net_pc_libs_private)
+        string(JOIN " " _sluice_net_pc_libs_str ${_sluice_net_pc_libs_private})
+        sluice_install_module(
+            NAME net
+            TARGET sluice_net
+            PC_NAME net
+            LIBS_PRIVATE "${_sluice_net_pc_libs_str}"
+            DESCRIPTION "Optional cross-platform async networking module for Sluice (macOS kqueue, Linux epoll/io_uring, Windows IOCP/WSAPoll)"
+        )
+    else()
+        sluice_install_module(
+            NAME net
+            TARGET sluice_net
+            PC_NAME net
+            DESCRIPTION "Optional cross-platform async networking module for Sluice (macOS kqueue, Linux epoll/io_uring, Windows IOCP/WSAPoll)"
+        )
+    endif()
 endif()
 
 function(_sluice_net_configure_exe tgt)
@@ -93,7 +163,28 @@ function(_sluice_net_configure_exe tgt)
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
     )
-    target_compile_options(${tgt} PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+    if(WIN32 AND SLUICE_BUILD_SHARED)
+        set_target_properties(${tgt} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}"
+        )
+    endif()
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE /W4 /WX /wd4324 /utf-8 /EHs-c- /GR-)
+        target_compile_definitions(${tgt} PRIVATE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+            _CRT_SECURE_NO_WARNINGS
+            _HAS_EXCEPTIONS=0
+        )
+    else()
+        target_compile_options(${tgt} PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror)
+        if(WIN32)
+            target_compile_definitions(${tgt} PRIVATE
+                WIN32_LEAN_AND_MEAN
+                NOMINMAX
+            )
+        endif()
+    endif()
     if(COMMAND sluice_apply_coro_ubsan_workaround)
         sluice_apply_coro_ubsan_workaround(${tgt})
     endif()
@@ -110,14 +201,19 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_net_kqueue_unit COMMAND test_net_kqueue_unit)
     set_tests_properties(test_net_kqueue_unit PROPERTIES LABELS "mod_net" TIMEOUT 60)
 
-    add_executable(test_net_noexcept_zero_alloc
-        tests/test_net_noexcept_zero_alloc.cc
-        "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
-    )
-    _sluice_net_configure_exe(test_net_noexcept_zero_alloc)
+    if(WIN32)
+        add_executable(test_net_noexcept_zero_alloc tests/test_net_noexcept_zero_alloc.cc)
+        _sluice_net_configure_exe(test_net_noexcept_zero_alloc)
+    else()
+        add_executable(test_net_noexcept_zero_alloc
+            tests/test_net_noexcept_zero_alloc.cc
+            "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+        )
+        _sluice_net_configure_exe(test_net_noexcept_zero_alloc)
+        target_link_libraries(test_net_noexcept_zero_alloc PRIVATE ${CMAKE_DL_LIBS})
+        set_target_properties(test_net_noexcept_zero_alloc PROPERTIES ENABLE_EXPORTS ON)
+    endif()
     target_compile_definitions(test_net_noexcept_zero_alloc PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
-    target_link_libraries(test_net_noexcept_zero_alloc PRIVATE ${CMAKE_DL_LIBS})
-    set_target_properties(test_net_noexcept_zero_alloc PROPERTIES ENABLE_EXPORTS ON)
     add_test(NAME test_net_noexcept_zero_alloc COMMAND test_net_noexcept_zero_alloc)
     set_tests_properties(test_net_noexcept_zero_alloc PROPERTIES LABELS "mod_net" TIMEOUT 60)
 
@@ -155,6 +251,7 @@ if(SLUICE_BUILD_TESTS)
     _sluice_net_configure_exe(test_net_io_uring_zc)
     add_test(NAME test_net_io_uring_zc COMMAND test_net_io_uring_zc)
     set_tests_properties(test_net_io_uring_zc PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(net_linux_backend_bench benchmarks/net_linux_backend_bench.cc)

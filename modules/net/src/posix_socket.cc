@@ -556,6 +556,14 @@ bool SocketApi::has_cloexec(int32_t fd) noexcept {
 // Unix Domain Socket (AF_UNIX) SocketApi Implementation
 // ============================================================================
 
+bool SocketApi::supports_uds() noexcept {
+    return true;
+}
+
+bool SocketApi::supports_uds_peer_creds() noexcept {
+    return true;
+}
+
 SocketResult SocketApi::create_uds_stream() noexcept {
     SocketResult res{};
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
@@ -923,6 +931,10 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::recvfrom_nonblock(
     SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept {
     out_peer = SocketAddr{};
     out_truncated = false;
+    if (buf == nullptr && len > 0u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
 
     uint8_t dummy = 0u;
     struct sockaddr_storage ss{};
@@ -956,6 +968,10 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::recvfrom_nonblock(
 cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     int32_t fd, const void* buf, std::size_t len,
     SocketAddr peer, int32_t& out_os_err) noexcept {
+    if (buf == nullptr && len > 0u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
     struct sockaddr_storage ss{};
     socklen_t slen = 0;
     if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
@@ -977,6 +993,26 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     const int err = errno;
     out_os_err = err;
     return detail::map_posix_errno(err);
+}
+
+ReactorBackendKind Reactor::backend_kind() noexcept {
+#if defined(__APPLE__)
+    return ReactorBackendKind::kqueue;
+#elif defined(SLUICE_NET_BACKEND_IO_URING) && SLUICE_NET_BACKEND_IO_URING
+    return ReactorBackendKind::io_uring;
+#else
+    return ReactorBackendKind::epoll;
+#endif
+}
+
+const char* Reactor::backend_name() noexcept {
+#if defined(__APPLE__)
+    return "kqueue";
+#elif defined(SLUICE_NET_BACKEND_IO_URING) && SLUICE_NET_BACKEND_IO_URING
+    return "io_uring";
+#else
+    return "epoll";
+#endif
 }
 
 } // namespace net

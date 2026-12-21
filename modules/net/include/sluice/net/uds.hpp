@@ -6,7 +6,7 @@
 #include <sluice/cxx/span.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/io_op.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/stream_socket.hpp>
 
@@ -77,7 +77,7 @@ public:
         return SocketApi::peer_uds_creds(fd_, os_err);
     }
 
-    static UdsStream adopt_registered(NetLoop& loop, int32_t fd,
+    static UdsStream adopt_registered(NetLoop& loop, NativeSocket fd,
                                       uint32_t slot_idx, uint32_t slot_gen) noexcept {
         UdsStream s{};
         s.adopt_fields(loop, fd, slot_idx, slot_gen);
@@ -104,7 +104,7 @@ public:
           bound_addr_(other.bound_addr_),
           unlink_on_close_(other.unlink_on_close_) {
         other.loop_ = nullptr;
-        other.fd_ = -1;
+        other.fd_ = kInvalidSocket;
         other.slot_idx_ = kInvalidSlot;
         other.slot_gen_ = 0u;
         other.last_os_err_ = 0;
@@ -123,7 +123,7 @@ public:
             bound_addr_ = other.bound_addr_;
             unlink_on_close_ = other.unlink_on_close_;
             other.loop_ = nullptr;
-            other.fd_ = -1;
+            other.fd_ = kInvalidSocket;
             other.slot_idx_ = kInvalidSlot;
             other.slot_gen_ = 0u;
             other.last_os_err_ = 0;
@@ -160,7 +160,7 @@ public:
             return bst.error();
         }
         uint32_t gen = 0u;
-        auto reg = loop.reactor().register_fd(sr.fd, true, gen);
+        auto reg = loop.reactor().register_fd(sr.fd, true, gen, 1u, false);
         if (!reg) {
             int32_t close_err = 0;
             (void)SocketApi::close_raw(sr.fd, close_err);
@@ -211,7 +211,7 @@ public:
         const bool do_unlink = unlink_on_close_ && bound_addr_.valid();
         const UnixAddress addr_copy = bound_addr_;
         loop_ = nullptr;
-        fd_ = -1;
+        fd_ = kInvalidSocket;
         slot_idx_ = kInvalidSlot;
         slot_gen_ = 0u;
         unlink_on_close_ = false;
@@ -229,10 +229,10 @@ public:
     }
 
     [[nodiscard]] bool valid() const noexcept {
-        return loop_ != nullptr && fd_ >= 0 && slot_idx_ != kInvalidSlot;
+        return loop_ != nullptr && is_valid_socket(fd_) && slot_idx_ != kInvalidSlot;
     }
 
-    [[nodiscard]] int32_t  native_fd() const noexcept { return fd_; }
+    [[nodiscard]] NativeSocket native_fd() const noexcept { return fd_; }
     [[nodiscard]] uint32_t slot_index() const noexcept { return slot_idx_; }
     [[nodiscard]] uint32_t slot_generation() const noexcept { return slot_gen_; }
     [[nodiscard]] NetLoop* loop() const noexcept { return loop_; }
@@ -242,8 +242,8 @@ private:
     friend class UdsAcceptAwaiter;
     void set_last_os_error(int32_t e) noexcept { last_os_err_ = e; }
 
-    NetLoop*    loop_ = nullptr;
-    int32_t     fd_ = -1;
+    NetLoop*     loop_ = nullptr;
+    NativeSocket fd_ = kInvalidSocket;
     uint32_t    slot_idx_ = kInvalidSlot;
     uint32_t    slot_gen_ = 0u;
     int32_t     last_os_err_ = 0;
@@ -329,7 +329,7 @@ public:
         listener_->set_last_os_error(sr.os_err);
         if (!sr.has_error) {
             uint32_t gen = 0u;
-            auto reg = loop->reactor().register_fd(sr.fd, false, gen);
+            auto reg = loop->reactor().register_fd(sr.fd, false, gen, 1u, false);
             if (!reg) {
                 int32_t cerr = 0;
                 (void)SocketApi::close_raw(sr.fd, cerr);
@@ -370,11 +370,11 @@ public:
         if (listener_ != nullptr) {
             listener_->set_last_os_error(op_.result_os_err);
         }
-        if (op_.has_error || op_.accepted_fd < 0) {
+        if (op_.has_error || !is_valid_socket(op_.accepted_fd)) {
             return op_.has_error ? op_.result_err : cxx::Error::internal;
         }
-        const int32_t cfd = op_.accepted_fd;
-        op_.accepted_fd = -1;
+        const NativeSocket cfd = op_.accepted_fd;
+        op_.accepted_fd = kInvalidSocket;
         NetLoop* const loop = listener_ ? listener_->loop() : nullptr;
         if (loop == nullptr || !loop->valid()) {
             int32_t cerr = 0;
@@ -385,7 +385,7 @@ public:
             return cxx::Error::fork_poisoned;
         }
         uint32_t gen = 0u;
-        auto reg = loop->reactor().register_fd(cfd, false, gen);
+        auto reg = loop->reactor().register_fd(cfd, false, gen, 1u, false);
         if (!reg) {
             int32_t cerr = 0;
             (void)SocketApi::close_raw(cfd, cerr);
@@ -411,7 +411,8 @@ public:
 
     UdsConnectAwaiter(NetLoop& loop, const UnixAddress& peer, cxx::coro::CancelToken cancel) noexcept
         : loop_(&loop), peer_(peer), cancel_(cancel) {
-        op_.kind = IoOpKind::connect;
+        op_.kind = Reactor::uses_proactor_connect() ? IoOpKind::connect_uds : IoOpKind::connect;
+        op_.addr_ptr = &peer_;
     }
 
     UdsConnectAwaiter(const UdsConnectAwaiter&) = delete;
@@ -430,9 +431,10 @@ public:
           immediate_ok_(other.immediate_ok_) {
         assert(other.op_.state.load(std::memory_order_relaxed) ==
                static_cast<uint8_t>(IoOpState::idle));
-        op_.kind = IoOpKind::connect;
+        op_.kind = Reactor::uses_proactor_connect() ? IoOpKind::connect_uds : IoOpKind::connect;
+        op_.addr_ptr = &peer_;
         other.loop_ = nullptr;
-        other.pending_fd_ = -1;
+        other.pending_fd_ = kInvalidSocket;
         other.pending_slot_ = kInvalidSlot;
         other.pending_gen_ = 0u;
         other.immediate_done_ = false;
@@ -444,7 +446,7 @@ public:
         if (pending_slot_ != kInvalidSlot && loop_ != nullptr) {
             (void)loop_->reactor().close_fd(pending_slot_, pending_gen_);
             pending_slot_ = kInvalidSlot;
-            pending_fd_ = -1;
+            pending_fd_ = kInvalidSocket;
         }
     }
 
@@ -480,6 +482,21 @@ public:
             immediate_done_ = true;
             return true;
         }
+        if (Reactor::uses_proactor_connect()) {
+            uint32_t gen = 0u;
+            auto reg = loop_->reactor().register_fd(sr.fd, false, gen, 1u, false);
+            if (!reg) {
+                int32_t cerr = 0;
+                (void)SocketApi::close_raw(sr.fd, cerr);
+                immediate_err_ = reg.error();
+                immediate_done_ = true;
+                return true;
+            }
+            pending_fd_ = sr.fd;
+            pending_slot_ = *reg;
+            pending_gen_ = gen;
+            return false;
+        }
         bool in_progress = false;
         int32_t os_err = 0;
         const cxx::Status cst = SocketApi::connect_uds_nonblock(sr.fd, peer_, in_progress, os_err);
@@ -491,7 +508,7 @@ public:
             return true;
         }
         uint32_t gen = 0u;
-        auto reg = loop_->reactor().register_fd(sr.fd, false, gen);
+        auto reg = loop_->reactor().register_fd(sr.fd, false, gen, 1u, false);
         if (!reg) {
             int32_t cerr = 0;
             (void)SocketApi::close_raw(sr.fd, cerr);
@@ -513,7 +530,8 @@ public:
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
         op_.reset_for_arm();
-        op_.kind = IoOpKind::connect;
+        op_.kind = Reactor::uses_proactor_connect() ? IoOpKind::connect_uds : IoOpKind::connect;
+        op_.addr_ptr = &peer_;
         op_.coro = h;
         op_.cancel_token = cancel_;
         return loop_->reactor().arm_op(pending_slot_, pending_gen_, &op_);
@@ -527,10 +545,10 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        const int32_t fd = pending_fd_;
+        const NativeSocket fd = pending_fd_;
         const uint32_t slot = pending_slot_;
         const uint32_t gen = pending_gen_;
-        pending_fd_ = -1;
+        pending_fd_ = kInvalidSocket;
         pending_slot_ = kInvalidSlot;
         pending_gen_ = 0u;
         if (op_.has_error) {
@@ -549,7 +567,7 @@ private:
     UnixAddress            peer_{};
     cxx::coro::CancelToken cancel_{};
     IoOpNode               op_{};
-    int32_t                pending_fd_ = -1;
+    NativeSocket           pending_fd_ = kInvalidSocket;
     uint32_t               pending_slot_ = kInvalidSlot;
     uint32_t               pending_gen_ = 0u;
     UdsStream              immediate_stream_{};

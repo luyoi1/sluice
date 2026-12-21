@@ -6,7 +6,7 @@
 #include <sluice/cxx/span.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/io_op.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 #include <sluice/net/net_loop.hpp>
 
 #include <cassert>
@@ -21,12 +21,15 @@ namespace net {
 
 class ReadAwaiter;
 class WriteAwaiter;
+#if defined(_WIN32)
+class WritevAwaiter;
+#endif
 class WaitReadableAwaiter;
 class WaitWritableAwaiter;
 
 /**
  * Non-virtual, non-sliceable base class shared by TcpStream and UdsStream.
- * Enables zero-overhead reuse of KqueueReactor, async_read_leased,
+ * Enables zero-overhead reuse of Reactor, async_read_leased,
  * OrderedFrameWriter, FramedStream, and net::with_timeout without RTTI or vtables.
  */
 class StreamSocket {
@@ -39,6 +42,11 @@ public:
 
     [[nodiscard]] WriteAwaiter async_write(
         cxx::Span<const std::byte> buf, cxx::coro::CancelToken cancel = {}) noexcept;
+
+#if defined(_WIN32)
+    [[nodiscard]] WritevAwaiter async_writev(
+        cxx::Span<const IoVec> iovs, cxx::coro::CancelToken cancel = {}) noexcept;
+#endif
 
     [[nodiscard]] WaitReadableAwaiter async_wait_readable(
         cxx::coro::CancelToken cancel = {}) noexcept;
@@ -194,17 +202,17 @@ public:
         const uint32_t idx = slot_idx_;
         const uint32_t gen = slot_gen_;
         loop_ = nullptr;
-        fd_ = -1;
+        fd_ = kInvalidSocket;
         slot_idx_ = kInvalidSlot;
         slot_gen_ = 0u;
         return loop->reactor().close_fd(idx, gen);
     }
 
     [[nodiscard]] bool valid() const noexcept {
-        return loop_ != nullptr && fd_ >= 0 && slot_idx_ != kInvalidSlot;
+        return loop_ != nullptr && is_valid_socket(fd_) && slot_idx_ != kInvalidSlot;
     }
 
-    [[nodiscard]] int32_t  native_fd() const noexcept { return fd_; }
+    [[nodiscard]] NativeSocket native_fd() const noexcept { return fd_; }
     [[nodiscard]] uint32_t slot_index() const noexcept { return slot_idx_; }
     [[nodiscard]] uint32_t slot_generation() const noexcept { return slot_gen_; }
     [[nodiscard]] NetLoop* loop() const noexcept { return loop_; }
@@ -220,7 +228,7 @@ protected:
           slot_gen_(other.slot_gen_),
           last_os_err_(other.last_os_err_) {
         other.loop_ = nullptr;
-        other.fd_ = -1;
+        other.fd_ = kInvalidSocket;
         other.slot_idx_ = kInvalidSlot;
         other.slot_gen_ = 0u;
         other.last_os_err_ = 0;
@@ -235,7 +243,7 @@ protected:
             slot_gen_ = other.slot_gen_;
             last_os_err_ = other.last_os_err_;
             other.loop_ = nullptr;
-            other.fd_ = -1;
+            other.fd_ = kInvalidSocket;
             other.slot_idx_ = kInvalidSlot;
             other.slot_gen_ = 0u;
             other.last_os_err_ = 0;
@@ -247,7 +255,7 @@ protected:
         (void)close();
     }
 
-    void adopt_fields(NetLoop& loop, int32_t fd, uint32_t slot_idx, uint32_t slot_gen) noexcept {
+    void adopt_fields(NetLoop& loop, NativeSocket fd, uint32_t slot_idx, uint32_t slot_gen) noexcept {
         loop_ = &loop;
         fd_ = fd;
         slot_idx_ = slot_idx;
@@ -257,15 +265,18 @@ protected:
 
     void set_last_os_error(int32_t e) noexcept { last_os_err_ = e; }
 
-    NetLoop* loop_ = nullptr;
-    int32_t  fd_ = -1;
-    uint32_t slot_idx_ = kInvalidSlot;
-    uint32_t slot_gen_ = 0u;
-    int32_t  last_os_err_ = 0;
+    NetLoop*     loop_ = nullptr;
+    NativeSocket fd_ = kInvalidSocket;
+    uint32_t     slot_idx_ = kInvalidSlot;
+    uint32_t     slot_gen_ = 0u;
+    int32_t      last_os_err_ = 0;
 
 private:
     friend class ReadAwaiter;
     friend class WriteAwaiter;
+#if defined(_WIN32)
+    friend class WritevAwaiter;
+#endif
     friend class WaitReadableAwaiter;
     friend class WaitWritableAwaiter;
 };
@@ -728,8 +739,155 @@ private:
     bool                   immediate_done_ = false;
 };
 
+#if defined(_WIN32)
+class [[nodiscard]] WritevAwaiter : public cxx::coro::detail::EnvAwareTag {
+public:
+    using result_type = cxx::Expected<std::size_t, cxx::Error>;
+
+    WritevAwaiter(StreamSocket& stream, cxx::Span<const IoVec> iovs, cxx::coro::CancelToken cancel) noexcept
+        : stream_(&stream), cancel_(cancel) {
+        op_.kind = IoOpKind::writev;
+        for (std::size_t i = 0u; i < iovs.size() && vec_count_ < kMaxIoVecs; ++i) {
+            if (iovs[i].len > 0u) {
+                vecs_[vec_count_++] = iovs[i];
+            }
+        }
+        op_.buf_ptr = vecs_;
+        op_.buf_len = vec_count_;
+    }
+
+    WritevAwaiter(const WritevAwaiter&) = delete;
+    WritevAwaiter& operator=(const WritevAwaiter&) = delete;
+    WritevAwaiter(WritevAwaiter&& other) noexcept
+        : stream_(other.stream_),
+          cancel_(other.cancel_),
+          vec_count_(other.vec_count_),
+          op_(),
+          immediate_bytes_(other.immediate_bytes_),
+          immediate_err_(other.immediate_err_),
+          immediate_done_(other.immediate_done_),
+          immediate_ok_(other.immediate_ok_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        for (std::size_t i = 0u; i < vec_count_; ++i) {
+            vecs_[i] = other.vecs_[i];
+        }
+        op_.kind = IoOpKind::writev;
+        op_.buf_ptr = vecs_;
+        op_.buf_len = vec_count_;
+        other.stream_ = nullptr;
+        other.vec_count_ = 0u;
+        other.immediate_done_ = false;
+        other.immediate_ok_ = false;
+    }
+    WritevAwaiter& operator=(WritevAwaiter&&) = delete;
+    ~WritevAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : nullptr; }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (stream_ == nullptr || !stream_->valid()) {
+            immediate_err_ = cxx::Error::invalid_arg;
+            immediate_done_ = true;
+            return true;
+        }
+        NetLoop* const loop = stream_->loop();
+        if (loop->is_fork_poisoned()) {
+            immediate_err_ = cxx::Error::fork_poisoned;
+            immediate_done_ = true;
+            return true;
+        }
+        if (cancel_.valid() && cancel_.is_cancelled()) {
+            immediate_err_ = cancel_.reason();
+            immediate_done_ = true;
+            return true;
+        }
+        if (vec_count_ == 0u) {
+            immediate_bytes_ = 0u;
+            immediate_ok_ = true;
+            immediate_done_ = true;
+            return true;
+        }
+        FdSlot* const slot = loop->reactor().get_slot(stream_->slot_index(), stream_->slot_generation());
+        if (slot == nullptr) {
+            immediate_err_ = cxx::Error::invalid_arg;
+            immediate_done_ = true;
+            return true;
+        }
+        if (slot->write_op != nullptr) {
+            immediate_err_ = cxx::Error::busy;
+            immediate_done_ = true;
+            return true;
+        }
+        auto r = stream_->try_writev(cxx::Span<const IoVec>(vecs_, vec_count_));
+        if (r.has_value()) {
+            immediate_bytes_ = *r;
+            immediate_ok_ = true;
+            immediate_done_ = true;
+            return true;
+        }
+        if (r.error() != cxx::Error::busy) {
+            immediate_err_ = r.error();
+            immediate_done_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        op_.reset_for_arm();
+        op_.kind = IoOpKind::writev;
+        op_.buf_ptr = vecs_;
+        op_.buf_len = vec_count_;
+        op_.coro = h;
+        op_.cancel_token = cancel_;
+        return stream_->loop()->reactor().arm_op(
+            stream_->slot_index(), stream_->slot_generation(), &op_);
+    }
+
+    [[nodiscard]] result_type await_resume() noexcept {
+        if (immediate_done_) {
+            if (immediate_ok_) {
+                return immediate_bytes_;
+            }
+            return immediate_err_;
+        }
+        op_.cancel_reg.unregister();
+        if (stream_ != nullptr) {
+            stream_->set_last_os_error(op_.result_os_err);
+        }
+        if (op_.has_error) {
+            return op_.result_err;
+        }
+        return op_.result_bytes;
+    }
+
+private:
+    StreamSocket*          stream_ = nullptr;
+    cxx::coro::CancelToken cancel_{};
+    IoVec                  vecs_[kMaxIoVecs]{};
+    std::size_t            vec_count_ = 0u;
+    IoOpNode               op_{};
+    std::size_t            immediate_bytes_ = 0u;
+    cxx::Error             immediate_err_ = cxx::Error::internal;
+    bool                   immediate_done_ = false;
+    bool                   immediate_ok_ = false;
+};
+#endif
+
 template <> struct IsNetIoAwaiterImpl<ReadAwaiter>         : std::true_type {};
 template <> struct IsNetIoAwaiterImpl<WriteAwaiter>        : std::true_type {};
+#if defined(_WIN32)
+template <> struct IsNetIoAwaiterImpl<WritevAwaiter>       : std::true_type {};
+#endif
 template <> struct IsNetIoAwaiterImpl<WaitReadableAwaiter> : std::true_type {};
 template <> struct IsNetIoAwaiterImpl<WaitWritableAwaiter> : std::true_type {};
 
@@ -768,6 +926,13 @@ namespace detail {
     cxx::Span<const std::byte> buf, cxx::coro::CancelToken cancel) noexcept {
     return WriteAwaiter(*this, buf, cancel);
 }
+
+#if defined(_WIN32)
+[[nodiscard]] inline WritevAwaiter StreamSocket::async_writev(
+    cxx::Span<const IoVec> iovs, cxx::coro::CancelToken cancel) noexcept {
+    return WritevAwaiter(*this, iovs, cancel);
+}
+#endif
 
 [[nodiscard]] inline WaitReadableAwaiter StreamSocket::async_wait_readable(
     cxx::coro::CancelToken cancel) noexcept {
@@ -844,6 +1009,16 @@ template <typename Arena>
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
             }
+#if defined(_WIN32)
+            auto wr = co_await async_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx), cancel);
+            if (!wr) {
+                co_return wr.error();
+            }
+            if (*wr == 0u) {
+                co_return cxx::Error::cancelled;
+            }
+            total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
+#else
             auto wr = try_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx));
             if (wr.has_value()) {
                 if (*wr == 0u) {
@@ -859,6 +1034,7 @@ template <typename Arena>
             if (!ww) {
                 co_return ww.error();
             }
+#endif
         }
         idx = orig_indices[nlocal - 1u] + 1u;
     }
@@ -924,6 +1100,16 @@ template <typename Arena>
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
             }
+#if defined(_WIN32)
+            auto wr = co_await async_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx), cancel);
+            if (!wr) {
+                co_return wr.error();
+            }
+            if (*wr == 0u) {
+                co_return cxx::Error::cancelled;
+            }
+            total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
+#else
             auto wr = try_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx));
             if (wr.has_value()) {
                 if (*wr == 0u) {
@@ -939,6 +1125,7 @@ template <typename Arena>
             if (!ww) {
                 co_return ww.error();
             }
+#endif
         }
         idx = orig_indices[nlocal - 1u] + 1u;
     }

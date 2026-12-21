@@ -1,0 +1,722 @@
+#include "net_internal.h"
+#include <sluice/net/reactor.hpp>
+
+#include <climits>
+#include <cstdint>
+#include <new>
+
+namespace sluice {
+namespace net {
+namespace detail {
+
+struct ReactorBackend {
+    SOCKET     wake_rx = INVALID_SOCKET;
+    SOCKET     wake_tx = INVALID_SOCKET;
+    uint32_t   cap = 0u;
+    WSAPOLLFD* poll_fds = nullptr;      // size cap + 1 (index 0 = wake_rx)
+    uint32_t*  poll_slot_idx = nullptr; // size cap + 1
+    uint32_t*  poll_slot_gen = nullptr; // size cap + 1
+    uint32_t*  active_slots = nullptr;  // size cap (compact active slot indices)
+    uint32_t   active_count = 0u;
+};
+
+namespace {
+
+[[nodiscard]] inline SOCKET to_sock(NativeSocket s) noexcept {
+    return is_valid_socket(s) ? static_cast<SOCKET>(s) : INVALID_SOCKET;
+}
+
+[[nodiscard]] inline NativeSocket from_sock(SOCKET s) noexcept {
+    return (s == INVALID_SOCKET) ? kInvalidSocket : static_cast<NativeSocket>(s);
+}
+
+bool create_loopback_wake_pair(SOCKET& out_rx, SOCKET& out_tx, int32_t& out_os_err) noexcept {
+    out_rx = INVALID_SOCKET;
+    out_tx = INVALID_SOCKET;
+
+    SOCKET listener = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0u,
+                                   WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (listener == INVALID_SOCKET) {
+        listener = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0u, WSA_FLAG_OVERLAPPED);
+    }
+    if (listener == INVALID_SOCKET) {
+        out_os_err = ::WSAGetLastError();
+        return false;
+    }
+    if (!set_socket_nonblock_and_noinherit(listener, out_os_err)) {
+        (void)::closesocket(listener);
+        return false;
+    }
+
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0u;
+    if (::bind(listener, reinterpret_cast<const struct sockaddr*>(&sin), static_cast<int>(sizeof(sin))) == SOCKET_ERROR ||
+        ::listen(listener, 1) == SOCKET_ERROR) {
+        out_os_err = ::WSAGetLastError();
+        (void)::closesocket(listener);
+        return false;
+    }
+
+    int addr_len = static_cast<int>(sizeof(sin));
+    if (::getsockname(listener, reinterpret_cast<struct sockaddr*>(&sin), &addr_len) == SOCKET_ERROR) {
+        out_os_err = ::WSAGetLastError();
+        (void)::closesocket(listener);
+        return false;
+    }
+
+    SOCKET tx = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0u,
+                             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (tx == INVALID_SOCKET) {
+        tx = ::WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0u, WSA_FLAG_OVERLAPPED);
+    }
+    if (tx == INVALID_SOCKET) {
+        out_os_err = ::WSAGetLastError();
+        (void)::closesocket(listener);
+        return false;
+    }
+    if (!set_socket_nonblock_and_noinherit(tx, out_os_err)) {
+        (void)::closesocket(tx);
+        (void)::closesocket(listener);
+        return false;
+    }
+
+    const int crc = ::connect(tx, reinterpret_cast<const struct sockaddr*>(&sin), static_cast<int>(sizeof(sin)));
+    if (crc == SOCKET_ERROR) {
+        const int err = ::WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS && err != WSAEALREADY) {
+            out_os_err = err;
+            (void)::closesocket(tx);
+            (void)::closesocket(listener);
+            return false;
+        }
+    }
+
+    WSAPOLLFD pfd{};
+    pfd.fd = listener;
+    pfd.events = POLLIN;
+    const int prc = ::WSAPoll(&pfd, 1u, 1000);
+    if (prc <= 0) {
+        out_os_err = (prc < 0) ? ::WSAGetLastError() : WSAETIMEDOUT;
+        (void)::closesocket(tx);
+        (void)::closesocket(listener);
+        return false;
+    }
+
+    SOCKET rx = ::accept(listener, nullptr, nullptr);
+    (void)::closesocket(listener);
+    if (rx == INVALID_SOCKET) {
+        out_os_err = ::WSAGetLastError();
+        (void)::closesocket(tx);
+        return false;
+    }
+    if (!set_socket_nonblock_and_noinherit(rx, out_os_err)) {
+        (void)::closesocket(rx);
+        (void)::closesocket(tx);
+        return false;
+    }
+
+    const BOOL one = TRUE;
+    (void)::setsockopt(tx, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    (void)::setsockopt(rx, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+
+    out_rx = rx;
+    out_tx = tx;
+    out_os_err = 0;
+    return true;
+}
+
+void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
+    IoOpNode* const op = slot.read_op;
+    if (op == nullptr) {
+        return;
+    }
+    if (op->state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::armed)) {
+        return;
+    }
+
+    if (op->kind == IoOpKind::wait_readable) {
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, true, false, cxx::Error::internal, 0, 0u, kInvalidSocket);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::accept) {
+        auto* peer_ep = static_cast<Endpoint*>(op->buf_ptr);
+        const bool nodelay = (op->flags & 1u) != 0u;
+        const SocketResult sr = SocketApi::accept_nonblock(slot.fd, peer_ep, nodelay);
+        if (sr.has_error && sr.err == cxx::Error::busy) {
+            return;
+        }
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, true, sr.has_error, sr.err, sr.os_err, 0u, sr.fd);
+        } else if (!sr.has_error && is_valid_socket(sr.fd)) {
+            int32_t close_err = 0;
+            (void)SocketApi::close_raw(sr.fd, close_err);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::accept_uds) {
+        auto* peer_addr = static_cast<UnixAddress*>(op->addr_ptr);
+        const SocketResult sr = SocketApi::accept_uds_nonblock(slot.fd, peer_addr);
+        if (sr.has_error && sr.err == cxx::Error::busy) {
+            return;
+        }
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, true, sr.has_error, sr.err, sr.os_err, 0u, sr.fd);
+        } else if (!sr.has_error && is_valid_socket(sr.fd)) {
+            int32_t close_err = 0;
+            (void)SocketApi::close_raw(sr.fd, close_err);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::recv_from) {
+        SocketAddr local_peer{};
+        bool local_trunc = false;
+        int32_t os_err = 0;
+        auto rr = SocketApi::recvfrom_nonblock(
+            slot.fd, op->buf_ptr, op->buf_len, local_peer, local_trunc, os_err);
+        if (!rr.has_value() && rr.error() == cxx::Error::busy) {
+            return;
+        }
+        const bool has_err = !rr.has_value();
+        const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *rr;
+        const uint16_t local_flags = local_trunc ? kIoResultFlagTruncated : 0u;
+        if (!has_err && local_bytes > 0u) {
+            r.record_bytes_read(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (!has_err && op->addr_ptr != nullptr) {
+                *static_cast<SocketAddr*>(op->addr_ptr) = local_peer;
+            }
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, true, has_err, local_err, os_err, local_bytes, kInvalidSocket, local_flags);
+        } else if (!has_err) {
+            if (op->addr_ptr != nullptr) {
+                *static_cast<SocketAddr*>(op->addr_ptr) = local_peer;
+            }
+            op->result_flags = local_flags;
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::read) {
+        int32_t os_err = 0;
+        auto rr = SocketApi::recv_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
+        if (!rr.has_value() && rr.error() == cxx::Error::busy) {
+            return;
+        }
+        const bool has_err = !rr.has_value();
+        const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *rr;
+        if (!has_err && local_bytes > 0u) {
+            r.record_bytes_read(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, true, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+        } else if (!has_err && local_bytes > 0u) {
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+    }
+}
+
+void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
+    IoOpNode* const op = slot.write_op;
+    if (op == nullptr) {
+        return;
+    }
+    if (op->state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::armed)) {
+        return;
+    }
+
+    if (op->kind == IoOpKind::wait_writable) {
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, false, cxx::Error::internal, 0, 0u, kInvalidSocket);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::connect || op->kind == IoOpKind::connect_uds) {
+        int32_t os_err = 0;
+        const cxx::Status cst = SocketApi::check_so_error(slot.fd, os_err);
+        const bool has_err = !cst.has_value();
+        const cxx::Error local_err = has_err ? cst.error() : cxx::Error::internal;
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, has_err, local_err, os_err, 0u, kInvalidSocket);
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::send_to) {
+        if (op->addr_ptr == nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ReactorAccess::complete_op_won_by_reactor(
+                    r, slot, op, false, true, cxx::Error::invalid_arg, WSAEINVAL, 0u, kInvalidSocket);
+            }
+            return;
+        }
+        const SocketAddr peer = *static_cast<const SocketAddr*>(op->addr_ptr);
+        int32_t os_err = 0;
+        auto wr = SocketApi::sendto_nonblock(slot.fd, op->buf_ptr, op->buf_len, peer, os_err);
+        if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            return;
+        }
+        const bool has_err = !wr.has_value();
+        const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *wr;
+        if (!has_err && local_bytes > 0u) {
+            r.record_bytes_written(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+        } else if (!has_err) {
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::writev) {
+        int32_t os_err = 0;
+        auto wr = SocketApi::writev_nonblock(
+            slot.fd, static_cast<const IoVec*>(op->buf_ptr), op->buf_len, os_err);
+        if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            return;
+        }
+        const bool has_err = !wr.has_value();
+        const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *wr;
+        if (!has_err && local_bytes > 0u) {
+            r.record_bytes_written(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+        } else if (!has_err && local_bytes > 0u) {
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+        return;
+    }
+
+    if (op->kind == IoOpKind::write) {
+        int32_t os_err = 0;
+        auto wr = SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
+        if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            return;
+        }
+        const bool has_err = !wr.has_value();
+        const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
+        const std::size_t local_bytes = has_err ? 0u : *wr;
+        if (!has_err && local_bytes > 0u) {
+            r.record_bytes_written(local_bytes);
+        }
+
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+        } else if (!has_err && local_bytes > 0u) {
+            op->result_bytes = local_bytes;
+            op->io_transferred_before_cancel = true;
+        }
+    }
+}
+
+} // namespace
+
+ReactorBackendKind backend_kind() noexcept {
+    return ReactorBackendKind::wsapoll;
+}
+
+const char* backend_name() noexcept {
+    return "wsapoll";
+}
+
+bool backend_uses_proactor_connect() noexcept {
+    return false;
+}
+
+cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
+                         ReactorBackend*& out_backend,
+                         NativeReactorHandle& out_handle) noexcept {
+    out_backend = nullptr;
+    out_handle = kInvalidReactorHandle;
+
+    int32_t wsa_err = 0;
+    if (!winsock_acquire(wsa_err)) {
+        return map_wsa_error(wsa_err);
+    }
+
+    auto* b = new (std::nothrow) ReactorBackend{};
+    if (b == nullptr) {
+        winsock_release();
+        return cxx::Error::no_mem;
+    }
+
+    b->cap = cap;
+    b->poll_fds = new (std::nothrow) WSAPOLLFD[static_cast<std::size_t>(cap) + 1u]{};
+    b->poll_slot_idx = new (std::nothrow) uint32_t[static_cast<std::size_t>(cap) + 1u]{};
+    b->poll_slot_gen = new (std::nothrow) uint32_t[static_cast<std::size_t>(cap) + 1u]{};
+    b->active_slots = new (std::nothrow) uint32_t[cap]{};
+    if (b->poll_fds == nullptr || b->poll_slot_idx == nullptr ||
+        b->poll_slot_gen == nullptr || b->active_slots == nullptr) {
+        delete[] b->poll_fds;
+        delete[] b->poll_slot_idx;
+        delete[] b->poll_slot_gen;
+        delete[] b->active_slots;
+        delete b;
+        winsock_release();
+        return cxx::Error::no_mem;
+    }
+
+    int32_t pair_err = 0;
+    if (!create_loopback_wake_pair(b->wake_rx, b->wake_tx, pair_err)) {
+        delete[] b->poll_fds;
+        delete[] b->poll_slot_idx;
+        delete[] b->poll_slot_gen;
+        delete[] b->active_slots;
+        delete b;
+        winsock_release();
+        return map_wsa_error(pair_err);
+    }
+
+    b->poll_fds[0].fd = b->wake_rx;
+    b->poll_fds[0].events = POLLIN;
+    b->poll_fds[0].revents = 0;
+    b->poll_slot_idx[0] = kInvalidSlot;
+    b->poll_slot_gen[0] = 0u;
+    b->active_count = 0u;
+
+    out_backend = b;
+    out_handle = from_sock(b->wake_rx);
+    return cxx::Status::ok();
+}
+
+void backend_destroy(Reactor& /*r*/, ReactorBackend* backend,
+                     NativeReactorHandle& handle,
+                     bool /*fork_poisoned*/) noexcept {
+    if (backend != nullptr) {
+        if (backend->wake_rx != INVALID_SOCKET) {
+            (void)::closesocket(backend->wake_rx);
+            backend->wake_rx = INVALID_SOCKET;
+        }
+        if (backend->wake_tx != INVALID_SOCKET) {
+            (void)::closesocket(backend->wake_tx);
+            backend->wake_tx = INVALID_SOCKET;
+        }
+        delete[] backend->poll_fds;
+        delete[] backend->poll_slot_idx;
+        delete[] backend->poll_slot_gen;
+        delete[] backend->active_slots;
+        delete backend;
+        winsock_release();
+    }
+    handle = kInvalidReactorHandle;
+}
+
+void backend_trigger_wake(ReactorBackend* backend, NativeReactorHandle /*handle*/) noexcept {
+    if (backend == nullptr || backend->wake_tx == INVALID_SOCKET) {
+        return;
+    }
+    static constexpr char kWakeByte = 1;
+    (void)::send(backend->wake_tx, &kWakeByte, 1, 0);
+}
+
+cxx::Status backend_on_register_fd(Reactor& /*r*/, ReactorBackend* b,
+                                   uint32_t slot_idx, FdSlot& slot) noexcept {
+    if (b == nullptr || b->active_count >= b->cap) {
+        return cxx::Error::no_mem;
+    }
+    slot.backend_aux = b->active_count;
+    b->active_slots[b->active_count++] = slot_idx;
+    return cxx::Status::ok();
+}
+
+cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen) noexcept {
+    FdSlot* const slot = r.get_slot(slot_idx, gen);
+    if (slot == nullptr || b == nullptr) {
+        return cxx::Error::invalid_arg;
+    }
+    const NativeSocket fd = slot->fd;
+
+    // O(1) swap-remove from dense active_slots list.
+    const uint32_t pos = slot->backend_aux;
+    if (pos < b->active_count && b->active_slots[pos] == slot_idx) {
+        const uint32_t last_idx = b->active_slots[--b->active_count];
+        if (pos < b->active_count) {
+            b->active_slots[pos] = last_idx;
+            ReactorAccess::slots(r)[last_idx].backend_aux = pos;
+        }
+    }
+    slot->backend_aux = kInvalidSlot;
+
+    IoOpNode* const r_op = slot->read_op;
+    IoOpNode* const w_op = slot->write_op;
+    slot->read_op = nullptr;
+    slot->write_op = nullptr;
+    slot->fd = kInvalidSocket;
+    slot->flags = 0u;
+    slot->addr_family = 0u;
+    slot->generation = next_slot_generation(gen);
+    ReactorAccess::sub_active_fds(r, uint32_t{1u});
+
+    if (r_op != nullptr) {
+        ReactorAccess::complete_op_sync_in_close(r, r_op, WSAECANCELLED);
+    }
+    if (w_op != nullptr) {
+        ReactorAccess::complete_op_sync_in_close(r, w_op, WSAECANCELLED);
+    }
+
+    int32_t close_err = 0;
+    const cxx::Status cst = SocketApi::close_raw(fd, close_err);
+    ReactorAccess::recycle_slot(r, slot_idx);
+    return cst;
+}
+
+cxx::Status backend_suspend_read(Reactor& r, ReactorBackend* /*b*/,
+                                 uint32_t /*slot_idx*/, uint32_t /*gen*/, FdSlot& slot) noexcept {
+    if ((slot.flags & kSlotReadSuspended) == 0u) {
+        ReactorAccess::add_read_throttles(r, uint64_t{1u});
+    }
+    slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadSuspended);
+    return cxx::Status::ok();
+}
+
+cxx::Status backend_resume_read(Reactor& r, ReactorBackend* /*b*/,
+                                uint32_t /*slot_idx*/, uint32_t /*gen*/, FdSlot& slot) noexcept {
+    if ((slot.flags & kSlotReadSuspended) != 0u) {
+        ReactorAccess::add_read_resumes(r, uint64_t{1u});
+    }
+    slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadSuspended);
+    return cxx::Status::ok();
+}
+
+bool backend_arm_op(Reactor& r, ReactorBackend* /*b*/,
+                    uint32_t slot_idx, uint32_t gen, FdSlot& slot, IoOpNode* op) noexcept {
+    const bool is_read = is_read_op(op->kind);
+    IoOpNode** const slot_op = is_read ? &slot.read_op : &slot.write_op;
+    if (*slot_op != nullptr) {
+        op->has_error = true;
+        op->result_err = cxx::Error::busy;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+
+    op->reactor = &r;
+    op->slot_idx = slot_idx;
+    op->slot_gen = gen;
+    op->state.store(static_cast<uint8_t>(IoOpState::armed), std::memory_order_release);
+    *slot_op = op;
+    ReactorAccess::add_active_ops(r, uint32_t{1u});
+
+    if (op->cancel_token.valid()) {
+        if (!op->cancel_reg.try_register(
+                op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
+            *slot_op = nullptr;
+            ReactorAccess::sub_active_ops(r, uint32_t{1u});
+            op->has_error = true;
+            op->result_err = op->cancel_token.reason();
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            return false;
+        }
+    }
+
+    if (is_read) {
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadSuspended);
+    }
+    return true;
+}
+
+std::size_t backend_drain_cancel_list(Reactor& r, ReactorBackend* /*b*/, IoOpNode* fifo_head) noexcept {
+    FdSlot* const slots = ReactorAccess::slots(r);
+    const uint32_t cap = ReactorAccess::slot_cap(r);
+    std::size_t count = 0u;
+    IoOpNode* rev = fifo_head;
+    while (rev != nullptr) {
+        IoOpNode* const op = rev;
+        rev = op->next_cancel;
+        op->next_cancel = nullptr;
+
+        if (slots != nullptr && op->slot_idx < cap) {
+            FdSlot& slot = slots[op->slot_idx];
+            if ((slot.flags & kSlotInUse) != 0u && slot.generation == op->slot_gen) {
+                if (slot.read_op == op) {
+                    slot.read_op = nullptr;
+                } else if (slot.write_op == op) {
+                    slot.write_op = nullptr;
+                }
+            }
+        }
+
+        op->cancel_reg.unregister();
+
+        if (op->io_transferred_before_cancel) {
+            op->has_error = false;
+        }
+
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        ReactorAccess::sub_active_ops(r, uint32_t{1u});
+        ReactorAccess::add_ops_cancelled(r, uint64_t{1u});
+        ++count;
+        op->dispatch_completion();
+    }
+    return count;
+}
+
+cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
+    Reactor& r, ReactorBackend* b, int64_t timeout_ms) noexcept {
+    FdSlot* const slots = ReactorAccess::slots(r);
+
+    // Index 0 is always the loopback wake socket.
+    b->poll_fds[0].fd = b->wake_rx;
+    b->poll_fds[0].events = POLLIN;
+    b->poll_fds[0].revents = 0;
+    ULONG nfds = 1u;
+
+    for (uint32_t i = 0u; i < b->active_count; ++i) {
+        const uint32_t sidx = b->active_slots[i];
+        const FdSlot& slot = slots[sidx];
+        if ((slot.flags & kSlotInUse) == 0u || !is_valid_socket(slot.fd)) {
+            continue;
+        }
+        SHORT events = 0;
+        if (slot.read_op != nullptr && (slot.flags & kSlotReadSuspended) == 0u) {
+            events = static_cast<SHORT>(events | POLLIN);
+        }
+        if (slot.write_op != nullptr) {
+            events = static_cast<SHORT>(events | POLLOUT);
+        }
+        if (events != 0) {
+            WSAPOLLFD& pfd = b->poll_fds[nfds];
+            pfd.fd = to_sock(slot.fd);
+            pfd.events = events;
+            pfd.revents = 0;
+            b->poll_slot_idx[nfds] = sidx;
+            b->poll_slot_gen[nfds] = slot.generation;
+            ++nfds;
+        }
+    }
+
+    int timeout_arg = 0;
+    if (timeout_ms < 0) {
+        timeout_arg = -1;
+    } else if (timeout_ms > INT_MAX) {
+        timeout_arg = INT_MAX;
+    } else {
+        timeout_arg = static_cast<int>(timeout_ms);
+    }
+
+    const int rc = ::WSAPoll(b->poll_fds, nfds, timeout_arg);
+    if (rc == SOCKET_ERROR) {
+        return map_wsa_error(::WSAGetLastError());
+    }
+    ReactorAccess::add_polls(r, uint64_t{1u});
+
+    if (rc == 0) {
+        return std::size_t{0u};
+    }
+
+    std::size_t dispatched = 0u;
+    if ((b->poll_fds[0].revents & POLLIN) != 0) {
+        char drain[64];
+        while (::recv(b->wake_rx, drain, static_cast<int>(sizeof(drain)), 0) > 0) {
+        }
+        ReactorAccess::add_wake_events(r, uint64_t{1u});
+        ++dispatched;
+    }
+
+    for (ULONG i = 1u; i < nfds; ++i) {
+        const SHORT rev = b->poll_fds[i].revents;
+        if (rev == 0) {
+            continue;
+        }
+        const uint32_t sidx = b->poll_slot_idx[i];
+        const uint32_t sgen = b->poll_slot_gen[i];
+        if ((rev & POLLNVAL) != 0) {
+            ReactorAccess::add_stale_drops(r, uint64_t{1u});
+            continue;
+        }
+        // Always check POLLERR|POLLHUP for both read and write so Windows WSAPoll
+        // failed non-blocking connect() (reported as POLLERR without POLLOUT) dispatches.
+        if ((rev & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            FdSlot* const slot = r.get_slot(sidx, sgen);
+            if (slot != nullptr && slot->read_op != nullptr &&
+                (slot->flags & kSlotReadSuspended) == 0u) {
+                handle_read_ready(r, *slot);
+                ++dispatched;
+            }
+        }
+        if ((rev & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+            FdSlot* const slot = r.get_slot(sidx, sgen);
+            if (slot != nullptr && slot->write_op != nullptr) {
+                handle_write_ready(r, *slot);
+                ++dispatched;
+            }
+        }
+    }
+
+    if (dispatched > 0u) {
+        ReactorAccess::add_events_dispatched(r, static_cast<uint64_t>(dispatched));
+    }
+    return dispatched;
+}
+
+bool backend_has_draining_slots(const ReactorBackend* /*b*/) noexcept {
+    return false;
+}
+
+} // namespace detail
+} // namespace net
+} // namespace sluice

@@ -45,7 +45,7 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
 } // namespace
 
 Reactor::~Reactor() noexcept {
-    if (kq_fd_ >= 0 && !closed_.load(std::memory_order_acquire)) {
+    if (kq_fd_.load(std::memory_order_acquire) >= 0 && !closed_.load(std::memory_order_acquire)) {
         if (is_fork_poisoned()) {
             mark_fork_closed();
         } else {
@@ -111,7 +111,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         owns_slots_ = true;
     }
 
-    slot_cap_ = cap;
+    slot_cap_.store(cap, std::memory_order_relaxed);
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;
     for (uint32_t i = cap; i > 0u; --i) {
@@ -125,9 +125,10 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         free_head_ = idx;
     }
 
-    kq_fd_ = static_cast<int32_t>(kq);
-    init_fork_gen_ = ForkGuardApi::generation();
-    init_pid_ = ForkGuardApi::current_pid();
+    kq_fd_.store(static_cast<int32_t>(kq), std::memory_order_relaxed);
+    wake_efd_.store(-1, std::memory_order_relaxed);
+    init_fork_gen_.store(ForkGuardApi::generation(), std::memory_order_relaxed);
+    init_pid_.store(ForkGuardApi::current_pid(), std::memory_order_relaxed);
     active_fds_.store(0u, std::memory_order_relaxed);
     active_ops_.store(0u, std::memory_order_relaxed);
     changelist_len_ = 0u;
@@ -138,6 +139,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     wake_pending_.store(false, std::memory_order_relaxed);
     wake_triggers_.store(0u, std::memory_order_relaxed);
     inflight_external_refs_.store(0u, std::memory_order_relaxed);
+    inflight_api_refs_.store(0u, std::memory_order_relaxed);
     kevent_polls_.store(0u, std::memory_order_relaxed);
     kevent_events_dispatched_.store(0u, std::memory_order_relaxed);
     wake_events_received_.store(0u, std::memory_order_relaxed);
@@ -150,13 +152,14 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     cq_events_drained_.store(0u, std::memory_order_relaxed);
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
+    closing_.store(false, std::memory_order_relaxed);
     closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
 }
 
 NetLoopStats Reactor::stats() const noexcept {
     NetLoopStats out{};
-    out.slot_capacity = slot_cap_;
+    out.slot_capacity = slot_cap_.load(std::memory_order_relaxed);
     out.active_fds = active_fds_.load(std::memory_order_relaxed);
     out.active_ops = active_ops_.load(std::memory_order_relaxed);
     out.inflight_external_refs = inflight_external_refs_.load(std::memory_order_acquire);
@@ -175,8 +178,20 @@ NetLoopStats Reactor::stats() const noexcept {
     return out;
 }
 
+bool Reactor::try_stats(NetLoopStats& out) const noexcept {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst)) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+    out = stats();
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+    return true;
+}
+
 cxx::Status Reactor::shutdown() noexcept {
-    if (!valid()) {
+    if (closed_.load(std::memory_order_acquire) ||
+        kq_fd_.load(std::memory_order_acquire) < 0) {
         return cxx::Status::ok();
     }
     if (in_poll_) {
@@ -186,17 +201,26 @@ cxx::Status Reactor::shutdown() noexcept {
         mark_fork_closed();
         return cxx::Error::fork_poisoned;
     }
+    closing_.store(true, std::memory_order_release);
     if (active_fds_.load(std::memory_order_relaxed) != 0u ||
         active_ops_.load(std::memory_order_relaxed) != 0u) {
+        closing_.store(false, std::memory_order_release);
         return cxx::Error::busy;
     }
     spin_drain_external_refs();
+    if (active_fds_.load(std::memory_order_relaxed) != 0u ||
+        active_ops_.load(std::memory_order_relaxed) != 0u) {
+        closing_.store(false, std::memory_order_release);
+        return cxx::Error::busy;
+    }
     finalize_close_kq();
     return cxx::Status::ok();
 }
 
 bool Reactor::is_fork_poisoned() const noexcept {
-    return ForkGuardApi::is_poisoned(init_fork_gen_, init_pid_);
+    return ForkGuardApi::is_poisoned(
+        init_fork_gen_.load(std::memory_order_relaxed),
+        init_pid_.load(std::memory_order_relaxed));
 }
 
 void Reactor::wake_trampoline(void* ctx) noexcept {
@@ -206,19 +230,18 @@ void Reactor::wake_trampoline(void* ctx) noexcept {
 }
 
 void Reactor::notify_wake() noexcept {
-    if (is_fork_poisoned_fast()) {
-        return;
-    }
-    if (closed_.load(std::memory_order_acquire)) {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst) || is_fork_poisoned_fast()) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
         return;
     }
     // Coalesce redundant wakeups; seq_cst pairs with poll_once()'s Dekker store(false).
-    if (wake_pending_.exchange(true, std::memory_order_seq_cst)) {
-        return;
+    if (!wake_pending_.exchange(true, std::memory_order_seq_cst)) {
+        wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
+        // Single non-blocking kernel trigger (0 locks, 0 allocs, 0 slc_* calls, 0 inline resumes).
+        trigger_evfilt_user_raw(kq_fd_.load(std::memory_order_acquire));
     }
-    wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
-    // Single non-blocking kernel trigger (0 locks, 0 allocs, 0 slc_* calls, 0 inline resumes).
-    trigger_evfilt_user_raw(kq_fd_);
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
 }
 
 void Reactor::enqueue_cancel(IoOpNode* op) noexcept {
@@ -318,7 +341,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     FdSlot& s = slots_[slot_idx];
@@ -329,7 +352,7 @@ FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 const FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) const noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     const FdSlot& s = slots_[slot_idx];
@@ -395,6 +418,14 @@ void Reactor::on_op_cancel_trampoline(void* ctx) noexcept {
 }
 
 bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
+    if (!valid()) {
+        if (op != nullptr) {
+            op->has_error = true;
+            op->result_err = cxx::Error::invalid_arg;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        }
+        return false;
+    }
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr || op == nullptr) {
         if (op != nullptr) {
@@ -494,13 +525,14 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
         list = next;
     }
     std::size_t count = 0u;
+    const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
     while (rev != nullptr) {
         IoOpNode* const op = rev;
         rev = op->next_cancel;
         op->next_cancel = nullptr;
 
         // N-4: Verify slot generation and pointer identity before unlinking from FdSlot.
-        if (slots_ != nullptr && op->slot_idx < slot_cap_) {
+        if (slots_ != nullptr && op->slot_idx < cap) {
             FdSlot& slot = slots_[op->slot_idx];
             if ((slot.flags & kSlotInUse) != 0u && slot.generation == op->slot_gen) {
                 if (slot.read_op == op) {
@@ -597,7 +629,8 @@ void Reactor::strip_slot_changes(uint64_t target_udata) noexcept {
 }
 
 void Reactor::flush_changelist() noexcept {
-    if (changelist_len_ == 0u || kq_fd_ < 0 || is_fork_poisoned()) {
+    const int32_t kqfd = kq_fd_.load(std::memory_order_relaxed);
+    if (changelist_len_ == 0u || kqfd < 0 || is_fork_poisoned()) {
         changelist_len_ = 0u;
         return;
     }
@@ -631,9 +664,57 @@ void Reactor::flush_changelist() noexcept {
     struct timespec zero{0, 0};
     int rc = -1;
     do {
-        rc = ::kevent(kq_fd_, kbuf, n, err_ev, n, &zero);
+        rc = ::kevent(kqfd, kbuf, n, err_ev, n, &zero);
     } while (rc < 0 && errno == EINTR);
-    // Per-entry errors (e.g. ENOENT/EBADF) are isolated in err_ev[i] and intentionally ignored.
+
+    if (rc < 0) {
+        const int32_t kerr = static_cast<int32_t>(errno);
+        for (int i = 0; i < n; ++i) {
+            const uint64_t udata = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kbuf[i].udata));
+            FdSlot* const slot = get_slot(decode_udata_slot(udata), decode_udata_gen(udata));
+            if (slot == nullptr) {
+                continue;
+            }
+            if (kbuf[i].filter == EVFILT_READ && (slot->flags & kSlotReadInKq) != 0u) {
+                slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadRegistered);
+                fail_slot_ops_on_reg_error(*slot, true, false, kerr);
+            } else if (kbuf[i].filter == EVFILT_WRITE && (slot->flags & kSlotWriteInKq) != 0u) {
+                slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotWriteRegistered);
+                fail_slot_ops_on_reg_error(*slot, false, true, kerr);
+            }
+        }
+        return;
+    }
+
+    // Issue #72 #6: Process every EV_RECEIPT error so registration failures roll back
+    // slot flags and complete the failed op instead of stranding it in `armed`.
+    for (int i = 0; i < rc; ++i) {
+        const struct kevent& ev = err_ev[i];
+        if ((ev.flags & EV_ERROR) == 0u || ev.data == 0) {
+            continue;
+        }
+        const int32_t kerr = static_cast<int32_t>(ev.data);
+        const uint64_t udata = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev.udata));
+        FdSlot* const slot = get_slot(decode_udata_slot(udata), decode_udata_gen(udata));
+        if (slot == nullptr) {
+            continue;
+        }
+        if (ev.filter == EVFILT_READ) {
+            if (kerr == ENOENT || (slot->flags & kSlotReadInKq) != 0u) {
+                slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadRegistered);
+            }
+            if ((slot->flags & kSlotReadInKq) != 0u) {
+                fail_slot_ops_on_reg_error(*slot, true, false, kerr);
+            }
+        } else if (ev.filter == EVFILT_WRITE) {
+            if (kerr == ENOENT || (slot->flags & kSlotWriteInKq) != 0u) {
+                slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotWriteRegistered);
+            }
+            if ((slot->flags & kSlotWriteInKq) != 0u) {
+                fail_slot_ops_on_reg_error(*slot, false, true, kerr);
+            }
+        }
+    }
 }
 
 cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeout_ms) noexcept {
@@ -645,22 +726,31 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
     }
 
     flush_changelist();
+    if (has_local_ready()) {
+        timeout_ms = 0;
+    }
 
+    const int32_t kqfd = kq_fd_.load(std::memory_order_relaxed);
     struct kevent ev_buf[kPollEventBatchSize]{};
     int nev = 0;
 
     if (timeout_ms < 0) {
         do {
-            nev = ::kevent(kq_fd_, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), nullptr);
+            nev = ::kevent(kqfd, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), nullptr);
         } while (nev < 0 && errno == EINTR);
     } else if (timeout_ms == 0) {
         struct timespec zero{0, 0};
         do {
-            nev = ::kevent(kq_fd_, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), &zero);
+            nev = ::kevent(kqfd, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), &zero);
         } while (nev < 0 && errno == EINTR);
     } else {
+        constexpr uint64_t kNsPerMs = 1000000ULL;
+        constexpr uint64_t kNsPerSec = 1000000000ULL;
+        constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
+        const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
+        const uint64_t delta_ns =
+            (req_ms >= kMaxDeltaMs) ? std::numeric_limits<uint64_t>::max() : (req_ms * kNsPerMs);
         const uint64_t now0 = slc_monotonic_now_ns();
-        const uint64_t delta_ns = static_cast<uint64_t>(timeout_ms) * 1000000ULL;
         const uint64_t deadline_ns =
             (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
                 ? std::numeric_limits<uint64_t>::max()
@@ -668,10 +758,18 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         for (;;) {
             const uint64_t cur = slc_monotonic_now_ns();
             const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
+            constexpr uint64_t kMaxTvSec =
+                static_cast<uint64_t>(std::numeric_limits<time_t>::max());
+            const uint64_t rem_sec = rem_ns / kNsPerSec;
             struct timespec ts{};
-            ts.tv_sec = static_cast<time_t>(rem_ns / 1000000000ULL);
-            ts.tv_nsec = static_cast<long>(rem_ns % 1000000000ULL);
-            nev = ::kevent(kq_fd_, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), &ts);
+            if (rem_sec > kMaxTvSec) {
+                ts.tv_sec = std::numeric_limits<time_t>::max();
+                ts.tv_nsec = 999999999L;
+            } else {
+                ts.tv_sec = static_cast<time_t>(rem_sec);
+                ts.tv_nsec = static_cast<long>(rem_ns % kNsPerSec);
+            }
+            nev = ::kevent(kqfd, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), &ts);
             if (nev >= 0) {
                 break;
             }
@@ -1022,6 +1120,35 @@ void Reactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
     // If CAS failed, cancel_head_ owns op and drain_cancel_queue() will retire it.
 }
 
+void Reactor::fail_slot_ops_on_reg_error(
+    FdSlot& slot, bool fail_read, bool fail_write, int32_t os_err) noexcept {
+    const cxx::Error mapped = detail::map_posix_errno(os_err);
+    if (fail_read) {
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+        IoOpNode* const op = slot.read_op;
+        if (op != nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                complete_op_won_by_reactor(slot, op, true, true, mapped, os_err, 0u, -1);
+            }
+        }
+    }
+    if (fail_write) {
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
+        IoOpNode* const op = slot.write_op;
+        if (op != nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                complete_op_won_by_reactor(slot, op, false, true, mapped, os_err, 0u, -1);
+            }
+        }
+    }
+}
+
 void Reactor::recycle_deferred_slots() noexcept {
     while (deferred_free_head_ != kInvalidSlot) {
         const uint32_t idx = deferred_free_head_;
@@ -1040,18 +1167,26 @@ void Reactor::spin_drain_external_refs() noexcept {
 }
 
 void Reactor::finalize_close_kq() noexcept {
-    closed_.store(true, std::memory_order_release);
-    if (kq_fd_ >= 0) {
-        (void)::close(kq_fd_);
-        kq_fd_ = -1;
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    // Drain all concurrent cross-thread notify_wake() / try_stats() calls before closing kq_fd_.
+    while (inflight_api_refs_.load(std::memory_order_seq_cst) != 0u) {
+        cxx::coro::detail::cpu_relax();
     }
+    const int32_t kqfd = kq_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (kqfd >= 0) {
+        (void)::close(kqfd);
+    }
+    wake_efd_.store(-1, std::memory_order_relaxed);
     changelist_len_ = 0u;
     release_slot_storage();
 }
 
 void Reactor::mark_fork_closed() noexcept {
-    closed_.store(true, std::memory_order_release);
-    kq_fd_ = -1;
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    kq_fd_.store(-1, std::memory_order_relaxed);
+    wake_efd_.store(-1, std::memory_order_relaxed);
     changelist_len_ = 0u;
     active_fds_.store(0u, std::memory_order_relaxed);
     active_ops_.store(0u, std::memory_order_relaxed);
@@ -1063,7 +1198,7 @@ void Reactor::release_slot_storage() noexcept {
         delete[] slots_;
     }
     slots_ = nullptr;
-    slot_cap_ = 0u;
+    slot_cap_.store(0u, std::memory_order_relaxed);
     owns_slots_ = false;
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;

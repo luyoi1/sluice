@@ -34,10 +34,18 @@ struct SLUICE_NET_API SocketApi {
 
     // Unix Domain Socket (AF_UNIX) API
     static SocketResult create_uds_stream() noexcept;
-    static cxx::Status  bind_and_listen_uds(int32_t fd, const UnixAddress& addr, const UdsListenOptions& opts, int32_t& out_os_err) noexcept;
+    static cxx::Status  bind_and_listen_uds(int32_t fd, const UnixAddress& addr, const UdsListenOptions& opts,
+                                            int32_t& out_os_err,
+                                            uint64_t* out_dev = nullptr,
+                                            uint64_t* out_ino = nullptr,
+                                            bool* out_has_id = nullptr) noexcept;
     static SocketResult accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_peer) noexcept;
     static cxx::Status  connect_uds_nonblock(int32_t fd, const UnixAddress& peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
     static cxx::Status  unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept;
+    static cxx::Status  unlink_uds_path_if_same_inode(const UnixAddress& addr,
+                                                      uint64_t expected_dev,
+                                                      uint64_t expected_ino,
+                                                      int32_t& out_os_err) noexcept;
     static cxx::Expected<UnixAddress, cxx::Error>   local_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Expected<UnixAddress, cxx::Error>   peer_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
     static cxx::Expected<UnixPeerCreds, cxx::Error> peer_uds_creds(int32_t fd, int32_t& out_os_err) noexcept;
@@ -73,16 +81,27 @@ public:
     [[nodiscard]] cxx::Status shutdown() noexcept;
 
     [[nodiscard]] bool valid() const noexcept {
-        return kq_fd_ >= 0 && !closed_.load(std::memory_order_acquire);
+        return kq_fd_.load(std::memory_order_acquire) >= 0 &&
+               !closed_.load(std::memory_order_acquire) &&
+               !closing_.load(std::memory_order_acquire);
+    }
+
+    void set_closing(bool v) noexcept {
+        closing_.store(v, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_closing() const noexcept {
+        return closing_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool is_fork_poisoned() const noexcept;
     [[nodiscard]] bool is_fork_poisoned_fast() const noexcept {
-        return ForkGuardApi::is_poisoned(init_fork_gen_, init_pid_);
+        return ForkGuardApi::is_poisoned(
+            init_fork_gen_.load(std::memory_order_relaxed),
+            init_pid_.load(std::memory_order_relaxed));
     }
 
-    [[nodiscard]] int32_t  native_kq_fd() const noexcept { return kq_fd_; }
-    [[nodiscard]] int32_t  native_wake_fd() const noexcept { return wake_efd_; }
+    [[nodiscard]] int32_t  native_kq_fd() const noexcept { return kq_fd_.load(std::memory_order_acquire); }
+    [[nodiscard]] int32_t  native_wake_fd() const noexcept { return wake_efd_.load(std::memory_order_acquire); }
     [[nodiscard]] void*    backend_state() const noexcept { return backend_state_; }
     [[nodiscard]] uint32_t active_fds() const noexcept { return active_fds_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t active_ops() const noexcept { return active_ops_.load(std::memory_order_relaxed); }
@@ -90,6 +109,7 @@ public:
     [[nodiscard]] uint64_t stale_event_drops() const noexcept { return stale_event_drops_.load(std::memory_order_relaxed); }
 
     [[nodiscard]] NetLoopStats stats() const noexcept;
+    [[nodiscard]] bool try_stats(NetLoopStats& out) const noexcept;
 
     // Optional io_uring zero-copy controls (runtime-probed; safe no-op/unsupported on epoll/kqueue).
     [[nodiscard]] UringCapabilities uring_capabilities() const noexcept;
@@ -206,15 +226,16 @@ private:
                                     uint16_t result_flags = 0u) noexcept;
     void retire_op_and_enqueue_local(IoOpNode* op) noexcept;
     void complete_op_sync_in_close(IoOpNode* op) noexcept;
+    void fail_slot_ops_on_reg_error(FdSlot& slot, bool fail_read, bool fail_write, int32_t os_err) noexcept;
     void release_slot_storage() noexcept;
 
-    int32_t                  kq_fd_ = -1;
-    int32_t                  wake_efd_ = -1;
+    std::atomic<int32_t>     kq_fd_{-1};
+    std::atomic<int32_t>     wake_efd_{-1};
     void*                    backend_state_ = nullptr;
-    uint64_t                 init_fork_gen_ = 0u;
-    int64_t                  init_pid_ = 0;
+    std::atomic<uint64_t>    init_fork_gen_{0u};
+    std::atomic<int64_t>     init_pid_{0};
     FdSlot*                  slots_ = nullptr;
-    uint32_t                 slot_cap_ = 0u;
+    std::atomic<uint32_t>    slot_cap_{0u};
     bool                     owns_slots_ = false;
     bool                     in_poll_ = false;
     uint32_t                 free_head_ = kInvalidSlot;
@@ -231,8 +252,10 @@ private:
     std::atomic<NetResumeNode*> resume_head_{nullptr};
     std::atomic<bool>           wake_pending_{false};
     std::atomic<uint64_t>       wake_triggers_{0u};
+    std::atomic<bool>           closing_{false};
     std::atomic<bool>           closed_{true};
     std::atomic<uint32_t>       inflight_external_refs_{0u};
+    mutable std::atomic<uint32_t> inflight_api_refs_{0u};
 
     // Single-writer (T_reactor) relaxed atomic stats counters (zero RMW on arm64/x86_64).
     std::atomic<uint64_t>    kevent_polls_{0u};

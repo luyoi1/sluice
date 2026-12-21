@@ -7,6 +7,7 @@
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/stream_socket.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,9 @@ public:
     OrderedFrameWriter& operator=(OrderedFrameWriter&&) = delete;
 
     ~OrderedFrameWriter() noexcept {
+        if (egress_active_.load(std::memory_order_acquire)) {
+            cxx::detail::fatal_dtor_error("OrderedFrameWriter", cxx::Error::busy);
+        }
         active_frame_.reset();
         active_offset_ = 0u;
     }
@@ -48,11 +52,20 @@ public:
         const cxx::ManualPullConfig& cfg,
         uint64_t ready_tag = 0u,
         uint64_t done_tag = 0u) noexcept {
+        if (egress_active_.load(std::memory_order_acquire) ||
+            (started_ && !bridge_.is_retired())) {
+            return cxx::Error::busy;
+        }
+        retiring_.store(false, std::memory_order_release);
         active_frame_.reset();
         active_offset_ = 0u;
         stream_ = nullptr;
-        return bridge_.template start<&OrderedFrameWriter::on_pull_sink_trampoline>(
+        const cxx::Status st = bridge_.template start<&OrderedFrameWriter::on_pull_sink_trampoline>(
             eng, loop.cq_dispatcher(), loop.cq_dispatcher(), cfg, this, ready_tag, done_tag);
+        if (st.has_value()) {
+            started_ = true;
+        }
+        return st;
     }
 
     // Thread-safe from any Engine worker thread (0 heap alloc; Error::busy if window full).
@@ -68,6 +81,82 @@ public:
         return bridge_.finish(final_total_items);
     }
 
+#define SLUICE_NET_ORDERED_EGRESS_LOOP_BODY                                                  \
+    if (egress_active_.exchange(true, std::memory_order_acq_rel)) {                          \
+        co_return cxx::Error::busy;                                                          \
+    }                                                                                        \
+    struct EgressScopeGuard {                                                                \
+        OrderedFrameWriter* self;                                                            \
+        ~EgressScopeGuard() noexcept {                                                       \
+            self->active_frame_.reset();                                                     \
+            self->active_offset_ = 0u;                                                       \
+            self->stream_ = nullptr;                                                         \
+            self->egress_active_.store(false, std::memory_order_release);                    \
+        }                                                                                    \
+    } guard{this};                                                                           \
+    if (drain_batch == 0u) {                                                                 \
+        drain_batch = 16u;                                                                   \
+    }                                                                                        \
+    stream_ = &stream;                                                                       \
+    for (;;) {                                                                               \
+        if (retiring_.load(std::memory_order_acquire)) {                                     \
+            co_return cxx::Error::cancelled;                                                 \
+        }                                                                                    \
+        if (cancel.valid() && cancel.is_cancelled()) {                                       \
+            co_return cancel.reason();                                                       \
+        }                                                                                    \
+        const cxx::CommitterDrainResult res = bridge_.drain_ready(drain_batch);              \
+        /* Move handed-off frame into coroutine local so its lifetime strictly covers */     \
+        /* async_write until completion or cancellation even if close_and_begin_retire() */  \
+        /* is called concurrently. */                                                        \
+        if (active_frame_ != nullptr) {                                                      \
+            pointer_type in_flight = std::move(active_frame_);                               \
+            std::size_t off = active_offset_;                                                \
+            active_offset_ = 0u;                                                             \
+            const cxx::Span<const std::byte> full = in_flight->wire_bytes();                 \
+            cxx::Status flush_st = cxx::Status::ok();                                        \
+            while (off < full.size()) {                                                      \
+                auto wr = co_await stream.async_write(full.subspan(off), cancel);            \
+                if (!wr) {                                                                   \
+                    flush_st = wr.error();                                                   \
+                    break;                                                                   \
+                }                                                                            \
+                if (*wr == 0u) {                                                             \
+                    flush_st = cxx::Error::cancelled;                                        \
+                    break;                                                                   \
+                }                                                                            \
+                off += *wr;                                                                  \
+            }                                                                                \
+            in_flight.reset();                                                               \
+            if (!flush_st) {                                                                 \
+                co_return flush_st.error();                                                  \
+            }                                                                                \
+            /* Mandatory BUSY continuation: do NOT park on wait_ready()! */                  \
+            continue;                                                                        \
+        }                                                                                    \
+        /* Fatal transport error returned by sink. */                                        \
+        if (!res.status.has_value() && res.status.error() != cxx::Error::busy) {             \
+            co_return res.status.error();                                                    \
+        }                                                                                    \
+        /* Mandatory truncation continuation (sluice_c.h:1115-1120). */                      \
+        if (res.status.has_value() && res.drained == drain_batch) {                          \
+            continue;                                                                        \
+        }                                                                                    \
+        if (bridge_.is_done()) {                                                             \
+            co_return bridge_.done_status();                                                 \
+        }                                                                                    \
+        const auto ws = co_await bridge_.wait_ready(loop.cq_dispatcher(), cancel);           \
+        if (!ws) {                                                                           \
+            if (bridge_.is_done() && ws.error() == cxx::Error::cancelled) {                  \
+                co_return bridge_.done_status();                                             \
+            }                                                                                \
+            co_return ws.error();                                                            \
+        }                                                                                    \
+        if (ws->is_done) {                                                                   \
+            co_return ws->done_status;                                                       \
+        }                                                                                    \
+    }
+
     template <typename Arena>
     [[nodiscard]] cxx::coro::StatusTask run_egress_loop(
         std::allocator_arg_t, Arena& /*arena*/,
@@ -75,80 +164,7 @@ public:
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
-        if (drain_batch == 0u) {
-            drain_batch = 16u;
-        }
-        stream_ = &stream;
-        for (;;) {
-            if (cancel.valid() && cancel.is_cancelled()) {
-                active_frame_.reset();
-                active_offset_ = 0u;
-                stream_ = nullptr;
-                co_return cancel.reason();
-            }
-
-            const cxx::CommitterDrainResult res = bridge_.drain_ready(drain_batch);
-
-            // If sink handed off ownership (SLC_COMMIT_OWNERSHIP_TAKEN), flush remaining bytes
-            // strictly in order before attempting another drain_ready (mandatory BUSY continuation).
-            if (active_frame_ != nullptr) {
-                const cxx::Span<const std::byte> full = active_frame_->wire_bytes();
-                std::size_t off = active_offset_;
-                cxx::Status flush_st = cxx::Status::ok();
-                while (off < full.size()) {
-                    auto wr = co_await stream.async_write(full.subspan(off), cancel);
-                    if (!wr) {
-                        flush_st = wr.error();
-                        break;
-                    }
-                    if (*wr == 0u) {
-                        flush_st = cxx::Error::cancelled;
-                        break;
-                    }
-                    off += *wr;
-                }
-                active_frame_.reset();
-                active_offset_ = 0u;
-                if (!flush_st) {
-                    stream_ = nullptr;
-                    co_return flush_st.error();
-                }
-                // Mandatory BUSY continuation: do NOT park on wait_ready()!
-                continue;
-            }
-
-            // Fatal transport error returned by sink.
-            if (!res.status.has_value() && res.status.error() != cxx::Error::busy) {
-                stream_ = nullptr;
-                co_return res.status.error();
-            }
-
-            // Mandatory truncation continuation (sluice_c.h:1115-1120).
-            if (res.status.has_value() && res.drained == drain_batch) {
-                continue;
-            }
-
-            if (bridge_.is_done()) {
-                stream_ = nullptr;
-                co_return bridge_.done_status();
-            }
-
-            const auto ws = co_await bridge_.wait_ready(loop.cq_dispatcher(), cancel);
-            if (!ws) {
-                if (bridge_.is_done() && ws.error() == cxx::Error::cancelled) {
-                    stream_ = nullptr;
-                    co_return bridge_.done_status();
-                }
-                active_frame_.reset();
-                active_offset_ = 0u;
-                stream_ = nullptr;
-                co_return ws.error();
-            }
-            if (ws->is_done) {
-                stream_ = nullptr;
-                co_return ws->done_status;
-            }
-        }
+        SLUICE_NET_ORDERED_EGRESS_LOOP_BODY
     }
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
@@ -157,86 +173,28 @@ public:
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
-        if (drain_batch == 0u) {
-            drain_batch = 16u;
-        }
-        stream_ = &stream;
-        for (;;) {
-            if (cancel.valid() && cancel.is_cancelled()) {
-                active_frame_.reset();
-                active_offset_ = 0u;
-                stream_ = nullptr;
-                co_return cancel.reason();
-            }
-
-            const cxx::CommitterDrainResult res = bridge_.drain_ready(drain_batch);
-
-            if (active_frame_ != nullptr) {
-                const cxx::Span<const std::byte> full = active_frame_->wire_bytes();
-                std::size_t off = active_offset_;
-                cxx::Status flush_st = cxx::Status::ok();
-                while (off < full.size()) {
-                    auto wr = co_await stream.async_write(full.subspan(off), cancel);
-                    if (!wr) {
-                        flush_st = wr.error();
-                        break;
-                    }
-                    if (*wr == 0u) {
-                        flush_st = cxx::Error::cancelled;
-                        break;
-                    }
-                    off += *wr;
-                }
-                active_frame_.reset();
-                active_offset_ = 0u;
-                if (!flush_st) {
-                    stream_ = nullptr;
-                    co_return flush_st.error();
-                }
-                continue;
-            }
-
-            if (!res.status.has_value() && res.status.error() != cxx::Error::busy) {
-                stream_ = nullptr;
-                co_return res.status.error();
-            }
-
-            if (res.status.has_value() && res.drained == drain_batch) {
-                continue;
-            }
-
-            if (bridge_.is_done()) {
-                stream_ = nullptr;
-                co_return bridge_.done_status();
-            }
-
-            const auto ws = co_await bridge_.wait_ready(loop.cq_dispatcher(), cancel);
-            if (!ws) {
-                if (bridge_.is_done() && ws.error() == cxx::Error::cancelled) {
-                    stream_ = nullptr;
-                    co_return bridge_.done_status();
-                }
-                active_frame_.reset();
-                active_offset_ = 0u;
-                stream_ = nullptr;
-                co_return ws.error();
-            }
-            if (ws->is_done) {
-                stream_ = nullptr;
-                co_return ws->done_status;
-            }
-        }
+        SLUICE_NET_ORDERED_EGRESS_LOOP_BODY
     }
 #endif
 
+#undef SLUICE_NET_ORDERED_EGRESS_LOOP_BODY
+
     [[nodiscard]] cxx::Status close_and_begin_retire() noexcept {
-        active_frame_.reset();
-        active_offset_ = 0u;
-        stream_ = nullptr;
+        retiring_.store(true, std::memory_order_release);
+        if (!egress_active_.load(std::memory_order_acquire)) {
+            active_frame_.reset();
+            active_offset_ = 0u;
+            stream_ = nullptr;
+        }
         return bridge_.close_and_begin_retire();
     }
 
-    [[nodiscard]] bool is_retired() const noexcept { return bridge_.is_retired(); }
+    [[nodiscard]] bool is_egress_active() const noexcept {
+        return egress_active_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool is_retired() const noexcept {
+        return !egress_active_.load(std::memory_order_acquire) && bridge_.is_retired();
+    }
     [[nodiscard]] bool is_done() const noexcept { return bridge_.is_done(); }
     [[nodiscard]] cxx::Status done_status() const noexcept { return bridge_.done_status(); }
     [[nodiscard]] uint64_t fast_flush_count() const noexcept { return fast_flush_count_; }
@@ -256,7 +214,8 @@ private:
             ++busy_retain_count_;
             return cxx::Error::busy;
         }
-        if (stream_ == nullptr || !stream_->valid()) {
+        if (retiring_.load(std::memory_order_acquire) ||
+            stream_ == nullptr || !stream_->valid()) {
             return cxx::Error::cancelled;
         }
 
@@ -289,6 +248,9 @@ private:
     uint64_t                                         fast_flush_count_ = 0u;
     uint64_t                                         ownership_handoff_count_ = 0u;
     uint64_t                                         busy_retain_count_ = 0u;
+    std::atomic<bool>                                egress_active_{false};
+    std::atomic<bool>                                retiring_{false};
+    bool                                             started_ = false;
 };
 
 } // namespace net

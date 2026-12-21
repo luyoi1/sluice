@@ -660,12 +660,12 @@ inline AsyncGenerator<T> from_channel_cq_coro(
     AsyncChannel<T, Capacity>& ch,
     ::sluice::cxx::coro::CoroCqDispatcher* cq_disp,
     ::sluice::cxx::coro::CancelToken cancel) noexcept {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     if (cq_disp == nullptr) {
         co_await fail(::sluice::cxx::Error::invalid_arg);
     }
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(*cq_disp, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {
@@ -724,12 +724,12 @@ inline AsyncGenerator<T> from_channel_cq_heap_coro(
     AsyncChannel<T, Capacity>& ch,
     ::sluice::cxx::coro::CoroCqDispatcher* cq_disp,
     ::sluice::cxx::coro::CancelToken cancel) {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     if (cq_disp == nullptr) {
         co_await fail(::sluice::cxx::Error::invalid_arg);
     }
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(*cq_disp, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {
@@ -792,9 +792,9 @@ template <typename Arena, typename T, std::size_t Capacity>
     AsyncChannel<T, Capacity>& ch,
     ::sluice::cxx::coro::EngineScheduler sched,
     ::sluice::cxx::coro::CancelToken cancel = {}) noexcept {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(sched, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {
@@ -823,9 +823,9 @@ template <typename Arena, typename T, std::size_t Capacity>
     AsyncChannel<T, Capacity>& ch,
     EnvResumeTarget target = {},
     ::sluice::cxx::coro::CancelToken cancel = {}) noexcept {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(target, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {
@@ -843,9 +843,9 @@ template <typename T, std::size_t Capacity>
     AsyncChannel<T, Capacity>& ch,
     ::sluice::cxx::coro::EngineScheduler sched,
     ::sluice::cxx::coro::CancelToken cancel = {}) {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(sched, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {
@@ -870,9 +870,9 @@ template <typename T, std::size_t Capacity>
     AsyncChannel<T, Capacity>& ch,
     EnvResumeTarget target = {},
     ::sluice::cxx::coro::CancelToken cancel = {}) {
-    const auto& env = co_await ::sluice::cxx::coro::current_env();
-    const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
     for (;;) {
+        const auto& env = co_await ::sluice::cxx::coro::current_env();
+        const auto eff_cancel = cancel.valid() ? cancel : env.cancel;
         auto res = co_await ch.recv(target, eff_cancel);
         if (!res) {
             if (res.error() == ::sluice::cxx::Error::engine_closing) {

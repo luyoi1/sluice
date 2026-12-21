@@ -18,15 +18,16 @@
 namespace sluice {
 namespace telemetry {
 
-// Exact 23 finite upper bounds (microseconds) for Sluice's 24-bucket logarithmic histogram
-// (src/core/latency_hist.h):
-//   bucket 0     : [0, 1) us
-//   bucket k     : [2^(k-1), 2^k) us  (1 <= k <= 22)
-//   bucket 23    : [2^22, +inf) us    (4,194,304 us = 4.194304 s)
+// Exact 23 inclusive finite upper bounds (microseconds) for Sluice's 24-bucket
+// integer logarithmic histogram (src/core/latency_hist.h):
+//   bucket 0     : [0, 1) us         => integer values {0},            le = 0 us
+//   bucket k     : [2^(k-1), 2^k) us => integer values [2^(k-1), 2^k-1], le = 2^k - 1 us (1 <= k <= 22)
+//   bucket 23    : [2^22, +inf) us   => integer values >= 4,194,304,   le = +Inf
+// Both Prometheus `le` and OTLP `explicit_bounds` are inclusive upper bounds (<= bound).
 inline constexpr std::array<uint64_t, SLC_LATENCY_BUCKETS - 1u> kLatencyBucketUpperBoundsUs = {
-    1ULL, 2ULL, 4ULL, 8ULL, 16ULL, 32ULL, 64ULL, 128ULL,
-    256ULL, 512ULL, 1024ULL, 2048ULL, 4096ULL, 8192ULL, 16384ULL, 32768ULL,
-    65536ULL, 131072ULL, 262144ULL, 524288ULL, 1048576ULL, 2097152ULL, 4194304ULL
+    0ULL, 1ULL, 3ULL, 7ULL, 15ULL, 31ULL, 63ULL, 127ULL,
+    255ULL, 511ULL, 1023ULL, 2047ULL, 4095ULL, 8191ULL, 16383ULL, 32767ULL,
+    65535ULL, 131071ULL, 262143ULL, 524287ULL, 1048575ULL, 2097151ULL, 4194303ULL
 };
 
 // Convenience snapshot containers pairing wait/exec histograms returned by C ABI.

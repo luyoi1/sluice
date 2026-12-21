@@ -188,8 +188,9 @@ public:
             if (cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u) {
                 const double base = initialized_ ? smoothed_limit_ : cur_d;
                 const double reduced = detail::clamp_double(base * cfg_.min_gradient, min_d, max_d);
-                smoothed_limit_ = reduced;
-                initialized_ = true;
+                if (initialized_) {
+                    smoothed_limit_ = reduced;
+                }
                 return detail::clamp_u64(static_cast<uint64_t>(reduced + 0.5), s.min_limit, s.max_limit);
             }
             return cur;
@@ -226,18 +227,23 @@ public:
             long_rtt_us_ = 1.0;
         }
 
+        const bool deadline_backoff =
+            cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u;
         double gradient = detail::clamp_double(
             (long_rtt_us_ * cfg_.tolerance) / short_rtt_us_,
             cfg_.min_gradient,
             1.0);
-        if (cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u) {
+        if (deadline_backoff) {
             if (gradient > cfg_.min_gradient) {
                 gradient = cfg_.min_gradient;
             }
         }
 
         double target = cur_d;
-        if (gradient < 1.0) {
+        if (deadline_backoff) {
+            // Do not add positive headroom under deadline expiration pressure.
+            target = cur_d * gradient;
+        } else if (gradient < 1.0) {
             const double headroom = cfg_.queue_headroom_scale * std::sqrt(cur_d);
             target = cur_d * gradient + headroom;
         } else if (s.utilization >= cfg_.min_utilization && s.delta_overloaded == 0u) {
@@ -246,7 +252,10 @@ public:
         }
         target = detail::clamp_double(target, min_d, max_d);
 
-        const double anchor = detail::clamp_double(smoothed_limit_, min_d, max_d);
+        double anchor = detail::clamp_double(smoothed_limit_, min_d, max_d);
+        if (deadline_backoff && anchor > cur_d) {
+            anchor = cur_d;
+        }
         smoothed_limit_ = detail::clamp_double(
             (1.0 - cfg_.smoothing) * anchor + cfg_.smoothing * target, min_d, max_d);
 
@@ -345,28 +354,31 @@ public:
         if (cfg.max_limit > st_res->capacity_k) {
             return sluice::cxx::Error::invalid_arg;
         }
+        sluice::cxx::LatencyHist init_exec_hist{};
+        sluice::cxx::LatencyHist init_wait_hist{};
+        if (cfg.use_engine_latency) {
+            const auto eng_lat = cfg.engine.latency();
+            if (!eng_lat) {
+                return eng_lat.error();
+            }
+            init_exec_hist = eng_lat->exec;
+            init_wait_hist = eng_lat->queue_wait;
+        } else {
+            const auto lane_lat = lane.latency();
+            if (!lane_lat) {
+                return lane_lat.error();
+            }
+            init_exec_hist = lane_lat->exec;
+            init_wait_hist = lane_lat->wait;
+        }
+
         lane_ = lane;
         cfg_ = cfg;
         policy_ = policy;
         prev_overloaded_ = st_res->total_overloaded;
         prev_deadline_expired_ = st_res->total_deadline_expired;
-
-        if (cfg_.use_engine_latency) {
-            const auto eng_lat = cfg_.engine.latency();
-            if (!eng_lat) {
-                return eng_lat.error();
-            }
-            prev_exec_hist_ = eng_lat->exec;
-            prev_wait_hist_ = eng_lat->queue_wait;
-        } else {
-            const auto lane_lat = lane_.latency();
-            if (!lane_lat) {
-                return lane_lat.error();
-            }
-            prev_exec_hist_ = lane_lat->exec;
-            prev_wait_hist_ = lane_lat->wait;
-        }
-
+        prev_exec_hist_ = init_exec_hist;
+        prev_wait_hist_ = init_wait_hist;
         last_step_ns_ = 0u;
         has_stepped_ = false;
         valid_ = true;
@@ -580,27 +592,30 @@ public:
             return st_res.error();
         }
 
+        sluice::cxx::LatencyHist init_wait_hist{};
+        sluice::cxx::LatencyHist init_engine_exec_hist{};
+        if (cfg.include_wait_latency) {
+            const auto wl = gate.wait_latency();
+            if (!wl) {
+                return wl.error();
+            }
+            init_wait_hist = *wl;
+        }
+        if (cfg.engine.valid() && cfg.use_engine_exec_latency) {
+            const auto el = cfg.engine.exec_latency();
+            if (!el) {
+                return el.error();
+            }
+            init_engine_exec_hist = *el;
+        }
+
         gate_ = gate;
         cfg_ = cfg;
         policy_ = policy;
         prev_overloaded_ = st_res->total_overloaded;
         prev_deadline_expired_ = st_res->total_deadline_expired;
-
-        if (cfg_.include_wait_latency) {
-            const auto wl = gate_.wait_latency();
-            if (!wl) {
-                return wl.error();
-            }
-            prev_wait_hist_ = *wl;
-        }
-        if (cfg_.engine.valid() && cfg_.use_engine_exec_latency) {
-            const auto el = cfg_.engine.exec_latency();
-            if (!el) {
-                return el.error();
-            }
-            prev_engine_exec_hist_ = *el;
-        }
-
+        prev_wait_hist_ = init_wait_hist;
+        prev_engine_exec_hist_ = init_engine_exec_hist;
         last_step_ns_ = 0u;
         has_stepped_ = false;
         valid_ = true;

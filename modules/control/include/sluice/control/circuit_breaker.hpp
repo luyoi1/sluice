@@ -135,9 +135,12 @@ public:
     ~CircuitBreaker() noexcept = default;
 
     [[nodiscard]] static bool validate(const CircuitBreakerConfig& cfg) noexcept {
+        const uint64_t max_window_requests =
+            static_cast<uint64_t>(cfg.bucket_count) * static_cast<uint64_t>(kBucketCountMask);
         return cfg.bucket_duration_ns > 0u &&
                cfg.bucket_count >= 1u && cfg.bucket_count <= kMaxBuckets &&
                cfg.min_requests >= 1u &&
+               static_cast<uint64_t>(cfg.min_requests) <= max_window_requests &&
                cfg.failure_rate_permille >= 1u && cfg.failure_rate_permille <= 1000u &&
                cfg.open_duration_ns > 0u &&
                cfg.max_half_open_probes >= 1u && cfg.max_half_open_probes <= kMaxHalfOpenProbes &&
@@ -150,24 +153,39 @@ public:
             return sluice::cxx::Error::invalid_arg;
         }
         cfg_ = cfg;
-        reset();
-        valid_ = true;
+        if (valid_) {
+            reset();
+        } else {
+            state_.store(pack_state(BreakerState::closed, 0u, 0u), std::memory_order_release);
+            open_until_ns_.store(0u, std::memory_order_relaxed);
+            open_until_gen_.store(0u, std::memory_order_release);
+            half_open_success_word_.store(0u, std::memory_order_release);
+            for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
+                buckets_[i].store(0u, std::memory_order_release);
+            }
+            reset_counters();
+            valid_ = true;
+        }
         return sluice::cxx::Status::ok();
     }
 
     void reset() noexcept {
-        state_.store(pack_state(BreakerState::closed, 0u, 0u), std::memory_order_release);
-        open_until_ns_.store(0u, std::memory_order_relaxed);
-        open_until_gen_.store(0u, std::memory_order_release);
-        half_open_success_word_.store(0u, std::memory_order_release);
-        reset_buckets();
-        transitions_to_open_.store(0u, std::memory_order_relaxed);
-        transitions_to_closed_.store(0u, std::memory_order_relaxed);
-        rejected_open_.store(0u, std::memory_order_relaxed);
-        rejected_half_open_full_.store(0u, std::memory_order_relaxed);
-        probes_succeeded_.store(0u, std::memory_order_relaxed);
-        probes_failed_.store(0u, std::memory_order_relaxed);
-        probes_aborted_.store(0u, std::memory_order_relaxed);
+        uint64_t cur = state_.load(std::memory_order_acquire);
+        uint64_t next_gen = 0u;
+        for (;;) {
+            next_gen = (unpack_gen(cur) + 1u) & kGenMask;
+            const uint64_t desired = pack_state(BreakerState::closed, 0u, next_gen);
+            if (state_.compare_exchange_weak(
+                    cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        // Do not overwrite open_until_ns_ here: try_enter() strictly gates
+        // reads on open_until_gen_ == gen, so skipping the store avoids a
+        // lagging reset() clobbering a newer force_open()/trip deadline to 0.
+        advance_half_open_success_gen(next_gen);
+        clear_buckets_for_gen(next_gen);
+        reset_counters();
     }
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
@@ -282,8 +300,12 @@ private:
 
     static constexpr uint32_t kBucketCountMask = 0xFFFFFu;
     static constexpr uint64_t kBucketTotalShift = 20u;
-    static constexpr uint64_t kBucketTagShift = 40u;
-    static constexpr uint32_t kBucketTagMod = 0xFFFFFEu; // Tags live in [1, 0xFFFFFE]; 0 = empty.
+    static constexpr uint64_t kBucketTimeShift = 40u;
+    static constexpr uint32_t kBucketTimeMask = 0x3FFFu;  // 14-bit monotonic time-slice tag.
+    static constexpr uint32_t kBucketTimeHalf = 0x2000u;
+    static constexpr uint64_t kBucketGenShift = 54u;
+    static constexpr uint32_t kBucketGenMask = 0x3FFu;    // 10-bit generation tag.
+    static constexpr uint32_t kBucketGenHalf = 0x200u;
 
     static constexpr uint32_t kSuccessCountMask = 0xFFFFu;
     static constexpr uint64_t kSuccessGenShift = 16u;
@@ -307,20 +329,84 @@ private:
         return (word >> kGenShift) & kGenMask;
     }
 
-    [[nodiscard]] static constexpr uint32_t bucket_tag(uint64_t abs_bucket) noexcept {
-        return static_cast<uint32_t>(abs_bucket % kBucketTagMod) + 1u;
+    [[nodiscard]] static constexpr uint32_t bucket_gen_tag(uint64_t gen) noexcept {
+        return static_cast<uint32_t>(gen & kBucketGenMask);
+    }
+
+    [[nodiscard]] static constexpr uint32_t bucket_time_tag(uint64_t abs_bucket) noexcept {
+        return static_cast<uint32_t>(abs_bucket & kBucketTimeMask);
+    }
+
+    [[nodiscard]] static constexpr uint32_t unpack_bucket_gen(uint64_t word) noexcept {
+        return static_cast<uint32_t>((word >> kBucketGenShift) & kBucketGenMask);
+    }
+
+    [[nodiscard]] static constexpr uint32_t unpack_bucket_time(uint64_t word) noexcept {
+        return static_cast<uint32_t>((word >> kBucketTimeShift) & kBucketTimeMask);
+    }
+
+    [[nodiscard]] static constexpr uint32_t unpack_bucket_total(uint64_t word) noexcept {
+        return static_cast<uint32_t>((word >> kBucketTotalShift) & kBucketCountMask);
+    }
+
+    [[nodiscard]] static constexpr bool is_bucket_gen_newer(uint32_t a, uint32_t b) noexcept {
+        const uint32_t diff = (a - b) & kBucketGenMask;
+        return diff != 0u && diff < kBucketGenHalf;
+    }
+
+    [[nodiscard]] static constexpr bool is_bucket_time_newer(uint32_t a, uint32_t b) noexcept {
+        const uint32_t diff = (a - b) & kBucketTimeMask;
+        return diff != 0u && diff < kBucketTimeHalf;
     }
 
     [[nodiscard]] static constexpr uint64_t pack_bucket(
-        uint32_t tag, uint32_t total, uint32_t failures) noexcept {
-        return (static_cast<uint64_t>(tag) << kBucketTagShift) |
+        uint32_t gen_tag, uint32_t time_tag, uint32_t total, uint32_t failures) noexcept {
+        return (static_cast<uint64_t>(gen_tag & kBucketGenMask) << kBucketGenShift) |
+               (static_cast<uint64_t>(time_tag & kBucketTimeMask) << kBucketTimeShift) |
                ((static_cast<uint64_t>(total) & kBucketCountMask) << kBucketTotalShift) |
                (static_cast<uint64_t>(failures) & kBucketCountMask);
     }
 
-    void reset_buckets() noexcept {
+    void reset_counters() noexcept {
+        transitions_to_open_.store(0u, std::memory_order_relaxed);
+        transitions_to_closed_.store(0u, std::memory_order_relaxed);
+        rejected_open_.store(0u, std::memory_order_relaxed);
+        rejected_half_open_full_.store(0u, std::memory_order_relaxed);
+        probes_succeeded_.store(0u, std::memory_order_relaxed);
+        probes_failed_.store(0u, std::memory_order_relaxed);
+        probes_aborted_.store(0u, std::memory_order_relaxed);
+    }
+
+    void clear_buckets_for_gen(uint64_t gen) noexcept {
+        const uint32_t g_tag = bucket_gen_tag(gen);
+        const uint64_t empty_for_gen = pack_bucket(g_tag, 0u, 0u, 0u);
         for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
-            buckets_[i].store(0u, std::memory_order_release);
+            uint64_t b = buckets_[i].load(std::memory_order_acquire);
+            for (;;) {
+                const uint32_t cur_g = unpack_bucket_gen(b);
+                if (cur_g == g_tag || is_bucket_gen_newer(cur_g, g_tag)) {
+                    break;
+                }
+                if (buckets_[i].compare_exchange_weak(
+                        b, empty_for_gen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    void advance_half_open_success_gen(uint64_t gen) noexcept {
+        uint64_t w = half_open_success_word_.load(std::memory_order_acquire);
+        for (;;) {
+            const uint64_t w_gen = w >> kSuccessGenShift;
+            if (w_gen == gen || is_gen_newer(w_gen, gen)) {
+                return;
+            }
+            const uint64_t desired = (gen << kSuccessGenShift);
+            if (half_open_success_word_.compare_exchange_weak(
+                    w, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
         }
     }
 
@@ -389,9 +475,6 @@ private:
             return; // Superseded by a newer generation.
         }
         if (succ_count == cfg_.half_open_success_threshold) {
-            // Clear stale Closed buckets before publishing Closed so no new Closed
-            // caller can race against reset_buckets().
-            reset_buckets();
             for (;;) {
                 if (unpack_state(cur) != BreakerState::half_open || unpack_gen(cur) != gen) {
                     return;
@@ -399,6 +482,9 @@ private:
                 const uint64_t desired = pack_state(BreakerState::closed, 0u, gen);
                 if (state_.compare_exchange_weak(
                         cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    // Only clear stale buckets after winning exclusive transition ownership.
+                    // Generation-guarded clearing never clobbers buckets written by `gen` or newer.
+                    clear_buckets_for_gen(gen);
                     probes_succeeded_.fetch_add(1u, std::memory_order_relaxed);
                     transitions_to_closed_.fetch_add(1u, std::memory_order_relaxed);
                     return;
@@ -428,7 +514,7 @@ private:
             const uint32_t w_cnt = static_cast<uint32_t>(w & kSuccessCountMask);
             if (w_gen != gen) {
                 // Only advance if this is the first success for a newer generation.
-                if (w_gen > gen) {
+                if (is_gen_newer(w_gen, gen)) {
                     return 0u;
                 }
                 const uint64_t desired = (gen << kSuccessGenShift) | 1ULL;
@@ -473,16 +559,28 @@ private:
 
         const uint64_t abs_bucket = now_ns / cfg_.bucket_duration_ns;
         const std::size_t idx = static_cast<std::size_t>(abs_bucket % cfg_.bucket_count);
-        const uint32_t tag = bucket_tag(abs_bucket);
+        const uint32_t g_tag = bucket_gen_tag(gen);
+        const uint32_t t_tag = bucket_time_tag(abs_bucket);
 
-        uint64_t b = buckets_[idx].load(std::memory_order_relaxed);
+        uint64_t b = buckets_[idx].load(std::memory_order_acquire);
         for (;;) {
-            const uint32_t cur_tag = static_cast<uint32_t>(b >> kBucketTagShift);
+            const uint32_t cur_g = unpack_bucket_gen(b);
+            const uint32_t cur_t = unpack_bucket_time(b);
+            const uint32_t cur_total = unpack_bucket_total(b);
+
+            if (cur_g != g_tag && is_bucket_gen_newer(cur_g, g_tag)) {
+                return; // Bucket already belongs to a newer generation; never overwrite.
+            }
+
             uint32_t total = 0u;
             uint32_t failures = 0u;
-            if (cur_tag == tag) {
-                total = static_cast<uint32_t>((b >> kBucketTotalShift) & kBucketCountMask);
-                failures = static_cast<uint32_t>(b & kBucketCountMask);
+            if (cur_g == g_tag && cur_total > 0u) {
+                if (cur_t == t_tag) {
+                    total = cur_total;
+                    failures = static_cast<uint32_t>(b & kBucketCountMask);
+                } else if (is_bucket_time_newer(cur_t, t_tag)) {
+                    return; // Stale time slice; never overwrite a newer bucket.
+                }
             }
             if (total < kBucketCountMask) {
                 ++total;
@@ -490,9 +588,9 @@ private:
             if (is_failure && failures < kBucketCountMask) {
                 ++failures;
             }
-            const uint64_t desired = pack_bucket(tag, total, failures);
+            const uint64_t desired = pack_bucket(g_tag, t_tag, total, failures);
             if (buckets_[idx].compare_exchange_weak(
-                    b, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    b, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 break;
             }
         }
@@ -509,10 +607,13 @@ private:
             }
             const uint64_t b_abs = abs_bucket - static_cast<uint64_t>(i);
             const std::size_t b_idx = static_cast<std::size_t>(b_abs % cfg_.bucket_count);
-            const uint32_t expected_tag = bucket_tag(b_abs);
-            const uint64_t val = buckets_[b_idx].load(std::memory_order_relaxed);
-            if (static_cast<uint32_t>(val >> kBucketTagShift) == expected_tag) {
-                win_total += (val >> kBucketTotalShift) & kBucketCountMask;
+            const uint32_t expected_t = bucket_time_tag(b_abs);
+            const uint64_t val = buckets_[b_idx].load(std::memory_order_acquire);
+            const uint32_t v_total = unpack_bucket_total(val);
+            if (v_total > 0u &&
+                unpack_bucket_gen(val) == g_tag &&
+                unpack_bucket_time(val) == expected_t) {
+                win_total += v_total;
                 win_failures += val & kBucketCountMask;
             }
         }

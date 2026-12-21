@@ -245,18 +245,20 @@ public:
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::waiter_lock_of(*watch_));
-            done = Access::try_poll_changed_locked(*watch_, seen_version_, new_ver, op_ec);
-            if (done) {
-                waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
-                                    std::memory_order_release);
+            uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
+            if (!waiter_.state.compare_exchange_strong(
+                    expected,
+                    static_cast<uint8_t>(WaiterState::queued),
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                // Cancel callback already transitioned idle -> claimed_cancel;
+                // never advance Watch version or overwrite terminal state.
+                cancel_won_early = true;
             } else {
-                uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
-                if (!waiter_.state.compare_exchange_strong(
-                        expected,
-                        static_cast<uint8_t>(WaiterState::queued),
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    cancel_won_early = true;
+                done = Access::try_poll_changed_locked(*watch_, seen_version_, new_ver, op_ec);
+                if (done) {
+                    waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
+                                        std::memory_order_release);
                 } else {
                     Access::enqueue_waiter_locked(*watch_, &waiter_);
                 }

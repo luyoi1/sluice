@@ -594,12 +594,116 @@ void test_wake_fn_context_guard() noexcept {
     CHECK(drained.events.size() == 1u);
 }
 
+void test_gradient_deadline_backoff_and_reinit() noexcept {
+    // 1) Insufficient-sample deadline backoff before initialization MUST NOT set initialized_=true
+    //    with 0 us RTT (which previously pinned long_rtt_us_ to 1 us forever).
+    GradientConfig cfg{};
+    cfg.ewma_short_alpha = 0.25;
+    cfg.ewma_long_alpha = 0.05;
+    cfg.smoothing = 0.5;
+    cfg.min_gradient = 0.5;
+    cfg.queue_headroom_scale = 4.0; // Large headroom to verify Issue #12 as well!
+    cfg.min_samples = 8u;
+    cfg.backoff_on_deadline_expired = true;
+
+    GradientPolicy policy;
+    CHECK(policy.init(cfg).has_value());
+
+    PolicySample ps{};
+    ps.min_limit = 2u;
+    ps.max_limit = 32u;
+    ps.current_limit = 16u;
+    ps.sample_count = 1u; // < min_samples (8)
+    ps.delta_deadline_expired = 1u;
+    ps.observed_latency_us = 0.0;
+
+    const uint64_t backed_off = policy.compute(ps);
+    CHECK(backed_off == 8u);
+    CHECK(!policy.initialized());
+
+    // Next sufficient-sample call properly anchors short/long RTT to real 500 us (NOT 1 us!).
+    ps.current_limit = backed_off;
+    ps.sample_count = 10u;
+    ps.delta_deadline_expired = 0u;
+    ps.observed_latency_us = 500.0;
+    CHECK(policy.compute(ps) == 8u);
+    CHECK(policy.initialized());
+    CHECK(std::fabs(policy.short_rtt_us() - 500.0) < 1e-6);
+    CHECK(std::fabs(policy.long_rtt_us() - 500.0) < 1e-6);
+
+    // 2) Deadline backoff with large queue_headroom_scale MUST NOT raise limit above current_limit.
+    ps.current_limit = 4u;
+    ps.sample_count = 10u;
+    ps.delta_deadline_expired = 2u;
+    ps.observed_latency_us = 500.0;
+    const uint64_t after_deadline = policy.compute(ps);
+    CHECK(after_deadline < 4u);
+    CHECK(after_deadline >= 2u);
+
+    // 3) Transactional re-init: failed AdaptiveLaneController/GateController::init() preserves prior state.
+    EngineConfig ecfg{};
+    ecfg.compute_threads = 1u;
+    ecfg.enable_latency_hist = true;
+    auto eng_res = Engine::create(ecfg);
+    CHECK(eng_res.has_value());
+    Engine eng = std::move(*eng_res);
+
+    LaneConfig lcfg{};
+    lcfg.capacity_k = 8u;
+    lcfg.fast_reserve_k = 2u;
+    lcfg.enable_latency_hist = true;
+    auto lane_res = TokenResourceLane::create_ex(eng, lcfg);
+    CHECK(lane_res.has_value());
+    TokenResourceLane lane = std::move(*lane_res);
+
+    AdaptiveLaneConfig good_lcfg{};
+    good_lcfg.min_limit = 2u;
+    good_lcfg.max_limit = 8u;
+    AdaptiveLaneController<AimdPolicy> lctrl;
+    CHECK(lctrl.init(lane.ref(), good_lcfg).has_value());
+    CHECK(lctrl.valid());
+
+    AdaptiveLaneConfig bad_lcfg = good_lcfg;
+    bad_lcfg.use_engine_latency = true;
+    bad_lcfg.engine = EngineRef{}; // invalid engine -> fails
+    CHECK(!lctrl.init(lane.ref(), bad_lcfg).has_value());
+    CHECK(lctrl.valid());
+    CHECK(!lctrl.config().use_engine_latency);
+    CHECK(lctrl.config().min_limit == 2u);
+    CHECK(lctrl.config().max_limit == 8u);
+
+    GateConfig gcfg{};
+    gcfg.total_bytes = 4096;
+    gcfg.fast_reserve_bytes = 1024;
+    gcfg.enable_latency_hist = true;
+    auto gate_res = ByteGate::create_ex(eng, gcfg);
+    CHECK(gate_res.has_value());
+    ByteGate gate = std::move(*gate_res);
+
+    AdaptiveGateConfig good_gcfg{};
+    good_gcfg.min_budget_bytes = 512;
+    good_gcfg.max_budget_bytes = 4096;
+    good_gcfg.include_wait_latency = true;
+    AdaptiveGateController<AimdPolicy> gctrl;
+    CHECK(gctrl.init(gate.ref(), good_gcfg).has_value());
+    CHECK(gctrl.valid());
+
+    AdaptiveGateConfig bad_gcfg = good_gcfg;
+    bad_gcfg.include_wait_latency = false;
+    bad_gcfg.use_engine_exec_latency = false;
+    CHECK(!gctrl.init(gate.ref(), bad_gcfg).has_value());
+    CHECK(gctrl.valid());
+    CHECK(gctrl.config().include_wait_latency);
+    CHECK(gctrl.config().min_budget_bytes == 512);
+}
+
 } // namespace
 
 int main() {
     test_histogram_delta();
     test_aimd_policy();
     test_gradient_policy();
+    test_gradient_deadline_backoff_and_reinit();
     test_closed_loop_lane_and_zero_alloc();
     test_closed_loop_gate_safety_floor();
     test_wake_fn_context_guard();

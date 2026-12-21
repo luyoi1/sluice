@@ -102,7 +102,12 @@ public:
 
     [[nodiscard]] T take_at(std::size_t i) noexcept {
         assert(i < count_ && "InlineBatch::take_at index out of range");
-        return slots_[i].take();
+        T val(slots_[i].take());
+        for (std::size_t j = i; j + 1u < count_; ++j) {
+            slots_[j].emplace(slots_[j + 1u].take());
+        }
+        --count_;
+        return val;
     }
 
 private:
@@ -153,8 +158,11 @@ struct SpanBatchSink {
             if constexpr (std::is_nothrow_copy_assignable_v<T>) {
                 assert(count < capacity);
                 data[count++] = *static_cast<const T*>(item_ptr);
+            } else if constexpr (std::is_nothrow_copy_constructible_v<T>) {
+                T tmp(*static_cast<const T*>(item_ptr));
+                push_move(std::move(tmp));
             } else {
-                assert(false && "copy path reached for non-copy-assignable T");
+                assert(false && "copy path reached for non-copyable T");
             }
         } else {
             push_move(std::move(*static_cast<T*>(item_ptr)));
@@ -372,20 +380,22 @@ public:
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
-            (void)Access::try_recv_batch_locked(*channel_, sink_, wake_head, wake_tail, op_ec);
-            if (sink_.full() || op_ec == SLC_ERR_ENGINE_CLOSING) {
-                done = true;
-                op_ec = sink_.full() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
-                waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
-                                    std::memory_order_release);
+            uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
+            if (!waiter_.state.compare_exchange_strong(
+                    expected,
+                    static_cast<uint8_t>(WaiterState::queued),
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                // Cancel callback already transitioned idle -> claimed_cancel;
+                // never drain channel data or overwrite terminal state.
+                cancel_won_early = true;
             } else {
-                uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
-                if (!waiter_.state.compare_exchange_strong(
-                        expected,
-                        static_cast<uint8_t>(WaiterState::queued),
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    cancel_won_early = true;
+                (void)Access::try_recv_batch_locked(*channel_, sink_, wake_head, wake_tail, op_ec);
+                if (sink_.full() || op_ec == SLC_ERR_ENGINE_CLOSING) {
+                    done = true;
+                    op_ec = sink_.full() ? SLC_OK : SLC_ERR_ENGINE_CLOSING;
+                    waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
+                                        std::memory_order_release);
                 } else {
                     Access::enqueue_recv_locked(*channel_, &waiter_);
                 }
@@ -480,11 +490,14 @@ private:
         return self->sink_.accept_raw(item_ptr, is_copy);
     }
 
-    static void on_timer_cb(void* ctx, slc_err_t /*ec*/) noexcept {
+    static void on_timer_cb(void* ctx, slc_err_t ec) noexcept {
         auto* self = static_cast<Self*>(ctx);
         // C-1 FIX: Claim timer_cancel_claimed_ BEFORE request_cancel.
         (void)self->timer_cancel_claimed_.exchange(1u, std::memory_order_acq_rel);
-        (void)self->local_cancel_.request_cancel(::sluice::cxx::Error::timeout);
+        const ::sluice::cxx::Error reason =
+            (ec == SLC_OK) ? ::sluice::cxx::Error::timeout
+                           : ::sluice::cxx::from_raw_error(ec);
+        (void)self->local_cancel_.request_cancel(reason);
         self->release_unit_and_maybe_resume();
     }
 

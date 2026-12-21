@@ -246,22 +246,24 @@ public:
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
-            if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+            uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
+            if (!waiter_.state.compare_exchange_strong(
+                    expected,
+                    static_cast<uint8_t>(WaiterState::queued),
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                // Cancel callback already transitioned idle -> claimed_cancel;
+                // never touch channel data or overwrite terminal state.
+                cancel_won_early = true;
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
-            }
-            if (done) {
-                waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
-                                    std::memory_order_release);
-            } else {
-                uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
-                if (!waiter_.state.compare_exchange_strong(
-                        expected,
-                        static_cast<uint8_t>(WaiterState::queued),
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    cancel_won_early = true;
+                if constexpr (IsSend) {
+                    done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+                } else {
+                    done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+                }
+                if (done) {
+                    waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
+                                        std::memory_order_release);
                 } else {
                     if constexpr (IsSend) {
                         Access::enqueue_send_locked(*channel_, &waiter_);
@@ -574,22 +576,24 @@ public:
         bool cancel_won_early = false;
         {
             SpinLockGuard lk(Access::lock_of(*channel_));
-            if constexpr (IsSend) {
-                done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+            uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
+            if (!waiter_.state.compare_exchange_strong(
+                    expected,
+                    static_cast<uint8_t>(WaiterState::queued),
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                // Cancel callback already transitioned idle -> claimed_cancel;
+                // never touch channel data or overwrite terminal state.
+                cancel_won_early = true;
             } else {
-                done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
-            }
-            if (done) {
-                waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
-                                    std::memory_order_release);
-            } else {
-                uint8_t expected = static_cast<uint8_t>(WaiterState::idle);
-                if (!waiter_.state.compare_exchange_strong(
-                        expected,
-                        static_cast<uint8_t>(WaiterState::queued),
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    cancel_won_early = true;
+                if constexpr (IsSend) {
+                    done = Access::try_send_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+                } else {
+                    done = Access::try_recv_locked(*channel_, slot_, wake_head, wake_tail, op_ec);
+                }
+                if (done) {
+                    waiter_.state.store(static_cast<uint8_t>(WaiterState::claimed_peer),
+                                        std::memory_order_release);
                 } else {
                     if constexpr (IsSend) {
                         Access::enqueue_send_locked(*channel_, &waiter_);
@@ -698,13 +702,16 @@ private:
         }
     }
 
-    static void on_timer_cb(void* ctx, slc_err_t /*ec*/) noexcept {
+    static void on_timer_cb(void* ctx, slc_err_t ec) noexcept {
         auto* self = static_cast<Self*>(ctx);
         // C-1 FIX: Claim timer_cancel_claimed_ BEFORE request_cancel so a synchronous
         // on_cancel -> waiter_dispatch_fn NEVER re-enters TimerBackendTraits::cancel()
         // from inside SLC_THREAD_CTX_IN_TIMER or double-drops Unit #2.
         (void)self->timer_cancel_claimed_.exchange(1u, std::memory_order_acq_rel);
-        (void)self->local_cancel_.request_cancel(::sluice::cxx::Error::timeout);
+        const ::sluice::cxx::Error reason =
+            (ec == SLC_OK) ? ::sluice::cxx::Error::timeout
+                           : ::sluice::cxx::from_raw_error(ec);
+        (void)self->local_cancel_.request_cancel(reason);
         self->release_unit_and_maybe_resume();
     }
 

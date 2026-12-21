@@ -25,6 +25,12 @@ enum class SelectPolicy : uint8_t {
     round_robin = 1u, // Rotating start offset (starvation-free fairness across repeated loops)
 };
 
+// Optional caller-owned per-coroutine cursor for deterministic round-robin fairness
+// without sharing state across coroutines.
+struct SelectCursor {
+    uint32_t value = 0u;
+};
+
 // ============================================================================
 // Extensibility Hook: SelectContext & SelectBranchTraits<Branch>
 // ============================================================================
@@ -1170,6 +1176,22 @@ constexpr std::size_t find_default_branch_index() noexcept {
     return static_cast<std::size_t>(-1);
 }
 
+inline uint32_t next_select_rr_cursor(const void* awaiter_addr) noexcept {
+    constexpr std::size_t kStripes = 64u;
+    static std::atomic<uint32_t> s_rr_cursors[kStripes]{};
+    // Mix awaiter frame address (SplitMix64 finalizer) so coroutines allocated
+    // at power-of-2 pool strides map to independent stripes instead of sharing
+    // one cursor and starving branches in lockstep.
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(awaiter_addr));
+    h ^= h >> 16u;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27u;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31u;
+    const std::size_t stripe = static_cast<std::size_t>(h) & (kStripes - 1u);
+    return s_rr_cursors[stripe].fetch_add(1u, std::memory_order_relaxed);
+}
+
 template <typename ResumeTarget, typename... Branches>
 class [[nodiscard]] SelectAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
     static constexpr std::size_t kCount = sizeof...(Branches);
@@ -1187,6 +1209,13 @@ class [[nodiscard]] SelectAwaiter : public ::sluice::cxx::coro::detail::EnvAware
     using BranchTuple = std::tuple<std::decay_t<Branches>...>;
     using StateTuple  = std::tuple<typename SelectBranchTraits<std::decay_t<Branches>>::state_type...>;
 
+    static_assert(((alignof(std::decay_t<Branches>) <=
+                    ::sluice::cxx::coro::kMaxFrameAlignment) && ...),
+                  "Select branch alignment exceeds kMaxFrameAlignment (64B)");
+    static_assert(((alignof(typename SelectBranchTraits<std::decay_t<Branches>>::state_type) <=
+                    ::sluice::cxx::coro::kMaxFrameAlignment) && ...),
+                  "SelectBranchTraits::state_type alignment exceeds kMaxFrameAlignment (64B)");
+
     friend struct ChannelTargetState<Self, ResumeTarget>;
 
     template <std::size_t I>
@@ -1196,9 +1225,11 @@ public:
     SelectAwaiter(ResumeTarget target,
                   SelectPolicy policy,
                   ::sluice::cxx::coro::CancelToken cancel,
+                  uint32_t* external_cursor,
                   Branches&&... branches) noexcept
         : target_(target),
           policy_(policy),
+          external_cursor_(external_cursor),
           parent_cancel_(cancel),
           branches_(std::forward<Branches>(branches)...) {}
 
@@ -1385,11 +1416,10 @@ private:
     std::size_t compute_start_index() const noexcept {
         constexpr std::size_t kRealCount = kHasDefault ? (kCount - 1u) : kCount;
         if (policy_ == SelectPolicy::round_robin && kRealCount > 1u) {
-            static std::atomic<uint32_t> s_rr_cursor{0u};
-            const std::size_t r =
-                static_cast<std::size_t>(
-                    s_rr_cursor.fetch_add(1u, std::memory_order_relaxed)) %
-                kRealCount;
+            const uint32_t step = (external_cursor_ != nullptr)
+                ? (*external_cursor_)++
+                : next_select_rr_cursor(this);
+            const std::size_t r = static_cast<std::size_t>(step) % kRealCount;
             if constexpr (kHasDefault) {
                 return (r >= kDefaultIndex) ? (r + 1u) : r;
             }
@@ -1535,6 +1565,7 @@ private:
 
     TargetState                             target_;
     SelectPolicy                            policy_ = SelectPolicy::biased;
+    uint32_t*                               external_cursor_ = nullptr;
     ::sluice::cxx::coro::CancelToken        parent_cancel_{};
     ::sluice::cxx::coro::CancelToken        env_cancel_{};
     ::sluice::cxx::coro::CancelCallbackNode parent_link_{};
@@ -1559,7 +1590,17 @@ template <typename ResumeTarget, typename... Branches>
                                        Branches&&... branches) noexcept {
     static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
     return SelectAwaiter<ResumeTarget, std::decay_t<Branches>...>(
-        target, policy, cancel, std::forward<Branches>(branches)...);
+        target, policy, cancel, nullptr, std::forward<Branches>(branches)...);
+}
+
+template <typename ResumeTarget, typename... Branches>
+[[nodiscard]] auto make_select_awaiter_with_cursor(ResumeTarget target,
+                                                   uint32_t* cursor,
+                                                   ::sluice::cxx::coro::CancelToken cancel,
+                                                   Branches&&... branches) noexcept {
+    static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
+    return SelectAwaiter<ResumeTarget, std::decay_t<Branches>...>(
+        target, SelectPolicy::round_robin, cancel, cursor, std::forward<Branches>(branches)...);
 }
 
 template <typename... Args>
@@ -1568,6 +1609,13 @@ struct FirstIsSelectPolicy : std::false_type {};
 template <typename First, typename... Rest>
 struct FirstIsSelectPolicy<First, Rest...>
     : std::is_same<std::decay_t<First>, SelectPolicy> {};
+
+template <typename... Args>
+struct FirstIsSelectCursor : std::false_type {};
+
+template <typename First, typename... Rest>
+struct FirstIsSelectCursor<First, Rest...>
+    : std::is_same<std::decay_t<First>, SelectCursor> {};
 
 template <typename... Args>
 struct FirstIsChannelTarget : std::false_type {};
@@ -1584,7 +1632,9 @@ struct FirstIsChannelTarget<First, Rest...>
 
 // 1. Explicit EngineScheduler
 template <typename... Branches,
-          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value, int> = 0>
+          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value &&
+                               !detail::FirstIsSelectCursor<Branches...>::value,
+                           int> = 0>
 [[nodiscard]] auto select(::sluice::cxx::coro::EngineScheduler sched,
                           Branches&&... branches) noexcept {
     static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
@@ -1606,9 +1656,23 @@ template <typename... Branches>
     }
 }
 
+template <typename... Branches>
+[[nodiscard]] auto select(::sluice::cxx::coro::EngineScheduler sched,
+                          SelectCursor& cursor,
+                          ::sluice::cxx::coro::CancelToken cancel,
+                          Branches&&... branches) noexcept {
+    static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
+    if constexpr (sizeof...(Branches) >= 1u) {
+        return detail::make_select_awaiter_with_cursor(
+            sched, &cursor.value, cancel, std::forward<Branches>(branches)...);
+    }
+}
+
 // 2. Explicit CoroCqDispatcher&
 template <typename... Branches,
-          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value, int> = 0>
+          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value &&
+                               !detail::FirstIsSelectCursor<Branches...>::value,
+                           int> = 0>
 [[nodiscard]] auto select(::sluice::cxx::coro::CoroCqDispatcher& cq_disp,
                           Branches&&... branches) noexcept {
     static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
@@ -1630,9 +1694,23 @@ template <typename... Branches>
     }
 }
 
+template <typename... Branches>
+[[nodiscard]] auto select(::sluice::cxx::coro::CoroCqDispatcher& cq_disp,
+                          SelectCursor& cursor,
+                          ::sluice::cxx::coro::CancelToken cancel,
+                          Branches&&... branches) noexcept {
+    static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
+    if constexpr (sizeof...(Branches) >= 1u) {
+        return detail::make_select_awaiter_with_cursor(
+            &cq_disp, &cursor.value, cancel, std::forward<Branches>(branches)...);
+    }
+}
+
 // 3. EnvResumeTarget
 template <typename... Branches,
-          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value, int> = 0>
+          std::enable_if_t<!detail::FirstIsSelectPolicy<Branches...>::value &&
+                               !detail::FirstIsSelectCursor<Branches...>::value,
+                           int> = 0>
 [[nodiscard]] auto select(EnvResumeTarget target,
                           Branches&&... branches) noexcept {
     static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
@@ -1654,11 +1732,24 @@ template <typename... Branches>
     }
 }
 
+template <typename... Branches>
+[[nodiscard]] auto select(EnvResumeTarget target,
+                          SelectCursor& cursor,
+                          ::sluice::cxx::coro::CancelToken cancel,
+                          Branches&&... branches) noexcept {
+    static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
+    if constexpr (sizeof...(Branches) >= 1u) {
+        return detail::make_select_awaiter_with_cursor(
+            target, &cursor.value, cancel, std::forward<Branches>(branches)...);
+    }
+}
+
 // 4. Shorthand using CoroEnv resume target
 template <typename... Branches,
           std::enable_if_t<sizeof...(Branches) >= 1u &&
                                !detail::FirstIsChannelTarget<Branches...>::value &&
-                               !detail::FirstIsSelectPolicy<Branches...>::value,
+                               !detail::FirstIsSelectPolicy<Branches...>::value &&
+                               !detail::FirstIsSelectCursor<Branches...>::value,
                            int> = 0>
 [[nodiscard]] auto select(Branches&&... branches) noexcept {
     return detail::make_select_awaiter(
@@ -1667,13 +1758,30 @@ template <typename... Branches,
 
 // Convenience shorthand for SelectPolicy::round_robin
 template <typename Target, typename... Branches,
-          std::enable_if_t<detail::kIsChannelTargetType<Target>, int> = 0>
+          std::enable_if_t<detail::kIsChannelTargetType<Target> &&
+                               !detail::FirstIsSelectCursor<Branches...>::value,
+                           int> = 0>
 [[nodiscard]] auto select_fair(Target&& target, Branches&&... branches) noexcept {
     static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
     if constexpr (sizeof...(Branches) >= 1u) {
         return detail::make_select_awaiter(
             detail::normalize_resume_target(std::forward<Target>(target)),
             SelectPolicy::round_robin,
+            {},
+            std::forward<Branches>(branches)...);
+    }
+}
+
+template <typename Target, typename... Branches,
+          std::enable_if_t<detail::kIsChannelTargetType<Target>, int> = 0>
+[[nodiscard]] auto select_fair(Target&& target,
+                               SelectCursor& cursor,
+                               Branches&&... branches) noexcept {
+    static_assert(sizeof...(Branches) >= 1u, "select requires at least one branch");
+    if constexpr (sizeof...(Branches) >= 1u) {
+        return detail::make_select_awaiter_with_cursor(
+            detail::normalize_resume_target(std::forward<Target>(target)),
+            &cursor.value,
             {},
             std::forward<Branches>(branches)...);
     }

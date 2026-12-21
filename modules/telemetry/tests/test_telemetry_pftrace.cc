@@ -125,6 +125,37 @@ int main(int argc, char** argv) {
     SLC_TEL_CHECK(check_trace_framing(batch_bytes));
     SLC_TEL_CHECK(check_trace_framing(stream_bytes));
 
+    // Regression checks for Issue #19 (O(1) bounded stream cache) & Issue #20 (UUID/TID/edge collisions).
+    // 1) lane_uuid has 20-bit lane index (no 12-bit collision at 0 vs 4096).
+    SLC_TEL_CHECK(sluice::telemetry::pftrace_detail::lane_uuid(SLC_TRACE_PRIM_GATE, 2u, 0u) !=
+                  sluice::telemetry::pftrace_detail::lane_uuid(SLC_TRACE_PRIM_GATE, 2u, 4096u));
+    // 2) logical_tid has no LSB | 1 collision (even vs odd obj_id).
+    SLC_TEL_CHECK(sluice::telemetry::pftrace_detail::logical_tid(SLC_TRACE_PRIM_GATE, 2u) !=
+                  sluice::telemetry::pftrace_detail::logical_tid(SLC_TRACE_PRIM_GATE, 3u));
+    SLC_TEL_CHECK(sluice::telemetry::pftrace_detail::logical_tid(SLC_TRACE_PRIM_GATE, 0u) !=
+                  sluice::telemetry::pftrace_detail::logical_tid(SLC_TRACE_PRIM_GATE, 1u));
+    // 3) PftraceStreamWriter handles > 1000 distinct primitives/counters with bounded O(1) internal cache.
+    {
+        sluice::telemetry::PftraceStreamWriter bounded;
+        for (uint32_t obj = 1u; obj <= 1024u; ++obj) {
+            bounded.record_trace_event(
+                make_ev(obj, 1000u + obj, SLC_TRACE_PRIM_GATE, obj, SLC_TRACE_EV_FAST_GRANT, obj, obj));
+            bounded.record_gate_stats(1000u + obj, obj, gs);
+        }
+        SLC_TEL_CHECK(check_trace_framing(bounded.data()));
+    }
+    // 4) PftraceBuilder handles cause_ids differing only in top 20 bits without causal-edge collision.
+    {
+        sluice::telemetry::PftraceBuilder cb;
+        const uint64_t c1 = 1ULL;
+        const uint64_t c2 = (1ULL << 44u) | 1ULL;
+        cb.add_event(make_ev(1, 1000, SLC_TRACE_PRIM_GROUP, 1, SLC_TRACE_EV_CANCEL_TRIGGER, 0, 0, c1));
+        cb.add_event(make_ev(2, 1100, SLC_TRACE_PRIM_GATE, 1, SLC_TRACE_EV_CANCELLED, 10, 1, c1, 0, 0, 0, SLC_ERR_CANCELLED));
+        cb.add_event(make_ev(3, 1200, SLC_TRACE_PRIM_GROUP, 2, SLC_TRACE_EV_CANCEL_TRIGGER, 0, 0, c2));
+        cb.add_event(make_ev(4, 1300, SLC_TRACE_PRIM_GATE, 2, SLC_TRACE_EV_CANCELLED, 11, 2, c2, 0, 0, 0, SLC_ERR_CANCELLED));
+        SLC_TEL_CHECK(check_trace_framing(cb.build()));
+    }
+
     if (argc >= 2 && argv[1][0] != '\0') {
         std::ofstream ofs(argv[1], std::ios::binary | std::ios::trunc);
         SLC_TEL_CHECK(ofs.good());

@@ -48,6 +48,7 @@ public:
           period_ns_(other.period_ns_),
           burst_units_(other.burst_units_),
           burst_tolerance_ns_(other.burst_tolerance_ns_),
+          burst_tolerance_floor_ns_(other.burst_tolerance_floor_ns_),
           emission_interval_ns_(other.emission_interval_ns_),
           valid_(other.valid_) {
         other.valid_ = false;
@@ -61,6 +62,7 @@ public:
             period_ns_ = other.period_ns_;
             burst_units_ = other.burst_units_;
             burst_tolerance_ns_ = other.burst_tolerance_ns_;
+            burst_tolerance_floor_ns_ = other.burst_tolerance_floor_ns_;
             emission_interval_ns_ = other.emission_interval_ns_;
             valid_ = other.valid_;
             other.valid_ = false;
@@ -94,15 +96,17 @@ public:
             return sluice::cxx::Error::invalid_arg;
         }
         const auto ei = detail::mul_div_ceil_u128(1u, cfg.period_ns, cfg.rate_units);
-        const auto bt = detail::mul_div_ceil_u128(cfg.burst_units, cfg.period_ns, cfg.rate_units);
-        if (!ei.ok || !bt.ok || bt.value == 0u) {
+        const auto bt_ceil = detail::mul_div_ceil_u128(cfg.burst_units, cfg.period_ns, cfg.rate_units);
+        const auto bt_floor = detail::mul_div_floor_u128(cfg.burst_units, cfg.period_ns, cfg.rate_units);
+        if (!ei.ok || !bt_ceil.ok || !bt_floor.ok || bt_ceil.value == 0u) {
             return sluice::cxx::Error::invalid_arg;
         }
         rate_units_ = cfg.rate_units;
         period_ns_ = cfg.period_ns;
         burst_units_ = cfg.burst_units;
         emission_interval_ns_ = ei.value;
-        burst_tolerance_ns_ = bt.value;
+        burst_tolerance_ns_ = bt_ceil.value;
+        burst_tolerance_floor_ns_ = bt_floor.value;
         tat_ns_.store(0u, std::memory_order_relaxed);
         valid_ = true;
         return sluice::cxx::Status::ok();
@@ -164,9 +168,15 @@ public:
                 return GcraDecision{false, max_v, 0u, false};
             }
             const uint64_t new_tat = base + cost_ns;
-            const uint64_t allow_at = (new_tat > burst_tolerance_ns_)
-                                          ? (new_tat - burst_tolerance_ns_)
-                                          : 0u;
+            // Enforce floor(burst_units * period_ns / rate_units) for stacked debt so
+            // independent ceil() rounding of cost and burst_tolerance_ns_ can never
+            // admit instantaneous bursts exceeding burst_units_. A single request with
+            // cost <= burst_units_ from idle (tat <= now_ns) is always permitted.
+            const uint64_t allow_at = (cost_ns <= burst_tolerance_floor_ns_)
+                                          ? ((new_tat > burst_tolerance_floor_ns_)
+                                                 ? (new_tat - burst_tolerance_floor_ns_)
+                                                 : 0u)
+                                          : tat;
             if (now_ns < allow_at) {
                 return GcraDecision{
                     false,
@@ -189,11 +199,14 @@ public:
 
 private:
     [[nodiscard]] uint64_t remaining_units_at(uint64_t tat, uint64_t now_ns) const noexcept {
-        const uint64_t debt_ns = (tat > now_ns) ? (tat - now_ns) : 0u;
-        if (debt_ns >= burst_tolerance_ns_) {
+        if (tat <= now_ns) {
+            return burst_units_;
+        }
+        const uint64_t debt_ns = tat - now_ns;
+        if (debt_ns >= burst_tolerance_floor_ns_) {
             return 0u;
         }
-        const uint64_t rem_ns = burst_tolerance_ns_ - debt_ns;
+        const uint64_t rem_ns = burst_tolerance_floor_ns_ - debt_ns;
         const auto res = detail::mul_div_floor_u128(rem_ns, rate_units_, period_ns_);
         if (!res.ok) {
             return burst_units_;
@@ -206,6 +219,7 @@ private:
     uint64_t period_ns_ = 0u;
     uint64_t burst_units_ = 0u;
     uint64_t burst_tolerance_ns_ = 0u;
+    uint64_t burst_tolerance_floor_ns_ = 0u;
     uint64_t emission_interval_ns_ = 0u;
     bool valid_ = false;
 };

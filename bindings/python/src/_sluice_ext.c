@@ -144,8 +144,27 @@ PyObject *slc_py_latency_hist_to_dict(const slc_latency_hist_t *h) {
 }
 
 /* --------------------------------------------------------------------------
- * Engine type
+ * Engine control block & type
  * -------------------------------------------------------------------------- */
+void py_engine_ctrl_release(py_engine_ctrl_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->engine != NULL) {
+        slc_engine_t eng = c->engine;
+        c->engine = NULL;
+        Py_BEGIN_ALLOW_THREADS
+        (void)slc_engine_request_close(eng);
+        (void)slc_engine_destroy(eng, 5000u);
+        Py_END_ALLOW_THREADS
+        slc_py_guard_finish_closed(&c->guard);
+    }
+    PyMem_RawFree(c);
+}
+
 static int engine_traverse(PySluiceEngine *self, visitproc visit, void *arg) {
     Py_VISIT(Py_TYPE(self));
     return 0;
@@ -157,25 +176,14 @@ static int engine_clear(PySluiceEngine *self) {
 
 static void engine_dealloc(PySluiceEngine *self) {
     PyObject_GC_UnTrack(self);
-    if (self->engine != NULL) {
-        PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
-        PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
-        if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
-            slc_engine_t eng = self->engine;
-            slc_err_t rc;
-            Py_BEGIN_ALLOW_THREADS
-            (void)slc_engine_request_close(eng);
-            rc = slc_engine_destroy(eng, 5000u);
-            Py_END_ALLOW_THREADS
-            if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-                self->engine = NULL;
-                slc_py_guard_finish_closed(&self->guard);
-            } else {
-                slc_py_guard_abort_close(&self->guard);
-            }
-        }
-        PyErr_Restore(exc_t, exc_v, exc_tb);
+    PyObject *exc_t = NULL, *exc_v = NULL, *exc_tb = NULL;
+    PyErr_Fetch(&exc_t, &exc_v, &exc_tb);
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_engine_ctrl_release(ctrl);
     }
+    PyErr_Restore(exc_t, exc_v, exc_tb);
     PyTypeObject *tp = Py_TYPE(self);
     tp->tp_free((PyObject *)self);
     Py_DECREF(tp);
@@ -184,8 +192,7 @@ static void engine_dealloc(PySluiceEngine *self) {
 static PyObject *engine_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PySluiceEngine *self = (PySluiceEngine *)type->tp_alloc(type, 0);
     if (self != NULL) {
-        slc_py_guard_init(&self->guard);
-        self->engine = NULL;
+        self->ctrl = NULL;
         self->trace_enabled = 0u;
         self->latency_enabled = 0u;
     }
@@ -214,7 +221,7 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     int enable_latency = 0;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (self->engine != NULL) {
+    if (self->ctrl != NULL) {
         PyErr_SetString(PyExc_RuntimeError, "Engine is already initialized");
         return -1;
     }
@@ -277,9 +284,20 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
         Py_DECREF(seq);
     }
 
+    py_engine_ctrl_t *ctrl = (py_engine_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_engine_ctrl_t));
+    if (ctrl == NULL) {
+        if (pins != NULL) PyMem_Free(pins);
+        PyErr_NoMemory();
+        return -1;
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    slc_py_guard_init(&ctrl->guard);
+    ctrl->engine = NULL;
+
     slc_engine_options_t opts;
     slc_err_t rc = slc_engine_options_init(&opts, sizeof(opts));
     if (rc != SLC_OK) {
+        PyMem_RawFree(ctrl);
         if (pins != NULL) PyMem_Free(pins);
         slc_py_set_err(st, rc, "slc_engine_options_init");
         return -1;
@@ -303,38 +321,42 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
         PyMem_Free(pins);
     }
     if (rc != SLC_OK) {
+        PyMem_RawFree(ctrl);
         slc_py_set_err(st, rc, "slc_engine_create");
         return -1;
     }
 
-    self->engine = eng;
+    ctrl->engine = eng;
+    self->ctrl = ctrl;
     self->trace_enabled = (trace_cap > 0u) ? 1u : 0u;
     self->latency_enabled = enable_latency ? 1u : 0u;
-    slc_py_guard_init(&self->guard);
     return 0;
 }
 
 static PyObject *engine_get_worker_count(PySluiceEngine *self, void *closure) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
-    uint32_t wc = slc_engine_worker_count(self->engine);
-    slc_py_guard_leave(&self->guard);
+    uint32_t wc = slc_engine_worker_count(ctrl->engine);
+    slc_py_guard_leave(&ctrl->guard);
     return PyLong_FromUnsignedLong(wc);
 }
 
 static PyObject *engine_get_closed(PySluiceEngine *self, void *closure) {
-    return PyBool_FromLong(slc_py_guard_is_closed(&self->guard) ? 1 : 0);
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
 
 static PyObject *engine_request_close(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         Py_RETURN_NONE;
     }
-    slc_err_t rc = slc_engine_request_close(self->engine);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_engine_request_close(ctrl->engine);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_engine_request_close");
     }
@@ -350,18 +372,19 @@ static PyObject *engine_close(PySluiceEngine *self, PyObject *args, PyObject *kw
         return NULL;
     }
 
-    if (slc_py_guard_is_closed(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) {
         Py_RETURN_NONE;
     }
 
     /* Wake any blocked sync callers first so active_calls drains promptly. */
-    if (slc_py_guard_enter(&self->guard)) {
-        slc_err_t req_rc = slc_engine_request_close(self->engine);
-        slc_py_guard_leave(&self->guard);
+    if (slc_py_guard_enter(&ctrl->guard)) {
+        slc_err_t req_rc = slc_engine_request_close(ctrl->engine);
+        slc_py_guard_leave(&ctrl->guard);
         if (req_rc == SLC_ERR_FORK_POISONED) {
-            if (slc_py_guard_try_begin_close(&self->guard) == SLC_PY_CLOSE_BEGIN) {
-                self->engine = NULL;
-                slc_py_guard_finish_closed(&self->guard);
+            if (slc_py_guard_try_begin_close(&ctrl->guard) == SLC_PY_CLOSE_BEGIN) {
+                ctrl->engine = NULL;
+                slc_py_guard_finish_closed(&ctrl->guard);
             }
             Py_RETURN_NONE;
         }
@@ -370,7 +393,7 @@ static PyObject *engine_close(PySluiceEngine *self, PyObject *args, PyObject *kw
     uint64_t start_ns = slc_monotonic_now_ns();
     uint64_t budget_ns = (uint64_t)timeout_ms * UINT64_C(1000000);
     for (;;) {
-        slc_py_close_state_t cs = slc_py_guard_try_begin_close(&self->guard);
+        slc_py_close_state_t cs = slc_py_guard_try_begin_close(&ctrl->guard);
         if (cs == SLC_PY_CLOSE_ALREADY_CLOSED) {
             Py_RETURN_NONE;
         }
@@ -395,20 +418,20 @@ static PyObject *engine_close(PySluiceEngine *self, PyObject *args, PyObject *kw
         ? ((budget_ns - elapsed_ns) / UINT64_C(1000000))
         : UINT64_C(0);
 
-    slc_engine_t eng = self->engine;
+    slc_engine_t eng = ctrl->engine;
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
     rc = slc_engine_destroy(eng, remaining_ms);
     Py_END_ALLOW_THREADS
 
     if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
-        self->engine = NULL;
-        slc_py_guard_finish_closed(&self->guard);
+        ctrl->engine = NULL;
+        slc_py_guard_finish_closed(&ctrl->guard);
         Py_RETURN_NONE;
     }
 
     /* Engine still alive (e.g. SLC_ERR_BUSY due to open child handles). */
-    slc_py_guard_abort_close(&self->guard);
+    slc_py_guard_abort_close(&ctrl->guard);
     return slc_py_set_err(st, rc, "slc_engine_destroy");
 }
 
@@ -432,15 +455,16 @@ static PyObject *engine_exit(PySluiceEngine *self, PyObject *args) {
 
 static PyObject *engine_stats(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
     slc_engine_stats_t s;
     memset(&s, 0, sizeof(s));
     s.struct_size = (uint32_t)sizeof(s);
     s.abi_version = SLC_ENGINE_STATS_ABI_VERSION;
-    slc_err_t rc = slc_engine_get_stats(self->engine, &s);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_engine_get_stats(ctrl->engine, &s);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_engine_get_stats");
     }
@@ -467,7 +491,8 @@ static PyObject *engine_stats(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)
 
 static PyObject *engine_latency(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
     slc_latency_hist_t qhist, ehist;
@@ -477,8 +502,8 @@ static PyObject *engine_latency(PySluiceEngine *self, PyObject *Py_UNUSED(ignore
     qhist.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
     ehist.struct_size = (uint32_t)sizeof(ehist);
     ehist.abi_version = SLC_LATENCY_HIST_ABI_VERSION;
-    slc_err_t rc = slc_engine_get_latency(self->engine, &qhist, &ehist);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_engine_get_latency(ctrl->engine, &qhist, &ehist);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_engine_get_latency");
     }
@@ -504,11 +529,12 @@ static PyObject *engine_set_trace_mask(PySluiceEngine *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "I:set_trace_mask", &mask)) {
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
-    slc_err_t rc = slc_engine_set_trace_mask(self->engine, mask);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_engine_set_trace_mask(ctrl->engine, mask);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_engine_set_trace_mask");
     }
@@ -518,11 +544,12 @@ static PyObject *engine_set_trace_mask(PySluiceEngine *self, PyObject *args) {
 static PyObject *engine_get_trace_mask(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)) {
     uint32_t mask = 0u;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
-    slc_err_t rc = slc_engine_get_trace_mask(self->engine, &mask);
-    slc_py_guard_leave(&self->guard);
+    slc_err_t rc = slc_engine_get_trace_mask(ctrl->engine, &mask);
+    slc_py_guard_leave(&ctrl->guard);
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_engine_get_trace_mask");
     }
@@ -570,7 +597,8 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
         PyErr_SetString(PyExc_ValueError, "max_events must be >= 0");
         return NULL;
     }
-    if (!slc_py_guard_enter(&self->guard)) {
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
     }
 
@@ -583,13 +611,13 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
     if (max_events > 0) {
         buf = (slc_trace_event_t *)PyMem_Malloc((size_t)max_events * sizeof(slc_trace_event_t));
         if (buf == NULL) {
-            slc_py_guard_leave(&self->guard);
+            slc_py_guard_leave(&ctrl->guard);
             return PyErr_NoMemory();
         }
     }
 
-    rc = slc_engine_drain_trace(self->engine, buf, (size_t)max_events, &count, &dropped, &flags);
-    slc_py_guard_leave(&self->guard);
+    rc = slc_engine_drain_trace(ctrl->engine, buf, (size_t)max_events, &count, &dropped, &flags);
+    slc_py_guard_leave(&ctrl->guard);
 
     if (rc != SLC_OK) {
         if (buf != NULL) PyMem_Free(buf);

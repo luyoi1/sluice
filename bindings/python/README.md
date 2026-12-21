@@ -44,6 +44,9 @@ ctest --test-dir build -L binding_python --output-on-failure
   Persistent `ready_node` storage is heap-boxed and retired via a Lifetime A FIFO fence
   (`slc_cq_post`) or after `slc_cq_destroy() == SLC_OK` (Lifetime C).
 - **`CompletionQueue` + `asyncio`**: Non-blocking `FD_CLOEXEC`/`O_NONBLOCK` wake transport
-  (`eventfd` on Linux, `pipe` on macOS/BSD, loopback `socketpair` on Windows) with 3-step
-  `seq_cst` edge coalescing, `PyOpBox` pinned until `slc_cq_drain()`, immediate release on
-  cancel-vs-grant races, Lifetime C teardown, and `owner_pid` `fork()` protection.
+  (`eventfd` on Linux, `pipe2`/`pipe` on macOS/BSD, loopback `socketpair` on Windows) with 3-step
+  `seq_cst` edge coalescing, C-heap refcounted `py_op_pin_t` holding `slc_op_storage_t` until
+  both `slc_cq_drain()` and all `slc_op_cancel()` calls complete (auto-cancelling if `_OpBox` is
+  GC'd while pending), immediate release on cancel-vs-grant races and drain OOM, refcounted C
+  handle control blocks preventing wrapper dealloc UAF/leaks, Lifetime C teardown, and
+  `owner_pid` `fork()` protection.

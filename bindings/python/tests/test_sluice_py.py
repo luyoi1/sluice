@@ -820,5 +820,377 @@ class TestTraceE2E(unittest.TestCase):
                 self.assertEqual(report["health"]["total_events"], len(events))
 
 
+class TestLifetimeAndHardening(unittest.TestCase):
+    """Suite 6: Issue #70 regressions (_OpBox C-pin, dealloc/close races, OOM drain, 3.13t GC)."""
+
+    def test_pending_op_box_gc_drop_no_uaf_no_leak(self) -> None:
+        fd_before = _count_open_fds()
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=100)
+            lane = ResourceLane(eng, capacity_k=1)
+
+            # 1. Pending Gate, Lane, and Timer _OpBox dropped and GC'd before drain.
+            cq = CompletionQueue()
+            blocker_l = gate.acquire(100)
+            blocker_p = lane.acquire_permit()
+
+            lease_imm, g_box = gate._acquire_async_cq(50, cq, 1001)
+            self.assertIsNone(lease_imm)
+            self.assertIsNotNone(g_box)
+
+            perm_imm, l_box = lane._acquire_permit_async_cq(cq, 1002)
+            self.assertIsNone(perm_imm)
+            self.assertIsNotNone(l_box)
+
+            t_box = Timer._arm_op_cq(eng, cq, 5000, int(sluice.TimerArmMode.RELATIVE_MS), 1003)
+            self.assertIsNotNone(t_box)
+
+            # Drop all _OpBox references while ops are still SLC_PENDING.
+            del g_box, l_box, t_box
+            gc.collect()
+
+            # Release blockers (exercises cancel-vs-grant race after _OpBox GC).
+            blocker_l.release()
+            blocker_p.release()
+
+            # Drain CQ; orphaned grants must be auto-released and pins freed cleanly.
+            deadline = time.monotonic() + 2.0
+            drained_tags: set[int] = set()
+            while len(drained_tags) < 3 and time.monotonic() < deadline:
+                evs, flags = cq.drain(64)
+                for ev in evs:
+                    drained_tags.add(ev["user_tag"])
+                if not evs and (flags & int(CqFlag.MORE)) == 0:
+                    time.sleep(0.002)
+
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            self.assertEqual(lane.stats()["active_permits"], 0)
+            cq.close()
+
+            # 2. Drop both CQ and pending _OpBox in both orders without explicit close/drain.
+            for drop_cq_first in (False, True):
+                cq2 = CompletionQueue()
+                bl = gate.acquire(100)
+                _, box2 = gate._acquire_async_cq(50, cq2, 2001)
+                t_box2 = Timer._arm_op_cq(eng, cq2, 5000, int(sluice.TimerArmMode.RELATIVE_MS), 2002)
+                if drop_cq_first:
+                    del cq2
+                    gc.collect()
+                    del box2, t_box2
+                else:
+                    del box2, t_box2
+                    gc.collect()
+                    del cq2
+                gc.collect()
+                bl.release()
+                gc.collect()
+
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            self.assertEqual(lane.stats()["active_permits"], 0)
+            lane.close()
+            gate.close()
+
+        gc.collect()
+        if fd_before >= 0:
+            self.assertEqual(_count_open_fds(), fd_before)
+
+    def test_wrapper_dealloc_while_children_or_tokens_alive(self) -> None:
+        fd_before = _count_open_fds()
+        # 1. Drop Gate while Lease is held, drop Lane while Permit is held.
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=64)
+            lease = gate.acquire(32)
+            lane = ResourceLane(eng, capacity_k=1)
+            permit = lane.acquire_permit()
+
+            del gate, lane
+            gc.collect()
+
+            # Lease and Permit must still work safely via their retained C control blocks.
+            lease.shrink(16)
+            self.assertTrue(lease.release())
+            self.assertTrue(permit.release())
+            del lease, permit
+            gc.collect()
+            # Engine.close() (on __exit__) must succeed (proving gate/lane were destroyed, not leaked).
+
+        # 2. Drop Engine and CQ while children (Gate, Lane, Timer, OrderedCommitter) are still alive.
+        eng2 = Engine(compute_threads=1)
+        cq2 = CompletionQueue()
+        gate2 = ByteGate(eng2, total_bytes=64)
+        lane2 = ResourceLane(eng2, capacity_k=1)
+        tm2 = Timer(eng2, cq2)
+        comm2 = OrderedCommitter(eng2, max_reorder_window=4, total_items=2, ready_cq=cq2, ready_user_tag=99)
+        comm2.try_submit(0, "hello")
+
+        del eng2, cq2
+        gc.collect()
+
+        # Children remain usable and clean up parent C control blocks on their own teardown.
+        with gate2.acquire(16):
+            pass
+        with lane2.acquire_permit():
+            pass
+        tm2.arm_after_ms(5000, user_tag=12)
+        tm2.cancel()
+        del comm2, tm2, lane2, gate2
+        gc.collect()
+
+        if fd_before >= 0:
+            self.assertEqual(_count_open_fds(), fd_before)
+
+    def test_lease_and_permit_gc_under_concurrent_close_race(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            for _ in range(25):
+                gate = ByteGate(eng, total_bytes=128)
+                lane = ResourceLane(eng, capacity_k=4)
+                stop = threading.Event()
+                errors: list[BaseException] = []
+
+                def _closer() -> None:
+                    while not stop.is_set():
+                        for obj in (gate, lane):
+                            try:
+                                obj.close()
+                            except SluiceBusyError:
+                                pass
+                            except BaseException as exc:
+                                errors.append(exc)
+                                return
+                        time.sleep(0.0001)
+
+                t = threading.Thread(target=_closer)
+                t.start()
+                try:
+                    for _i in range(40):
+                        try:
+                            l_obj = gate.try_acquire(16)
+                        except (SluiceBusyError, SluiceEngineClosingError):
+                            l_obj = None
+                        try:
+                            p_obj = lane.try_acquire_permit()
+                        except (SluiceBusyError, SluiceEngineClosingError):
+                            p_obj = None
+                        # Put into reference cycle with a list so cyclic GC exercises tp_clear + dealloc.
+                        cycle: list[object] = [l_obj, p_obj]
+                        cycle.append(cycle)
+                        del l_obj, p_obj, cycle
+                        if _i % 10 == 0:
+                            gc.collect()
+                finally:
+                    stop.set()
+                    t.join(timeout=10.0)
+
+                gc.collect()
+                if not gate.closed:
+                    self.assertEqual(gate.stats()["active_leases"], 0)
+                    gate.close()
+                if not lane.closed:
+                    self.assertEqual(lane.stats()["active_permits"], 0)
+                    lane.close()
+                self.assertEqual(errors, [])
+
+    def test_cq_drain_oom_cleanup(self) -> None:
+        fd_before = _count_open_fds()
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=100)
+            lane = ResourceLane(eng, capacity_k=1)
+
+            for fail_after in (0, 1, 2, 3):
+                cq = CompletionQueue()
+
+                # Queue an internal Lifetime A fence by closing a ready_cq committer.
+                comm = OrderedCommitter(eng, max_reorder_window=2, total_items=1, ready_cq=cq, ready_user_tag=77)
+                comm.try_submit(0, "x")
+                comm.close()
+
+                # Queue a pending Gate acquire and Lane permit acquire, then release blockers so grants land in CQ.
+                bl = gate.acquire(100)
+                bp = lane.acquire_permit()
+                _, g_box = gate._acquire_async_cq(50, cq, 3001)
+                _, l_box = lane._acquire_permit_async_cq(cq, 3002)
+                t_box = Timer._arm_op_cq(eng, cq, 1, int(sluice.TimerArmMode.RELATIVE_MS), 3003)
+
+                bl.release()
+                bp.release()
+
+                # Wait until all 5 events (COMMITTER_READY + fence + gate + lane + timer) are posted.
+                deadline = time.monotonic() + 2.0
+                while cq.stats()["pending_events"] < 5 and time.monotonic() < deadline:
+                    time.sleep(0.002)
+
+                with self.assertRaises(MemoryError):
+                    cq._drain_oom_test(64, fail_after)
+
+                # Even after OOM, every popped op pin must be marked drained and every granted
+                # lease/permit must have been released back to Sluice core.
+                self.assertTrue(g_box.drained)
+                self.assertTrue(l_box.drained)
+                self.assertTrue(t_box.drained)
+                self.assertEqual(gate.stats()["active_leases"], 0)
+                self.assertEqual(lane.stats()["active_permits"], 0)
+
+                del g_box, l_box, t_box
+                gc.collect()
+                cq.close()
+
+            lane.close()
+            gate.close()
+
+        gc.collect()
+        if fd_before >= 0:
+            self.assertEqual(_count_open_fds(), fd_before)
+
+    def test_committer_concurrent_traverse_and_close_313t(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            for _ in range(15):
+                comm = OrderedCommitter(eng, max_reorder_window=32, total_items=0)
+                stop = threading.Event()
+                errors: list[BaseException] = []
+                err_lock = threading.Lock()
+
+                def _worker() -> None:
+                    ord_val = 0
+                    while not stop.is_set():
+                        try:
+                            comm.try_submit(ord_val, {"k": ord_val})
+                            ord_val += 1
+                            comm.drain_ready(max_items=8)
+                        except (SluiceBusyError, SluiceEngineClosingError):
+                            return
+                        except SluiceError:
+                            return
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+                            return
+
+                def _traverser() -> None:
+                    while not stop.is_set():
+                        try:
+                            _ = gc.get_referents(comm)
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+                            return
+
+                workers = [threading.Thread(target=_worker) for _ in range(2)]
+                traversers = [threading.Thread(target=_traverser) for _ in range(2)]
+                for t in workers + traversers:
+                    t.start()
+
+                time.sleep(0.003)
+                for _attempt in range(200):
+                    try:
+                        comm.close()
+                        break
+                    except SluiceBusyError:
+                        time.sleep(0.0002)
+
+                stop.set()
+                for t in workers + traversers:
+                    t.join(timeout=10.0)
+                comm.close()
+                gc.collect()
+                self.assertEqual(errors, [])
+
+    def test_cq_concurrent_drainers_mpsc_guard(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            gate = ByteGate(eng, total_bytes=100)
+            cq = CompletionQueue()
+            blocker = gate.acquire(100)
+            stop = threading.Event()
+            errors: list[BaseException] = []
+            err_lock = threading.Lock()
+            next_op_id = [1]
+            id_lock = threading.Lock()
+
+            def _alloc_id() -> int:
+                with id_lock:
+                    val = next_op_id[0]
+                    next_op_id[0] += 1
+                    return val
+
+            def _submitter(tid: int) -> None:
+                try:
+                    for i in range(150):
+                        op_id = _alloc_id()
+                        if i % 2 == 0:
+                            lease, box = gate._acquire_async_cq(50, cq, op_id)
+                            if lease is not None:
+                                lease.release()
+                            elif box is not None:
+                                if i % 4 == 0:
+                                    box.cancel()
+                                del box
+                        else:
+                            t_box = Timer._arm_op_cq(
+                                eng, cq, 5000, int(sluice.TimerArmMode.RELATIVE_MS), op_id
+                            )
+                            if i % 3 == 0:
+                                t_box.cancel()
+                            del t_box
+                        if i % 30 == 0:
+                            gc.collect()
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+
+            def _drainer() -> None:
+                try:
+                    while not stop.is_set():
+                        try:
+                            evs, _flags = cq.drain(64)
+                            for ev in evs:
+                                if ev["kind"] == int(CqEventKind.GATE) and ev["op_ec"] == int(ErrCode.OK):
+                                    tok = ev["lease"]
+                                    if tok:
+                                        gate._wrap_lease(tok).release()
+                        except SluiceBusyError:
+                            # Expected when another drainer holds the MPSC single-consumer guard.
+                            continue
+                except BaseException as exc:
+                    with err_lock:
+                        errors.append(exc)
+
+            drainers = [threading.Thread(target=_drainer) for _ in range(2)]
+            submitters = [threading.Thread(target=_submitter, args=(i,)) for i in range(4)]
+            for t in drainers + submitters:
+                t.start()
+            for t in submitters:
+                t.join(timeout=30.0)
+                self.assertFalse(t.is_alive())
+
+            gc.collect()
+            blocker.release()
+            time.sleep(0.02)
+            stop.set()
+            for t in drainers:
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive())
+
+            # Final single-threaded drain to flush any trailing events.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                evs, flags = cq.drain(64)
+                for ev in evs:
+                    if ev["kind"] == int(CqEventKind.GATE) and ev["op_ec"] == int(ErrCode.OK):
+                        tok = ev["lease"]
+                        if tok:
+                            gate._wrap_lease(tok).release()
+                if not evs and (flags & int(CqFlag.MORE)) == 0 and cq.stats()["pending_events"] == 0:
+                    break
+                time.sleep(0.002)
+
+            self.assertEqual(errors, [])
+            st = cq.stats()
+            self.assertEqual(st["closed"], 0)
+            self.assertEqual(st["active_bindings"], 0)
+            self.assertEqual(st["posted_events"], st["popped_events"])
+            self.assertEqual(gate.stats()["active_leases"], 0)
+            cq.close()
+            gate.close()
+
+
 if __name__ == "__main__":
     unittest.main()

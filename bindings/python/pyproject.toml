@@ -13,6 +13,7 @@ dependencies = []
 
 [tool.scikit-build]
 cmake.version = ">=3.20"
+cmake.define.SLUICE_BUNDLE_LIB = "ON"
 wheel.packages = []
 sdist.exclude = ["build*", "__pycache__", "*.pyc", "*.so", "*.whl", "*.egg-info"]
 

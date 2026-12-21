@@ -3913,20 +3913,20 @@ class NestOp {
         template <typename... Args>
         void set_value(Args&&... args) && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
             sc->disassociate();
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
         }
 
         void set_error(Error e) && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_error(std::move(op->rcvr_), e);
             sc->disassociate();
+            ::sluice::execution::set_error(std::move(op->rcvr_), e);
         }
 
         void set_stopped() && noexcept {
             counting_scope* const sc = op->scope_;
-            ::sluice::execution::set_stopped(std::move(op->rcvr_));
             sc->disassociate();
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
         }
     };
 

@@ -802,7 +802,7 @@ void test_issue69_cq_release_concurrent_drain_guard() {
     slc_cq_t cq = nullptr;
     T17_CHECK(slc_cq_create(&opts, &cq) == SLC_OK);
 
-    constexpr size_t kTotal = 2048u;
+    static constexpr size_t kTotal = 2048u;
     std::vector<slc_cq_node_t> nodes(kTotal);
     for (size_t i = 0u; i < kTotal; ++i) {
         T17_CHECK(slc_cq_node_init(&nodes[i], sizeof(nodes[i])) == SLC_OK);

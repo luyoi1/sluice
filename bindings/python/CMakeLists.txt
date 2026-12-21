@@ -117,8 +117,8 @@ set_target_properties(_sluice_ext PROPERTIES
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
     C_VISIBILITY_PRESET hidden
-    LIBRARY_OUTPUT_DIRECTORY "${_py_pkg_dir}"
-    RUNTIME_OUTPUT_DIRECTORY "${_py_pkg_dir}"
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
 )
 
 # macOS SIP strips DYLD_LIBRARY_PATH; always embed BUILD_RPATH and INSTALL_RPATH.
@@ -136,7 +136,10 @@ endif()
 
 # Do NOT enable -Wpedantic on CPython C-API TUs (PyModuleDef_Slot / PyMethodDef casts).
 if(MSVC)
-    target_compile_options(_sluice_ext PRIVATE /W4 /WX /wd4100 /experimental:c11atomics /utf-8)
+    target_compile_options(_sluice_ext PRIVATE /W4 /WX /wd4100 /utf-8)
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(_sluice_ext PRIVATE /experimental:c11atomics)
+    endif()
 else()
     target_compile_options(_sluice_ext PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")

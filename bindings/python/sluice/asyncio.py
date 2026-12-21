@@ -156,11 +156,20 @@ class _Win32ProactorBridge:
                 self._INFINITE,
                 self._loop,
                 self._owner_ref,
+                self._dispatch_readable,
             ),
             name="sluice-cq-proactor-bridge",
             daemon=True,
         )
         self._thread.start()
+
+    @staticmethod
+    def _dispatch_readable(
+        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
+    ) -> None:
+        owner = owner_ref()
+        if owner is not None and not owner.closed:
+            owner._on_readable()
 
     @staticmethod
     def _wait_loop(
@@ -174,6 +183,7 @@ class _Win32ProactorBridge:
         infinite: int,
         loop: asyncio.AbstractEventLoop,
         owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
+        dispatch_fn: Callable[[weakref.ReferenceType[AsyncCompletionQueue]], None],
     ) -> None:
         handle_arr_t = handle_t * 2
         handles = handle_arr_t(stop_ev, read_ev)
@@ -186,16 +196,16 @@ class _Win32ProactorBridge:
                 return
             reset_fn(read_ev)
             owner = owner_ref()
+            dead = owner is None or owner.closed
+            # Drop the strong ref BEFORE call_soon_threadsafe() so neither
+            # _write_to_self() nor the queued Handle pins AsyncCompletionQueue.
+            owner = None
+            if dead or loop.is_closed():
+                return
             try:
-                if owner is None or owner.closed or loop.is_closed():
-                    return
-                try:
-                    loop.call_soon_threadsafe(owner._on_readable)
-                except RuntimeError:
-                    return
-            finally:
-                # Never keep a strong ref to AsyncCompletionQueue across wait_fn().
-                owner = None
+                loop.call_soon_threadsafe(dispatch_fn, owner_ref)
+            except RuntimeError:
+                return
 
     def stop(self) -> None:
         if self._stopped:
@@ -229,7 +239,9 @@ class _Win32ProactorBridge:
         self._thread = None
         # Skip WSAEventSelect in __del__ because _sock may already be closed.
         if self._read_ev is not None:
-            self._ws2.WSACloseEvent(self._read_ev)
+            # Fall back to CloseHandle if WSACloseEvent fails (e.g. after final WSACleanup()).
+            if not self._ws2.WSACloseEvent(self._read_ev):
+                self._k32.CloseHandle(self._read_ev)
             self._read_ev = None
         if self._stop_ev is not None:
             self._k32.CloseHandle(self._stop_ev)

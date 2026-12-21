@@ -406,14 +406,18 @@ class TestAsyncioCQ(unittest.TestCase):
         asyncio.run(_run())
 
     def test_timers_and_lifetime_c_fd_leak(self) -> None:
-        async def _run() -> None:
-            with Engine(compute_threads=2) as eng:
-                if sys.platform == "win32":
-                    # Warm up one-time WinSock / Win32 process handles before strict == check.
+        with Engine(compute_threads=2) as eng:
+            if sys.platform == "win32":
+                # Warm up one-time WinSock / Win32 process handles before strict == check.
+                async def _warmup_run() -> None:
                     async with AsyncCompletionQueue() as _warmup:
                         await _warmup.sleep_ms(eng, 1)
-                    gc.collect()
-                fd_before = _count_open_fds()
+
+                asyncio.run(_warmup_run())
+                gc.collect()
+            fd_before = _count_open_fds()
+
+            async def _run() -> None:
                 timer_events: list[dict[str, int]] = []
                 ac = AsyncCompletionQueue(on_event=timer_events.append)
 
@@ -447,11 +451,12 @@ class TestAsyncioCQ(unittest.TestCase):
                 with self.assertRaises((asyncio.CancelledError, SluiceError)):
                     await pending
 
-                if fd_before >= 0:
-                    fd_after = _count_open_fds()
-                    self.assertEqual(fd_after, fd_before)
-
-        asyncio.run(_run())
+            asyncio.run(_run())
+            # Collect loop/frame refs (Python 3.12 threading.Lock holds 1 OS handle until GC).
+            gc.collect()
+            if fd_before >= 0:
+                fd_after = _count_open_fds()
+                self.assertEqual(fd_after, fd_before)
 
     def test_eventfd_repeated_cycles_no_fd_leak(self) -> None:
         async def _run() -> None:
@@ -459,6 +464,7 @@ class TestAsyncioCQ(unittest.TestCase):
                 if sys.platform == "win32":
                     async with AsyncCompletionQueue() as _warmup:
                         await _warmup.sleep_ms(eng, 1)
+                    del _warmup
                     gc.collect()
                 fd_before = _count_open_fds()
                 for cycle in range(30):
@@ -477,6 +483,7 @@ class TestAsyncioCQ(unittest.TestCase):
                             await asyncio.sleep(0.005)
                             ac._drain_and_dispatch()
                         tm.close()
+                del ac
                 gc.collect()
                 if fd_before >= 0:
                     fd_after = _count_open_fds()
@@ -493,6 +500,7 @@ class TestAsyncioCQ(unittest.TestCase):
                 lane = ResourceLane(eng, capacity_k=2, fast_reserve_k=1)
                 async with AsyncCompletionQueue() as _warmup:
                     await _warmup.sleep_ms(eng, 1)
+                del _warmup
                 gc.collect()
                 fd_before = _count_open_fds()
                 async with AsyncCompletionQueue() as ac:
@@ -505,6 +513,7 @@ class TestAsyncioCQ(unittest.TestCase):
                     lease.release()
                     self.assertEqual(gate.stats()["active_leases"], 0)
                     self.assertEqual(lane.stats()["active_permits"], 0)
+                del ac
                 gc.collect()
                 if fd_before >= 0:
                     self.assertEqual(_count_open_fds(), fd_before)
@@ -545,6 +554,142 @@ class TestAsyncioCQ(unittest.TestCase):
                 gc.collect()
                 self.assertIsNone(r_bridge())
                 self.assertFalse(bridge_thread.is_alive())
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop concurrency checks")
+    def test_proactor_bridge_concurrent_close_and_stop(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                # Warm up WinSock / Win32 process handles before strict handle-count check.
+                async with AsyncCompletionQueue() as _warmup:
+                    await _warmup.sleep_ms(eng, 1)
+                del _warmup
+                _t = threading.Thread(target=lambda: None)
+                _t.start()
+                _t.join()
+                del _t
+                gc.collect()
+                fd_before = _count_open_fds()
+
+                # 1. Concurrent ac.close() across 8 threads (covers 3.13t free-threaded races).
+                for _cycle in range(25):
+                    ac = AsyncCompletionQueue()
+                    bridge = ac._proactor_bridge
+                    self.assertIsNotNone(bridge)
+                    bridge_thread = bridge._thread
+                    pending = asyncio.create_task(ac.sleep_ms(eng, 5000))
+                    await asyncio.sleep(0)
+
+                    barrier = threading.Barrier(8)
+                    errors: list[BaseException] = []
+                    err_lock = threading.Lock()
+
+                    def _closer() -> None:
+                        try:
+                            barrier.wait()
+                            ac.close()
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+
+                    threads = [threading.Thread(target=_closer) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                        self.assertFalse(t.is_alive())
+                    del threads, t
+
+                    self.assertEqual(errors, [])
+                    self.assertTrue(ac.closed)
+                    self.assertFalse(bridge_thread.is_alive())
+                    with self.assertRaises((asyncio.CancelledError, SluiceError)):
+                        await pending
+                    del pending, bridge, bridge_thread, ac, _closer, barrier, errors, err_lock
+
+                # 2. Direct concurrent bridge.stop() across 8 threads.
+                for _cycle in range(15):
+                    ac = AsyncCompletionQueue()
+                    bridge = ac._proactor_bridge
+                    self.assertIsNotNone(bridge)
+                    bridge_thread = bridge._thread
+
+                    barrier = threading.Barrier(8)
+                    errors = []
+                    err_lock = threading.Lock()
+
+                    def _stopper() -> None:
+                        try:
+                            barrier.wait()
+                            bridge.stop()
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+
+                    threads = [threading.Thread(target=_stopper) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                        self.assertFalse(t.is_alive())
+                    del threads, t
+
+                    self.assertEqual(errors, [])
+                    self.assertFalse(bridge_thread.is_alive())
+                    ac.close()
+                    del bridge, bridge_thread, ac, _stopper, barrier, errors, err_lock
+
+                # 3. bridge.stop() must skip WSAEventSelect when cq is already closed.
+                ac = AsyncCompletionQueue()
+                bridge = ac._proactor_bridge
+                self.assertIsNotNone(bridge)
+                wsa_calls: list[tuple[object, ...]] = []
+                orig_wsa_select = bridge._ws2.WSAEventSelect
+
+                def _spy_wsa_select(*args: object) -> int:
+                    wsa_calls.append(args)
+                    return int(orig_wsa_select(*args))
+
+                bridge._ws2.WSAEventSelect = _spy_wsa_select
+                ac._cq.begin_close()
+                ac._cq.close()
+                bridge.stop()
+                self.assertEqual(wsa_calls, [])
+                del bridge, ac, _spy_wsa_select, orig_wsa_select
+
+                gc.collect()
+                if fd_before >= 0:
+                    self.assertEqual(_count_open_fds(), fd_before)
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop start-failure cleanup")
+    def test_proactor_bridge_thread_start_failure_cleanup(self) -> None:
+        from unittest import mock
+
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                async with AsyncCompletionQueue() as _warmup:
+                    await _warmup.sleep_ms(eng, 1)
+                del _warmup
+                gc.collect()
+                fd_before = _count_open_fds()
+
+                orig_start = threading.Thread.start
+
+                def _failing_start(thread_self: threading.Thread) -> None:
+                    if thread_self.name == "sluice-cq-proactor-bridge":
+                        raise RuntimeError("simulated thread start failure")
+                    orig_start(thread_self)
+
+                with mock.patch.object(threading.Thread, "start", _failing_start):
+                    with self.assertRaisesRegex(RuntimeError, "simulated thread start failure"):
+                        AsyncCompletionQueue()
+
+                gc.collect()
+                if fd_before >= 0:
+                    self.assertEqual(_count_open_fds(), fd_before)
 
         asyncio.run(_run())
 

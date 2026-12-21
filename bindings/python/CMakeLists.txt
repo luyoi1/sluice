@@ -205,10 +205,6 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
     DESTINATION sluice
 )
-if(WIN32 AND _slc_runtime_dll)
-    install(FILES "${_slc_runtime_dll}" DESTINATION sluice)
-endif()
-
 # Bundle shared libsluice inside sluice/ for self-contained wheel installs.
 if(SLUICE_BUNDLE_LIB)
     if(_slc_bundle_target)
@@ -225,6 +221,8 @@ if(SLUICE_BUNDLE_LIB)
                 )
             endif()
         endif()
+    elseif(WIN32 AND _slc_runtime_dll)
+        install(FILES "${_slc_runtime_dll}" DESTINATION sluice)
     elseif(_slc_bundle_file AND _slc_bundle_soname)
         install(FILES "${_slc_bundle_file}"
             DESTINATION sluice

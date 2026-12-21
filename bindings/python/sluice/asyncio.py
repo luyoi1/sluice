@@ -118,6 +118,7 @@ class _Win32ProactorBridge:
         self._sock = int(sock_fd)
         self._loop = loop
         self._owner_ref: weakref.ReferenceType[AsyncCompletionQueue] = weakref.ref(owner)
+        self._stop_lock = threading.Lock()
         self._stopped = False
         self._read_ev: Any = None
         self._stop_ev: Any = None
@@ -143,7 +144,7 @@ class _Win32ProactorBridge:
         self._stop_ev = stop_ev
         # Use a staticmethod entry with copied local values so the running daemon
         # thread holds NO strong reference to self (keeping __del__ reachable).
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._wait_loop,
             args=(
                 wintypes.HANDLE,
@@ -161,7 +162,18 @@ class _Win32ProactorBridge:
             name="sluice-cq-proactor-bridge",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._stopped = True
+            if not owner._cq.closed:
+                ws2.WSAEventSelect(self._sock, None, 0)
+            ws2.WSACloseEvent(read_ev)
+            k32.CloseHandle(stop_ev)
+            self._read_ev = None
+            self._stop_ev = None
+            raise
+        self._thread = thread
 
     @staticmethod
     def _dispatch_readable(
@@ -208,22 +220,28 @@ class _Win32ProactorBridge:
                 return
 
     def stop(self) -> None:
-        if self._stopped:
-            return
-        self._stopped = True
-        thread = self._thread
-        self._thread = None
-        if self._stop_ev is not None:
-            self._k32.SetEvent(self._stop_ev)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join()
-        if self._read_ev is not None:
-            self._ws2.WSAEventSelect(self._sock, None, 0)
-            self._ws2.WSACloseEvent(self._read_ev)
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            thread = self._thread
+            self._thread = None
+            read_ev = self._read_ev
             self._read_ev = None
-        if self._stop_ev is not None:
-            self._k32.CloseHandle(self._stop_ev)
+            stop_ev = self._stop_ev
             self._stop_ev = None
+            if stop_ev is not None:
+                self._k32.SetEvent(stop_ev)
+            if thread is not None and thread is not threading.current_thread():
+                thread.join()
+            if read_ev is not None:
+                owner = self._owner_ref()
+                if owner is not None and not owner._cq.closed:
+                    self._ws2.WSAEventSelect(self._sock, None, 0)
+                if not self._ws2.WSACloseEvent(read_ev):
+                    self._k32.CloseHandle(read_ev)
+            if stop_ev is not None:
+                self._k32.CloseHandle(stop_ev)
 
     def __del__(self) -> None:
         if getattr(self, "_stopped", True):
@@ -265,6 +283,7 @@ class AsyncCompletionQueue:
         self._next_op_id = 1
         self._reader_installed = False
         self._proactor_bridge: Optional[_Win32ProactorBridge] = None
+        self._close_lock = threading.Lock()
         self._closed = False
         try:
             try:
@@ -438,31 +457,32 @@ class AsyncCompletionQueue:
 
     def close(self) -> None:
         """Lifetime C teardown: cancel -> remove_reader -> slc_cq_close -> drain -> destroy."""
-        if self._closed:
-            return
-        # 1. Cancel all remaining in-flight ops.
-        for box, fut, _target, _kind in list(self._inflight.values()):
-            box.cancel()
-            if not fut.done():
-                fut.cancel()
-        # 2. Remove reader / stop Proactor wake bridge before closing wake fds.
-        if self._reader_installed:
-            try:
-                if not self._loop.is_closed():
-                    self._loop.remove_reader(self._rfd)
-            finally:
-                self._reader_installed = False
-        if self._proactor_bridge is not None:
-            bridge = self._proactor_bridge
-            self._proactor_bridge = None
-            bridge.stop()
-        # 3. Block new bindings/posts.
-        self._cq.begin_close()
-        # 4. Drain all remaining events (releasing any raced grants & freeing fences).
-        self._drain_and_dispatch()
-        # 5. Verify slc_cq_destroy == SLC_OK before releasing wake_ctx/fds (Lifetime C).
-        self._cq.close()
-        self._closed = True
+        with self._close_lock:
+            if self._closed:
+                return
+            # 1. Cancel all remaining in-flight ops.
+            for box, fut, _target, _kind in list(self._inflight.values()):
+                box.cancel()
+                if not fut.done():
+                    fut.cancel()
+            # 2. Remove reader / stop Proactor wake bridge before closing wake fds.
+            if self._reader_installed:
+                try:
+                    if not self._loop.is_closed():
+                        self._loop.remove_reader(self._rfd)
+                finally:
+                    self._reader_installed = False
+            if self._proactor_bridge is not None:
+                bridge = self._proactor_bridge
+                self._proactor_bridge = None
+                bridge.stop()
+            # 3. Block new bindings/posts.
+            self._cq.begin_close()
+            # 4. Drain all remaining events (releasing any raced grants & freeing fences).
+            self._drain_and_dispatch()
+            # 5. Verify slc_cq_destroy == SLC_OK before releasing wake_ctx/fds (Lifetime C).
+            self._cq.close()
+            self._closed = True
 
     async def __aenter__(self) -> AsyncCompletionQueue:
         return self

@@ -102,6 +102,9 @@ public:
           slot_gen_(other.slot_gen_),
           last_os_err_(other.last_os_err_),
           bound_addr_(other.bound_addr_),
+          bound_dev_(other.bound_dev_),
+          bound_ino_(other.bound_ino_),
+          has_bound_id_(other.has_bound_id_),
           unlink_on_close_(other.unlink_on_close_) {
         other.loop_ = nullptr;
         other.fd_ = -1;
@@ -109,6 +112,9 @@ public:
         other.slot_gen_ = 0u;
         other.last_os_err_ = 0;
         other.bound_addr_ = UnixAddress{};
+        other.bound_dev_ = 0u;
+        other.bound_ino_ = 0u;
+        other.has_bound_id_ = false;
         other.unlink_on_close_ = false;
     }
 
@@ -121,6 +127,9 @@ public:
             slot_gen_ = other.slot_gen_;
             last_os_err_ = other.last_os_err_;
             bound_addr_ = other.bound_addr_;
+            bound_dev_ = other.bound_dev_;
+            bound_ino_ = other.bound_ino_;
+            has_bound_id_ = other.has_bound_id_;
             unlink_on_close_ = other.unlink_on_close_;
             other.loop_ = nullptr;
             other.fd_ = -1;
@@ -128,6 +137,9 @@ public:
             other.slot_gen_ = 0u;
             other.last_os_err_ = 0;
             other.bound_addr_ = UnixAddress{};
+            other.bound_dev_ = 0u;
+            other.bound_ino_ = 0u;
+            other.has_bound_id_ = false;
             other.unlink_on_close_ = false;
         }
         return *this;
@@ -153,7 +165,11 @@ public:
             return sr.err;
         }
         int32_t os_err = 0;
-        const cxx::Status bst = SocketApi::bind_and_listen_uds(sr.fd, addr, opts, os_err);
+        uint64_t bound_dev = 0u;
+        uint64_t bound_ino = 0u;
+        bool has_bound_id = false;
+        const cxx::Status bst = SocketApi::bind_and_listen_uds(
+            sr.fd, addr, opts, os_err, &bound_dev, &bound_ino, &has_bound_id);
         if (!bst) {
             int32_t close_err = 0;
             (void)SocketApi::close_raw(sr.fd, close_err);
@@ -164,9 +180,9 @@ public:
         if (!reg) {
             int32_t close_err = 0;
             (void)SocketApi::close_raw(sr.fd, close_err);
-            if (opts.unlink_on_close) {
+            if (opts.unlink_on_close && has_bound_id) {
                 int32_t uerr = 0;
-                (void)SocketApi::unlink_uds_path(addr, uerr);
+                (void)SocketApi::unlink_uds_path_if_same_inode(addr, bound_dev, bound_ino, uerr);
             }
             return reg.error();
         }
@@ -176,6 +192,9 @@ public:
         l.slot_idx_ = *reg;
         l.slot_gen_ = gen;
         l.bound_addr_ = addr;
+        l.bound_dev_ = bound_dev;
+        l.bound_ino_ = bound_ino;
+        l.has_bound_id_ = has_bound_id;
         l.unlink_on_close_ = opts.unlink_on_close;
         return l;
     }
@@ -208,14 +227,19 @@ public:
         NetLoop* const loop = loop_;
         const uint32_t idx = slot_idx_;
         const uint32_t gen = slot_gen_;
-        const bool do_unlink = unlink_on_close_ && bound_addr_.valid();
+        const bool do_unlink = unlink_on_close_ && bound_addr_.valid() && has_bound_id_;
         const UnixAddress addr_copy = bound_addr_;
+        const uint64_t dev_copy = bound_dev_;
+        const uint64_t ino_copy = bound_ino_;
         loop_ = nullptr;
         fd_ = -1;
         slot_idx_ = kInvalidSlot;
         slot_gen_ = 0u;
         unlink_on_close_ = false;
         bound_addr_ = UnixAddress{};
+        bound_dev_ = 0u;
+        bound_ino_ = 0u;
+        has_bound_id_ = false;
         if (loop->is_fork_poisoned()) {
             // CRITICAL: Child process must NEVER ::close() inherited fd OR ::unlink() parent's live socket!
             return cxx::Error::fork_poisoned;
@@ -223,7 +247,7 @@ public:
         const cxx::Status cst = loop->reactor().close_fd(idx, gen);
         if (do_unlink) {
             int32_t uerr = 0;
-            (void)SocketApi::unlink_uds_path(addr_copy, uerr);
+            (void)SocketApi::unlink_uds_path_if_same_inode(addr_copy, dev_copy, ino_copy, uerr);
         }
         return cst;
     }
@@ -248,6 +272,9 @@ private:
     uint32_t    slot_gen_ = 0u;
     int32_t     last_os_err_ = 0;
     UnixAddress bound_addr_{};
+    uint64_t    bound_dev_ = 0u;
+    uint64_t    bound_ino_ = 0u;
+    bool        has_bound_id_ = false;
     bool        unlink_on_close_ = false;
 };
 
@@ -260,7 +287,7 @@ public:
     using result_type = cxx::Expected<UdsStream, cxx::Error>;
 
     UdsAcceptAwaiter(UdsListener& listener, cxx::coro::CancelToken cancel) noexcept
-        : listener_(&listener), cancel_(cancel) {
+        : listener_(&listener), loop_(listener.loop()), cancel_(cancel) {
         op_.kind = IoOpKind::accept_uds;
         op_.addr_ptr = &peer_addr_;
     }
@@ -269,6 +296,7 @@ public:
     UdsAcceptAwaiter& operator=(const UdsAcceptAwaiter&) = delete;
     UdsAcceptAwaiter(UdsAcceptAwaiter&& other) noexcept
         : listener_(other.listener_),
+          loop_(other.loop_),
           cancel_(other.cancel_),
           peer_addr_(other.peer_addr_),
           op_(),
@@ -281,6 +309,7 @@ public:
         op_.kind = IoOpKind::accept_uds;
         op_.addr_ptr = &peer_addr_;
         other.listener_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -295,7 +324,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return listener_ ? listener_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return listener_ ? listener_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (listener_ == nullptr || !listener_->valid()) {
@@ -304,6 +333,7 @@ public:
             return true;
         }
         NetLoop* const loop = listener_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -350,13 +380,17 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = listener_->loop();
+        const uint32_t slot_idx = listener_->slot_index();
+        const uint32_t slot_gen = listener_->slot_generation();
+        loop_ = loop;
+        listener_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::accept_uds;
         op_.addr_ptr = &peer_addr_;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return listener_->loop()->reactor().arm_op(
-            listener_->slot_index(), listener_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -367,15 +401,12 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (listener_ != nullptr) {
-            listener_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error || op_.accepted_fd < 0) {
             return op_.has_error ? op_.result_err : cxx::Error::internal;
         }
         const int32_t cfd = op_.accepted_fd;
         op_.accepted_fd = -1;
-        NetLoop* const loop = listener_ ? listener_->loop() : nullptr;
+        NetLoop* const loop = loop_;
         if (loop == nullptr || !loop->valid()) {
             int32_t cerr = 0;
             (void)SocketApi::close_raw(cfd, cerr);
@@ -396,6 +427,7 @@ public:
 
 private:
     UdsListener*           listener_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::coro::CancelToken cancel_{};
     UnixAddress            peer_addr_{};
     IoOpNode               op_{};

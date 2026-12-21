@@ -1,6 +1,7 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -457,10 +458,158 @@ void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_udp_nullptr_bounds_checks() noexcept {
+    // Issue #72 #3: nullptr + non-zero len must fail with EINVAL/invalid_arg;
+    // nullptr + len == 0 must succeed for 0-byte datagrams.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto srv = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    auto cli = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+    auto srv_addr = srv->local_addr();
+    NET_TEST_CHECK(srv_addr.has_value());
+
+    int32_t os_err = 0;
+    auto bad_send = SocketApi::sendto_nonblock(cli->native_fd(), nullptr, 64u, *srv_addr, os_err);
+    NET_TEST_CHECK(!bad_send.has_value() && bad_send.error() == cxx::Error::invalid_arg);
+    NET_TEST_CHECK(os_err == EINVAL);
+
+    SocketAddr peer{};
+    bool trunc = false;
+    os_err = 0;
+    auto bad_recv = SocketApi::recvfrom_nonblock(srv->native_fd(), nullptr, 64u, peer, trunc, os_err);
+    NET_TEST_CHECK(!bad_recv.has_value() && bad_recv.error() == cxx::Error::invalid_arg);
+    NET_TEST_CHECK(os_err == EINVAL);
+
+    // 0-byte datagram with nullptr buffer is valid.
+    os_err = 0;
+    auto z_send = SocketApi::sendto_nonblock(cli->native_fd(), nullptr, 0u, *srv_addr, os_err);
+    NET_TEST_CHECK(z_send.has_value() && *z_send == 0u && os_err == 0);
+
+    bool got_zero = false;
+    for (int i = 0; i < 50; ++i) {
+        auto z_recv = SocketApi::recvfrom_nonblock(srv->native_fd(), nullptr, 0u, peer, trunc, os_err);
+        if (z_recv.has_value()) {
+            NET_TEST_CHECK(*z_recv == 0u && !trunc && os_err == 0);
+            got_zero = true;
+            break;
+        }
+        NET_TEST_CHECK(z_recv.error() == cxx::Error::busy);
+        (void)loop.poll_once(1);
+    }
+    NET_TEST_CHECK(got_zero);
+
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+void test_uds_inode_replacement_no_misdelete() noexcept {
+    // Issue #72 #4: Closing an older UdsListener after its path was replaced by a new
+    // socket (different inode) or regular file MUST NOT unlink the replacement!
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    char sock_path[96]{};
+    std::snprintf(sock_path, sizeof(sock_path), "/tmp/slc_ino_%ld.sock",
+                  static_cast<long>(::getpid()));
+    (void)::unlink(sock_path);
+
+    auto addr_res = UnixAddress::from_cstr(sock_path);
+    NET_TEST_CHECK(addr_res.has_value());
+    const UnixAddress addr = *addr_res;
+
+    UdsListenOptions opts{};
+    opts.unlink_on_close = true;
+    auto l_old = UdsListener::bind(loop, addr, opts);
+    NET_TEST_CHECK(l_old.has_value());
+
+    // Simulate external replacement with a brand-new live UdsListener at the same path
+    NET_TEST_CHECK(::unlink(sock_path) == 0);
+    auto l_new = UdsListener::bind(loop, addr, opts);
+    NET_TEST_CHECK(l_new.has_value());
+
+    struct stat st_new{};
+    NET_TEST_CHECK(::lstat(sock_path, &st_new) == 0 && S_ISSOCK(st_new.st_mode));
+
+    // Close old listener: must NOT unlink l_new's live socket!
+    NET_TEST_CHECK(l_old->close().has_value());
+
+    struct stat st_after{};
+    NET_TEST_CHECK(::lstat(sock_path, &st_after) == 0);
+    NET_TEST_CHECK(S_ISSOCK(st_after.st_mode));
+    NET_TEST_CHECK(st_after.st_dev == st_new.st_dev && st_after.st_ino == st_new.st_ino);
+
+    // Verify l_new still accepts connections cleanly
+    TaskRunner<cxx::Expected<UdsStream, cxx::Error>> acc;
+    TaskRunner<cxx::Expected<UdsStream, cxx::Error>> con;
+    acc.start(accept_uds_one(*l_new));
+    con.start(connect_uds_one(loop, addr));
+    while (!acc.is_done() || !con.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto srv_s = acc.take_result();
+    auto cli_s = con.take_result();
+    NET_TEST_CHECK(srv_s.has_value() && cli_s.has_value());
+    NET_TEST_CHECK(srv_s->close().has_value());
+    NET_TEST_CHECK(cli_s->close().has_value());
+
+    // Replace path with a regular file before closing l_new: regular file must NOT be deleted!
+    NET_TEST_CHECK(::unlink(sock_path) == 0);
+    const int reg_fd = ::open(sock_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    NET_TEST_CHECK(reg_fd >= 0);
+    (void)::close(reg_fd);
+    NET_TEST_CHECK(l_new->close().has_value());
+
+    struct stat st_reg{};
+    NET_TEST_CHECK(::lstat(sock_path, &st_reg) == 0 && S_ISREG(st_reg.st_mode));
+    NET_TEST_CHECK(::unlink(sock_path) == 0);
+
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+void test_uds_listener_dtor_deferred_completion_no_uaf() noexcept {
+    // Issue #72 #2: Destroying UdsListener while UdsAcceptAwaiter is armed must not UAF.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    char sock_path[96]{};
+    std::snprintf(sock_path, sizeof(sock_path), "/tmp/slc_uds_uaf_%ld.sock",
+                  static_cast<long>(::getpid()));
+    (void)::unlink(sock_path);
+
+    auto heap_l = std::make_unique<UdsListener>();
+    {
+        auto lr = UdsListener::bind(loop, sock_path);
+        NET_TEST_CHECK(lr.has_value());
+        *heap_l = std::move(*lr);
+    }
+
+    TaskRunner<cxx::Expected<UdsStream, cxx::Error>> acc;
+    acc.start(accept_uds_one(*heap_l));
+    NET_TEST_CHECK(!acc.is_done());
+
+    // Destroy UdsListener before poll_once drains local_ready
+    heap_l.reset();
+    while (!acc.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto res = acc.take_result();
+    NET_TEST_CHECK(!res.has_value() && res.error() == cxx::Error::cancelled);
+
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
     test_unix_address_validation();
+    test_udp_nullptr_bounds_checks();
+    test_uds_inode_replacement_no_misdelete();
+    test_uds_listener_dtor_deferred_completion_no_uaf();
 
     cxx::EngineConfig ecfg{};
     ecfg.compute_threads = 2u;

@@ -4789,9 +4789,12 @@ private:
     struct PendingBatchWaiterImpl final : PendingBatchWaiterBase {
         using CancSlot = ::asio::associated_cancellation_slot_t<HandlerT>;
         using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
+        using PostEx = std::decay_t<decltype(
+            ::sluice::asio::detail::pre_resolve_post_ex(std::declval<const TrackedEx&>()))>;
 
         ::sluice::cxx::Span<OutElem> out_buf;
         TrackedEx tracked_ex;
+        std::optional<PostEx> post_ex;
         detail::TrackedOpGuard op_guard;
         CancSlot slot;
         HandlerAlloc h_alloc;
@@ -4803,12 +4806,14 @@ private:
                                BatchCancelRef cs,
                                StagedBatchPtr pb,
                                TrackedEx tex,
+                               PostEx pex,
                                detail::TrackedOpGuard guard,
                                CancSlot s,
                                HandlerAlloc ha,
                                HandlerT h)
             : out_buf(buf),
               tracked_ex(std::move(tex)),
+              post_ex(std::move(pex)),
               op_guard(std::move(guard)),
               slot(std::move(s)),
               h_alloc(std::move(ha)),
@@ -4957,6 +4962,11 @@ private:
             bool post_failed = false;
             PendingBatchWaiterBase* raw_w = self.get();
             WaiterPtr recovered{nullptr, self.get_deleter()};
+            if (!post_ex.has_value()) {
+                return;
+            }
+            auto ex = std::move(*post_ex);
+            post_ex.reset();
             {
                 BatchDeliveryGuard guard(st, std::move(batch));
                 ScopedBatchPostRollback rb_scope(raw_w, &recovered);
@@ -4967,10 +4977,9 @@ private:
                         throw std::bad_alloc();
                     }
 #endif
-                    auto ex = tracked_ex;
                     auto alloc_copy = h_alloc;
-                    ::sluice::asio::detail::post_or_execute(
-                        std::move(ex),
+                    ::sluice::asio::detail::post_resolved_ex(
+                        ex,
                         DeliveryClosure(
                             std::move(guard),
                             std::move(self),
@@ -4984,6 +4993,7 @@ private:
             if (post_failed || recovered || self) {
                 WaiterPtr retry_w = self ? std::move(self) : std::move(recovered);
                 if (retry_w) {
+                    static_cast<PendingBatchWaiterImpl*>(retry_w.get())->post_ex.emplace(std::move(ex));
                     PendingBatchWaiterBase::dispatch_error(
                         std::move(retry_w), ::sluice::asio::make_error_code(SLC_ERR_NO_MEM));
                 }
@@ -5067,14 +5077,19 @@ private:
 
             PendingBatchWaiterBase* raw_w = self.get();
             WaiterPtr recovered{nullptr, self.get_deleter()};
+            if (!post_ex.has_value()) {
+                self.reset();
+                return;
+            }
+            auto ex = std::move(*post_ex);
+            post_ex.reset();
             bool posted = false;
             {
                 ScopedBatchPostRollback rb_scope(raw_w, &recovered);
                 try {
-                    auto ex = tracked_ex;
                     auto alloc_copy = h_alloc;
-                    ::sluice::asio::detail::post_or_execute(
-                        std::move(ex),
+                    ::sluice::asio::detail::post_resolved_ex(
+                        ex,
                         ErrClosure(ec, std::move(self), std::move(alloc_copy)));
                     posted = true;
                 } catch (...) {
@@ -5099,15 +5114,15 @@ private:
             {
                 ScopedBatchPostRollback rb_scope2(retry_raw, &retry_recovered);
                 try {
-                    if constexpr (::asio::can_prefer_v<const TrackedEx&, ::asio::execution::allocator_t<void>>) {
-                        auto ex_default = ::asio::prefer(tracked_ex, ::asio::execution::allocator);
-                        ::sluice::asio::detail::post_or_execute(
+                    if constexpr (::asio::can_prefer_v<const decltype(ex.ex)&, ::asio::execution::allocator_t<void>>) {
+                        auto ex_default = ::asio::prefer(ex.ex, ::asio::execution::allocator);
+                        ::sluice::asio::detail::execute_resolved_non_inline(
                             std::move(ex_default),
-                            ErrClosureDefaultAlloc(ec, std::move(retry_w)));
+                            ErrClosureDefaultAlloc(ec, std::move(retry_w)),
+                            std::bool_constant<PostEx::kIsP0443>{});
                     } else {
-                        auto ex_copy = tracked_ex;
-                        ::sluice::asio::detail::post_or_execute(
-                            std::move(ex_copy),
+                        ::sluice::asio::detail::post_resolved_ex(
+                            std::move(ex),
                             ErrClosureDefaultAlloc(ec, std::move(retry_w)));
                     }
                     retry_posted = true;
@@ -5693,6 +5708,7 @@ private:
                                detail::TrackedOpGuard op_guard) {
         using HandlerT = std::decay_t<Handler>;
         using WaiterImpl = PendingBatchWaiterImpl<OutElem, ResultT, HandlerT, TrackedEx>;
+        auto post_ex = ::sluice::asio::detail::pre_resolve_post_ex(tracked_ex);
         auto slot = ::asio::get_associated_cancellation_slot(handler);
         auto h_alloc = ::asio::get_associated_allocator(handler);
 
@@ -5701,7 +5717,7 @@ private:
                 h_alloc,
                 out_buf, 0u, /*armed=*/false, BatchCancelRef{},
                 StagedBatchPtr{nullptr, StagedBatchDeleter{st->batch_pools_}},
-                std::move(tracked_ex), std::move(op_guard),
+                std::move(tracked_ex), std::move(post_ex), std::move(op_guard),
                 std::move(slot), h_alloc, std::forward<Handler>(handler));
             PendingBatchWaiterBase::dispatch_error(
                 std::move(w), ::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG));
@@ -5809,7 +5825,7 @@ private:
         WaiterPtr waiter_ptr = st->batch_pools_->template alloc_waiter<WaiterImpl>(
             h_alloc,
             out_buf, wgen, slot_armed, cancel_state, std::move(pre_batch),
-            std::move(tracked_ex), std::move(op_guard),
+            std::move(tracked_ex), std::move(post_ex), std::move(op_guard),
             slot, h_alloc, std::forward<Handler>(handler));
 
         auto strand_opt = st->copy_strand();
@@ -5981,8 +5997,11 @@ private:
                 if (dom.is_sluice) {
                     using VerifiedEx = std::decay_t<decltype(detail::make_tracked_ex(
                         std::move(assoc_ex), std::declval<slc_engine_t>(), std::declval<bool*>()))>;
+                    using PostEx = std::decay_t<decltype(
+                        ::sluice::asio::detail::pre_resolve_post_ex(std::declval<const VerifiedEx&>()))>;
                     if constexpr (!std::is_nothrow_move_constructible_v<BoundEx> ||
-                                  !std::is_nothrow_move_constructible_v<VerifiedEx>) {
+                                  !std::is_nothrow_move_constructible_v<VerifiedEx> ||
+                                  !std::is_nothrow_move_constructible_v<PostEx>) {
                         throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                                                    "sluice::asio: executor must be nothrow movable");
                     } else {
@@ -6004,8 +6023,11 @@ private:
                     }
                 } else {
                     using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex)))>;
+                    using PostEx = std::decay_t<decltype(
+                        ::sluice::asio::detail::pre_resolve_post_ex(std::declval<const VerifiedEx&>()))>;
                     if constexpr (!std::is_nothrow_move_constructible_v<BoundEx> ||
-                                  !std::is_nothrow_move_constructible_v<VerifiedEx>) {
+                                  !std::is_nothrow_move_constructible_v<VerifiedEx> ||
+                                  !std::is_nothrow_move_constructible_v<PostEx>) {
                         throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_INVALID_ARG),
                                                    "sluice::asio: executor must be nothrow movable");
                     } else {

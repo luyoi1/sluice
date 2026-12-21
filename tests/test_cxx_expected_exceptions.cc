@@ -308,12 +308,110 @@ void test_emplace_throws_preserves_previous_member() {
     }
 }
 
+void test_equality_conditional_noexcept_and_member_invoke() {
+    struct ThrowingEq {
+        int v = 0;
+        bool should_throw = false;
+        bool operator==(const ThrowingEq& o) const {
+            if (should_throw || o.should_throw) {
+                throw TestFailure{};
+            }
+            return v == o.v;
+        }
+    };
+    struct NothrowEq {
+        int v = 0;
+        bool operator==(const NothrowEq& o) const noexcept { return v == o.v; }
+    };
+
+    static_assert(noexcept(Unexpected<NothrowEq>{NothrowEq{1}} == Unexpected<NothrowEq>{NothrowEq{1}}));
+    static_assert(!noexcept(Unexpected<ThrowingEq>{ThrowingEq{1}} == Unexpected<ThrowingEq>{ThrowingEq{1}}));
+    static_assert(!noexcept(Expected<ThrowingEq, NothrowEq>{in_place, ThrowingEq{1}} ==
+                            Expected<ThrowingEq, NothrowEq>{in_place, ThrowingEq{1}}));
+    static_assert(!noexcept(Expected<void, ThrowingEq>{} == Expected<void, ThrowingEq>{}));
+
+    // 1. Unexpected::operator== propagates exception instead of std::terminate
+    {
+        Unexpected<ThrowingEq> u1(ThrowingEq{1, true});
+        Unexpected<ThrowingEq> u2(ThrowingEq{1, false});
+        bool caught = false;
+        try {
+            (void)(u1 == u2);
+        } catch (const TestFailure&) {
+            caught = true;
+        }
+        EXC_CHECK(caught);
+    }
+
+    // 2. Expected<T, E>::operator== propagates exception on value and error branches
+    {
+        Expected<ThrowingEq, int> e1(in_place, ThrowingEq{1, true});
+        Expected<ThrowingEq, int> e2(in_place, ThrowingEq{1, false});
+        bool caught_val = false;
+        try {
+            (void)(e1 == e2);
+        } catch (const TestFailure&) {
+            caught_val = true;
+        }
+        EXC_CHECK(caught_val);
+
+        Expected<int, ThrowingEq> err1(unexpect, ThrowingEq{2, true});
+        Expected<int, ThrowingEq> err2(unexpect, ThrowingEq{2, false});
+        bool caught_err = false;
+        try {
+            (void)(err1 != err2);
+        } catch (const TestFailure&) {
+            caught_err = true;
+        }
+        EXC_CHECK(caught_err);
+    }
+
+    // 3. Expected<void, E>::operator== propagates exception on error branch
+    {
+        Expected<void, ThrowingEq> v1(unexpect, ThrowingEq{3, true});
+        Expected<void, ThrowingEq> v2(unexpect, ThrowingEq{3, false});
+        bool caught = false;
+        try {
+            (void)(v1 == v2);
+        } catch (const TestFailure&) {
+            caught = true;
+        }
+        EXC_CHECK(caught);
+    }
+
+    // 4. Member pointer monadic invoke with exceptions enabled
+    {
+        struct Item {
+            int x = 0;
+            int get_or_throw() const {
+                if (x < 0) {
+                    throw TestFailure{};
+                }
+                return x * 3;
+            }
+        };
+        Expected<Item, int> ok(in_place, Item{7});
+        auto ok_res = ok.transform(&Item::get_or_throw);
+        EXC_CHECK(ok_res.has_value() && *ok_res == 21);
+
+        Expected<Item, int> bad(in_place, Item{-1});
+        bool caught = false;
+        try {
+            (void)bad.transform(&Item::get_or_throw);
+        } catch (const TestFailure&) {
+            caught = true;
+        }
+        EXC_CHECK(caught);
+    }
+}
+
 } // namespace
 
 int main() {
     test_copy_ctor_throws_no_spurious_dtor();
     test_move_ctor_throws_no_spurious_dtor();
     test_emplace_throws_preserves_previous_member();
+    test_equality_conditional_noexcept_and_member_invoke();
     std::printf("test_cxx_expected_exceptions passed\n");
     return 0;
 }

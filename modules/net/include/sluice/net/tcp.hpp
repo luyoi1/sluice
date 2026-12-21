@@ -227,7 +227,7 @@ public:
     using result_type = cxx::Expected<TcpStream, cxx::Error>;
 
     AcceptAwaiter(TcpListener& listener, cxx::coro::CancelToken cancel) noexcept
-        : listener_(&listener), cancel_(cancel) {
+        : listener_(&listener), loop_(listener.loop()), cancel_(cancel) {
         op_.kind = IoOpKind::accept;
         op_.flags = listener.tcp_nodelay() ? 1u : 0u;
         op_.buf_ptr = &peer_ep_;
@@ -237,6 +237,7 @@ public:
     AcceptAwaiter& operator=(const AcceptAwaiter&) = delete;
     AcceptAwaiter(AcceptAwaiter&& other) noexcept
         : listener_(other.listener_),
+          loop_(other.loop_),
           cancel_(other.cancel_),
           peer_ep_(other.peer_ep_),
           op_(),
@@ -250,6 +251,7 @@ public:
         op_.flags = other.op_.flags;
         op_.buf_ptr = &peer_ep_;
         other.listener_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -264,7 +266,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return listener_ ? listener_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return listener_ ? listener_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (listener_ == nullptr || !listener_->valid()) {
@@ -273,6 +275,7 @@ public:
             return true;
         }
         NetLoop* const loop = listener_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -320,14 +323,19 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = listener_->loop();
+        const uint32_t slot_idx = listener_->slot_index();
+        const uint32_t slot_gen = listener_->slot_generation();
+        const uint16_t nodelay_flag = listener_->tcp_nodelay() ? 1u : 0u;
+        loop_ = loop;
+        listener_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::accept;
-        op_.flags = listener_->tcp_nodelay() ? 1u : 0u;
+        op_.flags = nodelay_flag;
         op_.buf_ptr = &peer_ep_;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return listener_->loop()->reactor().arm_op(
-            listener_->slot_index(), listener_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -338,15 +346,12 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (listener_ != nullptr) {
-            listener_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error || op_.accepted_fd < 0) {
             return op_.has_error ? op_.result_err : cxx::Error::internal;
         }
         const int32_t cfd = op_.accepted_fd;
         op_.accepted_fd = -1;
-        NetLoop* const loop = listener_ ? listener_->loop() : nullptr;
+        NetLoop* const loop = loop_;
         if (loop == nullptr || !loop->valid()) {
             int32_t cerr = 0;
             (void)SocketApi::close_raw(cfd, cerr);
@@ -367,6 +372,7 @@ public:
 
 private:
     TcpListener*           listener_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::coro::CancelToken cancel_{};
     Endpoint               peer_ep_{};
     IoOpNode               op_{};

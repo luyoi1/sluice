@@ -279,7 +279,7 @@ public:
     using result_type = cxx::Expected<std::size_t, cxx::Error>;
 
     ReadAwaiter(StreamSocket& stream, cxx::Span<std::byte> buf, cxx::coro::CancelToken cancel) noexcept
-        : stream_(&stream), buf_(buf), cancel_(cancel) {
+        : stream_(&stream), loop_(stream.loop()), buf_(buf), cancel_(cancel) {
         op_.kind = IoOpKind::read;
         op_.buf_ptr = buf.data();
         op_.buf_len = buf.size();
@@ -289,6 +289,7 @@ public:
     ReadAwaiter& operator=(const ReadAwaiter&) = delete;
     ReadAwaiter(ReadAwaiter&& other) noexcept
         : stream_(other.stream_),
+          loop_(other.loop_),
           buf_(other.buf_),
           cancel_(other.cancel_),
           op_(),
@@ -302,6 +303,7 @@ public:
         op_.buf_ptr = buf_.data();
         op_.buf_len = buf_.size();
         other.stream_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -316,7 +318,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -325,6 +327,7 @@ public:
             return true;
         }
         NetLoop* const loop = stream_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -368,14 +371,18 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
+        stream_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::read;
         op_.buf_ptr = buf_.data();
         op_.buf_len = buf_.size();
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return stream_->loop()->reactor().arm_op(
-            stream_->slot_index(), stream_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -386,9 +393,6 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (stream_ != nullptr) {
-            stream_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -397,6 +401,7 @@ public:
 
 private:
     StreamSocket*          stream_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::Span<std::byte>   buf_{};
     cxx::coro::CancelToken cancel_{};
     IoOpNode               op_{};
@@ -411,7 +416,7 @@ public:
     using result_type = cxx::Expected<std::size_t, cxx::Error>;
 
     WriteAwaiter(StreamSocket& stream, cxx::Span<const std::byte> buf, cxx::coro::CancelToken cancel) noexcept
-        : stream_(&stream), buf_(buf), cancel_(cancel) {
+        : stream_(&stream), loop_(stream.loop()), buf_(buf), cancel_(cancel) {
         op_.kind = IoOpKind::write;
         op_.buf_ptr = const_cast<std::byte*>(buf.data());
         op_.buf_len = buf.size();
@@ -421,6 +426,7 @@ public:
     WriteAwaiter& operator=(const WriteAwaiter&) = delete;
     WriteAwaiter(WriteAwaiter&& other) noexcept
         : stream_(other.stream_),
+          loop_(other.loop_),
           buf_(other.buf_),
           cancel_(other.cancel_),
           op_(),
@@ -434,6 +440,7 @@ public:
         op_.buf_ptr = const_cast<std::byte*>(buf_.data());
         op_.buf_len = buf_.size();
         other.stream_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -448,7 +455,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -457,6 +464,7 @@ public:
             return true;
         }
         NetLoop* const loop = stream_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -500,14 +508,18 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
+        stream_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::write;
         op_.buf_ptr = const_cast<std::byte*>(buf_.data());
         op_.buf_len = buf_.size();
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return stream_->loop()->reactor().arm_op(
-            stream_->slot_index(), stream_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -518,9 +530,6 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (stream_ != nullptr) {
-            stream_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -529,6 +538,7 @@ public:
 
 private:
     StreamSocket*              stream_ = nullptr;
+    NetLoop*                   loop_ = nullptr;
     cxx::Span<const std::byte> buf_{};
     cxx::coro::CancelToken     cancel_{};
     IoOpNode                   op_{};
@@ -543,7 +553,7 @@ public:
     using result_type = cxx::Status;
 
     WaitReadableAwaiter(StreamSocket& stream, cxx::coro::CancelToken cancel) noexcept
-        : stream_(&stream), cancel_(cancel) {
+        : stream_(&stream), loop_(stream.loop()), cancel_(cancel) {
         op_.kind = IoOpKind::wait_readable;
     }
 
@@ -551,6 +561,7 @@ public:
     WaitReadableAwaiter& operator=(const WaitReadableAwaiter&) = delete;
     WaitReadableAwaiter(WaitReadableAwaiter&& other) noexcept
         : stream_(other.stream_),
+          loop_(other.loop_),
           cancel_(other.cancel_),
           op_(),
           immediate_err_(other.immediate_err_),
@@ -559,6 +570,7 @@ public:
                static_cast<uint8_t>(IoOpState::idle));
         op_.kind = IoOpKind::wait_readable;
         other.stream_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
     }
     WaitReadableAwaiter& operator=(WaitReadableAwaiter&&) = delete;
@@ -572,7 +584,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -581,6 +593,7 @@ public:
             return true;
         }
         NetLoop* const loop = stream_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -606,12 +619,16 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
+        stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::wait_readable;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return stream_->loop()->reactor().arm_op(
-            stream_->slot_index(), stream_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -627,6 +644,7 @@ public:
 
 private:
     StreamSocket*          stream_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::coro::CancelToken cancel_{};
     IoOpNode               op_{};
     cxx::Error             immediate_err_ = cxx::Error::internal;
@@ -638,7 +656,7 @@ public:
     using result_type = cxx::Status;
 
     WaitWritableAwaiter(StreamSocket& stream, cxx::coro::CancelToken cancel) noexcept
-        : stream_(&stream), cancel_(cancel) {
+        : stream_(&stream), loop_(stream.loop()), cancel_(cancel) {
         op_.kind = IoOpKind::wait_writable;
     }
 
@@ -646,6 +664,7 @@ public:
     WaitWritableAwaiter& operator=(const WaitWritableAwaiter&) = delete;
     WaitWritableAwaiter(WaitWritableAwaiter&& other) noexcept
         : stream_(other.stream_),
+          loop_(other.loop_),
           cancel_(other.cancel_),
           op_(),
           immediate_err_(other.immediate_err_),
@@ -654,6 +673,7 @@ public:
                static_cast<uint8_t>(IoOpState::idle));
         op_.kind = IoOpKind::wait_writable;
         other.stream_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
     }
     WaitWritableAwaiter& operator=(WaitWritableAwaiter&&) = delete;
@@ -667,7 +687,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -676,6 +696,7 @@ public:
             return true;
         }
         NetLoop* const loop = stream_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -701,12 +722,16 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
+        stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::wait_writable;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return stream_->loop()->reactor().arm_op(
-            stream_->slot_index(), stream_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -722,6 +747,7 @@ public:
 
 private:
     StreamSocket*          stream_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::coro::CancelToken cancel_{};
     IoOpNode               op_{};
     cxx::Error             immediate_err_ = cxx::Error::internal;

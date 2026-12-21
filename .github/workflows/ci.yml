@@ -745,10 +745,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 41) {
-            throw "Unexpected MSVC Release CTest count (expected 41):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 101) {
+            throw "Unexpected MSVC Release CTest count (expected 101):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_abi_layout_golden','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
@@ -764,7 +764,7 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           dumpbin /EXPORTS install-rel\bin\sluice.dll > build-rel\exports_rel.txt
           if errorlevel 1 exit /b %errorlevel%
-          python tests\scripts\audit_win32_exports.py build-rel\exports_rel.txt cmake\exports_whitelist.txt
+          python tests\scripts\audit_win32_exports.py --format dumpbin build-rel\exports_rel.txt cmake\exports_whitelist.txt
           if errorlevel 1 exit /b %errorlevel%
           cl /nologo /TC /W4 /WX tests\win32_loadlibrary_smoke.c /Fe:build-rel\win32_load_smoke.exe
           if errorlevel 1 exit /b %errorlevel%
@@ -833,7 +833,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_5) {
+              if (ver != SLC_ABI_VERSION_1_7) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -852,7 +852,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_5 || error_string(Error::busy) == nullptr) {
+              if (abi_version() != SLC_ABI_VERSION_1_7 || error_string(Error::busy) == nullptr) {
                   return 1;
               }
               auto eng_r = Engine::create(EngineConfig{});
@@ -882,7 +882,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_5) {
+              if (ver != SLC_ABI_VERSION_1_7) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -1009,10 +1009,10 @@ jobs:
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
           $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 33) {
-            throw "Unexpected MSVC Hooks CTest count (expected 33):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 86) {
+            throw "Unexpected MSVC Hooks CTest count (expected 86):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_abi_layout_golden')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
@@ -1025,7 +1025,9 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           dumpbin /EXPORTS build-hooks\RelWithDebInfo\sluice.dll > build-hooks\exports_hooks.txt
           if errorlevel 1 exit /b %errorlevel%
-          python tests\scripts\audit_win32_exports.py build-hooks\exports_hooks.txt cmake\exports_whitelist.txt
+          python tests\scripts\audit_win32_exports.py --format dumpbin build-hooks\exports_hooks.txt cmake\exports_whitelist.txt
+          if errorlevel 1 exit /b %errorlevel%
+          build-rel\win32_load_smoke.exe build-hooks\RelWithDebInfo\sluice.dll
           if errorlevel 1 exit /b %errorlevel%
 
   windows-mingw:
@@ -1062,8 +1064,8 @@ jobs:
           cmake --build build-mingw -j 4
           test_list="$(ctest --test-dir build-mingw -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 40
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
+          test "${count:-0}" -eq 99
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime test_v09_sluice17_core test_abi_layout_golden example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
@@ -1118,7 +1120,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_5) return 1;
+              if (ver != SLC_ABI_VERSION_1_7) return 1;
               printf("MinGW Sluice::c consumer passed: abi=0x%08x\n", (unsigned)ver);
               return 0;
           }
@@ -1133,7 +1135,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_5) return 1;
+              if (abi_version() != SLC_ABI_VERSION_1_7) return 1;
               auto eng_r = Engine::create(EngineConfig{});
               if (!eng_r.has_value() || !eng_r->close().has_value()) return 2;
               std::printf("MinGW Sluice::cxx consumer passed: abi=0x%08x\n",

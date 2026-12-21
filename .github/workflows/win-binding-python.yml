@@ -1,0 +1,155 @@
+name: Windows Binding - Python
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/python/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/win-binding-python.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/python/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/win-binding-python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-python:
+    name: Windows MSVC Python ${{ matrix.python-version }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13', '3.13t']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify Python interpreter & free-threaded mode
+        shell: pwsh
+        env:
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import sys, sysconfig; print(sys.executable); print(sys.version); print('Py_GIL_DISABLED=', sysconfig.get_config_var('Py_GIL_DISABLED')); print('_is_gil_enabled=', sys._is_gil_enabled() if hasattr(sys, '_is_gil_enabled') else 'N/A')"
+          if ($LASTEXITCODE -ne 0) { throw "Python probe failed" }
+          if ($env:PY_VER -eq '3.13t') {
+            python -c "import sys; assert not sys._is_gil_enabled(), 'expected GIL disabled on 3.13t'"
+            if ($LASTEXITCODE -ne 0) { throw "Expected GIL disabled on 3.13t" }
+          }
+
+      - name: Build & Install Core Sluice (Release Shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cmake -S . -B build-core -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=ON `
+            -DSLUICE_BUILD_TESTS=OFF `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Core configure failed (exit $LASTEXITCODE)" }
+          & cmake --build build-core --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Core build failed (exit $LASTEXITCODE)" }
+          & cmake --install build-core --config Release --prefix install-core
+          if ($LASTEXITCODE -ne 0) { throw "Core install failed (exit $LASTEXITCODE)" }
+
+      - name: Configure, Build & Run Standalone CTest (binding_python)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pyExe = (& python -c "import sys; print(sys.executable)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $pyExe) { throw "Failed to resolve Python executable" }
+          $corePrefix = (Resolve-Path "install-core").Path.Replace('\', '/')
+          & cmake -S bindings/python -B build-py -G "Visual Studio 17 2022" -A x64 `
+            "-DPython3_EXECUTABLE=$pyExe" `
+            "-DCMAKE_PREFIX_PATH=$corePrefix" `
+            -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { throw "Python binding configure failed (exit $LASTEXITCODE)" }
+          & cmake --build build-py --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Python binding build failed (exit $LASTEXITCODE)" }
+          & ctest --test-dir build-py -C Release -L binding_python --no-tests=error --timeout 120 --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Python binding CTest failed (exit $LASTEXITCODE)" }
+
+      - name: Run unittest Suite (-W error) & ProactorEventLoop TestAsyncioCQ
+        shell: pwsh
+        env:
+          PY_VER: ${{ matrix.python-version }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = (Resolve-Path "build-py/python").Path
+          $coreBin = (Resolve-Path "install-core/bin").Path
+          $repoRoot = (Get-Location).Path
+          $env:PYTHONPATH = $stageDir
+          $env:SLUICE_REPO_ROOT = $repoRoot
+          $env:PATH = "$coreBin;$env:PATH"
+
+          if ($env:PY_VER -eq '3.13t') {
+            python -W error -c "import sys, sluice; assert not sys._is_gil_enabled(), 'sluice re-enabled the GIL on 3.13t'"
+            if ($LASTEXITCODE -ne 0) { throw "Free-threaded GIL check failed" }
+          }
+
+          python -W error -c "import asyncio; loop = asyncio.new_event_loop(); assert isinstance(loop, asyncio.ProactorEventLoop), type(loop); loop.close(); print('Default loop verified:', type(loop).__name__)"
+          if ($LASTEXITCODE -ne 0) { throw "Default ProactorEventLoop check failed" }
+
+          Push-Location bindings/python/tests
+          try {
+            python -W error -m unittest test_sluice_py.TestAsyncioCQ -v
+            if ($LASTEXITCODE -ne 0) { throw "TestAsyncioCQ failed under -W error" }
+            python -W error -m unittest test_sluice_py -v
+            if ($LASTEXITCODE -ne 0) { throw "Full Python unittest suite failed under -W error" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Standalone Wheel (scikit-build-core) & Clean-Venv Import Smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $corePrefix = (Resolve-Path "install-core").Path.Replace('\', '/')
+          $wheelDir = Join-Path $env:RUNNER_TEMP "sluice-py-wheel"
+          $cleanVenv = Join-Path $env:RUNNER_TEMP "sluice-py-clean-venv"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $wheelDir, $cleanVenv
+          New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
+
+          python -m pip install --upgrade pip "scikit-build-core>=0.9" wheel
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install wheel build requirements" }
+
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir $wheelDir `
+            "--config-settings=cmake.define.CMAKE_PREFIX_PATH=$corePrefix" `
+            bindings/python
+          if ($LASTEXITCODE -ne 0) { throw "pip wheel failed" }
+
+          $wheels = @(Get-ChildItem -Path $wheelDir -Filter '*.whl')
+          if ($wheels.Count -ne 1) {
+            throw "Expected exactly 1 wheel in $wheelDir, found $($wheels.Count)"
+          }
+          Write-Host "Built wheel: $($wheels[0].FullName)"
+
+          python -m venv $cleanVenv
+          if ($LASTEXITCODE -ne 0) { throw "venv creation failed" }
+          $venvPy = Join-Path $cleanVenv "Scripts\python.exe"
+          & $venvPy -m pip install --no-deps $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "wheel install into clean venv failed" }
+
+          # Restrict PATH to System32/Windows so import succeeds only if sluice.dll is bundled.
+          $origPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            & $venvPy -W error -c "import sluice, sluice.asyncio; assert sluice.abi_version() == 0x00010700, hex(sluice.abi_version()); eng = sluice.Engine(compute_threads=2); assert eng.worker_count == 2; eng.close(); print('clean-venv wheel smoke OK: abi=0x%08x' % sluice.abi_version())"
+            if ($LASTEXITCODE -ne 0) { throw "clean-venv wheel import smoke failed" }
+          } finally {
+            $env:PATH = $origPath
+          }

@@ -20,7 +20,8 @@
 
 #if defined(__clang__)
 #define SLUICE_USDT_DIAG_PUSH _Pragma("clang diagnostic push") \
-    _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")
+    _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"") \
+    _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
 #define SLUICE_USDT_DIAG_POP _Pragma("clang diagnostic pop")
 #else
 #define SLUICE_USDT_DIAG_PUSH

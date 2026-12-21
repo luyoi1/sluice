@@ -25,6 +25,7 @@ option(SLUICE_BUILD_EXAMPLES "Build Sluice example programs" OFF)
 option(SLUICE_BUILD_BENCHMARKS "Build Sluice synthetic benchmarks" OFF)
 option(SLUICE_ENABLE_TEST_HOOKS "Enable test-only fault injection hooks" OFF)
 option(SLUICE_ENABLE_ASSERTS "Keep runtime assert() enabled (-UNDEBUG) in optimized/sanitizer builds" OFF)
+option(SLUICE_ENABLE_USDT "Enable compile-time Linux <sys/sdt.h> USDT control-plane probes (0-ABI, .note.stapsdt)" OFF)
 
 if(SLUICE_ENABLE_ASSERTS OR CMAKE_CXX_FLAGS MATCHES "fsanitize=address" OR CMAKE_C_FLAGS MATCHES "fsanitize=address")
     if(MSVC)
@@ -183,6 +184,21 @@ endif()
 
 if(SLUICE_ENABLE_TEST_HOOKS)
     target_compile_definitions(sluice PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+endif()
+
+if(SLUICE_ENABLE_USDT)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        include(CheckIncludeFileCXX)
+        check_include_file_cxx("sys/sdt.h" SLUICE_HAVE_SYS_SDT_H)
+        if(NOT SLUICE_HAVE_SYS_SDT_H)
+            message(FATAL_ERROR
+                "SLUICE_ENABLE_USDT=ON requires <sys/sdt.h> (install systemtap-sdt-dev).")
+        endif()
+        target_compile_definitions(sluice PRIVATE SLUICE_ENABLE_USDT=1)
+    else()
+        message(WARNING
+            "SLUICE_ENABLE_USDT=ON is only supported on Linux; probes disabled on ${CMAKE_SYSTEM_NAME}.")
+    endif()
 endif()
 
 target_link_libraries(sluice PRIVATE Threads::Threads)

@@ -6,6 +6,7 @@
 #include "core/group_core.h"
 #include "core/priority_pool.h"
 #include "core/timer_heap.h"
+#include "core/usdt_probes.h"
 
 #include "core/test_hooks.h"
 
@@ -1612,6 +1613,8 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
                         op->ordinal, op->trace_ticket_id, op->trace_id,
                         SLC_ERR_DEADLINE_EXCEEDED, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
                 }
+                SLUICE_USDT_PROBE3(deadline_exceeded, SLC_TRACE_PRIM_LANE, obj_id_,
+                                   SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
                 cancel_queued_op_locked(op, SLC_ERR_DEADLINE_EXCEEDED,
                                         batch_head, batch_tail, true,
                                         active_dl_cause_id, SLC_CANCEL_SRC_OP_DEADLINE_ACTIVE);
@@ -1728,6 +1731,7 @@ slc_err_t ResourceLaneCore::set_limit(uint32_t new_active_limit,
         }
         active_limit_k_ = new_active_limit;
         fast_reserve_k_ = new_fast_reserve_k;
+        SLUICE_USDT_PROBE3(lane_limit_changed, obj_id_, active_limit_k_, fast_reserve_k_);
         stat_limit_pair_.store(pack_lane_limits(active_limit_k_, fast_reserve_k_),
                                std::memory_order_release);
         drain_fifo_locked(batch_head, batch_tail, false, 0u,

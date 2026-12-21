@@ -397,6 +397,10 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::recv_nonblock(
         out_os_err = 0;
         return std::size_t{0u};
     }
+    if (buf == nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
     ssize_t n = -1;
     do {
         n = ::recv(fd, buf, len, 0);
@@ -416,6 +420,10 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::send_nonblock(
     if (len == 0u) {
         out_os_err = 0;
         return std::size_t{0u};
+    }
+    if (buf == nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
     }
     ssize_t n = -1;
     do {
@@ -582,10 +590,84 @@ SocketResult SocketApi::create_uds_stream() noexcept {
     return res;
 }
 
+namespace {
+
+struct ScopedDirFd {
+    int fd = -1;
+    explicit ScopedDirFd(int f = -1) noexcept : fd(f) {}
+    ScopedDirFd(const ScopedDirFd&) = delete;
+    ScopedDirFd& operator=(const ScopedDirFd&) = delete;
+    ~ScopedDirFd() noexcept {
+        if (fd >= 0) {
+            (void)::close(fd);
+        }
+    }
+};
+
+bool open_uds_parent_dir(const UnixAddress& addr,
+                         int& out_dirfd,
+                         const char*& out_base,
+                         int32_t& out_os_err) noexcept {
+    out_dirfd = -1;
+    out_base = nullptr;
+    if (!addr.valid() || std::memchr(addr.path, '\0', addr.len) != nullptr) {
+        out_os_err = EINVAL;
+        return false;
+    }
+    const char* const slash = std::strrchr(addr.path, '/');
+    char dir_buf[kMaxUnixPathLen + 1u]{};
+    const char* dir_ptr = nullptr;
+    const char* base = nullptr;
+    if (slash == nullptr) {
+        dir_ptr = ".";
+        base = addr.path;
+    } else if (slash == addr.path) {
+        dir_ptr = "/";
+        base = slash + 1;
+    } else {
+        const std::size_t dir_len = static_cast<std::size_t>(slash - addr.path);
+        std::memcpy(dir_buf, addr.path, dir_len);
+        dir_buf[dir_len] = '\0';
+        dir_ptr = dir_buf;
+        base = slash + 1;
+    }
+    if (base[0] == '\0' || std::strcmp(base, ".") == 0 || std::strcmp(base, "..") == 0) {
+        out_os_err = EINVAL;
+        return false;
+    }
+    int dfd = -1;
+    do {
+        dfd = ::open(dir_ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) {
+        out_os_err = errno;
+        return false;
+    }
+    out_dirfd = dfd;
+    out_base = base;
+    out_os_err = 0;
+    return true;
+}
+
+} // namespace
+
 cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
                                            const UnixAddress& addr,
                                            const UdsListenOptions& opts,
-                                           int32_t& out_os_err) noexcept {
+                                           int32_t& out_os_err,
+                                           uint64_t* out_dev,
+                                           uint64_t* out_ino,
+                                           bool* out_has_id) noexcept {
+    if (out_dev != nullptr) {
+        *out_dev = 0u;
+    }
+    if (out_ino != nullptr) {
+        *out_ino = 0u;
+    }
+    if (out_has_id != nullptr) {
+        *out_has_id = false;
+    }
+
     struct sockaddr_un sun{};
     socklen_t slen = 0;
     if (!detail::unix_address_to_sockaddr(addr, sun, slen)) {
@@ -593,9 +675,17 @@ cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
         return cxx::Error::invalid_arg;
     }
 
-    // Use lstat (never stat) so symlinks are never followed or deleted!
+    int raw_dirfd = -1;
+    const char* base = nullptr;
+    if (!open_uds_parent_dir(addr, raw_dirfd, base, out_os_err)) {
+        return detail::map_posix_errno(out_os_err);
+    }
+    ScopedDirFd dirfd(raw_dirfd);
+
+    // Use fstatat(..., AT_SYMLINK_NOFOLLOW) anchored on parent dirfd so symlinks
+    // and directory swaps are never followed or mis-unlinked!
     struct stat st{};
-    if (::lstat(addr.path, &st) == 0) {
+    if (::fstatat(dirfd.fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             out_os_err = ENOTSOCK;
             return cxx::Error::invalid_arg;
@@ -605,6 +695,8 @@ cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
             return cxx::Error::busy;
         }
         if (opts.bind_mode == UdsBindMode::unlink_stale) {
+            const dev_t stale_dev = st.st_dev;
+            const ino_t stale_ino = st.st_ino;
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
             const int probe_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             const bool need_probe_fcntl = false;
@@ -637,12 +729,28 @@ cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
                 out_os_err = cerr;
                 return detail::map_posix_errno(out_os_err);
             }
-            if (::unlink(addr.path) < 0 && errno != ENOENT) {
+
+            // Re-verify (st_dev, st_ino) & S_ISSOCK via dirfd before unlinkat to prevent TOCTOU mis-deletion.
+            struct stat st2{};
+            if (::fstatat(dirfd.fd, base, &st2, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (!S_ISSOCK(st2.st_mode)) {
+                    out_os_err = ENOTSOCK;
+                    return cxx::Error::invalid_arg;
+                }
+                if (st2.st_dev != stale_dev || st2.st_ino != stale_ino) {
+                    out_os_err = EADDRINUSE;
+                    return cxx::Error::busy;
+                }
+                if (::unlinkat(dirfd.fd, base, 0) < 0 && errno != ENOENT) {
+                    out_os_err = errno;
+                    return detail::map_posix_errno(out_os_err);
+                }
+            } else if (errno != ENOENT) {
                 out_os_err = errno;
                 return detail::map_posix_errno(out_os_err);
             }
         } else if (opts.bind_mode == UdsBindMode::unlink_always) {
-            if (::unlink(addr.path) < 0 && errno != ENOENT) {
+            if (::unlinkat(dirfd.fd, base, 0) < 0 && errno != ENOENT) {
                 out_os_err = errno;
                 return detail::map_posix_errno(out_os_err);
             }
@@ -659,10 +767,42 @@ cxx::Status SocketApi::bind_and_listen_uds(int32_t fd,
         out_os_err = errno;
         return detail::map_posix_errno(out_os_err);
     }
+
+    uint64_t bound_dev = 0u;
+    uint64_t bound_ino = 0u;
+    bool has_bound_id = false;
+    struct stat bound_st{};
+    if (::fstatat(dirfd.fd, base, &bound_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISSOCK(bound_st.st_mode)) {
+        bound_dev = static_cast<uint64_t>(bound_st.st_dev);
+        bound_ino = static_cast<uint64_t>(bound_st.st_ino);
+        has_bound_id = true;
+    }
+
     const int backlog = (opts.backlog > 0) ? static_cast<int>(opts.backlog) : 128;
     if (::listen(fd, backlog) < 0) {
-        out_os_err = errno;
+        const int lerr = errno;
+        if (has_bound_id) {
+            struct stat cur_st{};
+            if (::fstatat(dirfd.fd, base, &cur_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISSOCK(cur_st.st_mode) &&
+                static_cast<uint64_t>(cur_st.st_dev) == bound_dev &&
+                static_cast<uint64_t>(cur_st.st_ino) == bound_ino) {
+                (void)::unlinkat(dirfd.fd, base, 0);
+            }
+        }
+        out_os_err = lerr;
         return detail::map_posix_errno(out_os_err);
+    }
+
+    if (out_dev != nullptr) {
+        *out_dev = bound_dev;
+    }
+    if (out_ino != nullptr) {
+        *out_ino = bound_ino;
+    }
+    if (out_has_id != nullptr) {
+        *out_has_id = has_bound_id;
     }
     out_os_err = 0;
     return cxx::Status::ok();
@@ -737,12 +877,19 @@ cxx::Status SocketApi::connect_uds_nonblock(int32_t fd,
 }
 
 cxx::Status SocketApi::unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept {
-    if (!addr.valid() || std::memchr(addr.path, '\0', addr.len) != nullptr) {
-        out_os_err = EINVAL;
-        return cxx::Error::invalid_arg;
+    int raw_dirfd = -1;
+    const char* base = nullptr;
+    if (!open_uds_parent_dir(addr, raw_dirfd, base, out_os_err)) {
+        if (out_os_err == ENOENT) {
+            out_os_err = 0;
+            return cxx::Status::ok();
+        }
+        return detail::map_posix_errno(out_os_err);
     }
+    ScopedDirFd dirfd(raw_dirfd);
+
     struct stat st{};
-    if (::lstat(addr.path, &st) < 0) {
+    if (::fstatat(dirfd.fd, base, &st, AT_SYMLINK_NOFOLLOW) < 0) {
         if (errno == ENOENT) {
             out_os_err = 0;
             return cxx::Status::ok();
@@ -754,7 +901,48 @@ cxx::Status SocketApi::unlink_uds_path(const UnixAddress& addr, int32_t& out_os_
         out_os_err = ENOTSOCK;
         return cxx::Error::invalid_arg;
     }
-    if (::unlink(addr.path) < 0 && errno != ENOENT) {
+    if (::unlinkat(dirfd.fd, base, 0) < 0 && errno != ENOENT) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Status SocketApi::unlink_uds_path_if_same_inode(const UnixAddress& addr,
+                                                     uint64_t expected_dev,
+                                                     uint64_t expected_ino,
+                                                     int32_t& out_os_err) noexcept {
+    int raw_dirfd = -1;
+    const char* base = nullptr;
+    if (!open_uds_parent_dir(addr, raw_dirfd, base, out_os_err)) {
+        if (out_os_err == ENOENT) {
+            out_os_err = 0;
+            return cxx::Status::ok();
+        }
+        return detail::map_posix_errno(out_os_err);
+    }
+    ScopedDirFd dirfd(raw_dirfd);
+
+    struct stat st{};
+    if (::fstatat(dirfd.fd, base, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT) {
+            out_os_err = 0;
+            return cxx::Status::ok();
+        }
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        out_os_err = ENOTSOCK;
+        return cxx::Error::invalid_arg;
+    }
+    if (static_cast<uint64_t>(st.st_dev) != expected_dev ||
+        static_cast<uint64_t>(st.st_ino) != expected_ino) {
+        out_os_err = EEXIST;
+        return cxx::Error::busy;
+    }
+    if (::unlinkat(dirfd.fd, base, 0) < 0 && errno != ENOENT) {
         out_os_err = errno;
         return detail::map_posix_errno(out_os_err);
     }
@@ -923,11 +1111,15 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::recvfrom_nonblock(
     SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept {
     out_peer = SocketAddr{};
     out_truncated = false;
+    if (buf == nullptr && len != 0u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
 
     uint8_t dummy = 0u;
     struct sockaddr_storage ss{};
     struct iovec iov{};
-    iov.iov_base = (buf != nullptr) ? buf : static_cast<void*>(&dummy);
+    iov.iov_base = (len != 0u) ? buf : static_cast<void*>(&dummy);
     iov.iov_len = len;
 
     struct msghdr msg{};
@@ -956,6 +1148,10 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::recvfrom_nonblock(
 cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     int32_t fd, const void* buf, std::size_t len,
     SocketAddr peer, int32_t& out_os_err) noexcept {
+    if (buf == nullptr && len != 0u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
     struct sockaddr_storage ss{};
     socklen_t slen = 0;
     if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
@@ -963,7 +1159,7 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
         return cxx::Error::invalid_arg;
     }
     static constexpr uint8_t kZeroDummy = 0u;
-    const void* const send_ptr = (buf != nullptr) ? buf : static_cast<const void*>(&kZeroDummy);
+    const void* const send_ptr = (len != 0u) ? buf : static_cast<const void*>(&kZeroDummy);
     ssize_t n = -1;
     do {
         n = ::sendto(fd, send_ptr, len, detail::kSendNoSignalFlags,

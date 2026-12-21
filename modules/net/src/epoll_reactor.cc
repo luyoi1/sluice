@@ -67,9 +67,9 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
                   std::memory_order_relaxed);
 }
 
-inline void sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
+inline int32_t sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
     if (epfd < 0 || slot.fd < 0) {
-        return;
+        return EBADF;
     }
     uint8_t desired_bits = 0u;
     if ((slot.flags & kSlotReadInKq) != 0u && (slot.flags & kSlotReadSuspended) == 0u) {
@@ -87,7 +87,7 @@ inline void sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint3
                 slot.reserved[1] = 0u;
             }
         }
-        return;
+        return 0;
     }
 
     uint32_t events = EPOLLONESHOT;
@@ -103,26 +103,50 @@ inline void sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint3
     ev.data.u64 = encode_slot_udata(gen, slot_idx);
 
     if (slot.reserved[0] == 0u) {
-        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0 ||
-            (errno == EEXIST && ::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0)) {
+        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
             slot.reserved[0] = 1u;
             slot.reserved[1] = desired_bits;
+            return 0;
         }
-        return;
+        int err = errno;
+        if (err == EEXIST && ::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0) {
+            slot.reserved[0] = 1u;
+            slot.reserved[1] = desired_bits;
+            return 0;
+        }
+        if (err == EEXIST) {
+            err = errno;
+        }
+        return static_cast<int32_t>(err);
     }
 
     if (desired_bits == slot.reserved[1]) {
-        return;
+        return 0;
     }
     if (::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0) {
         slot.reserved[1] = desired_bits;
+        return 0;
     }
+    int err = errno;
+    if (err == ENOENT && ::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
+        slot.reserved[0] = 1u;
+        slot.reserved[1] = desired_bits;
+        return 0;
+    }
+    if (err == ENOENT) {
+        err = errno;
+        slot.reserved[0] = 0u;
+        slot.reserved[1] = 0u;
+    }
+    return static_cast<int32_t>(err);
 }
 
 } // namespace
 
 Reactor::~Reactor() noexcept {
-    if ((kq_fd_ >= 0 || wake_efd_ >= 0) && !closed_.load(std::memory_order_acquire)) {
+    if ((kq_fd_.load(std::memory_order_acquire) >= 0 ||
+         wake_efd_.load(std::memory_order_acquire) >= 0) &&
+        !closed_.load(std::memory_order_acquire)) {
         if (is_fork_poisoned()) {
             mark_fork_closed();
         } else {
@@ -188,7 +212,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         owns_slots_ = true;
     }
 
-    slot_cap_ = cap;
+    slot_cap_.store(cap, std::memory_order_relaxed);
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;
     for (uint32_t i = cap; i > 0u; --i) {
@@ -205,11 +229,11 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         free_head_ = idx;
     }
 
-    kq_fd_ = static_cast<int32_t>(epfd);
-    wake_efd_ = static_cast<int32_t>(efd);
+    kq_fd_.store(static_cast<int32_t>(epfd), std::memory_order_relaxed);
+    wake_efd_.store(static_cast<int32_t>(efd), std::memory_order_relaxed);
     backend_state_ = nullptr;
-    init_fork_gen_ = ForkGuardApi::generation();
-    init_pid_ = ForkGuardApi::current_pid();
+    init_fork_gen_.store(ForkGuardApi::generation(), std::memory_order_relaxed);
+    init_pid_.store(ForkGuardApi::current_pid(), std::memory_order_relaxed);
     active_fds_.store(0u, std::memory_order_relaxed);
     active_ops_.store(0u, std::memory_order_relaxed);
     changelist_len_ = 0u;
@@ -220,6 +244,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     wake_pending_.store(false, std::memory_order_relaxed);
     wake_triggers_.store(0u, std::memory_order_relaxed);
     inflight_external_refs_.store(0u, std::memory_order_relaxed);
+    inflight_api_refs_.store(0u, std::memory_order_relaxed);
     kevent_polls_.store(0u, std::memory_order_relaxed);
     kevent_events_dispatched_.store(0u, std::memory_order_relaxed);
     wake_events_received_.store(0u, std::memory_order_relaxed);
@@ -232,13 +257,14 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     cq_events_drained_.store(0u, std::memory_order_relaxed);
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
+    closing_.store(false, std::memory_order_relaxed);
     closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
 }
 
 NetLoopStats Reactor::stats() const noexcept {
     NetLoopStats out{};
-    out.slot_capacity = slot_cap_;
+    out.slot_capacity = slot_cap_.load(std::memory_order_relaxed);
     out.active_fds = active_fds_.load(std::memory_order_relaxed);
     out.active_ops = active_ops_.load(std::memory_order_relaxed);
     out.inflight_external_refs = inflight_external_refs_.load(std::memory_order_acquire);
@@ -255,6 +281,17 @@ NetLoopStats Reactor::stats() const noexcept {
     out.cq_events_drained = cq_events_drained_.load(std::memory_order_relaxed);
     out.resume_nodes_drained = resume_nodes_drained_.load(std::memory_order_relaxed);
     return out;
+}
+
+bool Reactor::try_stats(NetLoopStats& out) const noexcept {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst)) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+    out = stats();
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+    return true;
 }
 
 UringCapabilities Reactor::uring_capabilities() const noexcept {
@@ -280,7 +317,8 @@ void Reactor::replenish_pbuf(
     uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
 
 cxx::Status Reactor::shutdown() noexcept {
-    if (!valid()) {
+    if (closed_.load(std::memory_order_acquire) ||
+        kq_fd_.load(std::memory_order_acquire) < 0) {
         return cxx::Status::ok();
     }
     if (in_poll_) {
@@ -290,17 +328,26 @@ cxx::Status Reactor::shutdown() noexcept {
         mark_fork_closed();
         return cxx::Error::fork_poisoned;
     }
+    closing_.store(true, std::memory_order_release);
     if (active_fds_.load(std::memory_order_relaxed) != 0u ||
         active_ops_.load(std::memory_order_relaxed) != 0u) {
+        closing_.store(false, std::memory_order_release);
         return cxx::Error::busy;
     }
     spin_drain_external_refs();
+    if (active_fds_.load(std::memory_order_relaxed) != 0u ||
+        active_ops_.load(std::memory_order_relaxed) != 0u) {
+        closing_.store(false, std::memory_order_release);
+        return cxx::Error::busy;
+    }
     finalize_close_kq();
     return cxx::Status::ok();
 }
 
 bool Reactor::is_fork_poisoned() const noexcept {
-    return ForkGuardApi::is_poisoned(init_fork_gen_, init_pid_);
+    return ForkGuardApi::is_poisoned(
+        init_fork_gen_.load(std::memory_order_relaxed),
+        init_pid_.load(std::memory_order_relaxed));
 }
 
 void Reactor::wake_trampoline(void* ctx) noexcept {
@@ -310,19 +357,18 @@ void Reactor::wake_trampoline(void* ctx) noexcept {
 }
 
 void Reactor::notify_wake() noexcept {
-    if (is_fork_poisoned_fast()) {
-        return;
-    }
-    if (closed_.load(std::memory_order_acquire)) {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst) || is_fork_poisoned_fast()) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
         return;
     }
     // Coalesce redundant wakeups; seq_cst pairs with poll_once()'s Dekker store(false).
-    if (wake_pending_.exchange(true, std::memory_order_seq_cst)) {
-        return;
+    if (!wake_pending_.exchange(true, std::memory_order_seq_cst)) {
+        wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
+        // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
+        write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
     }
-    wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
-    // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
-    write_eventfd_raw(wake_efd_);
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
 }
 
 void Reactor::enqueue_cancel(IoOpNode* op) noexcept {
@@ -390,8 +436,9 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
         return cxx::Error::invalid_arg;
     }
     const int32_t fd = slot->fd;
-    if (slot->reserved[0] != 0u && kq_fd_ >= 0 && fd >= 0) {
-        (void)::epoll_ctl(kq_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
+    if (slot->reserved[0] != 0u && epfd >= 0 && fd >= 0) {
+        (void)::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
     }
 
     IoOpNode* const r_op = slot->read_op;
@@ -427,7 +474,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     FdSlot& s = slots_[slot_idx];
@@ -438,7 +485,7 @@ FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 const FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) const noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     const FdSlot& s = slots_[slot_idx];
@@ -460,7 +507,10 @@ cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
         reactor_add(read_throttles_, uint64_t{1u});
     }
     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadSuspended);
-    sync_epoll_slot(kq_fd_, *slot, slot_idx, gen);
+    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
+    if (ep_err != 0) {
+        fail_slot_ops_on_reg_error(*slot, false, (slot->flags & kSlotWriteInKq) != 0u, ep_err);
+    }
     return cxx::Status::ok();
 }
 
@@ -479,7 +529,15 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
     if (slot->read_op != nullptr) {
         slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadRegistered | kSlotReadInKq);
     }
-    sync_epoll_slot(kq_fd_, *slot, slot_idx, gen);
+    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
+    if (ep_err != 0) {
+        fail_slot_ops_on_reg_error(
+            *slot,
+            (slot->flags & kSlotReadInKq) != 0u,
+            (slot->flags & kSlotWriteInKq) != 0u,
+            ep_err);
+        return detail::map_posix_errno(ep_err);
+    }
     return cxx::Status::ok();
 }
 
@@ -498,6 +556,14 @@ void Reactor::on_op_cancel_trampoline(void* ctx) noexcept {
 }
 
 bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
+    if (!valid()) {
+        if (op != nullptr) {
+            op->has_error = true;
+            op->result_err = cxx::Error::invalid_arg;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        }
+        return false;
+    }
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr || op == nullptr) {
         if (op != nullptr) {
@@ -540,13 +606,32 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
         }
     }
 
+    const uint8_t prev_flags = slot->flags;
     if (is_read) {
         slot->flags = static_cast<uint8_t>((slot->flags | kSlotReadRegistered | kSlotReadInKq) &
                                            ~kSlotReadSuspended);
     } else {
         slot->flags = static_cast<uint8_t>(slot->flags | kSlotWriteRegistered | kSlotWriteInKq);
     }
-    sync_epoll_slot(kq_fd_, *slot, slot_idx, gen);
+    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
+    if (ep_err != 0) {
+        slot->flags = prev_flags;
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            *slot_op = nullptr;
+            op->has_error = true;
+            op->result_err = detail::map_posix_errno(ep_err);
+            op->result_os_err = ep_err;
+            op->cancel_reg.unregister();
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            reactor_sub(active_ops_, uint32_t{1u});
+            return false;
+        }
+        // Concurrent cancel won CAS and pushed op onto cancel_head_.
+        return true;
+    }
     return true;
 }
 
@@ -589,13 +674,15 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
         list = next;
     }
     std::size_t count = 0u;
+    const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
+    const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
     while (rev != nullptr) {
         IoOpNode* const op = rev;
         rev = op->next_cancel;
         op->next_cancel = nullptr;
 
         // N-4: Verify slot generation and pointer identity before unlinking from FdSlot.
-        if (slots_ != nullptr && op->slot_idx < slot_cap_) {
+        if (slots_ != nullptr && op->slot_idx < cap) {
             FdSlot& slot = slots_[op->slot_idx];
             if ((slot.flags & kSlotInUse) != 0u && slot.generation == op->slot_gen) {
                 bool changed = false;
@@ -609,7 +696,14 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
                     changed = true;
                 }
                 if (changed) {
-                    sync_epoll_slot(kq_fd_, slot, op->slot_idx, op->slot_gen);
+                    const int32_t ep_err = sync_epoll_slot(epfd, slot, op->slot_idx, op->slot_gen);
+                    if (ep_err != 0) {
+                        fail_slot_ops_on_reg_error(
+                            slot,
+                            (slot.flags & kSlotReadInKq) != 0u && (slot.flags & kSlotReadSuspended) == 0u,
+                            (slot.flags & kSlotWriteInKq) != 0u,
+                            ep_err);
+                    }
                 }
             }
         }
@@ -667,26 +761,28 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         return cxx::Error::fork_poisoned;
     }
 
+    const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
     struct epoll_event ev_buf[kPollEventBatchSize]{};
     int nev = 0;
 
     if (timeout_ms < 0) {
         do {
-            nev = ::epoll_wait(kq_fd_, ev_buf, static_cast<int>(kPollEventBatchSize), -1);
+            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), -1);
         } while (nev < 0 && errno == EINTR);
     } else if (timeout_ms == 0) {
         do {
-            nev = ::epoll_wait(kq_fd_, ev_buf, static_cast<int>(kPollEventBatchSize), 0);
+            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), 0);
         } while (nev < 0 && errno == EINTR);
     } else {
+        constexpr uint64_t kNsPerMs = 1000000ULL;
         constexpr uint64_t kMaxEpollMs =
             static_cast<uint64_t>(std::numeric_limits<int>::max());
-        const uint64_t clamped_ms =
-            (static_cast<uint64_t>(timeout_ms) > kMaxEpollMs)
-                ? kMaxEpollMs
-                : static_cast<uint64_t>(timeout_ms);
+        constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
+        constexpr uint64_t kClampMs = (kMaxEpollMs < kMaxDeltaMs) ? kMaxEpollMs : kMaxDeltaMs;
+        const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
+        const uint64_t clamped_ms = (req_ms > kClampMs) ? kClampMs : req_ms;
         const uint64_t now0 = slc_monotonic_now_ns();
-        const uint64_t delta_ns = clamped_ms * 1000000ULL;
+        const uint64_t delta_ns = clamped_ms * kNsPerMs;
         const uint64_t deadline_ns =
             (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
                 ? std::numeric_limits<uint64_t>::max()
@@ -694,14 +790,12 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         for (;;) {
             const uint64_t cur = slc_monotonic_now_ns();
             const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
-            const uint64_t rem_ms_u64 = (rem_ns + 999999ULL) / 1000000ULL;
-            int rem_ms = (rem_ms_u64 > kMaxEpollMs)
+            const uint64_t rem_ms_u64 =
+                (rem_ns == 0u) ? 0u : (((rem_ns - 1u) / kNsPerMs) + 1u);
+            const int rem_ms = (rem_ms_u64 > kMaxEpollMs)
                 ? std::numeric_limits<int>::max()
                 : static_cast<int>(rem_ms_u64);
-            if (rem_ns == 0u) {
-                rem_ms = 0;
-            }
-            nev = ::epoll_wait(kq_fd_, ev_buf, static_cast<int>(kPollEventBatchSize), rem_ms);
+            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), rem_ms);
             if (nev >= 0) {
                 break;
             }
@@ -725,7 +819,7 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         const struct epoll_event& ev = ev_buf[i];
         const uint64_t udata = ev.data.u64;
         if (udata == kWakeUdata) {
-            drain_eventfd_raw(wake_efd_);
+            drain_eventfd_raw(wake_efd_.load(std::memory_order_relaxed));
             reactor_add(wake_events_received_, uint64_t{1u});
             ++dispatched;
             continue;
@@ -779,7 +873,14 @@ void Reactor::dispatch_ready_event(
     slot = get_slot(slot_idx, gen);
     if (slot != nullptr) {
         // Re-arm remaining direction (full-duplex concurrent read+write) or EAGAIN retry.
-        sync_epoll_slot(kq_fd_, *slot, slot_idx, gen);
+        const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
+        if (ep_err != 0) {
+            fail_slot_ops_on_reg_error(
+                *slot,
+                (slot->flags & kSlotReadInKq) != 0u && (slot->flags & kSlotReadSuspended) == 0u,
+                (slot->flags & kSlotWriteInKq) != 0u,
+                ep_err);
+        }
     }
 }
 
@@ -1056,6 +1157,35 @@ void Reactor::complete_op_sync_in_close(IoOpNode* op) noexcept {
     // If CAS failed, cancel_head_ owns op and drain_cancel_queue() will retire it.
 }
 
+void Reactor::fail_slot_ops_on_reg_error(
+    FdSlot& slot, bool fail_read, bool fail_write, int32_t os_err) noexcept {
+    const cxx::Error mapped = detail::map_posix_errno(os_err);
+    if (fail_read) {
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+        IoOpNode* const op = slot.read_op;
+        if (op != nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                complete_op_won_by_reactor(slot, op, true, true, mapped, os_err, 0u, -1);
+            }
+        }
+    }
+    if (fail_write) {
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
+        IoOpNode* const op = slot.write_op;
+        if (op != nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                complete_op_won_by_reactor(slot, op, false, true, mapped, os_err, 0u, -1);
+            }
+        }
+    }
+}
+
 void Reactor::recycle_deferred_slots() noexcept {
     while (deferred_free_head_ != kInvalidSlot) {
         const uint32_t idx = deferred_free_head_;
@@ -1074,14 +1204,19 @@ void Reactor::spin_drain_external_refs() noexcept {
 }
 
 void Reactor::finalize_close_kq() noexcept {
-    closed_.store(true, std::memory_order_release);
-    if (wake_efd_ >= 0) {
-        (void)::close(wake_efd_);
-        wake_efd_ = -1;
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    // Drain all concurrent cross-thread notify_wake() / try_stats() calls before closing fds.
+    while (inflight_api_refs_.load(std::memory_order_seq_cst) != 0u) {
+        cxx::coro::detail::cpu_relax();
     }
-    if (kq_fd_ >= 0) {
-        (void)::close(kq_fd_);
-        kq_fd_ = -1;
+    const int32_t efd = wake_efd_.exchange(-1, std::memory_order_acq_rel);
+    if (efd >= 0) {
+        (void)::close(efd);
+    }
+    const int32_t epfd = kq_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (epfd >= 0) {
+        (void)::close(epfd);
     }
     backend_state_ = nullptr;
     changelist_len_ = 0u;
@@ -1089,9 +1224,10 @@ void Reactor::finalize_close_kq() noexcept {
 }
 
 void Reactor::mark_fork_closed() noexcept {
-    closed_.store(true, std::memory_order_release);
-    wake_efd_ = -1;
-    kq_fd_ = -1;
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    wake_efd_.store(-1, std::memory_order_relaxed);
+    kq_fd_.store(-1, std::memory_order_relaxed);
     backend_state_ = nullptr;
     changelist_len_ = 0u;
     active_fds_.store(0u, std::memory_order_relaxed);
@@ -1104,7 +1240,7 @@ void Reactor::release_slot_storage() noexcept {
         delete[] slots_;
     }
     slots_ = nullptr;
-    slot_cap_ = 0u;
+    slot_cap_.store(0u, std::memory_order_relaxed);
     owns_slots_ = false;
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;

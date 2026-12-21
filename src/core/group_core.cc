@@ -5,6 +5,7 @@
 #include "core/priority_pool.h"
 #include "core/resource_lane.h"
 #include "core/timer_heap.h"
+#include "core/usdt_probes.h"
 #include "core/worker_slot.h"
 
 #include "core/test_hooks.h"
@@ -191,16 +192,15 @@ void GroupCore::publish_cancel_watermark_locked(uint32_t from_ordinal, slc_err_t
         }
         cancel_seq_.store(s0 + 2u, std::memory_order_release);
     }
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (wm_tightened) {
+        SLUICE_USDT_PROBE4(cancel_trigger, obj_id_, next_ord, effective_reason, cancel_src);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
         if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_cancel_watermark_published);
             fn != nullptr) {
             fn(this, static_cast<uint64_t>(next_ord));
         }
-    }
-#else
-    (void)wm_tightened;
 #endif
+    }
 }
 
 void GroupCore::record_cancel_locked(uint32_t from_ordinal, slc_err_t reason,
@@ -252,6 +252,8 @@ void GroupCore::check_deadline_at_locked(uint64_t now_ms) noexcept {
         if (now_ms >= deadline_abs_ms_) {
             uint64_t cause_id = 0u;
             if (!has_term_reason_ || term_reason_ != SLC_ERR_TIMEOUT) {
+                SLUICE_USDT_PROBE3(deadline_exceeded, SLC_TRACE_PRIM_TIMER, obj_id_,
+                                   SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
                 cause_id = emit_group_cancel_trigger(
                     engine_, SLC_TRACE_PRIM_TIMER, obj_id_, obj_id_, 0u,
                     SLC_ERR_TIMEOUT, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
@@ -437,6 +439,8 @@ void GroupCore::on_soft_timeout(OpState*& batch_head, OpState*& batch_tail) noex
     if (state_ == State::Drained && pending_list_ops_ == 0u) {
         return;
     }
+    SLUICE_USDT_PROBE3(deadline_exceeded, SLC_TRACE_PRIM_TIMER, obj_id_,
+                       SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);
     const uint64_t cause_id = emit_group_cancel_trigger(
         engine_, SLC_TRACE_PRIM_TIMER, obj_id_, obj_id_, 0u,
         SLC_ERR_TIMEOUT, SLC_CANCEL_SRC_GROUP_SOFT_DEADLINE);

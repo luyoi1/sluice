@@ -4,6 +4,7 @@
 #include "core/cacheline.h"
 #include "core/fork_guard.h"
 #include "core/platform_thread.h"
+#include "core/usdt_probes.h"
 
 #include <sluice/sluice_c.h>
 
@@ -182,7 +183,10 @@ public:
                     return;
                 }
             } else if ((diff >> 63) != 0u) {
-                dropped_events_.fetch_add(1u, std::memory_order_relaxed);
+                const uint64_t total_dropped =
+                    dropped_events_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                SLUICE_USDT_PROBE2(trace_ring_drop, total_dropped, cap_);
+                (void)total_dropped;
                 return;
             } else {
                 pos = enqueue_pos_.load(std::memory_order_relaxed);

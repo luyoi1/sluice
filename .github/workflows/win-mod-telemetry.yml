@@ -6,6 +6,10 @@ on:
     paths:
       - 'modules/telemetry/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
       - 'tools/sluice_trace_analyze.py'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-telemetry.yml'
@@ -14,6 +18,10 @@ on:
     paths:
       - 'modules/telemetry/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
       - 'tools/sluice_trace_analyze.py'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-telemetry.yml'
@@ -21,6 +29,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   telemetry:

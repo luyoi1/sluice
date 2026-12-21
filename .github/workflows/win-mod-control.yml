@@ -6,6 +6,10 @@ on:
     paths:
       - 'modules/control/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-control.yml'
   pull_request:
@@ -13,12 +17,20 @@ on:
     paths:
       - 'modules/control/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-control.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   control:

@@ -6,6 +6,12 @@ on:
     paths:
       - 'modules/micro/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/scripts/run_neg_compile.cmake'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-micro.yml'
   pull_request:
@@ -13,12 +19,22 @@ on:
     paths:
       - 'modules/micro/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/scripts/run_neg_compile.cmake'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-micro.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   micro:

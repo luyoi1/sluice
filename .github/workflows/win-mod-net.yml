@@ -6,6 +6,11 @@ on:
     paths:
       - 'modules/net/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-net.yml'
   pull_request:
@@ -13,12 +18,21 @@ on:
     paths:
       - 'modules/net/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-net.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   net-iocp:

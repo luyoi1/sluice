@@ -5,24 +5,28 @@ on:
     branches: [main, 'release/v*']
     paths:
       - 'bindings/rust/**'
-      - 'include/sluice/sluice_c.h'
-      - 'cmake/exports_whitelist.txt'
-      - 'cmake/sluice.def'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
       - 'src/**'
       - '.github/workflows/win-binding-rust.yml'
   pull_request:
     branches: [main, 'release/v*']
     paths:
       - 'bindings/rust/**'
-      - 'include/sluice/sluice_c.h'
-      - 'cmake/exports_whitelist.txt'
-      - 'cmake/sluice.def'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
       - 'src/**'
       - '.github/workflows/win-binding-rust.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust-msvc:

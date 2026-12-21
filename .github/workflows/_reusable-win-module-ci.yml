@@ -49,6 +49,12 @@ on:
 permissions:
   contents: read
 
+# Distinct prefix + module/variant keeps parallel calls (e.g. net-iocp vs net-wsapoll)
+# and caller workflows from colliding or cancelling each other.
+concurrency:
+  group: reusable-win-mod-${{ github.workflow }}-${{ inputs.module_name }}-${{ inputs.variant_name || 'default' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   msvc:
     name: Windows MSVC (${{ inputs.module_name }}${{ inputs.variant_name != '' && format(' / {0}', inputs.variant_name) || '' }})

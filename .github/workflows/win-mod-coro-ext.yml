@@ -6,6 +6,11 @@ on:
     paths:
       - 'modules/coro_ext/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/run_neg_compile.cmake'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-coro-ext.yml'
   pull_request:
@@ -13,12 +18,21 @@ on:
     paths:
       - 'modules/coro_ext/**'
       - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/run_neg_compile.cmake'
       - '.github/workflows/_reusable-win-module-ci.yml'
       - '.github/workflows/win-mod-coro-ext.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   coro-ext:

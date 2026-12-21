@@ -32,25 +32,35 @@ fn try_pkg_config(is_static: bool) -> Option<Vec<String>> {
     }
 }
 
-fn emit_cpp_and_pthread_libs() {
+fn emit_cpp_and_pthread_libs(emit_cpp: bool, emit_pthread: bool) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
     match target_os.as_str() {
         "linux" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "android" => {
-            println!("cargo:rustc-link-lib=dylib=stdc++");
-            println!("cargo:rustc-link-lib=dylib=pthread");
+            if emit_cpp {
+                println!("cargo:rustc-link-lib=dylib=stdc++");
+            }
+            if emit_pthread {
+                println!("cargo:rustc-link-lib=dylib=pthread");
+            }
         }
         "macos" | "ios" => {
-            println!("cargo:rustc-link-lib=dylib=c++");
+            if emit_cpp {
+                println!("cargo:rustc-link-lib=dylib=c++");
+            }
         }
         "windows" if target_env == "gnu" => {
-            if target_abi == "llvm" {
-                println!("cargo:rustc-link-lib=c++");
-            } else {
-                println!("cargo:rustc-link-lib=stdc++");
+            if emit_cpp {
+                if target_abi == "llvm" {
+                    println!("cargo:rustc-link-lib=c++");
+                } else {
+                    println!("cargo:rustc-link-lib=stdc++");
+                }
             }
-            println!("cargo:rustc-link-lib=pthread");
+            if emit_pthread {
+                println!("cargo:rustc-link-lib=pthread");
+            }
         }
         _ => {}
     }
@@ -61,7 +71,7 @@ fn emit_link_for_dir(dir: &Path, is_static: bool) {
     println!("cargo:rustc-link-search=native={dir_str}");
     if is_static {
         println!("cargo:rustc-link-lib=static=sluice");
-        emit_cpp_and_pthread_libs();
+        emit_cpp_and_pthread_libs(true, true);
     } else {
         println!("cargo:rustc-link-lib=dylib=sluice");
         let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
@@ -92,6 +102,8 @@ fn main() {
     // 2. pkg-config --libs sluice
     if let Some(flags) = try_pkg_config(is_static) {
         let mut rpath_dirs: Vec<String> = Vec::new();
+        let mut saw_cpp_lib = false;
+        let mut saw_pthread = false;
         for flag in flags {
             if let Some(path) = flag.strip_prefix("-L") {
                 println!("cargo:rustc-link-search=native={path}");
@@ -102,8 +114,17 @@ fn main() {
                 if lib == "sluice" && is_static {
                     println!("cargo:rustc-link-lib=static=sluice");
                 } else {
+                    if matches!(lib, "stdc++" | "c++" | "c++abi") {
+                        saw_cpp_lib = true;
+                    }
+                    if lib == "pthread" {
+                        saw_pthread = true;
+                    }
                     println!("cargo:rustc-link-lib={lib}");
                 }
+            } else if flag == "-pthread" {
+                saw_pthread = true;
+                println!("cargo:rustc-link-lib=dylib=pthread");
             }
         }
         let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
@@ -116,7 +137,7 @@ fn main() {
             }
         }
         if is_static {
-            emit_cpp_and_pthread_libs();
+            emit_cpp_and_pthread_libs(!saw_cpp_lib, !saw_pthread);
         }
         return;
     }

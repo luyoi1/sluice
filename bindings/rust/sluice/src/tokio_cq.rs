@@ -370,19 +370,23 @@ impl Drop for CqSlabInner {
         }
         // Defensively cancel any still-active, un-cancelled slot before draining
         // so the Lifetime C retry loop below cannot spin forever on SLC_ERR_BUSY.
+        let mut cancelled_indices: Vec<usize> = Vec::new();
         let to_cancel: Vec<slc_op_t> = {
             let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
             slab.slots
                 .iter_mut()
-                .filter_map(|slot| {
-                    if slot.in_use && !slot.cq_done && !slot.op.is_null() && !slot.cancelling {
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    if slot.in_use && !slot.cq_done {
                         slot.abandoned = true;
-                        slot.cancelling = true;
                         slot.waker = None;
-                        Some(slot.op)
-                    } else {
-                        None
+                        if !slot.op.is_null() && !slot.cancelling {
+                            slot.cancelling = true;
+                            cancelled_indices.push(idx);
+                            return Some(slot.op);
+                        }
                     }
+                    None
                 })
                 .collect()
         };
@@ -391,10 +395,22 @@ impl Drop for CqSlabInner {
                 let _ = slc_op_cancel(op);
             }
         }
+        if !cancelled_indices.is_empty() {
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            for idx in cancelled_indices {
+                if idx < slab.slots.len() && slab.slots[idx].in_use {
+                    slab.slots[idx].cancelling = false;
+                    if slab.slots[idx].cq_done {
+                        slab.release_slot(idx);
+                    }
+                }
+            }
+        }
         // Per Lifetime C (sluice_c.h), slc_cq_destroy() returns SLC_ERR_BUSY
         // immediately while any binding or queued event remains. Drain and retry
-        // until SLC_OK (or SLC_ERR_FORK_POISONED) before dropping `self.slab`
-        // (`slc_op_storage_t`) and `self.wake` (`wake_ctx`).
+        // up to a bounded limit until SLC_OK (or SLC_ERR_FORK_POISONED) before
+        // dropping `self.slab` (`slc_op_storage_t`) and `self.wake` (`wake_ctx`).
+        const MAX_DESTROY_RETRIES: u32 = 5_128; // 64 spins + 64 yields + ~5s sleep
         let mut spins = 0u32;
         let rc = loop {
             let _ = self.drain_events();
@@ -404,7 +420,7 @@ impl Drop for CqSlabInner {
                     self.cq = ptr::null_mut();
                     break rc;
                 }
-                SLC_ERR_BUSY => {
+                SLC_ERR_BUSY if spins < MAX_DESTROY_RETRIES => {
                     if spins < 64 {
                         core::hint::spin_loop();
                     } else if spins < 128 {
@@ -412,20 +428,31 @@ impl Drop for CqSlabInner {
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
-                    spins = spins.saturating_add(1);
+                    spins += 1;
                 }
                 other => break other,
             }
         };
         if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-            debug_assert_eq!(rc, SLC_OK, "slc_cq_destroy failed: {rc}");
+            // The C completion queue could not be destroyed safely (e.g.
+            // SLC_ERR_WOULD_DEADLOCK from dropping inside a Sluice worker
+            // callback, or bounded SLC_ERR_BUSY exhaustion). Intentionally leak
+            // `wake` (`wake_ctx`) and any still-in-use `OpSlot::storage` buffers
+            // rather than risking a heap UAF or panicking inside Drop.
+            core::mem::forget(Arc::clone(&self.wake));
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            for slot in &mut slab.slots {
+                if slot.in_use {
+                    slot.storage = ptr::null_mut();
+                }
+            }
         }
     }
 }
 
 impl CqSlabInner {
     fn drain_events(&self) -> usize {
-        let _drain_guard = self.drain_mu.lock().expect("drain mutex poisoned");
+        let _drain_guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut evs = [slc_cq_event_t {
             kind: 0,
             op_ec: 0,
@@ -447,7 +474,7 @@ impl CqSlabInner {
                 let mut lane_release: Option<(Arc<LaneInner>, slc_permit_token_t)> = None;
 
                 {
-                    let mut slab = self.slab.lock().expect("slab mutex poisoned");
+                    let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
                     if idx < slab.slots.len() {
                         let slot = &mut slab.slots[idx];
                         if slot.in_use && slot.generation == gen {

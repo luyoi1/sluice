@@ -429,8 +429,9 @@ static void op_box_dealloc(PySluiceOpBox *self) {
     py_cq_ctrl_t *cq_ctrl = self->cq_ctrl;
     self->cq_ctrl = NULL;
     if (pin != NULL) {
-        atomic_store_explicit(&pin->orphaned, 1u, memory_order_release);
-        if (atomic_load_explicit(&pin->drained, memory_order_acquire) == 0u) {
+        /* seq_cst Dekker pair with cq_drain_impl() prevents Store-Load reordering on weak memory orders. */
+        atomic_store_explicit(&pin->orphaned, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&pin->drained, memory_order_seq_cst) == 0u) {
             slc_op_t op = (slc_op_t)atomic_load_explicit(&pin->op, memory_order_acquire);
             if (op != NULL) {
                 (void)slc_op_cancel(op);
@@ -708,8 +709,9 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
         }
         if (cq_event_has_op_pin(ev)) {
             py_op_pin_t *pin = (py_op_pin_t *)ev->user_ctx;
-            atomic_store_explicit(&pin->drained, 1u, memory_order_release);
-            if (atomic_load_explicit(&pin->orphaned, memory_order_acquire) != 0u &&
+            /* seq_cst Dekker pair with op_box_dealloc() prevents Store-Load reordering on weak memory orders. */
+            atomic_store_explicit(&pin->drained, 1u, memory_order_seq_cst);
+            if (atomic_load_explicit(&pin->orphaned, memory_order_seq_cst) != 0u &&
                 ev->op_ec == SLC_OK) {
                 py_op_pin_release_granted_token(pin, ev);
                 ev->op_ec = SLC_ERR_CANCELLED;

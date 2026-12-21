@@ -35,6 +35,7 @@ fn try_pkg_config(is_static: bool) -> Option<Vec<String>> {
 fn emit_cpp_and_pthread_libs() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
     match target_os.as_str() {
         "linux" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "android" => {
             println!("cargo:rustc-link-lib=dylib=stdc++");
@@ -44,7 +45,11 @@ fn emit_cpp_and_pthread_libs() {
             println!("cargo:rustc-link-lib=dylib=c++");
         }
         "windows" if target_env == "gnu" => {
-            println!("cargo:rustc-link-lib=stdc++");
+            if target_abi == "llvm" {
+                println!("cargo:rustc-link-lib=c++");
+            } else {
+                println!("cargo:rustc-link-lib=stdc++");
+            }
             println!("cargo:rustc-link-lib=pthread");
         }
         _ => {}

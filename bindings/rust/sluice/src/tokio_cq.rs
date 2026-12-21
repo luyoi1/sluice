@@ -362,12 +362,63 @@ unsafe impl Sync for CqSlabInner {}
 
 impl Drop for CqSlabInner {
     fn drop(&mut self) {
+        if self.cq.is_null() {
+            return;
+        }
         unsafe {
             let _ = slc_cq_close(self.cq);
         }
-        let _ = self.drain_events();
-        unsafe {
-            let _ = slc_cq_destroy(self.cq);
+        // Defensively cancel any still-active, un-cancelled slot before draining
+        // so the Lifetime C retry loop below cannot spin forever on SLC_ERR_BUSY.
+        let to_cancel: Vec<slc_op_t> = {
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            slab.slots
+                .iter_mut()
+                .filter_map(|slot| {
+                    if slot.in_use && !slot.cq_done && !slot.op.is_null() && !slot.cancelling {
+                        slot.abandoned = true;
+                        slot.cancelling = true;
+                        slot.waker = None;
+                        Some(slot.op)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for op in to_cancel {
+            unsafe {
+                let _ = slc_op_cancel(op);
+            }
+        }
+        // Per Lifetime C (sluice_c.h), slc_cq_destroy() returns SLC_ERR_BUSY
+        // immediately while any binding or queued event remains. Drain and retry
+        // until SLC_OK (or SLC_ERR_FORK_POISONED) before dropping `self.slab`
+        // (`slc_op_storage_t`) and `self.wake` (`wake_ctx`).
+        let mut spins = 0u32;
+        let rc = loop {
+            let _ = self.drain_events();
+            let rc = unsafe { slc_cq_destroy(self.cq) };
+            match rc {
+                SLC_OK | SLC_ERR_FORK_POISONED => {
+                    self.cq = ptr::null_mut();
+                    break rc;
+                }
+                SLC_ERR_BUSY => {
+                    if spins < 64 {
+                        core::hint::spin_loop();
+                    } else if spins < 128 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    spins = spins.saturating_add(1);
+                }
+                other => break other,
+            }
+        };
+        if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
+            debug_assert_eq!(rc, SLC_OK, "slc_cq_destroy failed: {rc}");
         }
     }
 }

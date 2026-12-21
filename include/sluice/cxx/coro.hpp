@@ -1028,12 +1028,10 @@ struct GroupChildDestroyTrampoline {
         std::coroutine_handle<Coro::Promise> h{};
         bool                                 running = false;
 
-        ~State() noexcept {
-            if (h != nullptr) {
-                h.destroy();
-                h = {};
-            }
-        }
+        // Intentionally omit ~State() so thread_local State is trivially
+        // destructible (no TLS atexit destructor registration / teardown-order
+        // UAF). The coroutine frame lives inline inside storage[] and holds
+        // only trivially destructible scalars/pointers with no OS resources.
 
         void push(Node* node) noexcept {
             node->next = nullptr;
@@ -1061,6 +1059,7 @@ struct GroupChildDestroyTrampoline {
 #if defined(_MSC_VER)
 #  pragma warning(pop)
 #endif
+    static_assert(std::is_trivially_destructible_v<State>);
 
     static Coro make_coro(State* st) noexcept {
         for (;;) {

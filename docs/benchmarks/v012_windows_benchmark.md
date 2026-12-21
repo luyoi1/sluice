@@ -11,9 +11,9 @@
 | **MinGW-w64 Toolchain** | WinLibs POSIX UCRT `gcc`/`g++ 16.1.0` (`x86_64-ucrt-posix-seh`, `Release`, `-O3 -DNDEBUG`) |
 | **Build System** | CMake `4.3.2`, Ninja `1.13.2` |
 | **ABI / Version** | `SLUICE_1.7` (`0x00010700`, 93 exported symbols) |
-| **Evaluated Source** | Temporary scratch octopus merge of `main` (`ec6c1e0`) + `feat/win-w01-w02-gate-abi` (`a46017c`) + `feat/win-w03-w04-net-iocp` (`00816fc`, default `IOCP` backend) |
-| **Report Branch** | `feat/win-w07-benchmarks` (base `main` @ `ec6c1e0`) |
-| **Note on Later Follow-Ups** | Subsequent test/example-only follow-ups `fbdbf1f` (`examples/CMakeLists.txt` CTest `PATH`) and `69cf0d0` (`modules/net/tests/test_net_cancel_close_stress.cc` `-Werror=type-limits`) do not alter `sluice.dll`, `sluice_micro.dll`, `sluice_net.dll`, or any benchmark binary. |
+| **Evaluated Source** | Sections 2–4: Windows W01–W04 integration stack (`feat/win-w01-w02-gate-abi` + `feat/win-w03-w04-net-iocp`, default `IOCP` backend) over `main` (`ec6c1e0`, pre-PRs #54–#60/#83). Section 5: re-verified on `feat/win-w07-benchmarks` merged with `origin/main` (`3a00467`, PR #83) |
+| **Report Branch** | `feat/win-w07-benchmarks` (merged with `origin/main` @ `3a00467`) |
+| **Re-Verification Note** | Section 5 (`win32_job_object_stress.cc`) was updated with `volatile` page touches and `QueryInformationJobObject` error checks, then re-verified with MSVC 19.44 `/O2 /W4 /WX` (`sluice.dll`) and MinGW-w64 GCC 16.1.0 `-O2 -Wall -Wextra -Werror` (linked against the MSVC-built `sluice.dll`; `src/core/cgroup_topology.cc` on `origin/main` awaits the MinGW `MaxRate` union fix in PR #84). |
 
 ### Built Targets (0 Warnings on Both Compilers)
 
@@ -218,10 +218,13 @@ Each child runs `64` concurrent tasks (`8` workers, `2 ms` hold per task) that a
 
 | Compiler | Job Memory Limit | Cumulative / Limit | `ByteGate` Budget | Peak Leased | Child `PeakWorkingSetSize` | Job `PeakJobMemoryUsed` | Grants / Expected | Checksum | Elapsed (ms) | Status |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :---: |
-| MSVC 19.44 | 128.0 MiB | 2.0x | 32.0 MiB | **32.0 MiB** | 37.2 MiB | **33.2 MiB** | 64 / 64 | PASS | 165.29 | **PASS** |
-| MSVC 19.44 | **64.0 MiB** | **4.0x** | 32.0 MiB | **32.0 MiB** | 37.3 MiB | **33.3 MiB** | 64 / 64 | PASS | 172.15 | **PASS** |
-| MinGW 16.1.0 | 128.0 MiB | 2.0x | 32.0 MiB | **32.0 MiB** | 37.8 MiB | **33.5 MiB** | 64 / 64 | PASS | 183.80 | **PASS** |
-| MinGW 16.1.0 | **64.0 MiB** | **4.0x** | 32.0 MiB | **32.0 MiB** | 37.8 MiB | **33.5 MiB** | 64 / 64 | PASS | 181.69 | **PASS** |
+| MSVC 19.44 (`/O2`) | 128.0 MiB | 2.0x | 32.0 MiB | **32.0 MiB** | 37.2 MiB | **33.2 MiB** | 64 / 64 | PASS | 169.26 | **PASS** |
+| MSVC 19.44 (`/O2`) | **64.0 MiB** | **4.0x** | 32.0 MiB | **32.0 MiB** | 37.2 MiB | **33.2 MiB** | 64 / 64 | PASS | 164.04 | **PASS** |
+| MinGW 16.1.0 (`-O2`)¹ | 128.0 MiB | 2.0x | 32.0 MiB | **32.0 MiB** | 37.9 MiB | **33.5 MiB** | 64 / 64 | PASS | 178.52 | **PASS** |
+| MinGW 16.1.0 (`-O2`)¹ | **64.0 MiB** | **4.0x** | 32.0 MiB | **32.0 MiB** | 37.9 MiB | **33.4 MiB** | 64 / 64 | PASS | 179.61 | **PASS** |
+
+*(¹ MinGW-w64 harness compiled with `-O2 -Wall -Wextra -Werror` and linked against MSVC-built `sluice.dll` while `origin/main` @ `3a00467` awaits PR #84's MinGW `MaxRate` bit-shift fix in `src/core/cgroup_topology.cc`.)*
 
 - **Zero OOM failures, zero errors, exact checksum parity** even when cumulative touched memory is **4.0x** the hard OS Job Object memory cap (`256.0 MiB` inside a `64.0 MiB` Job Object).
 - `PeakJobMemoryUsed` stays tightly bounded at **33.2–33.5 MiB** (~1.2–1.5 MiB overhead above the `32.0 MiB` `ByteGate` ceiling).
+- **Negative control under `-O2` / `/O2`** (`--job-mem-mb 40 --budget-mb 64 --tasks 32 --chunk-mb 4 --workers 16 --hold-ms 20`): both builds failed cleanly as expected (`EXIT=1`, `peak_job_mem=41.6 MiB` MSVC / `41.8 MiB` MinGW exceeding `40.0 MiB`), confirming that `volatile` page touches prevent dead-allocation elimination and the Job Object cap genuinely enforces.

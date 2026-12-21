@@ -230,10 +230,14 @@ ChildSpawnResult run_child_in_job(HANDLE job_or_null, const std::wstring& args) 
                 JobObjectExtendedLimitInformation,
                 &eli,
                 sizeof(eli),
-                nullptr) != 0) {
-            res.job_peak_process_mem = static_cast<uint64_t>(eli.PeakProcessMemoryUsed);
-            res.job_peak_job_mem = static_cast<uint64_t>(eli.PeakJobMemoryUsed);
+                nullptr) == 0) {
+            std::fprintf(stderr,
+                         "QueryInformationJobObject(JobObjectExtendedLimitInformation) failed: %lu\n",
+                         ::GetLastError());
+            return res;
         }
+        res.job_peak_process_mem = static_cast<uint64_t>(eli.PeakProcessMemoryUsed);
+        res.job_peak_job_mem = static_cast<uint64_t>(eli.PeakJobMemoryUsed);
     }
 
     res.ok = true;
@@ -275,6 +279,14 @@ int run_child_cpu() {
 #  endif
             }
 #endif
+        }
+    } else {
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_ACCESS_DENIED) {
+            std::fprintf(stderr,
+                         "QueryInformationJobObject(JobObjectCpuRateControlInformation) failed: %lu\n",
+                         err);
+            return 1;
         }
     }
 
@@ -368,11 +380,12 @@ void mem_stress_task(uint32_t /*slot_id*/, void* /*slot_ws*/, void* raw) {
     if (buf == nullptr) {
         sh->errors.fetch_add(1u, std::memory_order_relaxed);
     } else {
+        volatile uint8_t* vbuf = buf;
         uint64_t local_sum = 0u;
         const uint8_t tag = static_cast<uint8_t>((ctx->ordinal & 0x7Fu) + 1u);
         for (size_t off = 0u; off < static_cast<size_t>(need_bytes); off += 4096u) {
-            buf[off] = tag;
-            local_sum += buf[off];
+            vbuf[off] = tag;
+            local_sum += vbuf[off];
         }
         sh->checksum.fetch_add(local_sum, std::memory_order_relaxed);
         if (sh->hold_ms > 0u) {
@@ -730,6 +743,7 @@ int main(int argc, char** argv) {
     mr.pass = msr.ok && msr.exit_code == 0u &&
               mr.gate_total_grants == tasks &&
               mr.peak_gate_leased_bytes <= mr.gate_budget_bytes &&
+              mr.job_peak_job_mem_bytes > 0u &&
               mr.job_peak_job_mem_bytes <= mr.job_limit_bytes &&
               mr.checksum == mr.expected_checksum &&
               mr.expected_checksum > 0u;

@@ -45,3 +45,6 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Rust bindings build artifacts
+bindings/rust/target/

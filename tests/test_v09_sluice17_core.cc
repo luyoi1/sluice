@@ -427,10 +427,17 @@ void test_cq_stats_concurrent() {
     constexpr int kPerProducer = 200;
     const int kTotal = kProducers * kPerProducer;
 
+    /* Intrusive CQ nodes MUST outlive consumer.join() and slc_cq_destroy() because
+     * slc_cq_post() returns while the node is still linked in the MPSC queue. */
+    std::vector<slc_cq_node_t> nodes(kProducers);
+    for (int p = 0; p < kProducers; ++p) {
+        T17_CHECK(slc_cq_node_init(&nodes[p], sizeof(nodes[p])) == SLC_OK);
+    }
+
     std::atomic<bool> done{false};
     std::atomic<uint64_t> obs_checks{0u};
 
-    std::thread observer([&]() {
+    std::thread observer([&cq, &done, &obs_checks]() {
         slc_cq_stats_t st{};
         st.struct_size = static_cast<uint32_t>(sizeof(st));
         st.abi_version = SLC_ABI_VERSION_1_7;
@@ -444,7 +451,7 @@ void test_cq_stats_concurrent() {
         }
     });
 
-    std::thread consumer([&]() {
+    std::thread consumer([&cq]() {
         slc_cq_event_t evs[16];
         int got = 0;
         while (got < kTotal) {
@@ -459,14 +466,16 @@ void test_cq_stats_concurrent() {
     std::vector<std::thread> producers;
     producers.reserve(kProducers);
     for (int p = 0; p < kProducers; ++p) {
-        producers.emplace_back([&, p]() {
-            slc_cq_node_t node;
-            T17_CHECK(slc_cq_node_init(&node, sizeof(node)) == SLC_OK);
+        producers.emplace_back([&cq, &nodes, p]() {
+            slc_cq_node_t* node = &nodes[p];
             for (int i = 0; i < kPerProducer; ++i) {
-                while (slc_cq_post(cq, &node, nullptr, static_cast<uint64_t>(p * 1000 + i), SLC_OK) ==
+                slc_err_t rc = SLC_ERR_BUSY;
+                while ((rc = slc_cq_post(cq, node, nullptr,
+                                         static_cast<uint64_t>(p * 1000 + i), SLC_OK)) ==
                        SLC_ERR_BUSY) {
                     std::this_thread::yield();
                 }
+                T17_CHECK(rc == SLC_OK);
             }
         });
     }

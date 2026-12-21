@@ -29,7 +29,8 @@ public:
     NetLoop& operator=(NetLoop&&) = delete;
 
     ~NetLoop() noexcept {
-        if (initialized_ && !shutdown_done_) {
+        if (initialized_.load(std::memory_order_acquire) &&
+            !shutdown_done_.load(std::memory_order_acquire)) {
             const cxx::Status st = shutdown();
             if (!st && st.error() != cxx::Error::fork_poisoned) {
                 cxx::detail::fatal_dtor_error("NetLoop", st.error());
@@ -38,7 +39,7 @@ public:
     }
 
     [[nodiscard]] cxx::Status init(const NetLoopConfig& cfg = {}) noexcept {
-        if (initialized_) {
+        if (initialized_.load(std::memory_order_acquire)) {
             return cxx::Error::busy;
         }
         cfg_ = cfg;
@@ -55,20 +56,22 @@ public:
             return cst;
         }
         stop_requested_.store(false, std::memory_order_release);
-        initialized_ = true;
-        shutdown_done_ = false;
+        shutdown_done_.store(false, std::memory_order_release);
+        initialized_.store(true, std::memory_order_release);
         return cxx::Status::ok();
     }
 
     // Lifetime C teardown order (sluice_c.h:1054-1065):
     //   1. Thread-context & reentrancy check
     //   2. Fork-poisoned fast-exit (no close on inherited kq_fd or slc_cq_destroy)
+    //   2.5. Publish closing state so drain callbacks cannot register new FDs
     //   3. Drain pending queues once & verify active_fds == 0 && active_ops == 0
     //   4. cq_disp_.shutdown() (slc_cq_close + slc_cq_destroy == SLC_OK) BEFORE closing kq_fd
-    //   5. Spin-drain resume_head_ until inflight_external_refs_ == 0
-    //   6. Close kq_fd and release owned slot table
+    //   5. Spin-drain resume_head_ until inflight_external_refs_ == 0 and re-verify active_fds == 0
+    //   6. Close kq_fd (after draining inflight cross-thread API refs) and release owned slot table
     [[nodiscard]] cxx::Status shutdown() noexcept {
-        if (!initialized_ || shutdown_done_) {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            shutdown_done_.load(std::memory_order_acquire)) {
             return cxx::Status::ok();
         }
         // Step 1: Context & reentrancy guard
@@ -83,10 +86,13 @@ public:
         // Step 2: Fork-poisoned fast exit (never close inherited descriptors)
         if (reactor_.is_fork_poisoned()) {
             reactor_.mark_fork_closed();
-            initialized_ = false;
-            shutdown_done_ = true;
+            initialized_.store(false, std::memory_order_release);
+            shutdown_done_.store(true, std::memory_order_release);
             return cxx::Error::fork_poisoned;
         }
+        // Step 2.5: Publish closing state BEFORE draining queues / CQ / external refs
+        reactor_.set_closing(true);
+
         // Step 3: Drain local/cross-thread queues once; if a proactor backend has
         // closed slots awaiting aborted kernel completion packets, run one non-blocking
         // poll + re-drain before failing with Error::busy.
@@ -102,6 +108,7 @@ public:
         reactor_.recycle_deferred_slots();
         if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
             reactor_.has_draining_slots()) {
+            reactor_.set_closing(false);
             return cxx::Error::busy;
         }
         // Step 4: Destroy CQ strictly BEFORE closing backend handle (Lifetime C!)
@@ -111,24 +118,42 @@ public:
         if (!cq_st) {
             if (cq_st.error() == cxx::Error::fork_poisoned) {
                 reactor_.mark_fork_closed();
-                initialized_ = false;
-                shutdown_done_ = true;
+                initialized_.store(false, std::memory_order_release);
+                shutdown_done_.store(true, std::memory_order_release);
+            } else {
+                reactor_.set_closing(false);
             }
             return cq_st;
         }
         // Step 5: Wait for all external timer callbacks to exit notify_wake()
         reactor_.spin_drain_external_refs();
-        // Step 6: Close backend handle and free owned slot storage
-        reactor_.finalize_close();
-        initialized_ = false;
-        shutdown_done_ = true;
+        // Re-drain residual queues and re-verify active_fds == 0 before closing backend descriptors
+        (void)reactor_.drain_cancel_queue();
+        (void)reactor_.drain_resume_queue();
+        (void)reactor_.drain_local_ready_queue();
+        if (reactor_.has_draining_slots()) {
+            (void)reactor_.wait_and_dispatch(0);
+            (void)reactor_.drain_cancel_queue();
+            (void)reactor_.drain_resume_queue();
+            (void)reactor_.drain_local_ready_queue();
+        }
+        reactor_.recycle_deferred_slots();
+        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
+            reactor_.has_draining_slots()) {
+            return cxx::Error::busy;
+        }
+        // Step 6: Close backend handle (draining inflight cross-thread API refs) and free owned slot storage
+        reactor_.finalize_close_kq();
+        initialized_.store(false, std::memory_order_release);
+        shutdown_done_.store(true, std::memory_order_release);
         return cxx::Status::ok();
     }
 
     // Single-owner poll with Dekker StoreLoad wakeup barrier (0 hidden threads).
     // timeout_ms < 0: block indefinitely; == 0: non-blocking; > 0: bounded wait in ms.
     [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> poll_once(int64_t timeout_ms = 0) noexcept {
-        if (!initialized_ || shutdown_done_) {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            shutdown_done_.load(std::memory_order_acquire)) {
             return cxx::Error::invalid_arg;
         }
         if (reactor_.is_fork_poisoned()) {
@@ -197,7 +222,8 @@ public:
     // Drive loop until stop_flag becomes true (or request_stop() is called).
     [[nodiscard]] cxx::Status run_until(const std::atomic<bool>& stop_flag,
                                         int64_t poll_timeout_ms = 50) noexcept {
-        if (!initialized_ || shutdown_done_) {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            shutdown_done_.load(std::memory_order_acquire)) {
             return cxx::Error::invalid_arg;
         }
         while (!stop_flag.load(std::memory_order_acquire) &&
@@ -225,7 +251,9 @@ public:
     }
 
     [[nodiscard]] bool valid() const noexcept {
-        return initialized_ && !shutdown_done_ && reactor_.valid();
+        return initialized_.load(std::memory_order_acquire) &&
+               !shutdown_done_.load(std::memory_order_acquire) &&
+               reactor_.valid();
     }
 
     [[nodiscard]] bool is_fork_poisoned() const noexcept {
@@ -238,13 +266,18 @@ public:
     [[nodiscard]] const cxx::coro::CoroCqDispatcher& cq_dispatcher() const noexcept { return cq_disp_; }
 
     [[nodiscard]] cxx::Expected<NetLoopStats, cxx::Error> stats() const noexcept {
-        if (!initialized_ || shutdown_done_) {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            shutdown_done_.load(std::memory_order_acquire)) {
             return cxx::Error::invalid_arg;
         }
         if (reactor_.is_fork_poisoned()) {
             return cxx::Error::fork_poisoned;
         }
-        return reactor_.stats();
+        NetLoopStats out{};
+        if (!reactor_.try_stats(out)) {
+            return cxx::Error::invalid_arg;
+        }
+        return out;
     }
 
     [[nodiscard]] uint32_t active_fds() const noexcept { return reactor_.active_fds(); }
@@ -256,8 +289,8 @@ private:
     Reactor                     reactor_{};  // Constructed FIRST, destroyed LAST
     cxx::coro::CoroCqDispatcher cq_disp_{};  // Constructed SECOND, destroyed FIRST
     std::atomic<bool>           stop_requested_{false};
-    bool                        initialized_ = false;
-    bool                        shutdown_done_ = false;
+    std::atomic<bool>           initialized_{false};
+    std::atomic<bool>           shutdown_done_{false};
 };
 
 } // namespace net

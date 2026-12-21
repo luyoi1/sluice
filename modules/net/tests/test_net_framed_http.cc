@@ -466,6 +466,396 @@ void test_http_unit_and_server(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_framed_desync_and_recovery(cxx::ByteGate& gate) noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    auto l = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(l.has_value());
+    TcpStream srv, cli;
+    setup_tcp_pair(loop, *l, srv, cli);
+
+    // Subtest A: header_first slab exhaustion after length prefix -> pending header preserved & recovered.
+    {
+        FixedSlabPool<256u, 1u> tiny_pool;
+        CarryBuffer<64u> carry{};
+        FramedStream reader(srv, carry.span());
+        CarryBuffer<64u> dummy_w{};
+        FramedStream writer(cli, dummy_w.span());
+
+        LengthPrefixedConfig cfg{};
+        cfg.format = LengthPrefixFormat::u32_be;
+        cfg.policy = LengthPrefixedPolicy::header_first;
+        cfg.max_frame_bytes = 128u;
+
+        const char msg[] = "recovered!";
+        auto w = drive_task(loop, writer.async_write_length_prefixed(
+            cfg.format, cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(msg), 10u)));
+        NET_TEST_CHECK(w.has_value());
+
+        // Exhaust the 1-slot slab pool so allocation fails AFTER length prefix is consumed.
+        std::byte* pinned = tiny_pool.allocate();
+        NET_TEST_CHECK(pinned != nullptr);
+
+        auto r_fail = drive_task(loop, reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), tiny_pool, cfg));
+        NET_TEST_CHECK(!r_fail.has_value() && r_fail.error() == cxx::Error::busy);
+        NET_TEST_CHECK(reader.has_pending_header());
+        NET_TEST_CHECK(!reader.is_desynchronized());
+
+        // Release slab and retry: must read exact payload without treating payload as length prefix!
+        tiny_pool.deallocate(pinned);
+        auto r_ok = drive_task(loop, reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), tiny_pool, cfg));
+        NET_TEST_CHECK(r_ok.has_value() && !r_ok->eof && r_ok->frame_len == 10u);
+        NET_TEST_CHECK(std::memcmp(r_ok->buf.readable_span().data(), msg, 10u) == 0);
+        NET_TEST_CHECK(!reader.has_pending_header());
+        NET_TEST_CHECK(!reader.is_desynchronized());
+        r_ok->buf.reset();
+        NET_TEST_CHECK(tiny_pool.in_use() == 0u);
+        NET_TEST_CHECK(gate.stats()->used_bytes == 0);
+    }
+
+    // Subtest B: ByteGate exhaustion/cancel after length prefix -> pending header preserved & recovered.
+    {
+        CarryBuffer<64u> carry{};
+        FramedStream reader(srv, carry.span());
+        CarryBuffer<64u> dummy_w{};
+        FramedStream writer(cli, dummy_w.span());
+
+        LengthPrefixedConfig cfg{};
+        cfg.format = LengthPrefixFormat::u32_be;
+        cfg.policy = LengthPrefixedPolicy::header_first;
+        cfg.max_frame_bytes = 128u;
+
+        const char msg[] = "gate-retry";
+        auto w = drive_task(loop, writer.async_write_length_prefixed(
+            cfg.format, cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(msg), 10u)));
+        NET_TEST_CHECK(w.has_value());
+
+        // Drain full ByteGate budget so acquire suspends, then cancel.
+        auto hold = gate.try_acquire(cxx::LaneClass::fast, 65536, 0u, {});
+        NET_TEST_CHECK(hold.has_value());
+
+        cxx::coro::CancelSource csrc;
+        TaskRunner<cxx::Expected<FramedReadResult, cxx::Error>> r_task;
+        r_task.start(reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), g_slab_pool, cfg, {}, csrc.token()));
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+        (void)csrc.request_cancel(cxx::Error::cancelled);
+        while (!r_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto r_cancel = r_task.take_result();
+        NET_TEST_CHECK(!r_cancel.has_value() && r_cancel.error() == cxx::Error::cancelled);
+        NET_TEST_CHECK(reader.has_pending_header());
+        NET_TEST_CHECK(!reader.is_desynchronized());
+
+        // Release budget and retry -> succeeds with exact payload.
+        (void)hold->reset();
+        auto r_ok = drive_task(loop, reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), g_slab_pool, cfg));
+        NET_TEST_CHECK(r_ok.has_value() && !r_ok->eof && r_ok->frame_len == 10u);
+        NET_TEST_CHECK(std::memcmp(r_ok->buf.readable_span().data(), msg, 10u) == 0);
+        r_ok->buf.reset();
+        NET_TEST_CHECK(gate.stats()->used_bytes == 0);
+    }
+
+    // Subtest C: over_budget marks stream desynchronized so subsequent read fails immediately.
+    {
+        CarryBuffer<64u> carry{};
+        FramedStream reader(srv, carry.span());
+
+        LengthPrefixedConfig cfg{};
+        cfg.format = LengthPrefixFormat::u32_be;
+        cfg.policy = LengthPrefixedPolicy::header_first;
+        cfg.max_frame_bytes = 8u;
+
+        // 4-byte length = 32 (> max_frame_bytes 8) followed by 8 payload bytes.
+        const std::byte bad_frame[12]{
+            std::byte{0}, std::byte{0}, std::byte{0}, std::byte{32},
+            std::byte{0}, std::byte{0}, std::byte{0}, std::byte{4},
+            std::byte{'A'}, std::byte{'B'}, std::byte{'C'}, std::byte{'D'}};
+        auto w = drive_task(loop, cli.async_write_all(cxx::Span<const std::byte>(bad_frame, 12u)));
+        NET_TEST_CHECK(w.has_value());
+
+        auto r1 = drive_task(loop, reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), g_slab_pool, cfg));
+        NET_TEST_CHECK(!r1.has_value() && r1.error() == cxx::Error::over_budget);
+        NET_TEST_CHECK(reader.is_desynchronized());
+
+        // Subsequent read MUST fail immediately instead of reading the remaining payload as a frame!
+        auto r2 = drive_task(loop, reader.async_read_length_prefixed_leased(
+            loop, gate.ref(), g_slab_pool, cfg));
+        NET_TEST_CHECK(!r2.has_value() && r2.error() == cxx::Error::cancelled);
+    }
+
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(l->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+void borrowed_view_handler(const HttpRequestView& req, HttpResponseWriter& res, void* /*ctx*/) noexcept {
+    // Deliberately borrow req.path (into status reason) and req.query (into external body)
+    // directly from the request header slab to verify hdr_buf is kept alive across format + writev!
+    NET_TEST_CHECK(res.set_status(200u, req.path));
+    NET_TEST_CHECK(res.set_content_type(TextView::literal("text/plain")));
+    NET_TEST_CHECK(res.set_external_body(req.query.as_bytes()));
+}
+
+void test_http_borrowed_view_and_limits(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
+    // 1. Unit tests for HttpResponseWriter header injection rejection & external body cap.
+    {
+        std::byte ibuf[16]{};
+        HttpResponseWriter w(cxx::Span<std::byte>(ibuf, sizeof(ibuf)), 8u);
+        NET_TEST_CHECK(!w.set_status(99u));
+        NET_TEST_CHECK(!w.set_status(600u));
+        NET_TEST_CHECK(!w.set_status(200u, TextView::literal("OK\r\nX-Injected: 1")));
+        NET_TEST_CHECK(!w.set_content_type(TextView::literal("text/plain\r\nX-Bad: 1")));
+        NET_TEST_CHECK(!w.set_extra_header(TextView::literal("X-Ok: 1\r\nX-Evil: 2")));
+        NET_TEST_CHECK(!w.set_extra_header(TextView::literal("Content-Length: 0")));
+        NET_TEST_CHECK(!w.set_extra_header(TextView::literal("Transfer-Encoding: chunked")));
+        NET_TEST_CHECK(!w.set_extra_header(TextView::literal("Connection: keep-alive")));
+        NET_TEST_CHECK(!w.set_extra_header(TextView::literal("Bad Name: val")));
+        NET_TEST_CHECK(w.set_extra_header(TextView::literal("X-Custom: safe-value")));
+        NET_TEST_CHECK(w.set_status(200u, TextView::literal("OK")));
+        NET_TEST_CHECK(w.set_content_type(TextView::literal("text/plain")));
+
+        // External body exceeding max_response_bytes (8) must fail, call release_fn, and set overflowed.
+        bool ext_released = false;
+        const auto rel_fn = [](void* ctx) noexcept { *static_cast<bool*>(ctx) = true; };
+        const char big[12] = "0123456789A";
+        NET_TEST_CHECK(!w.set_external_body(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(big), 11u),
+            rel_fn, &ext_released));
+        NET_TEST_CHECK(ext_released);
+        NET_TEST_CHECK(w.overflowed());
+    }
+
+    // 2. Unit tests for strict Host authority validation (#12b).
+    {
+        HttpRequestView req{};
+        auto parse_str = [&](const char* s) noexcept {
+            return parse_http1_request(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(s), std::strlen(s)),
+                512u, true, req);
+        };
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: \r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: evil.com/path\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: evil.com:99999\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: evil.com:abc\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: evil.com:\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: bad host\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: [::1\r\n\r\n") == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") == HttpParseStatus::ok);
+        NET_TEST_CHECK(parse_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n") == HttpParseStatus::ok);
+    }
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    cxx::EngineRef eng_ref = eng.ref();
+
+    // 3. Borrowed request-view handler with 1-slot slab pool (#5: zero UAF / freelist overwrite).
+    {
+        FixedSlabPool<512u, 1u> single_hdr_pool;
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 512u;
+        hcfg.max_response_bytes = 256u;
+        hcfg.max_concurrent_conns = 1u;
+        hcfg.header_timeout_ms = 500u;
+        hcfg.write_timeout_ms = 500u;
+        HttpEndpointServer server(hcfg, &borrowed_view_handler, nullptr);
+
+        TcpStream srv, cli;
+        setup_tcp_pair(loop, *listener, srv, cli);
+        std::byte resp_buf[256]{};
+
+        TaskRunner<cxx::Status> srv_task;
+        srv_task.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            single_hdr_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+
+        const char req_str[] =
+            "GET /echo-reason?borrowed-external-body-payload HTTP/1.1\r\n"
+            "Host: localhost\r\nConnection: close\r\n\r\n";
+        auto wr = drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_str), sizeof(req_str) - 1u)));
+        NET_TEST_CHECK(wr.has_value());
+
+        char out[1024]{};
+        std::size_t off = 0u;
+        while (off < sizeof(out) - 1u) {
+            auto rr = drive_task(loop, tcp_read_some(
+                cli, reinterpret_cast<std::byte*>(out + off), sizeof(out) - 1u - off, {}));
+            if (!rr.has_value() || *rr == 0u) {
+                break;
+            }
+            off += *rr;
+        }
+        while (!srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        NET_TEST_CHECK(srv_task.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        out[off] = '\0';
+        NET_TEST_CHECK(std::strstr(out, "HTTP/1.1 200 /echo-reason\r\n") != nullptr);
+        NET_TEST_CHECK(std::strstr(out, "\r\n\r\nborrowed-external-body-payload") != nullptr);
+        NET_TEST_CHECK(single_hdr_pool.in_use() == 0u);
+        NET_TEST_CHECK(server.active_connections() == 0u);
+    }
+
+    // 4. max_response_bytes overflow (inline & external) -> 500 Internal Server Error (#10).
+    {
+        auto overflow_handler = [](const HttpRequestView& /*req*/, HttpResponseWriter& res, void* /*ctx*/) noexcept {
+            (void)res.append_body(TextView::literal("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+        };
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 256u;
+        hcfg.max_response_bytes = 16u; // smaller than inline_response_buf (256B)!
+        hcfg.max_concurrent_conns = 1u;
+        hcfg.header_timeout_ms = 500u;
+        hcfg.write_timeout_ms = 500u;
+        HttpEndpointServer server(hcfg, overflow_handler, nullptr);
+
+        TcpStream srv, cli;
+        setup_tcp_pair(loop, *listener, srv, cli);
+        std::byte resp_buf[256]{};
+
+        TaskRunner<cxx::Status> srv_task;
+        srv_task.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+
+        const char req_str[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_str), sizeof(req_str) - 1u))).has_value());
+
+        char out[512]{};
+        std::size_t off = 0u;
+        while (off < sizeof(out) - 1u) {
+            auto rr = drive_task(loop, tcp_read_some(
+                cli, reinterpret_cast<std::byte*>(out + off), sizeof(out) - 1u - off, {}));
+            if (!rr.has_value() || *rr == 0u) {
+                break;
+            }
+            off += *rr;
+        }
+        while (!srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        NET_TEST_CHECK(srv_task.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        out[off] = '\0';
+        NET_TEST_CHECK(std::strstr(out, "500 Internal Server Error") != nullptr);
+
+        // 5. conn_slot validation & max_concurrent_conns enforcement (#10).
+        TcpStream srv1, cli1, srv2, cli2;
+        setup_tcp_pair(loop, *listener, srv1, cli1);
+        // Invalid conn_slot (1 >= max_concurrent_conns 1) -> Error::invalid_arg.
+        auto bad_slot = drive_task(loop, server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv1), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 1u));
+        NET_TEST_CHECK(!bad_slot.has_value() && bad_slot.error() == cxx::Error::invalid_arg);
+        NET_TEST_CHECK(cli1.close().has_value());
+
+        // Active conn limit (max_concurrent_conns = 1): 2nd concurrent serve_connection -> Error::busy.
+        setup_tcp_pair(loop, *listener, srv1, cli1);
+        setup_tcp_pair(loop, *listener, srv2, cli2);
+        cxx::coro::CancelSource stop1;
+        TaskRunner<cxx::Status> t1;
+        t1.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv1), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u, stop1.token()));
+        NET_TEST_CHECK(server.active_connections() == 1u);
+
+        auto t2_res = drive_task(loop, server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv2), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+        NET_TEST_CHECK(!t2_res.has_value() && t2_res.error() == cxx::Error::busy);
+
+        (void)stop1.request_cancel(cxx::Error::cancelled);
+        while (!t1.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        (void)t1.take_result();
+        NET_TEST_CHECK(server.active_connections() == 0u);
+        NET_TEST_CHECK(cli1.close().has_value());
+        NET_TEST_CHECK(cli2.close().has_value());
+    }
+
+    // 6. Slowloris single monotonic deadline across first read + ByteGate wait + header read (#9).
+    {
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 256u;
+        hcfg.max_response_bytes = 256u;
+        hcfg.max_concurrent_conns = 2u;
+        hcfg.header_timeout_ms = 120u;
+        hcfg.write_timeout_ms = 500u;
+        HttpEndpointServer server(hcfg, &borrowed_view_handler, nullptr);
+
+        // Subtest A: delay 70ms before sending 1st partial chunk, then stall -> total time bounded by ~120ms.
+        TcpStream srv, cli;
+        setup_tcp_pair(loop, *listener, srv, cli);
+        std::byte resp_buf[256]{};
+
+        const uint64_t t0_ns = cxx::monotonic_now_ns();
+        TaskRunner<cxx::Status> srv_task;
+        srv_task.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+
+        // Poll ~70ms before sending first byte.
+        while ((cxx::monotonic_now_ns() - t0_ns) < 70000000ULL && !srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        const char partial[] = "GET /p HTTP/1.1\r\nHo";
+        (void)drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(partial), sizeof(partial) - 1u)));
+
+        while (!srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        const uint64_t elapsed_ms = (cxx::monotonic_now_ns() - t0_ns) / 1000000ULL;
+        NET_TEST_CHECK(srv_task.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        // If read_headers_into_buf had gotten a fresh 120ms, elapsed would be >= 190ms (70+120).
+        // With single deadline, it fires around ~120ms. Allow generous CI jitter margin (< 185ms).
+        NET_TEST_CHECK(elapsed_ms >= 90u && elapsed_ms < 185u);
+
+        // Subtest B: ByteGate held full -> ByteGate acquire respects single header_timeout_ms deadline!
+        setup_tcp_pair(loop, *listener, srv, cli);
+        auto hold = gate.try_acquire(cxx::LaneClass::fast, 65536, 0u, {});
+        NET_TEST_CHECK(hold.has_value());
+
+        const uint64_t t1_ns = cxx::monotonic_now_ns();
+        TaskRunner<cxx::Status> srv_task2;
+        srv_task2.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+
+        const char req_str[] = "GET /p HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        (void)drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_str), sizeof(req_str) - 1u)));
+
+        while (!srv_task2.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        const uint64_t gate_elapsed_ms = (cxx::monotonic_now_ns() - t1_ns) / 1000000ULL;
+        NET_TEST_CHECK(srv_task2.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        (void)hold->reset();
+        NET_TEST_CHECK(gate_elapsed_ms < 300u);
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        NET_TEST_CHECK(gate.stats()->used_bytes == 0);
+    }
+
+    (void)listener->close();
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -531,10 +921,20 @@ int main() {
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
 
+    // FramedStream desync protection & recovery (#11)
+    std::fprintf(stderr, "[framed_http] framed desync & recovery\n");
+    std::fflush(stderr);
+    test_framed_desync_and_recovery(*gate);
+
     // Embedded HTTP/1.1 /metrics & /healthz + live curl check
     std::fprintf(stderr, "[framed_http] http server + curl\n");
     std::fflush(stderr);
     test_http_unit_and_server(*eng, *gate);
+
+    // HTTP borrowed view (#5), Slowloris single deadline (#9), limits/injection (#10), strict Host (#12b)
+    std::fprintf(stderr, "[framed_http] http regression (#5/#9/#10/#12b)\n");
+    std::fflush(stderr);
+    test_http_borrowed_view_and_limits(*eng, *gate);
 
     std::printf("test_net_framed_http PASS\n");
     return 0;

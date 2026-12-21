@@ -63,8 +63,8 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
 struct ReactorAccess {
     static FdSlot* slots(Reactor& r) noexcept { return r.slots_; }
     static const FdSlot* slots(const Reactor& r) noexcept { return r.slots_; }
-    static uint32_t slot_cap(const Reactor& r) noexcept { return r.slot_cap_; }
-    static NativeReactorHandle native_handle(const Reactor& r) noexcept { return r.native_handle_; }
+    static uint32_t slot_cap(const Reactor& r) noexcept { return r.slot_cap_.load(std::memory_order_relaxed); }
+    static NativeReactorHandle native_handle(const Reactor& r) noexcept { return r.native_handle_.load(std::memory_order_acquire); }
     static bool in_poll(const Reactor& r) noexcept { return r.in_poll_; }
 
     static void add_active_fds(Reactor& r, uint32_t n) noexcept { reactor_add(r.active_fds_, n); }

@@ -74,26 +74,75 @@ enum class UdsPathStatus : uint8_t {
     return false;
 }
 
-[[nodiscard]] UdsPathStatus inspect_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept {
+[[nodiscard]] int32_t win32_err_to_wsa(DWORD err) noexcept {
+    switch (err) {
+    case ERROR_SUCCESS:            return 0;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:     return WSAEINVAL;
+    case ERROR_ACCESS_DENIED:      return WSAEACCES;
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:        return WSAEADDRINUSE;
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+    case ERROR_DIRECTORY:
+    case ERROR_INVALID_PARAMETER:  return WSAEINVAL;
+    case ERROR_FILENAME_EXCED_RANGE: return WSAENAMETOOLONG;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:        return WSA_NOT_ENOUGH_MEMORY;
+    default:                       return static_cast<int32_t>(err);
+    }
+}
+
+[[nodiscard]] UdsPathStatus inspect_uds_path(const UnixAddress& addr,
+                                             int32_t& out_os_err,
+                                             uint64_t* out_dev = nullptr,
+                                             uint64_t* out_ino = nullptr) noexcept {
+    if (out_dev != nullptr) {
+        *out_dev = 0u;
+    }
+    if (out_ino != nullptr) {
+        *out_ino = 0u;
+    }
     if (path_has_wildcard(addr.path, addr.len)) {
         out_os_err = WSAEINVAL;
         return UdsPathStatus::error;
     }
-    WIN32_FIND_DATAA fd{};
-    // FindFirstFileA does NOT follow symlinks.
-    HANDLE h = ::FindFirstFileA(addr.path, &fd);
+    // Open reparse point itself (no symlink follow) with metadata-only access.
+    HANDLE h = ::CreateFileA(
+        addr.path, 0u,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD err = ::GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             out_os_err = 0;
             return UdsPathStatus::not_found;
         }
-        out_os_err = static_cast<int32_t>(err);
+        out_os_err = win32_err_to_wsa(err);
         return UdsPathStatus::error;
     }
-    (void)::FindClose(h);
-    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u &&
-        fd.dwReserved0 == IO_REPARSE_TAG_AF_UNIX) {
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    const BOOL got_tag = ::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag));
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL got_info = ::GetFileInformationByHandle(h, &info);
+    const DWORD qerr = (!got_tag || !got_info) ? ::GetLastError() : ERROR_SUCCESS;
+    (void)::CloseHandle(h);
+    if (!got_tag || !got_info) {
+        out_os_err = win32_err_to_wsa(qerr);
+        return UdsPathStatus::error;
+    }
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u &&
+        tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX) {
+        if (out_dev != nullptr) {
+            *out_dev = static_cast<uint64_t>(info.dwVolumeSerialNumber);
+        }
+        if (out_ino != nullptr) {
+            *out_ino = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+                       static_cast<uint64_t>(info.nFileIndexLow);
+        }
         out_os_err = 0;
         return UdsPathStatus::is_socket;
     }
@@ -677,7 +726,19 @@ SocketResult SocketApi::create_uds_stream() noexcept {
 cxx::Status SocketApi::bind_and_listen_uds(NativeSocket fd,
                                            const UnixAddress& addr,
                                            const UdsListenOptions& opts,
-                                           int32_t& out_os_err) noexcept {
+                                           int32_t& out_os_err,
+                                           uint64_t* out_dev,
+                                           uint64_t* out_ino,
+                                           bool* out_has_id) noexcept {
+    if (out_dev != nullptr) {
+        *out_dev = 0u;
+    }
+    if (out_ino != nullptr) {
+        *out_ino = 0u;
+    }
+    if (out_has_id != nullptr) {
+        *out_has_id = false;
+    }
 #if SLUICE_NET_WIN32_HAS_AFUNIX
     struct sockaddr_un sun{};
     int slen = 0;
@@ -686,7 +747,9 @@ cxx::Status SocketApi::bind_and_listen_uds(NativeSocket fd,
         return cxx::Error::invalid_arg;
     }
 
-    const UdsPathStatus pst = inspect_uds_path(addr, out_os_err);
+    uint64_t stale_dev = 0u;
+    uint64_t stale_ino = 0u;
+    const UdsPathStatus pst = inspect_uds_path(addr, out_os_err, &stale_dev, &stale_ino);
     if (pst == UdsPathStatus::not_socket) {
         return cxx::Error::invalid_arg;
     }
@@ -717,19 +780,36 @@ cxx::Status SocketApi::bind_and_listen_uds(NativeSocket fd,
                 out_os_err = cerr;
                 return detail::map_wsa_error(out_os_err);
             }
-            if (!::DeleteFileA(addr.path)) {
-                const DWORD derr = ::GetLastError();
-                if (derr != ERROR_FILE_NOT_FOUND) {
-                    out_os_err = static_cast<int32_t>(derr);
-                    return cxx::Error::internal;
+            // Re-verify (volume serial, file index) & AF_UNIX reparse tag before deleting.
+            uint64_t cur_dev = 0u;
+            uint64_t cur_ino = 0u;
+            int32_t qerr = 0;
+            const UdsPathStatus pst2 = inspect_uds_path(addr, qerr, &cur_dev, &cur_ino);
+            if (pst2 == UdsPathStatus::is_socket) {
+                if (cur_dev != stale_dev || cur_ino != stale_ino) {
+                    out_os_err = WSAEADDRINUSE;
+                    return cxx::Error::busy;
                 }
+                if (!::DeleteFileA(addr.path)) {
+                    const DWORD derr = ::GetLastError();
+                    if (derr != ERROR_FILE_NOT_FOUND) {
+                        out_os_err = win32_err_to_wsa(derr);
+                        return detail::map_wsa_error(out_os_err);
+                    }
+                }
+            } else if (pst2 == UdsPathStatus::not_socket) {
+                out_os_err = qerr;
+                return cxx::Error::invalid_arg;
+            } else if (pst2 == UdsPathStatus::error) {
+                out_os_err = qerr;
+                return detail::map_wsa_error(out_os_err);
             }
         } else if (opts.bind_mode == UdsBindMode::unlink_always) {
             if (!::DeleteFileA(addr.path)) {
                 const DWORD derr = ::GetLastError();
                 if (derr != ERROR_FILE_NOT_FOUND) {
-                    out_os_err = static_cast<int32_t>(derr);
-                    return cxx::Error::internal;
+                    out_os_err = win32_err_to_wsa(derr);
+                    return detail::map_wsa_error(out_os_err);
                 }
             }
         } else {
@@ -742,10 +822,35 @@ cxx::Status SocketApi::bind_and_listen_uds(NativeSocket fd,
         out_os_err = ::WSAGetLastError();
         return detail::map_wsa_error(out_os_err);
     }
+
+    uint64_t bound_dev = 0u;
+    uint64_t bound_ino = 0u;
+    bool has_bound_id = false;
+    {
+        int32_t id_err = 0;
+        if (inspect_uds_path(addr, id_err, &bound_dev, &bound_ino) == UdsPathStatus::is_socket) {
+            has_bound_id = true;
+        }
+    }
+
     const int backlog = (opts.backlog > 0) ? static_cast<int>(opts.backlog) : 128;
     if (::listen(to_sock(fd), backlog) == SOCKET_ERROR) {
-        out_os_err = ::WSAGetLastError();
+        const int lerr = ::WSAGetLastError();
+        if (has_bound_id) {
+            int32_t uerr = 0;
+            (void)unlink_uds_path_if_same_inode(addr, bound_dev, bound_ino, uerr);
+        }
+        out_os_err = lerr;
         return detail::map_wsa_error(out_os_err);
+    }
+    if (out_dev != nullptr) {
+        *out_dev = bound_dev;
+    }
+    if (out_ino != nullptr) {
+        *out_ino = bound_ino;
+    }
+    if (out_has_id != nullptr) {
+        *out_has_id = has_bound_id;
     }
     out_os_err = 0;
     return cxx::Status::ok();
@@ -842,14 +947,58 @@ cxx::Status SocketApi::unlink_uds_path(const UnixAddress& addr, int32_t& out_os_
     if (!::DeleteFileA(addr.path)) {
         const DWORD derr = ::GetLastError();
         if (derr != ERROR_FILE_NOT_FOUND) {
-            out_os_err = static_cast<int32_t>(derr);
-            return cxx::Error::internal;
+            out_os_err = win32_err_to_wsa(derr);
+            return detail::map_wsa_error(out_os_err);
         }
     }
     out_os_err = 0;
     return cxx::Status::ok();
 #else
     (void)addr;
+    out_os_err = WSAEAFNOSUPPORT;
+    return cxx::Error::invalid_arg;
+#endif
+}
+
+cxx::Status SocketApi::unlink_uds_path_if_same_inode(const UnixAddress& addr,
+                                                     uint64_t expected_dev,
+                                                     uint64_t expected_ino,
+                                                     int32_t& out_os_err) noexcept {
+#if SLUICE_NET_WIN32_HAS_AFUNIX
+    if (!addr.valid() || std::memchr(addr.path, '\0', addr.len) != nullptr) {
+        out_os_err = WSAEINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    uint64_t cur_dev = 0u;
+    uint64_t cur_ino = 0u;
+    const UdsPathStatus pst = inspect_uds_path(addr, out_os_err, &cur_dev, &cur_ino);
+    if (pst == UdsPathStatus::not_found) {
+        out_os_err = 0;
+        return cxx::Status::ok();
+    }
+    if (pst == UdsPathStatus::not_socket) {
+        return cxx::Error::invalid_arg;
+    }
+    if (pst == UdsPathStatus::error) {
+        return detail::map_wsa_error(out_os_err);
+    }
+    if (cur_dev != expected_dev || cur_ino != expected_ino) {
+        out_os_err = WSAEADDRINUSE;
+        return cxx::Error::busy;
+    }
+    if (!::DeleteFileA(addr.path)) {
+        const DWORD derr = ::GetLastError();
+        if (derr != ERROR_FILE_NOT_FOUND) {
+            out_os_err = win32_err_to_wsa(derr);
+            return detail::map_wsa_error(out_os_err);
+        }
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+#else
+    (void)addr;
+    (void)expected_dev;
+    (void)expected_ino;
     out_os_err = WSAEAFNOSUPPORT;
     return cxx::Error::invalid_arg;
 #endif

@@ -553,13 +553,18 @@ void apply_completion_outcome(Reactor& r, ReactorBackend& b, IocpOpContext& ctx,
     uint16_t out_flags = flags;
 
     if (op->kind == IoOpKind::wait_readable) {
-        if (wsa_err == 0 || wsa_err == WSAEMSGSIZE) {
+        if (was_cancelled || ctx.close_requested) {
+            has_err = true;
+            mapped_err = was_cancelled ? op->result_err : cxx::Error::cancelled;
+            out_os_err = (wsa_err != 0) ? wsa_err : WSAECANCELLED;
+            out_bytes = 0u;
+        } else if (wsa_err == 0 || wsa_err == WSAEMSGSIZE) {
             has_err = false;
             out_os_err = 0;
             out_bytes = 0u;
         } else {
             has_err = true;
-            mapped_err = was_cancelled ? op->result_err : map_wsa_error(wsa_err);
+            mapped_err = map_wsa_error(wsa_err);
         }
     } else if (op->kind == IoOpKind::accept || op->kind == IoOpKind::accept_uds) {
         if (wsa_err == 0 && !was_cancelled && !ctx.close_requested && ctx.accept_sock != INVALID_SOCKET) {
@@ -986,11 +991,109 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
     return cxx::Status::ok();
 }
 
-void backend_destroy(Reactor& /*r*/, ReactorBackend* backend,
+void backend_destroy(Reactor& r, ReactorBackend* backend,
                      NativeReactorHandle& handle,
-                     bool /*fork_poisoned*/) noexcept {
+                     bool fork_poisoned) noexcept {
     if (backend != nullptr) {
-        if (backend->slot_states != nullptr) {
+        bool leaked_for_inflight_irp = false;
+        if (!fork_poisoned && backend->slot_states != nullptr && backend->iocp != nullptr) {
+            FdSlot* const slots = ReactorAccess::slots(r);
+            const uint32_t slot_cap = ReactorAccess::slot_cap(r);
+            uint32_t inflight = 0u;
+
+            for (uint32_t i = 0u; i < backend->cap; ++i) {
+                IocpSlotState& islot = backend->slot_states[i];
+                const bool r_inf = islot.read_ctx.kernel_inflight;
+                const bool w_inf = islot.write_ctx.kernel_inflight;
+                if (r_inf) {
+                    islot.read_ctx.close_requested = true;
+                    islot.read_ctx.cancel_issued = true;
+                    ++inflight;
+                }
+                if (w_inf) {
+                    islot.write_ctx.close_requested = true;
+                    islot.write_ctx.cancel_issued = true;
+                    ++inflight;
+                }
+                if ((r_inf || w_inf) && slots != nullptr && i < slot_cap) {
+                    FdSlot& slot = slots[i];
+                    if ((slot.flags & kSlotInUse) != 0u && is_valid_socket(slot.fd)) {
+                        const SOCKET sock = to_sock(slot.fd);
+                        (void)::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
+                        (void)::closesocket(sock);
+                        slot.fd = kInvalidSocket;
+                        slot.flags = 0u;
+                        slot.read_op = nullptr;
+                        slot.write_op = nullptr;
+                    }
+                }
+            }
+
+            // Wait for every cancelled/closed IRP completion packet BEFORE freeing
+            // backend->slot_states (which owns OVERLAPPED). Never risk kernel heap UAF.
+            if (inflight > 0u) {
+                const uint64_t deadline_ns = slc_monotonic_now_ns() + 5000000000ULL;
+                while (inflight > 0u) {
+                    ULONG removed = 0u;
+                    const BOOL ok = ::GetQueuedCompletionStatusEx(
+                        backend->iocp, backend->entries,
+                        static_cast<ULONG>(kPollEventBatchSize), &removed, 100u, FALSE);
+                    if (!ok) {
+                        const DWORD err = ::GetLastError();
+                        if (err != WAIT_TIMEOUT || slc_monotonic_now_ns() >= deadline_ns) {
+                            break;
+                        }
+                        continue;
+                    }
+                    for (ULONG i = 0u; i < removed; ++i) {
+                        if (backend->entries[i].lpOverlapped == nullptr) {
+                            continue;
+                        }
+                        auto* ctx = reinterpret_cast<IocpOpContext*>(backend->entries[i].lpOverlapped);
+                        if (ctx->slot_idx < backend->cap && ctx->kernel_inflight) {
+                            ctx->kernel_inflight = false;
+                            close_accept_sock_if_any(*ctx);
+                            if (ctx->op != nullptr) {
+                                IoOpNode* const op = ctx->op;
+                                ctx->op = nullptr;
+                                op->cancel_reg.unregister();
+                                op->has_error = true;
+                                op->result_err = cxx::Error::cancelled;
+                                op->result_os_err = WSA_OPERATION_ABORTED;
+                                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                            }
+                            if (inflight > 0u) {
+                                --inflight;
+                            }
+                        }
+                    }
+                }
+                if (inflight > 0u) {
+                    // Kernel did not return all IRPs within timeout: avoid heap UAF by
+                    // intentionally not freeing slot_states that still host live OVERLAPPEDs.
+                    leaked_for_inflight_irp = true;
+                }
+            }
+            if (!leaked_for_inflight_irp) {
+                // Retire any remaining non-inflight ops (e.g., wait_writable, suspended_pause, Path-3).
+                auto retire_ctx_op = [](IocpOpContext& c) noexcept {
+                    if (c.op != nullptr) {
+                        IoOpNode* const op = c.op;
+                        c.op = nullptr;
+                        op->cancel_reg.unregister();
+                        op->has_error = true;
+                        op->result_err = cxx::Error::cancelled;
+                        op->result_os_err = WSAECANCELLED;
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                    }
+                };
+                for (uint32_t i = 0u; i < backend->cap; ++i) {
+                    retire_ctx_op(backend->slot_states[i].read_ctx);
+                    retire_ctx_op(backend->slot_states[i].write_ctx);
+                }
+            }
+        }
+        if (backend->slot_states != nullptr && !leaked_for_inflight_irp) {
             for (uint32_t i = 0u; i < backend->cap; ++i) {
                 close_accept_sock_if_any(backend->slot_states[i].read_ctx);
                 close_accept_sock_if_any(backend->slot_states[i].write_ctx);
@@ -1000,10 +1103,12 @@ void backend_destroy(Reactor& /*r*/, ReactorBackend* backend,
             (void)::CloseHandle(backend->iocp);
             backend->iocp = nullptr;
         }
-        delete[] backend->slot_states;
-        delete[] backend->writable_pfds;
-        delete[] backend->writable_slots;
-        delete backend;
+        if (!leaked_for_inflight_irp) {
+            delete[] backend->slot_states;
+            delete[] backend->writable_pfds;
+            delete[] backend->writable_slots;
+            delete backend;
+        }
         winsock_release();
     }
     handle = kInvalidReactorHandle;

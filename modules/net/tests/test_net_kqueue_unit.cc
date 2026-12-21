@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <thread>
 
 namespace {
@@ -385,10 +387,176 @@ void test_ipv6_loopback_echo() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_some(
+    UdpSocket& s, std::byte* b, std::size_t n) noexcept {
+    co_return co_await s.async_recv_from(cxx::Span<std::byte>(b, n));
+}
+
+void test_socket_dtor_deferred_completion_no_uaf() noexcept {
+    // Issue #72 #2: Destroying a socket/listener with an armed op enqueues a deferred
+    // cancellation on local_ready; resuming await_resume() must NEVER dereference the
+    // destroyed wrapper pointer (tested under ASan).
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    // 1. TcpListener destroyed while async_accept is armed
+    auto heap_listener = std::make_unique<TcpListener>();
+    {
+        auto lr = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+        NET_TEST_CHECK(lr.has_value());
+        *heap_listener = std::move(*lr);
+    }
+    auto ep = heap_listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    // Establish one connected pair for TcpStream test before arming accept
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_init;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_init;
+    acc_init.start(accept_one(*heap_listener));
+    con_init.start(connect_one(loop, *ep));
+    while (!acc_init.is_done() || !con_init.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv_r = acc_init.take_result();
+    auto cli_r = con_init.take_result();
+    NET_TEST_CHECK(srv_r.has_value() && cli_r.has_value());
+
+    auto heap_stream = std::make_unique<TcpStream>(std::move(*srv_r));
+    auto heap_udp = std::make_unique<UdpSocket>();
+    {
+        auto ur = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+        NET_TEST_CHECK(ur.has_value());
+        *heap_udp = std::move(*ur);
+    }
+
+    // Arm async ops on all three heap-allocated wrappers
+    std::byte rbuf[16]{};
+    std::byte ubuf[16]{};
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_armed;
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_armed;
+    TaskRunner<cxx::Expected<UdpRecvResult, cxx::Error>> udp_armed;
+    acc_armed.start(accept_one(*heap_listener));
+    rd_armed.start(read_some(*heap_stream, rbuf, sizeof(rbuf)));
+    udp_armed.start(udp_recv_some(*heap_udp, ubuf, sizeof(ubuf)));
+    NET_TEST_CHECK(!acc_armed.is_done() && !rd_armed.is_done() && !udp_armed.is_done());
+
+    // Destroy all three wrappers BEFORE poll_once() drains local_ready!
+    heap_listener.reset();
+    heap_stream.reset();
+    heap_udp.reset();
+
+    // Drain deferred completions — must not UAF!
+    while (!acc_armed.is_done() || !rd_armed.is_done() || !udp_armed.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto ar = acc_armed.take_result();
+    auto rr = rd_armed.take_result();
+    auto ur = udp_armed.take_result();
+    NET_TEST_CHECK(!ar.has_value() && ar.error() == cxx::Error::cancelled);
+    NET_TEST_CHECK(!rr.has_value() && rr.error() == cxx::Error::cancelled);
+    NET_TEST_CHECK(!ur.has_value() && ur.error() == cxx::Error::cancelled);
+
+    NET_TEST_CHECK(cli_r->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+cxx::coro::ExpectedTask<int> accept_then_try_bind(
+    NetLoop& loop, TcpListener& l, bool& bind_rejected) noexcept {
+    auto r = co_await l.async_accept();
+    (void)r;
+    auto lr = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    bind_rejected = !lr.has_value();
+    if (lr.has_value()) {
+        (void)lr->close();
+    }
+    co_return 1;
+}
+
+void test_shutdown_rejects_fd_registration_during_drain() noexcept {
+    // Issue #72 #7: During NetLoop::shutdown() drain callbacks, new FD registration must be rejected.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+
+    bool bind_rejected = false;
+    TaskRunner<cxx::Expected<int, cxx::Error>> drain_task;
+    drain_task.start(accept_then_try_bind(loop, *lres, bind_rejected));
+    NET_TEST_CHECK(!drain_task.is_done());
+
+    // Close listener so active_fds drops to 0 and deferred completion is queued on local_ready.
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+
+    // shutdown() drains local_ready (running accept_then_try_bind) while closing_ == true.
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    NET_TEST_CHECK(drain_task.is_done());
+    NET_TEST_CHECK(bind_rejected);
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+}
+
+void test_multithread_request_stop_and_stats_vs_shutdown() noexcept {
+    // Issue #72 #8: Cross-thread request_stop() and stats() racing with shutdown() must be TSan-clean.
+    for (int iter = 0; iter < 64; ++iter) {
+        NetLoop loop;
+        NET_TEST_CHECK(loop.init().has_value());
+
+        std::atomic<bool> go{false};
+        std::atomic<bool> stop_workers{false};
+
+        std::thread stopper([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            while (!stop_workers.load(std::memory_order_acquire)) {
+                loop.request_stop();
+            }
+        });
+        std::thread scraper([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            while (!stop_workers.load(std::memory_order_acquire)) {
+                auto st = loop.stats();
+                NET_TEST_CHECK(st.has_value() || st.error() == cxx::Error::invalid_arg);
+            }
+        });
+
+        go.store(true, std::memory_order_release);
+        (void)loop.poll_once(1);
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        stop_workers.store(true, std::memory_order_release);
+        stopper.join();
+        scraper.join();
+    }
+}
+
+void test_large_timeout_ms_no_overflow() noexcept {
+    // Issue #72 #12a: INT64_MAX timeout_ms must not overflow ms->ns multiplication.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    std::thread waker([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        loop.request_stop();
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = loop.poll_once(std::numeric_limits<int64_t>::max());
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    waker.join();
+
+    NET_TEST_CHECK(p.has_value());
+    NET_TEST_CHECK(elapsed_ms >= 8);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/7] echo_and_half_close\n");
+    std::fprintf(stderr, "  [1/11] echo_and_half_close\n");
     {
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
@@ -397,18 +565,26 @@ int main() {
         NET_TEST_CHECK(loop.active_ops() == 0u);
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
-    std::fprintf(stderr, "  [2/7] fd_aba_and_changelist_burst\n");
+    std::fprintf(stderr, "  [2/11] fd_aba_and_changelist_burst\n");
     test_fd_aba_and_changelist_burst();
-    std::fprintf(stderr, "  [3/7] evfilt_user_wake_coalescing\n");
+    std::fprintf(stderr, "  [3/11] evfilt_user_wake_coalescing\n");
     test_evfilt_user_wake_coalescing();
-    std::fprintf(stderr, "  [4/7] lifetime_c_teardown\n");
+    std::fprintf(stderr, "  [4/11] lifetime_c_teardown\n");
     test_lifetime_c_teardown();
-    std::fprintf(stderr, "  [5/7] cancelled_or_suspended_no_hup_spin\n");
+    std::fprintf(stderr, "  [5/11] cancelled_or_suspended_no_hup_spin\n");
     test_cancelled_or_suspended_no_hup_spin();
-    std::fprintf(stderr, "  [6/7] suspend_read_blocks_during_write_and_hup\n");
+    std::fprintf(stderr, "  [6/11] suspend_read_blocks_during_write_and_hup\n");
     test_suspend_read_blocks_during_write_and_hup();
-    std::fprintf(stderr, "  [7/7] ipv6_loopback_echo\n");
+    std::fprintf(stderr, "  [7/11] ipv6_loopback_echo\n");
     test_ipv6_loopback_echo();
+    std::fprintf(stderr, "  [8/11] socket_dtor_deferred_completion_no_uaf\n");
+    test_socket_dtor_deferred_completion_no_uaf();
+    std::fprintf(stderr, "  [9/11] shutdown_rejects_fd_registration_during_drain\n");
+    test_shutdown_rejects_fd_registration_during_drain();
+    std::fprintf(stderr, "  [10/11] multithread_request_stop_and_stats_vs_shutdown\n");
+    test_multithread_request_stop_and_stats_vs_shutdown();
+    std::fprintf(stderr, "  [11/11] large_timeout_ms_no_overflow\n");
+    test_large_timeout_ms_no_overflow();
     std::printf("test_net_kqueue_unit PASS (%s)\n", Reactor::backend_name());
     return 0;
 }

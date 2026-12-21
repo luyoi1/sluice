@@ -8,7 +8,8 @@ namespace sluice {
 namespace net {
 
 Reactor::~Reactor() noexcept {
-    if (is_valid_reactor_handle(native_handle_) && !closed_.load(std::memory_order_acquire)) {
+    if (is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire)) &&
+        !closed_.load(std::memory_order_acquire)) {
         if (is_fork_poisoned()) {
             mark_fork_closed();
         } else {
@@ -16,7 +17,8 @@ Reactor::~Reactor() noexcept {
         }
     } else {
         if (backend_ != nullptr) {
-            detail::backend_destroy(*this, backend_, native_handle_, true);
+            NativeReactorHandle h = native_handle_.exchange(kInvalidReactorHandle, std::memory_order_acq_rel);
+            detail::backend_destroy(*this, backend_, h, true);
             backend_ = nullptr;
         }
         release_slot_storage();
@@ -40,7 +42,8 @@ bool Reactor::has_draining_slots() const noexcept {
 }
 
 cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
-    if (valid()) {
+    if (is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire)) &&
+        !closed_.load(std::memory_order_acquire)) {
         return cxx::Error::busy;
     }
     if (!ForkGuardApi::ensure_registered()) {
@@ -70,7 +73,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         owns_slots_ = true;
     }
 
-    slot_cap_ = cap;
+    slot_cap_.store(cap, std::memory_order_relaxed);
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;
     for (uint32_t i = cap; i > 0u; --i) {
@@ -94,9 +97,9 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     }
 
     backend_ = new_backend;
-    native_handle_ = new_handle;
-    init_fork_gen_ = ForkGuardApi::generation();
-    init_pid_ = ForkGuardApi::current_pid();
+    native_handle_.store(new_handle, std::memory_order_release);
+    init_fork_gen_.store(ForkGuardApi::generation(), std::memory_order_relaxed);
+    init_pid_.store(ForkGuardApi::current_pid(), std::memory_order_relaxed);
     active_fds_.store(0u, std::memory_order_relaxed);
     active_ops_.store(0u, std::memory_order_relaxed);
     local_ready_head_ = nullptr;
@@ -106,6 +109,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     wake_pending_.store(false, std::memory_order_relaxed);
     wake_triggers_.store(0u, std::memory_order_relaxed);
     inflight_external_refs_.store(0u, std::memory_order_relaxed);
+    inflight_api_refs_.store(0u, std::memory_order_relaxed);
     kevent_polls_.store(0u, std::memory_order_relaxed);
     kevent_events_dispatched_.store(0u, std::memory_order_relaxed);
     wake_events_received_.store(0u, std::memory_order_relaxed);
@@ -118,13 +122,14 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     cq_events_drained_.store(0u, std::memory_order_relaxed);
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
+    closing_.store(false, std::memory_order_release);
     closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
 }
 
 NetLoopStats Reactor::stats() const noexcept {
     NetLoopStats out{};
-    out.slot_capacity = slot_cap_;
+    out.slot_capacity = slot_cap_.load(std::memory_order_relaxed);
     out.active_fds = active_fds_.load(std::memory_order_relaxed);
     out.active_ops = active_ops_.load(std::memory_order_relaxed);
     out.inflight_external_refs = inflight_external_refs_.load(std::memory_order_acquire);
@@ -141,6 +146,17 @@ NetLoopStats Reactor::stats() const noexcept {
     out.cq_events_drained = cq_events_drained_.load(std::memory_order_relaxed);
     out.resume_nodes_drained = resume_nodes_drained_.load(std::memory_order_relaxed);
     return out;
+}
+
+bool Reactor::try_stats(NetLoopStats& out) const noexcept {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst)) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+    out = stats();
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
+    return true;
 }
 
 UringCapabilities Reactor::uring_capabilities() const noexcept {
@@ -166,7 +182,8 @@ void Reactor::replenish_pbuf(
     uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
 
 cxx::Status Reactor::shutdown() noexcept {
-    if (!valid()) {
+    if (closed_.load(std::memory_order_acquire) ||
+        !is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire))) {
         return cxx::Status::ok();
     }
     if (in_poll_) {
@@ -176,18 +193,28 @@ cxx::Status Reactor::shutdown() noexcept {
         mark_fork_closed();
         return cxx::Error::fork_poisoned;
     }
+    closing_.store(true, std::memory_order_release);
     if (active_fds_.load(std::memory_order_relaxed) != 0u ||
         active_ops_.load(std::memory_order_relaxed) != 0u ||
         has_draining_slots()) {
+        closing_.store(false, std::memory_order_release);
         return cxx::Error::busy;
     }
     spin_drain_external_refs();
+    if (active_fds_.load(std::memory_order_relaxed) != 0u ||
+        active_ops_.load(std::memory_order_relaxed) != 0u ||
+        has_draining_slots()) {
+        closing_.store(false, std::memory_order_release);
+        return cxx::Error::busy;
+    }
     finalize_close();
     return cxx::Status::ok();
 }
 
 bool Reactor::is_fork_poisoned() const noexcept {
-    return ForkGuardApi::is_poisoned(init_fork_gen_, init_pid_);
+    return ForkGuardApi::is_poisoned(
+        init_fork_gen_.load(std::memory_order_relaxed),
+        init_pid_.load(std::memory_order_relaxed));
 }
 
 void Reactor::wake_trampoline(void* ctx) noexcept {
@@ -197,19 +224,18 @@ void Reactor::wake_trampoline(void* ctx) noexcept {
 }
 
 void Reactor::notify_wake() noexcept {
-    if (is_fork_poisoned_fast()) {
-        return;
-    }
-    if (closed_.load(std::memory_order_acquire)) {
+    inflight_api_refs_.fetch_add(1u, std::memory_order_seq_cst);
+    if (closed_.load(std::memory_order_seq_cst) || is_fork_poisoned_fast()) {
+        inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
         return;
     }
     // Coalesce redundant wakeups; seq_cst pairs with poll_once()'s Dekker store(false).
-    if (wake_pending_.exchange(true, std::memory_order_seq_cst)) {
-        return;
+    if (!wake_pending_.exchange(true, std::memory_order_seq_cst)) {
+        wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
+        // Single non-blocking kernel trigger (0 locks, 0 allocs, 0 slc_* calls, 0 inline resumes).
+        detail::backend_trigger_wake(backend_, native_handle_.load(std::memory_order_acquire));
     }
-    wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
-    // Single non-blocking kernel trigger (0 locks, 0 allocs, 0 slc_* calls, 0 inline resumes).
-    detail::backend_trigger_wake(backend_, native_handle_);
+    inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
 }
 
 void Reactor::enqueue_cancel(IoOpNode* op) noexcept {
@@ -291,7 +317,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     FdSlot& s = slots_[slot_idx];
@@ -302,7 +328,7 @@ FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) noexcept {
 }
 
 const FdSlot* Reactor::get_slot(uint32_t slot_idx, uint32_t gen) const noexcept {
-    if (slots_ == nullptr || slot_idx >= slot_cap_) {
+    if (slots_ == nullptr || slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
         return nullptr;
     }
     const FdSlot& s = slots_[slot_idx];
@@ -431,7 +457,9 @@ std::size_t Reactor::drain_resume_queue() noexcept {
 }
 
 cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeout_ms) noexcept {
-    if (!valid()) {
+    // Allow draining poll during NetLoop::shutdown() while closing_ == true (only reject closed/invalid).
+    if (closed_.load(std::memory_order_acquire) ||
+        !is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire))) {
         return cxx::Error::invalid_arg;
     }
     if (is_fork_poisoned()) {
@@ -458,22 +486,28 @@ void Reactor::spin_drain_external_refs() noexcept {
 }
 
 void Reactor::finalize_close() noexcept {
-    closed_.store(true, std::memory_order_release);
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    // Drain all concurrent cross-thread notify_wake() / try_stats() calls before destroying backend/handle.
+    while (inflight_api_refs_.load(std::memory_order_seq_cst) != 0u) {
+        cxx::coro::detail::cpu_relax();
+    }
+    NativeReactorHandle h = native_handle_.exchange(kInvalidReactorHandle, std::memory_order_acq_rel);
     if (backend_ != nullptr) {
-        detail::backend_destroy(*this, backend_, native_handle_, false);
+        detail::backend_destroy(*this, backend_, h, false);
         backend_ = nullptr;
     }
-    native_handle_ = kInvalidReactorHandle;
     release_slot_storage();
 }
 
 void Reactor::mark_fork_closed() noexcept {
-    closed_.store(true, std::memory_order_release);
+    closing_.store(true, std::memory_order_release);
+    closed_.store(true, std::memory_order_seq_cst);
+    NativeReactorHandle h = native_handle_.exchange(kInvalidReactorHandle, std::memory_order_acq_rel);
     if (backend_ != nullptr) {
-        detail::backend_destroy(*this, backend_, native_handle_, true);
+        detail::backend_destroy(*this, backend_, h, true);
         backend_ = nullptr;
     }
-    native_handle_ = kInvalidReactorHandle;
     active_fds_.store(0u, std::memory_order_relaxed);
     active_ops_.store(0u, std::memory_order_relaxed);
     release_slot_storage();
@@ -484,7 +518,7 @@ void Reactor::release_slot_storage() noexcept {
         delete[] slots_;
     }
     slots_ = nullptr;
-    slot_cap_ = 0u;
+    slot_cap_.store(0u, std::memory_order_relaxed);
     owns_slots_ = false;
     free_head_ = kInvalidSlot;
     deferred_free_head_ = kInvalidSlot;

@@ -93,24 +93,67 @@ bool create_loopback_wake_pair(SOCKET& out_rx, SOCKET& out_tx, int32_t& out_os_e
         }
     }
 
-    WSAPOLLFD pfd{};
-    pfd.fd = listener;
-    pfd.events = POLLIN;
-    const int prc = ::WSAPoll(&pfd, 1u, 1000);
-    if (prc <= 0) {
-        out_os_err = (prc < 0) ? ::WSAGetLastError() : WSAETIMEDOUT;
+    struct sockaddr_in tx_local{};
+    int tx_local_len = static_cast<int>(sizeof(tx_local));
+    if (::getsockname(tx, reinterpret_cast<struct sockaddr*>(&tx_local), &tx_local_len) == SOCKET_ERROR ||
+        tx_local.sin_family != AF_INET || tx_local.sin_port == 0u) {
+        out_os_err = ::WSAGetLastError();
+        if (out_os_err == 0) {
+            out_os_err = WSAEADDRNOTAVAIL;
+        }
         (void)::closesocket(tx);
         (void)::closesocket(listener);
         return false;
     }
 
-    SOCKET rx = ::accept(listener, nullptr, nullptr);
-    (void)::closesocket(listener);
-    if (rx == INVALID_SOCKET) {
-        out_os_err = ::WSAGetLastError();
-        (void)::closesocket(tx);
-        return false;
+    SOCKET rx = INVALID_SOCKET;
+    const uint64_t deadline_ns = slc_monotonic_now_ns() + 1000000000ULL;
+    for (;;) {
+        const uint64_t now = slc_monotonic_now_ns();
+        if (now >= deadline_ns) {
+            out_os_err = WSAETIMEDOUT;
+            (void)::closesocket(tx);
+            (void)::closesocket(listener);
+            return false;
+        }
+        const uint64_t rem_ms_u64 = (deadline_ns - now + 999999ULL) / 1000000ULL;
+        const int rem_ms = (rem_ms_u64 > 1000ULL) ? 1000 : static_cast<int>(rem_ms_u64);
+        WSAPOLLFD pfd{};
+        pfd.fd = listener;
+        pfd.events = POLLIN;
+        const int prc = ::WSAPoll(&pfd, 1u, rem_ms);
+        if (prc <= 0) {
+            out_os_err = (prc < 0) ? ::WSAGetLastError() : WSAETIMEDOUT;
+            (void)::closesocket(tx);
+            (void)::closesocket(listener);
+            return false;
+        }
+
+        struct sockaddr_in peer{};
+        int peer_len = static_cast<int>(sizeof(peer));
+        SOCKET cand = ::accept(listener, reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
+        if (cand == INVALID_SOCKET) {
+            const int aerr = ::WSAGetLastError();
+            if (aerr == WSAEWOULDBLOCK) {
+                continue;
+            }
+            out_os_err = aerr;
+            (void)::closesocket(tx);
+            (void)::closesocket(listener);
+            return false;
+        }
+        // Validate accepted peer matches tx's exact loopback IP + ephemeral port
+        // to reject any unrelated local process connecting to the temporary listener.
+        if (peer_len >= static_cast<int>(sizeof(peer)) &&
+            peer.sin_family == AF_INET &&
+            peer.sin_addr.s_addr == tx_local.sin_addr.s_addr &&
+            peer.sin_port == tx_local.sin_port) {
+            rx = cand;
+            break;
+        }
+        (void)::closesocket(cand);
     }
+    (void)::closesocket(listener);
     if (!set_socket_nonblock_and_noinherit(rx, out_os_err)) {
         (void)::closesocket(rx);
         (void)::closesocket(tx);
@@ -127,13 +170,13 @@ bool create_loopback_wake_pair(SOCKET& out_rx, SOCKET& out_tx, int32_t& out_os_e
     return true;
 }
 
-void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
+bool handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
     IoOpNode* const op = slot.read_op;
     if (op == nullptr) {
-        return;
+        return false;
     }
     if (op->state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::armed)) {
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::wait_readable) {
@@ -143,8 +186,9 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, true, false, cxx::Error::internal, 0, 0u, kInvalidSocket);
+            return true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::accept) {
@@ -152,7 +196,7 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
         const bool nodelay = (op->flags & 1u) != 0u;
         const SocketResult sr = SocketApi::accept_nonblock(slot.fd, peer_ep, nodelay);
         if (sr.has_error && sr.err == cxx::Error::busy) {
-            return;
+            return false;
         }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
@@ -160,18 +204,19 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, true, sr.has_error, sr.err, sr.os_err, 0u, sr.fd);
+            return true;
         } else if (!sr.has_error && is_valid_socket(sr.fd)) {
             int32_t close_err = 0;
             (void)SocketApi::close_raw(sr.fd, close_err);
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::accept_uds) {
         auto* peer_addr = static_cast<UnixAddress*>(op->addr_ptr);
         const SocketResult sr = SocketApi::accept_uds_nonblock(slot.fd, peer_addr);
         if (sr.has_error && sr.err == cxx::Error::busy) {
-            return;
+            return false;
         }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
@@ -179,11 +224,12 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, true, sr.has_error, sr.err, sr.os_err, 0u, sr.fd);
+            return true;
         } else if (!sr.has_error && is_valid_socket(sr.fd)) {
             int32_t close_err = 0;
             (void)SocketApi::close_raw(sr.fd, close_err);
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::recv_from) {
@@ -193,7 +239,7 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
         auto rr = SocketApi::recvfrom_nonblock(
             slot.fd, op->buf_ptr, op->buf_len, local_peer, local_trunc, os_err);
         if (!rr.has_value() && rr.error() == cxx::Error::busy) {
-            return;
+            return false;
         }
         const bool has_err = !rr.has_value();
         const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
@@ -212,6 +258,7 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
             }
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, true, has_err, local_err, os_err, local_bytes, kInvalidSocket, local_flags);
+            return true;
         } else if (!has_err) {
             if (op->addr_ptr != nullptr) {
                 *static_cast<SocketAddr*>(op->addr_ptr) = local_peer;
@@ -220,14 +267,14 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
             op->result_bytes = local_bytes;
             op->io_transferred_before_cancel = true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::read) {
         int32_t os_err = 0;
         auto rr = SocketApi::recv_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
         if (!rr.has_value() && rr.error() == cxx::Error::busy) {
-            return;
+            return false;
         }
         const bool has_err = !rr.has_value();
         const cxx::Error local_err = has_err ? rr.error() : cxx::Error::internal;
@@ -242,20 +289,42 @@ void handle_read_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, true, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+            return true;
         } else if (!has_err && local_bytes > 0u) {
             op->result_bytes = local_bytes;
             op->io_transferred_before_cancel = true;
         }
     }
+    return false;
 }
 
-void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
+bool handle_write_ready(Reactor& r, FdSlot& slot, bool hup_only) noexcept {
     IoOpNode* const op = slot.write_op;
     if (op == nullptr) {
-        return;
+        return false;
     }
     if (op->state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::armed)) {
-        return;
+        return false;
+    }
+
+    // WSAPoll reports POLLHUP even on peer half-close (SD_SEND) while our send buffer
+    // is still full. For non-connect writes with POLLHUP only (no POLLOUT/POLLERR),
+    // avoid spinning when SO_ERROR == 0.
+    if (hup_only && op->kind != IoOpKind::connect && op->kind != IoOpKind::connect_uds) {
+        int32_t so_err = 0;
+        const cxx::Status sst = SocketApi::check_so_error(slot.fd, so_err);
+        if (sst.has_value()) {
+            return false;
+        }
+        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+        if (op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReactorAccess::complete_op_won_by_reactor(
+                r, slot, op, false, true, sst.error(), so_err, 0u, kInvalidSocket);
+            return true;
+        }
+        return false;
     }
 
     if (op->kind == IoOpKind::wait_writable) {
@@ -265,8 +334,9 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, false, false, cxx::Error::internal, 0, 0u, kInvalidSocket);
+            return true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::connect || op->kind == IoOpKind::connect_uds) {
@@ -280,8 +350,9 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, false, has_err, local_err, os_err, 0u, kInvalidSocket);
+            return true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::send_to) {
@@ -292,14 +363,15 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                     std::memory_order_acq_rel, std::memory_order_acquire)) {
                 ReactorAccess::complete_op_won_by_reactor(
                     r, slot, op, false, true, cxx::Error::invalid_arg, WSAEINVAL, 0u, kInvalidSocket);
+                return true;
             }
-            return;
+            return false;
         }
         const SocketAddr peer = *static_cast<const SocketAddr*>(op->addr_ptr);
         int32_t os_err = 0;
         auto wr = SocketApi::sendto_nonblock(slot.fd, op->buf_ptr, op->buf_len, peer, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
-            return;
+            return false;
         }
         const bool has_err = !wr.has_value();
         const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
@@ -314,11 +386,12 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+            return true;
         } else if (!has_err) {
             op->result_bytes = local_bytes;
             op->io_transferred_before_cancel = true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::writev) {
@@ -326,7 +399,7 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
         auto wr = SocketApi::writev_nonblock(
             slot.fd, static_cast<const IoVec*>(op->buf_ptr), op->buf_len, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
-            return;
+            return false;
         }
         const bool has_err = !wr.has_value();
         const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
@@ -341,18 +414,19 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+            return true;
         } else if (!has_err && local_bytes > 0u) {
             op->result_bytes = local_bytes;
             op->io_transferred_before_cancel = true;
         }
-        return;
+        return false;
     }
 
     if (op->kind == IoOpKind::write) {
         int32_t os_err = 0;
         auto wr = SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
-            return;
+            return false;
         }
         const bool has_err = !wr.has_value();
         const cxx::Error local_err = has_err ? wr.error() : cxx::Error::internal;
@@ -367,11 +441,13 @@ void handle_write_ready(Reactor& r, FdSlot& slot) noexcept {
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
             ReactorAccess::complete_op_won_by_reactor(
                 r, slot, op, false, has_err, local_err, os_err, local_bytes, kInvalidSocket);
+            return true;
         } else if (!has_err && local_bytes > 0u) {
             op->result_bytes = local_bytes;
             op->io_transferred_before_cancel = true;
         }
     }
+    return false;
 }
 
 } // namespace
@@ -444,10 +520,34 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
     return cxx::Status::ok();
 }
 
-void backend_destroy(Reactor& /*r*/, ReactorBackend* backend,
+void backend_destroy(Reactor& r, ReactorBackend* backend,
                      NativeReactorHandle& handle,
-                     bool /*fork_poisoned*/) noexcept {
+                     bool fork_poisoned) noexcept {
     if (backend != nullptr) {
+        if (!fork_poisoned && backend->active_slots != nullptr) {
+            FdSlot* const slots = ReactorAccess::slots(r);
+            const uint32_t cap = ReactorAccess::slot_cap(r);
+            if (slots != nullptr) {
+                auto retire_op = [](IoOpNode*& op) noexcept {
+                    if (op != nullptr) {
+                        IoOpNode* const node = op;
+                        op = nullptr;
+                        node->cancel_reg.unregister();
+                        node->has_error = true;
+                        node->result_err = cxx::Error::cancelled;
+                        node->result_os_err = WSAECANCELLED;
+                        node->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                    }
+                };
+                for (uint32_t i = 0u; i < backend->active_count; ++i) {
+                    const uint32_t sidx = backend->active_slots[i];
+                    if (sidx < cap) {
+                        retire_op(slots[sidx].read_op);
+                        retire_op(slots[sidx].write_op);
+                    }
+                }
+            }
+        }
         if (backend->wake_rx != INVALID_SOCKET) {
             (void)::closesocket(backend->wake_rx);
             backend->wake_rx = INVALID_SOCKET;
@@ -669,7 +769,11 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
     }
 
     std::size_t dispatched = 0u;
-    if ((b->poll_fds[0].revents & POLLIN) != 0) {
+    const SHORT wake_rev = b->poll_fds[0].revents;
+    if ((wake_rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        return cxx::Error::internal;
+    }
+    if ((wake_rev & POLLIN) != 0) {
         char drain[64];
         while (::recv(b->wake_rx, drain, static_cast<int>(sizeof(drain)), 0) > 0) {
         }
@@ -685,6 +789,31 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
         const uint32_t sidx = b->poll_slot_idx[i];
         const uint32_t sgen = b->poll_slot_gen[i];
         if ((rev & POLLNVAL) != 0) {
+            FdSlot* const slot = r.get_slot(sidx, sgen);
+            if (slot != nullptr) {
+                if (slot->read_op != nullptr) {
+                    IoOpNode* const op = slot->read_op;
+                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                    if (op->state.compare_exchange_strong(
+                            expected, static_cast<uint8_t>(IoOpState::completed),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        ReactorAccess::complete_op_won_by_reactor(
+                            r, *slot, op, true, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
+                        ++dispatched;
+                    }
+                }
+                if (slot->write_op != nullptr) {
+                    IoOpNode* const op = slot->write_op;
+                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                    if (op->state.compare_exchange_strong(
+                            expected, static_cast<uint8_t>(IoOpState::completed),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        ReactorAccess::complete_op_won_by_reactor(
+                            r, *slot, op, false, true, cxx::Error::invalid_arg, WSAEBADF, 0u, kInvalidSocket);
+                        ++dispatched;
+                    }
+                }
+            }
             ReactorAccess::add_stale_drops(r, uint64_t{1u});
             continue;
         }
@@ -694,15 +823,18 @@ cxx::Expected<std::size_t, cxx::Error> backend_wait_and_dispatch(
             FdSlot* const slot = r.get_slot(sidx, sgen);
             if (slot != nullptr && slot->read_op != nullptr &&
                 (slot->flags & kSlotReadSuspended) == 0u) {
-                handle_read_ready(r, *slot);
-                ++dispatched;
+                if (handle_read_ready(r, *slot)) {
+                    ++dispatched;
+                }
             }
         }
         if ((rev & (POLLOUT | POLLERR | POLLHUP)) != 0) {
             FdSlot* const slot = r.get_slot(sidx, sgen);
             if (slot != nullptr && slot->write_op != nullptr) {
-                handle_write_ready(r, *slot);
-                ++dispatched;
+                const bool hup_only = (rev & (POLLOUT | POLLERR)) == 0 && (rev & POLLHUP) != 0;
+                if (handle_write_ready(r, *slot, hup_only)) {
+                    ++dispatched;
+                }
             }
         }
     }

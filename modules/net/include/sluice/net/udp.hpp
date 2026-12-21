@@ -248,7 +248,7 @@ public:
     using result_type = cxx::Expected<UdpRecvResult, cxx::Error>;
 
     UdpRecvFromAwaiter(UdpSocket& sock, cxx::Span<std::byte> buf, cxx::coro::CancelToken cancel) noexcept
-        : sock_(&sock), buf_(buf), cancel_(cancel) {
+        : sock_(&sock), loop_(sock.loop()), buf_(buf), cancel_(cancel) {
         op_.kind = IoOpKind::recv_from;
         op_.buf_ptr = buf.data();
         op_.buf_len = buf.size();
@@ -259,6 +259,7 @@ public:
     UdpRecvFromAwaiter& operator=(const UdpRecvFromAwaiter&) = delete;
     UdpRecvFromAwaiter(UdpRecvFromAwaiter&& other) noexcept
         : sock_(other.sock_),
+          loop_(other.loop_),
           buf_(other.buf_),
           cancel_(other.cancel_),
           peer_(other.peer_),
@@ -274,6 +275,7 @@ public:
         op_.buf_len = buf_.size();
         op_.addr_ptr = &peer_;
         other.sock_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -288,7 +290,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (sock_ == nullptr || !sock_->valid()) {
@@ -297,6 +299,7 @@ public:
             return true;
         }
         NetLoop* const loop = sock_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -334,6 +337,11 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = sock_->loop();
+        const uint32_t slot_idx = sock_->slot_index();
+        const uint32_t slot_gen = sock_->slot_generation();
+        loop_ = loop;
+        sock_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::recv_from;
         op_.buf_ptr = buf_.data();
@@ -341,8 +349,7 @@ public:
         op_.addr_ptr = &peer_;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return sock_->loop()->reactor().arm_op(
-            sock_->slot_index(), sock_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -353,9 +360,6 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (sock_ != nullptr) {
-            sock_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -368,6 +372,7 @@ public:
 
 private:
     UdpSocket*             sock_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::Span<std::byte>   buf_{};
     cxx::coro::CancelToken cancel_{};
     SocketAddr             peer_{};
@@ -384,7 +389,7 @@ public:
 
     UdpSendToAwaiter(UdpSocket& sock, cxx::Span<const std::byte> buf,
                      SocketAddr peer, cxx::coro::CancelToken cancel) noexcept
-        : sock_(&sock), buf_(buf), peer_(peer), cancel_(cancel) {
+        : sock_(&sock), loop_(sock.loop()), buf_(buf), peer_(peer), cancel_(cancel) {
         op_.kind = IoOpKind::send_to;
         op_.buf_ptr = const_cast<std::byte*>(buf.data());
         op_.buf_len = buf.size();
@@ -395,6 +400,7 @@ public:
     UdpSendToAwaiter& operator=(const UdpSendToAwaiter&) = delete;
     UdpSendToAwaiter(UdpSendToAwaiter&& other) noexcept
         : sock_(other.sock_),
+          loop_(other.loop_),
           buf_(other.buf_),
           peer_(other.peer_),
           cancel_(other.cancel_),
@@ -410,6 +416,7 @@ public:
         op_.buf_len = buf_.size();
         op_.addr_ptr = &peer_;
         other.sock_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
         other.immediate_ok_ = false;
     }
@@ -424,7 +431,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (sock_ == nullptr || !sock_->valid() || !peer_.valid()) {
@@ -433,6 +440,7 @@ public:
             return true;
         }
         NetLoop* const loop = sock_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -470,6 +478,11 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = sock_->loop();
+        const uint32_t slot_idx = sock_->slot_index();
+        const uint32_t slot_gen = sock_->slot_generation();
+        loop_ = loop;
+        sock_ = nullptr; // Decouple from wrapper lifetime before arming (Issue #72 #2)
         op_.reset_for_arm();
         op_.kind = IoOpKind::send_to;
         op_.buf_ptr = const_cast<std::byte*>(buf_.data());
@@ -477,8 +490,7 @@ public:
         op_.addr_ptr = &peer_;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return sock_->loop()->reactor().arm_op(
-            sock_->slot_index(), sock_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -489,9 +501,6 @@ public:
             return immediate_err_;
         }
         op_.cancel_reg.unregister();
-        if (sock_ != nullptr) {
-            sock_->set_last_os_error(op_.result_os_err);
-        }
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -500,6 +509,7 @@ public:
 
 private:
     UdpSocket*                 sock_ = nullptr;
+    NetLoop*                   loop_ = nullptr;
     cxx::Span<const std::byte> buf_{};
     SocketAddr                 peer_{};
     cxx::coro::CancelToken     cancel_{};
@@ -515,7 +525,7 @@ public:
     using result_type = cxx::Status;
 
     UdpWaitReadableAwaiter(UdpSocket& sock, cxx::coro::CancelToken cancel) noexcept
-        : sock_(&sock), cancel_(cancel) {
+        : sock_(&sock), loop_(sock.loop()), cancel_(cancel) {
         op_.kind = IoOpKind::wait_readable;
     }
 
@@ -523,6 +533,7 @@ public:
     UdpWaitReadableAwaiter& operator=(const UdpWaitReadableAwaiter&) = delete;
     UdpWaitReadableAwaiter(UdpWaitReadableAwaiter&& other) noexcept
         : sock_(other.sock_),
+          loop_(other.loop_),
           cancel_(other.cancel_),
           op_(),
           immediate_err_(other.immediate_err_),
@@ -531,6 +542,7 @@ public:
                static_cast<uint8_t>(IoOpState::idle));
         op_.kind = IoOpKind::wait_readable;
         other.sock_ = nullptr;
+        other.loop_ = nullptr;
         other.immediate_done_ = false;
     }
     UdpWaitReadableAwaiter& operator=(UdpWaitReadableAwaiter&&) = delete;
@@ -544,7 +556,7 @@ public:
 
     void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
     [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
-    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : nullptr; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (sock_ == nullptr || !sock_->valid()) {
@@ -553,6 +565,7 @@ public:
             return true;
         }
         NetLoop* const loop = sock_->loop();
+        loop_ = loop;
         if (loop->is_fork_poisoned()) {
             immediate_err_ = cxx::Error::fork_poisoned;
             immediate_done_ = true;
@@ -578,12 +591,16 @@ public:
     }
 
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = sock_->loop();
+        const uint32_t slot_idx = sock_->slot_index();
+        const uint32_t slot_gen = sock_->slot_generation();
+        loop_ = loop;
+        sock_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::wait_readable;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        return sock_->loop()->reactor().arm_op(
-            sock_->slot_index(), sock_->slot_generation(), &op_);
+        return loop->reactor().arm_op(slot_idx, slot_gen, &op_);
     }
 
     [[nodiscard]] result_type await_resume() noexcept {
@@ -599,6 +616,7 @@ public:
 
 private:
     UdpSocket*             sock_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     cxx::coro::CancelToken cancel_{};
     IoOpNode               op_{};
     cxx::Error             immediate_err_ = cxx::Error::internal;

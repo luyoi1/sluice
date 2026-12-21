@@ -28,10 +28,15 @@ namespace net {
  */
 template <std::size_t SlabBytes, std::size_t SlabCount>
 class FixedSlabPool {
+    static constexpr std::size_t kMaxSizeT = ~static_cast<std::size_t>(0u);
     static_assert(SlabBytes >= sizeof(void*), "SlabBytes must fit an intrusive free-list pointer");
     static_assert(SlabCount >= 1u, "SlabCount must be >= 1");
+    static_assert(SlabBytes <= kMaxSizeT - 63u,
+                  "FixedSlabPool SlabBytes alignment stride overflows size_t");
 
     static constexpr std::size_t kSlabStride = (SlabBytes + 63u) & ~static_cast<std::size_t>(63u);
+    static_assert(kSlabStride >= SlabBytes && SlabCount <= kMaxSizeT / kSlabStride,
+                  "FixedSlabPool storage size (SlabCount * kSlabStride) overflows size_t");
 
 public:
     FixedSlabPool() noexcept {

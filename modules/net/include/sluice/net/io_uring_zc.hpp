@@ -185,6 +185,10 @@ public:
     }
 
     bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::read;
         op_.flags = kIoOpFlagUsePbufRing;
@@ -193,8 +197,7 @@ public:
         op_.buf_len = max_bytes_;
         op_.coro = h;
         op_.cancel_token = cancel_;
-        if (stream_->loop()->reactor().arm_op(
-                stream_->slot_index(), stream_->slot_generation(), &op_)) {
+        if (loop->reactor().arm_op(slot_idx, slot_gen, &op_)) {
             return true;
         }
         done_ = true;
@@ -277,6 +280,10 @@ public:
     }
 
     bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::write;
         op_.flags = kIoOpFlagSendZc;
@@ -284,8 +291,7 @@ public:
         op_.buf_len = buf_.size();
         op_.coro = h;
         op_.cancel_token = cancel_;
-        if (stream_->loop()->reactor().arm_op(
-                stream_->slot_index(), stream_->slot_generation(), &op_)) {
+        if (loop->reactor().arm_op(slot_idx, slot_gen, &op_)) {
             return true;
         }
         done_ = true;

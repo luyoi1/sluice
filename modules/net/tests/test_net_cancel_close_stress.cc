@@ -1,10 +1,12 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -623,27 +625,134 @@ void test_wait_readable_cancel_reason_preserved() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_wait_readable_cancel_vs_ready_path3() noexcept {
+    // Deterministically exercise IOCP Path 3 (kernel readiness completes BEFORE
+    // drain_cancel_queue() pops the cancelled op) and verify wait_readable returns
+    // the cancel reason rather than Status::ok().
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    auto ep = listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TcpStream srv, cli;
+    establish_pair(loop, *listener, *ep, srv, cli);
+
+    cxx::coro::CancelSource cs;
+    TaskRunner<cxx::Status> wt;
+    wt.start(wait_readable_one(srv, cs.token()));
+    NET_TEST_CHECK(!wt.is_done());
+
+    const char byte = 'X';
+    auto wr = cli.try_write(cxx::Span<const std::byte>(
+        reinterpret_cast<const std::byte*>(&byte), 1u));
+    NET_TEST_CHECK(wr.has_value() && *wr == 1u);
+
+    // Cancel BEFORE wait_and_dispatch() dequeues the readiness packet.
+    (void)cs.request_cancel(cxx::Error::timeout);
+    (void)loop.reactor().wait_and_dispatch(50);
+    (void)loop.reactor().drain_cancel_queue();
+    (void)loop.reactor().drain_local_ready_queue();
+    while (!wt.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto res = wt.take_result();
+    NET_TEST_CHECK(!res.has_value() && res.error() == cxx::Error::timeout);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(listener->close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
+    // Verify destroying a standalone Reactor while an overlapped IRP is still in
+    // flight cancels + drains the IRP before freeing OVERLAPPED storage (no heap UAF).
+    // Keep a separate Reactor alive solely to keep WinSock initialized across cleanup.
+    Reactor wsa_keepalive;
+    NET_TEST_CHECK(wsa_keepalive.init().has_value());
+
+    SocketResult lsr = SocketApi::create_tcp(4u);
+    NET_TEST_CHECK(!lsr.has_error);
+    int32_t os_err = 0;
+    ListenOptions lopts{};
+    NET_TEST_CHECK(SocketApi::bind_and_listen(lsr.fd, Endpoint::loopback_v4(0u), lopts, os_err).has_value());
+    auto lep = SocketApi::local_endpoint(lsr.fd, os_err);
+    NET_TEST_CHECK(lep.has_value());
+
+    SocketResult csr = SocketApi::create_tcp(4u);
+    NET_TEST_CHECK(!csr.has_error);
+    bool in_prog = false;
+    NET_TEST_CHECK(SocketApi::connect_nonblock(csr.fd, *lep, in_prog, os_err).has_value());
+
+    SocketResult asr{};
+    for (int i = 0; i < 200; ++i) {
+        asr = SocketApi::accept_nonblock(lsr.fd, nullptr, true);
+        if (!asr.has_error) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    NET_TEST_CHECK(!asr.has_error);
+
+    std::byte buf[64]{};
+    IoOpNode op{};
+    {
+        Reactor r;
+        NET_TEST_CHECK(r.init().has_value());
+        uint32_t gen = 0u;
+        auto slot = r.register_fd(asr.fd, false, gen, 4u, false);
+        NET_TEST_CHECK(slot.has_value());
+
+        op.reset_for_arm();
+        op.kind = IoOpKind::read;
+        op.buf_ptr = buf;
+        op.buf_len = sizeof(buf);
+        const bool armed = r.arm_op(*slot, gen, &op);
+        NET_TEST_CHECK(armed);
+        NET_TEST_CHECK(r.active_ops() == 1u);
+        // Intentionally destroy `r` without calling close_fd()/shutdown().
+    }
+    NET_TEST_CHECK(op.state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::retired));
+    NET_TEST_CHECK(op.has_error && op.result_err == cxx::Error::cancelled);
+
+    // On IOCP, ~Reactor() cancelled and closed asr.fd to drain its live IRP.
+    if (Reactor::backend_kind() != ReactorBackendKind::iocp) {
+        (void)SocketApi::close_raw(asr.fd, os_err);
+    }
+    (void)SocketApi::close_raw(csr.fd, os_err);
+    (void)SocketApi::close_raw(lsr.fd, os_err);
+    NET_TEST_CHECK(wsa_keepalive.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/9] concurrent_cancel_read_write_udp\n");
+    std::fprintf(stderr, "  [1/11] concurrent_cancel_read_write_udp\n");
     test_concurrent_cancel_read_write_udp();
-    std::fprintf(stderr, "  [2/9] abrupt_close_full_duplex_inflight\n");
+    std::fprintf(stderr, "  [2/11] abrupt_close_full_duplex_inflight\n");
     test_abrupt_close_full_duplex_inflight();
-    std::fprintf(stderr, "  [3/9] accept_cancel_vs_connect_race\n");
+    std::fprintf(stderr, "  [3/11] accept_cancel_vs_connect_race\n");
     test_accept_cancel_vs_connect_race();
-    std::fprintf(stderr, "  [4/9] connect_cancel_and_close\n");
+    std::fprintf(stderr, "  [4/11] connect_cancel_and_close\n");
     test_connect_cancel_and_close();
-    std::fprintf(stderr, "  [5/9] mid_op_suspend_resume_read\n");
+    std::fprintf(stderr, "  [5/11] mid_op_suspend_resume_read\n");
     test_mid_op_suspend_resume_read();
-    std::fprintf(stderr, "  [6/9] saturated_writev_all\n");
+    std::fprintf(stderr, "  [6/11] saturated_writev_all\n");
     test_saturated_writev_all();
-    std::fprintf(stderr, "  [7/9] win32_handle_leak_gate\n");
+    std::fprintf(stderr, "  [7/11] win32_handle_leak_gate\n");
     test_win32_handle_leak_gate();
-    std::fprintf(stderr, "  [8/9] accept_suspend_resume_handle_leak\n");
+    std::fprintf(stderr, "  [8/11] accept_suspend_resume_handle_leak\n");
     test_accept_suspend_resume_handle_leak();
-    std::fprintf(stderr, "  [9/9] wait_readable_cancel_reason_preserved\n");
+    std::fprintf(stderr, "  [9/11] wait_readable_cancel_reason_preserved\n");
     test_wait_readable_cancel_reason_preserved();
+    std::fprintf(stderr, "  [10/11] wait_readable_cancel_vs_ready_path3\n");
+    test_wait_readable_cancel_vs_ready_path3();
+    std::fprintf(stderr, "  [11/11] standalone_reactor_dtor_with_inflight_irp\n");
+    test_standalone_reactor_dtor_with_inflight_irp();
     std::printf("test_net_cancel_close_stress PASS (%s)\n", Reactor::backend_name());
     return 0;
 }

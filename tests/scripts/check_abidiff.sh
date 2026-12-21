@@ -63,6 +63,11 @@ PY
 fi
 
 if [[ $# -eq 1 ]]; then
+  HOST_ARCH="$(uname -m)"
+  if [[ "$HOST_ARCH" != "x86_64" && "$HOST_ARCH" != "amd64" ]]; then
+    echo "SKIP: default SLUICE_1.7 baseline is x86_64-only (host arch: $HOST_ARCH); pass an explicit baseline path." >&2
+    exit 0
+  fi
   BASELINE="$DEFAULT_BASELINE"
   CANDIDATE="$1"
 elif [[ $# -ge 2 && $# -le 3 ]]; then

@@ -190,3 +190,63 @@ async fn test_tokio_cancel_and_slot_reuse_storm() {
 
     driver.close().await.unwrap();
 }
+
+fn noop_waker() -> std::task::Waker {
+    use core::task::{RawWaker, RawWakerVTable};
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(core::ptr::null(), &VTABLE)
+    }
+    unsafe fn wake(_: *const ()) {}
+    unsafe fn wake_by_ref(_: *const ()) {}
+    unsafe fn drop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+    unsafe { std::task::Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_driver_drop_after_immediate_cancel_drains_cq() {
+    use core::future::Future;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+    let waker = noop_waker();
+
+    // Repeatedly arm pending ops, cancel via Future::drop, and immediately drop
+    // TokioCqDriver without close().await so CqSlabInner::drop must drain until
+    // slc_cq_destroy() returns SLC_OK rather than leaking/UAFing on SLC_ERR_BUSY.
+    for i in 0..200u32 {
+        let blocker_l = gate.acquire_sync(64, LaneClass::Fast, i).unwrap();
+        let blocker_p = lane.try_acquire_permit(LaneClass::Fast, i).unwrap().unwrap();
+
+        let driver = TokioCqDriver::new(16).unwrap();
+        let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, i);
+        let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, i);
+        let s_fut = driver.sleep_ms(&eng, 5000);
+
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut g_fut = Box::pin(g_fut);
+        let mut l_fut = Box::pin(l_fut);
+        let mut s_fut = Box::pin(s_fut);
+
+        assert!(g_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(l_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(s_fut.as_mut().poll(&mut cx).is_pending());
+
+        drop(g_fut);
+        drop(l_fut);
+        drop(s_fut);
+        drop(driver);
+
+        drop(blocker_p);
+        drop(blocker_l);
+    }
+
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}

@@ -1,4 +1,5 @@
-//! Tokio `AsyncFd` CompletionQueue driver with heap-stable `OpSlot` slab and
+//! Cross-platform Tokio CompletionQueue driver (`AsyncFd` on Unix, `Notify` on
+//! non-Unix targets such as Windows) with heap-stable `OpSlot` slab and
 //! zero-spin `Drop` cancellation.
 
 use core::ffi::c_void;
@@ -9,10 +10,12 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use sluice_sys::*;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -22,149 +25,195 @@ use crate::{
     ByteGate, Engine, EngineInner, GateInner, LaneClass, LaneInner, Lease, Permit, TokenLane,
 };
 
-// Minimal POSIX extern declarations (avoids adding `libc` dependency).
-extern "C" {
-    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
-    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
-    fn close(fd: i32) -> i32;
+#[cfg(unix)]
+mod wake_impl {
+    use super::*;
+
+    // Minimal POSIX extern declarations (avoids adding `libc` dependency).
+    extern "C" {
+        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        fn eventfd(initval: u32, flags: i32) -> i32;
+        #[cfg(not(target_os = "linux"))]
+        fn pipe(fds: *mut i32) -> i32;
+        #[cfg(not(target_os = "linux"))]
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
     #[cfg(target_os = "linux")]
-    fn eventfd(initval: u32, flags: i32) -> i32;
-    #[cfg(not(target_os = "linux"))]
-    fn pipe(fds: *mut i32) -> i32;
-    #[cfg(not(target_os = "linux"))]
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-}
+    const EFD_NONBLOCK: i32 = 0o4000;
+    #[cfg(target_os = "linux")]
+    const EFD_CLOEXEC: i32 = 0o2000000;
 
-#[cfg(target_os = "linux")]
-const EFD_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "linux")]
-const EFD_CLOEXEC: i32 = 0o2000000;
+    #[cfg(all(
+        not(target_os = "linux"),
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
 
-#[cfg(all(
-    not(target_os = "linux"),
-    any(
+    #[cfg(not(any(
+        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly"
-    )
-))]
-const O_NONBLOCK: i32 = 0x0004;
+    )))]
+    compile_error!("Unsupported Unix target for O_NONBLOCK in tokio_cq");
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-)))]
-compile_error!("Unsupported Unix target for O_NONBLOCK in tokio_cq");
-
-struct WakeTransport {
-    rfd: RawFd,
-    wfd: RawFd,
-    notified: AtomicU8,
-}
-
-impl WakeTransport {
-    fn new() -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let efd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
-            if efd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                rfd: efd,
-                wfd: efd,
-                notified: AtomicU8::new(0),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut fds = [0i32; 2];
-            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            const F_GETFD: i32 = 1;
-            const F_SETFD: i32 = 2;
-            const F_GETFL: i32 = 3;
-            const F_SETFL: i32 = 4;
-            const FD_CLOEXEC: i32 = 1;
-            for fd in fds {
-                unsafe {
-                    let fd_fl = fcntl(fd, F_GETFD);
-                    let fl = fcntl(fd, F_GETFL);
-                    if fd_fl >= 0 {
-                        let _ = fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
-                    }
-                    if fl >= 0 {
-                        let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-                    }
-                }
-            }
-            Ok(Self {
-                rfd: fds[0],
-                wfd: fds[1],
-                notified: AtomicU8::new(0),
-            })
-        }
+    pub(super) struct WakeTransport {
+        rfd: RawFd,
+        wfd: RawFd,
+        notified: AtomicU8,
     }
 
-    /// Lock-free, alloc-free `IN_WAKE_FN`-safe wakeup callback.
-    unsafe extern "C" fn wake_fn(ctx: *mut c_void) {
-        let this = &*(ctx as *const WakeTransport);
-        if this.notified.swap(1, Ordering::AcqRel) == 0 {
+    impl WakeTransport {
+        pub(super) fn new() -> io::Result<Self> {
             #[cfg(target_os = "linux")]
             {
-                let val: u64 = 1;
-                let _ = write(this.wfd, (&val as *const u64).cast::<c_void>(), 8);
+                let efd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+                if efd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self {
+                    rfd: efd,
+                    wfd: efd,
+                    notified: AtomicU8::new(0),
+                })
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let b: u8 = 1;
-                let _ = write(this.wfd, (&b as *const u8).cast::<c_void>(), 1);
+                let mut fds = [0i32; 2];
+                if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                const F_GETFD: i32 = 1;
+                const F_SETFD: i32 = 2;
+                const F_GETFL: i32 = 3;
+                const F_SETFL: i32 = 4;
+                const FD_CLOEXEC: i32 = 1;
+                for fd in fds {
+                    unsafe {
+                        let fd_fl = fcntl(fd, F_GETFD);
+                        let fl = fcntl(fd, F_GETFL);
+                        if fd_fl >= 0 {
+                            let _ = fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
+                        }
+                        if fl >= 0 {
+                            let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                        }
+                    }
+                }
+                Ok(Self {
+                    rfd: fds[0],
+                    wfd: fds[1],
+                    notified: AtomicU8::new(0),
+                })
             }
+        }
+
+        /// Lock-free, alloc-free `IN_WAKE_FN`-safe wakeup callback.
+        pub(super) unsafe extern "C" fn wake_fn(ctx: *mut c_void) {
+            let this = &*(ctx as *const WakeTransport);
+            if this.notified.swap(1, Ordering::AcqRel) == 0 {
+                #[cfg(target_os = "linux")]
+                {
+                    let val: u64 = 1;
+                    let _ = write(this.wfd, (&val as *const u64).cast::<c_void>(), 8);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let b: u8 = 1;
+                    let _ = write(this.wfd, (&b as *const u8).cast::<c_void>(), 1);
+                }
+            }
+        }
+
+        pub(super) fn drain_fd(&self) {
+            let mut buf = [0u8; 128];
+            loop {
+                let n = unsafe { read(self.rfd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if (n as usize) < buf.len() {
+                    break;
+                }
+            }
+            let _ = self.notified.swap(0, Ordering::SeqCst);
         }
     }
 
-    fn drain_fd(&self) {
-        let mut buf = [0u8; 128];
-        loop {
-            let n = unsafe { read(self.rfd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            if (n as usize) < buf.len() {
-                break;
-            }
+    impl AsRawFd for WakeTransport {
+        fn as_raw_fd(&self) -> RawFd {
+            self.rfd
         }
-        let _ = self.notified.swap(0, Ordering::SeqCst);
     }
-}
 
-impl AsRawFd for WakeTransport {
-    fn as_raw_fd(&self) -> RawFd {
-        self.rfd
-    }
-}
-
-impl Drop for WakeTransport {
-    fn drop(&mut self) {
-        unsafe {
-            if self.wfd >= 0 && self.wfd != self.rfd {
-                let _ = close(self.wfd);
-            }
-            if self.rfd >= 0 {
-                let _ = close(self.rfd);
+    impl Drop for WakeTransport {
+        fn drop(&mut self) {
+            unsafe {
+                if self.wfd >= 0 && self.wfd != self.rfd {
+                    let _ = close(self.wfd);
+                }
+                if self.rfd >= 0 {
+                    let _ = close(self.rfd);
+                }
             }
         }
     }
 }
+
+#[cfg(not(unix))]
+mod wake_impl {
+    use super::*;
+
+    /// Non-Unix (e.g. Windows) wake transport backed by `tokio::sync::Notify`.
+    /// Requires no OS pipes/sockets/handles and never leaks handles.
+    pub(super) struct WakeTransport {
+        pub(super) notify: Notify,
+        pub(super) notified: AtomicU8,
+    }
+
+    impl WakeTransport {
+        pub(super) fn new() -> io::Result<Self> {
+            Ok(Self {
+                notify: Notify::new(),
+                notified: AtomicU8::new(0),
+            })
+        }
+
+        /// Non-blocking, alloc-free, unwind-guarded `IN_WAKE_FN`-safe callback.
+        pub(super) unsafe extern "C" fn wake_fn(ctx: *mut c_void) {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let this = &*(ctx as *const WakeTransport);
+                if this.notified.swap(1, Ordering::AcqRel) == 0 {
+                    this.notify.notify_one();
+                }
+            }));
+            if res.is_err() {
+                std::process::abort();
+            }
+        }
+
+        #[inline]
+        pub(super) fn clear_notified(&self) {
+            self.notified.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+use wake_impl::WakeTransport;
 
 /* --------------------------------------------------------------------------
  * Pre-allocated heap-stable OpSlot slab
@@ -313,19 +362,97 @@ unsafe impl Sync for CqSlabInner {}
 
 impl Drop for CqSlabInner {
     fn drop(&mut self) {
+        if self.cq.is_null() {
+            return;
+        }
         unsafe {
             let _ = slc_cq_close(self.cq);
         }
-        let _ = self.drain_events();
-        unsafe {
-            let _ = slc_cq_destroy(self.cq);
+        // Defensively cancel any still-active, un-cancelled slot before draining
+        // so the Lifetime C retry loop below cannot spin forever on SLC_ERR_BUSY.
+        let mut cancelled_indices: Vec<usize> = Vec::new();
+        let to_cancel: Vec<slc_op_t> = {
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            slab.slots
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    if slot.in_use && !slot.cq_done {
+                        slot.abandoned = true;
+                        slot.waker = None;
+                        if !slot.op.is_null() && !slot.cancelling {
+                            slot.cancelling = true;
+                            cancelled_indices.push(idx);
+                            return Some(slot.op);
+                        }
+                    }
+                    None
+                })
+                .collect()
+        };
+        for op in to_cancel {
+            unsafe {
+                let _ = slc_op_cancel(op);
+            }
+        }
+        if !cancelled_indices.is_empty() {
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            for idx in cancelled_indices {
+                if idx < slab.slots.len() && slab.slots[idx].in_use {
+                    slab.slots[idx].cancelling = false;
+                    if slab.slots[idx].cq_done {
+                        slab.release_slot(idx);
+                    }
+                }
+            }
+        }
+        // Per Lifetime C (sluice_c.h), slc_cq_destroy() returns SLC_ERR_BUSY
+        // immediately while any binding or queued event remains. Drain and retry
+        // up to a bounded limit until SLC_OK (or SLC_ERR_FORK_POISONED) before
+        // dropping `self.slab` (`slc_op_storage_t`) and `self.wake` (`wake_ctx`).
+        const MAX_DESTROY_RETRIES: u32 = 5_128; // 64 spins + 64 yields + ~5s sleep
+        let mut spins = 0u32;
+        let rc = loop {
+            let _ = self.drain_events();
+            let rc = unsafe { slc_cq_destroy(self.cq) };
+            match rc {
+                SLC_OK | SLC_ERR_FORK_POISONED => {
+                    self.cq = ptr::null_mut();
+                    break rc;
+                }
+                SLC_ERR_BUSY if spins < MAX_DESTROY_RETRIES => {
+                    if spins < 64 {
+                        core::hint::spin_loop();
+                    } else if spins < 128 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    spins += 1;
+                }
+                other => break other,
+            }
+        };
+        if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
+            // The C completion queue could not be destroyed safely (e.g.
+            // SLC_ERR_WOULD_DEADLOCK from dropping inside a Sluice worker
+            // callback, or bounded SLC_ERR_BUSY exhaustion). Intentionally leak
+            // `wake` (`wake_ctx`) and any still-in-use `OpSlot::storage` buffers
+            // rather than risking a heap UAF or panicking inside Drop.
+            core::mem::forget(Arc::clone(&self.wake));
+            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
+            for slot in &mut slab.slots {
+                if slot.in_use {
+                    slot.storage = ptr::null_mut();
+                }
+            }
         }
     }
 }
 
 impl CqSlabInner {
     fn drain_events(&self) -> usize {
-        let _drain_guard = self.drain_mu.lock().expect("drain mutex poisoned");
+        let _drain_guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut evs = [slc_cq_event_t {
             kind: 0,
             op_ec: 0,
@@ -347,7 +474,7 @@ impl CqSlabInner {
                 let mut lane_release: Option<(Arc<LaneInner>, slc_permit_token_t)> = None;
 
                 {
-                    let mut slab = self.slab.lock().expect("slab mutex poisoned");
+                    let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
                     if idx < slab.slots.len() {
                         let slot = &mut slab.slots[idx];
                         if slot.in_use && slot.generation == gen {
@@ -535,8 +662,8 @@ impl CqSlabInner {
     }
 }
 
-/// Tokio `AsyncFd` driver wrapping a Sluice `CompletionQueue` and a fixed
-/// pre-allocated `OpSlot` slab.
+/// Cross-platform Tokio driver wrapping a Sluice `CompletionQueue` and a fixed
+/// pre-allocated `OpSlot` slab (`AsyncFd` on Unix, `Notify` on non-Unix).
 pub struct TokioCqDriver {
     inner: Arc<CqSlabInner>,
     drain_task: Option<JoinHandle<()>>,
@@ -576,39 +703,69 @@ impl TokioCqDriver {
             closing: AtomicBool::new(false),
         });
 
-        #[allow(deprecated)]
-        let fd = AsyncFd::new(wake).map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
-
-        let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
-        let drain_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.notified() => {
-                        if let Some(inner) = weak_inner.upgrade() {
-                            inner.wake.drain_fd();
-                            inner.drain_events();
-                        }
-                        break;
-                    }
-                    ready = fd.readable() => {
-                        match ready {
-                            Ok(mut guard) => {
-                                // Clear readiness FIRST so any edge arriving during
-                                // drain_fd()/drain_events() triggers a fresh wakeup.
-                                guard.clear_ready();
-                                let Some(inner) = weak_inner.upgrade() else {
-                                    break;
-                                };
+        #[cfg(unix)]
+        let drain_task = {
+            #[allow(deprecated)]
+            let fd = AsyncFd::new(wake).map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
+            let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.notified() => {
+                            if let Some(inner) = weak_inner.upgrade() {
                                 inner.wake.drain_fd();
                                 inner.drain_events();
                             }
-                            Err(_) => break,
+                            break;
+                        }
+                        ready = fd.readable() => {
+                            match ready {
+                                Ok(mut guard) => {
+                                    // Clear readiness FIRST so any edge arriving during
+                                    // drain_fd()/drain_events() triggers a fresh wakeup.
+                                    guard.clear_ready();
+                                    let Some(inner) = weak_inner.upgrade() else {
+                                        break;
+                                    };
+                                    inner.wake.drain_fd();
+                                    inner.drain_events();
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
                 }
-            }
-        });
+            })
+        };
+
+        #[cfg(not(unix))]
+        let drain_task = {
+            let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.notified() => {
+                            if let Some(inner) = weak_inner.upgrade() {
+                                inner.wake.clear_notified();
+                                inner.drain_events();
+                            }
+                            break;
+                        }
+                        _ = wake.notify.notified() => {
+                            let Some(inner) = weak_inner.upgrade() else {
+                                break;
+                            };
+                            // Clear coalescing flag strictly BEFORE drain_events() so
+                            // any wake_fn edge arriving during drain stores a fresh permit.
+                            inner.wake.clear_notified();
+                            inner.drain_events();
+                        }
+                    }
+                }
+            })
+        };
 
         Ok(Self {
             inner,
@@ -699,7 +856,7 @@ impl TokioCqDriver {
         unsafe {
             let _ = slc_cq_close(self.inner.cq);
         }
-        self.inner.shutdown.notify_waiters();
+        self.inner.shutdown.notify_one();
         if let Some(handle) = self.drain_task.take() {
             let _ = handle.await;
         }
@@ -714,7 +871,7 @@ impl Drop for TokioCqDriver {
             let _slab = self.inner.slab.lock().expect("slab mutex poisoned");
             self.inner.closing.store(true, Ordering::Release);
         }
-        self.inner.shutdown.notify_waiters();
+        self.inner.shutdown.notify_one();
         if let Some(handle) = self.drain_task.take() {
             handle.abort();
         }

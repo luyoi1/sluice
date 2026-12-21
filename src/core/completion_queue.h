@@ -132,9 +132,7 @@ private:
     alignas(kCacheLineBytes) CqLink* tail_{&stub_};
     std::atomic<uint64_t>            stat_popped_events_{0};
     std::atomic<uint64_t>            stat_transient_empty_count_{0};
-#if !defined(NDEBUG)
-    std::atomic<bool> draining_guard_{false};
-#endif
+    std::atomic<bool>                draining_guard_{false};
 
     /* Z4: Cold destroy synchronization */
     alignas(kCacheLineBytes) Mutex dmu_;

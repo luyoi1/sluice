@@ -37,7 +37,13 @@ std::atomic<bool>  g_hook_fire_release{false};
 std::atomic<bool>  g_hook_cancel_sync_entered{false};
 } // namespace
 
-extern "C" void sluice_test_on_timer_before_target_fire(void* target) {
+#if defined(_WIN32)
+#  define SLUICE_TEST_HOOK_EXPORT __declspec(dllexport)
+#else
+#  define SLUICE_TEST_HOOK_EXPORT
+#endif
+
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_timer_before_target_fire(void* target) {
     if (target != nullptr && target == g_hook_target.load(std::memory_order_acquire)) {
         g_hook_fire_entered.store(true, std::memory_order_release);
         while (!g_hook_fire_release.load(std::memory_order_acquire)) {
@@ -46,7 +52,7 @@ extern "C" void sluice_test_on_timer_before_target_fire(void* target) {
     }
 }
 
-extern "C" void sluice_test_on_timer_cancel_sync_wait(void* target) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_timer_cancel_sync_wait(void* target) {
     if (target != nullptr && target == g_hook_target.load(std::memory_order_acquire)) {
         g_hook_cancel_sync_entered.store(true, std::memory_order_release);
         g_hook_fire_release.store(true, std::memory_order_release);

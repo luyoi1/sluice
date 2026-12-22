@@ -965,6 +965,151 @@ struct GroupChildHook {
     void*    slot_ctx = nullptr;
 };
 
+// Defers group-child destruction & completion callback until AFTER
+// FinalAwaiter::await_suspend / UnwrapAwaiter::await_suspend has returned.
+// Destroying `self` before returning std::coroutine_handle<> from await_suspend
+// is UB in C++20 and triggers a real heap-UAF on MSVC x64 Debug (sret in frame).
+struct GroupChildDestroyTrampoline {
+    struct Node {
+        Node*                    next = nullptr;
+        void*                    self_addr = nullptr;
+        GroupChildHook::FinishFn fn = nullptr;
+        void*                    slot_ctx = nullptr;
+    };
+
+    struct State;
+
+    struct Coro {
+        struct Promise {
+            static void* operator new(std::size_t sz, State* st) noexcept;
+            static void operator delete(void*, std::size_t) noexcept {}
+
+            static Coro get_return_object_on_allocation_failure() noexcept {
+                return Coro{};
+            }
+            Coro get_return_object() noexcept {
+                return Coro{std::coroutine_handle<Promise>::from_promise(*this)};
+            }
+            [[nodiscard]] constexpr std::suspend_always initial_suspend() const noexcept {
+                return {};
+            }
+            [[nodiscard]] constexpr std::suspend_always final_suspend() const noexcept {
+                return {};
+            }
+            void unhandled_exception() noexcept {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "GroupChildDestroyTrampoline", Error::internal);
+            }
+            void return_void() noexcept {}
+        };
+
+        using promise_type = Promise;
+        std::coroutine_handle<Promise> h{};
+    };
+
+    struct TransferAwaiter {
+        std::coroutine_handle<> target{};
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+        [[nodiscard]] std::coroutine_handle<> await_suspend(
+            std::coroutine_handle<>) const noexcept {
+            return target != nullptr ? target : std::noop_coroutine();
+        }
+        constexpr void await_resume() const noexcept {}
+    };
+
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
+    struct State {
+        alignas(64) unsigned char            storage[4096]{};
+        Node*                                head = nullptr;
+        Node*                                tail = nullptr;
+        std::coroutine_handle<Coro::Promise> h{};
+        bool                                 running = false;
+
+        // Intentionally omit ~State() so thread_local State is trivially
+        // destructible (no TLS atexit destructor registration / teardown-order
+        // UAF). The coroutine frame lives inline inside storage[] and holds
+        // only trivially destructible scalars/pointers with no OS resources.
+
+        void push(Node* node) noexcept {
+            node->next = nullptr;
+            if (tail != nullptr) {
+                tail->next = node;
+                tail = node;
+            } else {
+                head = node;
+                tail = node;
+            }
+        }
+
+        Node* pop() noexcept {
+            Node* n = head;
+            if (n != nullptr) {
+                head = n->next;
+                n->next = nullptr;
+                if (head == nullptr) {
+                    tail = nullptr;
+                }
+            }
+            return n;
+        }
+    };
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
+    static_assert(std::is_trivially_destructible_v<State>);
+
+    static Coro make_coro(State* st) noexcept {
+        for (;;) {
+            st->running = true;
+            std::coroutine_handle<> transfer = std::noop_coroutine();
+            while (st->head != nullptr) {
+                Node* n = st->pop();
+                const auto fn = n->fn;
+                void* const ctx = n->slot_ctx;
+                const auto self = std::coroutine_handle<>::from_address(n->self_addr);
+                std::coroutine_handle<> next = fn(ctx, self);
+                if (next != nullptr && next != std::noop_coroutine()) {
+                    if (st->head == nullptr) {
+                        transfer = next;
+                        break;
+                    }
+                    next.resume();
+                }
+            }
+            st->running = false;
+            co_await TransferAwaiter{transfer};
+        }
+    }
+
+    [[nodiscard]] static std::coroutine_handle<> enqueue(Node* node) noexcept {
+        thread_local State st{};
+        st.push(node);
+        if (st.running) {
+            return std::noop_coroutine();
+        }
+        if (st.h == nullptr) {
+            Coro c = make_coro(&st);
+            if (c.h == nullptr) {
+                ::sluice::cxx::detail::fatal_dtor_error(
+                    "GroupChildDestroyTrampoline::alloc", Error::no_mem);
+            }
+            st.h = c.h;
+        }
+        return st.h;
+    }
+};
+
+inline void* GroupChildDestroyTrampoline::Coro::Promise::operator new(
+    std::size_t sz, State* st) noexcept {
+    if (st == nullptr || sz > sizeof(st->storage)) {
+        return nullptr;
+    }
+    return st->storage;
+}
+
 struct FinalAwaiter {
     [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
 
@@ -1085,7 +1230,10 @@ public:
     }
 
     void bind_group_child(GroupChildHook hook) noexcept {
-        group_hook_ = hook;
+        group_node_.next = nullptr;
+        group_node_.self_addr = nullptr;
+        group_node_.fn = hook.fn;
+        group_node_.slot_ctx = hook.slot_ctx;
         mode_ = CompletionMode::group_child;
         lifecycle_.store(kCoroRunning, std::memory_order_release);
     }
@@ -1112,9 +1260,8 @@ public:
                 return std::noop_coroutine();
             }
             case CompletionMode::group_child: {
-                const auto fn = group_hook_.fn;
-                void* const ctx = group_hook_.slot_ctx;
-                return fn(ctx, self);
+                group_node_.self_addr = self.address();
+                return GroupChildDestroyTrampoline::enqueue(&group_node_);
             }
             case CompletionMode::none:
             default:
@@ -1229,9 +1376,9 @@ private:
         fn(ctx, ptr, total);
     }
 
-    std::coroutine_handle<> continuation_{};
-    SyncWaitSignal*         sync_signal_ = nullptr;
-    GroupChildHook          group_hook_{};
+    std::coroutine_handle<>           continuation_{};
+    SyncWaitSignal*                   sync_signal_ = nullptr;
+    GroupChildDestroyTrampoline::Node group_node_{};
     const CoroEnv*          env_ = nullptr;
     std::atomic<uint8_t>    lifecycle_{kCoroCreated};
     CompletionMode          mode_ = CompletionMode::none;
@@ -1247,8 +1394,8 @@ inline constexpr bool kNeedsImmovableAwaiterProxy =
 template <typename Aw>
 struct ImmovableAwaiterProxy {
     Aw* ptr;
-    [[nodiscard]] decltype(auto) await_ready() noexcept(noexcept(ptr->await_ready())) {
-        return ptr->await_ready();
+    [[nodiscard]] bool await_ready() noexcept(noexcept(static_cast<bool>(ptr->await_ready()))) {
+        return static_cast<bool>(ptr->await_ready());
     }
     template <typename H>
     decltype(auto) await_suspend(H&& h) noexcept(noexcept(ptr->await_suspend(std::forward<H>(h)))) {
@@ -1691,6 +1838,7 @@ struct CoroCqRecord {
     DispatchFn    dispatch_fn   = nullptr;
     CoroCqRecord* next_deferred = nullptr;
     CoroCqRecord* next_active   = reinterpret_cast<CoroCqRecord*>(kUnregisteredTag);
+    CoroCqRecord* prev_active   = nullptr;
 
     [[nodiscard]] bool is_active_registered() const noexcept {
         return reinterpret_cast<std::uintptr_t>(next_active) != kUnregisteredTag;
@@ -1710,22 +1858,36 @@ struct CoroCqRecord {
     }
     void mark_unregistered() noexcept {
         next_active = reinterpret_cast<CoroCqRecord*>(kUnregisteredTag);
+        prev_active = nullptr;
     }
 };
 
-static_assert(sizeof(CoroCqRecord) == 24u || sizeof(void*) != 8u,
-              "CoroCqRecord must be 24B on 64-bit platforms");
+static_assert(sizeof(CoroCqRecord) == 32u || sizeof(void*) != 8u,
+              "CoroCqRecord must be 32B on 64-bit platforms");
 static_assert(alignof(CoroCqRecord) >= 4u,
               "CoroCqRecord alignment must leave low 2 bits free for active/persistent tags");
+static_assert(alignof(CoroCqRecord) <= kMaxFrameAlignment,
+              "CoroCqRecord alignment must not exceed kMaxFrameAlignment");
 
 namespace detail {
+
+[[nodiscard]] inline std::size_t cq_active_bucket_index(
+    const void* ptr, std::size_t bucket_count) noexcept {
+    uint64_t x = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<std::size_t>(x & static_cast<uint64_t>(bucket_count - 1u));
+}
 
 template <typename Owner>
 struct OwnedCqRecord : CoroCqRecord {
     Owner* owner = nullptr;
 };
 
-// R2-B1: Persistent READY record carries expected_tag WITHOUT growing CoroCqRecord (stays 24B).
+// R2-B1: Persistent READY record carries expected_tag WITHOUT growing CoroCqRecord (stays 32B).
 struct PersistentCqRecord : CoroCqRecord {
     uint64_t expected_tag = 0u;
 };
@@ -1749,6 +1911,15 @@ inline uint32_t& tls_cq_drain_depth() noexcept {
 
 } // namespace detail
 
+// Footprint note: CoroCqDispatcher uses alignas(64) for its sharded active-record lock/bucket
+// table (8 lock shards x 16 buckets = 128 buckets; sizeof ~1664B, alignof == 64 on 64-bit) to
+// eliminate false sharing and keep high-concurrency drain latency low without dynamic heap
+// allocation. Callers embedding a dispatcher in a fixed-size CoroFramePool or custom arena should
+// account for sizeof/alignof(64) (or keep the dispatcher outside coroutine frames).
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
 class CoroCqDispatcher {
 public:
     using UserWakeFn = void (*)(void* ctx) noexcept;
@@ -2108,12 +2279,23 @@ private:
     friend class CommitterReadyAwaiter;
     friend class YieldOnCqAwaiter;
 
-    static constexpr uint64_t    kClosingBit = uint64_t{1} << 63;
-    static constexpr std::size_t kActiveBuckets = 16u;
+    static constexpr uint64_t    kClosingBit       = uint64_t{1} << 63;
+    static constexpr std::size_t kActiveBuckets    = 128u;
+    static constexpr std::size_t kActiveLockShards = 8u;
+    static constexpr std::size_t kBucketsPerShard  = kActiveBuckets / kActiveLockShards;
+    static_assert((kActiveBuckets & (kActiveBuckets - 1u)) == 0u,
+                  "kActiveBuckets must be a power of two");
+    static_assert((kActiveLockShards & (kActiveLockShards - 1u)) == 0u,
+                  "kActiveLockShards must be a power of two");
+    static_assert((kActiveBuckets % kActiveLockShards) == 0u,
+                  "kActiveBuckets must be divisible by kActiveLockShards");
+
+    struct alignas(64) ActiveLockShard {
+        std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    };
 
     static std::size_t active_bucket_index(const void* ptr) noexcept {
-        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-        return static_cast<std::size_t>((addr >> 4) ^ (addr >> 12)) & (kActiveBuckets - 1u);
+        return detail::cq_active_bucket_index(ptr, kActiveBuckets);
     }
 
     // P1-B1 + P3-M1 + R3-B1 + R2-B1: Intrusive O(1) active-record registry (never called inside L0 callbacks).
@@ -2132,9 +2314,14 @@ private:
             return;
         }
         const std::size_t b = active_bucket_index(rec);
-        detail::SpinLockGuard lk(active_lock_);
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         assert(!rec->is_active_registered() && "CoroCqRecord registered twice");
-        rec->set_next_active(active_buckets_[b], persistent);
+        CoroCqRecord* const old_head = active_buckets_[b];
+        rec->prev_active = nullptr;
+        rec->set_next_active(old_head, persistent);
+        if (old_head != nullptr) {
+            old_head->prev_active = rec;
+        }
         active_buckets_[b] = rec;
     }
 
@@ -2143,35 +2330,33 @@ private:
             return;
         }
         const std::size_t b = active_bucket_index(rec);
-        detail::SpinLockGuard lk(active_lock_);
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         if (!rec->is_active_registered()) {
             return;
         }
-        CoroCqRecord* prev = nullptr;
-        CoroCqRecord* cur = active_buckets_[b];
-        while (cur != nullptr) {
-            CoroCqRecord* const next = cur->next_active_ptr();
-            if (cur == rec) {
-                if (prev != nullptr) {
-                    prev->set_next_active(next, prev->is_persistent_registered());
-                } else {
-                    active_buckets_[b] = next;
-                }
-                rec->mark_unregistered();
-                return;
-            }
-            prev = cur;
-            cur = next;
+        CoroCqRecord* const prev = rec->prev_active;
+        CoroCqRecord* const next = rec->next_active_ptr();
+        if (prev != nullptr) {
+            prev->set_next_active(next, prev->is_persistent_registered());
+        } else {
+            assert(active_buckets_[b] == rec && "CoroCqRecord bucket head mismatch");
+            active_buckets_[b] = next;
+        }
+        if (next != nullptr) {
+            next->prev_active = prev;
         }
         rec->mark_unregistered();
     }
 
     void clear_active_records() noexcept {
-        detail::SpinLockGuard lk(active_lock_);
-        for (std::size_t i = 0u; i < kActiveBuckets; ++i) {
-            assert(active_buckets_[i] == nullptr &&
-                   "CoroCqDispatcher active_buckets_ must be empty before clear_active_records");
-            active_buckets_[i] = nullptr;
+        for (std::size_t s = 0u; s < kActiveLockShards; ++s) {
+            detail::SpinLockGuard lk(active_locks_[s].lock);
+            const std::size_t base = s * kBucketsPerShard;
+            for (std::size_t j = 0u; j < kBucketsPerShard; ++j) {
+                assert(active_buckets_[base + j] == nullptr &&
+                       "CoroCqDispatcher active_buckets_ must be empty before clear_active_records");
+                active_buckets_[base + j] = nullptr;
+            }
         }
     }
 
@@ -2180,8 +2365,7 @@ private:
             return nullptr;
         }
         const std::size_t b = active_bucket_index(raw_ctx);
-        detail::SpinLockGuard lk(active_lock_);
-        CoroCqRecord* prev = nullptr;
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         CoroCqRecord* cur = active_buckets_[b];
         while (cur != nullptr) {
             CoroCqRecord* const next = cur->next_active_ptr();
@@ -2198,15 +2382,18 @@ private:
                     }
                     return cur;
                 }
+                CoroCqRecord* const prev = cur->prev_active;
                 if (prev != nullptr) {
                     prev->set_next_active(next, prev->is_persistent_registered());
                 } else {
                     active_buckets_[b] = next;
                 }
+                if (next != nullptr) {
+                    next->prev_active = prev;
+                }
                 cur->mark_unregistered();
                 return cur;
             }
-            prev = cur;
             cur = next;
         }
         return nullptr;
@@ -2260,9 +2447,12 @@ private:
     // cannot succeed before init() or bind_external() completes.
     std::atomic<uint64_t>      state_{kClosingBit};
     std::atomic<CoroCqRecord*> deferred_head_{nullptr};
-    std::atomic_flag           active_lock_ = ATOMIC_FLAG_INIT;
-    CoroCqRecord*              active_buckets_[kActiveBuckets]{};
+    ActiveLockShard            active_locks_[kActiveLockShards]{};
+    alignas(64) CoroCqRecord*  active_buckets_[kActiveBuckets]{};
 };
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
 
 namespace detail {
 
@@ -4023,7 +4213,7 @@ private:
     std::atomic<uint8_t>     in_flight_{0u};
 };
 
-static_assert(sizeof(CommitterDoneAwaiter) <= 128u, "CommitterDoneAwaiter exceeds 128B bound");
+static_assert(sizeof(CommitterDoneAwaiter) <= 136u, "CommitterDoneAwaiter exceeds 136B bound");
 
 [[nodiscard]] inline CommitterDoneAwaiter wait_done(
     slc_committer_t committer,

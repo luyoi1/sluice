@@ -535,7 +535,10 @@ void test_engine_latency_hist() {
     done.store(0, std::memory_order_relaxed);
 
     auto timed_work = [](uint32_t, void*, void* ctx) {
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(250)) {
+            std::this_thread::yield();
+        }
         static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_release);
     };
     constexpr int kTasks = 24;
@@ -799,7 +802,7 @@ void test_issue69_cq_release_concurrent_drain_guard() {
     slc_cq_t cq = nullptr;
     T17_CHECK(slc_cq_create(&opts, &cq) == SLC_OK);
 
-    constexpr size_t kTotal = 2048u;
+    static constexpr size_t kTotal = 2048u;
     std::vector<slc_cq_node_t> nodes(kTotal);
     for (size_t i = 0u; i < kTotal; ++i) {
         T17_CHECK(slc_cq_node_init(&nodes[i], sizeof(nodes[i])) == SLC_OK);

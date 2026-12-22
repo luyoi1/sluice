@@ -48,6 +48,21 @@ from sluice.asyncio import AsyncCompletionQueue
 
 
 def _count_open_fds() -> int:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.argtypes = []
+        get_current_process.restype = wintypes.HANDLE
+        get_handle_count = kernel32.GetProcessHandleCount
+        get_handle_count.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_handle_count.restype = wintypes.BOOL
+        count = wintypes.DWORD(0)
+        if get_handle_count(get_current_process(), ctypes.byref(count)):
+            return int(count.value)
+        return -1
     for candidate in ("/proc/self/fd", "/dev/fd"):
         fd_dir = Path(candidate)
         if fd_dir.is_dir():
@@ -364,6 +379,17 @@ class TestAsyncioCQ(unittest.TestCase):
                             except asyncio.CancelledError:
                                 pass
 
+                        # Do not block synchronously on the event-loop thread while
+                        # cancelled-vs-granted CQ completions are still awaiting drain.
+                        drain_deadline = time.monotonic() + 2.0
+                        while ac._inflight:
+                            self.assertLess(
+                                time.monotonic(),
+                                drain_deadline,
+                                f"inflight ops failed to drain on iter {i}: {ac.stats()}",
+                            )
+                            await asyncio.sleep(0.001)
+
                     # Let event loop flush any final wake notifications.
                     for _ in range(5):
                         await asyncio.sleep(0)
@@ -380,9 +406,18 @@ class TestAsyncioCQ(unittest.TestCase):
         asyncio.run(_run())
 
     def test_timers_and_lifetime_c_fd_leak(self) -> None:
-        async def _run() -> None:
-            with Engine(compute_threads=2) as eng:
-                fd_before = _count_open_fds()
+        with Engine(compute_threads=2) as eng:
+            if sys.platform == "win32":
+                # Warm up one-time WinSock / Win32 process handles before strict == check.
+                async def _warmup_run() -> None:
+                    async with AsyncCompletionQueue() as _warmup:
+                        await _warmup.sleep_ms(eng, 1)
+
+                asyncio.run(_warmup_run())
+                gc.collect()
+            fd_before = _count_open_fds()
+
+            async def _run() -> None:
                 timer_events: list[dict[str, int]] = []
                 ac = AsyncCompletionQueue(on_event=timer_events.append)
 
@@ -416,29 +451,427 @@ class TestAsyncioCQ(unittest.TestCase):
                 with self.assertRaises((asyncio.CancelledError, SluiceError)):
                     await pending
 
+            asyncio.run(_run())
+            # Collect loop/frame refs (Python 3.12 threading.Lock holds 1 OS handle until GC).
+            gc.collect()
+            if fd_before >= 0:
+                fd_after = _count_open_fds()
+                self.assertEqual(fd_after, fd_before)
+
+    def test_eventfd_repeated_cycles_no_fd_leak(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                if sys.platform == "win32":
+                    async with AsyncCompletionQueue() as _warmup:
+                        await _warmup.sleep_ms(eng, 1)
+                    del _warmup
+                    gc.collect()
+                fd_before = _count_open_fds()
+                for cycle in range(30):
+                    seen_tags: set[int] = set()
+                    async with AsyncCompletionQueue(
+                        on_event=lambda ev, _s=seen_tags: _s.add(ev["user_tag"])
+                    ) as ac:
+                        await ac.sleep_ms(eng, 1)
+                        # Exercise raw Timer + drain cycle too (wait for fire on Windows tick).
+                        tag = 1000 + cycle
+                        tm = Timer(eng, ac.cq)
+                        tm.arm_after_ms(1, user_tag=tag)
+                        deadline = time.monotonic() + 2.0
+                        while tag not in seen_tags:
+                            self.assertLess(time.monotonic(), deadline)
+                            await asyncio.sleep(0.005)
+                            ac._drain_and_dispatch()
+                        tm.close()
+                del ac
+                gc.collect()
                 if fd_before >= 0:
                     fd_after = _count_open_fds()
                     self.assertEqual(fd_after, fd_before)
 
         asyncio.run(_run())
 
-    def test_eventfd_repeated_cycles_no_fd_leak(self) -> None:
+    def test_drain_and_dispatch_partial_and_full_batches(self) -> None:
         async def _run() -> None:
             with Engine(compute_threads=2) as eng:
+                gate = ByteGate(eng, total_bytes=2048)
+                async with AsyncCompletionQueue() as ac:
+                    orig_cq = ac._cq
+                    drain_log: list[tuple[int, int]] = []
+
+                    class _CountingCQ:
+                        def drain(self, max_events: int = 64) -> tuple[list[dict[str, int]], int]:
+                            evs, flags = orig_cq.drain(max_events)
+                            drain_log.append((len(evs), flags))
+                            return evs, flags
+
+                        def __getattr__(self, name: str) -> object:
+                            return getattr(orig_cq, name)
+
+                    counting_cq = _CountingCQ()
+                    orig_drain_and_dispatch = ac._drain_and_dispatch
+
+                    def _wrapped_drain_and_dispatch() -> None:
+                        ac._cq = counting_cq  # type: ignore[assignment]
+                        try:
+                            orig_drain_and_dispatch()
+                        finally:
+                            ac._cq = orig_cq
+
+                    ac._drain_and_dispatch = _wrapped_drain_and_dispatch  # type: ignore[method-assign]
+                    try:
+                        # Partial batches (< 64): must drain exactly once per wakeup.
+                        for count in (1, 10):
+                            blocker = gate.acquire(2048)
+                            tasks = [
+                                asyncio.create_task(ac.acquire_lease(gate, 1))
+                                for _ in range(count)
+                            ]
+                            await asyncio.sleep(0)
+                            drain_log.clear()
+                            blocker.release()
+                            leases = await asyncio.gather(*tasks)
+                            for lease in leases:
+                                lease.release()
+                            self.assertEqual(len(drain_log), 1, f"partial batch ({count}) drained multiple times: {drain_log}")
+                            self.assertEqual(drain_log[0][0], count)
+                            self.assertEqual(drain_log[0][1] & int(CqFlag.MORE), 0)
+
+                        # Full batches (>= 64): must loop until CqFlag.MORE clears.
+                        for count, expected_sizes in (
+                            (64, [64, 0]),
+                            (70, [64, 6]),
+                            (130, [64, 64, 2]),
+                        ):
+                            blocker = gate.acquire(2048)
+                            tasks = [
+                                asyncio.create_task(ac.acquire_lease(gate, 1))
+                                for _ in range(count)
+                            ]
+                            await asyncio.sleep(0)
+                            drain_log.clear()
+                            blocker.release()
+                            leases = await asyncio.gather(*tasks)
+                            for lease in leases:
+                                lease.release()
+                            self.assertEqual([sz for sz, _ in drain_log], expected_sizes)
+                            for _sz, fl in drain_log[:-1]:
+                                self.assertNotEqual(fl & int(CqFlag.MORE), 0)
+                            self.assertEqual(drain_log[-1][1] & int(CqFlag.MORE), 0)
+                    finally:
+                        ac._drain_and_dispatch = orig_drain_and_dispatch  # type: ignore[method-assign]
+
+                    self.assertEqual(gate.stats()["active_leases"], 0)
+                    self.assertEqual(ac.stats()["pending_events"], 0)
+
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_close_drains_chained_and_transient_empty_events(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                # 1. Verify close() loops past CqFlag.TRANSIENT_EMPTY and chained events
+                #    enqueued synchronously during dispatch after reader removal.
+                gate = ByteGate(eng, total_bytes=64)
+                blocker = gate.acquire(64)
+                seen_tags: list[int] = []
+
+                def _on_event(ev: dict[str, int]) -> None:
+                    seen_tags.append(ev["user_tag"])
+                    if ev["user_tag"] == 1001 and blocker.active:
+                        blocker.release()
+
+                ac = AsyncCompletionQueue(on_event=_on_event)
+                t1 = asyncio.create_task(ac.acquire_lease(gate, 64))
+                await asyncio.sleep(0)
+
+                orig_cq = ac._cq
+                transient_injected = False
+                synthetic_injected = False
+                drain_calls = 0
+
+                class _CloseEdgeCaseCQ:
+                    def drain(self, max_events: int = 64) -> tuple[list[dict[str, int]], int]:
+                        nonlocal transient_injected, synthetic_injected, drain_calls
+                        drain_calls += 1
+                        if not transient_injected:
+                            transient_injected = True
+                            return [], int(CqFlag.TRANSIENT_EMPTY)
+                        if not synthetic_injected:
+                            synthetic_injected = True
+                            return (
+                                [
+                                    {
+                                        "kind": int(CqEventKind.USER_NODE),
+                                        "op_ec": 0,
+                                        "leaf_rc": 0,
+                                        "lease": 0,
+                                        "permit_id": 0,
+                                        "user_tag": 1001,
+                                    }
+                                ],
+                                0,
+                            )
+                        return orig_cq.drain(max_events)
+
+                    def __getattr__(self, name: str) -> object:
+                        return getattr(orig_cq, name)
+
+                ac._cq = _CloseEdgeCaseCQ()  # type: ignore[assignment]
+                try:
+                    ac.close()
+                finally:
+                    ac._cq = orig_cq
+
+                self.assertEqual(seen_tags, [1001])
+                self.assertFalse(blocker.active)
+                self.assertGreaterEqual(drain_calls, 3)
+                self.assertEqual(ac._inflight, {})
+                self.assertEqual(gate.stats()["active_leases"], 0)
+                with self.assertRaises(asyncio.CancelledError):
+                    await t1
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_cq_drain_during_interpreter_shutdown(self) -> None:
+        script = r"""
+import atexit, gc, time
+import sluice
+
+eng = sluice.Engine(compute_threads=1)
+gate = sluice.ByteGate(eng, total_bytes=64)
+cq = sluice.CompletionQueue()
+tm = sluice.Timer(eng, cq)
+
+def _on_exit() -> None:
+    gc.collect()
+    tm.arm_after_ms(0, user_tag=42)
+    evs = []
+    deadline = time.monotonic() + 2.0
+    while not evs and time.monotonic() < deadline:
+        batch, _ = cq.drain(16)
+        if batch:
+            evs.extend(batch)
+            break
+        time.sleep(0.001)
+    assert len(evs) >= 1 and evs[0]["user_tag"] == 42, f"unexpected evs: {evs!r}"
+    tm.close()
+    cq.close()
+    gate.close()
+    eng.close()
+
+atexit.register(_on_exit)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows SelectorEventLoop regression check")
+    def test_windows_selector_event_loop_compat(self) -> None:
+        async def _run() -> None:
+            self.assertIsInstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+            with Engine(compute_threads=2) as eng:
+                gate = ByteGate(eng, total_bytes=64, fast_reserve_bytes=16)
+                lane = ResourceLane(eng, capacity_k=2, fast_reserve_k=1)
+                async with AsyncCompletionQueue() as _warmup:
+                    await _warmup.sleep_ms(eng, 1)
+                del _warmup
+                gc.collect()
                 fd_before = _count_open_fds()
-                for cycle in range(30):
-                    async with AsyncCompletionQueue() as ac:
-                        await ac.sleep_ms(eng, 1)
-                        # Exercise raw Timer + drain cycle too.
-                        tm = Timer(eng, ac.cq)
-                        tm.arm_after_ms(1, user_tag=1000 + cycle)
-                        await asyncio.sleep(0.005)
-                        ac._drain_and_dispatch()
-                        tm.close()
+                async with AsyncCompletionQueue() as ac:
+                    self.assertTrue(ac._reader_installed)
+                    self.assertIsNone(ac._proactor_bridge)
+                    lease = await ac.acquire_lease(gate, 16, cls=LaneClass.FAST)
+                    permit = await ac.acquire_permit(lane, cls=LaneClass.FAST)
+                    await ac.sleep_ms(eng, 5)
+                    permit.release()
+                    lease.release()
+                    self.assertEqual(gate.stats()["active_leases"], 0)
+                    self.assertEqual(lane.stats()["active_permits"], 0)
+                del ac
                 gc.collect()
                 if fd_before >= 0:
-                    fd_after = _count_open_fds()
-                    self.assertEqual(fd_after, fd_before)
+                    self.assertEqual(_count_open_fds(), fd_before)
+                lane.close()
+                gate.close()
+
+        if sys.version_info >= (3, 12):
+            asyncio.run(_run(), loop_factory=asyncio.SelectorEventLoop)
+        else:
+            loop = asyncio.SelectorEventLoop()
+            try:
+                loop.run_until_complete(_run())
+            finally:
+                loop.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop bridge GC check")
+    def test_proactor_bridge_no_strong_cycle_after_wakeup(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                ac = AsyncCompletionQueue()
+                self.assertIsNotNone(ac._proactor_bridge)
+                bridge = ac._proactor_bridge
+                bridge_thread = bridge._thread
+                r_ac = weakref.ref(ac)
+                r_bridge = weakref.ref(bridge)
+
+                # Trigger at least one wakeup so _wait_loop runs past owner = owner_ref().
+                await ac.sleep_ms(eng, 1)
+                await asyncio.sleep(0)
+
+                # Drop ac WITHOUT close(): bridge thread must not retain strong ref to ac.
+                del ac
+                gc.collect()
+                self.assertIsNone(r_ac())
+
+                # Drop bridge WITHOUT stop(): __del__ must be reachable and stop thread cleanly.
+                del bridge
+                gc.collect()
+                self.assertIsNone(r_bridge())
+                self.assertFalse(bridge_thread.is_alive())
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop concurrency checks")
+    def test_proactor_bridge_concurrent_close_and_stop(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                # Warm up WinSock / Win32 process handles before strict handle-count check.
+                async with AsyncCompletionQueue() as _warmup:
+                    await _warmup.sleep_ms(eng, 1)
+                del _warmup
+                _t = threading.Thread(target=lambda: None)
+                _t.start()
+                _t.join()
+                del _t
+                gc.collect()
+                fd_before = _count_open_fds()
+
+                # 1. Concurrent ac.close() across 8 threads (covers 3.13t free-threaded races).
+                for _cycle in range(25):
+                    ac = AsyncCompletionQueue()
+                    bridge = ac._proactor_bridge
+                    self.assertIsNotNone(bridge)
+                    bridge_thread = bridge._thread
+                    pending = asyncio.create_task(ac.sleep_ms(eng, 5000))
+                    await asyncio.sleep(0)
+
+                    barrier = threading.Barrier(8)
+                    errors: list[BaseException] = []
+                    err_lock = threading.Lock()
+
+                    def _closer() -> None:
+                        try:
+                            barrier.wait()
+                            ac.close()
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+
+                    threads = [threading.Thread(target=_closer) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                        self.assertFalse(t.is_alive())
+                    del threads, t
+
+                    self.assertEqual(errors, [])
+                    self.assertTrue(ac.closed)
+                    self.assertFalse(bridge_thread.is_alive())
+                    with self.assertRaises((asyncio.CancelledError, SluiceError)):
+                        await pending
+                    del pending, bridge, bridge_thread, ac, _closer, barrier, errors, err_lock
+
+                # 2. Direct concurrent bridge.stop() across 8 threads.
+                for _cycle in range(15):
+                    ac = AsyncCompletionQueue()
+                    bridge = ac._proactor_bridge
+                    self.assertIsNotNone(bridge)
+                    bridge_thread = bridge._thread
+
+                    barrier = threading.Barrier(8)
+                    errors = []
+                    err_lock = threading.Lock()
+
+                    def _stopper() -> None:
+                        try:
+                            barrier.wait()
+                            bridge.stop()
+                        except BaseException as exc:
+                            with err_lock:
+                                errors.append(exc)
+
+                    threads = [threading.Thread(target=_stopper) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                        self.assertFalse(t.is_alive())
+                    del threads, t
+
+                    self.assertEqual(errors, [])
+                    self.assertFalse(bridge_thread.is_alive())
+                    ac.close()
+                    del bridge, bridge_thread, ac, _stopper, barrier, errors, err_lock
+
+                # 3. bridge.stop() must skip WSAEventSelect when cq is already closed.
+                ac = AsyncCompletionQueue()
+                bridge = ac._proactor_bridge
+                self.assertIsNotNone(bridge)
+                wsa_calls: list[tuple[object, ...]] = []
+                orig_wsa_select = bridge._ws2.WSAEventSelect
+
+                def _spy_wsa_select(*args: object) -> int:
+                    wsa_calls.append(args)
+                    return int(orig_wsa_select(*args))
+
+                bridge._ws2.WSAEventSelect = _spy_wsa_select
+                ac._cq.begin_close()
+                ac._cq.close()
+                bridge.stop()
+                self.assertEqual(wsa_calls, [])
+                del bridge, ac, _spy_wsa_select, orig_wsa_select
+
+                gc.collect()
+                if fd_before >= 0:
+                    self.assertEqual(_count_open_fds(), fd_before)
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop start-failure cleanup")
+    def test_proactor_bridge_thread_start_failure_cleanup(self) -> None:
+        from unittest import mock
+
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                async with AsyncCompletionQueue() as _warmup:
+                    await _warmup.sleep_ms(eng, 1)
+                del _warmup
+                gc.collect()
+                fd_before = _count_open_fds()
+
+                orig_start = threading.Thread.start
+
+                def _failing_start(thread_self: threading.Thread) -> None:
+                    if thread_self.name == "sluice-cq-proactor-bridge":
+                        raise RuntimeError("simulated thread start failure")
+                    orig_start(thread_self)
+
+                with mock.patch.object(threading.Thread, "start", _failing_start):
+                    with self.assertRaisesRegex(RuntimeError, "simulated thread start failure"):
+                        AsyncCompletionQueue()
+
+                gc.collect()
+                if fd_before >= 0:
+                    self.assertEqual(_count_open_fds(), fd_before)
 
         asyncio.run(_run())
 
@@ -536,6 +969,15 @@ class TestMTStressAndFork(unittest.TestCase):
                 self.assertEqual(errors, [])
 
     def test_eight_thread_mixed_stress_and_cq_close_race(self) -> None:
+        if sys.platform == "win32":
+            _t = threading.Thread(target=lambda: None)
+            _t.start()
+            _t.join()
+            del _t
+            _w = CompletionQueue()
+            _w.close()
+            del _w
+            gc.collect()
         fd_before = _count_open_fds()
         with Engine(compute_threads=2) as eng:
             gate = ByteGate(eng, total_bytes=160, fast_reserve_bytes=40)
@@ -589,6 +1031,9 @@ class TestMTStressAndFork(unittest.TestCase):
             drain_stop.set()
             drainer.join(timeout=30.0)
             self.assertFalse(drainer.is_alive())
+            # Release completed Thread objects (Python 3.12 on Windows retains an
+            # OS handle on Thread until the object is collected).
+            del drainer, producers, t
 
             self.assertEqual(errors, [])
             self.assertEqual(len(drained_items), total_items)
@@ -630,9 +1075,11 @@ class TestMTStressAndFork(unittest.TestCase):
                     t.join(timeout=10.0)
                 cq.close()
                 self.assertEqual(cq_errors, [])
+                del hammers, t, cq, cq_stop
 
             lane.close()
             gate.close()
+        del _cq_hammer, _drainer, _producer, drain_stop, errors_lock
         gc.collect()
         if fd_before >= 0:
             self.assertEqual(_count_open_fds(), fd_before)
@@ -1040,6 +1487,60 @@ class TestLifetimeAndHardening(unittest.TestCase):
         gc.collect()
         if fd_before >= 0:
             self.assertEqual(_count_open_fds(), fd_before)
+
+    def test_cq_drain_max_events_overflow(self) -> None:
+        oversized = (1 << 64) // 40 + 1
+        with Engine(compute_threads=1) as eng:
+            cq = CompletionQueue()
+            comm = OrderedCommitter(
+                eng, max_reorder_window=2, total_items=1, ready_cq=cq, ready_user_tag=99
+            )
+            self.assertTrue(comm.try_submit(0, "x"))
+
+            deadline = time.monotonic() + 2.0
+            while cq.stats()["pending_events"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.002)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                cq.drain(oversized)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                cq._drain_oom_test(oversized, 0)
+
+            # Verify drain_busy and handle guard were released and the queued event is still intact.
+            evs, _flags = cq.drain(64)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["user_tag"], 99)
+
+            comm.close()
+            # Drain internal Lifetime A fence posted by comm.close().
+            cq.drain(64)
+            cq.close()
+
+    def test_engine_drain_trace_max_events_overflow(self) -> None:
+        oversized = (1 << 58) + 1
+        with Engine(
+            compute_threads=1,
+            trace_ring_capacity=256,
+            trace_init_mask=int(TraceMask.ALL),
+        ) as eng:
+            gate = ByteGate(eng, total_bytes=64)
+            l1 = gate.acquire(16)
+            l2 = gate.acquire(16)
+            l1.release()
+            l2.release()
+            gate.close()
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                eng.drain_trace(oversized)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                eng.drain_trace(oversized, raw=True)
+
+            # Verify engine guard was released and recorded trace events are still drainable.
+            events, dropped, _flags = eng.drain_trace(256)
+            self.assertEqual(dropped, 0)
+            self.assertGreaterEqual(len(events), 2)
 
     def test_committer_concurrent_traverse_and_close_313t(self) -> None:
         with Engine(compute_threads=2) as eng:

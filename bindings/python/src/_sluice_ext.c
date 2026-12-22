@@ -597,6 +597,9 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
         PyErr_SetString(PyExc_ValueError, "max_events must be >= 0");
         return NULL;
     }
+    if ((size_t)max_events > SIZE_MAX / sizeof(slc_trace_event_t)) {
+        return PyErr_NoMemory();
+    }
     py_engine_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
@@ -609,7 +612,7 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
     slc_err_t rc;
 
     if (max_events > 0) {
-        buf = (slc_trace_event_t *)PyMem_Malloc((size_t)max_events * sizeof(slc_trace_event_t));
+        buf = (slc_trace_event_t *)PyMem_Calloc((size_t)max_events, sizeof(slc_trace_event_t));
         if (buf == NULL) {
             slc_py_guard_leave(&ctrl->guard);
             return PyErr_NoMemory();
@@ -626,10 +629,18 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
 
     PyObject *payload = NULL;
     if (raw) {
+        if (count > (size_t)PY_SSIZE_T_MAX / sizeof(slc_trace_event_t)) {
+            if (buf != NULL) PyMem_Free(buf);
+            return PyErr_NoMemory();
+        }
         payload = PyBytes_FromStringAndSize(
             buf != NULL ? (const char *)buf : "",
             (Py_ssize_t)(count * sizeof(slc_trace_event_t)));
     } else {
+        if (count > (size_t)PY_SSIZE_T_MAX) {
+            if (buf != NULL) PyMem_Free(buf);
+            return PyErr_NoMemory();
+        }
         payload = PyList_New((Py_ssize_t)count);
         if (payload != NULL) {
             for (size_t i = 0; i < count; ++i) {
@@ -806,6 +817,15 @@ static int sluice_mod_exec(PyObject *mod) {
         return -1;
     }
 
+    if ((st->key_kind = PyUnicode_InternFromString("kind")) == NULL ||
+        (st->key_op_ec = PyUnicode_InternFromString("op_ec")) == NULL ||
+        (st->key_leaf_rc = PyUnicode_InternFromString("leaf_rc")) == NULL ||
+        (st->key_lease = PyUnicode_InternFromString("lease")) == NULL ||
+        (st->key_permit_id = PyUnicode_InternFromString("permit_id")) == NULL ||
+        (st->key_user_tag = PyUnicode_InternFromString("user_tag")) == NULL) {
+        return -1;
+    }
+
     PyObject *prio_def = PyLong_FromUnsignedLongLong(SLC_LANE_PRIO_DEFAULT);
     if (prio_def == NULL) {
         return -1;
@@ -874,6 +894,15 @@ static int sluice_mod_clear(PyObject *mod) {
 
 static void sluice_mod_free(void *mod) {
     (void)sluice_mod_clear((PyObject *)mod);
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState((PyObject *)mod);
+    if (st != NULL) {
+        Py_CLEAR(st->key_kind);
+        Py_CLEAR(st->key_op_ec);
+        Py_CLEAR(st->key_leaf_rc);
+        Py_CLEAR(st->key_lease);
+        Py_CLEAR(st->key_permit_id);
+        Py_CLEAR(st->key_user_tag);
+    }
 }
 
 static PyModuleDef_Slot sluice_mod_slots[] = {

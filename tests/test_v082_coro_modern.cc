@@ -597,7 +597,7 @@ void test_timer_async_cancel_and_timeout(TestPool& pool, Engine& eng, CoroCqDisp
     {
         MockTimerBackend tb;
         MockTimerBackend child_tb;
-        EngineScheduler sched(eng.native_handle(), Priority::p1_compute);
+        EngineScheduler expire_sched(eng.native_handle(), Priority::p1_compute);
         std::atomic<uint8_t> child_entered{0u};
         std::atomic<uint8_t> child_saw_cancel{0u};
 
@@ -608,7 +608,7 @@ void test_timer_async_cancel_and_timeout(TestPool& pool, Engine& eng, CoroCqDisp
         });
 
         auto res = sync_wait(coro_timeout_expire_task(
-            std::allocator_arg, pool, tb, child_tb, sched, child_entered, child_saw_cancel));
+            std::allocator_arg, pool, tb, child_tb, expire_sched, child_entered, child_saw_cancel));
         driver.join();
         CHECK(!res.has_value());
         CHECK(res.error() == Error::timeout);

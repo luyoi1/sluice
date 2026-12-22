@@ -2252,7 +2252,7 @@ void test_callback_reentrant_get_stats() {
     sluice::ResourceLane lane;
     SLC_CHECK(sluice::ResourceLane::create(eng, 2, 1, nullptr, lane) == SLC_OK);
 
-    constexpr uint32_t kItems = 12;
+    static constexpr uint32_t kItems = 12;
 
     struct ReentArtifact {
         uint32_t ord = 0;

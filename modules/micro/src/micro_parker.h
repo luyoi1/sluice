@@ -30,6 +30,9 @@
 #  include <unistd.h>
 #elif defined(_WIN32)
 #  include <windows.h>
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#  endif
 #endif
 
 namespace sluice {
@@ -42,7 +45,7 @@ static_assert(alignof(std::atomic<uint32_t>) == alignof(uint32_t),
               "atomic<uint32_t> must be 4-byte aligned for OS futex wait");
 
 inline void micro_cpu_relax() noexcept {
-#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
 #  if defined(__APPLE__)
     __asm__ __volatile__("isb" ::: "memory");
 #  elif defined(_MSC_VER)

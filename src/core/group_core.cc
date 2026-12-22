@@ -627,6 +627,13 @@ slc_err_t GroupCore::seal() noexcept {
 }
 
 bool GroupCore::try_begin_task(uint32_t ordinal) noexcept {
+    if (soft_deadline_ms_ == 0u || monotonic_now_ms() < deadline_abs_ms_) {
+        uint64_t wm = UINT64_MAX;
+        slc_err_t reason = SLC_OK;
+        load_cancel_snapshot(wm, reason, std::memory_order_acquire);
+        (void)reason;
+        return static_cast<uint64_t>(ordinal) < wm;
+    }
     LockGuard lk(mu_);
     check_deadline_locked();
     if (cancel_active_ && ordinal >= cancel_from_ordinal_) {

@@ -99,6 +99,9 @@ Python3_add_library(_sluice_ext MODULE WITH_SOABI
 )
 
 target_link_libraries(_sluice_ext PRIVATE "${_slc_link_target}")
+if(WIN32)
+    target_link_libraries(_sluice_ext PRIVATE ws2_32)
+endif()
 target_include_directories(_sluice_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 include(CheckSymbolExists)
@@ -114,8 +117,8 @@ set_target_properties(_sluice_ext PROPERTIES
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
     C_VISIBILITY_PRESET hidden
-    LIBRARY_OUTPUT_DIRECTORY "${_py_pkg_dir}"
-    RUNTIME_OUTPUT_DIRECTORY "${_py_pkg_dir}"
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
 )
 
 # macOS SIP strips DYLD_LIBRARY_PATH; always embed BUILD_RPATH and INSTALL_RPATH.
@@ -133,11 +136,43 @@ endif()
 
 # Do NOT enable -Wpedantic on CPython C-API TUs (PyModuleDef_Slot / PyMethodDef casts).
 if(MSVC)
-    target_compile_options(_sluice_ext PRIVATE /W4 /WX /wd4100)
+    target_compile_options(_sluice_ext PRIVATE /W4 /WX /wd4100 /utf-8)
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(_sluice_ext PRIVATE /experimental:c11atomics)
+    endif()
 else()
     target_compile_options(_sluice_ext PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         target_compile_options(_sluice_ext PRIVATE -Wno-cast-function-type)
+    endif()
+endif()
+
+# Resolve Windows runtime DLL (sluice.dll / libsluice.dll) so build-tree tests
+# and scikit-build-core wheels work standalone without relying on global PATH.
+set(_slc_runtime_dll "")
+if(WIN32)
+    if(TARGET sluice)
+        get_target_property(_slc_target_type sluice TYPE)
+        if(_slc_target_type STREQUAL "SHARED_LIBRARY")
+            set(_slc_runtime_dll "$<TARGET_FILE:sluice>")
+        endif()
+    elseif(TARGET Sluice::sluice)
+        get_target_property(_slc_target_type Sluice::sluice TYPE)
+        if(_slc_target_type STREQUAL "SHARED_LIBRARY")
+            set(_slc_runtime_dll "$<TARGET_FILE:Sluice::sluice>")
+        endif()
+    elseif(_slc_build_rpath)
+        foreach(_dll_dir IN ITEMS "${_slc_build_rpath}" "${_slc_build_rpath}/../bin")
+            foreach(_dll_name IN ITEMS "sluice.dll" "libsluice.dll")
+                if(EXISTS "${_dll_dir}/${_dll_name}")
+                    set(_slc_runtime_dll "${_dll_dir}/${_dll_name}")
+                    break()
+                endif()
+            endforeach()
+            if(_slc_runtime_dll)
+                break()
+            endif()
+        endforeach()
     endif()
 endif()
 
@@ -151,6 +186,15 @@ foreach(_py_file IN ITEMS __init__.py asyncio.py)
     )
 endforeach()
 
+if(WIN32 AND _slc_runtime_dll)
+    add_custom_command(TARGET _sluice_ext POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${_slc_runtime_dll}"
+            "${_py_pkg_dir}"
+    )
+endif()
+
 # Install rules for CMake install & scikit-build-core wheel builds.
 install(TARGETS _sluice_ext
     LIBRARY DESTINATION sluice
@@ -161,7 +205,6 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
     DESTINATION sluice
 )
-
 # Bundle shared libsluice inside sluice/ for self-contained wheel installs.
 if(SLUICE_BUNDLE_LIB)
     if(_slc_bundle_target)
@@ -178,6 +221,8 @@ if(SLUICE_BUNDLE_LIB)
                 )
             endif()
         endif()
+    elseif(WIN32 AND _slc_runtime_dll)
+        install(FILES "${_slc_runtime_dll}" DESTINATION sluice)
     elseif(_slc_bundle_file AND _slc_bundle_soname)
         install(FILES "${_slc_bundle_file}"
             DESTINATION sluice
@@ -197,6 +242,27 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "SLUICE_REPO_ROOT=${_slc_repo_root}"
         "PYTHONDONTWRITEBYTECODE=1"
     )
+    set(_sluice_py_env_mod "")
+    if(WIN32)
+        set(_slc_dll_search_dirs "${_py_pkg_dir}")
+        if(_slc_build_rpath)
+            list(APPEND _slc_dll_search_dirs "${_slc_build_rpath}")
+        endif()
+        if(MINGW)
+            get_filename_component(_slc_cc_bin_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+            list(APPEND _slc_dll_search_dirs "${_slc_cc_bin_dir}")
+        endif()
+        list(REMOVE_DUPLICATES _slc_dll_search_dirs)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            foreach(_d IN LISTS _slc_dll_search_dirs)
+                list(APPEND _sluice_py_env_mod "PATH=path_list_prepend:${_d}")
+            endforeach()
+        else()
+            string(REPLACE ";" "\\;" _slc_prepend_path "${_slc_dll_search_dirs}")
+            string(REPLACE ";" "\\;" _slc_existing_path "$ENV{PATH}")
+            list(APPEND _sluice_py_env "PATH=${_slc_prepend_path}\\;${_slc_existing_path}")
+        endif()
+    endif()
     set(_sluice_py_suites
         "test_python_core_sync:TestCoreSync"
         "test_python_committer:TestOrderedCommitter"
@@ -220,5 +286,10 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
             ENVIRONMENT "${_sluice_py_env}"
             TIMEOUT 120
         )
+        if(_sluice_py_env_mod)
+            set_tests_properties("${_test_name}" PROPERTIES
+                ENVIRONMENT_MODIFICATION "${_sluice_py_env_mod}"
+            )
+        endif()
     endforeach()
 endif()

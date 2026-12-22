@@ -654,7 +654,8 @@ void EngineCore::on_timer_op_retired() noexcept {
     if (pending_timer_ops_ > 0u) {
         --pending_timer_ops_;
     }
-    if (active_tasks_ == 0u && tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
+    if (stat_active_tasks_.load(std::memory_order_acquire) == 0u &&
+        tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
         quiesce_cv_.notify_all();
     }
 }
@@ -842,7 +843,8 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
         LockGuard lk(mu_);
         closing_ = true;
 
-        if (active_tasks_ > 0 || tracked_ops_ > 0 || pending_timer_ops_ > 0) {
+        if (stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
+            tracked_ops_ > 0u || pending_timer_ops_ > 0u) {
             if (quiesce_timeout_ms == 0) {
                 return SLC_ERR_BUSY;
             }
@@ -850,7 +852,8 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
             const uint64_t deadline = (quiesce_timeout_ms > UINT64_MAX - now0)
                 ? UINT64_MAX
                 : (now0 + quiesce_timeout_ms);
-            while (active_tasks_ > 0 || tracked_ops_ > 0 || pending_timer_ops_ > 0) {
+            while (stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
+                   tracked_ops_ > 0u || pending_timer_ops_ > 0u) {
                 const uint64_t now = monotonic_now_ms();
                 if (now >= deadline) {
                     return SLC_ERR_BUSY;
@@ -951,7 +954,8 @@ slc_err_t EngineCore::track_op_end() noexcept {
     }
     --tracked_ops_;
     stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
-    if (active_tasks_ == 0 && tracked_ops_ == 0 && pending_timer_ops_ == 0 && closing_) {
+    if (stat_active_tasks_.load(std::memory_order_acquire) == 0u &&
+        tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
         quiesce_cv_.notify_all();
     }
     return SLC_OK;
@@ -983,8 +987,7 @@ bool EngineCore::enqueue_task_locked(TaskNode* node,
     } else {
         node->trace_ticket_id = 0u;
     }
-    ++active_tasks_;
-    stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
+    stat_active_tasks_.fetch_add(1u, std::memory_order_relaxed);
     if (prio == SLC_PRIO_P0_EGRESS) {
         q_p0_.push(node);
         stat_queued_p0_.store(q_p0_.count, std::memory_order_seq_cst);
@@ -1396,26 +1399,27 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         ExecTask exec{};
         {
             LockGuard lk(mu_);
+            if (prev_pooled != nullptr) {
+                if (free_nodes_.count < kMaxCachedNodes) {
+                    prev_pooled->fn = nullptr;
+                    prev_pooled->task_ctx = nullptr;
+                    prev_pooled->destroy_ctx = nullptr;
+                    prev_pooled->group = nullptr;
+                    prev_pooled->release_gate = nullptr;
+                    prev_pooled->release_lease = 0u;
+                    free_nodes_.push(prev_pooled);
+                } else {
+                    overflow_to_delete = prev_pooled;
+                }
+                prev_pooled = nullptr;
+            }
             if (has_pending_completion) {
                 has_pending_completion = false;
-                if (prev_pooled != nullptr) {
-                    if (free_nodes_.count < kMaxCachedNodes) {
-                        prev_pooled->fn = nullptr;
-                        prev_pooled->task_ctx = nullptr;
-                        prev_pooled->destroy_ctx = nullptr;
-                        prev_pooled->group = nullptr;
-                        prev_pooled->release_gate = nullptr;
-                        prev_pooled->release_lease = 0u;
-                        free_nodes_.push(prev_pooled);
-                    } else {
-                        overflow_to_delete = prev_pooled;
-                    }
-                    prev_pooled = nullptr;
-                }
-                --active_tasks_;
-                stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
-                inc_stat_locked(stat_completed_tasks_);
-                if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+                const uint64_t prev_active =
+                    stat_active_tasks_.fetch_sub(1u, std::memory_order_acq_rel);
+                stat_completed_tasks_.fetch_add(1u, std::memory_order_release);
+                if (prev_active == 1u && tracked_ops_ == 0u &&
+                    pending_timer_ops_ == 0u && closing_) {
                     quiesce_cv_.notify_all();
                 }
             }
@@ -1612,30 +1616,16 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             continue;
         }
 
-        TaskNode* grp_overflow_to_delete = nullptr;
-        {
+        prev_pooled = pooled_to_recycle;
+        const uint64_t prev_active = stat_active_tasks_.fetch_sub(1u, std::memory_order_seq_cst);
+        stat_completed_tasks_.fetch_add(1u, std::memory_order_release);
+        if (prev_active == 1u && atomic_closing_.load(std::memory_order_seq_cst)) {
             LockGuard lk(mu_);
-            if (pooled_to_recycle != nullptr) {
-                if (free_nodes_.count < kMaxCachedNodes) {
-                    pooled_to_recycle->fn = nullptr;
-                    pooled_to_recycle->task_ctx = nullptr;
-                    pooled_to_recycle->destroy_ctx = nullptr;
-                    pooled_to_recycle->group = nullptr;
-                    pooled_to_recycle->release_gate = nullptr;
-                    pooled_to_recycle->release_lease = 0u;
-                    free_nodes_.push(pooled_to_recycle);
-                } else {
-                    grp_overflow_to_delete = pooled_to_recycle;
-                }
-            }
-            --active_tasks_;
-            stat_active_tasks_.store(active_tasks_, std::memory_order_relaxed);
-            inc_stat_locked(stat_completed_tasks_);
-            if (active_tasks_ == 0 && tracked_ops_ == 0 && closing_) {
+            if (stat_active_tasks_.load(std::memory_order_seq_cst) == 0u &&
+                tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
                 quiesce_cv_.notify_all();
             }
         }
-        delete grp_overflow_to_delete;
 
         if (!grp->finish_task(should_run)) {
             break;

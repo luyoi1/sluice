@@ -633,6 +633,8 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     }
 
     uint32_t drained = 0u;
+    const uint32_t wake_watermark = std::max<uint32_t>(1u, window_size_ / 2u);
+    uint32_t unnotified_advanced = 0u;
     slc_err_t ret_rc = SLC_OK;
     CqNode* done_node = nullptr;
     CompletionQueueCore* done_cq = nullptr;
@@ -745,6 +747,11 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
             ++next_commit_ord_;
             stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
             ++drained;
+            ++unnotified_advanced;
+            if (window_waiters_ > 0u && unnotified_advanced >= wake_watermark) {
+                window_cv_.notify_all();
+                unnotified_advanced = 0u;
+            }
             continue;
         }
 
@@ -831,7 +838,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     }
 
     drain_active_ = false;
-    if (window_waiters_ > 0u && (drained > 0u || done_ || failed_ || closing_)) {
+    if (window_waiters_ > 0u && (unnotified_advanced > 0u || done_ || failed_ || closing_)) {
         window_cv_.notify_all();
     }
     if ((done_ && done_waiters_ > 0u) || destroying_) {
@@ -899,7 +906,8 @@ void OrderedCommitterCore::drain_entry(uint32_t /*slot_id*/, void* /*slot_ws*/, 
 void OrderedCommitterCore::drain_loop() noexcept {
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
-    bool advanced = false;
+    const uint32_t wake_watermark = std::max<uint32_t>(1u, window_size_ / 2u);
+    uint32_t unnotified_advanced = 0u;
     mu_.lock();
     for (;;) {
         if (failed_ || closing_ || is_stream_complete_locked()) {
@@ -974,7 +982,11 @@ void OrderedCommitterCore::drain_loop() noexcept {
 
         ++next_commit_ord_;
         stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
-        advanced = true;
+        ++unnotified_advanced;
+        if (window_waiters_ > 0u && unnotified_advanced >= wake_watermark) {
+            window_cv_.notify_all();
+            unnotified_advanced = 0u;
+        }
     }
 
     if (failed_ || (closing_ && !is_stream_complete_locked())) {
@@ -994,7 +1006,7 @@ void OrderedCommitterCore::drain_loop() noexcept {
         mu_.lock();
     }
     drain_scheduled_ = false;
-    if (window_waiters_ > 0u && (advanced || done_ || failed_ || closing_)) {
+    if (window_waiters_ > 0u && (unnotified_advanced > 0u || done_ || failed_ || closing_)) {
         window_cv_.notify_all();
     }
     if ((done_ && done_waiters_ > 0u) || destroying_) {

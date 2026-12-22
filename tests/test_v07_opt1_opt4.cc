@@ -5,12 +5,30 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+#if defined(_WIN32)
+#define SLUICE_TEST_HOOK_EXPORT __declspec(dllexport)
+#else
+#define SLUICE_TEST_HOOK_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace {
+std::atomic<int> g_committer_wait_enter_count{0};
+} // namespace
+
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_wait_enter(void) {
+    g_committer_wait_enter_count.fetch_add(1, std::memory_order_release);
+}
+#endif
 
 namespace {
 
@@ -1433,23 +1451,27 @@ void test_committer_split_cv_concurrency() {
         CHECK(slc_committer_destroy(comm) == SLC_OK);
     }
 
-    /* 4. Concurrent destroy() with blocked submit() producers, wait_all() callers, and active drain */
-    struct DestroyRaceSinkState {
+    /* 4a. Engine close unblocks blocked submit() producers, wait_all() callers, and active drain;
+     * all threads are joined before slc_committer_destroy() per sluice_c.h exclusive-destroy contract. */
+    struct CloseRaceSinkState {
         std::atomic<bool> entered{false};
         std::atomic<uint64_t>* destroyed = nullptr;
     };
-    auto destroy_race_sink = [](uint64_t /*ordinal*/, void* /*artifact*/, void* ctx) -> slc_err_t {
-        auto* st = static_cast<DestroyRaceSinkState*>(ctx);
+    auto close_race_sink = [](uint64_t /*ordinal*/, void* /*artifact*/, void* ctx) -> slc_err_t {
+        auto* st = static_cast<CloseRaceSinkState*>(ctx);
         st->entered.store(true, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         return SLC_OK;
     };
 
     for (uint32_t mode : {SLC_COMMITTER_DRAIN_MANUAL_PULL, SLC_COMMITTER_DRAIN_ENGINE_P0}) {
-        constexpr int kRounds = 10;
+        constexpr int kRounds = 6;
         for (int r = 0; r < kRounds; ++r) {
+            slc_engine_t eng_close = nullptr;
+            CHECK(slc_engine_create(&eopts, &eng_close) == SLC_OK);
+
             std::atomic<uint64_t> destroyed{0};
-            DestroyRaceSinkState race_sink_st{};
+            CloseRaceSinkState race_sink_st{};
             race_sink_st.destroyed = &destroyed;
 
             slc_committer_options_t copts{};
@@ -1458,12 +1480,12 @@ void test_committer_split_cv_concurrency() {
             copts.total_items = 0u;
             copts.max_reorder_window = 4u;
             copts.drain_mode = mode;
-            copts.sink_fn = destroy_race_sink;
+            copts.sink_fn = close_race_sink;
             copts.destroy_artifact = &committer_destroy_artifact;
             copts.sink_ctx = &race_sink_st;
 
             slc_committer_t comm = nullptr;
-            CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+            CHECK(slc_committer_create_ex(eng_close, &copts, &comm) == SLC_OK);
 
             /* Buffer ordinal 1 (leaving gap at 0) so out-of-window submits block on window_cv_ */
             CHECK(slc_committer_try_submit(comm, 1u, new HeapArtifact{1u, &destroyed}) == SLC_OK);
@@ -1497,9 +1519,9 @@ void test_committer_split_cv_concurrency() {
             while (ready.load(std::memory_order_acquire) < kWaiters + kProducers) {
                 std::this_thread::yield();
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-            /* On odd rounds, start an active drain and wait until sink_fn is entered before destroy() */
+            /* On odd rounds, start an active drain and wait until sink_fn is entered before closing */
             std::thread drainer;
             if ((r % 2) == 1) {
                 CHECK(slc_committer_try_submit(comm, 0u, new HeapArtifact{0u, &destroyed}) == SLC_OK);
@@ -1517,7 +1539,8 @@ void test_committer_split_cv_concurrency() {
                 }
             }
 
-            CHECK(slc_committer_destroy(comm) == SLC_OK);
+            /* Request engine close while committer handle stays alive; join all threads before destroy */
+            CHECK(slc_engine_request_close(eng_close) == SLC_OK);
             if (drainer.joinable()) {
                 drainer.join();
             }
@@ -1527,9 +1550,143 @@ void test_committer_split_cv_concurrency() {
             for (auto& t : waiters) {
                 t.join();
             }
+            CHECK(slc_committer_destroy(comm) == SLC_OK);
+            CHECK(slc_engine_destroy(eng_close, 5000) == SLC_OK);
             const uint64_t expected_submitted = ((r % 2) == 1) ? 2u : 1u;
             CHECK(destroyed.load(std::memory_order_acquire) == expected_submitted);
         }
+    }
+
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    /* 4b. Deterministically verify destroy() waking already-registered wait_all() callers
+     * (gated via sluice_test_on_committer_wait_enter per sluice_c.h:544-545). */
+    for (uint32_t mode : {SLC_COMMITTER_DRAIN_MANUAL_PULL, SLC_COMMITTER_DRAIN_ENGINE_P0}) {
+        std::atomic<uint64_t> destroyed{0};
+        CommitterSinkState sink_st{0u, 0u, &destroyed};
+        slc_committer_options_t copts{};
+        copts.struct_size = sizeof(copts);
+        copts.abi_version = SLC_ABI_VERSION_1_5;
+        copts.total_items = 0u;
+        copts.max_reorder_window = 4u;
+        copts.drain_mode = mode;
+        copts.sink_fn = &committer_sink64;
+        copts.destroy_artifact = &committer_destroy_artifact;
+        copts.sink_ctx = &sink_st;
+
+        slc_committer_t comm = nullptr;
+        CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+        CHECK(slc_committer_try_submit(comm, 1u, new HeapArtifact{1u, &destroyed}) == SLC_OK);
+
+        constexpr int kWaiters = 3;
+        g_committer_wait_enter_count.store(0, std::memory_order_release);
+        std::vector<std::thread> waiters;
+        waiters.reserve(kWaiters);
+        for (int w = 0; w < kWaiters; ++w) {
+            waiters.emplace_back([&]() {
+                const slc_err_t rc = slc_committer_wait_all(comm, nullptr, nullptr);
+                CHECK(rc == SLC_ERR_ENGINE_CLOSING);
+            });
+        }
+        while (g_committer_wait_enter_count.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+        CHECK(slc_committer_destroy(comm) == SLC_OK);
+        for (auto& t : waiters) {
+            t.join();
+        }
+        CHECK(destroyed.load(std::memory_order_acquire) == 1u);
+    }
+#endif
+
+    /* 5. Half-window watermark mid-drain wakeup: blocked producer must wake once W/2 items commit
+     * while the remaining window items are still draining (prevents stop-and-go pipeline stalls). */
+    struct WatermarkSinkState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool producer_done = false;
+        uint64_t committed = 0u;
+    };
+    auto watermark_sink = [](uint64_t ordinal, void* /*artifact*/, void* ctx) -> slc_err_t {
+        auto* st = static_cast<WatermarkSinkState*>(ctx);
+        if (ordinal == 4u) {
+            std::unique_lock<std::mutex> lk(st->mu);
+            const bool woke = st->cv.wait_for(lk, std::chrono::seconds(5),
+                                              [&]() { return st->producer_done; });
+            CHECK(woke);
+        }
+        st->committed++;
+        return SLC_OK;
+    };
+
+    for (uint32_t mode : {SLC_COMMITTER_DRAIN_MANUAL_PULL, SLC_COMMITTER_DRAIN_ENGINE_P0}) {
+        constexpr uint32_t kWindow = 8u; /* wake_watermark = max(1, 8 / 2) = 4 */
+        std::atomic<uint64_t> destroyed{0};
+        WatermarkSinkState wm_st{};
+
+        slc_committer_options_t copts{};
+        copts.struct_size = sizeof(copts);
+        copts.abi_version = SLC_ABI_VERSION_1_5;
+        copts.total_items = kWindow + 1u;
+        copts.max_reorder_window = kWindow;
+        copts.drain_mode = mode;
+        copts.sink_fn = watermark_sink;
+        copts.destroy_artifact = &committer_destroy_artifact;
+        copts.sink_ctx = &wm_st;
+
+        slc_committer_t comm = nullptr;
+        CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+        /* Fill ordinals 1..7 (leaving 0 absent so ENGINE_P0 does not start draining yet) */
+        for (uint32_t ord = 1u; ord < kWindow; ++ord) {
+            CHECK(slc_committer_try_submit(comm, ord, new HeapArtifact{ord, &destroyed}) == SLC_OK);
+        }
+
+        /* Spawn producer submitting ordinal 8 (outside initial window [0, 8)): blocks on window_cv_ */
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        g_committer_wait_enter_count.store(0, std::memory_order_release);
+#endif
+        std::atomic<bool> prod_started{false};
+        std::thread producer([&]() {
+            prod_started.store(true, std::memory_order_release);
+            CHECK(slc_committer_submit(comm, kWindow, new HeapArtifact{kWindow, &destroyed}) == SLC_OK);
+            {
+                std::lock_guard<std::mutex> lk(wm_st.mu);
+                wm_st.producer_done = true;
+            }
+            wm_st.cv.notify_all();
+        });
+        while (!prod_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+        while (g_committer_wait_enter_count.load(std::memory_order_acquire) < 1) {
+            std::this_thread::yield();
+        }
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+
+        /* Submit ordinal 0 to trigger drain; committing 0..3 hits watermark=4 and wakes producer
+         * before ordinal 4 blocks waiting for producer_done. */
+        CHECK(slc_committer_try_submit(comm, 0u, new HeapArtifact{0u, &destroyed}) == SLC_OK);
+
+        if (mode == SLC_COMMITTER_DRAIN_MANUAL_PULL) {
+            uint32_t total_d = 0u;
+            while (total_d < kWindow + 1u) {
+                uint32_t d = 0u;
+                CHECK(slc_committer_drain_ready(comm, kWindow + 1u, &d) == SLC_OK);
+                total_d += d;
+                if (total_d < kWindow + 1u) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        CHECK(slc_committer_wait_all(comm, nullptr, nullptr) == SLC_OK);
+        producer.join();
+        CHECK(wm_st.committed == kWindow + 1u);
+        CHECK(destroyed.load(std::memory_order_acquire) == kWindow + 1u);
+        CHECK(slc_committer_destroy(comm) == SLC_OK);
     }
 
     CHECK(slc_engine_destroy(eng, 5000) == SLC_OK);

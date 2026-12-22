@@ -126,6 +126,14 @@ public:
             init_fork_gen_.load(std::memory_order_relaxed),
             init_pid_.load(std::memory_order_relaxed));
     }
+    [[nodiscard]] bool is_fork_poisoned_cold() const noexcept {
+#if defined(_WIN32)
+        return false;
+#else
+        return is_fork_poisoned() ||
+               ForkGuardApi::current_pid() != init_pid_.load(std::memory_order_relaxed);
+#endif
+    }
 
 #if defined(_WIN32)
     [[nodiscard]] NativeReactorHandle native_handle() const noexcept { return native_handle_.load(std::memory_order_acquire); }

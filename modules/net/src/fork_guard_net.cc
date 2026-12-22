@@ -48,6 +48,7 @@ pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
 std::atomic<uint64_t> g_net_fork_gen{0u};
 
 void on_net_fork_child() noexcept {
+    // Must remain strictly async-signal-safe: atomic fetch_add only.
     g_net_fork_gen.fetch_add(1u, std::memory_order_relaxed);
 }
 
@@ -70,7 +71,7 @@ bool ForkGuardApi::ensure_registered() noexcept {
 }
 
 uint64_t ForkGuardApi::generation() noexcept {
-    return g_net_fork_gen.load(std::memory_order_relaxed);
+    return g_net_fork_gen.load(std::memory_order_acquire) & ~kForkRegFailedBit;
 }
 
 int64_t ForkGuardApi::current_pid() noexcept {
@@ -78,11 +79,13 @@ int64_t ForkGuardApi::current_pid() noexcept {
 }
 
 bool ForkGuardApi::is_poisoned(uint64_t init_gen, int64_t init_pid) noexcept {
-    const uint64_t cur_gen = g_net_fork_gen.load(std::memory_order_relaxed);
-    if ((cur_gen & kForkRegFailedBit) != 0u || cur_gen != init_gen) {
-        return true;
-    }
-    return static_cast<int64_t>(::getpid()) != init_pid;
+    (void)init_pid;
+    // Hot-path check: single atomic load, zero ::getpid() syscalls.
+    // Known POSIX limitation (matching src/core/fork_guard.cc): raw SYS_fork /
+    // clone(2) syscalls bypassing libc pthread_atfork are detected only at cold
+    // lifecycle boundaries (init/shutdown) via ForkGuardApi::current_pid().
+    const uint64_t cur_gen = g_net_fork_gen.load(std::memory_order_acquire);
+    return (cur_gen & kForkRegFailedBit) != 0u || cur_gen != init_gen;
 }
 
 } // namespace net

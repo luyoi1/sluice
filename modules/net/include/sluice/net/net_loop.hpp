@@ -83,8 +83,8 @@ public:
         if (reactor_.in_poll()) {
             return cxx::Error::busy;
         }
-        // Step 2: Fork-poisoned fast exit (never close inherited descriptors)
-        if (reactor_.is_fork_poisoned()) {
+        // Step 2: Fork-poisoned fast exit (cold PID check; never close inherited descriptors)
+        if (reactor_.is_fork_poisoned_cold()) {
             reactor_.mark_fork_closed();
             initialized_.store(false, std::memory_order_release);
             shutdown_done_.store(true, std::memory_order_release);

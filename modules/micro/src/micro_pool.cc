@@ -1353,6 +1353,9 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
         return cxx::Error::invalid_arg;
     }
 
+    if (!detail::micro_fork_ensure_registered()) {
+        return cxx::Error::internal;
+    }
     const uint64_t fork_gen = detail::micro_fork_generation();
     const uint64_t pid = detail::micro_current_pid();
 
@@ -1534,7 +1537,8 @@ cxx::Status MicroPool::close() noexcept {
     if (impl_ == nullptr) {
         return cxx::Status::ok();
     }
-    if (detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid)) {
+    if (detail::micro_fork_is_poisoned(impl_->create_fork_gen, impl_->create_pid) ||
+        detail::micro_current_pid() != impl_->create_pid) {
         impl_ = nullptr;
         return cxx::Error::fork_poisoned;
     }

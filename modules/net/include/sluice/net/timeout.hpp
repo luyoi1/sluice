@@ -3,7 +3,7 @@
 
 #include <sluice/cxx/coro.hpp>
 #include <sluice/net/io_op.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 #include <sluice/net/net_loop.hpp>
 
 #include <atomic>
@@ -207,7 +207,7 @@ private:
 
     static void on_timer_cb(void* ctx, slc_err_t /*ec*/) noexcept {
         auto* self = static_cast<NetOpTimeoutAwaiter*>(ctx);
-        KqueueReactor* const r = self->reactor_;
+        Reactor* const r = self->reactor_;
         self->timer_cancel_claimed_.store(1u, std::memory_order_release);
         if (self->op_done_.load(std::memory_order_acquire) == 0u) {
             self->timed_out_.store(1u, std::memory_order_release);
@@ -224,7 +224,7 @@ private:
     }
 
     NetLoop*                                      loop_ = nullptr;
-    KqueueReactor*                                reactor_ = nullptr;
+    Reactor*                                      reactor_ = nullptr;
     cxx::coro::detail::TimerBackendHolder<Backend> backend_;
     uint64_t                                      delay_ms_ = 0u;
     cxx::coro::CancelToken                        parent_cancel_{};
@@ -279,6 +279,10 @@ public:
     ~NetTaskTimeoutAwaiter() noexcept {
         if (remaining_.load(std::memory_order_acquire) != 0u) {
             cxx::detail::fatal_dtor_error("NetTaskTimeoutAwaiter", cxx::Error::busy);
+        }
+        if (finished_child_) {
+            finished_child_.destroy();
+            finished_child_ = {};
         }
         env_cancel_reg_.unregister();
         parent_cancel_reg_.unregister();
@@ -366,6 +370,10 @@ public:
     }
 
     [[nodiscard]] ResultT await_resume() noexcept {
+        if (finished_child_) {
+            finished_child_.destroy();
+            finished_child_ = {};
+        }
         env_cancel_reg_.unregister();
         parent_cancel_reg_.unregister();
         if (result_.constructed()) {
@@ -403,7 +411,7 @@ private:
 
     static void on_timer_cb(void* ctx, slc_err_t /*ec*/) noexcept {
         auto* self = static_cast<NetTaskTimeoutAwaiter*>(ctx);
-        KqueueReactor* const r = self->reactor_;
+        Reactor* const r = self->reactor_;
         self->timer_cancel_claimed_.store(1u, std::memory_order_release);
         if (self->child_done_.load(std::memory_order_acquire) == 0u) {
             self->timed_out_.store(1u, std::memory_order_release);
@@ -424,12 +432,13 @@ private:
         auto* self = static_cast<NetTaskTimeoutAwaiter*>(ctx);
         HandleType h = HandleType::from_address(self_erased.address());
 
+        // Defer h.destroy() until await_resume() / ~NetTaskTimeoutAwaiter():
+        // destroying the child frame inside its own FinalAwaiter::await_suspend
+        // triggers a heap-use-after-free on MSVC when returning the transfer handle.
         if constexpr (std::is_void_v<T>) {
-            h.destroy();
             self->result_.emplace(cxx::Status::ok());
         } else if constexpr (cxx::coro::detail::is_sluice_error_expected_v<T>) {
             T local_res = h.promise().take_result();
-            h.destroy();
             if (local_res.has_value()) {
                 self->result_.emplace(std::move(local_res));
             } else {
@@ -443,10 +452,10 @@ private:
             }
         } else {
             T local_val = h.promise().take_result();
-            h.destroy();
             self->result_.emplace(ResultT(cxx::in_place, std::move(local_val)));
         }
 
+        self->finished_child_ = self_erased;
         self->child_done_.store(1u, std::memory_order_release);
         self->cancel_timer_once();
         const uint32_t prev = self->remaining_.fetch_sub(1u, std::memory_order_acq_rel);
@@ -457,7 +466,7 @@ private:
     }
 
     NetLoop*                                      loop_ = nullptr;
-    KqueueReactor*                                reactor_ = nullptr;
+    Reactor*                                      reactor_ = nullptr;
     cxx::coro::detail::TimerBackendHolder<Backend> backend_;
     uint64_t                                      delay_ms_ = 0u;
     cxx::coro::CancelToken                        parent_cancel_{};
@@ -472,6 +481,7 @@ private:
     cxx::coro::CancelCallbackNode                 env_cancel_reg_{};
     cxx::coro::CancelCallbackNode                 parent_cancel_reg_{};
     std::coroutine_handle<>                       caller_{};
+    std::coroutine_handle<>                       finished_child_{};
     std::atomic<uint8_t>                          child_done_{0u};
     std::atomic<uint8_t>                          timed_out_{0u};
     std::atomic<uint8_t>                          timer_cancel_claimed_{0u};

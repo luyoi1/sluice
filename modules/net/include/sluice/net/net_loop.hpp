@@ -3,7 +3,7 @@
 
 #include <sluice/cxx/coro.hpp>
 #include <sluice/net/config.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -13,8 +13,8 @@ namespace sluice {
 namespace net {
 
 /**
- * Single-owner caller-driven networking event loop bridging KqueueReactor and
- * Sluice's CoroCqDispatcher via EVFILT_USER.
+ * Single-owner caller-driven networking event loop bridging Reactor and
+ * Sluice's CoroCqDispatcher via the backend wake primitive.
  *
  * Member declaration order is MANDATORY for Lifetime C teardown:
  *   reactor_ is constructed FIRST and destroyed LAST.
@@ -50,7 +50,7 @@ public:
         if (!rst) {
             return rst;
         }
-        const cxx::Status cst = cq_disp_.init(&KqueueReactor::wake_trampoline, &reactor_);
+        const cxx::Status cst = cq_disp_.init(&Reactor::wake_trampoline, &reactor_);
         if (!cst) {
             (void)reactor_.shutdown();
             return cst;
@@ -93,16 +93,17 @@ public:
         // Step 2.5: Publish closing state BEFORE draining queues / CQ / external refs
         reactor_.set_closing(true);
 
-        // Step 3: Drain local/cross-thread queues once; verify no active fds or ops
-        (void)reactor_.drain_cancel_queue();
-        (void)reactor_.drain_resume_queue();
-        (void)reactor_.drain_local_ready_queue();
+        // Step 3: Drain local/cross-thread queues once; if a proactor backend has
+        // closed slots awaiting aborted kernel completion packets, run non-blocking
+        // drain polls while making progress before failing with Error::busy.
+        drain_for_shutdown();
         reactor_.recycle_deferred_slots();
-        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u) {
+        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
+            reactor_.has_draining_slots()) {
             reactor_.set_closing(false);
             return cxx::Error::busy;
         }
-        // Step 4: Destroy CQ strictly BEFORE closing kq_fd (Lifetime C!)
+        // Step 4: Destroy CQ strictly BEFORE closing backend handle (Lifetime C!)
         // Use non-blocking try_shutdown() so active external bindings return Error::busy
         // immediately without deadlocking T_reactor or closing kq_fd.
         const cxx::Status cq_st = cq_disp_.try_shutdown();
@@ -119,14 +120,13 @@ public:
         // Step 5: Wait for all external timer callbacks to exit notify_wake()
         reactor_.spin_drain_external_refs();
         // Re-drain residual queues and re-verify active_fds == 0 before closing backend descriptors
-        (void)reactor_.drain_cancel_queue();
-        (void)reactor_.drain_resume_queue();
-        (void)reactor_.drain_local_ready_queue();
+        drain_for_shutdown();
         reactor_.recycle_deferred_slots();
-        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u) {
+        if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
+            reactor_.has_draining_slots()) {
             return cxx::Error::busy;
         }
-        // Step 6: Close kq_fd (draining inflight cross-thread API refs) and free owned slot storage
+        // Step 6: Close backend handle (draining inflight cross-thread API refs) and free owned slot storage
         reactor_.finalize_close_kq();
         initialized_.store(false, std::memory_order_release);
         shutdown_done_.store(true, std::memory_order_release);
@@ -137,7 +137,8 @@ public:
     // timeout_ms < 0: block indefinitely; == 0: non-blocking; > 0: bounded wait in ms.
     [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> poll_once(int64_t timeout_ms = 0) noexcept {
         if (!initialized_.load(std::memory_order_acquire) ||
-            shutdown_done_.load(std::memory_order_acquire)) {
+            shutdown_done_.load(std::memory_order_acquire) ||
+            reactor_.is_closing()) {
             return cxx::Error::invalid_arg;
         }
         if (reactor_.is_fork_poisoned()) {
@@ -147,8 +148,8 @@ public:
             return cxx::Error::busy;
         }
         struct PollGuard {
-            KqueueReactor& r;
-            explicit PollGuard(KqueueReactor& rx) noexcept : r(rx) { r.set_in_poll(true); }
+            Reactor& r;
+            explicit PollGuard(Reactor& rx) noexcept : r(rx) { r.set_in_poll(true); }
             ~PollGuard() noexcept { r.set_in_poll(false); }
         } guard(reactor_);
 
@@ -244,8 +245,8 @@ public:
         return reactor_.is_fork_poisoned();
     }
 
-    [[nodiscard]] KqueueReactor& reactor() noexcept { return reactor_; }
-    [[nodiscard]] const KqueueReactor& reactor() const noexcept { return reactor_; }
+    [[nodiscard]] Reactor& reactor() noexcept { return reactor_; }
+    [[nodiscard]] const Reactor& reactor() const noexcept { return reactor_; }
     [[nodiscard]] cxx::coro::CoroCqDispatcher& cq_dispatcher() noexcept { return cq_disp_; }
     [[nodiscard]] const cxx::coro::CoroCqDispatcher& cq_dispatcher() const noexcept { return cq_disp_; }
 
@@ -269,8 +270,24 @@ public:
     [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return reactor_.kevent_wake_count(); }
 
 private:
+    void drain_for_shutdown() noexcept {
+        (void)reactor_.drain_cancel_queue();
+        (void)reactor_.drain_resume_queue();
+        (void)reactor_.drain_local_ready_queue();
+        while (reactor_.has_draining_slots()) {
+            const auto dr = reactor_.wait_and_dispatch(0);
+            const std::size_t d = dr.has_value() ? *dr : 0u;
+            const std::size_t c = reactor_.drain_cancel_queue();
+            const std::size_t r = reactor_.drain_resume_queue();
+            const std::size_t l = reactor_.drain_local_ready_queue();
+            if (d == 0u && c == 0u && r == 0u && l == 0u) {
+                break;
+            }
+        }
+    }
+
     NetLoopConfig               cfg_{};
-    KqueueReactor               reactor_{};  // Constructed FIRST, destroyed LAST
+    Reactor                     reactor_{};  // Constructed FIRST, destroyed LAST
     cxx::coro::CoroCqDispatcher cq_disp_{};  // Constructed SECOND, destroyed FIRST
     std::atomic<bool>           stop_requested_{false};
     std::atomic<bool>           initialized_{false};

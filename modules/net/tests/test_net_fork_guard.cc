@@ -2,8 +2,11 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <sys/wait.h>
-#include <unistd.h>
+
+#if !defined(_WIN32)
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 
 namespace {
 
@@ -30,6 +33,12 @@ int main() {
     auto ep = listener->local_endpoint();
     NET_TEST_CHECK(ep.has_value());
 
+#if defined(_WIN32)
+    // Windows has no fork(); verify ForkGuardApi stub invariants and normal TCP lifecycle.
+    NET_TEST_CHECK(ForkGuardApi::ensure_registered());
+    NET_TEST_CHECK(ForkGuardApi::current_pid() > 0);
+    NET_TEST_CHECK(!loop.is_fork_poisoned());
+#else
     const pid_t pid = ::fork();
     NET_TEST_CHECK(pid >= 0);
     if (pid == 0) {
@@ -61,6 +70,7 @@ int main() {
     const pid_t wr = ::waitpid(pid, &status, 0);
     NET_TEST_CHECK(wr == pid);
     NET_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
 
     // Parent must remain completely unaffected and accept connections normally.
     NET_TEST_CHECK(!loop.is_fork_poisoned());

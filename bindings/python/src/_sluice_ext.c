@@ -597,6 +597,9 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
         PyErr_SetString(PyExc_ValueError, "max_events must be >= 0");
         return NULL;
     }
+    if ((size_t)max_events > SIZE_MAX / sizeof(slc_trace_event_t)) {
+        return PyErr_NoMemory();
+    }
     py_engine_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "Engine is closed");
@@ -609,7 +612,7 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
     slc_err_t rc;
 
     if (max_events > 0) {
-        buf = (slc_trace_event_t *)PyMem_Malloc((size_t)max_events * sizeof(slc_trace_event_t));
+        buf = (slc_trace_event_t *)PyMem_Calloc((size_t)max_events, sizeof(slc_trace_event_t));
         if (buf == NULL) {
             slc_py_guard_leave(&ctrl->guard);
             return PyErr_NoMemory();
@@ -626,10 +629,18 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
 
     PyObject *payload = NULL;
     if (raw) {
+        if (count > (size_t)PY_SSIZE_T_MAX / sizeof(slc_trace_event_t)) {
+            if (buf != NULL) PyMem_Free(buf);
+            return PyErr_NoMemory();
+        }
         payload = PyBytes_FromStringAndSize(
             buf != NULL ? (const char *)buf : "",
             (Py_ssize_t)(count * sizeof(slc_trace_event_t)));
     } else {
+        if (count > (size_t)PY_SSIZE_T_MAX) {
+            if (buf != NULL) PyMem_Free(buf);
+            return PyErr_NoMemory();
+        }
         payload = PyList_New((Py_ssize_t)count);
         if (payload != NULL) {
             for (size_t i = 0; i < count; ++i) {

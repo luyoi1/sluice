@@ -668,6 +668,9 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
         PyErr_SetString(PyExc_ValueError, "max_events must be >= 1");
         return NULL;
     }
+    if ((size_t)max_events > SIZE_MAX / sizeof(slc_cq_event_t)) {
+        return PyErr_NoMemory();
+    }
     py_cq_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "CompletionQueue is closed");
@@ -689,7 +692,7 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
     slc_cq_event_t *evs = stack_evs;
     int evs_heap = 0;
     if (max_events > 64) {
-        evs = (slc_cq_event_t *)PyMem_Malloc((size_t)max_events * sizeof(slc_cq_event_t));
+        evs = (slc_cq_event_t *)PyMem_Calloc((size_t)max_events, sizeof(slc_cq_event_t));
         if (evs == NULL) {
             atomic_store_explicit(&ctrl->drain_busy, 0u, memory_order_release);
             slc_py_guard_leave(&ctrl->guard);

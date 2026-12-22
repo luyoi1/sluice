@@ -153,6 +153,13 @@ typedef struct sluice_mod_state_s {
     PyObject *err_deadline;
     PyObject *err_fork_poisoned;
     PyObject *err_would_deadlock;
+
+    PyObject *key_kind;
+    PyObject *key_op_ec;
+    PyObject *key_leaf_rc;
+    PyObject *key_lease;
+    PyObject *key_permit_id;
+    PyObject *key_user_tag;
 } sluice_mod_state_t;
 
 /* --------------------------------------------------------------------------

@@ -491,6 +491,188 @@ class TestAsyncioCQ(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_drain_and_dispatch_partial_and_full_batches(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                gate = ByteGate(eng, total_bytes=2048)
+                async with AsyncCompletionQueue() as ac:
+                    orig_cq = ac._cq
+                    drain_log: list[tuple[int, int]] = []
+
+                    class _CountingCQ:
+                        def drain(self, max_events: int = 64) -> tuple[list[dict[str, int]], int]:
+                            evs, flags = orig_cq.drain(max_events)
+                            drain_log.append((len(evs), flags))
+                            return evs, flags
+
+                        def __getattr__(self, name: str) -> object:
+                            return getattr(orig_cq, name)
+
+                    counting_cq = _CountingCQ()
+                    orig_drain_and_dispatch = ac._drain_and_dispatch
+
+                    def _wrapped_drain_and_dispatch() -> None:
+                        ac._cq = counting_cq  # type: ignore[assignment]
+                        try:
+                            orig_drain_and_dispatch()
+                        finally:
+                            ac._cq = orig_cq
+
+                    ac._drain_and_dispatch = _wrapped_drain_and_dispatch  # type: ignore[method-assign]
+                    try:
+                        # Partial batches (< 64): must drain exactly once per wakeup.
+                        for count in (1, 10):
+                            blocker = gate.acquire(2048)
+                            tasks = [
+                                asyncio.create_task(ac.acquire_lease(gate, 1))
+                                for _ in range(count)
+                            ]
+                            await asyncio.sleep(0)
+                            drain_log.clear()
+                            blocker.release()
+                            leases = await asyncio.gather(*tasks)
+                            for lease in leases:
+                                lease.release()
+                            self.assertEqual(len(drain_log), 1, f"partial batch ({count}) drained multiple times: {drain_log}")
+                            self.assertEqual(drain_log[0][0], count)
+                            self.assertEqual(drain_log[0][1] & int(CqFlag.MORE), 0)
+
+                        # Full batches (>= 64): must loop until CqFlag.MORE clears.
+                        for count, expected_sizes in (
+                            (64, [64, 0]),
+                            (70, [64, 6]),
+                            (130, [64, 64, 2]),
+                        ):
+                            blocker = gate.acquire(2048)
+                            tasks = [
+                                asyncio.create_task(ac.acquire_lease(gate, 1))
+                                for _ in range(count)
+                            ]
+                            await asyncio.sleep(0)
+                            drain_log.clear()
+                            blocker.release()
+                            leases = await asyncio.gather(*tasks)
+                            for lease in leases:
+                                lease.release()
+                            self.assertEqual([sz for sz, _ in drain_log], expected_sizes)
+                            for _sz, fl in drain_log[:-1]:
+                                self.assertNotEqual(fl & int(CqFlag.MORE), 0)
+                            self.assertEqual(drain_log[-1][1] & int(CqFlag.MORE), 0)
+                    finally:
+                        ac._drain_and_dispatch = orig_drain_and_dispatch  # type: ignore[method-assign]
+
+                    self.assertEqual(gate.stats()["active_leases"], 0)
+                    self.assertEqual(ac.stats()["pending_events"], 0)
+
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_close_drains_chained_and_transient_empty_events(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                # 1. Verify close() loops past CqFlag.TRANSIENT_EMPTY and chained events
+                #    enqueued synchronously during dispatch after reader removal.
+                gate = ByteGate(eng, total_bytes=64)
+                blocker = gate.acquire(64)
+                seen_tags: list[int] = []
+
+                def _on_event(ev: dict[str, int]) -> None:
+                    seen_tags.append(ev["user_tag"])
+                    if ev["user_tag"] == 1001 and blocker.active:
+                        blocker.release()
+
+                ac = AsyncCompletionQueue(on_event=_on_event)
+                t1 = asyncio.create_task(ac.acquire_lease(gate, 64))
+                await asyncio.sleep(0)
+
+                orig_cq = ac._cq
+                transient_injected = False
+                synthetic_injected = False
+                drain_calls = 0
+
+                class _CloseEdgeCaseCQ:
+                    def drain(self, max_events: int = 64) -> tuple[list[dict[str, int]], int]:
+                        nonlocal transient_injected, synthetic_injected, drain_calls
+                        drain_calls += 1
+                        if not transient_injected:
+                            transient_injected = True
+                            return [], int(CqFlag.TRANSIENT_EMPTY)
+                        if not synthetic_injected:
+                            synthetic_injected = True
+                            return (
+                                [
+                                    {
+                                        "kind": int(CqEventKind.USER_NODE),
+                                        "op_ec": 0,
+                                        "leaf_rc": 0,
+                                        "lease": 0,
+                                        "permit_id": 0,
+                                        "user_tag": 1001,
+                                    }
+                                ],
+                                0,
+                            )
+                        return orig_cq.drain(max_events)
+
+                    def __getattr__(self, name: str) -> object:
+                        return getattr(orig_cq, name)
+
+                ac._cq = _CloseEdgeCaseCQ()  # type: ignore[assignment]
+                try:
+                    ac.close()
+                finally:
+                    ac._cq = orig_cq
+
+                self.assertEqual(seen_tags, [1001])
+                self.assertFalse(blocker.active)
+                self.assertGreaterEqual(drain_calls, 3)
+                self.assertEqual(ac._inflight, {})
+                self.assertEqual(gate.stats()["active_leases"], 0)
+                with self.assertRaises(asyncio.CancelledError):
+                    await t1
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_cq_drain_during_interpreter_shutdown(self) -> None:
+        script = r"""
+import atexit, gc, time
+import sluice
+
+eng = sluice.Engine(compute_threads=1)
+gate = sluice.ByteGate(eng, total_bytes=64)
+cq = sluice.CompletionQueue()
+tm = sluice.Timer(eng, cq)
+
+def _on_exit() -> None:
+    gc.collect()
+    tm.arm_after_ms(0, user_tag=42)
+    evs = []
+    deadline = time.monotonic() + 2.0
+    while not evs and time.monotonic() < deadline:
+        batch, _ = cq.drain(16)
+        if batch:
+            evs.extend(batch)
+            break
+        time.sleep(0.001)
+    assert len(evs) >= 1 and evs[0]["user_tag"] == 42, f"unexpected evs: {evs!r}"
+    tm.close()
+    cq.close()
+    gate.close()
+    eng.close()
+
+atexit.register(_on_exit)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
     @unittest.skipUnless(sys.platform == "win32", "Windows SelectorEventLoop regression check")
     def test_windows_selector_event_loop_compat(self) -> None:
         async def _run() -> None:

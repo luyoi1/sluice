@@ -817,6 +817,15 @@ static int sluice_mod_exec(PyObject *mod) {
         return -1;
     }
 
+    if ((st->key_kind = PyUnicode_InternFromString("kind")) == NULL ||
+        (st->key_op_ec = PyUnicode_InternFromString("op_ec")) == NULL ||
+        (st->key_leaf_rc = PyUnicode_InternFromString("leaf_rc")) == NULL ||
+        (st->key_lease = PyUnicode_InternFromString("lease")) == NULL ||
+        (st->key_permit_id = PyUnicode_InternFromString("permit_id")) == NULL ||
+        (st->key_user_tag = PyUnicode_InternFromString("user_tag")) == NULL) {
+        return -1;
+    }
+
     PyObject *prio_def = PyLong_FromUnsignedLongLong(SLC_LANE_PRIO_DEFAULT);
     if (prio_def == NULL) {
         return -1;
@@ -885,6 +894,15 @@ static int sluice_mod_clear(PyObject *mod) {
 
 static void sluice_mod_free(void *mod) {
     (void)sluice_mod_clear((PyObject *)mod);
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState((PyObject *)mod);
+    if (st != NULL) {
+        Py_CLEAR(st->key_kind);
+        Py_CLEAR(st->key_op_ec);
+        Py_CLEAR(st->key_leaf_rc);
+        Py_CLEAR(st->key_lease);
+        Py_CLEAR(st->key_permit_id);
+        Py_CLEAR(st->key_user_tag);
+    }
 }
 
 static PyModuleDef_Slot sluice_mod_slots[] = {

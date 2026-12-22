@@ -16,27 +16,43 @@ namespace detail {
 
 namespace {
 
+static constexpr uint64_t kForkRegFailedBit = (uint64_t{1} << 63u);
+
 std::atomic<uint64_t> g_micro_fork_gen{1u};
 
 #if SLUICE_MICRO_POSIX_FORK
 void on_micro_fork_child() noexcept {
-    g_micro_fork_gen.fetch_add(1u, std::memory_order_release);
+    // Must remain strictly async-signal-safe: atomic fetch_add only.
+    g_micro_fork_gen.fetch_add(1u, std::memory_order_relaxed);
 }
 
 pthread_once_t g_micro_atfork_once = PTHREAD_ONCE_INIT;
 
 void register_micro_atfork() noexcept {
-    (void)::pthread_atfork(nullptr, nullptr, &on_micro_fork_child);
+    const int rc = ::pthread_atfork(nullptr, nullptr, &on_micro_fork_child);
+    if (rc != 0) {
+        g_micro_fork_gen.fetch_or(kForkRegFailedBit, std::memory_order_release);
+    }
 }
 #endif
 
 } // namespace
 
-uint64_t micro_fork_generation() noexcept {
+bool micro_fork_ensure_registered() noexcept {
 #if SLUICE_MICRO_POSIX_FORK
-    (void)::pthread_once(&g_micro_atfork_once, &register_micro_atfork);
+    if (::pthread_once(&g_micro_atfork_once, &register_micro_atfork) != 0) {
+        g_micro_fork_gen.fetch_or(kForkRegFailedBit, std::memory_order_release);
+        return false;
+    }
+    return (g_micro_fork_gen.load(std::memory_order_acquire) & kForkRegFailedBit) == 0u;
+#else
+    return true;
 #endif
-    return g_micro_fork_gen.load(std::memory_order_acquire);
+}
+
+uint64_t micro_fork_generation() noexcept {
+    (void)micro_fork_ensure_registered();
+    return g_micro_fork_gen.load(std::memory_order_acquire) & ~kForkRegFailedBit;
 }
 
 uint64_t micro_current_pid() noexcept {
@@ -48,17 +64,13 @@ uint64_t micro_current_pid() noexcept {
 }
 
 bool micro_fork_is_poisoned(uint64_t create_gen, uint64_t create_pid) noexcept {
-    if (g_micro_fork_gen.load(std::memory_order_acquire) != create_gen) {
-        return true;
-    }
-#if SLUICE_MICRO_POSIX_FORK
-    if (static_cast<uint64_t>(::getpid()) != create_pid) {
-        return true;
-    }
-#else
     (void)create_pid;
-#endif
-    return false;
+    // Hot-path check: single atomic load, zero ::getpid() syscalls.
+    // Known POSIX limitation (matching src/core/fork_guard.cc): raw SYS_fork /
+    // clone(2) syscalls bypassing libc pthread_atfork are detected only at cold
+    // lifecycle boundaries (create/close) via micro_current_pid().
+    const uint64_t cur_gen = g_micro_fork_gen.load(std::memory_order_acquire);
+    return (cur_gen & kForkRegFailedBit) != 0u || cur_gen != create_gen;
 }
 
 } // namespace detail

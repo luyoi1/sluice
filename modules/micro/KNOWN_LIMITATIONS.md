@@ -9,7 +9,8 @@
 3. **Over-Aligned `MicroLatch` in C++20 Coroutines**:
    - `MicroLatch` is `alignas(kMicroCacheLineBytes)` (`128 B` on Apple Silicon `arm64`), which exceeds `cxx::coro::kMaxFrameAlignment` (`64 B`). Do **not** store `MicroLatch` by value as a local variable inside a `Task<T>` coroutine frame; allocate it on a non-coroutine caller stack/heap and pass by pointer or reference.
 4. **POSIX `fork()` Guard**:
-   - In a forked child process, `MicroPool` and `ShardedByteCache` detect the fork via `pthread_atfork` generation + `getpid()` and return `Error::fork_poisoned` without touching inherited futexes, mutexes, or joining parent threads. Destructors silently drop poisoned handles (matching `Sluice::cxx`).
+   - In a forked child process, `MicroPool` and `ShardedByteCache` detect the fork on hot paths via a single atomic load of the `pthread_atfork` generation counter (with `kForkRegFailedBit` fail-closed latching and zero `::getpid()` syscalls) and return `Error::fork_poisoned` without touching inherited futexes, mutexes, or joining parent threads. Destructors silently drop poisoned handles (matching `Sluice::cxx`).
+   - Known POSIX limitation (matching `src/core/fork_guard.cc`): raw `SYS_fork` / `clone(2)` syscalls that bypass libc `pthread_atfork` are detected only at cold lifecycle boundaries (`create`/`close`) via `::getpid()`.
 5. **`ShardedByteCache` Ownership & Lifetime**:
    - The backing Core `ByteGate` (passed via `cxx::GateRef`) **must** outlive `ShardedByteCache::close()` and every derived `MicroLease`.
    - `ShardedByteCache` caches only `LaneClass::fast` requests `<= max_fast_alloc_bytes`; `LaneClass::slow` and oversized requests bypass directly to Core `ByteGate`.

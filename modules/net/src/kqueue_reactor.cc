@@ -46,7 +46,8 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
 
 Reactor::~Reactor() noexcept {
     if (kq_fd_.load(std::memory_order_acquire) >= 0 && !closed_.load(std::memory_order_acquire)) {
-        if (is_fork_poisoned()) {
+        if (is_fork_poisoned() ||
+            ForkGuardApi::current_pid() != init_pid_.load(std::memory_order_relaxed)) {
             mark_fork_closed();
         } else {
             finalize_close_kq();
@@ -197,7 +198,8 @@ cxx::Status Reactor::shutdown() noexcept {
     if (in_poll_) {
         return cxx::Error::busy;
     }
-    if (is_fork_poisoned()) {
+    if (is_fork_poisoned() ||
+        ForkGuardApi::current_pid() != init_pid_.load(std::memory_order_relaxed)) {
         mark_fork_closed();
         return cxx::Error::fork_poisoned;
     }

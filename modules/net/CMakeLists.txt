@@ -267,10 +267,20 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_net_cancel_close_stress PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_net_uring_high_max_fds tests/test_net_uring_high_max_fds.cc)
+        _sluice_net_configure_exe(test_net_uring_high_max_fds)
+        add_test(NAME test_net_uring_high_max_fds COMMAND test_net_uring_high_max_fds)
+        set_tests_properties(test_net_uring_high_max_fds PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
         add_executable(net_linux_backend_bench benchmarks/net_linux_backend_bench.cc)
         _sluice_net_configure_exe(net_linux_backend_bench)
         add_test(NAME test_net_linux_backend_bench_smoke COMMAND net_linux_backend_bench --smoke)
         set_tests_properties(test_net_linux_backend_bench_smoke PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+        add_executable(net_uring_burst_bench benchmarks/net_uring_burst_bench.cc)
+        _sluice_net_configure_exe(net_uring_burst_bench)
+        add_test(NAME test_net_uring_burst_bench_smoke COMMAND net_uring_burst_bench --smoke)
+        set_tests_properties(test_net_uring_burst_bench_smoke PROPERTIES LABELS "mod_net" TIMEOUT 60)
     endif()
 
     find_package(Python3 COMPONENTS Interpreter)

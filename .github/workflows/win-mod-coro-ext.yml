@@ -1,0 +1,46 @@
+name: Windows Module - Coro Ext
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/coro_ext/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/run_neg_compile.cmake'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-coro-ext.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/coro_ext/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/run_neg_compile.cmake'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-coro-ext.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  coro-ext:
+    uses: ./.github/workflows/_reusable-win-module-ci.yml
+    with:
+      module_name: coro_ext
+      cmake_option: SLUICE_BUILD_MODULE_CORO_EXT
+      ctest_label: mod_coro_ext
+      formal_check_script: >-
+        modules/coro_ext/formal/check_coro_select_lifecycle.py
+        modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py

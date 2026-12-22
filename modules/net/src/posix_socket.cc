@@ -564,6 +564,14 @@ bool SocketApi::has_cloexec(int32_t fd) noexcept {
 // Unix Domain Socket (AF_UNIX) SocketApi Implementation
 // ============================================================================
 
+bool SocketApi::supports_uds() noexcept {
+    return true;
+}
+
+bool SocketApi::supports_uds_peer_creds() noexcept {
+    return true;
+}
+
 SocketResult SocketApi::create_uds_stream() noexcept {
     SocketResult res{};
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
@@ -1173,6 +1181,26 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     const int err = errno;
     out_os_err = err;
     return detail::map_posix_errno(err);
+}
+
+ReactorBackendKind Reactor::backend_kind() noexcept {
+#if defined(__APPLE__)
+    return ReactorBackendKind::kqueue;
+#elif defined(SLUICE_NET_BACKEND_IO_URING) && SLUICE_NET_BACKEND_IO_URING
+    return ReactorBackendKind::io_uring;
+#else
+    return ReactorBackendKind::epoll;
+#endif
+}
+
+const char* Reactor::backend_name() noexcept {
+#if defined(__APPLE__)
+    return "kqueue";
+#elif defined(SLUICE_NET_BACKEND_IO_URING) && SLUICE_NET_BACKEND_IO_URING
+    return "io_uring";
+#else
+    return "epoll";
+#endif
 }
 
 } // namespace net

@@ -12,51 +12,60 @@
 namespace sluice {
 namespace net {
 
-struct SLUICE_NET_API SocketApi {
-    static SocketResult create_tcp(uint8_t family) noexcept;
-    static cxx::Status  set_reuse_addr(int32_t fd, bool enable, int32_t& out_os_err) noexcept;
-    static cxx::Status  set_reuse_port(int32_t fd, bool enable, int32_t& out_os_err) noexcept;
-    static cxx::Status  set_nodelay(int32_t fd, bool enable, int32_t& out_os_err) noexcept;
-    static cxx::Status  set_sndbuf(int32_t fd, int32_t bytes, int32_t& out_os_err) noexcept;
-    static cxx::Status  set_rcvbuf(int32_t fd, int32_t bytes, int32_t& out_os_err) noexcept;
-    static cxx::Status  bind_and_listen(int32_t fd, Endpoint ep, const ListenOptions& opts, int32_t& out_os_err) noexcept;
-    static SocketResult accept_nonblock(int32_t listen_fd, Endpoint* out_peer, bool tcp_nodelay) noexcept;
-    static cxx::Status  connect_nonblock(int32_t fd, Endpoint peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
-    static cxx::Status  check_so_error(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Expected<std::size_t, cxx::Error> recv_nonblock(int32_t fd, void* buf, std::size_t len, int32_t& out_os_err) noexcept;
-    static cxx::Expected<std::size_t, cxx::Error> send_nonblock(int32_t fd, const void* buf, std::size_t len, int32_t& out_os_err) noexcept;
-    static cxx::Expected<std::size_t, cxx::Error> writev_nonblock(int32_t fd, const IoVec* iovs, std::size_t iov_count, int32_t& out_os_err) noexcept;
-    static cxx::Status  shutdown_write(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Status  close_raw(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Expected<Endpoint, cxx::Error> local_endpoint(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Expected<Endpoint, cxx::Error> peer_endpoint(int32_t fd, int32_t& out_os_err) noexcept;
-    static bool         has_cloexec(int32_t fd) noexcept;
+#if defined(_WIN32)
+namespace detail {
+struct ReactorBackend;
+struct ReactorAccess;
+} // namespace detail
+#endif
+
+struct SocketApi {
+    SLUICE_NET_API static SocketResult create_tcp(uint8_t family) noexcept;
+    SLUICE_NET_API static cxx::Status  set_reuse_addr(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_reuse_port(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_nodelay(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_sndbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_rcvbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  bind_and_listen(NativeSocket fd, Endpoint ep, const ListenOptions& opts, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static SocketResult accept_nonblock(NativeSocket listen_fd, Endpoint* out_peer, bool tcp_nodelay) noexcept;
+    SLUICE_NET_API static cxx::Status  connect_nonblock(NativeSocket fd, Endpoint peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  check_so_error(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> recv_nonblock(NativeSocket fd, void* buf, std::size_t len, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> send_nonblock(NativeSocket fd, const void* buf, std::size_t len, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> writev_nonblock(NativeSocket fd, const IoVec* iovs, std::size_t iov_count, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  shutdown_write(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  close_raw(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<Endpoint, cxx::Error> local_endpoint(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<Endpoint, cxx::Error> peer_endpoint(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static bool         has_cloexec(NativeSocket fd) noexcept;
 
     // Unix Domain Socket (AF_UNIX) API
-    static SocketResult create_uds_stream() noexcept;
-    static cxx::Status  bind_and_listen_uds(int32_t fd, const UnixAddress& addr, const UdsListenOptions& opts,
-                                            int32_t& out_os_err,
-                                            uint64_t* out_dev = nullptr,
-                                            uint64_t* out_ino = nullptr,
-                                            bool* out_has_id = nullptr) noexcept;
-    static SocketResult accept_uds_nonblock(int32_t listen_fd, UnixAddress* out_peer) noexcept;
-    static cxx::Status  connect_uds_nonblock(int32_t fd, const UnixAddress& peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
-    static cxx::Status  unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept;
-    static cxx::Status  unlink_uds_path_if_same_inode(const UnixAddress& addr,
-                                                      uint64_t expected_dev,
-                                                      uint64_t expected_ino,
-                                                      int32_t& out_os_err) noexcept;
-    static cxx::Expected<UnixAddress, cxx::Error>   local_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Expected<UnixAddress, cxx::Error>   peer_uds_address(int32_t fd, int32_t& out_os_err) noexcept;
-    static cxx::Expected<UnixPeerCreds, cxx::Error> peer_uds_creds(int32_t fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static bool         supports_uds() noexcept;
+    SLUICE_NET_API static bool         supports_uds_peer_creds() noexcept;
+    SLUICE_NET_API static SocketResult create_uds_stream() noexcept;
+    SLUICE_NET_API static cxx::Status  bind_and_listen_uds(NativeSocket fd, const UnixAddress& addr, const UdsListenOptions& opts,
+                                                           int32_t& out_os_err,
+                                                           uint64_t* out_dev = nullptr,
+                                                           uint64_t* out_ino = nullptr,
+                                                           bool* out_has_id = nullptr) noexcept;
+    SLUICE_NET_API static SocketResult accept_uds_nonblock(NativeSocket listen_fd, UnixAddress* out_peer) noexcept;
+    SLUICE_NET_API static cxx::Status  connect_uds_nonblock(NativeSocket fd, const UnixAddress& peer, bool& out_in_progress, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  unlink_uds_path(const UnixAddress& addr, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  unlink_uds_path_if_same_inode(const UnixAddress& addr,
+                                                                     uint64_t expected_dev,
+                                                                     uint64_t expected_ino,
+                                                                     int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<UnixAddress, cxx::Error>   local_uds_address(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<UnixAddress, cxx::Error>   peer_uds_address(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<UnixPeerCreds, cxx::Error> peer_uds_creds(NativeSocket fd, int32_t& out_os_err) noexcept;
 
     // UDP (SOCK_DGRAM) API
-    static SocketResult create_udp(uint8_t family) noexcept;
-    static cxx::Status  bind_udp(int32_t fd, SocketAddr local, const UdpOptions& opts, int32_t& out_os_err) noexcept;
-    static cxx::Expected<std::size_t, cxx::Error> recvfrom_nonblock(
-        int32_t fd, void* buf, std::size_t len, SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept;
-    static cxx::Expected<std::size_t, cxx::Error> sendto_nonblock(
-        int32_t fd, const void* buf, std::size_t len, SocketAddr peer, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static SocketResult create_udp(uint8_t family) noexcept;
+    SLUICE_NET_API static cxx::Status  bind_udp(NativeSocket fd, SocketAddr local, const UdpOptions& opts, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> recvfrom_nonblock(
+        NativeSocket fd, void* buf, std::size_t len, SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> sendto_nonblock(
+        NativeSocket fd, const void* buf, std::size_t len, SocketAddr peer, int32_t& out_os_err) noexcept;
 };
 
 struct ForkGuardApi {
@@ -66,7 +75,9 @@ struct ForkGuardApi {
     SLUICE_NET_API static bool     is_poisoned(uint64_t init_gen, int64_t init_pid) noexcept;
 };
 
-class SLUICE_NET_API Reactor {
+// Note: SLUICE_NET_API is applied per out-of-line member function (never at class scope)
+// so MSVC /W4 /WX does not emit C4251 for std::atomic data members.
+class Reactor {
 public:
     static constexpr uint64_t kWakeUdata = 0xFFFFFFFFFFFFFFFFULL;
 
@@ -75,16 +86,32 @@ public:
     Reactor& operator=(const Reactor&) = delete;
     Reactor(Reactor&&) = delete;
     Reactor& operator=(Reactor&&) = delete;
-    ~Reactor() noexcept;
+    SLUICE_NET_API ~Reactor() noexcept;
 
-    [[nodiscard]] cxx::Status init(const NetLoopConfig& cfg = {}) noexcept;
-    [[nodiscard]] cxx::Status shutdown() noexcept;
+    [[nodiscard]] SLUICE_NET_API static ReactorBackendKind backend_kind() noexcept;
+    [[nodiscard]] SLUICE_NET_API static const char*        backend_name() noexcept;
+#if defined(_WIN32)
+    [[nodiscard]] SLUICE_NET_API static bool               uses_proactor_connect() noexcept;
+#else
+    [[nodiscard]] static constexpr bool                    uses_proactor_connect() noexcept { return false; }
+#endif
 
+    [[nodiscard]] SLUICE_NET_API cxx::Status init(const NetLoopConfig& cfg = {}) noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status shutdown() noexcept;
+
+#if defined(_WIN32)
+    [[nodiscard]] bool valid() const noexcept {
+        return is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire)) &&
+               !closed_.load(std::memory_order_acquire) &&
+               !closing_.load(std::memory_order_acquire);
+    }
+#else
     [[nodiscard]] bool valid() const noexcept {
         return kq_fd_.load(std::memory_order_acquire) >= 0 &&
                !closed_.load(std::memory_order_acquire) &&
                !closing_.load(std::memory_order_acquire);
     }
+#endif
 
     void set_closing(bool v) noexcept {
         closing_.store(v, std::memory_order_release);
@@ -93,7 +120,7 @@ public:
         return closing_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] bool is_fork_poisoned() const noexcept;
+    [[nodiscard]] SLUICE_NET_API bool is_fork_poisoned() const noexcept;
     [[nodiscard]] bool is_fork_poisoned_fast() const noexcept {
         return ForkGuardApi::is_poisoned(
             init_fork_gen_.load(std::memory_order_relaxed),
@@ -104,25 +131,38 @@ public:
                ForkGuardApi::current_pid() != init_pid_.load(std::memory_order_relaxed);
     }
 
-    [[nodiscard]] int32_t  native_kq_fd() const noexcept { return kq_fd_.load(std::memory_order_acquire); }
-    [[nodiscard]] int32_t  native_wake_fd() const noexcept { return wake_efd_.load(std::memory_order_acquire); }
-    [[nodiscard]] void*    backend_state() const noexcept { return backend_state_; }
+#if defined(_WIN32)
+    [[nodiscard]] NativeReactorHandle native_handle() const noexcept { return native_handle_.load(std::memory_order_acquire); }
+    [[nodiscard]] NativeReactorHandle native_kq_fd() const noexcept { return native_handle_.load(std::memory_order_acquire); }
+    [[nodiscard]] NativeReactorHandle native_wake_fd() const noexcept { return kInvalidReactorHandle; }
+    [[nodiscard]] void*               backend_state() const noexcept { return backend_; }
+#else
+    [[nodiscard]] NativeReactorHandle native_handle() const noexcept { return kq_fd_.load(std::memory_order_acquire); }
+    [[nodiscard]] int32_t             native_kq_fd() const noexcept { return kq_fd_.load(std::memory_order_acquire); }
+    [[nodiscard]] int32_t             native_wake_fd() const noexcept { return wake_efd_.load(std::memory_order_acquire); }
+    [[nodiscard]] void*               backend_state() const noexcept { return backend_state_; }
+#endif
     [[nodiscard]] uint32_t active_fds() const noexcept { return active_fds_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t active_ops() const noexcept { return active_ops_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return kevent_polls_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t stale_event_drops() const noexcept { return stale_event_drops_.load(std::memory_order_relaxed); }
 
-    [[nodiscard]] NetLoopStats stats() const noexcept;
-    [[nodiscard]] bool try_stats(NetLoopStats& out) const noexcept;
+#if defined(_WIN32)
+    [[nodiscard]] SLUICE_NET_API bool has_draining_slots() const noexcept;
+#else
+    [[nodiscard]] bool                has_draining_slots() const noexcept { return false; }
+#endif
+    [[nodiscard]] SLUICE_NET_API NetLoopStats stats() const noexcept;
+    [[nodiscard]] SLUICE_NET_API bool         try_stats(NetLoopStats& out) const noexcept;
 
-    // Optional io_uring zero-copy controls (runtime-probed; safe no-op/unsupported on epoll/kqueue).
-    [[nodiscard]] UringCapabilities uring_capabilities() const noexcept;
-    [[nodiscard]] cxx::Status       configure_zero_copy(const ZeroCopyConfig& cfg) noexcept;
-    [[nodiscard]] ZeroCopyStats     zero_copy_stats() const noexcept;
-    [[nodiscard]] cxx::Status       register_pbuf_ring(
+    // Optional io_uring zero-copy controls (runtime-probed; safe no-op/unsupported on non-io_uring backends).
+    [[nodiscard]] SLUICE_NET_API UringCapabilities uring_capabilities() const noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status       configure_zero_copy(const ZeroCopyConfig& cfg) noexcept;
+    [[nodiscard]] SLUICE_NET_API ZeroCopyStats     zero_copy_stats() const noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status       register_pbuf_ring(
         uint16_t bgid, uint16_t entries, std::byte* base_addr, uint32_t buf_bytes) noexcept;
-    void unregister_pbuf_ring(uint16_t bgid) noexcept;
-    void replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint32_t buf_bytes) noexcept;
+    SLUICE_NET_API void unregister_pbuf_ring(uint16_t bgid) noexcept;
+    SLUICE_NET_API void replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint32_t buf_bytes) noexcept;
 
     // T_reactor-only relaxed counter hooks (TSan-clean against concurrent stats() scrapes).
     void record_bytes_read(std::size_t n) noexcept {
@@ -146,12 +186,12 @@ public:
     }
 
     // Cross-thread safe wakeup (SLC_THREAD_CTX_IN_WAKE_FN legal: 0 locks, 0 allocs, 0 slc_* calls).
-    static void wake_trampoline(void* ctx) noexcept;
-    void notify_wake() noexcept;
+    SLUICE_NET_API static void wake_trampoline(void* ctx) noexcept;
+    SLUICE_NET_API void        notify_wake() noexcept;
 
     // Cross-thread safe queues.
-    void enqueue_cancel(IoOpNode* op) noexcept;
-    void post_resume(NetResumeNode* node) noexcept;
+    SLUICE_NET_API void enqueue_cancel(IoOpNode* op) noexcept;
+    SLUICE_NET_API void post_resume(NetResumeNode* node) noexcept;
 
     void retain_external_ref() noexcept {
         inflight_external_refs_.fetch_add(1u, std::memory_order_acq_rel);
@@ -179,45 +219,69 @@ public:
     }
 
     // Single-owner reactor-thread slot management.
+#if defined(_WIN32)
+    [[nodiscard]] SLUICE_NET_API cxx::Expected<uint32_t, cxx::Error> register_fd(
+        NativeSocket fd, bool is_listener, uint32_t& out_gen,
+        uint8_t addr_family = 0u, bool is_udp = false) noexcept;
+#else
+    [[nodiscard]] SLUICE_NET_API cxx::Expected<uint32_t, cxx::Error> register_fd(
+        NativeSocket fd, bool is_listener, uint32_t& out_gen) noexcept;
     [[nodiscard]] cxx::Expected<uint32_t, cxx::Error> register_fd(
-        int32_t fd, bool is_listener, uint32_t& out_gen) noexcept;
-    [[nodiscard]] cxx::Status close_fd(uint32_t slot_idx, uint32_t gen) noexcept;
-    [[nodiscard]] FdSlot*     get_slot(uint32_t slot_idx, uint32_t gen) noexcept;
-    [[nodiscard]] const FdSlot* get_slot(uint32_t slot_idx, uint32_t gen) const noexcept;
+        NativeSocket fd, bool is_listener, uint32_t& out_gen,
+        uint8_t /*addr_family*/, bool /*is_udp*/ = false) noexcept {
+        return register_fd(fd, is_listener, out_gen);
+    }
+#endif
+    [[nodiscard]] SLUICE_NET_API cxx::Status   close_fd(uint32_t slot_idx, uint32_t gen) noexcept;
+    [[nodiscard]] SLUICE_NET_API FdSlot*       get_slot(uint32_t slot_idx, uint32_t gen) noexcept;
+    [[nodiscard]] SLUICE_NET_API const FdSlot* get_slot(uint32_t slot_idx, uint32_t gen) const noexcept;
 
     // Backpressure read suspension controls (T_reactor only).
-    [[nodiscard]] cxx::Status suspend_read(uint32_t slot_idx, uint32_t gen) noexcept;
-    [[nodiscard]] cxx::Status resume_read(uint32_t slot_idx, uint32_t gen) noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status suspend_read(uint32_t slot_idx, uint32_t gen) noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status resume_read(uint32_t slot_idx, uint32_t gen) noexcept;
 
     // Arm/cancel an IoOpNode on T_reactor.
     // Returns true if the op was armed (caller suspends); false if completed/cancelled inline.
-    [[nodiscard]] bool arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept;
+    [[nodiscard]] SLUICE_NET_API bool arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept;
 
     // Single-owner poll & drain primitives.
-    std::size_t drain_local_ready_queue() noexcept;
-    std::size_t drain_cancel_queue() noexcept;
-    std::size_t drain_resume_queue() noexcept;
-    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> wait_and_dispatch(int64_t timeout_ms) noexcept;
-    void recycle_deferred_slots() noexcept;
+    SLUICE_NET_API std::size_t drain_local_ready_queue() noexcept;
+    SLUICE_NET_API std::size_t drain_cancel_queue() noexcept;
+    SLUICE_NET_API std::size_t drain_resume_queue() noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Expected<std::size_t, cxx::Error> wait_and_dispatch(int64_t timeout_ms) noexcept;
+    SLUICE_NET_API void recycle_deferred_slots() noexcept;
 
-    void enqueue_local_ready(IoOpNode* op) noexcept;
+    SLUICE_NET_API void enqueue_local_ready(IoOpNode* op) noexcept;
 
     // Invoked strictly by CancelCallbackNode (any thread).
-    static void on_op_cancel_trampoline(void* ctx) noexcept;
+    SLUICE_NET_API static void on_op_cancel_trampoline(void* ctx) noexcept;
 
     void set_in_poll(bool v) noexcept { in_poll_ = v; }
     [[nodiscard]] bool in_poll() const noexcept { return in_poll_; }
 
     // Called during NetLoop::shutdown() Step 5 after slc_cq_destroy() == SLC_OK.
-    void spin_drain_external_refs() noexcept;
+    SLUICE_NET_API void spin_drain_external_refs() noexcept;
 
     // Close backend descriptor(s) and free owned slots after lifetime preconditions pass.
-    void finalize_close_kq() noexcept;
+#if defined(_WIN32)
+    SLUICE_NET_API void finalize_close() noexcept;
+    void finalize_close_kq() noexcept { finalize_close(); }
+#else
+    SLUICE_NET_API void finalize_close_kq() noexcept;
+    void finalize_close() noexcept { finalize_close_kq(); }
+#endif
 
     // Poison state without closing inherited descriptors (fork child).
-    void mark_fork_closed() noexcept;
+    SLUICE_NET_API void mark_fork_closed() noexcept;
 
 private:
+#if defined(_WIN32)
+    friend struct detail::ReactorAccess;
+    void release_slot_storage() noexcept;
+
+    std::atomic<NativeReactorHandle> native_handle_{kInvalidReactorHandle};
+    detail::ReactorBackend*          backend_ = nullptr;
+#else
     void push_change(int32_t fd, uint8_t filter, uint8_t action, uint64_t udata) noexcept;
     void strip_slot_changes(uint64_t target_udata) noexcept;
     void flush_changelist() noexcept;
@@ -236,6 +300,7 @@ private:
     std::atomic<int32_t>     kq_fd_{-1};
     std::atomic<int32_t>     wake_efd_{-1};
     void*                    backend_state_ = nullptr;
+#endif
     std::atomic<uint64_t>    init_fork_gen_{0u};
     std::atomic<int64_t>     init_pid_{0};
     FdSlot*                  slots_ = nullptr;
@@ -246,8 +311,10 @@ private:
     uint32_t                 deferred_free_head_ = kInvalidSlot;
     std::atomic<uint32_t>    active_fds_{0u};
     std::atomic<uint32_t>    active_ops_{0u};
+#if !defined(_WIN32)
     std::size_t              changelist_len_ = 0u;
     PendingChange            changelist_[kChangelistCapacity]{};
+#endif
 
     IoOpNode*                local_ready_head_ = nullptr;
     IoOpNode*                local_ready_tail_ = nullptr;

@@ -431,16 +431,16 @@ slc_err_t OrderedCommitterCore::submit_impl(uint64_t ord64, void* artifact, bool
                                          0u, SLC_PENDING, SLC_WAIT_REASON_COMMITTER_WINDOW,
                                          SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, drain_mode_);
                 }
-                ++waiters_;
+                ++window_waiters_;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
                 if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
                     fn();
                 }
 #endif
-                cv_.wait(mu_);
-                --waiters_;
-                if (waiters_ == 0u && (closing_ || destroying_)) {
-                    cv_.notify_all();
+                window_cv_.wait(mu_);
+                --window_waiters_;
+                if (window_waiters_ == 0u && done_waiters_ == 0u && (closing_ || destroying_)) {
+                    done_cv_.notify_all();
                 }
             }
             if (emitted_waiting) {
@@ -601,7 +601,12 @@ slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
             stat_done_.store(1u, std::memory_order_release);
             done_node = take_notify_if_done_locked(&done_cq);
         }
-        cv_.notify_all();
+        if (window_waiters_ > 0u) {
+            window_cv_.notify_all();
+        }
+        if (done_ && done_waiters_ > 0u) {
+            done_cv_.notify_all();
+        }
     }
     if (done_node != nullptr) {
         assert(done_cq != nullptr);
@@ -628,6 +633,8 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     }
 
     uint32_t drained = 0u;
+    const uint32_t wake_watermark = std::max<uint32_t>(1u, window_size_ / 2u);
+    uint32_t unnotified_advanced = 0u;
     slc_err_t ret_rc = SLC_OK;
     CqNode* done_node = nullptr;
     CompletionQueueCore* done_cq = nullptr;
@@ -740,7 +747,11 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
             ++next_commit_ord_;
             stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
             ++drained;
-            cv_.notify_all();
+            ++unnotified_advanced;
+            if (window_waiters_ > 0u && unnotified_advanced >= wake_watermark) {
+                window_cv_.notify_all();
+                unnotified_advanced = 0u;
+            }
             continue;
         }
 
@@ -827,7 +838,12 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     }
 
     drain_active_ = false;
-    cv_.notify_all();
+    if (window_waiters_ > 0u && (unnotified_advanced > 0u || done_ || failed_ || closing_)) {
+        window_cv_.notify_all();
+    }
+    if ((done_ && done_waiters_ > 0u) || destroying_) {
+        done_cv_.notify_all();
+    }
     mu_.unlock();
 
     if (out_drained != nullptr) {
@@ -890,6 +906,8 @@ void OrderedCommitterCore::drain_entry(uint32_t /*slot_id*/, void* /*slot_ws*/, 
 void OrderedCommitterCore::drain_loop() noexcept {
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
+    const uint32_t wake_watermark = std::max<uint32_t>(1u, window_size_ / 2u);
+    uint32_t unnotified_advanced = 0u;
     mu_.lock();
     for (;;) {
         if (failed_ || closing_ || is_stream_complete_locked()) {
@@ -964,7 +982,11 @@ void OrderedCommitterCore::drain_loop() noexcept {
 
         ++next_commit_ord_;
         stat_next_commit_ord_64_.store(next_commit_ord_, std::memory_order_relaxed);
-        cv_.notify_all();
+        ++unnotified_advanced;
+        if (window_waiters_ > 0u && unnotified_advanced >= wake_watermark) {
+            window_cv_.notify_all();
+            unnotified_advanced = 0u;
+        }
     }
 
     if (failed_ || (closing_ && !is_stream_complete_locked())) {
@@ -982,13 +1004,14 @@ void OrderedCommitterCore::drain_loop() noexcept {
         fire_node->aux_ptr = nullptr;
         (void)fire_cq->enqueue_link(&fire_node->link);
         mu_.lock();
-        drain_scheduled_ = false;
-        cv_.notify_all();
-        mu_.unlock();
-        return;
     }
     drain_scheduled_ = false;
-    cv_.notify_all();
+    if (window_waiters_ > 0u && (unnotified_advanced > 0u || done_ || failed_ || closing_)) {
+        window_cv_.notify_all();
+    }
+    if ((done_ && done_waiters_ > 0u) || destroying_) {
+        done_cv_.notify_all();
+    }
     mu_.unlock();
 }
 
@@ -1067,16 +1090,16 @@ slc_err_t OrderedCommitterCore::wait_all(uint32_t* out_err_ord, slc_err_t* out_e
              platform_thread_id_equal(platform_current_thread_id(), drain_tid_))) {
             return SLC_ERR_WOULD_DEADLOCK;
         }
-        ++waiters_;
+        ++done_waiters_;
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
         if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_wait_enter); fn != nullptr) {
             fn();
         }
 #endif
-        cv_.wait(mu_);
-        --waiters_;
-        if (waiters_ == 0u && (closing_ || destroying_)) {
-            cv_.notify_all();
+        done_cv_.wait(mu_);
+        --done_waiters_;
+        if (done_waiters_ == 0u && window_waiters_ == 0u && (closing_ || destroying_)) {
+            done_cv_.notify_all();
         }
     }
 
@@ -1108,7 +1131,9 @@ bool OrderedCommitterCore::try_claim_closing_cleanup(uint64_t close_cause_id) no
     }
     closing_ = true;
     closing_cause_id_ = close_cause_id;
-    cv_.notify_all();
+    if (window_waiters_ > 0u) {
+        window_cv_.notify_all();
+    }
     if (!drain_scheduled_ && !drain_active_) {
         closing_cleanup_active_ = true;
         closing_cleanup_tid_ = platform_current_thread_id();
@@ -1138,7 +1163,9 @@ bool OrderedCommitterCore::finish_claimed_closing_cleanup(CqNode*& cq_batch_head
         cq_batch_tail = n;
     }
     closing_cleanup_active_ = false;
-    cv_.notify_all();
+    if (done_waiters_ > 0u || destroying_) {
+        done_cv_.notify_all();
+    }
     mu_.unlock();
     /* NEVER access `this` after unlocking mu_! */
     return true;
@@ -1172,10 +1199,12 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
         destroying_ = true;
         destroyer_tid_ = platform_current_thread_id();
         closing_ = true;
-        cv_.notify_all();
+        if (window_waiters_ > 0u) {
+            window_cv_.notify_all();
+        }
 
         while (drain_scheduled_ || drain_active_ || closing_cleanup_active_) {
-            cv_.wait(mu_);
+            done_cv_.wait(mu_);
         }
 
         if (!done_) {
@@ -1190,11 +1219,13 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             stat_done_.store(1u, std::memory_order_release);
             fire_node = take_notify_if_done_locked(&fire_cq);
             closing_cleanup_active_ = false;
-            cv_.notify_all();
+            if (done_waiters_ > 0u) {
+                done_cv_.notify_all();
+            }
         }
 
-        while (waiters_ > 0u) {
-            cv_.wait(mu_);
+        while (window_waiters_ > 0u || done_waiters_ > 0u) {
+            done_cv_.wait(mu_);
         }
     }
 

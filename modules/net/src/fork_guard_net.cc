@@ -1,9 +1,42 @@
 #include <sluice/net/reactor.hpp>
 
-#include <atomic>
-#include <cstdint>
-#include <pthread.h>
-#include <unistd.h>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+
+namespace sluice {
+namespace net {
+
+bool ForkGuardApi::ensure_registered() noexcept {
+    return true;
+}
+
+uint64_t ForkGuardApi::generation() noexcept {
+    return 1u;
+}
+
+int64_t ForkGuardApi::current_pid() noexcept {
+    return static_cast<int64_t>(::GetCurrentProcessId());
+}
+
+bool ForkGuardApi::is_poisoned(uint64_t /*init_gen*/, int64_t /*init_pid*/) noexcept {
+    return false;
+}
+
+} // namespace net
+} // namespace sluice
+
+#else
+
+#  include <atomic>
+#  include <cstdint>
+#  include <pthread.h>
+#  include <unistd.h>
 
 namespace sluice {
 namespace net {
@@ -57,3 +90,5 @@ bool ForkGuardApi::is_poisoned(uint64_t init_gen, int64_t init_pid) noexcept {
 
 } // namespace net
 } // namespace sluice
+
+#endif

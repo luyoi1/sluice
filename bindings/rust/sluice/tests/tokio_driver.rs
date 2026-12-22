@@ -250,3 +250,230 @@ async fn test_tokio_driver_drop_after_immediate_cancel_drains_cq() {
     assert_eq!(gate.stats().unwrap().active_leases, 0);
     assert_eq!(lane.stats().unwrap().active_permits, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_fast_path_uncontended_bypasses_slab() {
+    use core::future::Future;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(128)).unwrap();
+    let lane = TokenLane::new(&eng, 2, 0, DeadlineMode::Active, false).unwrap();
+    // Tiny 1-slot slab, intentionally occupied by a long sleep so free_slots() == 0.
+    let driver = TokioCqDriver::new(1).unwrap();
+    let waker = noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    let mut sleep_fut = Box::pin(driver.sleep_ms(&eng, 5000));
+    assert!(sleep_fut.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(driver.free_slots(), 0);
+
+    // Uncontended gate and lane acquires must succeed via the lock-free try-acquire
+    // fast path even though the slab is 100% full.
+    let lease = driver
+        .acquire_lease(&gate, 64, LaneClass::Fast, 1)
+        .await
+        .unwrap();
+    let permit = driver
+        .acquire_permit(&lane, LaneClass::Fast, 2)
+        .await
+        .unwrap();
+    assert_eq!(gate.stats().unwrap().used_bytes, 64);
+    assert_eq!(gate.stats().unwrap().active_leases, 1);
+    assert_eq!(lane.stats().unwrap().active_permits, 1);
+    assert_eq!(driver.stats().unwrap().popped_events, 0);
+
+    // Non-busy errors (e.g. negative byte request) must return immediately without
+    // touching the slab.
+    let bad_err = driver
+        .acquire_lease(&gate, -1, LaneClass::Fast, 3)
+        .await
+        .err()
+        .expect("expected invalid arg error");
+    assert_eq!(bad_err.code, sluice_sys::SLC_ERR_INVALID_ARG);
+
+    // Contended gate/lane acquires hit SLC_ERR_BUSY on the fast path and fall through
+    // to the slab, where a full slab returns SLC_ERR_OVERLOADED.
+    let lease2 = driver
+        .acquire_lease(&gate, 64, LaneClass::Fast, 4)
+        .await
+        .unwrap();
+    let permit2 = driver
+        .acquire_permit(&lane, LaneClass::Fast, 5)
+        .await
+        .unwrap();
+    let busy_gate_err = driver
+        .acquire_lease(&gate, 32, LaneClass::Fast, 6)
+        .await
+        .err()
+        .expect("expected overloaded when slab full and gate busy");
+    assert_eq!(busy_gate_err.code, sluice_sys::SLC_ERR_OVERLOADED);
+    let busy_lane_err = driver
+        .acquire_permit(&lane, LaneClass::Fast, 7)
+        .await
+        .err()
+        .expect("expected overloaded when slab full and lane busy");
+    assert_eq!(busy_lane_err.code, sluice_sys::SLC_ERR_OVERLOADED);
+
+    drop(permit2);
+    drop(permit);
+    drop(lease2);
+    drop(lease);
+    drop(sleep_fut);
+
+    for _ in 0..50 {
+        if driver.free_slots() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(driver.free_slots(), 1);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+    driver.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tokio_partial_and_multi_batch_drain() {
+    use core::future::Future;
+    use std::sync::Arc;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = Arc::new(ByteGate::new(&eng, GateOptions::new(1024)).unwrap());
+    let lane = Arc::new(TokenLane::new(&eng, 64, 0, DeadlineMode::Active, false).unwrap());
+    let driver = Arc::new(TokioCqDriver::new(256).unwrap());
+
+    // Part 1: Partial batch (< 64 events) across both gate and lane.
+    {
+        let blocker_l = gate.acquire_sync(1024, LaneClass::Fast, 0).unwrap();
+        let mut blocker_ps = Vec::new();
+        for i in 0..64u32 {
+            blocker_ps.push(lane.try_acquire_permit(LaneClass::Fast, i).unwrap().unwrap());
+        }
+
+        let mut handles = Vec::new();
+        for i in 0..12u32 {
+            let g = Arc::clone(&gate);
+            let d = Arc::clone(&driver);
+            handles.push(tokio::spawn(async move {
+                let lease = d.acquire_lease(&g, 16, LaneClass::Fast, i).await.unwrap();
+                drop(lease);
+            }));
+        }
+        for i in 0..12u32 {
+            let l = Arc::clone(&lane);
+            let d = Arc::clone(&driver);
+            handles.push(tokio::spawn(async move {
+                let permit = d.acquire_permit(&l, LaneClass::Fast, i).await.unwrap();
+                drop(permit);
+            }));
+        }
+
+        while driver.free_slots() > 256 - 24 {
+            tokio::task::yield_now().await;
+        }
+
+        drop(blocker_l);
+        drop(blocker_ps);
+
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
+
+    // Part 2: Multi-batch (> 64 events, exercising SLC_CQ_FLAG_MORE) with some
+    // cancelled-in-flight futures mixed in to exercise outside-lock release buffers.
+    {
+        let blocker_l = gate.acquire_sync(1024, LaneClass::Fast, 100).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..80u32 {
+            let g = Arc::clone(&gate);
+            let d = Arc::clone(&driver);
+            handles.push(tokio::spawn(async move {
+                let lease = d.acquire_lease(&g, 8, LaneClass::Fast, i).await.unwrap();
+                drop(lease);
+            }));
+        }
+
+        // Also arm 16 futures that we cancel right before/during the burst.
+        let waker = noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut cancelled = Vec::new();
+        for i in 0..16u32 {
+            let mut fut = Box::pin(driver.acquire_lease(&gate, 8, LaneClass::Fast, 200 + i));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            cancelled.push(fut);
+        }
+
+        while driver.free_slots() > 256 - 96 {
+            tokio::task::yield_now().await;
+        }
+
+        drop(blocker_l);
+        drop(cancelled);
+
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
+
+    for _ in 0..50 {
+        if driver.free_slots() == 256 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    assert_eq!(driver.free_slots(), 256, "slab slots leaked after batch drains");
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+    Arc::try_unwrap(driver).ok().unwrap().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_closing_driver_rejects_uncontended_fast_path() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    // Completely uncontended gate and lane: try_acquire would succeed if not gated by closing.
+    let gate = ByteGate::new(&eng, GateOptions::new(256)).unwrap();
+    let lane = TokenLane::new(&eng, 4, 0, DeadlineMode::Active, false).unwrap();
+
+    let driver = TokioCqDriver::new(16).unwrap();
+    let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, 1);
+    let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, 2);
+    let s_fut = driver.sleep_ms(&eng, 50);
+
+    // Gracefully close driver before polling any of the created futures.
+    driver.close().await.unwrap();
+
+    let g_err = g_fut
+        .await
+        .err()
+        .expect("expected closing error for uncontended gate");
+    let l_err = l_fut
+        .await
+        .err()
+        .expect("expected closing error for uncontended lane");
+    let s_err = s_fut
+        .await
+        .expect_err("expected closing error for sleep");
+    assert!(g_err.is_engine_closing(), "unexpected gate err: {g_err}");
+    assert!(l_err.is_engine_closing(), "unexpected lane err: {l_err}");
+    assert!(s_err.is_engine_closing(), "unexpected sleep err: {s_err}");
+
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}

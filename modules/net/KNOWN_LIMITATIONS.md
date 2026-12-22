@@ -10,7 +10,7 @@
    - Windows has no `SO_REUSEPORT`; `SocketApi::set_reuse_port()` returns `cxx::Error::invalid_arg` with `out_os_err = WSAENOPROTOOPT`.
    - `AF_UNIX` support is guarded via `__has_include(<afunix.h>)` and probed once at runtime (`SocketApi::supports_uds()`). When unavailable, UDS operations return `cxx::Error::invalid_arg` (`WSAEAFNOSUPPORT`).
    - Windows has no POSIX UID/GID peer credentials (`SocketApi::supports_uds_peer_creds()` returns `false`; `peer_uds_creds()` returns `cxx::Error::invalid_arg` with `WSAEOPNOTSUPP`).
-   - Stale-socket cleanup inspects `WIN32_FIND_DATAA` (`FILE_ATTRIBUTE_REPARSE_POINT` + `IO_REPARSE_TAG_AF_UNIX`) and rejects wildcards (`*`, `?`) before deleting, so regular files, directories, and symlinks are never unlinked.
+   - Stale-socket cleanup opens the target with `CreateFileA(FILE_FLAG_OPEN_REPARSE_POINT)`, inspects `FileAttributeTagInfo` (`FILE_ATTRIBUTE_REPARSE_POINT` + `IO_REPARSE_TAG_AF_UNIX`) and `GetFileInformationByHandle()` (volume serial + file index), and rejects wildcards (`*`, `?`) before deleting, so regular files, directories, symlinks, and replaced sockets are never mis-unlinked.
 5. **Windows IOCP `wait_writable` & LSP Safety**:
    - `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` is intentionally **not** enabled so non-IFS LSPs / VPN / AV filters remain safe; all awaiters run a non-blocking fast path in `await_ready()` before suspending.
    - `StreamSocket::async_writev_all()` uses native overlapped `WSASend` (`IoOpKind::writev`), avoiding `wait_writable`. Direct `StreamSocket::async_wait_writable()` uses bounded non-spinning `WSAPoll` integration (zero hidden threads, zero undocumented `ntdll` imports) to avoid the Win32 0-byte `WSASend` immediate-completion quirk.

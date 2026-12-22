@@ -251,7 +251,10 @@ bool submit_overlapped_op(ReactorBackend& b, FdSlot& slot, IocpOpContext& ctx,
             return true;
         }
         const int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING) {
+        // Without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, afd.sys queues an IOCP completion
+        // packet for STATUS_BUFFER_OVERFLOW (0x80000005, NT_WARNING -> WSAEMSGSIZE) on UDP
+        // 0-byte MSG_PEEK; keep kernel_inflight = true so apply_completion_outcome consumes it.
+        if (err == WSA_IO_PENDING || ((slot.flags & kSlotIsUdp) != 0u && err == WSAEMSGSIZE)) {
             return true;
         }
         out_wsa_err = err;
@@ -335,7 +338,10 @@ bool submit_overlapped_op(ReactorBackend& b, FdSlot& slot, IocpOpContext& ctx,
             return true;
         }
         const int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING) {
+        // Without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, afd.sys queues an IOCP completion
+        // packet for STATUS_BUFFER_OVERFLOW (0x80000005, NT_WARNING -> WSAEMSGSIZE) on UDP
+        // 0-byte MSG_PEEK; keep kernel_inflight = true so apply_completion_outcome consumes it.
+        if (err == WSA_IO_PENDING || ((slot.flags & kSlotIsUdp) != 0u && err == WSAEMSGSIZE)) {
             return true;
         }
         out_wsa_err = err;
@@ -439,6 +445,8 @@ bool submit_overlapped_op(ReactorBackend& b, FdSlot& slot, IocpOpContext& ctx,
             out_wsa_err = WSAEINVAL;
             return false;
         }
+        static_assert(sizeof(ctx.aux.peer_ss) >= sizeof(peer_sun),
+                      "sockaddr_storage must fit sockaddr_un");
         std::memset(&ctx.aux.peer_ss, 0, sizeof(ctx.aux.peer_ss));
         std::memcpy(&ctx.aux.peer_ss, &peer_sun, static_cast<std::size_t>(peer_len));
 
@@ -490,7 +498,10 @@ bool submit_overlapped_op(ReactorBackend& b, FdSlot& slot, IocpOpContext& ctx,
             return true;
         }
         const int err = ::WSAGetLastError();
-        if (err == WSA_IO_PENDING) {
+        // STATUS_BUFFER_OVERFLOW (0x80000005, NT_WARNING -> WSAEMSGSIZE) queues an IOCP
+        // completion packet when FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is not enabled;
+        // apply_completion_outcome() maps it to kIoResultFlagTruncated without UAF.
+        if (err == WSA_IO_PENDING || err == WSAEMSGSIZE) {
             return true;
         }
         out_wsa_err = err;
@@ -875,11 +886,22 @@ std::size_t poll_wait_writable_nonblock(Reactor& r, ReactorBackend& b) noexcept 
         if (!islot.wait_writable_armed) {
             continue;
         }
-        if ((rev & (POLLOUT | POLLERR | POLLNVAL)) == 0 && (rev & POLLHUP) != 0) {
+        bool has_err = false;
+        cxx::Error err = cxx::Error::internal;
+        int32_t os_err = 0;
+        if ((rev & POLLNVAL) != 0) {
+            has_err = true;
+            err = cxx::Error::invalid_arg;
+            os_err = WSAEBADF;
+        } else if ((rev & (POLLOUT | POLLERR)) == 0 && (rev & POLLHUP) != 0) {
             int32_t so_err = 0;
-            if (SocketApi::check_so_error(slots[sidx].fd, so_err).has_value()) {
+            const cxx::Status sst = SocketApi::check_so_error(slots[sidx].fd, so_err);
+            if (sst.has_value()) {
                 continue;
             }
+            has_err = true;
+            err = sst.error();
+            os_err = so_err;
         }
         IocpOpContext& ctx = islot.write_ctx;
         IoOpNode* const op = ctx.op;
@@ -901,9 +923,9 @@ std::size_t poll_wait_writable_nonblock(Reactor& r, ReactorBackend& b) noexcept 
             unlink_slot_op_if_matching(r, sidx, ctx.op_gen, op);
             ctx.op = nullptr;
             op->cancel_reg.unregister();
-            op->has_error = false;
-            op->result_err = cxx::Error::internal;
-            op->result_os_err = 0;
+            op->has_error = has_err;
+            op->result_err = err;
+            op->result_os_err = os_err;
             op->result_bytes = 0u;
             op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
             ReactorAccess::sub_active_ops(r, uint32_t{1u});
@@ -1320,6 +1342,37 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
     *slot_op = op;
     ReactorAccess::add_active_ops(r, uint32_t{1u});
 
+    if (op->kind == IoOpKind::wait_readable && (slot.flags & kSlotIsUdp) != 0u) {
+        // Fast-probe UDP readability with 0ms WSAPoll(POLLIN) so pre-buffered datagrams
+        // complete synchronously with zero IRPs (avoiding 0-byte MSG_PEEK WSAEMSGSIZE overhead).
+        WSAPOLLFD pfd{};
+        pfd.fd = to_sock(slot.fd);
+        pfd.events = POLLIN;
+        const int prc = ::WSAPoll(&pfd, 1u, 0);
+        if (prc > 0) {
+            const SHORT rev = pfd.revents;
+            if ((rev & POLLNVAL) != 0) {
+                *slot_op = nullptr;
+                ReactorAccess::sub_active_ops(r, uint32_t{1u});
+                op->has_error = true;
+                op->result_err = cxx::Error::invalid_arg;
+                op->result_os_err = WSAEBADF;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+            if ((rev & (POLLIN | POLLERR | POLLHUP)) != 0) {
+                *slot_op = nullptr;
+                ReactorAccess::sub_active_ops(r, uint32_t{1u});
+                op->has_error = false;
+                op->result_err = cxx::Error::internal;
+                op->result_os_err = 0;
+                op->result_bytes = 0u;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+        }
+    }
+
     if (op->kind == IoOpKind::wait_writable) {
         // Probe immediately with 0ms WSAPoll (avoids Win32 0-byte WSASend immediate-completion bug).
         WSAPOLLFD pfd{};
@@ -1328,17 +1381,33 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
         const int prc = ::WSAPoll(&pfd, 1u, 0);
         if (prc > 0) {
             const SHORT rev = pfd.revents;
-            bool ready = (rev & (POLLOUT | POLLERR | POLLNVAL)) != 0;
-            if (!ready && (rev & POLLHUP) != 0) {
+            bool ready = false;
+            bool has_err = false;
+            cxx::Error err = cxx::Error::internal;
+            int32_t os_err = 0;
+            if ((rev & POLLNVAL) != 0) {
+                ready = true;
+                has_err = true;
+                err = cxx::Error::invalid_arg;
+                os_err = WSAEBADF;
+            } else if ((rev & (POLLOUT | POLLERR)) != 0) {
+                ready = true;
+            } else if ((rev & POLLHUP) != 0) {
                 int32_t so_err = 0;
-                ready = !SocketApi::check_so_error(slot.fd, so_err).has_value();
+                const cxx::Status sst = SocketApi::check_so_error(slot.fd, so_err);
+                if (!sst.has_value()) {
+                    ready = true;
+                    has_err = true;
+                    err = sst.error();
+                    os_err = so_err;
+                }
             }
             if (ready) {
                 *slot_op = nullptr;
                 ReactorAccess::sub_active_ops(r, uint32_t{1u});
-                op->has_error = false;
-                op->result_err = cxx::Error::internal;
-                op->result_os_err = 0;
+                op->has_error = has_err;
+                op->result_err = err;
+                op->result_os_err = os_err;
                 op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
                 return false;
             }

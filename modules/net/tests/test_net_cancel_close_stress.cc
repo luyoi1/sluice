@@ -671,9 +671,11 @@ void test_wait_readable_cancel_vs_ready_path3() noexcept {
 }
 
 void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
+#if defined(_WIN32)
     // Verify destroying a standalone Reactor while an overlapped IRP is still in
     // flight cancels + drains the IRP before freeing OVERLAPPED storage (no heap UAF).
     // Keep a separate Reactor alive solely to keep WinSock initialized across cleanup.
+    // Win32-only: POSIX finalize_close_kq() intentionally does not retire residual IoOpNodes.
     Reactor wsa_keepalive;
     NET_TEST_CHECK(wsa_keepalive.init().has_value());
 
@@ -718,10 +720,8 @@ void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
         NET_TEST_CHECK(r.active_ops() == 1u);
         // Intentionally destroy `r` without calling close_fd()/shutdown().
     }
-#if defined(_WIN32)
     NET_TEST_CHECK(op.state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::retired));
     NET_TEST_CHECK(op.has_error && op.result_err == cxx::Error::cancelled);
-#endif
 
     // On IOCP, ~Reactor() cancelled and closed asr.fd to drain its live IRP.
     if (Reactor::backend_kind() != ReactorBackendKind::iocp) {
@@ -730,6 +730,7 @@ void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
     (void)SocketApi::close_raw(csr.fd, os_err);
     (void)SocketApi::close_raw(lsr.fd, os_err);
     NET_TEST_CHECK(wsa_keepalive.shutdown().has_value());
+#endif
 }
 
 void test_shutdown_drains_over_64_closed_inflight_sockets() noexcept {

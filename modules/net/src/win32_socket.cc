@@ -57,26 +57,10 @@ bool      g_uds_supported = false;
     return s;
 }
 
-#if SLUICE_NET_WIN32_HAS_AFUNIX
-enum class UdsPathStatus : uint8_t {
-    not_found  = 0u,
-    is_socket  = 1u,
-    not_socket = 2u,
-    error      = 3u,
-};
-
-[[nodiscard]] bool path_has_wildcard(const char* path, std::size_t len) noexcept {
-    for (std::size_t i = 0u; i < len; ++i) {
-        if (path[i] == '*' || path[i] == '?') {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] int32_t win32_err_to_wsa(DWORD err) noexcept {
     switch (err) {
     case ERROR_SUCCESS:            return 0;
+    case ERROR_INVALID_HANDLE:     return WSAEBADF;
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:     return WSAEINVAL;
     case ERROR_ACCESS_DENIED:      return WSAEACCES;
@@ -93,6 +77,23 @@ enum class UdsPathStatus : uint8_t {
     case ERROR_OUTOFMEMORY:        return WSA_NOT_ENOUGH_MEMORY;
     default:                       return static_cast<int32_t>(err);
     }
+}
+
+#if SLUICE_NET_WIN32_HAS_AFUNIX
+enum class UdsPathStatus : uint8_t {
+    not_found  = 0u,
+    is_socket  = 1u,
+    not_socket = 2u,
+    error      = 3u,
+};
+
+[[nodiscard]] bool path_has_wildcard(const char* path, std::size_t len) noexcept {
+    for (std::size_t i = 0u; i < len; ++i) {
+        if (path[i] == '*' || path[i] == '?') {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] UdsPathStatus inspect_uds_path(const UnixAddress& addr,
@@ -260,7 +261,7 @@ void winsock_release() noexcept {
 
 bool set_handle_noinherit(HANDLE h, int32_t& out_os_err) noexcept {
     if (!::SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0u)) {
-        out_os_err = static_cast<int32_t>(::GetLastError());
+        out_os_err = win32_err_to_wsa(::GetLastError());
         return false;
     }
     out_os_err = 0;

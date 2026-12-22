@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 #if !defined(_WIN32)
 #  include <fcntl.h>
@@ -93,6 +95,14 @@ cxx::coro::ExpectedTask<std::size_t> udp_send_expect_task(
     co_return co_await sock.async_send_to(cxx::Span<const std::byte>(data, len), dst);
 }
 #endif
+
+cxx::coro::ExpectedTask<int> udp_wait_readable_task(UdpSocket& sock) noexcept {
+    const cxx::Status st = co_await sock.async_wait_readable();
+    if (!st) {
+        co_return st.error();
+    }
+    co_return 1;
+}
 
 cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_task(
     UdpSocket& sock, std::byte* buf, std::size_t len) noexcept {
@@ -438,6 +448,79 @@ void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
         gs = gate.stats();
         NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+    }
+
+    // Pre-buffered back-to-back UDP datagrams before async_wait_readable() / async_recv_from_leased(),
+    // plus pre-buffered oversized WSARecvFrom (WSAEMSGSIZE) followed by subsequent reuse on the same socket.
+    {
+        const char* const msgs[3] = {"prebuf-1", "prebuf-2-longer", "prebuf-3"};
+        for (int i = 0; i < 3; ++i) {
+            auto sp = drive_task(loop, udp_send_task(
+                *cli4, reinterpret_cast<const std::byte*>(msgs[i]), std::strlen(msgs[i]), *srv4_addr));
+            NET_TEST_CHECK(sp.has_value());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        auto wr = drive_task(loop, udp_wait_readable_task(*srv4));
+        NET_TEST_CHECK(wr.has_value() && *wr == 1);
+
+        for (int i = 0; i < 3; ++i) {
+            auto lres = drive_task(loop, udp_recv_leased_task(*srv4, loop, gate.ref(), 512));
+            NET_TEST_CHECK(lres.has_value() && lres->buf.valid() && !lres->truncated);
+            NET_TEST_CHECK(lres->peer == *cli4_addr);
+            const std::size_t expected_len = std::strlen(msgs[i]);
+            NET_TEST_CHECK(lres->buf.size() == expected_len);
+            NET_TEST_CHECK(std::memcmp(lres->buf.readable_span().data(), msgs[i], expected_len) == 0);
+            lres->buf.reset();
+        }
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        auto gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+
+        // Pre-buffered oversized datagram directly armed via Reactor::arm_op(IoOpKind::recv_from)
+        // (bypassing try_recv_from fast path) to exercise IOCP WSAEMSGSIZE / STATUS_BUFFER_OVERFLOW
+        // completion ownership, followed immediately by a normal datagram on the same socket.
+        std::byte over[32]{};
+        std::memset(over, 0x5A, sizeof(over));
+        auto so = drive_task(loop, udp_send_task(*cli4, over, sizeof(over), *srv4_addr));
+        NET_TEST_CHECK(so.has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        std::byte small_buf[8]{};
+        SocketAddr peer_out{};
+        IoOpNode op{};
+        op.reset_for_arm();
+        op.kind = IoOpKind::recv_from;
+        op.buf_ptr = small_buf;
+        op.buf_len = sizeof(small_buf);
+        op.addr_ptr = &peer_out;
+        const bool armed = loop.reactor().arm_op(srv4->slot_index(), srv4->slot_generation(), &op);
+        if (armed) {
+            while (op.state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::retired)) {
+                NET_TEST_CHECK(loop.poll_once(10).has_value());
+            }
+        }
+        NET_TEST_CHECK(!op.has_error);
+        NET_TEST_CHECK(op.result_bytes == sizeof(small_buf));
+        NET_TEST_CHECK((op.result_flags & kIoResultFlagTruncated) != 0u);
+        NET_TEST_CHECK(peer_out == *cli4_addr);
+        NET_TEST_CHECK(std::memcmp(small_buf, over, sizeof(small_buf)) == 0);
+        NET_TEST_CHECK(loop.active_ops() == 0u);
+
+        // Subsequent read on the same UDP socket must succeed cleanly (0 orphan IOCP packets / 0 UAF).
+        const char followup[] = "after-prebuf-trunc";
+        std::byte rx_follow[32]{};
+        r_task.start(udp_recv_task(*srv4, rx_follow, sizeof(rx_follow)));
+        auto sf = drive_task(loop, udp_send_task(
+            *cli4, reinterpret_cast<const std::byte*>(followup), std::strlen(followup), *srv4_addr));
+        NET_TEST_CHECK(sf.has_value());
+        while (!r_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto rrf = r_task.take_result();
+        NET_TEST_CHECK(rrf.has_value() && !rrf->truncated && rrf->bytes == std::strlen(followup));
+        NET_TEST_CHECK(std::memcmp(rx_follow, followup, std::strlen(followup)) == 0);
+        NET_TEST_CHECK(loop.active_ops() == 0u);
     }
 
     // Timeout cancel & reuse on UdpSocket

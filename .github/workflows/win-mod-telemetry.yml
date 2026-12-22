@@ -1,0 +1,43 @@
+name: Windows Module - Telemetry
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/telemetry/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-telemetry.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/telemetry/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-telemetry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  telemetry:
+    uses: ./.github/workflows/_reusable-win-module-ci.yml
+    with:
+      module_name: telemetry
+      cmake_option: SLUICE_BUILD_MODULE_TELEMETRY
+      ctest_label: mod_telemetry

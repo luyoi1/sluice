@@ -23,9 +23,21 @@
 #  define SLUICE_MICRO_TEST_HAS_POSIX 0
 #endif
 
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__SANITIZE_THREAD__)
+#  define SLUICE_MICRO_TEST_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define SLUICE_MICRO_TEST_TSAN 1
+#  else
+#    define SLUICE_MICRO_TEST_TSAN 0
+#  endif
+#else
+#  define SLUICE_MICRO_TEST_TSAN 0
+#endif
+
+#if defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !SLUICE_MICRO_TEST_TSAN
 #  if defined(__has_feature)
-#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#    if !__has_feature(address_sanitizer)
 #      define SLUICE_MICRO_TEST_INTERPOSE 1
 #    else
 #      define SLUICE_MICRO_TEST_INTERPOSE 0
@@ -244,7 +256,7 @@ void test_hot_path_zero_getpid_and_post_fork() {
     REQ(hot_after == hot_before);
 #endif
 
-#if SLUICE_MICRO_TEST_HAS_POSIX && !defined(__SANITIZE_THREAD__)
+#if SLUICE_MICRO_TEST_HAS_POSIX && !SLUICE_MICRO_TEST_TSAN
     // Verify post-fork() child enforces cxx::Error::fork_poisoned on all inherited handles.
     {
         auto held = cache.try_acquire(cxx::LaneClass::fast, 256);

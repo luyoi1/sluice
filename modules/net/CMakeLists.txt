@@ -143,8 +143,10 @@ if(SLUICE_BUILD_TESTS)
 
     add_executable(test_net_fork_guard_no_getpid tests/test_net_fork_guard_no_getpid.cc)
     _sluice_net_configure_exe(test_net_fork_guard_no_getpid)
-    target_link_libraries(test_net_fork_guard_no_getpid PRIVATE ${CMAKE_DL_LIBS})
-    set_target_properties(test_net_fork_guard_no_getpid PROPERTIES ENABLE_EXPORTS ON)
+    if(NOT WIN32)
+        target_link_libraries(test_net_fork_guard_no_getpid PRIVATE ${CMAKE_DL_LIBS})
+        set_target_properties(test_net_fork_guard_no_getpid PROPERTIES ENABLE_EXPORTS ON)
+    endif()
     add_test(NAME test_net_fork_guard_no_getpid COMMAND test_net_fork_guard_no_getpid)
     set_tests_properties(test_net_fork_guard_no_getpid PROPERTIES LABELS "mod_net" TIMEOUT 60)
 

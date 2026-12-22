@@ -11,13 +11,31 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <pthread.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if !defined(_WIN32)
+#  include <pthread.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#  define SLUICE_NET_TEST_HAS_POSIX 1
+#else
+#  define SLUICE_NET_TEST_HAS_POSIX 0
+#endif
+
+#if defined(__SANITIZE_THREAD__)
+#  define SLUICE_NET_TEST_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define SLUICE_NET_TEST_TSAN 1
+#  else
+#    define SLUICE_NET_TEST_TSAN 0
+#  endif
+#else
+#  define SLUICE_NET_TEST_TSAN 0
+#endif
+
+#if defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !SLUICE_NET_TEST_TSAN
 #  if defined(__has_feature)
-#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#    if !__has_feature(address_sanitizer)
 #      define SLUICE_NET_TEST_INTERPOSE 1
 #    else
 #      define SLUICE_NET_TEST_INTERPOSE 0
@@ -39,6 +57,7 @@ using RegisterAtforkFn = int (*)(void (*)(void), void (*)(void), void (*)(void),
 using PthreadOnceFn = int (*)(pthread_once_t*, void (*)(void));
 
 std::atomic<uint64_t> g_getpid_calls{0u};
+std::atomic<pid_t> g_override_pid{0};
 std::atomic<int> g_fail_pthread_atfork{0};
 std::atomic<int> g_fail_pthread_once{0};
 
@@ -68,6 +87,10 @@ __attribute__((constructor)) void init_interpose_syms() noexcept {
 
 extern "C" pid_t getpid(void) noexcept {
     g_getpid_calls.fetch_add(1u, std::memory_order_relaxed);
+    const pid_t fake_pid = g_override_pid.load(std::memory_order_acquire);
+    if (fake_pid > 0) {
+        return fake_pid;
+    }
     if (g_real_getpid == nullptr) {
         g_real_getpid = resolve_next<GetpidFn>("getpid");
     }
@@ -264,7 +287,7 @@ void test_hot_path_zero_getpid_and_post_fork() {
     NET_TEST_CHECK(hot_after == hot_before);
 #endif
 
-#if !defined(__SANITIZE_THREAD__)
+#if SLUICE_NET_TEST_HAS_POSIX && !SLUICE_NET_TEST_TSAN
     // Verify post-fork() child returns cxx::Error::fork_poisoned on hot & cold paths.
     {
         const pid_t pid = ::fork();
@@ -307,7 +330,45 @@ void test_hot_path_zero_getpid_and_post_fork() {
     NET_TEST_CHECK(srv->close().has_value());
     NET_TEST_CHECK(cli->close().has_value());
     NET_TEST_CHECK(listener->close().has_value());
+#if SLUICE_NET_TEST_INTERPOSE
+    const uint64_t before_loop_sd = g_getpid_calls.load(std::memory_order_relaxed);
+#endif
     NET_TEST_CHECK(loop.shutdown().has_value());
+#if SLUICE_NET_TEST_INTERPOSE
+    const uint64_t after_loop_sd = g_getpid_calls.load(std::memory_order_relaxed);
+    // Cold lifecycle NetLoop::shutdown() verifies PID via Reactor::is_fork_poisoned_cold().
+    NET_TEST_CHECK(after_loop_sd > before_loop_sd);
+
+    // Simulate raw SYS_fork / clone(2) PID mismatch without pthread_atfork generation bump:
+    // NetLoop::shutdown() must still detect fork poisoning and fail closed without closing fds.
+    {
+        const pid_t pid = ::fork();
+        NET_TEST_CHECK(pid >= 0);
+        if (pid == 0) {
+            NetLoop child_loop;
+            if (!child_loop.init().has_value()) {
+                ::_exit(51);
+            }
+            const pid_t real_pid = g_real_getpid();
+            g_override_pid.store(real_pid + 1, std::memory_order_release);
+            if (child_loop.is_fork_poisoned()) {
+                ::_exit(52);
+            }
+            if (!child_loop.reactor().is_fork_poisoned_cold()) {
+                ::_exit(53);
+            }
+            auto sd_res = child_loop.shutdown();
+            g_override_pid.store(0, std::memory_order_release);
+            if (sd_res.has_value() || sd_res.error() != cxx::Error::fork_poisoned) {
+                ::_exit(54);
+            }
+            ::_exit(0);
+        }
+        int status = 0;
+        NET_TEST_CHECK(::waitpid(pid, &status, 0) == pid);
+        NET_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#endif
 
     // Cold lifecycle Reactor::shutdown() check verifies PID via ForkGuardApi::current_pid().
 #if SLUICE_NET_TEST_INTERPOSE

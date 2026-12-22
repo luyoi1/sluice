@@ -117,13 +117,16 @@ if(SLUICE_BUILD_TESTS)
     _sluice_micro_add_test(test_micro_bridge_safety tests/test_micro_bridge_safety.cc)
 
     add_executable(test_micro_fork_guard_no_getpid tests/test_micro_fork_guard_no_getpid.cc)
-    target_link_libraries(test_micro_fork_guard_no_getpid PRIVATE Sluice::micro Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(test_micro_fork_guard_no_getpid PRIVATE Sluice::micro Threads::Threads)
     set_target_properties(test_micro_fork_guard_no_getpid PROPERTIES
         CXX_STANDARD 17
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
-        ENABLE_EXPORTS ON
     )
+    if(NOT WIN32)
+        target_link_libraries(test_micro_fork_guard_no_getpid PRIVATE ${CMAKE_DL_LIBS})
+        set_target_properties(test_micro_fork_guard_no_getpid PROPERTIES ENABLE_EXPORTS ON)
+    endif()
     target_compile_options(test_micro_fork_guard_no_getpid PRIVATE ${_slc_micro_test_opts})
     add_test(NAME test_micro_fork_guard_no_getpid COMMAND test_micro_fork_guard_no_getpid)
     set_tests_properties(test_micro_fork_guard_no_getpid PROPERTIES LABELS "mod_micro" TIMEOUT 60)

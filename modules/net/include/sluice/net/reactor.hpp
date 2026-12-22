@@ -99,6 +99,10 @@ public:
             init_fork_gen_.load(std::memory_order_relaxed),
             init_pid_.load(std::memory_order_relaxed));
     }
+    [[nodiscard]] bool is_fork_poisoned_cold() const noexcept {
+        return is_fork_poisoned() ||
+               ForkGuardApi::current_pid() != init_pid_.load(std::memory_order_relaxed);
+    }
 
     [[nodiscard]] int32_t  native_kq_fd() const noexcept { return kq_fd_.load(std::memory_order_acquire); }
     [[nodiscard]] int32_t  native_wake_fd() const noexcept { return wake_efd_.load(std::memory_order_acquire); }

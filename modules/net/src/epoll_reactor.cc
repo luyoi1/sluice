@@ -80,7 +80,7 @@ inline int32_t sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, ui
     }
 
     if (desired_bits == 0u) {
-        if (slot.reserved[0] != 0u) {
+        if (slot.reserved[0] != 0u && slot.reserved[1] != 0u) {
             if (::epoll_ctl(epfd, EPOLL_CTL_DEL, slot.fd, nullptr) == 0 ||
                 errno == ENOENT || errno == EBADF) {
                 slot.reserved[0] = 0u;
@@ -135,6 +135,9 @@ inline int32_t sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, ui
     }
     if (err == ENOENT) {
         err = errno;
+        slot.reserved[0] = 0u;
+        slot.reserved[1] = 0u;
+    } else if (err == EBADF) {
         slot.reserved[0] = 0u;
         slot.reserved[1] = 0u;
     }

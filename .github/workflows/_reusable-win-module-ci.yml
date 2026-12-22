@@ -49,11 +49,8 @@ on:
 permissions:
   contents: read
 
-# Distinct prefix + module/variant keeps parallel calls (e.g. net-iocp vs net-wsapoll)
-# and caller workflows from colliding or cancelling each other.
-concurrency:
-  group: reusable-win-mod-${{ github.workflow }}-${{ inputs.module_name }}-${{ inputs.variant_name || 'default' }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# Concurrency is owned by caller workflows; GitHub Actions does not evaluate
+# inputs.* in reusable workflow-level concurrency groups.
 
 jobs:
   msvc:
@@ -95,7 +92,29 @@ jobs:
           }
           & cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit $LASTEXITCODE)" }
-          $targetList = & python -c "import glob, json, os, sys; reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply'); cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json'))); assert cm_files, 'missing codemodel-v2 reply'; cm = json.load(open(cm_files[-1], encoding='utf-8')); prefix = 'modules/' + sys.argv[2]; out = {'sluice'}; [out.add(tj['name']) for cfg in cm['configurations'] for t in cfg['targets'] if (cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/') == prefix or cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/').startswith(prefix + '/')) for tj in (json.load(open(os.path.join(reply, t['jsonFile']), encoding='utf-8')),) if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY')]; assert len(out) > 1, f'no module build targets found under {prefix}'; print(chr(10).join(sorted(out)))" build-msvc $env:MODULE_NAME
+          $targetList = @'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          if len(out) <= 1:
+              sys.exit(f'no module build targets found under {prefix}')
+          print('\n'.join(sorted(out)))
+          '@ | & python - build-msvc $env:MODULE_NAME
           if ($LASTEXITCODE -ne 0) { throw "Module target discovery failed (exit $LASTEXITCODE)" }
           $targets = @($targetList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
           Write-Host "Building module targets: $($targets -join ', ')"
@@ -185,7 +204,30 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF \
             "-D${CMAKE_OPT}=ON" \
             "${extra_args[@]}"
-          targets_out="$(python3 -c "import glob, json, os, sys; reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply'); cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json'))); assert cm_files, 'missing codemodel-v2 reply'; cm = json.load(open(cm_files[-1], encoding='utf-8')); prefix = 'modules/' + sys.argv[2]; out = {'sluice'}; [out.add(tj['name']) for cfg in cm['configurations'] for t in cfg['targets'] if (cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/') == prefix or cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/').startswith(prefix + '/')) for tj in (json.load(open(os.path.join(reply, t['jsonFile']), encoding='utf-8')),) if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY')]; assert len(out) > 1, f'no module build targets found under {prefix}'; print(' '.join(sorted(out)))" build-mingw "$MODULE_NAME" | tr -d '\r')"
+          targets_out="$(python3 - build-mingw "$MODULE_NAME" <<'PY' | tr -d '\r'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          if len(out) <= 1:
+              sys.exit(f'no module build targets found under {prefix}')
+          print(' '.join(sorted(out)))
+          PY
+          )"
           read -r -a mod_targets <<< "$targets_out"
           test "${#mod_targets[@]}" -gt 1
           echo "Building module targets: ${mod_targets[*]}"

@@ -123,8 +123,9 @@ jobs:
           }
           & cmake --build build-py --config Release --parallel
           if ($LASTEXITCODE -ne 0) { throw "Python binding build failed (exit $LASTEXITCODE)" }
-          # Do not prepend install-core/bin to PATH so CTest validates build-py's own
-          # staged sluice.dll and CTest DLL environment without PATH masking.
+          # Keep install-core/bin off the runner PATH (note: bindings/python/CMakeLists.txt
+          # still prepends it for CTest via ENVIRONMENT_MODIFICATION; strict zero-shadowing
+          # is enforced by the System32-only PATH + GetModuleFileNameW check in the next step).
           $coreBin = (Resolve-Path "install-core/bin").Path
           if (($env:PATH -split ';') -contains $coreBin) {
             throw "Unexpected install-core/bin entry on runner PATH: $coreBin"

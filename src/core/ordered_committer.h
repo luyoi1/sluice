@@ -99,7 +99,8 @@ private:
     uint64_t         in_flight_ord_ = 0u;
     uint64_t         closing_cause_id_ = 0u;
     uint32_t         buffered_items_ = 0u;
-    uint32_t         waiters_ = 0u;
+    uint32_t         window_waiters_ = 0u;
+    uint32_t         done_waiters_ = 0u;
     bool             finished_ = false;         /* true immediately for bounded; set by finish() */
     bool             in_flight_ = false;
     bool             drain_scheduled_ = false;
@@ -112,7 +113,8 @@ private:
     bool             destroying_ = false;
     uint64_t         err_ord_ = 0u;
     slc_err_t        err_ = SLC_OK;
-    CondVar          cv_;
+    CondVar          window_cv_;
+    CondVar          done_cv_;
     PlatformThreadId drain_tid_{};
     PlatformThreadId closing_cleanup_tid_{};
     PlatformThreadId destroyer_tid_{};

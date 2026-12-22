@@ -85,18 +85,19 @@ endforeach()
 
 # Wave 1 negative compile guards (exact repo OBJECT EXCLUDE_FROM_ALL + run_neg_compile.cmake pattern)
 set(_w1_neg_specs
-    "group_copy:tests/test_v08_wave1_raii_neg_group_copy.cc:deleted"
-    "session_move:tests/test_v08_wave1_raii_neg_session_move.cc:deleted"
-    "handoff:tests/test_v08_wave1_raii_neg_handoff.cc:deleted"
-    "sink_ret:tests/test_v08_wave1_raii_neg_sink_ret.cc:no matching"
-    "cq_handler:tests/test_v08_wave1_raii_neg_cq_handler.cc:noexcept"
-    "cq_closer_move:tests/test_v08_wave1_raii_neg_cq_closer_move.cc:deleted"
+    "group_copy:tests/test_v08_wave1_raii_neg_group_copy.cc:deleted:error C2280"
+    "session_move:tests/test_v08_wave1_raii_neg_session_move.cc:deleted:error C2280"
+    "handoff:tests/test_v08_wave1_raii_neg_handoff.cc:deleted:error C2280"
+    "sink_ret:tests/test_v08_wave1_raii_neg_sink_ret.cc:no matching:error C2672"
+    "cq_handler:tests/test_v08_wave1_raii_neg_cq_handler.cc:noexcept:"
+    "cq_closer_move:tests/test_v08_wave1_raii_neg_cq_closer_move.cc:deleted:error C2280"
 )
 foreach(_spec ${_w1_neg_specs})
     string(REPLACE ":" ";" _parts "${_spec}")
     list(GET _parts 0 _name)
     list(GET _parts 1 _src)
     list(GET _parts 2 _substr)
+    list(GET _parts 3 _substr_alt)
     set(_neg_tgt "sluice_v08_wave1_raii_neg_${_name}")
     add_library(${_neg_tgt} OBJECT EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/${_src}")
     target_link_libraries(${_neg_tgt} PRIVATE Sluice::cxx)
@@ -107,15 +108,18 @@ foreach(_spec ${_w1_neg_specs})
     )
     target_compile_options(${_neg_tgt} PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
     target_compile_definitions(${_neg_tgt} PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
-    add_test(
-        NAME "test_v08_wave1_raii_neg_${_name}"
-        COMMAND "${CMAKE_COMMAND}"
-                "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
-                "-DTARGET_NAME=${_neg_tgt}"
-                "-DCONFIG=$<CONFIG>"
-                "-DEXPECTED_SUBSTR=${_substr}"
-                -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake"
+    set(_neg_cmd
+        "${CMAKE_COMMAND}"
+        "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+        "-DTARGET_NAME=${_neg_tgt}"
+        "-DCONFIG=$<CONFIG>"
+        "-DEXPECTED_SUBSTR=${_substr}"
     )
+    if(MSVC AND NOT _substr_alt STREQUAL "")
+        list(APPEND _neg_cmd "-DEXPECTED_SUBSTR_ALT=${_substr_alt}")
+    endif()
+    list(APPEND _neg_cmd -P "${PROJECT_SOURCE_DIR}/tests/scripts/run_neg_compile.cmake")
+    add_test(NAME "test_v08_wave1_raii_neg_${_name}" COMMAND ${_neg_cmd})
 endforeach()
 
 foreach(_w2_std 17 20)

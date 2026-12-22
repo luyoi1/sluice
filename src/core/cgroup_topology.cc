@@ -106,7 +106,15 @@ CgroupTopologyResult detect_concurrency(const char* /*proc_root*/,
             }
 #if defined(JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE)
             else if ((info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0u) {
+#  if defined(__MINGW32__)
+                // MinGW-w64 winnt.h omits the { WORD MinRate; WORD MaxRate; } union arm;
+                // MaxRate occupies the upper 16 bits of the 32-bit rate union on little-endian Windows.
+                static_assert(sizeof(info.CpuRate) == sizeof(DWORD) && sizeof(DWORD) == 4u,
+                              "unexpected JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rate size");
+                effective_rate = (info.CpuRate >> 16u) & 0xFFFFu;
+#  else
                 effective_rate = static_cast<DWORD>(info.MaxRate);
+#  endif
             }
 #endif
         }

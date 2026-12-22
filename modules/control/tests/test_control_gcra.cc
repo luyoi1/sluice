@@ -261,7 +261,7 @@ void test_concurrent_admission() noexcept {
     CHECK(res.has_value());
     GcraRateLimiter lim = std::move(*res);
 
-    constexpr uint64_t kFixedNow = 5'000'000'000u;
+    static constexpr uint64_t kFixedNow = 5'000'000'000u;
     std::atomic<uint64_t> admitted{0u};
     std::atomic<uint64_t> rejected{0u};
     std::thread threads[4];

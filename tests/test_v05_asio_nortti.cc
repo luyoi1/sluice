@@ -206,6 +206,10 @@ int main() {
 #if defined(ASIO_HAS_CO_AWAIT)
         ioc.restart();
         bool coro_done = false;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
         ::asio::co_spawn(
             ioc,
             [&]() -> ::asio::awaitable<void> {
@@ -234,6 +238,9 @@ int main() {
                 coro_done = true;
             },
             ::asio::detached);
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 16)
+#pragma GCC diagnostic pop
+#endif
         ioc.run();
         NR_CHECK(coro_done);
 #endif

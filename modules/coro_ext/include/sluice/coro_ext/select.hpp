@@ -1323,8 +1323,9 @@ public:
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> caller) noexcept {
         if constexpr (kHasDefault) {
             // Unreachable: await_ready() always returns true when select_default() is present.
+            (void)caller;
             return false;
-        }
+        } else {
 
         const slc_err_t g_ec = target_.begin_suspend_guard();
         if (g_ec != SLC_OK) {
@@ -1394,6 +1395,7 @@ public:
         }
         // Suspended: NEVER touch `this` after returning true.
         return true;
+        }
     }
 
     [[nodiscard]] ResultT await_resume() noexcept {
@@ -1422,8 +1424,9 @@ private:
             const std::size_t r = static_cast<std::size_t>(step) % kRealCount;
             if constexpr (kHasDefault) {
                 return (r >= kDefaultIndex) ? (r + 1u) : r;
+            } else {
+                return r;
             }
-            return r;
         }
         return 0u;
     }

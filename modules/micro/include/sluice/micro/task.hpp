@@ -86,7 +86,14 @@ private:
     friend class MicroPoolRef;
     friend struct detail::MicroPoolImpl;
 
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4251)
+#endif
     alignas(kMicroCacheLineBytes) std::atomic<uint32_t> state_{0u};
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
 };
 
 static_assert(alignof(MicroLatch) >= kMicroCacheLineBytes,

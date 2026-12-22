@@ -200,4 +200,17 @@ if(TARGET Sluice::net AND TARGET Sluice::micro AND TARGET Sluice::coro_ext AND T
     sluice_apply_coro_ubsan_workaround(example_fullstack_edge_gateway)
     add_test(NAME example_fullstack_edge_gateway COMMAND example_fullstack_edge_gateway)
     set_tests_properties(example_fullstack_edge_gateway PROPERTIES LABELS "mod_fullstack" TIMEOUT 30)
+    if(WIN32 AND SLUICE_BUILD_SHARED AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+        set(_fs_dll_mods "")
+        foreach(_fs_dep sluice sluice_micro sluice_net)
+            if(TARGET ${_fs_dep})
+                list(APPEND _fs_dll_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:${_fs_dep}>")
+            endif()
+        endforeach()
+        if(_fs_dll_mods)
+            set_tests_properties(example_fullstack_edge_gateway PROPERTIES
+                ENVIRONMENT_MODIFICATION "${_fs_dll_mods}"
+            )
+        endif()
+    endif()
 endif()

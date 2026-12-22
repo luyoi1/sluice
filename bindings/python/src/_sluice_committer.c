@@ -162,7 +162,7 @@ static void committer_dealloc(PySluiceCommitter *self) {
     _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_exchange_explicit(
         &self->items, (uintptr_t)0, memory_order_acq_rel);
     if (items != NULL) {
-        PyMem_Free(items);
+        PyMem_Free((void *)items);
     }
     if (self->free_stack != NULL) {
         PyMem_Free(self->free_stack);
@@ -226,7 +226,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         (size_t)window + 1u, sizeof(_Atomic uintptr_t));
     uint32_t *free_stack = (uint32_t *)PyMem_Malloc((size_t)window * sizeof(uint32_t));
     if (items == NULL || free_stack == NULL) {
-        if (items != NULL) PyMem_Free(items);
+        if (items != NULL) PyMem_Free((void *)items);
         if (free_stack != NULL) PyMem_Free(free_stack);
         PyErr_NoMemory();
         return -1;
@@ -242,7 +242,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     if (cq_obj != Py_None) {
         box = (py_ready_node_box_t *)PyMem_RawCalloc(1u, sizeof(py_ready_node_box_t));
         if (box == NULL) {
-            PyMem_Free(items);
+            PyMem_Free((void *)items);
             PyMem_Free(free_stack);
             PyErr_NoMemory();
             return -1;
@@ -253,7 +253,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         }
         if (nr != SLC_OK) {
             PyMem_RawFree(box);
-            PyMem_Free(items);
+            PyMem_Free((void *)items);
             PyMem_Free(free_stack);
             slc_py_set_err(st, nr, "slc_cq_node_init");
             return -1;
@@ -263,7 +263,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     py_committer_ctrl_t *ctrl = (py_committer_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_committer_ctrl_t));
     if (ctrl == NULL) {
         if (box != NULL) PyMem_RawFree(box);
-        PyMem_Free(items);
+        PyMem_Free((void *)items);
         PyMem_Free(free_stack);
         PyErr_NoMemory();
         return -1;
@@ -277,7 +277,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     if (eng_ctrl == NULL || !slc_py_guard_enter(&eng_ctrl->guard)) {
         PyMem_RawFree(ctrl);
         if (box != NULL) PyMem_RawFree(box);
-        PyMem_Free(items);
+        PyMem_Free((void *)items);
         PyMem_Free(free_stack);
         slc_py_set_closed_err(st, "Engine is closed");
         return -1;
@@ -286,7 +286,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
         slc_py_guard_leave(&eng_ctrl->guard);
         PyMem_RawFree(ctrl);
         PyMem_RawFree(box);
-        PyMem_Free(items);
+        PyMem_Free((void *)items);
         PyMem_Free(free_stack);
         slc_py_set_closed_err(st, "CompletionQueue is closed");
         return -1;
@@ -320,7 +320,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     if (rc != SLC_OK) {
         PyMem_RawFree(ctrl);
         if (box != NULL) PyMem_RawFree(box);
-        PyMem_Free(items);
+        PyMem_Free((void *)items);
         PyMem_Free(free_stack);
         slc_py_set_err(st, rc, "slc_committer_create_ex");
         return -1;

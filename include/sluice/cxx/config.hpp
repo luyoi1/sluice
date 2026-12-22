@@ -249,14 +249,14 @@ inline slc_err_t invoke_typed_init(uint32_t id, T& obj, Ctx* ctx) noexcept {
     using Fn = decltype(InitFn);
     if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&>) {
         (void)ctx;
-        return InitFn(uint32_t{id}, obj).raw_code();
+        return InitFn(static_cast<uint32_t&&>(id), obj).raw_code();
     } else if constexpr (is_nothrow_invocable_exact_v<slc_err_t, Fn&, uint32_t, T&>) {
         (void)ctx;
-        return InitFn(uint32_t{id}, obj);
+        return InitFn(static_cast<uint32_t&&>(id), obj);
     } else if constexpr (is_nothrow_invocable_exact_v<Status, Fn&, uint32_t, T&, Ctx*>) {
-        return InitFn(uint32_t{id}, obj, static_cast<Ctx*>(ctx)).raw_code();
+        return InitFn(static_cast<uint32_t&&>(id), obj, static_cast<Ctx*>(ctx)).raw_code();
     } else {
-        return InitFn(uint32_t{id}, obj, static_cast<Ctx*>(ctx));
+        return InitFn(static_cast<uint32_t&&>(id), obj, static_cast<Ctx*>(ctx));
     }
 }
 
@@ -344,7 +344,7 @@ inline slc_err_t typed_permit_init_with_id_trampoline(
         return SLC_ERR_INVALID_ARG;
     }
     *out_permit_ctx = nullptr;
-    PermitT* p = ::new (std::nothrow) PermitT(uint32_t{permit_id});
+    PermitT* p = ::new (std::nothrow) PermitT(static_cast<uint32_t&&>(permit_id));
     if (p == nullptr) {
         return SLC_ERR_NO_MEM;
     }
@@ -360,7 +360,8 @@ inline slc_err_t typed_permit_init_ctor_trampoline(
         return SLC_ERR_INVALID_ARG;
     }
     *out_permit_ctx = nullptr;
-    PermitT* p = ::new (std::nothrow) PermitT(uint32_t{permit_id}, static_cast<Ctx*>(user_ctx));
+    Ctx* ctx = static_cast<Ctx*>(user_ctx);
+    PermitT* p = ::new (std::nothrow) PermitT(static_cast<uint32_t&&>(permit_id), static_cast<Ctx*&&>(ctx));
     if (p == nullptr) {
         return SLC_ERR_NO_MEM;
     }
@@ -609,12 +610,12 @@ private:
         using Fn = decltype(HookFn);
         if constexpr (detail::is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&>) {
             (void)user_ctx;
-            HookFn(uint32_t{slot_id}, ws);
+            HookFn(static_cast<uint32_t&&>(slot_id), ws);
         } else if constexpr (!std::is_void_v<Ctx> &&
                              detail::is_nothrow_invocable_exact_v<void, Fn&, uint32_t, T&, Ctx*>) {
-            HookFn(uint32_t{slot_id}, ws, static_cast<Ctx*>(user_ctx));
+            HookFn(static_cast<uint32_t&&>(slot_id), ws, static_cast<Ctx*>(user_ctx));
         } else {
-            HookFn(uint32_t{slot_id}, ws, static_cast<void*>(user_ctx));
+            HookFn(static_cast<uint32_t&&>(slot_id), ws, static_cast<void*>(user_ctx));
         }
     }
 

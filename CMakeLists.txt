@@ -141,7 +141,7 @@ set_target_properties(sluice PROPERTIES
 
 if(MSVC)
     target_compile_options(sluice PRIVATE
-        /W4 /wd4324
+        /W4 /wd4324 /utf-8
         $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->
         $<$<COMPILE_LANGUAGE:CXX>:/GR->
     )
@@ -152,12 +152,16 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:_HAS_EXCEPTIONS=0>
     )
     set(SLUICE_TEST_COMPILE_OPTIONS
-        /W4 /wd4324
+        /W4 /wd4324 /utf-8
         $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
         /D_CRT_SECURE_NO_WARNINGS
     )
+    set(SLUICE_C99_STRICT_OPTIONS
+        /W4 /WX /wd4324 /utf-8
+        /D_CRT_SECURE_NO_WARNINGS
+    )
     set(SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS
-        /W4 /WX /wd4324
+        /W4 /WX /wd4324 /utf-8
         $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->
         $<$<COMPILE_LANGUAGE:CXX>:/GR->
         $<$<COMPILE_LANGUAGE:CXX>:/D_HAS_EXCEPTIONS=0>
@@ -175,6 +179,7 @@ else()
         )
     endif()
     set(SLUICE_TEST_COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror)
+    set(SLUICE_C99_STRICT_OPTIONS -Wall -Wextra -Wpedantic -Werror)
     set(SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS
         -Wall -Wextra -Wpedantic -Werror
         $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>

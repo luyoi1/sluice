@@ -1072,7 +1072,7 @@ void test_typed_ws_lane_and_views() noexcept {
 
             for (int mode = 0; mode < 2; ++mode) {
                 LaneOps raw_ops;
-                raw_ops.init_permit(mode == 0 ? init_null_permit : init_misaligned_permit)
+                raw_ops.init_permit(mode == 0 ? +init_null_permit : +init_misaligned_permit)
                        .destroy_permit(destroy_noop);
                 auto raw_lane_r = ResourceLane::create(eng, 1u, 0u, raw_ops);
                 P2_CHECK(raw_lane_r.has_value());

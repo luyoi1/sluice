@@ -82,7 +82,8 @@ static ThrowingTask<int> test_throw_on_error_dynamic_ctx(Engine& eng, ByteGate& 
     try {
         auto acq_res = co_await coro::acquire(gate, LaneClass::fast, 999999, EngineScheduler(eng));
         (void)co_await coro::throw_on_error(std::move(acq_res), make_dynamic_label(42).c_str());
-        CHECK(false && "expected throw");
+        std::fprintf(stderr, "CHECK failed: expected throw\n");
+        std::abort();
     } catch (const SluiceError& ex) {
         CHECK(ex.error() == Error::over_budget);
         CHECK(std::strstr(ex.what(), "dyn_ctx_tag_42") != nullptr);

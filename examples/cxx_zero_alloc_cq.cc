@@ -362,7 +362,8 @@ int main() {
                 case CqEventKind::timer:
 #endif
                 {
-                    EX_CHECK(false && "unexpected user_node/lane_permit/committer_ready/timer event");
+                    std::fprintf(stderr, "EX_CHECK failed: unexpected user_node/lane_permit/committer_ready/timer event\n");
+                    std::abort();
                     break;
                 }
             }

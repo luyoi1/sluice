@@ -1259,6 +1259,14 @@ inline uint32_t& tls_exec_cq_drain_depth() noexcept {
 
 } // namespace detail
 
+// Footprint note: ExecutionCqDispatcher uses alignas(64) for its sharded active-record lock/bucket
+// table (16 lock shards x 16 buckets = 256 buckets; sizeof ~3200B, alignof == 64 on 64-bit) to
+// eliminate false sharing without dynamic heap allocation. Callers embedding a dispatcher in a
+// custom arena should account for sizeof/alignof(64).
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
 class ExecutionCqDispatcher {
 public:
     using UserWakeFn      = void (*)(void* ctx) noexcept;
@@ -1633,6 +1641,9 @@ private:
     ActiveLockShard            active_locks_[kActiveLockShards]{};
     alignas(64) ExecCqRecord*  active_buckets_[kActiveBuckets]{};
 };
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
 
 namespace detail {
 

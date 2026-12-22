@@ -525,3 +525,20 @@ sluice_apply_coro_ubsan_workaround(test_cq_dispatcher_sharded)
 add_test(NAME test_cq_dispatcher_sharded COMMAND test_cq_dispatcher_sharded)
 set_tests_properties(test_cq_dispatcher_sharded PROPERTIES TIMEOUT 90)
 
+add_executable(test_cq_dispatcher_sharded_noexcept
+    "${PROJECT_SOURCE_DIR}/tests/test_cq_dispatcher_sharded.cc"
+)
+target_link_libraries(test_cq_dispatcher_sharded_noexcept PRIVATE Sluice::cxx_coro Sluice::execution Threads::Threads)
+set_target_properties(test_cq_dispatcher_sharded_noexcept PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_cq_dispatcher_sharded_noexcept PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+sluice_apply_coro_ubsan_workaround(test_cq_dispatcher_sharded_noexcept)
+add_test(NAME test_cq_dispatcher_sharded_noexcept COMMAND test_cq_dispatcher_sharded_noexcept)
+set_tests_properties(test_cq_dispatcher_sharded_noexcept PROPERTIES TIMEOUT 90)
+

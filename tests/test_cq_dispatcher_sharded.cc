@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -26,6 +27,21 @@ using namespace sluice::cxx;
 namespace coro = sluice::cxx::coro;
 namespace exec = sluice::execution;
 
+static_assert(alignof(coro::CoroCqDispatcher) == 64u,
+              "CoroCqDispatcher must be 64-byte aligned for shard isolation");
+static_assert(alignof(exec::ExecutionCqDispatcher) == 64u,
+              "ExecutionCqDispatcher must be 64-byte aligned for shard isolation");
+static_assert(sizeof(coro::CoroCqDispatcher) <= 1024u,
+              "CoroCqDispatcher should stay compact (4 shards / 64 buckets <= 1 KiB)");
+
+static constexpr std::uintptr_t test_base_addr(uint64_t addr64, uint32_t addr32) noexcept {
+    if constexpr (sizeof(std::uintptr_t) >= 8u) {
+        return static_cast<std::uintptr_t>(addr64);
+    } else {
+        return static_cast<std::uintptr_t>(addr32);
+    }
+}
+
 template <std::size_t kBuckets>
 static void check_bucket_distribution(const char* label,
                                       std::size_t (*hash_fn)(const void*, std::size_t) noexcept) {
@@ -33,7 +49,7 @@ static void check_bucket_distribution(const char* label,
     //    Old shift-xor hash collapsed all 64 into at most 4 buckets.
     {
         std::array<std::size_t, kBuckets> counts{};
-        const std::uintptr_t page_base = 0x00007f0012340000ULL;
+        const std::uintptr_t page_base = test_base_addr(0x00007f0012340000ULL, 0x12340000u);
         for (std::size_t i = 0u; i < 64u; ++i) {
             const void* ptr = reinterpret_cast<const void*>(page_base + i * 64u);
             const std::size_t b = hash_fn(ptr, kBuckets);
@@ -46,15 +62,15 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= (kBuckets >= 256u ? 40u : 35u));
-        CHECK(max_load <= 5u);
+        CHECK(distinct >= (kBuckets >= 256u ? 40u : 30u));
+        CHECK(max_load <= (kBuckets >= 256u ? 5u : 6u));
     }
 
     // 2. 256-byte-stride addresses within a single 4 KiB page (16 addresses).
     //    Old shift-xor hash collapsed all 16 into 1 single bucket.
     {
         std::array<std::size_t, kBuckets> counts{};
-        const std::uintptr_t page_base = 0x00007f0056780000ULL;
+        const std::uintptr_t page_base = test_base_addr(0x00007f0056780000ULL, 0x56780000u);
         for (std::size_t i = 0u; i < 16u; ++i) {
             const void* ptr = reinterpret_cast<const void*>(page_base + i * 256u);
             const std::size_t b = hash_fn(ptr, kBuckets);
@@ -67,14 +83,14 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= 12u);
-        CHECK(max_load <= 3u);
+        CHECK(distinct >= (kBuckets >= 256u ? 12u : 10u));
+        CHECK(max_load <= (kBuckets >= 256u ? 3u : 4u));
     }
 
     // 3. 256-byte-stride addresses across 16 pages (256 addresses).
     {
         std::array<std::size_t, kBuckets> counts{};
-        const std::uintptr_t base = 0x0000555500000000ULL;
+        const std::uintptr_t base = test_base_addr(0x0000555500000000ULL, 0x20000000u);
         for (std::size_t i = 0u; i < 256u; ++i) {
             const void* ptr = reinterpret_cast<const void*>(base + i * 256u);
             const std::size_t b = hash_fn(ptr, kBuckets);
@@ -87,14 +103,14 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= (kBuckets >= 256u ? 140u : 90u));
-        CHECK(max_load <= (kBuckets >= 256u ? 7u : 9u));
+        CHECK(distinct >= (kBuckets >= 256u ? 140u : 55u));
+        CHECK(max_load <= (kBuckets >= 256u ? 7u : 12u));
     }
 
     // 4. Mean probe length on 1024 64-byte-aligned addresses.
     {
         std::array<std::size_t, kBuckets> counts{};
-        const std::uintptr_t base = 0x00007fff00000000ULL;
+        const std::uintptr_t base = test_base_addr(0x00007fff00000000ULL, 0x30000000u);
         constexpr std::size_t kN = 1024u;
         for (std::size_t i = 0u; i < kN; ++i) {
             const void* ptr = reinterpret_cast<const void*>(base + i * 64u);
@@ -105,16 +121,16 @@ static void check_bucket_distribution(const char* label,
             total_probes += (c * (c + 1u)) / 2u;
         }
         const double mean_probe = static_cast<double>(total_probes) / static_cast<double>(kN);
-        // Expected uniform mean probe length: ~2.5 for 256 buckets, ~4.5 for 128 buckets.
+        // Expected uniform mean probe length: ~2.5 for 256 buckets, ~8.5 for 64 buckets.
         // Baseline 16 buckets with 64B-aligned clustering was ~32.5+ (64B page clustering).
-        CHECK(mean_probe <= (kBuckets >= 256u ? 3.5 : 5.5));
+        CHECK(mean_probe <= (kBuckets >= 256u ? 3.5 : 10.5));
     }
 
     std::printf("[PASS] %s hash distribution (%zu buckets)\n", label, kBuckets);
 }
 
 static void test_hash_distribution() {
-    check_bucket_distribution<128u>("CoroCqDispatcher", &coro::detail::cq_active_bucket_index);
+    check_bucket_distribution<64u>("CoroCqDispatcher", &coro::detail::cq_active_bucket_index);
     check_bucket_distribution<256u>("ExecutionCqDispatcher", &exec::detail::exec_active_bucket_index);
 }
 
@@ -223,25 +239,34 @@ static void test_exec_concurrent_external_cq() {
     CHECK(cq_r.has_value());
     CompletionQueue ext_cq = std::move(*cq_r);
 
-    std::atomic<uint32_t> ext_hits{0u};
+    constexpr int kWorkers = 3;
+    constexpr std::size_t kPerWorker = 128u;
+    constexpr int kRounds = 20;
+
+    struct ExtHitTracker {
+        std::array<std::atomic<uint32_t>, kWorkers> per_worker{};
+        std::atomic<uint32_t> total{0u};
+    } ext_tracker{};
+
     exec::ExecutionCqDispatcher disp;
     CHECK(disp.bind_external(
                   ext_cq.ref(),
                   nullptr,
                   nullptr,
                   [](const slc_cq_event_t& ev, void* ctx) noexcept {
-                      if (ev.kind == SLC_CQ_EVENT_USER_NODE && ev.user_tag == 0x55AAu) {
-                          static_cast<std::atomic<uint32_t>*>(ctx)->fetch_add(
-                              1u, std::memory_order_relaxed);
+                      if (ev.kind == SLC_CQ_EVENT_USER_NODE && (ev.user_tag & 0xFFFF0000u) == 0x55AA0000u) {
+                          auto* tracker = static_cast<ExtHitTracker*>(ctx);
+                          const std::size_t w = static_cast<std::size_t>(ev.user_tag & 0xFFFFu);
+                          if (w < static_cast<std::size_t>(kWorkers)) {
+                              tracker->per_worker[w].fetch_add(1u, std::memory_order_release);
+                          }
+                          tracker->total.fetch_add(1u, std::memory_order_release);
                       }
                   },
-                  &ext_hits)
+                  &ext_tracker)
               .has_value());
 
     const slc_cq_t raw_cq = disp.cq_ref().native_handle();
-    constexpr int kWorkers = 3;
-    constexpr std::size_t kPerWorker = 128u;
-    constexpr int kRounds = 20;
 
     std::vector<TestExecItem> items(static_cast<std::size_t>(kWorkers) * kPerWorker);
     std::vector<CqNode> host_nodes(static_cast<std::size_t>(kWorkers) * 8u);
@@ -258,6 +283,7 @@ static void test_exec_concurrent_external_cq() {
         threads.emplace_back([&, w]() {
             const std::size_t base = static_cast<std::size_t>(w) * kPerWorker;
             const std::size_t hbase = static_cast<std::size_t>(w) * 8u;
+            const uint64_t worker_tag = 0x55AA0000u | static_cast<uint64_t>(w);
             for (int r = 0; r < kRounds; ++r) {
                 for (std::size_t i = 0u; i < kPerWorker; ++i) {
                     disp.register_cq_record(&items[base + i].rec);
@@ -265,8 +291,9 @@ static void test_exec_concurrent_external_cq() {
                 // Post bogus/unmapped host user_ctx pointers (must NEVER be dereferenced!)
                 for (std::size_t h = 0u; h < 8u; ++h) {
                     void* bogus_ptr = reinterpret_cast<void*>(
-                        static_cast<std::uintptr_t>(0xdeadbeef0000ULL + (w * 64u + h * 64u)));
-                    while (slc_cq_post(raw_cq, host_nodes[hbase + h].raw(), bogus_ptr, 0x55AAu, SLC_OK) != SLC_OK) {
+                        test_base_addr(0xdeadbeef0000ULL, 0xdead0000u) +
+                        static_cast<std::uintptr_t>(w * 64u + h * 64u));
+                    while (slc_cq_post(raw_cq, host_nodes[hbase + h].raw(), bogus_ptr, worker_tag, SLC_OK) != SLC_OK) {
                         std::this_thread::yield();
                     }
                 }
@@ -287,9 +314,10 @@ static void test_exec_concurrent_external_cq() {
                         std::this_thread::yield();
                     }
                 }
-                // Wait for host nodes to be drained before reusing them in next round
-                const uint32_t expected_ext = static_cast<uint32_t>((r + 1) * 8);
-                while (ext_hits.load(std::memory_order_acquire) < expected_ext) {
+                // Wait for THIS worker's own host nodes to be drained before reusing them in next round
+                const uint32_t expected_worker_ext = static_cast<uint32_t>((r + 1) * 8);
+                while (ext_tracker.per_worker[static_cast<std::size_t>(w)].load(std::memory_order_acquire) <
+                       expected_worker_ext) {
                     std::this_thread::yield();
                 }
             }
@@ -301,13 +329,13 @@ static void test_exec_concurrent_external_cq() {
     const uint32_t expected_ext_total = static_cast<uint32_t>(kWorkers * 8 * kRounds);
     while (workers_done.load(std::memory_order_acquire) < kWorkers ||
            rec_hits.load(std::memory_order_acquire) < expected_rec_total ||
-           ext_hits.load(std::memory_order_acquire) < expected_ext_total) {
+           ext_tracker.total.load(std::memory_order_acquire) < expected_ext_total) {
         (void)disp.drain_once(256u);
         std::this_thread::yield();
     }
     for (auto& t : threads) t.join();
     CHECK(rec_hits.load(std::memory_order_acquire) == expected_rec_total);
-    CHECK(ext_hits.load(std::memory_order_acquire) == expected_ext_total);
+    CHECK(ext_tracker.total.load(std::memory_order_acquire) == expected_ext_total);
 
     CHECK(disp.shutdown().has_value());
     CHECK(ext_cq.close().has_value());
@@ -352,6 +380,17 @@ static EagerCoro coro_gate_waiter(ByteGate& gate,
     } else {
         std::abort();
     }
+    co_return;
+}
+
+static EagerCoro coro_committer_ready_waiter(coro::CoroCqDispatcher& disp,
+                                             coro::CommitterReadyWaitState& wait_state,
+                                             std::atomic<bool>& woke_flag,
+                                             std::atomic<bool>& was_done_flag) {
+    auto res = co_await coro::wait_committer_ready(disp, wait_state);
+    CHECK(res.has_value());
+    was_done_flag.store(res->is_done, std::memory_order_relaxed);
+    woke_flag.store(true, std::memory_order_release);
     co_return;
 }
 
@@ -408,7 +447,8 @@ static void test_coro_sharded_external_and_persistent() {
         const slc_cq_t raw_cq = disp.cq_ref().native_handle();
         for (std::size_t h = 0u; h < host_nodes.size(); ++h) {
             void* bogus_ptr = reinterpret_cast<void*>(
-                static_cast<std::uintptr_t>(0xbadc0ffe0000ULL + h * 64u));
+                test_base_addr(0xbadc0ffe0000ULL, 0xbadc0000u) +
+                static_cast<std::uintptr_t>(h * 64u));
             CHECK(slc_cq_post(raw_cq, host_nodes[h].raw(), bogus_ptr, 0xC0DEu, SLC_OK) == SLC_OK);
         }
 
@@ -465,19 +505,37 @@ static void test_coro_sharded_external_and_persistent() {
         auto comm = std::move(*comm_r);
         CHECK(wait_state.register_done(comm.native_handle(), disp).has_value());
 
-        for (uint64_t i = 0u; i < 4u; ++i) {
-            auto p = std::make_unique<uint64_t>(i);
-            CHECK(comm.try_submit(i, p).has_value());
-        }
+        // Arm a coroutine on wait_committer_ready BEFORE submitting items (and BEFORE finish())
+        // so it can only wake via a genuine SLC_CQ_EVENT_COMMITTER_READY persistent dispatch hit.
+        std::atomic<bool> ready_woke{false};
+        std::atomic<bool> ready_was_done{true};
+        {
+            auto ready_task = coro_committer_ready_waiter(disp, wait_state, ready_woke, ready_was_done);
+
+            for (uint64_t i = 0u; i < 4u; ++i) {
+                auto p = std::make_unique<uint64_t>(i);
+                CHECK(comm.try_submit(i, p).has_value());
+            }
+
+            // Drain CQ ONLY (do NOT call comm.drain_ready yet) until the persistent READY event wakes the waiter.
+            for (int spin = 0; spin < 2000 && !ready_woke.load(std::memory_order_acquire); ++spin) {
+                (void)disp.drain_once(64u);
+                std::this_thread::yield();
+            }
+            CHECK(ready_woke.load(std::memory_order_acquire));
+            CHECK(!ready_was_done.load(std::memory_order_acquire));
+        } // ready_task destroyed cleanly (active_awaiters_ == 0)
+
         CHECK(comm.finish(4u).has_value());
 
-        // Drain CQ so READY and DONE events fire through persistent and one-shot records
-        for (int spin = 0; spin < 2000 && sink.count < 4u; ++spin) {
+        // Now pull all 4 committed items and drain DONE event.
+        for (int spin = 0; spin < 2000 && (sink.count < 4u || !wait_state.is_done()); ++spin) {
             (void)disp.drain_once(64u);
             (void)comm.drain_ready(4u);
             std::this_thread::yield();
         }
         CHECK(sink.count == 4u);
+        CHECK(wait_state.is_done());
 
         CHECK(comm.close().has_value());
         CHECK(wait_state.begin_retire().has_value());

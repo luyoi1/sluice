@@ -31,8 +31,8 @@ static_assert(alignof(coro::CoroCqDispatcher) == 64u,
               "CoroCqDispatcher must be 64-byte aligned for shard isolation");
 static_assert(alignof(exec::ExecutionCqDispatcher) == 64u,
               "ExecutionCqDispatcher must be 64-byte aligned for shard isolation");
-static_assert(sizeof(coro::CoroCqDispatcher) <= 1024u,
-              "CoroCqDispatcher should stay compact (4 shards / 64 buckets <= 1 KiB)");
+static_assert(sizeof(coro::CoroCqDispatcher) <= 2048u,
+              "CoroCqDispatcher should stay compact (8 shards / 128 buckets <= 2 KiB)");
 
 static constexpr std::uintptr_t test_base_addr(uint64_t addr64, uint32_t addr32) noexcept {
     if constexpr (sizeof(std::uintptr_t) >= 8u) {
@@ -62,8 +62,8 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= (kBuckets >= 256u ? 40u : 30u));
-        CHECK(max_load <= (kBuckets >= 256u ? 5u : 6u));
+        CHECK(distinct >= (kBuckets >= 256u ? 40u : 35u));
+        CHECK(max_load <= 5u);
     }
 
     // 2. 256-byte-stride addresses within a single 4 KiB page (16 addresses).
@@ -83,8 +83,8 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= (kBuckets >= 256u ? 12u : 10u));
-        CHECK(max_load <= (kBuckets >= 256u ? 3u : 4u));
+        CHECK(distinct >= 12u);
+        CHECK(max_load <= 3u);
     }
 
     // 3. 256-byte-stride addresses across 16 pages (256 addresses).
@@ -103,8 +103,8 @@ static void check_bucket_distribution(const char* label,
             if (c > 0u) ++distinct;
             if (c > max_load) max_load = c;
         }
-        CHECK(distinct >= (kBuckets >= 256u ? 140u : 55u));
-        CHECK(max_load <= (kBuckets >= 256u ? 7u : 12u));
+        CHECK(distinct >= (kBuckets >= 256u ? 140u : 90u));
+        CHECK(max_load <= (kBuckets >= 256u ? 7u : 9u));
     }
 
     // 4. Mean probe length on 1024 64-byte-aligned addresses.
@@ -121,16 +121,16 @@ static void check_bucket_distribution(const char* label,
             total_probes += (c * (c + 1u)) / 2u;
         }
         const double mean_probe = static_cast<double>(total_probes) / static_cast<double>(kN);
-        // Expected uniform mean probe length: ~2.5 for 256 buckets, ~8.5 for 64 buckets.
+        // Expected uniform mean probe length: ~2.5 for 256 buckets, ~4.5 for 128 buckets.
         // Baseline 16 buckets with 64B-aligned clustering was ~32.5+ (64B page clustering).
-        CHECK(mean_probe <= (kBuckets >= 256u ? 3.5 : 10.5));
+        CHECK(mean_probe <= (kBuckets >= 256u ? 3.5 : 5.5));
     }
 
     std::printf("[PASS] %s hash distribution (%zu buckets)\n", label, kBuckets);
 }
 
 static void test_hash_distribution() {
-    check_bucket_distribution<64u>("CoroCqDispatcher", &coro::detail::cq_active_bucket_index);
+    check_bucket_distribution<128u>("CoroCqDispatcher", &coro::detail::cq_active_bucket_index);
     check_bucket_distribution<256u>("ExecutionCqDispatcher", &exec::detail::exec_active_bucket_index);
 }
 

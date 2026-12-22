@@ -1912,10 +1912,10 @@ inline uint32_t& tls_cq_drain_depth() noexcept {
 } // namespace detail
 
 // Footprint note: CoroCqDispatcher uses alignas(64) for its sharded active-record lock/bucket
-// table (4 lock shards x 16 buckets = 64 buckets; sizeof ~896B, alignof == 64 on 64-bit) to
-// eliminate false sharing without dynamic heap allocation. Callers embedding a dispatcher in a
-// fixed-size CoroFramePool or custom arena should account for sizeof/alignof(64) (or keep the
-// dispatcher outside coroutine frames).
+// table (8 lock shards x 16 buckets = 128 buckets; sizeof ~1664B, alignof == 64 on 64-bit) to
+// eliminate false sharing and keep high-concurrency drain latency low without dynamic heap
+// allocation. Callers embedding a dispatcher in a fixed-size CoroFramePool or custom arena should
+// account for sizeof/alignof(64) (or keep the dispatcher outside coroutine frames).
 #if defined(_MSC_VER)
 #  pragma warning(push)
 #  pragma warning(disable : 4324)
@@ -2280,8 +2280,8 @@ private:
     friend class YieldOnCqAwaiter;
 
     static constexpr uint64_t    kClosingBit       = uint64_t{1} << 63;
-    static constexpr std::size_t kActiveBuckets    = 64u;
-    static constexpr std::size_t kActiveLockShards = 4u;
+    static constexpr std::size_t kActiveBuckets    = 128u;
+    static constexpr std::size_t kActiveLockShards = 8u;
     static constexpr std::size_t kBucketsPerShard  = kActiveBuckets / kActiveLockShards;
     static_assert((kActiveBuckets & (kActiveBuckets - 1u)) == 0u,
                   "kActiveBuckets must be a power of two");

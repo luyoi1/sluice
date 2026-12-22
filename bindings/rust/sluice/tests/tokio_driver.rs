@@ -510,3 +510,97 @@ async fn test_tokio_fast_path_falls_back_on_gate_slot_table_growth() {
     assert_eq!(gate.stats().unwrap().used_bytes, 0);
     driver.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tokio_cancelled_raced_release_cascades_to_next_waiter() {
+    use core::future::Future;
+    use std::sync::Arc;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = Arc::new(ByteGate::new(&eng, GateOptions::new(64)).unwrap());
+    let lane = Arc::new(TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap());
+    let driver = Arc::new(TokioCqDriver::new(64).unwrap());
+    let waker = noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    // Repeat across multiple rounds to exercise both the cancel-before-grant and
+    // cancel-vs-grant race paths where `drain_events` releases an abandoned lease
+    // or permit outside the slab lock, synchronously granting the next waiter on
+    // the same CQ.
+    for round in 0..32u32 {
+        // ByteGate cascade
+        {
+            let blocker = gate.acquire_sync(64, LaneClass::Fast, round).unwrap();
+            let mut waiter_a = Box::pin(driver.acquire_lease(&gate, 64, LaneClass::Fast, round));
+            assert!(waiter_a.as_mut().poll(&mut cx).is_pending());
+
+            let g = Arc::clone(&gate);
+            let d = Arc::clone(&driver);
+            let waiter_b = tokio::spawn(async move {
+                let lease = d.acquire_lease(&g, 64, LaneClass::Fast, round + 1000).await.unwrap();
+                drop(lease);
+            });
+
+            while driver.free_slots() > 62 {
+                tokio::task::yield_now().await;
+            }
+
+            // Release blocker so waiter_a is granted, and immediately drop waiter_a
+            // so drain_events must release its raced lease and re-drain waiter_b's
+            // cascading completion.
+            drop(blocker);
+            drop(waiter_a);
+
+            tokio::time::timeout(Duration::from_secs(5), waiter_b)
+                .await
+                .expect("waiter_b timed out waiting for cascaded gate lease")
+                .unwrap();
+        }
+
+        // TokenLane cascade
+        {
+            let blocker = lane
+                .try_acquire_permit(LaneClass::Fast, round)
+                .unwrap()
+                .unwrap();
+            let mut waiter_a = Box::pin(driver.acquire_permit(&lane, LaneClass::Fast, round));
+            assert!(waiter_a.as_mut().poll(&mut cx).is_pending());
+
+            let l = Arc::clone(&lane);
+            let d = Arc::clone(&driver);
+            let waiter_b = tokio::spawn(async move {
+                let permit = d.acquire_permit(&l, LaneClass::Fast, round + 1000).await.unwrap();
+                drop(permit);
+            });
+
+            while driver.free_slots() > 62 {
+                tokio::task::yield_now().await;
+            }
+
+            drop(blocker);
+            drop(waiter_a);
+
+            tokio::time::timeout(Duration::from_secs(5), waiter_b)
+                .await
+                .expect("waiter_b timed out waiting for cascaded lane permit")
+                .unwrap();
+        }
+    }
+
+    for _ in 0..50 {
+        if driver.free_slots() == 64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    assert_eq!(driver.free_slots(), 64, "slab slots leaked after cascading cancels");
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+    Arc::try_unwrap(driver).ok().unwrap().close().await.unwrap();
+}

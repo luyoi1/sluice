@@ -1212,6 +1212,329 @@ void test_group_cancel_snapshot_concurrency() {
     CHECK(slc_engine_destroy(eng, 5000) == SLC_OK);
 }
 
+/* Split-CV & coalesced drain concurrency tests:
+ * 1. MANUAL_PULL concurrent full-window submit() + drain_ready() + multiple wait_all()
+ * 2. ENGINE_P0 concurrent full-window submit() + drain_loop() + multiple wait_all()
+ * 3. finish() waking blocked out-of-range submit() producers -> SLC_ERR_INVALID_ARG
+ * 4. Concurrent destroy() with blocked submit() producers, wait_all() callers, and active drain */
+void test_committer_split_cv_concurrency() {
+    slc_engine_options_t eopts{};
+    eopts.struct_size = sizeof(eopts);
+    eopts.abi_version = SLC_ABI_VERSION_1_5;
+    eopts.compute_threads = 4;
+
+    slc_engine_t eng = nullptr;
+    CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+    /* 1. MANUAL_PULL concurrent full-window submit() + drain_ready() + multiple wait_all() */
+    {
+        constexpr uint32_t kTotalItems = 2000u;
+        constexpr uint32_t kWindow = 16u;
+        constexpr int kProducers = 6;
+        constexpr int kWaiters = 4;
+
+        std::atomic<uint64_t> destroyed{0};
+        CommitterSinkState sink_st{0u, 0u, &destroyed};
+
+        slc_committer_options_t copts{};
+        copts.struct_size = sizeof(copts);
+        copts.abi_version = SLC_ABI_VERSION_1_5;
+        copts.total_items = kTotalItems;
+        copts.max_reorder_window = kWindow;
+        copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+        copts.sink_fn = &committer_sink64;
+        copts.destroy_artifact = &committer_destroy_artifact;
+        copts.sink_ctx = &sink_st;
+
+        slc_committer_t comm = nullptr;
+        CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+        std::atomic<int> waiters_started{0};
+        std::vector<std::thread> waiters;
+        waiters.reserve(kWaiters);
+        for (int w = 0; w < kWaiters; ++w) {
+            waiters.emplace_back([&]() {
+                waiters_started.fetch_add(1, std::memory_order_release);
+                uint32_t err_ord = 123u;
+                slc_err_t err = SLC_ERR_INTERNAL;
+                CHECK(slc_committer_wait_all(comm, &err_ord, &err) == SLC_OK);
+                CHECK(err == SLC_OK);
+            });
+        }
+        while (waiters_started.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+
+        std::vector<std::thread> producers;
+        producers.reserve(kProducers);
+        for (int p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p]() {
+                for (uint32_t ord = static_cast<uint32_t>(p); ord < kTotalItems;
+                     ord += static_cast<uint32_t>(kProducers)) {
+                    auto* art = new HeapArtifact{ord, &destroyed};
+                    CHECK(slc_committer_submit(comm, ord, art) == SLC_OK);
+                }
+            });
+        }
+
+        uint32_t total_drained = 0u;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (total_drained < kTotalItems) {
+            uint32_t d = 0u;
+            CHECK(slc_committer_drain_ready(comm, kWindow, &d) == SLC_OK);
+            total_drained += d;
+            if (d == 0u) {
+                CHECK(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+        }
+
+        for (auto& t : producers) {
+            t.join();
+        }
+        for (auto& t : waiters) {
+            t.join();
+        }
+
+        CHECK(sink_st.committed_count == kTotalItems);
+        CHECK(destroyed.load(std::memory_order_acquire) == kTotalItems);
+        CHECK(slc_committer_destroy(comm) == SLC_OK);
+    }
+
+    /* 2. ENGINE_P0 concurrent full-window submit() + drain_loop() + multiple wait_all() */
+    {
+        constexpr uint32_t kTotalItems = 2000u;
+        constexpr uint32_t kWindow = 16u;
+        constexpr int kProducers = 6;
+        constexpr int kWaiters = 4;
+
+        std::atomic<uint64_t> destroyed{0};
+        CommitterSinkState sink_st{0u, 0u, &destroyed};
+
+        slc_committer_options_t copts{};
+        copts.struct_size = sizeof(copts);
+        copts.abi_version = SLC_ABI_VERSION_1_5;
+        copts.total_items = kTotalItems;
+        copts.max_reorder_window = kWindow;
+        copts.drain_mode = SLC_COMMITTER_DRAIN_ENGINE_P0;
+        copts.sink_fn = &committer_sink64;
+        copts.destroy_artifact = &committer_destroy_artifact;
+        copts.sink_ctx = &sink_st;
+
+        slc_committer_t comm = nullptr;
+        CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+        std::atomic<int> waiters_started{0};
+        std::vector<std::thread> waiters;
+        waiters.reserve(kWaiters);
+        for (int w = 0; w < kWaiters; ++w) {
+            waiters.emplace_back([&]() {
+                waiters_started.fetch_add(1, std::memory_order_release);
+                uint32_t err_ord = 123u;
+                slc_err_t err = SLC_ERR_INTERNAL;
+                CHECK(slc_committer_wait_all(comm, &err_ord, &err) == SLC_OK);
+                CHECK(err == SLC_OK);
+            });
+        }
+        while (waiters_started.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+
+        std::vector<std::thread> producers;
+        producers.reserve(kProducers);
+        for (int p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p]() {
+                for (uint32_t ord = static_cast<uint32_t>(p); ord < kTotalItems;
+                     ord += static_cast<uint32_t>(kProducers)) {
+                    auto* art = new HeapArtifact{ord, &destroyed};
+                    CHECK(slc_committer_submit(comm, ord, art) == SLC_OK);
+                }
+            });
+        }
+
+        for (auto& t : producers) {
+            t.join();
+        }
+        for (auto& t : waiters) {
+            t.join();
+        }
+
+        CHECK(sink_st.committed_count == kTotalItems);
+        CHECK(destroyed.load(std::memory_order_acquire) == kTotalItems);
+        CHECK(slc_committer_destroy(comm) == SLC_OK);
+    }
+
+    /* 3. finish() waking blocked out-of-range submit() producers -> SLC_ERR_INVALID_ARG */
+    for (uint32_t mode : {SLC_COMMITTER_DRAIN_MANUAL_PULL, SLC_COMMITTER_DRAIN_ENGINE_P0}) {
+        std::atomic<uint64_t> destroyed{0};
+        CommitterSinkState sink_st{0u, 0u, &destroyed};
+
+        slc_committer_options_t copts{};
+        copts.struct_size = sizeof(copts);
+        copts.abi_version = SLC_ABI_VERSION_1_5;
+        copts.total_items = 0u; /* unbounded streaming */
+        copts.max_reorder_window = 4u;
+        copts.drain_mode = mode;
+        copts.sink_fn = &committer_sink64;
+        copts.destroy_artifact = &committer_destroy_artifact;
+        copts.sink_ctx = &sink_st;
+
+        slc_committer_t comm = nullptr;
+        CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+        constexpr int kBlockedProducers = 4;
+        std::atomic<int> entered{0};
+        std::atomic<int> rejected{0};
+        std::vector<std::thread> blocked_producers;
+        blocked_producers.reserve(kBlockedProducers);
+        for (int i = 0; i < kBlockedProducers; ++i) {
+            blocked_producers.emplace_back([&, i]() {
+                HeapArtifact stack_art{static_cast<uint64_t>(4 + i), &destroyed};
+                entered.fetch_add(1, std::memory_order_release);
+                const slc_err_t rc = slc_committer_submit(comm, static_cast<uint32_t>(4 + i), &stack_art);
+                CHECK(rc == SLC_ERR_INVALID_ARG);
+                rejected.fetch_add(1, std::memory_order_release);
+            });
+        }
+
+        std::atomic<bool> waiter_done{false};
+        std::thread waiter([&]() {
+            CHECK(slc_committer_wait_all(comm, nullptr, nullptr) == SLC_OK);
+            waiter_done.store(true, std::memory_order_release);
+        });
+
+        while (entered.load(std::memory_order_acquire) < kBlockedProducers) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        CHECK(rejected.load(std::memory_order_acquire) == 0);
+        CHECK(!waiter_done.load(std::memory_order_acquire));
+
+        /* Finalize stream length to 2: must wake all 4 blocked producers (ord 4..7 >= 2) */
+        CHECK(slc_committer_finish(comm, 2u) == SLC_OK);
+        for (auto& t : blocked_producers) {
+            t.join();
+        }
+        CHECK(rejected.load(std::memory_order_acquire) == kBlockedProducers);
+        CHECK(!waiter_done.load(std::memory_order_acquire));
+
+        /* Now submit ordinals 0 and 1 to complete the stream and wake wait_all() */
+        CHECK(slc_committer_submit(comm, 0u, new HeapArtifact{0u, &destroyed}) == SLC_OK);
+        CHECK(slc_committer_submit(comm, 1u, new HeapArtifact{1u, &destroyed}) == SLC_OK);
+        if (mode == SLC_COMMITTER_DRAIN_MANUAL_PULL) {
+            uint32_t d = 0u;
+            CHECK(slc_committer_drain_ready(comm, 4u, &d) == SLC_OK);
+            CHECK(d == 2u);
+        }
+        waiter.join();
+        CHECK(waiter_done.load(std::memory_order_acquire));
+        CHECK(sink_st.committed_count == 2u);
+        CHECK(destroyed.load(std::memory_order_acquire) == 2u);
+        CHECK(slc_committer_destroy(comm) == SLC_OK);
+    }
+
+    /* 4. Concurrent destroy() with blocked submit() producers, wait_all() callers, and active drain */
+    struct DestroyRaceSinkState {
+        std::atomic<bool> entered{false};
+        std::atomic<uint64_t>* destroyed = nullptr;
+    };
+    auto destroy_race_sink = [](uint64_t /*ordinal*/, void* /*artifact*/, void* ctx) -> slc_err_t {
+        auto* st = static_cast<DestroyRaceSinkState*>(ctx);
+        st->entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return SLC_OK;
+    };
+
+    for (uint32_t mode : {SLC_COMMITTER_DRAIN_MANUAL_PULL, SLC_COMMITTER_DRAIN_ENGINE_P0}) {
+        constexpr int kRounds = 10;
+        for (int r = 0; r < kRounds; ++r) {
+            std::atomic<uint64_t> destroyed{0};
+            DestroyRaceSinkState race_sink_st{};
+            race_sink_st.destroyed = &destroyed;
+
+            slc_committer_options_t copts{};
+            copts.struct_size = sizeof(copts);
+            copts.abi_version = SLC_ABI_VERSION_1_5;
+            copts.total_items = 0u;
+            copts.max_reorder_window = 4u;
+            copts.drain_mode = mode;
+            copts.sink_fn = destroy_race_sink;
+            copts.destroy_artifact = &committer_destroy_artifact;
+            copts.sink_ctx = &race_sink_st;
+
+            slc_committer_t comm = nullptr;
+            CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+            /* Buffer ordinal 1 (leaving gap at 0) so out-of-window submits block on window_cv_ */
+            CHECK(slc_committer_try_submit(comm, 1u, new HeapArtifact{1u, &destroyed}) == SLC_OK);
+
+            constexpr int kWaiters = 3;
+            constexpr int kProducers = 4;
+            std::atomic<int> ready{0};
+
+            std::vector<std::thread> waiters;
+            waiters.reserve(kWaiters);
+            for (int w = 0; w < kWaiters; ++w) {
+                waiters.emplace_back([&]() {
+                    ready.fetch_add(1, std::memory_order_release);
+                    const slc_err_t rc = slc_committer_wait_all(comm, nullptr, nullptr);
+                    CHECK(rc == SLC_ERR_ENGINE_CLOSING);
+                });
+            }
+
+            std::vector<std::thread> producers;
+            producers.reserve(kProducers);
+            for (int p = 0; p < kProducers; ++p) {
+                producers.emplace_back([&, p]() {
+                    HeapArtifact* art = new HeapArtifact{static_cast<uint64_t>(8 + p), &destroyed};
+                    ready.fetch_add(1, std::memory_order_release);
+                    const slc_err_t rc = slc_committer_submit(comm, static_cast<uint32_t>(8 + p), art);
+                    CHECK(rc == SLC_ERR_ENGINE_CLOSING);
+                    delete art;
+                });
+            }
+
+            while (ready.load(std::memory_order_acquire) < kWaiters + kProducers) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+            /* On odd rounds, start an active drain and wait until sink_fn is entered before destroy() */
+            std::thread drainer;
+            if ((r % 2) == 1) {
+                CHECK(slc_committer_try_submit(comm, 0u, new HeapArtifact{0u, &destroyed}) == SLC_OK);
+                if (mode == SLC_COMMITTER_DRAIN_MANUAL_PULL) {
+                    drainer = std::thread([&]() {
+                        uint32_t d = 0u;
+                        const slc_err_t drc = slc_committer_drain_ready(comm, 4u, &d);
+                        CHECK(drc == SLC_OK || drc == SLC_ERR_ENGINE_CLOSING);
+                    });
+                }
+                const auto sink_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!race_sink_st.entered.load(std::memory_order_acquire)) {
+                    CHECK(std::chrono::steady_clock::now() < sink_deadline);
+                    std::this_thread::yield();
+                }
+            }
+
+            CHECK(slc_committer_destroy(comm) == SLC_OK);
+            if (drainer.joinable()) {
+                drainer.join();
+            }
+            for (auto& t : producers) {
+                t.join();
+            }
+            for (auto& t : waiters) {
+                t.join();
+            }
+            const uint64_t expected_submitted = ((r % 2) == 1) ? 2u : 1u;
+            CHECK(destroyed.load(std::memory_order_acquire) == expected_submitted);
+        }
+    }
+
+    CHECK(slc_engine_destroy(eng, 5000) == SLC_OK);
+}
+
 } // namespace
 
 int main() {
@@ -1228,6 +1551,7 @@ int main() {
     test_cq_mpsc_concurrency(true);
     test_cq_multi_round_rearm_wake();
     test_committer_non_pow2_ring_wrap();
+    test_committer_split_cv_concurrency();
     test_group_cancel_snapshot_concurrency();
     std::printf("test_v07_opt1_opt4: ALL PASSED\n");
     return 0;

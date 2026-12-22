@@ -510,10 +510,185 @@ void test_large_timeout_ms_no_overflow() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+#if defined(__linux__)
+cxx::coro::ExpectedTask<std::size_t> write_some(
+    TcpStream& s, const std::byte* b, std::size_t n) noexcept {
+    co_return co_await s.async_write(cxx::Span<const std::byte>(b, n));
+}
+
+void test_epoll_keeps_disarmed_slot_registered() noexcept {
+    FdSlot slots[16]{};
+    NetLoopConfig cfg{};
+    cfg.external_slots = cxx::Span<FdSlot>(slots, 16u);
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init(cfg).has_value());
+    if (loop.reactor().uring_capabilities().is_io_uring) {
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        return;
+    }
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+    acc_r.start(accept_one(*lres));
+    con_r.start(connect_one(loop, *ep));
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv = acc_r.take_result();
+    auto cli = con_r.take_result();
+    NET_TEST_CHECK(srv.has_value() && cli.has_value());
+
+    const FdSlot* const srv_slot = loop.reactor().get_slot(srv->slot_index(), srv->slot_generation());
+    const FdSlot* const cli_slot = loop.reactor().get_slot(cli->slot_index(), cli->slot_generation());
+    NET_TEST_CHECK(srv_slot != nullptr && cli_slot != nullptr);
+
+    // 1. Repeated suspended reads keep reserved[0] set (registered) with reserved[1] == 0 (disarmed).
+    for (int round = 0; round < 4; ++round) {
+        std::byte rbuf[8]{};
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
+        rd_r.start(read_some(*srv, rbuf, sizeof(rbuf)));
+        NET_TEST_CHECK(!rd_r.is_done());
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+
+        const std::byte msg[4]{std::byte{'P'}, std::byte{'I'}, std::byte{'N'}, std::byte{static_cast<unsigned char>(round)}};
+        auto w = drive_task(loop, write_all_coro(*cli, msg, sizeof(msg)));
+        NET_TEST_CHECK(w.has_value() && *w == sizeof(msg));
+
+        while (!rd_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto rr = rd_r.take_result();
+        NET_TEST_CHECK(rr.has_value() && *rr == sizeof(msg));
+        NET_TEST_CHECK(std::memcmp(rbuf, msg, sizeof(msg)) == 0);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+    }
+
+    // 2. Repeated suspended writes keep reserved[0] set (registered) with reserved[1] == 0 (disarmed).
+    int32_t os_err = 0;
+    (void)SocketApi::set_sndbuf(cli->native_fd(), 4096, os_err);
+    (void)SocketApi::set_rcvbuf(srv->native_fd(), 4096, os_err);
+    std::byte fill_buf[4096]{};
+    std::byte drain_buf[8192]{};
+    for (int round = 0; round < 3; ++round) {
+        std::size_t sent_bytes = 0u;
+        std::size_t recv_bytes = 0u;
+        bool hit_busy = false;
+        for (int tries = 0; tries < 2048; ++tries) {
+            auto tw = cli->try_write(cxx::Span<const std::byte>(fill_buf, sizeof(fill_buf)));
+            if (!tw.has_value() && tw.error() == cxx::Error::busy) {
+                hit_busy = true;
+                break;
+            }
+            NET_TEST_CHECK(tw.has_value() && *tw > 0u);
+            sent_bytes += *tw;
+        }
+        NET_TEST_CHECK(hit_busy);
+
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+        wr_r.start(write_some(*cli, fill_buf, sizeof(fill_buf)));
+        NET_TEST_CHECK(!wr_r.is_done());
+        NET_TEST_CHECK(cli_slot->reserved[0] == 1u && cli_slot->reserved[1] != 0u);
+
+        while (!wr_r.is_done()) {
+            for (;;) {
+                auto tr = srv->try_read(cxx::Span<std::byte>(drain_buf, sizeof(drain_buf)));
+                if (!tr.has_value() || *tr == 0u) {
+                    break;
+                }
+                recv_bytes += *tr;
+            }
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr = wr_r.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr > 0u);
+        sent_bytes += *wr;
+        NET_TEST_CHECK(cli_slot->reserved[0] == 1u && cli_slot->reserved[1] == 0u);
+
+        while (recv_bytes < sent_bytes) {
+            auto tr = srv->try_read(cxx::Span<std::byte>(drain_buf, sizeof(drain_buf)));
+            if (tr.has_value() && *tr > 0u) {
+                recv_bytes += *tr;
+            } else {
+                NET_TEST_CHECK(loop.poll_once(1).has_value());
+            }
+        }
+    }
+
+    // 3. Cancellation of an armed operation cleanly unregisters the fd (EPOLL_CTL_DEL).
+    {
+        cxx::coro::CancelSource csrc;
+        std::byte rbuf[8]{};
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_cancel;
+        rd_cancel.start(read_some_cancel(*srv, rbuf, sizeof(rbuf), csrc.token()));
+        NET_TEST_CHECK(!rd_cancel.is_done());
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+
+        csrc.request_cancel();
+        while (!rd_cancel.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto cr = rd_cancel.take_result();
+        NET_TEST_CHECK(!cr.has_value() && cr.error() == cxx::Error::cancelled);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 0u && srv_slot->reserved[1] == 0u);
+    }
+
+    // 4. suspend_read on an armed descriptor cleanly unregisters it; resume_read re-arms it.
+    {
+        std::byte rbuf[8]{};
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_susp;
+        rd_susp.start(read_some(*srv, rbuf, sizeof(rbuf)));
+        NET_TEST_CHECK(!rd_susp.is_done());
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+
+        NET_TEST_CHECK(loop.reactor().suspend_read(srv->slot_index(), srv->slot_generation()).has_value());
+        NET_TEST_CHECK(srv_slot->reserved[0] == 0u && srv_slot->reserved[1] == 0u);
+
+        NET_TEST_CHECK(loop.reactor().resume_read(srv->slot_index(), srv->slot_generation()).has_value());
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+
+        const std::byte one[1]{std::byte{0x5A}};
+        auto w = drive_task(loop, write_all_coro(*cli, one, sizeof(one)));
+        NET_TEST_CHECK(w.has_value() && *w == 1u);
+        while (!rd_susp.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto rr = rd_susp.take_result();
+        NET_TEST_CHECK(rr.has_value() && *rr == 1u && rbuf[0] == one[0]);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+    }
+
+    // 5. close_fd cleanly unregisters a disarmed-but-registered descriptor and clears reserved state.
+    const uint32_t srv_idx = srv->slot_index();
+    const uint32_t srv_gen = srv->slot_generation();
+    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 1u && slots[srv_idx].reserved[1] == 0u);
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(loop.reactor().get_slot(srv_idx, srv_gen) == nullptr);
+    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 0u && slots[srv_idx].reserved[1] == 0u);
+
+    const uint32_t cli_idx = cli->slot_index();
+    const uint32_t cli_gen = cli->slot_generation();
+    NET_TEST_CHECK(slots[cli_idx].reserved[0] == 1u && slots[cli_idx].reserved[1] == 0u);
+    NET_TEST_CHECK(cli->close().has_value());
+    NET_TEST_CHECK(loop.reactor().get_slot(cli_idx, cli_gen) == nullptr);
+    NET_TEST_CHECK(slots[cli_idx].reserved[0] == 0u && slots[cli_idx].reserved[1] == 0u);
+
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+#endif
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/10] echo_and_half_close\n");
+    std::fprintf(stderr, "  [1/11] echo_and_half_close\n");
     {
         NetLoop loop;
         NET_TEST_CHECK(loop.init().has_value());
@@ -522,24 +697,28 @@ int main() {
         NET_TEST_CHECK(loop.active_ops() == 0u);
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
-    std::fprintf(stderr, "  [2/10] fd_aba_and_changelist_burst\n");
+    std::fprintf(stderr, "  [2/11] fd_aba_and_changelist_burst\n");
     test_fd_aba_and_changelist_burst();
-    std::fprintf(stderr, "  [3/10] evfilt_user_wake_coalescing\n");
+    std::fprintf(stderr, "  [3/11] evfilt_user_wake_coalescing\n");
     test_evfilt_user_wake_coalescing();
-    std::fprintf(stderr, "  [4/10] lifetime_c_teardown\n");
+    std::fprintf(stderr, "  [4/11] lifetime_c_teardown\n");
     test_lifetime_c_teardown();
-    std::fprintf(stderr, "  [5/10] cancelled_or_suspended_no_hup_spin\n");
+    std::fprintf(stderr, "  [5/11] cancelled_or_suspended_no_hup_spin\n");
     test_cancelled_or_suspended_no_hup_spin();
-    std::fprintf(stderr, "  [6/10] suspend_read_blocks_during_write_and_hup\n");
+    std::fprintf(stderr, "  [6/11] suspend_read_blocks_during_write_and_hup\n");
     test_suspend_read_blocks_during_write_and_hup();
-    std::fprintf(stderr, "  [7/10] socket_dtor_deferred_completion_no_uaf\n");
+    std::fprintf(stderr, "  [7/11] socket_dtor_deferred_completion_no_uaf\n");
     test_socket_dtor_deferred_completion_no_uaf();
-    std::fprintf(stderr, "  [8/10] shutdown_rejects_fd_registration_during_drain\n");
+    std::fprintf(stderr, "  [8/11] shutdown_rejects_fd_registration_during_drain\n");
     test_shutdown_rejects_fd_registration_during_drain();
-    std::fprintf(stderr, "  [9/10] multithread_request_stop_and_stats_vs_shutdown\n");
+    std::fprintf(stderr, "  [9/11] multithread_request_stop_and_stats_vs_shutdown\n");
     test_multithread_request_stop_and_stats_vs_shutdown();
-    std::fprintf(stderr, "  [10/10] large_timeout_ms_no_overflow\n");
+    std::fprintf(stderr, "  [10/11] large_timeout_ms_no_overflow\n");
     test_large_timeout_ms_no_overflow();
+#if defined(__linux__)
+    std::fprintf(stderr, "  [11/11] epoll_keeps_disarmed_slot_registered\n");
+    test_epoll_keeps_disarmed_slot_registered();
+#endif
     std::printf("test_net_kqueue_unit PASS\n");
     return 0;
 }

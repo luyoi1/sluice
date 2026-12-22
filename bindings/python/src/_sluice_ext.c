@@ -806,14 +806,12 @@ static int sluice_mod_exec(PyObject *mod) {
         return -1;
     }
 
-    st->key_kind = PyUnicode_InternFromString("kind");
-    st->key_op_ec = PyUnicode_InternFromString("op_ec");
-    st->key_leaf_rc = PyUnicode_InternFromString("leaf_rc");
-    st->key_lease = PyUnicode_InternFromString("lease");
-    st->key_permit_id = PyUnicode_InternFromString("permit_id");
-    st->key_user_tag = PyUnicode_InternFromString("user_tag");
-    if (st->key_kind == NULL || st->key_op_ec == NULL || st->key_leaf_rc == NULL ||
-        st->key_lease == NULL || st->key_permit_id == NULL || st->key_user_tag == NULL) {
+    if ((st->key_kind = PyUnicode_InternFromString("kind")) == NULL ||
+        (st->key_op_ec = PyUnicode_InternFromString("op_ec")) == NULL ||
+        (st->key_leaf_rc = PyUnicode_InternFromString("leaf_rc")) == NULL ||
+        (st->key_lease = PyUnicode_InternFromString("lease")) == NULL ||
+        (st->key_permit_id = PyUnicode_InternFromString("permit_id")) == NULL ||
+        (st->key_user_tag = PyUnicode_InternFromString("user_tag")) == NULL) {
         return -1;
     }
 
@@ -853,12 +851,6 @@ static int sluice_mod_traverse(PyObject *mod, visitproc visit, void *arg) {
     Py_VISIT(st->err_deadline);
     Py_VISIT(st->err_fork_poisoned);
     Py_VISIT(st->err_would_deadlock);
-    Py_VISIT(st->key_kind);
-    Py_VISIT(st->key_op_ec);
-    Py_VISIT(st->key_leaf_rc);
-    Py_VISIT(st->key_lease);
-    Py_VISIT(st->key_permit_id);
-    Py_VISIT(st->key_user_tag);
     return 0;
 }
 
@@ -886,17 +878,20 @@ static int sluice_mod_clear(PyObject *mod) {
     Py_CLEAR(st->err_deadline);
     Py_CLEAR(st->err_fork_poisoned);
     Py_CLEAR(st->err_would_deadlock);
-    Py_CLEAR(st->key_kind);
-    Py_CLEAR(st->key_op_ec);
-    Py_CLEAR(st->key_leaf_rc);
-    Py_CLEAR(st->key_lease);
-    Py_CLEAR(st->key_permit_id);
-    Py_CLEAR(st->key_user_tag);
     return 0;
 }
 
 static void sluice_mod_free(void *mod) {
     (void)sluice_mod_clear((PyObject *)mod);
+    sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState((PyObject *)mod);
+    if (st != NULL) {
+        Py_CLEAR(st->key_kind);
+        Py_CLEAR(st->key_op_ec);
+        Py_CLEAR(st->key_leaf_rc);
+        Py_CLEAR(st->key_lease);
+        Py_CLEAR(st->key_permit_id);
+        Py_CLEAR(st->key_user_tag);
+    }
 }
 
 static PyModuleDef_Slot sluice_mod_slots[] = {

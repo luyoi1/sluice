@@ -339,7 +339,7 @@ class AsyncCompletionQueue:
         fut.add_done_callback(_on_done)
         return fut
 
-    def _drain_and_dispatch(self) -> None:
+    def _drain_and_dispatch(self, drain_until_empty: bool = False) -> None:
         while True:
             events, flags = self._cq.drain(64)
             for ev in events:
@@ -365,7 +365,10 @@ class AsyncCompletionQueue:
                             fut.set_exception(_make_error(op_ec))
                 elif self._on_event is not None:
                     self._on_event(ev)
-            if (flags & int(CqFlag.MORE)) == 0:
+            if drain_until_empty:
+                if not events and (flags & int(CqFlag.MORE | CqFlag.TRANSIENT_EMPTY)) == 0:
+                    break
+            elif (flags & int(CqFlag.MORE)) == 0:
                 break
 
     def _on_readable(self) -> None:
@@ -479,7 +482,7 @@ class AsyncCompletionQueue:
             # 3. Block new bindings/posts.
             self._cq.begin_close()
             # 4. Drain all remaining events (releasing any raced grants & freeing fences).
-            self._drain_and_dispatch()
+            self._drain_and_dispatch(drain_until_empty=True)
             # 5. Verify slc_cq_destroy == SLC_OK before releasing wake_ctx/fds (Lifetime C).
             self._cq.close()
             self._closed = True

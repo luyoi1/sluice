@@ -742,6 +742,13 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
     PyObject *out_list = NULL;
     Py_ssize_t alloc_step = 0;
 
+    if (st == NULL || st->key_kind == NULL || st->key_op_ec == NULL ||
+        st->key_leaf_rc == NULL || st->key_lease == NULL ||
+        st->key_permit_id == NULL || st->key_user_tag == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "sluice module state is not initialized");
+        goto oom_cleanup;
+    }
+
     if (fail_after >= 0 && alloc_step == fail_after) {
         PyErr_NoMemory();
         goto oom_cleanup;

@@ -568,6 +568,111 @@ class TestAsyncioCQ(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_close_drains_chained_and_transient_empty_events(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                # 1. Verify close() loops past CqFlag.TRANSIENT_EMPTY and chained events
+                #    enqueued synchronously during dispatch after reader removal.
+                gate = ByteGate(eng, total_bytes=64)
+                blocker = gate.acquire(64)
+                seen_tags: list[int] = []
+
+                def _on_event(ev: dict[str, int]) -> None:
+                    seen_tags.append(ev["user_tag"])
+                    if ev["user_tag"] == 1001 and blocker.active:
+                        blocker.release()
+
+                ac = AsyncCompletionQueue(on_event=_on_event)
+                t1 = asyncio.create_task(ac.acquire_lease(gate, 64))
+                await asyncio.sleep(0)
+
+                orig_cq = ac._cq
+                transient_injected = False
+                synthetic_injected = False
+                drain_calls = 0
+
+                class _CloseEdgeCaseCQ:
+                    def drain(self, max_events: int = 64) -> tuple[list[dict[str, int]], int]:
+                        nonlocal transient_injected, synthetic_injected, drain_calls
+                        drain_calls += 1
+                        if not transient_injected:
+                            transient_injected = True
+                            return [], int(CqFlag.TRANSIENT_EMPTY)
+                        if not synthetic_injected:
+                            synthetic_injected = True
+                            return (
+                                [
+                                    {
+                                        "kind": int(CqEventKind.USER_NODE),
+                                        "op_ec": 0,
+                                        "leaf_rc": 0,
+                                        "lease": 0,
+                                        "permit_id": 0,
+                                        "user_tag": 1001,
+                                    }
+                                ],
+                                0,
+                            )
+                        return orig_cq.drain(max_events)
+
+                    def __getattr__(self, name: str) -> object:
+                        return getattr(orig_cq, name)
+
+                ac._cq = _CloseEdgeCaseCQ()  # type: ignore[assignment]
+                try:
+                    ac.close()
+                finally:
+                    ac._cq = orig_cq
+
+                self.assertEqual(seen_tags, [1001])
+                self.assertFalse(blocker.active)
+                self.assertGreaterEqual(drain_calls, 3)
+                self.assertEqual(ac._inflight, {})
+                self.assertEqual(gate.stats()["active_leases"], 0)
+                with self.assertRaises(asyncio.CancelledError):
+                    await t1
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_cq_drain_during_interpreter_shutdown(self) -> None:
+        script = r"""
+import atexit, gc, time
+import sluice
+
+eng = sluice.Engine(compute_threads=1)
+gate = sluice.ByteGate(eng, total_bytes=64)
+cq = sluice.CompletionQueue()
+tm = sluice.Timer(eng, cq)
+
+def _on_exit() -> None:
+    gc.collect()
+    tm.arm_after_ms(0, user_tag=42)
+    evs = []
+    deadline = time.monotonic() + 2.0
+    while not evs and time.monotonic() < deadline:
+        batch, _ = cq.drain(16)
+        if batch:
+            evs.extend(batch)
+            break
+        time.sleep(0.001)
+    assert len(evs) >= 1 and evs[0]["user_tag"] == 42, f"unexpected evs: {evs!r}"
+    tm.close()
+    cq.close()
+    gate.close()
+    eng.close()
+
+atexit.register(_on_exit)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
     @unittest.skipUnless(sys.platform == "win32", "Windows SelectorEventLoop regression check")
     def test_windows_selector_event_loop_compat(self) -> None:
         async def _run() -> None:

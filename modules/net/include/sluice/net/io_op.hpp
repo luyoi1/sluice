@@ -62,6 +62,7 @@ struct IoOpNode {
     uint16_t                      flags = 0u;
     uint32_t                      slot_idx = kInvalidSlot;
     uint32_t                      slot_gen = 0u;
+    uint32_t                      req_idx = kInvalidSlot;
     int32_t                       result_os_err = 0;
     KqueueReactor*                reactor = nullptr;
     std::coroutine_handle<>       coro{};
@@ -101,6 +102,7 @@ struct IoOpNode {
         state.store(static_cast<uint8_t>(IoOpState::idle), std::memory_order_relaxed);
         slot_idx = kInvalidSlot;
         slot_gen = 0u;
+        req_idx = kInvalidSlot;
         result_os_err = 0;
         next_cancel = nullptr;
         next_local = nullptr;

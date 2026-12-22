@@ -34,6 +34,7 @@ namespace {
 
 constexpr uint64_t kCancelTagBit = uint64_t{1} << 62u;
 constexpr uint32_t kInvalidReq   = 0xFFFFFFFFu;
+static_assert(kInvalidReq == kInvalidSlot, "kInvalidReq must match kInvalidSlot");
 constexpr uint32_t kMaxPbufGroups = 4u;
 constexpr uint32_t kDefaultSqEntries = 256u;
 constexpr uint32_t kReqGenMask = 0x3FFFFFFFu; // Top 2 bits reserved (wake & cancel tag)
@@ -145,6 +146,8 @@ inline bool sockaddr_storage_to_unix_addr(
 struct InFlightReq {
     uint32_t                gen = 1u;
     uint32_t                next_free = kInvalidReq;
+    uint32_t                cancel_retry_prev = kInvalidReq;
+    uint32_t                cancel_retry_next = kInvalidReq;
     uint32_t                slot_idx = kInvalidSlot;
     uint32_t                slot_gen = 0u;
     IoOpNode*               op = nullptr;
@@ -224,6 +227,8 @@ struct UringState {
     uint32_t                req_free_head = kInvalidReq;
     uint32_t                req_in_use = 0u;
     uint32_t                pending_cancel_retries = 0u;
+    uint32_t                cancel_retry_head = kInvalidReq;
+    uint32_t                cancel_retry_tail = kInvalidReq;
 
     PbufRingSlot            pbufs[kMaxPbufGroups]{};
 
@@ -289,6 +294,8 @@ struct UringState {
         InFlightReq& r = reqs[idx];
         req_free_head = r.next_free;
         r.next_free = kInvalidReq;
+        r.cancel_retry_prev = kInvalidReq;
+        r.cancel_retry_next = kInvalidReq;
         r.slot_idx = kInvalidSlot;
         r.slot_gen = 0u;
         r.op = nullptr;
@@ -320,16 +327,62 @@ struct UringState {
         return idx;
     }
 
+    void push_cancel_retry(uint32_t idx) noexcept {
+        if (idx >= req_cap) {
+            return;
+        }
+        InFlightReq& r = reqs[idx];
+        if (!r.in_use || r.cancel_retry_counted) {
+            return;
+        }
+        r.cancel_retry_counted = true;
+        r.cancel_retry_prev = cancel_retry_tail;
+        r.cancel_retry_next = kInvalidReq;
+        if (cancel_retry_tail != kInvalidReq) {
+            reqs[cancel_retry_tail].cancel_retry_next = idx;
+        } else {
+            cancel_retry_head = idx;
+        }
+        cancel_retry_tail = idx;
+        ++pending_cancel_retries;
+    }
+
+    void unlink_cancel_retry(uint32_t idx) noexcept {
+        if (idx >= req_cap) {
+            return;
+        }
+        InFlightReq& r = reqs[idx];
+        if (!r.cancel_retry_counted) {
+            return;
+        }
+        const uint32_t prev = r.cancel_retry_prev;
+        const uint32_t next = r.cancel_retry_next;
+        if (prev != kInvalidReq) {
+            reqs[prev].cancel_retry_next = next;
+        } else {
+            cancel_retry_head = next;
+        }
+        if (next != kInvalidReq) {
+            reqs[next].cancel_retry_prev = prev;
+        } else {
+            cancel_retry_tail = prev;
+        }
+        r.cancel_retry_prev = kInvalidReq;
+        r.cancel_retry_next = kInvalidReq;
+        r.cancel_retry_counted = false;
+        if (pending_cancel_retries > 0u) {
+            --pending_cancel_retries;
+        }
+    }
+
     void free_req(uint32_t idx) noexcept {
         if (idx >= req_cap || !reqs[idx].in_use) {
             return;
         }
         InFlightReq& r = reqs[idx];
-        if (r.cancel_retry_counted) {
-            r.cancel_retry_counted = false;
-            if (pending_cancel_retries > 0u) {
-                --pending_cancel_retries;
-            }
+        unlink_cancel_retry(idx);
+        if (r.op != nullptr && r.op->req_idx == idx) {
+            r.op->req_idx = kInvalidReq;
         }
         r.in_use = false;
         r.op = nullptr;
@@ -372,10 +425,9 @@ struct UringState {
         if (target == nullptr) {
             return kInvalidReq;
         }
-        for (uint32_t i = 0u; i < req_cap; ++i) {
-            if (reqs[i].in_use && reqs[i].op == target) {
-                return i;
-            }
+        const uint32_t idx = target->req_idx;
+        if (idx < req_cap && reqs[idx].in_use && reqs[idx].op == target) {
+            return idx;
         }
         return kInvalidReq;
     }
@@ -435,27 +487,26 @@ struct UringState {
     }
 
     bool retry_pending_cancels(int ring_fd) noexcept {
-        if (pending_cancel_retries == 0u) {
+        if (pending_cancel_retries == 0u || cancel_retry_head == kInvalidReq) {
             return false;
         }
         bool any = false;
-        for (uint32_t i = 0u; i < req_cap && pending_cancel_retries > 0u; ++i) {
-            InFlightReq& r = reqs[i];
-            if (!r.in_use || !r.cancel_retry_counted) {
+        uint32_t idx = cancel_retry_head;
+        while (idx != kInvalidReq) {
+            InFlightReq& r = reqs[idx];
+            const uint32_t next = r.cancel_retry_next;
+            if (!r.in_use || r.cancel_submitted || r.cqe_done || r.primary_done) {
+                unlink_cancel_retry(idx);
+                idx = next;
                 continue;
             }
-            if (r.cancel_submitted || r.cqe_done || r.primary_done) {
-                r.cancel_retry_counted = false;
-                --pending_cancel_retries;
-                continue;
-            }
-            if (!submit_async_cancel(ring_fd, r.user_data, i)) {
+            if (!submit_async_cancel(ring_fd, r.user_data, idx)) {
                 break;
             }
             r.cancel_submitted = true;
-            r.cancel_retry_counted = false;
-            --pending_cancel_retries;
+            unlink_cancel_retry(idx);
             any = true;
+            idx = next;
         }
         return any;
     }
@@ -759,6 +810,7 @@ void process_single_cqe(
                         nreq.slot_gen = op->slot_gen;
                         nreq.op = op;
                         nreq.is_read = true;
+                        op->req_idx = nidx;
                         if (prepare_sqe_for_op(st, reactor.native_kq_fd(), slot, nreq, *op)) {
                             slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
                             st.publish_sq_tail();
@@ -857,6 +909,7 @@ void process_single_cqe(
         if ((req.primary_flags & kIoResultFlagBufSelected) != 0u) {
             st.replenish_orphan_pbuf(req.pbuf_bgid, req.primary_bid);
         }
+        req.op = nullptr;
         st.free_req(req_idx);
     };
 
@@ -1644,12 +1697,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
             if (!req.cancel_submitted && !req.primary_done) {
                 if (st->submit_async_cancel(ring_fd, req.user_data, req_idx)) {
                     req.cancel_submitted = true;
-                    if (req.cancel_retry_counted) {
-                        req.cancel_retry_counted = false;
-                        if (st->pending_cancel_retries > 0u) {
-                            --st->pending_cancel_retries;
-                        }
-                    }
+                    st->unlink_cancel_retry(req_idx);
                 }
             }
             (void)st->flush_sq(ring_fd);
@@ -1731,6 +1779,7 @@ cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
                 if (st->submit_async_cancel(kq_fd_.load(std::memory_order_relaxed), req.user_data, req_idx)) {
                     req.suspend_cancelling = true;
                     req.cancel_submitted = true;
+                    st->unlink_cancel_retry(req_idx);
                     st->publish_sq_tail();
                 }
             }
@@ -1793,6 +1842,7 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
                 nreq.slot_gen = gen;
                 nreq.op = op;
                 nreq.is_read = true;
+                op->req_idx = nidx;
                 if (prepare_sqe_for_op(*st, kq_fd_.load(std::memory_order_relaxed), *slot, nreq, *op)) {
                     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadRegistered | kSlotReadInKq);
                     st->publish_sq_tail();
@@ -1856,6 +1906,7 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
     req.slot_gen = gen;
     req.op = op;
     req.is_read = is_read;
+    op->req_idx = req_idx;
 
     // Validate & allocate unsubmitted tip SQE BEFORE registering cancel_reg so a failed
     // arm_op() can NEVER leave `op` pushed onto `cancel_head_`.
@@ -1993,9 +2044,8 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
                     if (st->submit_async_cancel(ring_fd, req.user_data, req_idx)) {
                         req.cancel_submitted = true;
                         submitted_cancel = true;
-                    } else if (!req.cancel_retry_counted) {
-                        req.cancel_retry_counted = true;
-                        ++st->pending_cancel_retries;
+                    } else {
+                        st->push_cancel_retry(req_idx);
                     }
                 }
                 ++count;

@@ -67,11 +67,17 @@ jobs:
       - name: Configure & Build (${{ inputs.module_name }})
         shell: pwsh
         env:
+          MODULE_NAME: ${{ inputs.module_name }}
           CMAKE_OPT: ${{ inputs.cmake_option }}
           BUILD_SHARED: ${{ inputs.build_shared }}
           EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # Request CMake File API codemodel-v2 so we build only sluice + this module's
+          # library/test targets instead of compiling all 88+ Core test executables.
+          $queryDir = 'build-msvc/.cmake/api/v1/query'
+          New-Item -ItemType Directory -Force -Path $queryDir | Out-Null
+          New-Item -ItemType File -Force -Path "$queryDir/codemodel-v2" | Out-Null
           $cmakeArgs = @(
             '-S', '.',
             '-B', 'build-msvc',
@@ -89,7 +95,11 @@ jobs:
           }
           & cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit $LASTEXITCODE)" }
-          & cmake --build build-msvc --config Release --parallel
+          $targetList = & python -c "import glob, json, os, sys; reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply'); cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json'))); assert cm_files, 'missing codemodel-v2 reply'; cm = json.load(open(cm_files[-1], encoding='utf-8')); prefix = 'modules/' + sys.argv[2]; out = {'sluice'}; [out.add(tj['name']) for cfg in cm['configurations'] for t in cfg['targets'] if (cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/') == prefix or cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/').startswith(prefix + '/')) for tj in (json.load(open(os.path.join(reply, t['jsonFile']), encoding='utf-8')),) if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY')]; assert len(out) > 1, f'no module build targets found under {prefix}'; print(chr(10).join(sorted(out)))" build-msvc $env:MODULE_NAME
+          if ($LASTEXITCODE -ne 0) { throw "Module target discovery failed (exit $LASTEXITCODE)" }
+          $targets = @($targetList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          Write-Host "Building module targets: $($targets -join ', ')"
+          & cmake --build build-msvc --config Release --parallel --target @targets
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed (exit $LASTEXITCODE)" }
 
       - name: Run CTest (-L ${{ inputs.ctest_label }})
@@ -151,12 +161,17 @@ jobs:
 
       - name: Configure, Build & Test (${{ inputs.module_name }})
         env:
+          MODULE_NAME: ${{ inputs.module_name }}
           CMAKE_OPT: ${{ inputs.cmake_option }}
           CTEST_LABEL: ${{ inputs.ctest_label }}
           BUILD_SHARED: ${{ inputs.build_shared }}
           EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
         run: |
           set -euo pipefail
+          # Request CMake File API codemodel-v2 so we build only sluice + this module's
+          # library/test targets instead of compiling all 88+ Core test executables.
+          mkdir -p build-mingw/.cmake/api/v1/query
+          : > build-mingw/.cmake/api/v1/query/codemodel-v2
           extra_args=()
           if [[ -n "$EXTRA_CMAKE_ARGS" ]]; then
             read -r -a extra_args <<< "$EXTRA_CMAKE_ARGS"
@@ -170,25 +185,9 @@ jobs:
             -DSLUICE_ENABLE_TEST_HOOKS=OFF \
             "-D${CMAKE_OPT}=ON" \
             "${extra_args[@]}"
-          cmake --build build-mingw -j 4
+          targets_out="$(python3 -c "import glob, json, os, sys; reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply'); cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json'))); assert cm_files, 'missing codemodel-v2 reply'; cm = json.load(open(cm_files[-1], encoding='utf-8')); prefix = 'modules/' + sys.argv[2]; out = {'sluice'}; [out.add(tj['name']) for cfg in cm['configurations'] for t in cfg['targets'] if (cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/') == prefix or cfg['directories'][t['directoryIndex']]['source'].replace(chr(92), '/').startswith(prefix + '/')) for tj in (json.load(open(os.path.join(reply, t['jsonFile']), encoding='utf-8')),) if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY')]; assert len(out) > 1, f'no module build targets found under {prefix}'; print(' '.join(sorted(out)))" build-mingw "$MODULE_NAME" | tr -d '\r')"
+          read -r -a mod_targets <<< "$targets_out"
+          test "${#mod_targets[@]}" -gt 1
+          echo "Building module targets: ${mod_targets[*]}"
+          cmake --build build-mingw -j 4 --target "${mod_targets[@]}"
           ctest --test-dir build-mingw -L "$CTEST_LABEL" --no-tests=error --timeout 120 --output-on-failure
-
-      - name: Header Hygiene Check
-        if: inputs.include_check_script != ''
-        env:
-          INCLUDE_CHECK_SCRIPT: ${{ inputs.include_check_script }}
-        run: |
-          set -euo pipefail
-          python3 "$INCLUDE_CHECK_SCRIPT"
-
-      - name: Formal BFS Checker & Mutation Self-Tests
-        if: inputs.formal_check_script != ''
-        env:
-          FORMAL_CHECK_SCRIPTS: ${{ inputs.formal_check_script }}
-        run: |
-          set -euo pipefail
-          read -r -a scripts <<< "$FORMAL_CHECK_SCRIPTS"
-          for s in "${scripts[@]}"; do
-            python3 "$s"
-            python3 "$s" --self-test
-          done

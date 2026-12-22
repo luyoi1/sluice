@@ -54,5 +54,4 @@ jobs:
       cmake_option: SLUICE_BUILD_MODULE_NET
       ctest_label: mod_net
       extra_cmake_args: '-DSLUICE_NET_WIN32_BACKEND=WSAPOLL'
-      include_check_script: modules/net/tests/check_net_includes.py
-      formal_check_script: modules/net/formal/check_net_op_lifecycle.py
+      # Header hygiene and formal BFS checks are compiler/backend-independent and run once in net-iocp.

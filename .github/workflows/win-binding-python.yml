@@ -132,7 +132,7 @@ jobs:
           & ctest --test-dir build-py -C Release -L binding_python --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "Python binding CTest failed (exit $LASTEXITCODE)" }
 
-      - name: Run unittest Suite (-W error) & ProactorEventLoop TestAsyncioCQ
+      - name: Run unittest Suite (-W error, ProactorEventLoop)
         shell: pwsh
         env:
           PY_VER: ${{ matrix.python-version }}
@@ -165,8 +165,7 @@ jobs:
 
             Push-Location bindings/python/tests
             try {
-              & $pyExe -W error -m unittest test_sluice_py.TestAsyncioCQ -v
-              if ($LASTEXITCODE -ne 0) { throw "TestAsyncioCQ failed under -W error" }
+              # Runs all suites (including TestAsyncioCQ under ProactorEventLoop) once under -W error.
               & $pyExe -W error -m unittest test_sluice_py -v
               if ($LASTEXITCODE -ne 0) { throw "Full Python unittest suite failed under -W error" }
             } finally {

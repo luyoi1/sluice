@@ -74,26 +74,30 @@ jobs:
           & cmake --install build-msvc-static --config Release --prefix install-msvc-static
           if ($LASTEXITCODE -ne 0) { throw "MSVC Static install failed (exit $LASTEXITCODE)" }
 
-      - name: Test & Clippy (MSVC Shared)
+      - name: Test & Clippy (MSVC Shared, Default + All Features)
         shell: pwsh
         env:
           CARGO_TERM_COLOR: always
-          CARGO_TARGET_DIR: 'C:\t\ms'
+          CARGO_TARGET_DIR: '${{ runner.temp }}\t\ms'
         run: |
           $ErrorActionPreference = 'Stop'
           $env:SLUICE_LIB_DIR = (Resolve-Path "install-msvc-shared/lib").Path
           $coreBin = (Resolve-Path "install-msvc-shared/bin").Path
           $env:PATH = "$coreBin;$env:PATH"
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test (default features) failed (exit $LASTEXITCODE)" }
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy (default features) failed (exit $LASTEXITCODE)" }
           rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features
-          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test failed (exit $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test (--all-features) failed (exit $LASTEXITCODE)" }
           rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy failed (exit $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy (--all-features) failed (exit $LASTEXITCODE)" }
 
       - name: Test & Clippy (MSVC Static, SLUICE_STATIC=1)
         shell: pwsh
         env:
           CARGO_TERM_COLOR: always
-          CARGO_TARGET_DIR: 'C:\t\mt'
+          CARGO_TARGET_DIR: '${{ runner.temp }}\t\mt'
           SLUICE_STATIC: '1'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -155,28 +159,30 @@ jobs:
           cmake --build build-mingw-static -j 4
           cmake --install build-mingw-static --prefix install-mingw-static
 
-      # Use a short CARGO_TARGET_DIR (e.g. C:\t\...) to avoid MinGW dlltool.exe MAX_PATH failures.
-      - name: Test & Clippy (MinGW Shared)
+      # Use a short CARGO_TARGET_DIR under runner.temp (e.g. D:\a\_temp\t\...) to avoid MinGW dlltool.exe MAX_PATH failures.
+      - name: Test & Clippy (MinGW Shared, Default + All Features)
         env:
           CARGO_TERM_COLOR: always
-          CARGO_TARGET_DIR: 'C:\t\gs'
+          CARGO_TARGET_DIR: '${{ runner.temp }}\t\gs'
         run: |
           set -euo pipefail
           export PATH="$(pwd)/install-mingw-shared/bin:$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
           export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-shared/lib")"
-          mkdir -p /c/t/gs
+          mkdir -p "$(cygpath -u "$CARGO_TARGET_DIR")"
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets -- -D warnings
           rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
           rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: Test & Clippy (MinGW Static, SLUICE_STATIC=1)
         env:
           CARGO_TERM_COLOR: always
-          CARGO_TARGET_DIR: 'C:\t\gt'
+          CARGO_TARGET_DIR: '${{ runner.temp }}\t\gt'
           SLUICE_STATIC: '1'
         run: |
           set -euo pipefail
           export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
           export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-static/lib")"
-          mkdir -p /c/t/gt
+          mkdir -p "$(cygpath -u "$CARGO_TARGET_DIR")"
           rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
           rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings

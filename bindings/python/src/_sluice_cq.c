@@ -23,10 +23,18 @@ static int dict_set_u64_cq(PyObject *d, const char *k, uint64_t v) {
     return rc;
 }
 
-static int dict_set_i64_cq(PyObject *d, const char *k, int64_t v) {
+static int dict_set_u64_key(PyObject *d, PyObject *k, uint64_t v) {
+    PyObject *o = PyLong_FromUnsignedLongLong(v);
+    if (o == NULL) return -1;
+    int rc = PyDict_SetItem(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+static int dict_set_i64_key(PyObject *d, PyObject *k, int64_t v) {
     PyObject *o = PyLong_FromLongLong(v);
     if (o == NULL) return -1;
-    int rc = PyDict_SetItemString(d, k, o);
+    int rc = PyDict_SetItem(d, k, o);
     Py_DECREF(o);
     return rc;
 }
@@ -677,14 +685,6 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
         return slc_py_set_err(st, SLC_ERR_BUSY, "concurrent CompletionQueue.drain() in progress");
     }
 
-    /* Strict 3-step lost-wakeup-free edge coalescing:
-     * 1) Drain rfd to EAGAIN
-     * 2) seq_cst exchange notified -> 0
-     * 3) slc_cq_drain()
-     */
-    py_cq_wake_drain_fd(ctrl->wake_ctx);
-    (void)atomic_exchange_explicit(&ctrl->wake_ctx->notified, 0u, memory_order_seq_cst);
-
     slc_cq_event_t stack_evs[64];
     slc_cq_event_t *evs = stack_evs;
     int evs_heap = 0;
@@ -698,8 +698,18 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
         evs_heap = 1;
     }
 
+    /* Strict 3-step lost-wakeup-free edge coalescing:
+     * 1) Drain rfd to EAGAIN
+     * 2) seq_cst exchange notified -> 0
+     * 3) slc_cq_drain()
+     */
     uint32_t flags = 0u;
-    size_t n = slc_cq_drain(ctrl->cq, evs, (size_t)max_events, &flags);
+    size_t n = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    py_cq_wake_drain_fd(ctrl->wake_ctx);
+    (void)atomic_exchange_explicit(&ctrl->wake_ctx->notified, 0u, memory_order_seq_cst);
+    n = slc_cq_drain(ctrl->cq, evs, (size_t)max_events, &flags);
+    Py_END_ALLOW_THREADS
     atomic_store_explicit(&ctrl->drain_busy, 0u, memory_order_release);
     slc_py_guard_leave(&ctrl->guard);
 
@@ -767,12 +777,12 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
         if (d == NULL) {
             goto oom_cleanup;
         }
-        if (dict_set_u64_cq(d, "kind", ev->kind) < 0 ||
-            dict_set_i64_cq(d, "op_ec", ev->op_ec) < 0 ||
-            dict_set_i64_cq(d, "leaf_rc", ev->leaf_rc) < 0 ||
-            dict_set_u64_cq(d, "lease", lease_or_token) < 0 ||
-            dict_set_u64_cq(d, "permit_id", permit_id) < 0 ||
-            dict_set_u64_cq(d, "user_tag", ev->user_tag) < 0) {
+        if (dict_set_u64_key(d, st->key_kind, ev->kind) < 0 ||
+            dict_set_i64_key(d, st->key_op_ec, ev->op_ec) < 0 ||
+            dict_set_i64_key(d, st->key_leaf_rc, ev->leaf_rc) < 0 ||
+            dict_set_u64_key(d, st->key_lease, lease_or_token) < 0 ||
+            dict_set_u64_key(d, st->key_permit_id, permit_id) < 0 ||
+            dict_set_u64_key(d, st->key_user_tag, ev->user_tag) < 0) {
             Py_DECREF(d);
             goto oom_cleanup;
         }

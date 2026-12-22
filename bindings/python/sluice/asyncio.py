@@ -365,7 +365,7 @@ class AsyncCompletionQueue:
                             fut.set_exception(_make_error(op_ec))
                 elif self._on_event is not None:
                     self._on_event(ev)
-            if not events and (flags & int(CqFlag.MORE)) == 0:
+            if (flags & int(CqFlag.MORE)) == 0:
                 break
 
     def _on_readable(self) -> None:

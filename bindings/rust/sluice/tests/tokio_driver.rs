@@ -477,3 +477,36 @@ async fn test_tokio_closing_driver_rejects_uncontended_fast_path() {
     assert_eq!(gate.stats().unwrap().active_leases, 0);
     assert_eq!(lane.stats().unwrap().active_permits, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_fast_path_falls_back_on_gate_slot_table_growth() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    // Default GateOptions preallocates 64 lease slots; try_acquire is zero-alloc
+    // and returns SLC_ERR_NO_MEM once 64 leases are active. TokioGateFuture::poll
+    // must fall back to slc_gate_acquire_async_ex so the slot table grows.
+    let gate = ByteGate::new(&eng, GateOptions::new(1024)).unwrap();
+    let driver = TokioCqDriver::new(16).unwrap();
+
+    const LEASE_COUNT: usize = 96;
+    let mut leases = Vec::with_capacity(LEASE_COUNT);
+    for i in 0..LEASE_COUNT as u32 {
+        let lease = driver
+            .acquire_lease(&gate, 1, LaneClass::Fast, i)
+            .await
+            .expect("uncontended acquire_lease beyond 64 default slots should succeed");
+        leases.push(lease);
+    }
+
+    assert_eq!(gate.stats().unwrap().active_leases as usize, LEASE_COUNT);
+    assert_eq!(gate.stats().unwrap().used_bytes as usize, LEASE_COUNT);
+    assert_eq!(driver.free_slots(), 16);
+
+    drop(leases);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    driver.close().await.unwrap();
+}

@@ -351,8 +351,10 @@ struct CqSlabInner {
     // Shared with drain_task so the fd stays valid with no reference cycle.
     wake: Arc<WakeTransport>,
     shutdown: Arc<Notify>,
-    // Serializes all calls to slc_cq_drain (single-consumer C contract).
-    drain_mu: Mutex<()>,
+    // Serializes all calls to slc_cq_drain (single-consumer C contract) and
+    // retains reusable scratch buffers across drains to avoid per-drain
+    // heap allocations.
+    drain_mu: Mutex<DrainScratch>,
     slab: Mutex<SlabInner>,
     closing: AtomicBool,
 }
@@ -450,9 +452,26 @@ impl Drop for CqSlabInner {
     }
 }
 
+#[derive(Default)]
+struct DrainScratch {
+    wakers: Vec<Waker>,
+    gate_releases: Vec<(Arc<GateInner>, slc_lease_token_t)>,
+    lane_releases: Vec<(Arc<LaneInner>, slc_permit_token_t)>,
+}
+
 impl CqSlabInner {
     fn drain_events(&self) -> usize {
-        let _drain_guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_events_inner(false)
+    }
+
+    fn drain_events_inner(&self, retry_transient_empty: bool) -> usize {
+        const MAX_TRANSIENT_EMPTY_RETRIES: u32 = 64;
+        let mut drain_guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = &mut *drain_guard;
+        scratch.wakers.clear();
+        scratch.gate_releases.clear();
+        scratch.lane_releases.clear();
+
         let mut evs = [slc_cq_event_t {
             kind: 0,
             op_ec: 0,
@@ -462,13 +481,12 @@ impl CqSlabInner {
             user_ctx: ptr::null_mut(),
             user_tag: 0,
         }; 64];
-        let mut wakers: Vec<Waker> = Vec::new();
-        let mut gate_releases: Vec<(Arc<GateInner>, slc_lease_token_t)> = Vec::new();
-        let mut lane_releases: Vec<(Arc<LaneInner>, slc_permit_token_t)> = Vec::new();
         let mut total = 0usize;
+        let mut transient_retries = 0u32;
         loop {
             let mut flags: u32 = 0;
             let n = unsafe { slc_cq_drain(self.cq, evs.as_mut_ptr(), evs.len(), &mut flags) };
+            let mut released_any = false;
             if n > 0 {
                 total += n;
                 {
@@ -487,7 +505,7 @@ impl CqSlabInner {
                                                 && ev.op_ec == SLC_OK
                                                 && ev.lease != 0 =>
                                         {
-                                            gate_releases.push((g, ev.lease));
+                                            scratch.gate_releases.push((g, ev.lease));
                                         }
                                         SlotCleanup::Lane(l)
                                             if ev.kind == SLC_CQ_EVENT_LANE_PERMIT
@@ -504,7 +522,7 @@ impl CqSlabInner {
                                             } == SLC_OK
                                                 && permit.token != 0
                                             {
-                                                lane_releases.push((l, permit.token));
+                                                scratch.lane_releases.push((l, permit.token));
                                             }
                                         }
                                         _ => {}
@@ -547,7 +565,7 @@ impl CqSlabInner {
                                     };
                                     slot.result = Some(res);
                                     if let Some(w) = slot.waker.take() {
-                                        wakers.push(w);
+                                        scratch.wakers.push(w);
                                     }
                                 }
                             }
@@ -556,23 +574,41 @@ impl CqSlabInner {
                 }
 
                 // Release any raced resources and wake tasks strictly outside the slab mutex.
-                for (g, tok) in gate_releases.drain(..) {
+                // Releasing a gate lease or lane permit can synchronously grant another waiter
+                // on this CQ, so re-drain if any release occurred.
+                released_any =
+                    !scratch.gate_releases.is_empty() || !scratch.lane_releases.is_empty();
+                for (g, tok) in scratch.gate_releases.drain(..) {
                     unsafe {
                         let _ = slc_gate_release(g.raw, tok);
                     }
                 }
-                for (l, tok) in lane_releases.drain(..) {
+                for (l, tok) in scratch.lane_releases.drain(..) {
                     unsafe {
                         let _ = slc_lane_release_permit(l.raw, tok);
                     }
                 }
-                for w in wakers.drain(..) {
+                for w in scratch.wakers.drain(..) {
                     w.wake();
                 }
             }
-            if (flags & SLC_CQ_FLAG_MORE) == 0 {
-                break;
+            if (flags & SLC_CQ_FLAG_MORE) != 0 || released_any {
+                transient_retries = 0;
+                continue;
             }
+            if retry_transient_empty
+                && (flags & SLC_CQ_FLAG_TRANSIENT_EMPTY) != 0
+                && transient_retries < MAX_TRANSIENT_EMPTY_RETRIES
+            {
+                if transient_retries < 32 {
+                    core::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                transient_retries += 1;
+                continue;
+            }
+            break;
         }
         total
     }
@@ -702,7 +738,7 @@ impl TokioCqDriver {
             cq,
             wake: Arc::clone(&wake),
             shutdown: Arc::clone(&shutdown),
-            drain_mu: Mutex::new(()),
+            drain_mu: Mutex::new(DrainScratch::default()),
             slab: Mutex::new(SlabInner::new(cap)),
             closing: AtomicBool::new(false),
         });
@@ -864,7 +900,7 @@ impl TokioCqDriver {
         if let Some(handle) = self.drain_task.take() {
             let _ = handle.await;
         }
-        self.inner.drain_events();
+        self.inner.drain_events_inner(true);
         Ok(())
     }
 }
@@ -959,6 +995,9 @@ impl<'g> Future for TokioGateFuture<'g> {
         }
 
         // Lock-free try-acquire fast path avoids slab mutex contention when uncontended.
+        // `ByteGateCore::try_acquire` enforces a zero-alloc contract and returns
+        // `SLC_ERR_NO_MEM` when the initial lease slot table (default 64) is full;
+        // fall through to `slc_gate_acquire_async_ex` so the table can grow.
         match self
             .gate
             .try_acquire(self.est_bytes, self.cls, self.ordinal)
@@ -968,6 +1007,7 @@ impl<'g> Future for TokioGateFuture<'g> {
                 return Poll::Ready(Ok(lease));
             }
             Ok(None) => {}
+            Err(err) if err.code == SLC_ERR_NO_MEM => {}
             Err(err) => {
                 self.done = true;
                 return Poll::Ready(Err(err));

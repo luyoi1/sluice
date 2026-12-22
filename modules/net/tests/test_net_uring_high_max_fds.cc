@@ -255,14 +255,162 @@ void test_suspend_resume_cycles_high_max_fds() noexcept {
     NET_TEST_CHECK(reactor.shutdown().has_value());
 }
 
+void test_cancel_storm_sq_pressure() noexcept {
+    // max_fds = 256 keeps req_sq = 256 (no power-of-2 round-up to 512 SQEs).
+    // Arming both a blocking read and a blocking write on each of 256 sockets
+    // creates 512 concurrent in-flight ops (2x SQ capacity), forcing SQ wraparound
+    // and mid-drain flush/overflow pressure during drain_cancel_queue().
+    constexpr uint32_t kMaxFds = 256u;
+    constexpr std::size_t kSockets = 256u;
+
+    struct DualSlotEntry {
+        int local_fd = -1;
+        int peer_fd = -1;
+        uint32_t slot_idx = kInvalidSlot;
+        uint32_t slot_gen = 0u;
+        std::byte read_buf[64]{};
+        std::byte write_buf[64]{};
+        IoOpNode read_op{};
+        IoOpNode write_op{};
+        std::optional<cxx::coro::CancelSource> read_cancel{};
+        std::optional<cxx::coro::CancelSource> write_cancel{};
+        bool read_done = false;
+        bool write_done = false;
+    };
+
+    auto on_read_done = [](IoOpNode*, void* ctx) noexcept {
+        auto* e = static_cast<DualSlotEntry*>(ctx);
+        if (e != nullptr) {
+            e->read_done = true;
+        }
+    };
+    auto on_write_done = [](IoOpNode*, void* ctx) noexcept {
+        auto* e = static_cast<DualSlotEntry*>(ctx);
+        if (e != nullptr) {
+            e->write_done = true;
+        }
+    };
+
+    NetLoopConfig cfg{};
+    cfg.max_fds = kMaxFds;
+    Reactor reactor;
+    NET_TEST_CHECK(reactor.init(cfg).has_value());
+
+    std::vector<DualSlotEntry> entries(kSockets);
+    std::byte fill_buf[4096]{};
+    for (auto& e : entries) {
+        int sv[2] = {-1, -1};
+        NET_TEST_CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+        // Shrink send buffer and fill it so subsequent IoOpKind::write stays pending in the kernel.
+        int sndbuf = 4096;
+        (void)::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        for (int tries = 0; tries < 256; ++tries) {
+            const ssize_t n = ::write(sv[0], fill_buf, sizeof(fill_buf));
+            if (n <= 0) {
+                break;
+            }
+        }
+        e.local_fd = sv[0];
+        e.peer_fd = sv[1];
+        auto reg = reactor.register_fd(sv[0], false, e.slot_gen);
+        NET_TEST_CHECK(reg.has_value());
+        e.slot_idx = *reg;
+    }
+
+    for (auto& e : entries) {
+        e.read_done = false;
+        e.read_op.reset_for_arm();
+        e.read_op.kind = IoOpKind::read;
+        e.read_op.buf_ptr = e.read_buf;
+        e.read_op.buf_len = sizeof(e.read_buf);
+        e.read_op.complete_fn = on_read_done;
+        e.read_op.complete_ctx = &e;
+        e.read_cancel.emplace();
+        e.read_op.cancel_token = e.read_cancel->token();
+        NET_TEST_CHECK(reactor.arm_op(e.slot_idx, e.slot_gen, &e.read_op));
+
+        e.write_done = false;
+        e.write_op.reset_for_arm();
+        e.write_op.kind = IoOpKind::write;
+        e.write_op.buf_ptr = e.write_buf;
+        e.write_op.buf_len = sizeof(e.write_buf);
+        e.write_op.complete_fn = on_write_done;
+        e.write_op.complete_ctx = &e;
+        e.write_cancel.emplace();
+        e.write_op.cancel_token = e.write_cancel->token();
+        NET_TEST_CHECK(reactor.arm_op(e.slot_idx, e.slot_gen, &e.write_op));
+    }
+    auto w = reactor.wait_and_dispatch(0);
+    NET_TEST_CHECK(w.has_value());
+    NET_TEST_CHECK(reactor.active_ops() == kSockets * 2u);
+
+    // Trigger all 512 cancellations simultaneously before draining.
+    for (auto& e : entries) {
+        (void)e.read_cancel->request_cancel(cxx::Error::cancelled);
+        (void)e.write_cancel->request_cancel(cxx::Error::cancelled);
+    }
+    drain_all_ops(reactor);
+
+    for (auto& e : entries) {
+        NET_TEST_CHECK(e.read_done);
+        NET_TEST_CHECK(e.read_op.has_error);
+        NET_TEST_CHECK(e.read_op.result_err == cxx::Error::cancelled);
+        NET_TEST_CHECK(e.write_done);
+        NET_TEST_CHECK(e.write_op.has_error);
+        NET_TEST_CHECK(e.write_op.result_err == cxx::Error::cancelled);
+    }
+
+    // Re-arm reads on all 256 slots and complete normally to verify clean req_idx reuse.
+    for (auto& e : entries) {
+        e.read_done = false;
+        e.read_op.reset_for_arm();
+        e.read_op.kind = IoOpKind::read;
+        e.read_op.buf_ptr = e.read_buf;
+        e.read_op.buf_len = sizeof(e.read_buf);
+        e.read_op.complete_fn = on_read_done;
+        e.read_op.complete_ctx = &e;
+        e.read_op.cancel_token = {};
+        NET_TEST_CHECK(reactor.arm_op(e.slot_idx, e.slot_gen, &e.read_op));
+    }
+    auto w2 = reactor.wait_and_dispatch(0);
+    NET_TEST_CHECK(w2.has_value());
+
+    const char ping[4] = {'O', 'K', '!', '\0'};
+    for (auto& e : entries) {
+        NET_TEST_CHECK(::write(e.peer_fd, ping, 4u) == 4);
+    }
+    drain_all_ops(reactor);
+    for (auto& e : entries) {
+        NET_TEST_CHECK(e.read_done);
+        NET_TEST_CHECK(!e.read_op.has_error);
+        NET_TEST_CHECK(e.read_op.result_bytes == 4u);
+        NET_TEST_CHECK(std::memcmp(e.read_buf, ping, 4u) == 0);
+    }
+
+    for (auto& e : entries) {
+        NET_TEST_CHECK(reactor.close_fd(e.slot_idx, e.slot_gen).has_value());
+        e.slot_idx = kInvalidSlot;
+    }
+    (void)reactor.drain_local_ready_queue();
+    for (auto& e : entries) {
+        if (e.peer_fd >= 0) {
+            (void)::close(e.peer_fd);
+            e.peer_fd = -1;
+        }
+    }
+    NET_TEST_CHECK(reactor.active_ops() == 0u);
+    NET_TEST_CHECK(reactor.active_fds() == 0u);
+    NET_TEST_CHECK(reactor.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
     test_close_burst_high_max_fds();
     // High max_fds cancel storm
     test_cancel_storm(kMaxAllowedFds, 192u);
-    // Low SQ capacity (256) with 300+ ops under SQ wraparound/pressure
-    test_cancel_storm(320u, 300u);
+    // 256-SQE ring with 512 concurrent read+write ops under SQ wraparound/pressure
+    test_cancel_storm_sq_pressure();
     test_suspend_resume_cycles_high_max_fds();
     std::printf("test_net_uring_high_max_fds: PASS\n");
     return 0;

@@ -206,6 +206,7 @@ struct UringState {
     uint32_t*               sq_ktail = nullptr;
     uint32_t*               sq_kring_mask = nullptr;
     uint32_t*               sq_kring_entries = nullptr;
+    uint32_t*               sq_kflags = nullptr;
     uint32_t*               sq_array = nullptr;
     uint32_t                sq_pending_tail = 0u;
     uint32_t                sq_unsubmitted = 0u;
@@ -251,6 +252,11 @@ struct UringState {
         if (sq_unsubmitted > 0u) {
             __atomic_store_n(sq_ktail, sq_pending_tail, __ATOMIC_RELEASE);
         }
+    }
+
+    bool cq_overflow() const noexcept {
+        return sq_kflags != nullptr &&
+               (__atomic_load_n(sq_kflags, __ATOMIC_RELAXED) & IORING_SQ_CQ_OVERFLOW) != 0u;
     }
 
     int flush_sq(int ring_fd, uint32_t min_complete = 0u, uint32_t enter_flags = 0u) noexcept {
@@ -1206,6 +1212,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     st->sq_ktail = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.tail);
     st->sq_kring_mask = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.ring_mask);
     st->sq_kring_entries = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.ring_entries);
+    st->sq_kflags = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.flags);
     st->sq_array = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.array);
     st->sq_pending_tail = *st->sq_ktail;
     st->sq_unsubmitted = 0u;
@@ -2137,6 +2144,13 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
     // Ensure eventfd wake poll is armed before potentially blocking.
     st->arm_wake_poll(wake_fd);
 
+    if (st->cq_overflow()) {
+        const int frc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
+        if (frc < 0 && frc != -EINTR) {
+            return detail::map_posix_errno(-frc);
+        }
+    }
+
     const uint32_t cq_head_pre = *st->cq_khead;
     const uint32_t cq_tail_pre = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
 
@@ -2149,7 +2163,8 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         } else {
             // Bounded wait using poll() on ring_fd after flushing pending SQEs.
             // Works on every kernel version without needing IORING_OP_TIMEOUT cleanup SQEs.
-            const int frc = st->flush_sq(ring_fd, 0u);
+            const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+            const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
             if (frc < 0 && frc != -EINTR) {
                 return detail::map_posix_errno(-frc);
             }
@@ -2190,10 +2205,17 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
                         break;
                     }
                 }
+                if (st->cq_overflow()) {
+                    const int ofrc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
+                    if (ofrc < 0 && ofrc != -EINTR) {
+                        return detail::map_posix_errno(-ofrc);
+                    }
+                }
             }
         }
     } else {
-        const int frc = st->flush_sq(ring_fd, 0u);
+        const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+        const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
         if (frc < 0 && frc != -EINTR) {
             return detail::map_posix_errno(-frc);
         }

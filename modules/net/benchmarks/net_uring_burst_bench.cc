@@ -207,13 +207,19 @@ bool run_for_max_fds(uint32_t max_fds, uint32_t burst_ops, int rounds, BurstResu
         }
         const uint64_t ts1 = slc_monotonic_now_ns();
         // Flush and reap suspend-cancel CQEs so resume_read takes the re-arm path.
-        for (int p = 0; p < 16; ++p) {
+        // Scale poll cap with burst_ops so custom --burst > 512 reaps all CQEs.
+        const int max_reap_polls = static_cast<int>((burst_ops / 32u) + 16u);
+        int quiet_polls = 0;
+        for (int p = 0; p < max_reap_polls; ++p) {
             auto wd = reactor.wait_and_dispatch(0);
             if (!wd || *wd == 0u) {
-                if (p >= 2) {
+                ++quiet_polls;
+                if (quiet_polls >= 2) {
                     break;
                 }
                 (void)reactor.wait_and_dispatch(1);
+            } else {
+                quiet_polls = 0;
             }
         }
         const uint64_t tr0 = slc_monotonic_now_ns();

@@ -62,7 +62,6 @@ struct IoOpNode {
     uint16_t                      flags = 0u;
     uint32_t                      slot_idx = kInvalidSlot;
     uint32_t                      slot_gen = 0u;
-    uint32_t                      req_idx = kInvalidSlot;
     int32_t                       result_os_err = 0;
     KqueueReactor*                reactor = nullptr;
     std::coroutine_handle<>       coro{};
@@ -81,6 +80,7 @@ struct IoOpNode {
     cxx::Error                    result_err = cxx::Error::internal;
     bool                          has_error = false;
     bool                          io_transferred_before_cancel = false;
+    uint32_t                      req_idx = kInvalidSlot; // Packed in 6B trailing hole before 8B-aligned CancelToken
     cxx::coro::CancelToken        cancel_token{};
     cxx::coro::CancelCallbackNode cancel_reg{};
 

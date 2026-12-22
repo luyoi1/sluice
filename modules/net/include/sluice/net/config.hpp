@@ -27,6 +27,38 @@
 namespace sluice {
 namespace net {
 
+#if defined(_WIN32)
+using NativeSocket = intptr_t;
+inline constexpr NativeSocket kInvalidSocket = static_cast<NativeSocket>(-1);
+[[nodiscard]] constexpr bool is_valid_socket(NativeSocket s) noexcept {
+    return s != kInvalidSocket;
+}
+using NativeReactorHandle = intptr_t;
+inline constexpr NativeReactorHandle kInvalidReactorHandle = static_cast<NativeReactorHandle>(-1);
+[[nodiscard]] constexpr bool is_valid_reactor_handle(NativeReactorHandle h) noexcept {
+    return h != kInvalidReactorHandle && h != 0;
+}
+#else
+using NativeSocket = int32_t;
+inline constexpr NativeSocket kInvalidSocket = -1;
+[[nodiscard]] constexpr bool is_valid_socket(NativeSocket s) noexcept {
+    return s >= 0;
+}
+using NativeReactorHandle = int32_t;
+inline constexpr NativeReactorHandle kInvalidReactorHandle = -1;
+[[nodiscard]] constexpr bool is_valid_reactor_handle(NativeReactorHandle h) noexcept {
+    return h >= 0;
+}
+#endif
+
+enum class ReactorBackendKind : uint8_t {
+    kqueue   = 1u,
+    epoll    = 2u,
+    io_uring = 3u,
+    wsapoll  = 4u,
+    iocp     = 5u,
+};
+
 inline constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
 inline constexpr uint32_t kDefaultMaxFds = 1024u;
 inline constexpr uint32_t kMaxAllowedFds = 65536u;
@@ -285,10 +317,10 @@ struct NetLoopStats {
 };
 
 struct SocketResult {
-    int32_t    fd = -1;
-    int32_t    os_err = 0;
-    cxx::Error err = cxx::Error::internal;
-    bool       has_error = false;
+    NativeSocket fd = kInvalidSocket;
+    int32_t      os_err = 0;
+    cxx::Error   err = cxx::Error::internal;
+    bool         has_error = false;
 };
 
 struct UringCapabilities {

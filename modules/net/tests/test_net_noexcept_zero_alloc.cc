@@ -5,9 +5,91 @@
 #include <cstdio>
 #include <cstring>
 
+#include <new>
+
+#if defined(_WIN32)
+#  if defined(__SANITIZE_ADDRESS__)
+#    define SLUICE_NET_TEST_ASAN 1
+#  elif defined(__has_feature)
+#    if __has_feature(address_sanitizer)
+#      define SLUICE_NET_TEST_ASAN 1
+#    else
+#      define SLUICE_NET_TEST_ASAN 0
+#    endif
+#  else
+#    define SLUICE_NET_TEST_ASAN 0
+#  endif
+#  if defined(SLUICE_NET_STATIC) && SLUICE_NET_STATIC && !SLUICE_NET_TEST_ASAN
+namespace {
+std::atomic<uint64_t> g_win32_new_calls{0u};
+std::atomic<uint64_t> g_win32_del_calls{0u};
+} // namespace
+
+void* operator new(std::size_t n) {
+    g_win32_new_calls.fetch_add(1u, std::memory_order_relaxed);
+    void* p = std::malloc(n == 0u ? 1u : n);
+    if (p == nullptr) {
+        std::abort();
+    }
+    return p;
+}
+
+void* operator new[](std::size_t n) {
+    g_win32_new_calls.fetch_add(1u, std::memory_order_relaxed);
+    void* p = std::malloc(n == 0u ? 1u : n);
+    if (p == nullptr) {
+        std::abort();
+    }
+    return p;
+}
+
+void operator delete(void* p) noexcept {
+    if (p != nullptr) {
+        g_win32_del_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::free(p);
+    }
+}
+
+void operator delete(void* p, std::size_t) noexcept {
+    if (p != nullptr) {
+        g_win32_del_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::free(p);
+    }
+}
+
+void operator delete[](void* p) noexcept {
+    if (p != nullptr) {
+        g_win32_del_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::free(p);
+    }
+}
+
+void operator delete[](void* p, std::size_t) noexcept {
+    if (p != nullptr) {
+        g_win32_del_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::free(p);
+    }
+}
+
+extern "C" uint64_t sluice_test_malloc_calls() noexcept {
+    return g_win32_new_calls.load(std::memory_order_relaxed);
+}
+extern "C" uint64_t sluice_test_free_calls() noexcept {
+    return g_win32_del_calls.load(std::memory_order_relaxed);
+}
+extern "C" int sluice_test_alloc_interpose_active() noexcept {
+    return 1;
+}
+#  else
+extern "C" uint64_t sluice_test_malloc_calls() noexcept { return 0u; }
+extern "C" uint64_t sluice_test_free_calls() noexcept { return 0u; }
+extern "C" int sluice_test_alloc_interpose_active() noexcept { return 0; }
+#  endif
+#else
 extern "C" uint64_t sluice_test_malloc_calls() noexcept;
 extern "C" uint64_t sluice_test_free_calls() noexcept;
 extern "C" int sluice_test_alloc_interpose_active() noexcept;
+#endif
 
 namespace {
 

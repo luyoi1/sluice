@@ -1215,6 +1215,7 @@ struct ExecCqRecord {
     DispatchFn    dispatch_fn   = nullptr;
     ExecCqRecord* next_deferred = nullptr;
     ExecCqRecord* next_active   = reinterpret_cast<ExecCqRecord*>(kUnregisteredTag);
+    ExecCqRecord* prev_active   = nullptr;
 
     [[nodiscard]] bool is_active_registered() const noexcept {
         return reinterpret_cast<std::uintptr_t>(next_active) != kUnregisteredTag;
@@ -1224,13 +1225,27 @@ struct ExecCqRecord {
     }
     void mark_unregistered() noexcept {
         next_active = reinterpret_cast<ExecCqRecord*>(kUnregisteredTag);
+        prev_active = nullptr;
     }
 };
 
-static_assert(sizeof(ExecCqRecord) == 24u || sizeof(void*) != 8u,
-              "ExecCqRecord must be 24B on 64-bit platforms");
+static_assert(sizeof(ExecCqRecord) == 32u || sizeof(void*) != 8u,
+              "ExecCqRecord must be 32B on 64-bit platforms");
+static_assert(alignof(ExecCqRecord) >= 4u,
+              "ExecCqRecord alignment must be at least 4B");
 
 namespace detail {
+
+[[nodiscard]] inline std::size_t exec_active_bucket_index(
+    const void* ptr, std::size_t bucket_count) noexcept {
+    uint64_t x = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<std::size_t>(x & static_cast<uint64_t>(bucket_count - 1u));
+}
 
 template <typename Owner>
 struct OwnedExecCqRecord : ExecCqRecord {
@@ -1244,6 +1259,14 @@ inline uint32_t& tls_exec_cq_drain_depth() noexcept {
 
 } // namespace detail
 
+// Footprint note: ExecutionCqDispatcher uses alignas(64) for its sharded active-record lock/bucket
+// table (16 lock shards x 16 buckets = 256 buckets; sizeof ~3200B, alignof == 64 on 64-bit) to
+// eliminate false sharing without dynamic heap allocation. Callers embedding a dispatcher in a
+// custom arena should account for sizeof/alignof(64).
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4324)
+#endif
 class ExecutionCqDispatcher {
 public:
     using UserWakeFn      = void (*)(void* ctx) noexcept;
@@ -1466,9 +1489,14 @@ public:
             return;
         }
         const std::size_t b = active_bucket_index(rec);
-        detail::SpinLockGuard lk(active_lock_);
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         assert(!rec->is_active_registered() && "ExecCqRecord registered twice");
-        rec->set_next_active(active_buckets_[b]);
+        ExecCqRecord* const old_head = active_buckets_[b];
+        rec->prev_active = nullptr;
+        rec->set_next_active(old_head);
+        if (old_head != nullptr) {
+            old_head->prev_active = rec;
+        }
         active_buckets_[b] = rec;
     }
 
@@ -1477,25 +1505,20 @@ public:
             return;
         }
         const std::size_t b = active_bucket_index(rec);
-        detail::SpinLockGuard lk(active_lock_);
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         if (!rec->is_active_registered()) {
             return;
         }
-        ExecCqRecord* prev = nullptr;
-        ExecCqRecord* cur = active_buckets_[b];
-        while (cur != nullptr) {
-            ExecCqRecord* const next = cur->next_active;
-            if (cur == rec) {
-                if (prev != nullptr) {
-                    prev->set_next_active(next);
-                } else {
-                    active_buckets_[b] = next;
-                }
-                rec->mark_unregistered();
-                return;
-            }
-            prev = cur;
-            cur = next;
+        ExecCqRecord* const prev = rec->prev_active;
+        ExecCqRecord* const next = rec->next_active;
+        if (prev != nullptr) {
+            prev->set_next_active(next);
+        } else {
+            assert(active_buckets_[b] == rec && "ExecCqRecord bucket head mismatch");
+            active_buckets_[b] = next;
+        }
+        if (next != nullptr) {
+            next->prev_active = prev;
         }
         rec->mark_unregistered();
     }
@@ -1533,12 +1556,23 @@ public:
     }
 
 private:
-    static constexpr uint64_t    kClosingBit = uint64_t{1} << 63;
-    static constexpr std::size_t kActiveBuckets = 16u;
+    static constexpr uint64_t    kClosingBit       = uint64_t{1} << 63;
+    static constexpr std::size_t kActiveBuckets    = 256u;
+    static constexpr std::size_t kActiveLockShards = 16u;
+    static constexpr std::size_t kBucketsPerShard  = kActiveBuckets / kActiveLockShards;
+    static_assert((kActiveBuckets & (kActiveBuckets - 1u)) == 0u,
+                  "kActiveBuckets must be a power of two");
+    static_assert((kActiveLockShards & (kActiveLockShards - 1u)) == 0u,
+                  "kActiveLockShards must be a power of two");
+    static_assert((kActiveBuckets % kActiveLockShards) == 0u,
+                  "kActiveBuckets must be divisible by kActiveLockShards");
+
+    struct alignas(64) ActiveLockShard {
+        std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    };
 
     static std::size_t active_bucket_index(const void* ptr) noexcept {
-        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-        return static_cast<std::size_t>((addr >> 4) ^ (addr >> 12)) & (kActiveBuckets - 1u);
+        return detail::exec_active_bucket_index(ptr, kActiveBuckets);
     }
 
     ExecCqRecord* take_active_cq_record(void* raw_ctx) noexcept {
@@ -1546,31 +1580,36 @@ private:
             return nullptr;
         }
         const std::size_t b = active_bucket_index(raw_ctx);
-        detail::SpinLockGuard lk(active_lock_);
-        ExecCqRecord* prev = nullptr;
+        detail::SpinLockGuard lk(active_locks_[b / kBucketsPerShard].lock);
         ExecCqRecord* cur = active_buckets_[b];
         while (cur != nullptr) {
             ExecCqRecord* const next = cur->next_active;
             if (static_cast<void*>(cur) == raw_ctx) {
+                ExecCqRecord* const prev = cur->prev_active;
                 if (prev != nullptr) {
                     prev->set_next_active(next);
                 } else {
                     active_buckets_[b] = next;
                 }
+                if (next != nullptr) {
+                    next->prev_active = prev;
+                }
                 cur->mark_unregistered();
                 return cur;
             }
-            prev = cur;
             cur = next;
         }
         return nullptr;
     }
 
     void clear_active_records() noexcept {
-        detail::SpinLockGuard lk(active_lock_);
-        for (std::size_t i = 0u; i < kActiveBuckets; ++i) {
-            assert(active_buckets_[i] == nullptr);
-            active_buckets_[i] = nullptr;
+        for (std::size_t s = 0u; s < kActiveLockShards; ++s) {
+            detail::SpinLockGuard lk(active_locks_[s].lock);
+            const std::size_t base = s * kBucketsPerShard;
+            for (std::size_t j = 0u; j < kBucketsPerShard; ++j) {
+                assert(active_buckets_[base + j] == nullptr);
+                active_buckets_[base + j] = nullptr;
+            }
         }
     }
 
@@ -1599,9 +1638,12 @@ private:
     std::atomic<uint32_t>      wake_epoch_{0u};
     std::atomic<uint64_t>      state_{kClosingBit};
     std::atomic<ExecCqRecord*> deferred_head_{nullptr};
-    std::atomic_flag           active_lock_ = ATOMIC_FLAG_INIT;
-    ExecCqRecord*              active_buckets_[kActiveBuckets]{};
+    ActiveLockShard            active_locks_[kActiveLockShards]{};
+    alignas(64) ExecCqRecord*  active_buckets_[kActiveBuckets]{};
 };
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
 
 namespace detail {
 

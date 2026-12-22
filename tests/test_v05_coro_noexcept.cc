@@ -39,7 +39,9 @@ using namespace sluice::cxx::coro;
 
 namespace {
 
-using TestPool = CoroFramePool<8192u, 32u>;
+// Sharded CoroCqDispatcher (~1664B, alignas(64)) held across co_await in
+// test_prelaunch_abort_and_a7 pushes MSVC coroutine frames past 8 KiB (~8.9 KiB).
+using TestPool = CoroFramePool<16384u, 32u>;
 
 struct alignas(64) Align64 {
     uint64_t a = 0u;
@@ -1221,7 +1223,7 @@ int main() {
     CoroCqDispatcher disp;
     CHECK(disp.init().has_value());
 
-    TestPool pool;
+    static TestPool pool;
 
     // 2. Pool 64B alignment
     {

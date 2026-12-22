@@ -473,6 +473,147 @@ def run_changelist_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int
     return True, None, len(visited), transitions
 
 
+@dataclass(frozen=True)
+class IocpState:
+    op_state: int = ARMED
+    kernel_inflight: bool = True
+    cancel_queued: bool = False
+    cancel_dequeued: bool = False
+    cancel_issued: bool = False
+    kernel_done: bool = False
+    slot_closing: bool = False
+    slot_recycled: bool = False
+    accept_sock_live: bool = True
+    op_freed: bool = False
+    resumes: int = 0
+
+
+def run_iocp_proactor_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for IOCP 2-phase CancelIoEx + completion-packet join barrier."""
+    init = IocpState()
+    q: collections.deque[IocpState] = collections.deque([init])
+    visited: set[IocpState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant 1: IocpNoOverlappedUafOnCancel
+        if s.op_freed and (s.kernel_inflight or (s.cancel_queued and not s.cancel_dequeued)):
+            return False, "IocpNoOverlappedUafOnCancel", len(visited), transitions
+
+        # Invariant 2: IocpNoSlotReuseBeforeKernelPacket
+        if s.slot_recycled and (s.kernel_inflight or (s.op_state != RETIRED)):
+            return False, "IocpNoSlotReuseBeforeKernelPacket", len(visited), transitions
+
+        # Invariant 3: IocpSingleResume
+        if s.resumes > 1:
+            return False, "IocpSingleResume", len(visited), transitions
+
+        # Invariant 4: IocpNoLeakedAcceptSock
+        if s.op_state == RETIRED and s.accept_sock_live:
+            return False, "IocpNoLeakedAcceptSock", len(visited), transitions
+
+        next_states: list[IocpState] = []
+
+        # Transition 1: Cross-thread cancel CAS(armed -> cancelled) + push cancel_head_
+        if s.op_state == ARMED:
+            next_states.append(IocpState(**{
+                **s.__dict__,
+                "op_state": CANCELLED,
+                "cancel_queued": True,
+            }))
+
+        # Transition 2: close_fd() on T_reactor while op is active
+        if not s.slot_closing and not s.slot_recycled and s.op_state in (ARMED, CANCELLED):
+            if mutation == "iocp_recycle_slot_early_on_close":
+                next_states.append(IocpState(**{
+                    **s.__dict__,
+                    "slot_closing": True,
+                    "slot_recycled": True,
+                    "cancel_issued": True,
+                }))
+            else:
+                next_states.append(IocpState(**{
+                    **s.__dict__,
+                    "slot_closing": True,
+                    "cancel_issued": True,
+                }))
+
+        # Transition 3: drain_cancel_list() pops op from cancel_head_
+        if s.cancel_queued and not s.cancel_dequeued:
+            if s.kernel_inflight:
+                if mutation == "iocp_retire_before_kernel_packet":
+                    next_states.append(IocpState(**{
+                        **s.__dict__,
+                        "cancel_dequeued": True,
+                        "op_state": RETIRED,
+                        "op_freed": True,
+                        "resumes": s.resumes + 1,
+                        "accept_sock_live": False,
+                    }))
+                else:
+                    next_states.append(IocpState(**{
+                        **s.__dict__,
+                        "cancel_dequeued": True,
+                        "cancel_issued": True,
+                    }))
+            elif s.kernel_done:
+                # Path 3 completion: GQCSEx arrived before drain_cancel_list()
+                next_states.append(IocpState(**{
+                    **s.__dict__,
+                    "cancel_dequeued": True,
+                    "kernel_done": False,
+                    "op_state": RETIRED,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                    "accept_sock_live": False if mutation != "iocp_leak_accept_sock" else s.accept_sock_live,
+                    "slot_recycled": s.slot_closing,
+                }))
+
+        # Transition 4: GQCSEx delivers completion packet
+        if s.kernel_inflight:
+            if s.op_state == ARMED:
+                # Path 1 or Path 4 (close_fd without concurrent cancel)
+                next_states.append(IocpState(**{
+                    **s.__dict__,
+                    "kernel_inflight": False,
+                    "op_state": RETIRED,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                    "accept_sock_live": False if mutation != "iocp_leak_accept_sock" else s.accept_sock_live,
+                    "slot_recycled": s.slot_closing,
+                }))
+            elif s.op_state == CANCELLED:
+                if s.cancel_dequeued:
+                    # Path 2: drain_cancel_list() already ran -> retire now
+                    next_states.append(IocpState(**{
+                        **s.__dict__,
+                        "kernel_inflight": False,
+                        "op_state": RETIRED,
+                        "op_freed": True,
+                        "resumes": s.resumes + 1,
+                        "accept_sock_live": False if mutation != "iocp_leak_accept_sock" else s.accept_sock_live,
+                        "slot_recycled": s.slot_closing,
+                    }))
+                else:
+                    # Path 3: cache result & close accept_sock immediately; wait for drain_cancel_list()
+                    next_states.append(IocpState(**{
+                        **s.__dict__,
+                        "kernel_inflight": False,
+                        "kernel_done": True,
+                        "accept_sock_live": False if mutation != "iocp_leak_accept_sock" else s.accept_sock_live,
+                    }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -488,10 +629,16 @@ CHANGELIST_MUTATIONS = [
     ("changelist_overwrite_add_with_disable", "ChangelistFinalEnablePreserved"),
 ]
 
+IOCP_MUTATIONS = [
+    ("iocp_retire_before_kernel_packet", "IocpNoOverlappedUafOnCancel"),
+    ("iocp_recycle_slot_early_on_close", "IocpNoSlotReuseBeforeKernelPacket"),
+    ("iocp_leak_accept_sock", "IocpNoLeakedAcceptSock"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 9 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 12 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -509,13 +656,20 @@ def main() -> int:
     cok, ctag, cstates, ctrans = run_changelist_bfs("none")
     total_states += cstates
     total_trans += ctrans
-    dt = time.monotonic() - t0
     if not cok:
         print(f"FAIL: changelist baseline violated {ctag} (states={cstates}, transitions={ctrans})", file=sys.stderr)
         return 1
 
+    iok, itag, istates, itrans = run_iocp_proactor_bfs("none")
+    total_states += istates
+    total_trans += itrans
+    dt = time.monotonic() - t0
+    if not iok:
+        print(f"FAIL: iocp baseline violated {itag} (states={istates}, transitions={itrans})", file=sys.stderr)
+        return 1
+
     print(
-        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist: "
+        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -536,6 +690,19 @@ def main() -> int:
         for mut, expected_tag in CHANGELIST_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_changelist_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in IOCP_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_iocp_proactor_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

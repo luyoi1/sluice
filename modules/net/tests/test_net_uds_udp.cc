@@ -2,15 +2,20 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <memory>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <thread>
+
+#if !defined(_WIN32)
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
 
 #if defined(__SANITIZE_THREAD__)
 #  define SLUICE_NET_TEST_TSAN 1
@@ -84,6 +89,21 @@ cxx::coro::StatusTask udp_send_task(
     co_return cxx::Status::ok();
 }
 
+#if defined(NDEBUG)
+cxx::coro::ExpectedTask<std::size_t> udp_send_expect_task(
+    UdpSocket& sock, const std::byte* data, std::size_t len, SocketAddr dst) noexcept {
+    co_return co_await sock.async_send_to(cxx::Span<const std::byte>(data, len), dst);
+}
+#endif
+
+cxx::coro::ExpectedTask<int> udp_wait_readable_task(UdpSocket& sock) noexcept {
+    const cxx::Status st = co_await sock.async_wait_readable();
+    if (!st) {
+        co_return st.error();
+    }
+    co_return 1;
+}
+
 cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_task(
     UdpSocket& sock, std::byte* buf, std::size_t len) noexcept {
     co_return co_await sock.async_recv_from(cxx::Span<std::byte>(buf, len));
@@ -103,8 +123,8 @@ cxx::coro::ExpectedTask<UdpRecvResult> udp_recv_timeout_task(
         sock.async_recv_from(cxx::Span<std::byte>(buf, len)));
 }
 
-void make_tmp_uds_path(char out[96], const char* tag) noexcept {
-    std::snprintf(out, 96u, "/tmp/slc_net_%s_%ld.sock", tag, static_cast<long>(::getpid()));
+void make_tmp_uds_path(char out[104], const char* tag) noexcept {
+    make_temp_uds_path(out, tag);
 }
 
 void test_unix_address_validation() noexcept {
@@ -129,13 +149,21 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
 
-    char path[96]{};
+    char path[104]{};
     make_tmp_uds_path(path, "main");
-    (void)::unlink(path);
+    unlink_file_raw(path);
 
     auto addr_res = UnixAddress::from_cstr(path);
     NET_TEST_CHECK(addr_res.has_value());
     const UnixAddress addr = *addr_res;
+
+    if (!SocketApi::supports_uds()) {
+        auto unsupported = UdsListener::bind(loop, addr);
+        NET_TEST_CHECK(!unsupported.has_value() && unsupported.error() == cxx::Error::invalid_arg);
+        std::fprintf(stderr, "[uds_udp] AF_UNIX unsupported on this host (verified clean reject)\n");
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        return;
+    }
 
     // 1. Live socket bind + echo + creds + leased I/O + OrderedFrameWriter
     {
@@ -149,7 +177,7 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         // Drain the closed probe connection queued on `listener` by unlink_stale's connect probe.
         {
             const SocketResult dr = SocketApi::accept_uds_nonblock(listener->native_fd(), nullptr);
-            if (!dr.has_error && dr.fd >= 0) {
+            if (!dr.has_error && is_valid_socket(dr.fd)) {
                 int32_t cerr = 0;
                 (void)SocketApi::close_raw(dr.fd, cerr);
             }
@@ -183,9 +211,15 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         NET_TEST_CHECK(SocketApi::has_cloexec(cli.native_fd()));
 
         auto creds = srv.peer_credentials();
-        NET_TEST_CHECK(creds.has_value());
-        NET_TEST_CHECK(creds->euid == static_cast<uint32_t>(::geteuid()));
-        NET_TEST_CHECK(creds->pid == static_cast<int32_t>(::getpid()));
+        if (SocketApi::supports_uds_peer_creds()) {
+            NET_TEST_CHECK(creds.has_value());
+#if !defined(_WIN32)
+            NET_TEST_CHECK(creds->euid == static_cast<uint32_t>(::geteuid()));
+            NET_TEST_CHECK(creds->pid == static_cast<int32_t>(::getpid()));
+#endif
+        } else {
+            NET_TEST_CHECK(!creds.has_value() && creds.error() == cxx::Error::invalid_arg);
+        }
 
         // Leased echo + ByteGate shrink verification
         const char msg[] = "hello-uds-leased";
@@ -236,7 +270,7 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
             (void)loop.poll_once(1);
         }
 
-#if !SLUICE_NET_TEST_TSAN
+#if !SLUICE_NET_TEST_TSAN && !defined(_WIN32)
         // Verify fork-guard on UdsListener: child MUST NOT unlink parent's live socket!
         const pid_t pid = ::fork();
         NET_TEST_CHECK(pid >= 0);
@@ -256,14 +290,13 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         NET_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 #endif
 
-        struct stat st{};
-        NET_TEST_CHECK(::lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
+        NET_TEST_CHECK(file_exists_raw(path));
 
         NET_TEST_CHECK(cli.close().has_value());
         NET_TEST_CHECK(srv.close().has_value());
         NET_TEST_CHECK(listener->close().has_value());
         // Parent close unlinked socket cleanly.
-        NET_TEST_CHECK(::lstat(path, &st) != 0);
+        NET_TEST_CHECK(!file_exists_raw(path));
     }
 
     // 2. Stale socket recovery via unlink_stale
@@ -282,20 +315,17 @@ void test_uds_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
 
     // 3. Regular file protection (NEVER unlinked under unlink_stale or unlink_always!)
     {
-        char reg_path[96]{};
+        char reg_path[104]{};
         make_tmp_uds_path(reg_path, "regfile");
-        const int rfd = ::open(reg_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
-        NET_TEST_CHECK(rfd >= 0);
-        NET_TEST_CHECK(::close(rfd) == 0);
+        NET_TEST_CHECK(create_regular_file_raw(reg_path));
 
         auto r1 = UdsListener::bind(loop, reg_path, UdsListenOptions{16, UdsBindMode::unlink_stale, true});
         NET_TEST_CHECK(!r1.has_value() && r1.error() == cxx::Error::invalid_arg);
         auto r2 = UdsListener::bind(loop, reg_path, UdsListenOptions{16, UdsBindMode::unlink_always, true});
         NET_TEST_CHECK(!r2.has_value() && r2.error() == cxx::Error::invalid_arg);
 
-        struct stat st{};
-        NET_TEST_CHECK(::lstat(reg_path, &st) == 0 && S_ISREG(st.st_mode));
-        (void)::unlink(reg_path);
+        NET_TEST_CHECK(file_exists_raw(reg_path));
+        unlink_file_raw(reg_path);
     }
 
     // 4. NetLoopStats sanity after UDS workload
@@ -340,6 +370,28 @@ void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     NET_TEST_CHECK(rr.has_value() && rr->bytes == kPayLen && !rr->truncated);
     NET_TEST_CHECK(rr->peer == *cli4_addr);
     NET_TEST_CHECK(std::memcmp(rx, payload, kPayLen) == 0);
+
+    // Reject nullptr + non-zero length cleanly (must never touch a dummy buffer).
+    {
+        SocketAddr out_peer{};
+        bool out_trunc = false;
+        int32_t os_err = 0;
+        auto rr_raw = SocketApi::recvfrom_nonblock(srv4->native_fd(), nullptr, 16u, out_peer, out_trunc, os_err);
+        NET_TEST_CHECK(!rr_raw.has_value() && rr_raw.error() == cxx::Error::invalid_arg);
+        auto sr_raw = SocketApi::sendto_nonblock(cli4->native_fd(), nullptr, 16u, *srv4_addr, os_err);
+        NET_TEST_CHECK(!sr_raw.has_value() && sr_raw.error() == cxx::Error::invalid_arg);
+#if defined(NDEBUG)
+        // Span(nullptr, 16u) asserts in Debug builds; verify UdpSocket guards in Release builds.
+        auto br = srv4->try_recv_from(cxx::Span<std::byte>(nullptr, 16u));
+        NET_TEST_CHECK(!br.has_value() && br.error() == cxx::Error::invalid_arg);
+        auto bs = cli4->try_send_to(cxx::Span<const std::byte>(nullptr, 16u), *srv4_addr);
+        NET_TEST_CHECK(!bs.has_value() && bs.error() == cxx::Error::invalid_arg);
+        auto abr = drive_task(loop, udp_recv_task(*srv4, nullptr, 16u));
+        NET_TEST_CHECK(!abr.has_value() && abr.error() == cxx::Error::invalid_arg);
+        auto abs = drive_task(loop, udp_send_expect_task(*cli4, nullptr, 16u, *srv4_addr));
+        NET_TEST_CHECK(!abs.has_value() && abs.error() == cxx::Error::invalid_arg);
+#endif
+    }
 
     // 0-byte datagram fidelity (NOT EOF!)
     r_task.start(udp_recv_task(*srv4, rx, sizeof(rx)));
@@ -398,6 +450,79 @@ void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
         NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
     }
 
+    // Pre-buffered back-to-back UDP datagrams before async_wait_readable() / async_recv_from_leased(),
+    // plus pre-buffered oversized WSARecvFrom (WSAEMSGSIZE) followed by subsequent reuse on the same socket.
+    {
+        const char* const msgs[3] = {"prebuf-1", "prebuf-2-longer", "prebuf-3"};
+        for (int i = 0; i < 3; ++i) {
+            auto sp = drive_task(loop, udp_send_task(
+                *cli4, reinterpret_cast<const std::byte*>(msgs[i]), std::strlen(msgs[i]), *srv4_addr));
+            NET_TEST_CHECK(sp.has_value());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        auto wr = drive_task(loop, udp_wait_readable_task(*srv4));
+        NET_TEST_CHECK(wr.has_value() && *wr == 1);
+
+        for (int i = 0; i < 3; ++i) {
+            auto lres = drive_task(loop, udp_recv_leased_task(*srv4, loop, gate.ref(), 512));
+            NET_TEST_CHECK(lres.has_value() && lres->buf.valid() && !lres->truncated);
+            NET_TEST_CHECK(lres->peer == *cli4_addr);
+            const std::size_t expected_len = std::strlen(msgs[i]);
+            NET_TEST_CHECK(lres->buf.size() == expected_len);
+            NET_TEST_CHECK(std::memcmp(lres->buf.readable_span().data(), msgs[i], expected_len) == 0);
+            lres->buf.reset();
+        }
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        auto gs = gate.stats();
+        NET_TEST_CHECK(gs.has_value() && gs->used_bytes == 0);
+
+        // Pre-buffered oversized datagram directly armed via Reactor::arm_op(IoOpKind::recv_from)
+        // (bypassing try_recv_from fast path) to exercise IOCP WSAEMSGSIZE / STATUS_BUFFER_OVERFLOW
+        // completion ownership, followed immediately by a normal datagram on the same socket.
+        std::byte over[32]{};
+        std::memset(over, 0x5A, sizeof(over));
+        auto so = drive_task(loop, udp_send_task(*cli4, over, sizeof(over), *srv4_addr));
+        NET_TEST_CHECK(so.has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        std::byte small_buf[8]{};
+        SocketAddr peer_out{};
+        IoOpNode op{};
+        op.reset_for_arm();
+        op.kind = IoOpKind::recv_from;
+        op.buf_ptr = small_buf;
+        op.buf_len = sizeof(small_buf);
+        op.addr_ptr = &peer_out;
+        const bool armed = loop.reactor().arm_op(srv4->slot_index(), srv4->slot_generation(), &op);
+        if (armed) {
+            while (op.state.load(std::memory_order_acquire) != static_cast<uint8_t>(IoOpState::retired)) {
+                NET_TEST_CHECK(loop.poll_once(10).has_value());
+            }
+        }
+        NET_TEST_CHECK(!op.has_error);
+        NET_TEST_CHECK(op.result_bytes == sizeof(small_buf));
+        NET_TEST_CHECK((op.result_flags & kIoResultFlagTruncated) != 0u);
+        NET_TEST_CHECK(peer_out == *cli4_addr);
+        NET_TEST_CHECK(std::memcmp(small_buf, over, sizeof(small_buf)) == 0);
+        NET_TEST_CHECK(loop.active_ops() == 0u);
+
+        // Subsequent read on the same UDP socket must succeed cleanly (0 orphan IOCP packets / 0 UAF).
+        const char followup[] = "after-prebuf-trunc";
+        std::byte rx_follow[32]{};
+        r_task.start(udp_recv_task(*srv4, rx_follow, sizeof(rx_follow)));
+        auto sf = drive_task(loop, udp_send_task(
+            *cli4, reinterpret_cast<const std::byte*>(followup), std::strlen(followup), *srv4_addr));
+        NET_TEST_CHECK(sf.has_value());
+        while (!r_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto rrf = r_task.take_result();
+        NET_TEST_CHECK(rrf.has_value() && !rrf->truncated && rrf->bytes == std::strlen(followup));
+        NET_TEST_CHECK(std::memcmp(rx_follow, followup, std::strlen(followup)) == 0);
+        NET_TEST_CHECK(loop.active_ops() == 0u);
+    }
+
     // Timeout cancel & reuse on UdpSocket
     {
         auto tr = drive_task(loop, udp_recv_timeout_task(loop, eng.ref(), *srv4, rx, sizeof(rx)));
@@ -433,7 +558,7 @@ void test_udp_full_suite(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     NET_TEST_CHECK(ns->bytes_read > 0u && ns->bytes_written > 0u);
     NET_TEST_CHECK(ns->wake_triggers > 0u || ns->ops_cancelled > 0u);
 
-#if !SLUICE_NET_TEST_TSAN
+#if !SLUICE_NET_TEST_TSAN && !defined(_WIN32)
     // Fork-guard check for UdpSocket
     const pid_t pid = ::fork();
     NET_TEST_CHECK(pid >= 0);
@@ -473,14 +598,22 @@ void test_udp_nullptr_bounds_checks() noexcept {
     int32_t os_err = 0;
     auto bad_send = SocketApi::sendto_nonblock(cli->native_fd(), nullptr, 64u, *srv_addr, os_err);
     NET_TEST_CHECK(!bad_send.has_value() && bad_send.error() == cxx::Error::invalid_arg);
+#if defined(_WIN32)
+    NET_TEST_CHECK(os_err == WSAEINVAL);
+#else
     NET_TEST_CHECK(os_err == EINVAL);
+#endif
 
     SocketAddr peer{};
     bool trunc = false;
     os_err = 0;
     auto bad_recv = SocketApi::recvfrom_nonblock(srv->native_fd(), nullptr, 64u, peer, trunc, os_err);
     NET_TEST_CHECK(!bad_recv.has_value() && bad_recv.error() == cxx::Error::invalid_arg);
+#if defined(_WIN32)
+    NET_TEST_CHECK(os_err == WSAEINVAL);
+#else
     NET_TEST_CHECK(os_err == EINVAL);
+#endif
 
     // 0-byte datagram with nullptr buffer is valid.
     os_err = 0;
@@ -505,6 +638,7 @@ void test_udp_nullptr_bounds_checks() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+#if !defined(_WIN32)
 void test_uds_inode_replacement_no_misdelete() noexcept {
     // Issue #72 #4: Closing an older UdsListener after its path was replaced by a new
     // socket (different inode) or regular file MUST NOT unlink the replacement!
@@ -568,16 +702,19 @@ void test_uds_inode_replacement_no_misdelete() noexcept {
 
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
+#endif
 
 void test_uds_listener_dtor_deferred_completion_no_uaf() noexcept {
     // Issue #72 #2: Destroying UdsListener while UdsAcceptAwaiter is armed must not UAF.
+    if (!SocketApi::supports_uds()) {
+        return;
+    }
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
 
-    char sock_path[96]{};
-    std::snprintf(sock_path, sizeof(sock_path), "/tmp/slc_uds_uaf_%ld.sock",
-                  static_cast<long>(::getpid()));
-    (void)::unlink(sock_path);
+    char sock_path[104]{};
+    make_tmp_uds_path(sock_path, "uaf");
+    unlink_file_raw(sock_path);
 
     auto heap_l = std::make_unique<UdsListener>();
     {
@@ -598,6 +735,7 @@ void test_uds_listener_dtor_deferred_completion_no_uaf() noexcept {
     auto res = acc.take_result();
     NET_TEST_CHECK(!res.has_value() && res.error() == cxx::Error::cancelled);
 
+    unlink_file_raw(sock_path);
     NET_TEST_CHECK(loop.active_fds() == 0u);
     NET_TEST_CHECK(loop.active_ops() == 0u);
     NET_TEST_CHECK(loop.shutdown().has_value());
@@ -608,7 +746,9 @@ void test_uds_listener_dtor_deferred_completion_no_uaf() noexcept {
 int main() {
     test_unix_address_validation();
     test_udp_nullptr_bounds_checks();
+#if !defined(_WIN32)
     test_uds_inode_replacement_no_misdelete();
+#endif
     test_uds_listener_dtor_deferred_completion_no_uaf();
 
     cxx::EngineConfig ecfg{};

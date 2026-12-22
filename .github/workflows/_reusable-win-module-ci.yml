@@ -1,0 +1,235 @@
+name: Reusable Windows Module CI
+
+on:
+  workflow_call:
+    inputs:
+      module_name:
+        description: Short module name (e.g. telemetry, micro, coro_ext, control, net)
+        required: true
+        type: string
+      cmake_option:
+        description: CMake toggle enabling the module (e.g. SLUICE_BUILD_MODULE_NET)
+        required: true
+        type: string
+      ctest_label:
+        description: CTest label to execute (e.g. mod_net)
+        required: true
+        type: string
+      variant_name:
+        description: Optional variant label suffix for job names (e.g. IOCP, WSAPOLL)
+        required: false
+        type: string
+        default: ''
+      extra_cmake_args:
+        description: Optional space-separated extra CMake -D arguments
+        required: false
+        type: string
+        default: ''
+      include_check_script:
+        description: Optional path to module header-hygiene script
+        required: false
+        type: string
+        default: ''
+      formal_check_script:
+        description: Optional space-separated path(s) to module formal BFS checker script(s)
+        required: false
+        type: string
+        default: ''
+      build_shared:
+        description: Value for SLUICE_BUILD_SHARED (ON or OFF)
+        required: false
+        type: string
+        default: 'ON'
+      run_mingw:
+        description: Whether to run the MinGW-w64 job alongside MSVC
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Concurrency is owned by caller workflows; GitHub Actions does not evaluate
+# inputs.* in reusable workflow-level concurrency groups.
+
+jobs:
+  msvc:
+    name: Windows MSVC (${{ inputs.module_name }}${{ inputs.variant_name != '' && format(' / {0}', inputs.variant_name) || '' }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure & Build (${{ inputs.module_name }})
+        shell: pwsh
+        env:
+          MODULE_NAME: ${{ inputs.module_name }}
+          CMAKE_OPT: ${{ inputs.cmake_option }}
+          BUILD_SHARED: ${{ inputs.build_shared }}
+          EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Request CMake File API codemodel-v2 so we build only sluice + this module's
+          # library/test targets instead of compiling all 88+ Core test executables.
+          $queryDir = 'build-msvc/.cmake/api/v1/query'
+          New-Item -ItemType Directory -Force -Path $queryDir | Out-Null
+          New-Item -ItemType File -Force -Path "$queryDir/codemodel-v2" | Out-Null
+          $cmakeArgs = @(
+            '-S', '.',
+            '-B', 'build-msvc',
+            '-G', 'Visual Studio 17 2022',
+            '-A', 'x64',
+            "-DSLUICE_BUILD_SHARED=$env:BUILD_SHARED",
+            '-DSLUICE_BUILD_TESTS=ON',
+            '-DSLUICE_BUILD_EXAMPLES=OFF',
+            '-DSLUICE_BUILD_BENCHMARKS=OFF',
+            '-DSLUICE_ENABLE_TEST_HOOKS=OFF',
+            "-D$env:CMAKE_OPT=ON"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:EXTRA_CMAKE_ARGS)) {
+            $cmakeArgs += ($env:EXTRA_CMAKE_ARGS -split '\s+' | Where-Object { $_ -ne '' })
+          }
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit $LASTEXITCODE)" }
+          $targetList = @'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          if len(out) <= 1:
+              sys.exit(f'no module build targets found under {prefix}')
+          print('\n'.join(sorted(out)))
+          '@ | & python - build-msvc $env:MODULE_NAME
+          if ($LASTEXITCODE -ne 0) { throw "Module target discovery failed (exit $LASTEXITCODE)" }
+          $targets = @($targetList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          Write-Host "Building module targets: $($targets -join ', ')"
+          & cmake --build build-msvc --config Release --parallel --target @targets
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed (exit $LASTEXITCODE)" }
+
+      - name: Run CTest (-L ${{ inputs.ctest_label }})
+        shell: pwsh
+        env:
+          CTEST_LABEL: ${{ inputs.ctest_label }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ctest --test-dir build-msvc -C Release -L $env:CTEST_LABEL --no-tests=error --timeout 120 --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CTest failed for label $env:CTEST_LABEL (exit $LASTEXITCODE)" }
+
+      - name: Header Hygiene Check
+        if: inputs.include_check_script != ''
+        shell: pwsh
+        env:
+          INCLUDE_CHECK_SCRIPT: ${{ inputs.include_check_script }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & python $env:INCLUDE_CHECK_SCRIPT
+          if ($LASTEXITCODE -ne 0) { throw "Header hygiene check failed: $env:INCLUDE_CHECK_SCRIPT" }
+
+      - name: Formal BFS Checker & Mutation Self-Tests
+        if: inputs.formal_check_script != ''
+        shell: pwsh
+        env:
+          FORMAL_CHECK_SCRIPTS: ${{ inputs.formal_check_script }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = $env:FORMAL_CHECK_SCRIPTS -split '\s+' | Where-Object { $_ -ne '' }
+          foreach ($s in $scripts) {
+            & python $s
+            if ($LASTEXITCODE -ne 0) { throw "Formal check failed: $s" }
+            & python $s --self-test
+            if ($LASTEXITCODE -ne 0) { throw "Formal self-test failed: $s" }
+          }
+
+  mingw:
+    name: Windows MinGW-w64 (${{ inputs.module_name }}${{ inputs.variant_name != '' && format(' / {0}', inputs.variant_name) || '' }})
+    if: inputs.run_mingw
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+
+      - name: Configure, Build & Test (${{ inputs.module_name }})
+        env:
+          MODULE_NAME: ${{ inputs.module_name }}
+          CMAKE_OPT: ${{ inputs.cmake_option }}
+          CTEST_LABEL: ${{ inputs.ctest_label }}
+          BUILD_SHARED: ${{ inputs.build_shared }}
+          EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
+        run: |
+          set -euo pipefail
+          # Request CMake File API codemodel-v2 so we build only sluice + this module's
+          # library/test targets instead of compiling all 88+ Core test executables.
+          mkdir -p build-mingw/.cmake/api/v1/query
+          : > build-mingw/.cmake/api/v1/query/codemodel-v2
+          extra_args=()
+          if [[ -n "$EXTRA_CMAKE_ARGS" ]]; then
+            read -r -a extra_args <<< "$EXTRA_CMAKE_ARGS"
+          fi
+          cmake -S . -B build-mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DSLUICE_BUILD_SHARED=${BUILD_SHARED}" \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            "-D${CMAKE_OPT}=ON" \
+            "${extra_args[@]}"
+          targets_out="$(python3 - build-mingw "$MODULE_NAME" <<'PY' | tr -d '\r'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          if len(out) <= 1:
+              sys.exit(f'no module build targets found under {prefix}')
+          print(' '.join(sorted(out)))
+          PY
+          )"
+          read -r -a mod_targets <<< "$targets_out"
+          test "${#mod_targets[@]}" -gt 1
+          echo "Building module targets: ${mod_targets[*]}"
+          cmake --build build-mingw -j 4 --target "${mod_targets[@]}"
+          ctest --test-dir build-mingw -L "$CTEST_LABEL" --no-tests=error --timeout 120 --output-on-failure

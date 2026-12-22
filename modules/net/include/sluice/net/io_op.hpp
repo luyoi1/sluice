@@ -30,9 +30,11 @@ enum class IoOpKind : uint8_t {
     write         = 4u,
     wait_readable = 5u,
     wait_writable = 6u,
-    accept_uds    = 7u, // Read-side: AF_UNIX accept_uds_nonblock
-    recv_from     = 8u, // Read-side: UDP recvfrom_nonblock (via recvmsg)
-    send_to       = 9u, // Write-side: UDP sendto_nonblock
+    accept_uds    = 7u,  // Read-side: AF_UNIX accept_uds_nonblock
+    recv_from     = 8u,  // Read-side: UDP recvfrom_nonblock (via recvmsg)
+    send_to       = 9u,  // Write-side: UDP sendto_nonblock / WSASendTo
+    writev        = 10u, // Write-side: scatter-gather writev / overlapped WSASend (Win32)
+    connect_uds   = 11u, // Write-side: AF_UNIX ConnectEx (Win32 IOCP proactor)
 };
 
 inline constexpr uint16_t kIoResultFlagTruncated   = 1u << 0; // MSG_TRUNC on recv_from
@@ -63,7 +65,7 @@ struct IoOpNode {
     uint32_t                      slot_idx = kInvalidSlot;
     uint32_t                      slot_gen = 0u;
     int32_t                       result_os_err = 0;
-    KqueueReactor*                reactor = nullptr;
+    Reactor*                      reactor = nullptr;
     std::coroutine_handle<>       coro{};
     CompleteFn                    complete_fn = nullptr; // N-2: optional hook for NetOpTimeoutAwaiter
     void*                         complete_ctx = nullptr;
@@ -76,7 +78,7 @@ struct IoOpNode {
     uint16_t                      pbuf_bgid = 0u;      // Provided buffer group ID when kIoOpFlagUsePbufRing is set
     uint16_t                      result_buf_id = 0u;  // Selected buffer ID when kIoResultFlagBufSelected is set
     std::size_t                   result_bytes = 0u;
-    int32_t                       accepted_fd = -1;
+    NativeSocket                  accepted_fd = kInvalidSocket;
     cxx::Error                    result_err = cxx::Error::internal;
     bool                          has_error = false;
     bool                          io_transferred_before_cancel = false;
@@ -107,7 +109,7 @@ struct IoOpNode {
         result_flags = 0u;
         result_buf_id = 0u;
         result_bytes = 0u;
-        accepted_fd = -1;
+        accepted_fd = kInvalidSocket;
         result_err = cxx::Error::internal;
         has_error = false;
         io_transferred_before_cancel = false;
@@ -134,7 +136,24 @@ inline constexpr uint8_t kSlotReadSuspended   = 1u << 3;
 inline constexpr uint8_t kSlotReadRegistered  = 1u << 4;
 inline constexpr uint8_t kSlotWriteRegistered = 1u << 5;
 inline constexpr uint8_t kSlotIsListener      = 1u << 6;
+inline constexpr uint8_t kSlotIsUdp           = 1u << 7;
 
+#if defined(_WIN32)
+struct FdSlot {
+    NativeSocket fd = kInvalidSocket;      // 8B on Win64 (off 0)
+    uint32_t     generation = 1u;          // 4B (off 8)
+    uint8_t      flags = 0u;               // 1B (off 12)
+    uint8_t      addr_family = 0u;         // 1B (off 13): 4=IPv4, 6=IPv6, 1=AF_UNIX
+    uint8_t      reserved[2]{};            // 2B (off 14..15)
+    IoOpNode*    read_op = nullptr;        // 8B (off 16)
+    IoOpNode*    write_op = nullptr;       // 8B (off 24)
+    uint32_t     next_free = kInvalidSlot; // 4B (off 32)
+    uint32_t     backend_aux = 0u;         // 4B (off 36): backend-private metadata
+};
+
+static_assert(sizeof(FdSlot) <= 48u && alignof(FdSlot) <= 8u,
+              "FdSlot must remain compact");
+#else
 struct FdSlot {
     int32_t   fd = -1;
     uint32_t  generation = 1u;
@@ -147,6 +166,7 @@ struct FdSlot {
 
 static_assert(sizeof(FdSlot) == 32u && alignof(FdSlot) == 8u,
               "FdSlot must remain 32B / align 8B");
+#endif
 
 inline constexpr uint8_t kChangeFilterRead  = 1u;
 inline constexpr uint8_t kChangeFilterWrite = 2u;

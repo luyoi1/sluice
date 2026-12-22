@@ -663,20 +663,32 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
     }
 
-    // 5. close_fd cleanly unregisters a disarmed-but-registered descriptor and clears reserved state.
-    const uint32_t srv_idx = srv->slot_index();
-    const uint32_t srv_gen = srv->slot_generation();
-    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 1u && slots[srv_idx].reserved[1] == 0u);
-    NET_TEST_CHECK(srv->close().has_value());
-    NET_TEST_CHECK(loop.reactor().get_slot(srv_idx, srv_gen) == nullptr);
-    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 0u && slots[srv_idx].reserved[1] == 0u);
-
+    // 5. Peer close while srv is disarmed-but-registered must NOT spin on EPOLLHUP,
+    //    and close_fd cleanly unregisters disarmed-but-registered descriptors.
     const uint32_t cli_idx = cli->slot_index();
     const uint32_t cli_gen = cli->slot_generation();
     NET_TEST_CHECK(slots[cli_idx].reserved[0] == 1u && slots[cli_idx].reserved[1] == 0u);
     NET_TEST_CHECK(cli->close().has_value());
     NET_TEST_CHECK(loop.reactor().get_slot(cli_idx, cli_gen) == nullptr);
     NET_TEST_CHECK(slots[cli_idx].reserved[0] == 0u && slots[cli_idx].reserved[1] == 0u);
+
+    NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto p = loop.poll_once(20);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        NET_TEST_CHECK(p.has_value() && *p == 0u);
+        NET_TEST_CHECK(elapsed_ms >= 12);
+    }
+    NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+
+    const uint32_t srv_idx = srv->slot_index();
+    const uint32_t srv_gen = srv->slot_generation();
+    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 1u && slots[srv_idx].reserved[1] == 0u);
+    NET_TEST_CHECK(srv->close().has_value());
+    NET_TEST_CHECK(loop.reactor().get_slot(srv_idx, srv_gen) == nullptr);
+    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 0u && slots[srv_idx].reserved[1] == 0u);
 
     NET_TEST_CHECK(lres->close().has_value());
     NET_TEST_CHECK(loop.active_fds() == 0u);

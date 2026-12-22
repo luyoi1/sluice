@@ -6,7 +6,7 @@
 #include <sluice/cxx/span.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/io_op.hpp>
-#include <sluice/net/kqueue_reactor.hpp>
+#include <sluice/net/reactor.hpp>
 #include <sluice/net/net_loop.hpp>
 
 #include <cassert>
@@ -41,7 +41,7 @@ public:
           slot_gen_(other.slot_gen_),
           last_os_err_(other.last_os_err_) {
         other.loop_ = nullptr;
-        other.fd_ = -1;
+        other.fd_ = kInvalidSocket;
         other.slot_idx_ = kInvalidSlot;
         other.slot_gen_ = 0u;
         other.last_os_err_ = 0;
@@ -56,7 +56,7 @@ public:
             slot_gen_ = other.slot_gen_;
             last_os_err_ = other.last_os_err_;
             other.loop_ = nullptr;
-            other.fd_ = -1;
+            other.fd_ = kInvalidSocket;
             other.slot_idx_ = kInvalidSlot;
             other.slot_gen_ = 0u;
             other.last_os_err_ = 0;
@@ -88,7 +88,7 @@ public:
             return bst.error();
         }
         uint32_t gen = 0u;
-        auto reg = loop.reactor().register_fd(sr.fd, false, gen);
+        auto reg = loop.reactor().register_fd(sr.fd, false, gen, local.family, true);
         if (!reg) {
             int32_t cerr = 0;
             (void)SocketApi::close_raw(sr.fd, cerr);
@@ -104,7 +104,7 @@ public:
 
     [[nodiscard]] cxx::Expected<UdpRecvResult, cxx::Error> try_recv_from(
         cxx::Span<std::byte> buf) noexcept {
-        if (!valid()) {
+        if (!valid() || (buf.data() == nullptr && buf.size() > 0u)) {
             return cxx::Error::invalid_arg;
         }
         if (loop_->is_fork_poisoned()) {
@@ -126,7 +126,7 @@ public:
 
     [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_send_to(
         cxx::Span<const std::byte> buf, SocketAddr peer) noexcept {
-        if (!valid() || !peer.valid()) {
+        if (!valid() || !peer.valid() || (buf.data() == nullptr && buf.size() > 0u)) {
             return cxx::Error::invalid_arg;
         }
         if (loop_->is_fork_poisoned()) {
@@ -209,17 +209,17 @@ public:
         const uint32_t idx = slot_idx_;
         const uint32_t gen = slot_gen_;
         loop_ = nullptr;
-        fd_ = -1;
+        fd_ = kInvalidSocket;
         slot_idx_ = kInvalidSlot;
         slot_gen_ = 0u;
         return loop->reactor().close_fd(idx, gen);
     }
 
     [[nodiscard]] bool valid() const noexcept {
-        return loop_ != nullptr && fd_ >= 0 && slot_idx_ != kInvalidSlot;
+        return loop_ != nullptr && is_valid_socket(fd_) && slot_idx_ != kInvalidSlot;
     }
 
-    [[nodiscard]] int32_t  native_fd() const noexcept { return fd_; }
+    [[nodiscard]] NativeSocket native_fd() const noexcept { return fd_; }
     [[nodiscard]] uint32_t slot_index() const noexcept { return slot_idx_; }
     [[nodiscard]] uint32_t slot_generation() const noexcept { return slot_gen_; }
     [[nodiscard]] NetLoop* loop() const noexcept { return loop_; }
@@ -232,8 +232,8 @@ private:
 
     void set_last_os_error(int32_t e) noexcept { last_os_err_ = e; }
 
-    NetLoop* loop_ = nullptr;
-    int32_t  fd_ = -1;
+    NetLoop*     loop_ = nullptr;
+    NativeSocket fd_ = kInvalidSocket;
     uint32_t slot_idx_ = kInvalidSlot;
     uint32_t slot_gen_ = 0u;
     int32_t  last_os_err_ = 0;

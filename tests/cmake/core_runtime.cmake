@@ -210,8 +210,12 @@ set_target_properties(test_v07_opt1_opt4 PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
 )
 target_compile_options(test_v07_opt1_opt4 PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+if(SLUICE_ENABLE_TEST_HOOKS)
+    target_compile_definitions(test_v07_opt1_opt4 PRIVATE SLUICE_ENABLE_TEST_HOOKS=1)
+endif()
 add_test(NAME test_v07_opt1_opt4 COMMAND test_v07_opt1_opt4)
 set_tests_properties(test_v07_opt1_opt4 PROPERTIES TIMEOUT 90)
 

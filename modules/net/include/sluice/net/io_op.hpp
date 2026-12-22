@@ -77,12 +77,12 @@ struct IoOpNode {
     uint16_t                      result_flags = 0u;   // kIoResultFlagTruncated etc.
     uint16_t                      pbuf_bgid = 0u;      // Provided buffer group ID when kIoOpFlagUsePbufRing is set
     uint16_t                      result_buf_id = 0u;  // Selected buffer ID when kIoResultFlagBufSelected is set
+    bool                          has_error = false;
+    bool                          io_transferred_before_cancel = false;
     std::size_t                   result_bytes = 0u;
     NativeSocket                  accepted_fd = kInvalidSocket;
     cxx::Error                    result_err = cxx::Error::internal;
-    bool                          has_error = false;
-    bool                          io_transferred_before_cancel = false;
-    uint32_t                      req_idx = kInvalidSlot; // Packed in 6B trailing hole before 8B-aligned CancelToken
+    uint32_t                      req_idx = kInvalidSlot; // Packed alongside result_err (0B growth on POSIX64 & Win64)
     cxx::coro::CancelToken        cancel_token{};
     cxx::coro::CancelCallbackNode cancel_reg{};
 

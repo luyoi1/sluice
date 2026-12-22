@@ -32,6 +32,8 @@ class ScenarioConfig:
     max_drain_tasks: int
     allow_spurious: bool
     required_witnesses: Tuple[str, ...] = ()
+    num_grouped_producers: int = 0
+    max_grouped_tasks: int = 0
 
 
 SCENARIOS: Tuple[ScenarioConfig, ...] = (
@@ -97,6 +99,24 @@ SCENARIOS: Tuple[ScenarioConfig, ...] = (
             "destroy_completed_cleanly",
         ),
     ),
+    ScenarioConfig(
+        name="quiesce_grouped_offlock_2w_2g_1d",
+        num_workers=2,
+        num_normal_producers=0,
+        num_drain_producers=1,
+        max_normal_tasks=0,
+        max_drain_tasks=1,
+        allow_spurious=False,
+        num_grouped_producers=2,
+        max_grouped_tasks=2,
+        required_witnesses=(
+            "grouped_offlock_dec_no_lock",
+            "grouped_offlock_dec_notified_quiesce",
+            "grouped_deferred_recycle_on_exit",
+            "destroy_waited_phase1_quiesce",
+            "destroy_completed_cleanly",
+        ),
+    ),
 )
 
 
@@ -143,12 +163,20 @@ class EngineState:
     posted_normal: int
     posted_drain: int
     completed: int
+    q_grouped: int = 0
+    posted_grouped: int = 0
+    atomic_closing: bool = False
+    deferred_nodes: int = 0
 
 
 def make_initial_state(cfg: ScenarioConfig) -> EngineState:
     workers = tuple(["IDLE_SLEEP"] * cfg.num_workers)
     producers = tuple(
-        sorted(["READY_N"] * cfg.num_normal_producers + ["READY_D"] * cfg.num_drain_producers)
+        sorted(
+            ["READY_N"] * cfg.num_normal_producers
+            + ["READY_G"] * cfg.num_grouped_producers
+            + ["READY_D"] * cfg.num_drain_producers
+        )
     )
     return EngineState(
         workers=workers,
@@ -167,10 +195,14 @@ def make_initial_state(cfg: ScenarioConfig) -> EngineState:
         posted_normal=0,
         posted_drain=0,
         completed=0,
+        q_grouped=0,
+        posted_grouped=0,
+        atomic_closing=False,
+        deferred_nodes=0,
     )
 
 
-def canonical(
+def _canonical(
     workers: List[str],
     producers: List[str],
     destroyer: str,
@@ -187,6 +219,10 @@ def canonical(
     posted_normal: int,
     posted_drain: int,
     completed: int,
+    q_grouped: int = 0,
+    posted_grouped: int = 0,
+    atomic_closing: bool = False,
+    deferred_nodes: int = 0,
 ) -> EngineState:
     return EngineState(
         workers=tuple(sorted(workers)),
@@ -205,11 +241,15 @@ def canonical(
         posted_normal=posted_normal,
         posted_drain=posted_drain,
         completed=completed,
+        q_grouped=q_grouped,
+        posted_grouped=posted_grouped,
+        atomic_closing=atomic_closing,
+        deferred_nodes=deferred_nodes,
     )
 
 
 def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[str]) -> Optional[str]:
-    # INV-1: Zero Destruction UAF
+    # INV-1: Zero Destruction UAF & Zero Deferred Node Leak
     if st.destroyer == "FREED":
         if any(w != "EXITED" for w in st.workers):
             return f"UAF: EngineCore freed while workers still active: {st.workers}"
@@ -217,14 +257,22 @@ def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[st
             return f"UAF: EngineCore freed while off-lock notifiers active: {st.producers}"
         if st.active_notifiers != 0:
             return f"UAF: EngineCore freed with active_notifiers={st.active_notifiers}"
-        if st.active_tasks != 0 or st.tracked_ops != 0 or st.q_normal != 0 or st.q_drain != 0:
+        if st.deferred_nodes != 0:
+            return f"NODE_LEAK: EngineCore freed with deferred_nodes={st.deferred_nodes}"
+        if (
+            st.active_tasks != 0
+            or st.tracked_ops != 0
+            or st.q_normal != 0
+            or st.q_drain != 0
+            or st.q_grouped != 0
+        ):
             return (
                 f"PREMATURE_FREE: freed with active_tasks={st.active_tasks}, "
-                f"tracked_ops={st.tracked_ops}, q=({st.q_normal},{st.q_drain})"
+                f"tracked_ops={st.tracked_ops}, q=({st.q_normal},{st.q_drain},{st.q_grouped})"
             )
 
     # INV-2: Zero Lost Wakeup
-    total_q = st.q_normal + st.q_drain
+    total_q = st.q_normal + st.q_drain + st.q_grouped
     if not st.stop_workers and total_q > 0:
         all_sleeping = all(w == "IDLE_SLEEP" for w in st.workers)
         any_notify_in_flight = any(p == "NEED_NOTIFY" for p in st.producers)
@@ -252,7 +300,7 @@ def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[st
             f"!= expected={expected_notifiers}"
         )
     running_or_pending = sum(
-        1 for w in st.workers if w in ("RUN_NORMAL", "RUN_DRAIN_OP", "PENDING_COMP")
+        1 for w in st.workers if w in ("RUN_NORMAL", "RUN_DRAIN_OP", "RUN_GROUPED", "PENDING_COMP")
     )
     if st.active_tasks != total_q + running_or_pending:
         return (
@@ -276,6 +324,36 @@ def step_transitions(
 
     if st.destroyer == "FREED":
         return out, False
+
+    def canonical(
+        workers: List[str],
+        producers: List[str],
+        destroyer: str,
+        q_normal: int,
+        q_drain: int,
+        active_tasks: int,
+        tracked_ops: int,
+        closing: bool,
+        stop_workers: bool,
+        idle_workers: int,
+        pending_wakeups: int,
+        active_notifiers: int,
+        notifier_wait: bool,
+        posted_normal: int,
+        posted_drain: int,
+        completed: int,
+        q_grouped: int = st.q_grouped,
+        posted_grouped: int = st.posted_grouped,
+        atomic_closing: bool = st.atomic_closing,
+        deferred_nodes: int = st.deferred_nodes,
+    ) -> EngineState:
+        return _canonical(
+            workers, producers, destroyer,
+            q_normal, q_drain, active_tasks, tracked_ops,
+            closing, stop_workers, idle_workers, pending_wakeups,
+            active_notifiers, notifier_wait, posted_normal, posted_drain, completed,
+            q_grouped, posted_grouped, atomic_closing, deferred_nodes,
+        )
 
     def wake_quiesce(dest: str) -> str:
         if dest == "P1_WAIT":
@@ -339,6 +417,50 @@ def step_transitions(
                     st.posted_normal, st.posted_drain, st.completed,
                 )
                 out.append(("prod_normal_done", nxt, None))
+                non_spurious = True
+
+        elif ps == "READY_G":
+            # Grouped producer posts 1 grouped task (allowed while not closing)
+            if not st.closing and st.posted_grouped < cfg.max_grouped_tasks:
+                w_list = list(st.workers)
+                p_list = list(st.producers)
+                need_notify = st.idle_workers > st.pending_wakeups
+                if need_notify:
+                    p_list[idx] = "NEED_NOTIFY"
+                    next_pending = st.pending_wakeups + 1
+                    next_an = st.active_notifiers + 1
+                    wit = "offlock_notify_sent"
+                else:
+                    p_list[idx] = "DONE"
+                    next_pending = st.pending_wakeups
+                    next_an = st.active_notifiers
+                    wit = "gating_suppressed_notify"
+                nxt = canonical(
+                    w_list, p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks + 1, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, next_pending,
+                    next_an, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    q_grouped=st.q_grouped + 1, posted_grouped=st.posted_grouped + 1,
+                )
+                out.append(("prod_post_grouped", nxt, wit))
+                non_spurious = True
+
+            if st.closing or st.posted_grouped >= cfg.max_grouped_tasks:
+                p_list = list(st.producers)
+                p_list[idx] = "DONE"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_grouped_done", nxt, None))
                 non_spurious = True
 
         elif ps == "READY_D":
@@ -505,6 +627,20 @@ def step_transitions(
                 )
                 out.append(("worker_wake_pop_drain", nxt, None))
                 non_spurious = True
+            elif st.q_grouped > 0:
+                w_list[idx] = "RUN_GROUPED"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    next_idle, next_pending,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    q_grouped=st.q_grouped - 1,
+                )
+                out.append(("worker_wake_pop_grouped", nxt, None))
+                non_spurious = True
             elif st.q_normal > 0:
                 w_list[idx] = "RUN_NORMAL"
                 nxt = canonical(
@@ -582,6 +718,157 @@ def step_transitions(
             out.append(("worker_finish_drain_op", nxt, None))
             non_spurious = True
 
+        elif ws == "RUN_GROUPED":
+            # Grouped task finishes off-lock:
+            #   prev_pooled = pooled_to_recycle (deferred_nodes + 1)
+            #   prev_active = stat_active_tasks_.fetch_sub(1, seq_cst)
+            #   stat_completed_tasks_.fetch_add(1, release)
+            w_list = list(st.workers)
+            next_active = st.active_tasks - 1
+            next_completed = st.completed + 1
+            if next_active == 0 and mutation != "grouped_skip_closing_check":
+                w_list[idx] = "GRP_CHECK_CLOSING"
+                wit = None
+            else:
+                w_list[idx] = "GRP_RECYCLE"
+                wit = "grouped_offlock_dec_no_lock"
+            nxt = canonical(
+                w_list, list(st.producers), st.destroyer,
+                st.q_normal, st.q_drain,
+                next_active, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, next_completed,
+                deferred_nodes=st.deferred_nodes + 1,
+            )
+            out.append(("worker_grouped_offlock_dec", nxt, wit))
+            non_spurious = True
+
+        elif ws == "GRP_CHECK_CLOSING":
+            # Off-lock atomic_closing_.load(seq_cst) after prev_active == 1
+            w_list = list(st.workers)
+            if st.atomic_closing:
+                w_list[idx] = "GRP_LOCK_NOTIFY"
+                wit = None
+            else:
+                w_list[idx] = "GRP_RECYCLE"
+                wit = "grouped_offlock_dec_no_lock"
+            nxt = canonical(
+                w_list, list(st.producers), st.destroyer,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("worker_grouped_check_closing", nxt, wit))
+            non_spurious = True
+
+        elif ws == "GRP_LOCK_NOTIFY":
+            # Slow path under mu_: notify quiesce_cv_ if active==0 && tracked==0 && closing
+            w_list = list(st.workers)
+            w_list[idx] = "GRP_RECYCLE"
+            next_dest = st.destroyer
+            wit = None
+            if st.active_tasks == 0 and st.tracked_ops == 0 and st.closing:
+                if mutation != "grouped_miss_quiesce_notify":
+                    next_dest = wake_quiesce(st.destroyer)
+                    wit = "grouped_offlock_dec_notified_quiesce"
+            nxt = canonical(
+                w_list, list(st.producers), next_dest,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("worker_grouped_lock_notify", nxt, wit))
+            non_spurious = True
+
+        elif ws == "GRP_RECYCLE":
+            # Top of worker_loop under mu_: recycle prev_pooled BEFORE checking stop_workers_,
+            # then pop next task / exit / sleep (no active_tasks decrement needed here).
+            w_list = list(st.workers)
+            if st.q_drain > 0:
+                w_list[idx] = "RUN_DRAIN_OP"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain - 1,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    deferred_nodes=st.deferred_nodes - 1,
+                )
+                out.append(("worker_grp_recycle_pop_drain", nxt, None))
+                non_spurious = True
+            elif st.q_grouped > 0:
+                w_list[idx] = "RUN_GROUPED"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    q_grouped=st.q_grouped - 1,
+                    deferred_nodes=st.deferred_nodes - 1,
+                )
+                out.append(("worker_grp_recycle_pop_grouped", nxt, None))
+                non_spurious = True
+            elif st.q_normal > 0:
+                w_list[idx] = "RUN_NORMAL"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal - 1, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    deferred_nodes=st.deferred_nodes - 1,
+                )
+                out.append(("worker_grp_recycle_pop_normal", nxt, None))
+                non_spurious = True
+            elif st.stop_workers:
+                w_list[idx] = "EXITED"
+                next_deferred = (
+                    st.deferred_nodes
+                    if mutation == "grouped_leak_prev_pooled_on_exit"
+                    else st.deferred_nodes - 1
+                )
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    deferred_nodes=next_deferred,
+                )
+                out.append(("worker_grp_recycle_exit", nxt, "grouped_deferred_recycle_on_exit"))
+                non_spurious = True
+            else:
+                w_list[idx] = "IDLE_SLEEP"
+                nxt = canonical(
+                    w_list, list(st.producers), st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers + 1, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    deferred_nodes=st.deferred_nodes - 1,
+                )
+                out.append(("worker_grp_recycle_sleep", nxt, None))
+                non_spurious = True
+
         elif ws == "PENDING_COMP":
             # Single-lock fusion: settle previous completion (--active_tasks_, quiesce_cv_.notify_all)
             # AND pop next task / check stop_workers_ / sleep in a single mu_ acquisition!
@@ -623,6 +910,20 @@ def step_transitions(
                     st.posted_normal, st.posted_drain, next_completed,
                 )
                 out.append(("worker_fusion_settle_pop_drain", nxt, "fusion_settled_and_popped"))
+                non_spurious = True
+            elif st.q_grouped > 0:
+                w_list[idx] = "RUN_GROUPED"
+                nxt = canonical(
+                    w_list, list(st.producers), next_dest,
+                    st.q_normal, st.q_drain,
+                    next_active, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, next_completed,
+                    q_grouped=st.q_grouped - 1,
+                )
+                out.append(("worker_fusion_settle_pop_grouped", nxt, "fusion_settled_and_popped"))
                 non_spurious = True
             elif st.q_normal > 0:
                 w_list[idx] = "RUN_NORMAL"
@@ -667,24 +968,57 @@ def step_transitions(
     # 3. Destroyer transitions
     if st.destroyer == "INIT":
         # Per sluice_c.h: regular (non-drain) producers must have finished calling post()
-        # before slc_engine_destroy() begins, OR we allow destroy() once normal producers are
-        # not in READY_N (or after they finished posting). Drain producers (READY_D) ARE allowed
-        # to race concurrently with destroy() Phase 1 Quiesce!
+        # before slc_engine_destroy() begins, OR we allow destroy() once normal/grouped producers
+        # are done posting. Drain producers (READY_D) ARE allowed to race concurrently with
+        # destroy() Phase 1 Quiesce!
         normal_producers_still_posting = any(p == "READY_N" for p in st.producers)
-        if not normal_producers_still_posting or st.posted_normal >= cfg.max_normal_tasks:
-            # Transition into Phase 1 (closing_ = true)
-            p_list = ["DONE" if p == "READY_N" else p for p in st.producers]
-            nxt = canonical(
-                list(st.workers), p_list, "P1_CHECK",
-                st.q_normal, st.q_drain,
-                st.active_tasks, st.tracked_ops,
-                True, st.stop_workers,
-                st.idle_workers, st.pending_wakeups,
-                st.active_notifiers, st.notifier_wait,
-                st.posted_normal, st.posted_drain, st.completed,
-            )
-            out.append(("destroy_begin", nxt, None))
-            non_spurious = True
+        grouped_producers_still_posting = any(p == "READY_G" for p in st.producers)
+        if (not normal_producers_still_posting or st.posted_normal >= cfg.max_normal_tasks) and (
+            not grouped_producers_still_posting or st.posted_grouped >= cfg.max_grouped_tasks
+        ):
+            p_list = ["DONE" if p in ("READY_N", "READY_G") else p for p in st.producers]
+            if cfg.num_grouped_producers > 0:
+                # Explicitly model atomic_closing_.store(true, seq_cst) BEFORE mu_ lock + closing_=true
+                nxt = canonical(
+                    list(st.workers), p_list, "CLOSING_ATOMIC",
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    False, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    atomic_closing=True,
+                )
+                out.append(("destroy_set_atomic_closing", nxt, None))
+                non_spurious = True
+            else:
+                # Transition directly into Phase 1 (closing_ = true)
+                nxt = canonical(
+                    list(st.workers), p_list, "P1_CHECK",
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    True, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                    atomic_closing=True,
+                )
+                out.append(("destroy_begin", nxt, None))
+                non_spurious = True
+
+    elif st.destroyer == "CLOSING_ATOMIC":
+        # Acquires mu_, sets closing_ = true, enters P1_CHECK
+        nxt = canonical(
+            list(st.workers), list(st.producers), "P1_CHECK",
+            st.q_normal, st.q_drain,
+            st.active_tasks, st.tracked_ops,
+            True, st.stop_workers,
+            st.idle_workers, st.pending_wakeups,
+            st.active_notifiers, st.notifier_wait,
+            st.posted_normal, st.posted_drain, st.completed,
+        )
+        out.append(("destroy_begin_locked", nxt, None))
+        non_spurious = True
 
     elif st.destroyer == "P1_CHECK":
         if (st.active_tasks > 0 or st.tracked_ops > 0) and mutation != "destroy_no_quiesce_wait":
@@ -828,6 +1162,9 @@ MUTATIONS: Tuple[Tuple[str, str], ...] = (
     ("no_kwait_bit_in_destroy", "quiesce_drain_uaf_2w_1n_1d"),
     ("notifier_slow_path_no_quiesce_notify", "quiesce_drain_uaf_2w_1n_1d"),
     ("destroy_no_quiesce_wait", "quiesce_drain_uaf_2w_1n_1d"),
+    ("grouped_skip_closing_check", "quiesce_grouped_offlock_2w_2g_1d"),
+    ("grouped_miss_quiesce_notify", "quiesce_grouped_offlock_2w_2g_1d"),
+    ("grouped_leak_prev_pooled_on_exit", "quiesce_grouped_offlock_2w_2g_1d"),
 )
 
 

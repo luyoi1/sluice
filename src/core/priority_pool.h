@@ -378,7 +378,6 @@ private:
     bool               stop_workers_ = false;
     uint32_t           idle_workers_ = 0;
     uint32_t           pending_wakeups_ = 0;
-    uint64_t           active_tasks_ = 0;
     uint64_t           enqueue_seq_ = 0;
     IntrusiveTaskQueue q_p1_fast_;
     uint64_t           tracked_ops_ = 0;

@@ -1488,6 +1488,60 @@ class TestLifetimeAndHardening(unittest.TestCase):
         if fd_before >= 0:
             self.assertEqual(_count_open_fds(), fd_before)
 
+    def test_cq_drain_max_events_overflow(self) -> None:
+        oversized = (1 << 64) // 40 + 1
+        with Engine(compute_threads=1) as eng:
+            cq = CompletionQueue()
+            comm = OrderedCommitter(
+                eng, max_reorder_window=2, total_items=1, ready_cq=cq, ready_user_tag=99
+            )
+            self.assertTrue(comm.try_submit(0, "x"))
+
+            deadline = time.monotonic() + 2.0
+            while cq.stats()["pending_events"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.002)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                cq.drain(oversized)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                cq._drain_oom_test(oversized, 0)
+
+            # Verify drain_busy and handle guard were released and the queued event is still intact.
+            evs, _flags = cq.drain(64)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["user_tag"], 99)
+
+            comm.close()
+            # Drain internal Lifetime A fence posted by comm.close().
+            cq.drain(64)
+            cq.close()
+
+    def test_engine_drain_trace_max_events_overflow(self) -> None:
+        oversized = (1 << 58) + 1
+        with Engine(
+            compute_threads=1,
+            trace_ring_capacity=256,
+            trace_init_mask=int(TraceMask.ALL),
+        ) as eng:
+            gate = ByteGate(eng, total_bytes=64)
+            l1 = gate.acquire(16)
+            l2 = gate.acquire(16)
+            l1.release()
+            l2.release()
+            gate.close()
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                eng.drain_trace(oversized)
+
+            with self.assertRaises((MemoryError, OverflowError)):
+                eng.drain_trace(oversized, raw=True)
+
+            # Verify engine guard was released and recorded trace events are still drainable.
+            events, dropped, _flags = eng.drain_trace(256)
+            self.assertEqual(dropped, 0)
+            self.assertGreaterEqual(len(events), 2)
+
     def test_committer_concurrent_traverse_and_close_313t(self) -> None:
         with Engine(compute_threads=2) as eng:
             for _ in range(15):

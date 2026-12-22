@@ -330,6 +330,9 @@ bool handle_write_ready(Reactor& r, FdSlot& slot, bool hup_only) noexcept {
     }
 
     if (op->kind == IoOpKind::wait_writable) {
+        if (hup_only) {
+            return false;
+        }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
                 expected, static_cast<uint8_t>(IoOpState::completed),

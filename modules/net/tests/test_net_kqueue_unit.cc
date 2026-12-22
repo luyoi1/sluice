@@ -463,7 +463,8 @@ void test_socket_dtor_deferred_completion_no_uaf() noexcept {
 }
 
 cxx::coro::ExpectedTask<int> accept_then_try_bind(
-    NetLoop& loop, TcpListener& l, bool& bind_rejected) noexcept {
+    NetLoop& loop, TcpListener& l, TcpListener* live_other,
+    bool& bind_rejected, bool& poll_rejected, bool& wait_rejected, bool& arm_rejected) noexcept {
     auto r = co_await l.async_accept();
     (void)r;
     auto lr = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
@@ -471,31 +472,60 @@ cxx::coro::ExpectedTask<int> accept_then_try_bind(
     if (lr.has_value()) {
         (void)lr->close();
     }
+    auto pr = loop.poll_once(0);
+    poll_rejected = (!pr.has_value() && pr.error() == cxx::Error::invalid_arg);
+    auto wr = loop.reactor().wait_and_dispatch(10);
+    wait_rejected = (!wr.has_value() && wr.error() == cxx::Error::invalid_arg);
+    if (live_other != nullptr && Reactor::backend_kind() != ReactorBackendKind::io_uring) {
+        IoOpNode dummy_op{};
+        dummy_op.reset_for_arm();
+        dummy_op.kind = IoOpKind::wait_readable;
+        const bool armed = loop.reactor().arm_op(
+            live_other->slot_index(), live_other->slot_generation(), &dummy_op);
+        arm_rejected = (!armed && dummy_op.has_error && dummy_op.result_err == cxx::Error::invalid_arg);
+    } else {
+        arm_rejected = true;
+    }
     co_return 1;
 }
 
 void test_shutdown_rejects_fd_registration_during_drain() noexcept {
-    // Issue #72 #7: During NetLoop::shutdown() drain callbacks, new FD registration must be rejected.
+    // Issue #72 #7 + PR #85 Round 2: During NetLoop::shutdown() drain callbacks (closing_ == true),
+    // new FD registration, poll_once(0), timed wait_and_dispatch(), and arm_op() must be rejected.
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
 
     auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
-    NET_TEST_CHECK(lres.has_value());
+    auto lother = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value() && lother.has_value());
 
     bool bind_rejected = false;
+    bool poll_rejected = false;
+    bool wait_rejected = false;
+    bool arm_rejected = false;
     TaskRunner<cxx::Expected<int, cxx::Error>> drain_task;
-    drain_task.start(accept_then_try_bind(loop, *lres, bind_rejected));
+    drain_task.start(accept_then_try_bind(
+        loop, *lres, &(*lother), bind_rejected, poll_rejected, wait_rejected, arm_rejected));
     NET_TEST_CHECK(!drain_task.is_done());
 
-    // Close listener so active_fds drops to 0 and deferred completion is queued on local_ready.
+    // Close lres so its deferred completion is queued on local_ready while lother stays live.
     NET_TEST_CHECK(lres->close().has_value());
-    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_fds() == 1u);
 
-    // shutdown() drains local_ready (running accept_then_try_bind) while closing_ == true.
-    NET_TEST_CHECK(loop.shutdown().has_value());
+    // shutdown() drains local_ready (running accept_then_try_bind) while closing_ == true,
+    // then returns Error::busy because lother is still open (resetting closing_ to false).
+    const cxx::Status busy_st = loop.shutdown();
+    NET_TEST_CHECK(!busy_st.has_value() && busy_st.error() == cxx::Error::busy);
     NET_TEST_CHECK(drain_task.is_done());
     NET_TEST_CHECK(bind_rejected);
+    NET_TEST_CHECK(poll_rejected);
+    NET_TEST_CHECK(wait_rejected);
+    NET_TEST_CHECK(arm_rejected);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+
+    NET_TEST_CHECK(lother->close().has_value());
     NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
 void test_multithread_request_stop_and_stats_vs_shutdown() noexcept {
@@ -553,6 +583,15 @@ void test_large_timeout_ms_no_overflow() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+cxx::coro::ExpectedTask<int> wait_writable_one(
+    TcpStream& s, cxx::coro::CancelToken tok) noexcept {
+    const cxx::Status st = co_await s.async_wait_writable(tok);
+    if (!st) {
+        co_return st.error();
+    }
+    co_return 1;
+}
+
 void test_half_close_saturated_write_no_hup_spin() noexcept {
     // Regression for WSAPoll POLLHUP busy-spin when a socket has an armed non-connect
     // write_op, the peer half-closed (SD_SEND), and our send buffer is full.
@@ -599,6 +638,29 @@ void test_half_close_saturated_write_no_hup_spin() noexcept {
 
     // Ensure the peer FIN / POLLHUP is delivered before timing.
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Also verify async_wait_writable() does not falsely complete or spin on half-close POLLHUP.
+    {
+        cxx::coro::CancelSource ww_cs;
+        TaskRunner<cxx::Expected<int, cxx::Error>> ww_task;
+        ww_task.start(wait_writable_one(*srv, ww_cs.token()));
+        NET_TEST_CHECK(!ww_task.is_done());
+
+        const auto tww0 = std::chrono::steady_clock::now();
+        auto pww = loop.poll_once(25);
+        const auto ww_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - tww0).count();
+        NET_TEST_CHECK(pww.has_value());
+        NET_TEST_CHECK(ww_elapsed_ms >= 10);
+        NET_TEST_CHECK(!ww_task.is_done());
+
+        (void)ww_cs.request_cancel(cxx::Error::cancelled);
+        while (!ww_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wwr = ww_task.take_result();
+        NET_TEST_CHECK(!wwr.has_value() && wwr.error() == cxx::Error::cancelled);
+    }
 
     static const std::byte kPayload[4096]{};
     TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_task;

@@ -1,5 +1,6 @@
 #include "test_net_helpers.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -716,8 +718,10 @@ void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
         NET_TEST_CHECK(r.active_ops() == 1u);
         // Intentionally destroy `r` without calling close_fd()/shutdown().
     }
+#if defined(_WIN32)
     NET_TEST_CHECK(op.state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::retired));
     NET_TEST_CHECK(op.has_error && op.result_err == cxx::Error::cancelled);
+#endif
 
     // On IOCP, ~Reactor() cancelled and closed asr.fd to drain its live IRP.
     if (Reactor::backend_kind() != ReactorBackendKind::iocp) {
@@ -728,31 +732,87 @@ void test_standalone_reactor_dtor_with_inflight_irp() noexcept {
     NET_TEST_CHECK(wsa_keepalive.shutdown().has_value());
 }
 
+void test_shutdown_drains_over_64_closed_inflight_sockets() noexcept {
+    // Regression: NetLoop::shutdown() must loop non-blocking wait_and_dispatch(0)
+    // while making progress so closing >64 (kPollEventBatchSize) sockets with in-flight
+    // IRPs drains all aborted packets cleanly instead of falsely returning Error::busy.
+    NetLoopConfig cfg{};
+    cfg.max_fds = 256u;
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init(cfg).has_value());
+
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    auto ep = listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    constexpr std::size_t kPairs = 72u;
+    std::vector<TcpStream> srvs;
+    std::vector<TcpStream> clis;
+    srvs.reserve(kPairs);
+    clis.reserve(kPairs);
+    std::vector<std::array<std::byte, 16>> bufs(kPairs);
+    std::vector<TaskRunner<cxx::Expected<std::size_t, cxx::Error>>> rds(kPairs);
+
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        TcpStream srv, cli;
+        establish_pair(loop, *listener, *ep, srv, cli);
+        srvs.push_back(std::move(srv));
+        clis.push_back(std::move(cli));
+    }
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        rds[i].start(read_one(srvs[i], bufs[i].data(), bufs[i].size(), {}));
+        NET_TEST_CHECK(!rds[i].is_done());
+    }
+    NET_TEST_CHECK(loop.active_ops() == kPairs);
+
+    // Close all sockets immediately without polling first, then shutdown().
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        NET_TEST_CHECK(srvs[i].close().has_value());
+        NET_TEST_CHECK(clis[i].close().has_value());
+    }
+    NET_TEST_CHECK(listener->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+
+    // Give the kernel a brief moment if needed, then verify shutdown() drains >64 packets.
+    cxx::Status st = loop.shutdown();
+    for (int retry = 0; !st.has_value() && st.error() == cxx::Error::busy && retry < 20; ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        st = loop.shutdown();
+    }
+    NET_TEST_CHECK(st.has_value());
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        NET_TEST_CHECK(rds[i].is_done());
+    }
+}
+
 } // namespace
 
 int main() {
-    std::fprintf(stderr, "  [1/11] concurrent_cancel_read_write_udp\n");
+    std::fprintf(stderr, "  [1/12] concurrent_cancel_read_write_udp\n");
     test_concurrent_cancel_read_write_udp();
-    std::fprintf(stderr, "  [2/11] abrupt_close_full_duplex_inflight\n");
+    std::fprintf(stderr, "  [2/12] abrupt_close_full_duplex_inflight\n");
     test_abrupt_close_full_duplex_inflight();
-    std::fprintf(stderr, "  [3/11] accept_cancel_vs_connect_race\n");
+    std::fprintf(stderr, "  [3/12] accept_cancel_vs_connect_race\n");
     test_accept_cancel_vs_connect_race();
-    std::fprintf(stderr, "  [4/11] connect_cancel_and_close\n");
+    std::fprintf(stderr, "  [4/12] connect_cancel_and_close\n");
     test_connect_cancel_and_close();
-    std::fprintf(stderr, "  [5/11] mid_op_suspend_resume_read\n");
+    std::fprintf(stderr, "  [5/12] mid_op_suspend_resume_read\n");
     test_mid_op_suspend_resume_read();
-    std::fprintf(stderr, "  [6/11] saturated_writev_all\n");
+    std::fprintf(stderr, "  [6/12] saturated_writev_all\n");
     test_saturated_writev_all();
-    std::fprintf(stderr, "  [7/11] win32_handle_leak_gate\n");
+    std::fprintf(stderr, "  [7/12] win32_handle_leak_gate\n");
     test_win32_handle_leak_gate();
-    std::fprintf(stderr, "  [8/11] accept_suspend_resume_handle_leak\n");
+    std::fprintf(stderr, "  [8/12] accept_suspend_resume_handle_leak\n");
     test_accept_suspend_resume_handle_leak();
-    std::fprintf(stderr, "  [9/11] wait_readable_cancel_reason_preserved\n");
+    std::fprintf(stderr, "  [9/12] wait_readable_cancel_reason_preserved\n");
     test_wait_readable_cancel_reason_preserved();
-    std::fprintf(stderr, "  [10/11] wait_readable_cancel_vs_ready_path3\n");
+    std::fprintf(stderr, "  [10/12] wait_readable_cancel_vs_ready_path3\n");
     test_wait_readable_cancel_vs_ready_path3();
-    std::fprintf(stderr, "  [11/11] standalone_reactor_dtor_with_inflight_irp\n");
+    std::fprintf(stderr, "  [11/12] standalone_reactor_dtor_with_inflight_irp\n");
     test_standalone_reactor_dtor_with_inflight_irp();
+    std::fprintf(stderr, "  [12/12] shutdown_drains_over_64_closed_inflight_sockets\n");
+    test_shutdown_drains_over_64_closed_inflight_sockets();
     std::printf("test_net_cancel_close_stress PASS (%s)\n", Reactor::backend_name());
     return 0;
 }

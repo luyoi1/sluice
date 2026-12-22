@@ -94,17 +94,9 @@ public:
         reactor_.set_closing(true);
 
         // Step 3: Drain local/cross-thread queues once; if a proactor backend has
-        // closed slots awaiting aborted kernel completion packets, run one non-blocking
-        // poll + re-drain before failing with Error::busy.
-        (void)reactor_.drain_cancel_queue();
-        (void)reactor_.drain_resume_queue();
-        (void)reactor_.drain_local_ready_queue();
-        if (reactor_.has_draining_slots()) {
-            (void)reactor_.wait_and_dispatch(0);
-            (void)reactor_.drain_cancel_queue();
-            (void)reactor_.drain_resume_queue();
-            (void)reactor_.drain_local_ready_queue();
-        }
+        // closed slots awaiting aborted kernel completion packets, run non-blocking
+        // drain polls while making progress before failing with Error::busy.
+        drain_for_shutdown();
         reactor_.recycle_deferred_slots();
         if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
             reactor_.has_draining_slots()) {
@@ -128,15 +120,7 @@ public:
         // Step 5: Wait for all external timer callbacks to exit notify_wake()
         reactor_.spin_drain_external_refs();
         // Re-drain residual queues and re-verify active_fds == 0 before closing backend descriptors
-        (void)reactor_.drain_cancel_queue();
-        (void)reactor_.drain_resume_queue();
-        (void)reactor_.drain_local_ready_queue();
-        if (reactor_.has_draining_slots()) {
-            (void)reactor_.wait_and_dispatch(0);
-            (void)reactor_.drain_cancel_queue();
-            (void)reactor_.drain_resume_queue();
-            (void)reactor_.drain_local_ready_queue();
-        }
+        drain_for_shutdown();
         reactor_.recycle_deferred_slots();
         if (reactor_.active_fds() != 0u || reactor_.active_ops() != 0u ||
             reactor_.has_draining_slots()) {
@@ -153,7 +137,8 @@ public:
     // timeout_ms < 0: block indefinitely; == 0: non-blocking; > 0: bounded wait in ms.
     [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> poll_once(int64_t timeout_ms = 0) noexcept {
         if (!initialized_.load(std::memory_order_acquire) ||
-            shutdown_done_.load(std::memory_order_acquire)) {
+            shutdown_done_.load(std::memory_order_acquire) ||
+            reactor_.is_closing()) {
             return cxx::Error::invalid_arg;
         }
         if (reactor_.is_fork_poisoned()) {
@@ -285,6 +270,22 @@ public:
     [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return reactor_.kevent_wake_count(); }
 
 private:
+    void drain_for_shutdown() noexcept {
+        (void)reactor_.drain_cancel_queue();
+        (void)reactor_.drain_resume_queue();
+        (void)reactor_.drain_local_ready_queue();
+        while (reactor_.has_draining_slots()) {
+            const auto dr = reactor_.wait_and_dispatch(0);
+            const std::size_t d = dr.has_value() ? *dr : 0u;
+            const std::size_t c = reactor_.drain_cancel_queue();
+            const std::size_t r = reactor_.drain_resume_queue();
+            const std::size_t l = reactor_.drain_local_ready_queue();
+            if (d == 0u && c == 0u && r == 0u && l == 0u) {
+                break;
+            }
+        }
+    }
+
     NetLoopConfig               cfg_{};
     Reactor                     reactor_{};  // Constructed FIRST, destroyed LAST
     cxx::coro::CoroCqDispatcher cq_disp_{};  // Constructed SECOND, destroyed FIRST

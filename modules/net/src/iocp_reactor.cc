@@ -875,6 +875,12 @@ std::size_t poll_wait_writable_nonblock(Reactor& r, ReactorBackend& b) noexcept 
         if (!islot.wait_writable_armed) {
             continue;
         }
+        if ((rev & (POLLOUT | POLLERR | POLLNVAL)) == 0 && (rev & POLLHUP) != 0) {
+            int32_t so_err = 0;
+            if (SocketApi::check_so_error(slots[sidx].fd, so_err).has_value()) {
+                continue;
+            }
+        }
         IocpOpContext& ctx = islot.write_ctx;
         IoOpNode* const op = ctx.op;
         if (op == nullptr) {
@@ -1320,14 +1326,22 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
         pfd.fd = to_sock(slot.fd);
         pfd.events = POLLOUT;
         const int prc = ::WSAPoll(&pfd, 1u, 0);
-        if (prc > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
-            *slot_op = nullptr;
-            ReactorAccess::sub_active_ops(r, uint32_t{1u});
-            op->has_error = false;
-            op->result_err = cxx::Error::internal;
-            op->result_os_err = 0;
-            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-            return false;
+        if (prc > 0) {
+            const SHORT rev = pfd.revents;
+            bool ready = (rev & (POLLOUT | POLLERR | POLLNVAL)) != 0;
+            if (!ready && (rev & POLLHUP) != 0) {
+                int32_t so_err = 0;
+                ready = !SocketApi::check_so_error(slot.fd, so_err).has_value();
+            }
+            if (ready) {
+                *slot_op = nullptr;
+                ReactorAccess::sub_active_ops(r, uint32_t{1u});
+                op->has_error = false;
+                op->result_err = cxx::Error::internal;
+                op->result_os_err = 0;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
         }
         reset_ctx_for_submit(ctx, gen);
         ctx.op = op;

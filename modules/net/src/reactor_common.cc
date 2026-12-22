@@ -375,6 +375,14 @@ void Reactor::on_op_cancel_trampoline(void* ctx) noexcept {
 }
 
 bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
+    if (!valid()) {
+        if (op != nullptr) {
+            op->has_error = true;
+            op->result_err = cxx::Error::invalid_arg;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        }
+        return false;
+    }
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr || op == nullptr) {
         if (op != nullptr) {
@@ -457,9 +465,10 @@ std::size_t Reactor::drain_resume_queue() noexcept {
 }
 
 cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeout_ms) noexcept {
-    // Allow draining poll during NetLoop::shutdown() while closing_ == true (only reject closed/invalid).
+    // Allow non-blocking (timeout_ms == 0) draining poll during NetLoop::shutdown() while closing_ == true.
     if (closed_.load(std::memory_order_acquire) ||
-        !is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire))) {
+        !is_valid_reactor_handle(native_handle_.load(std::memory_order_acquire)) ||
+        (closing_.load(std::memory_order_acquire) && timeout_ms != 0)) {
         return cxx::Error::invalid_arg;
     }
     if (is_fork_poisoned()) {

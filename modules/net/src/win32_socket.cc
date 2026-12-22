@@ -126,14 +126,21 @@ enum class UdsPathStatus : uint8_t {
     }
     FILE_ATTRIBUTE_TAG_INFO tag{};
     const BOOL got_tag = ::GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag));
-    BY_HANDLE_FILE_INFORMATION info{};
-    const BOOL got_info = ::GetFileInformationByHandle(h, &info);
-    const DWORD qerr = (!got_tag || !got_info) ? ::GetLastError() : ERROR_SUCCESS;
-    (void)::CloseHandle(h);
-    if (!got_tag || !got_info) {
+    if (!got_tag) {
+        const DWORD qerr = ::GetLastError();
+        (void)::CloseHandle(h);
         out_os_err = win32_err_to_wsa(qerr);
         return UdsPathStatus::error;
     }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL got_info = ::GetFileInformationByHandle(h, &info);
+    if (!got_info) {
+        const DWORD qerr = ::GetLastError();
+        (void)::CloseHandle(h);
+        out_os_err = win32_err_to_wsa(qerr);
+        return UdsPathStatus::error;
+    }
+    (void)::CloseHandle(h);
     if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u &&
         tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX) {
         if (out_dev != nullptr) {

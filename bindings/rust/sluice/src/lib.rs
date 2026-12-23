@@ -8,9 +8,10 @@ pub mod tokio_cq;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use error::{Result, SluiceError, SubmitError};
+pub use error::{EngineCloseError, Result, SluiceError, SubmitError};
 pub use future::{GateAcquireFuture, LaneRunFuture, TimerSleepFuture};
 pub use sluice_sys::{
     slc_committer_stats_t as CommitterStats, slc_cq_event_t as CqEvent,
@@ -74,6 +75,7 @@ pub enum Priority {
  * -------------------------------------------------------------------------- */
 pub(crate) struct EngineInner {
     raw: slc_engine_t,
+    close_timeout_ms: AtomicU64,
 }
 
 unsafe impl Send for EngineInner {}
@@ -83,11 +85,31 @@ impl Drop for EngineInner {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe {
-                let _ = slc_engine_request_close(self.raw);
-                // If dropped inside a worker callback (SLC_ERR_WOULD_DEADLOCK) or while a
-                // leaked child handle remains alive (SLC_ERR_BUSY), leak the native engine
-                // cleanly rather than panicking in Drop.
-                let _ = slc_engine_destroy(self.raw, 5_000);
+                // Inside CompletionQueue::wake_fn (`IN_WAKE_FN`), no Sluice C API
+                // re-entry (except `slc_thread_context_flags`) and no blocking stdio
+                // locks are permitted; leak the native handle safely instead of
+                // risking deadlock or panicking in Drop.
+                if (slc_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0 {
+                    return;
+                }
+                let timeout_ms = self.close_timeout_ms.load(Ordering::Acquire);
+                let rc = slc_engine_destroy(self.raw, timeout_ms);
+                if rc == SLC_OK {
+                    self.raw = ptr::null_mut();
+                } else if rc != SLC_ERR_FORK_POISONED {
+                    // Best-effort non-blocking close signal so any still-running pool
+                    // enters the closing state (e.g. SLC_ERR_SELF_DESTROY from a worker).
+                    let _ = slc_engine_request_close(self.raw);
+                    // Report diagnostic without panicking even if stderr is closed.
+                    use std::io::Write;
+                    let err = SluiceError::new(rc);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "sluice: Engine::drop failed ({err}, timeout_ms={timeout_ms}); \
+                         native engine handle leaked to avoid panicking in Drop. \
+                         Call Engine::close(timeout_ms) explicitly for deterministic shutdown."
+                    );
+                }
             }
         }
     }
@@ -121,6 +143,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Default quiesce timeout in milliseconds used by `Engine`'s fallback `Drop`.
+    pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 5_000;
+
     pub fn new(opts: EngineOptions) -> Result<Self> {
         let mut raw_opts = unsafe { core::mem::zeroed::<slc_engine_options_t>() };
         error::check(unsafe {
@@ -142,7 +167,10 @@ impl Engine {
         let mut raw: slc_engine_t = ptr::null_mut();
         error::check(unsafe { slc_engine_create(&raw_opts, &mut raw) })?;
         Ok(Self {
-            inner: Arc::new(EngineInner { raw }),
+            inner: Arc::new(EngineInner {
+                raw,
+                close_timeout_ms: AtomicU64::new(Self::DEFAULT_CLOSE_TIMEOUT_MS),
+            }),
         })
     }
 
@@ -167,9 +195,62 @@ impl Engine {
         unsafe { slc_engine_in_worker_thread(self.inner.raw) }
     }
 
+    /// Returns the quiesce timeout (in milliseconds) used when the last `Engine`
+    /// reference is dropped without calling [`Engine::close`].
+    #[inline]
+    pub fn close_timeout_ms(&self) -> u64 {
+        self.inner.close_timeout_ms.load(Ordering::Acquire)
+    }
+
+    /// Configures the quiesce timeout (in milliseconds) used by `Drop` if the
+    /// engine is dropped implicitly instead of shut down via [`Engine::close`].
+    #[inline]
+    pub fn set_close_timeout_ms(&self, timeout_ms: u64) {
+        self.inner
+            .close_timeout_ms
+            .store(timeout_ms, Ordering::Release);
+    }
+
     #[inline]
     pub fn request_close(&self) -> Result<()> {
         error::check(unsafe { slc_engine_request_close(self.inner.raw) })
+    }
+
+    /// Explicitly quiesces and destroys the native Sluice engine, waiting up to
+    /// `quiesce_timeout_ms` milliseconds for active tasks and timers to drain.
+    ///
+    /// Requires exclusive ownership: all child handles (`ByteGate`, `TokenLane`,
+    /// `ResourceLane`, `OrderedCommitter`, `TaskGroup`, `Timer`, in-flight
+    /// `TokioSleepFuture`) and other `Engine` clones must be dropped first,
+    /// otherwise `SLC_ERR_BUSY` is returned along with `self` inside
+    /// [`EngineCloseError`] so callers can drop remaining references and retry.
+    ///
+    /// On quiesce timeout (`SLC_ERR_BUSY`), `SLC_ERR_SELF_DESTROY`, or
+    /// `SLC_ERR_WOULD_DEADLOCK`, the still-valid `Engine` is returned inside
+    /// [`EngineCloseError`] without leaking the native handle or triggering an
+    /// immediate fallback `Drop` wait.
+    pub fn close(self, quiesce_timeout_ms: u64) -> core::result::Result<(), EngineCloseError> {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(arc) => {
+                return Err(EngineCloseError {
+                    error: SluiceError::new(SLC_ERR_BUSY),
+                    engine: Self { inner: arc },
+                });
+            }
+        };
+        let rc = unsafe { slc_engine_destroy(inner.raw, quiesce_timeout_ms) };
+        if rc == SLC_OK {
+            inner.raw = ptr::null_mut();
+            Ok(())
+        } else {
+            Err(EngineCloseError {
+                error: SluiceError::new(rc),
+                engine: Self {
+                    inner: Arc::new(inner),
+                },
+            })
+        }
     }
 
     pub fn stats(&self) -> Result<EngineStats> {

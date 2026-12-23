@@ -90,7 +90,8 @@ public:
     [[nodiscard]] const AimdConfig& config() const noexcept { return cfg_; }
 
     [[nodiscard]] uint64_t compute(const PolicySample& s) noexcept {
-        const uint64_t cur = detail::clamp_u64(s.current_limit, s.min_limit, s.max_limit);
+        const uint64_t eff_max = (s.max_limit >= s.min_limit) ? s.max_limit : s.min_limit;
+        const uint64_t cur = detail::clamp_u64(s.current_limit, s.min_limit, eff_max);
         const bool latency_high =
             (s.sample_count >= cfg_.min_samples) &&
             (s.observed_latency_us > cfg_.target_latency_us);
@@ -105,16 +106,17 @@ public:
             if (dec == cur && cur > s.min_limit) {
                 dec = cur - 1u;
             }
-            return detail::clamp_u64(dec, s.min_limit, s.max_limit);
+            return detail::clamp_u64(dec, s.min_limit, eff_max);
         }
 
         if (s.sample_count >= cfg_.min_samples &&
+            s.observed_latency_us >= 0.0 &&
             s.observed_latency_us <= cfg_.target_latency_us &&
             s.utilization >= cfg_.min_utilization &&
             s.delta_overloaded == 0u &&
             s.delta_deadline_expired == 0u) {
             return detail::clamp_u64(
-                detail::sat_add_u64(cur, cfg_.step_up), s.min_limit, s.max_limit);
+                detail::sat_add_u64(cur, cfg_.step_up), s.min_limit, eff_max);
         }
 
         return cur;
@@ -179,30 +181,30 @@ public:
     [[nodiscard]] bool initialized() const noexcept { return initialized_; }
 
     [[nodiscard]] uint64_t compute(const PolicySample& s) noexcept {
-        const uint64_t cur = detail::clamp_u64(s.current_limit, s.min_limit, s.max_limit);
+        const uint64_t eff_max = (s.max_limit >= s.min_limit) ? s.max_limit : s.min_limit;
+        const uint64_t cur = detail::clamp_u64(s.current_limit, s.min_limit, eff_max);
         const double cur_d = static_cast<double>(cur);
         const double min_d = static_cast<double>(s.min_limit);
-        const double max_d = static_cast<double>(s.max_limit);
+        const double max_d = static_cast<double>(eff_max);
 
-        if (s.sample_count < cfg_.min_samples) {
+        const bool invalid_latency =
+            std::isnan(s.observed_latency_us) || (s.observed_latency_us < 0.0);
+        if (s.sample_count < cfg_.min_samples || invalid_latency) {
             if (cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u) {
-                const double base = initialized_ ? smoothed_limit_ : cur_d;
+                const double base = initialized_ ? detail::clamp_double(smoothed_limit_, min_d, cur_d) : cur_d;
                 const double reduced = detail::clamp_double(base * cfg_.min_gradient, min_d, max_d);
                 if (initialized_) {
                     smoothed_limit_ = reduced;
                 }
-                const uint64_t reduced_u64 =
-                    (reduced >= static_cast<double>((std::numeric_limits<uint64_t>::max)()))
-                        ? s.max_limit
-                        : static_cast<uint64_t>(reduced + 0.5);
-                return detail::clamp_u64(reduced_u64, s.min_limit, s.max_limit);
+                return round_to_limit(reduced, s.min_limit, cur);
             }
             return cur;
         }
 
-        const double rtt = (s.observed_latency_us > 1.0 && std::isfinite(s.observed_latency_us))
-                               ? s.observed_latency_us
-                               : 1.0;
+        // Clamp valid non-negative latency (including +Inf spikes) into a finite positive range
+        // well above uint64_t microsecond spans so EWMA/drift arithmetic never overflows to Inf/NaN.
+        constexpr double kMaxSafeRttUs = 1.0e18;
+        const double rtt = detail::clamp_double(s.observed_latency_us, 1.0, kMaxSafeRttUs);
 
         if (!initialized_) {
             short_rtt_us_ = rtt;
@@ -212,29 +214,27 @@ public:
             return cur;
         }
 
-        short_rtt_us_ =
+        const double next_short =
             (1.0 - cfg_.ewma_short_alpha) * short_rtt_us_ + cfg_.ewma_short_alpha * rtt;
-        if (short_rtt_us_ < 1.0) {
-            short_rtt_us_ = 1.0;
-        }
+        short_rtt_us_ = detail::clamp_double(next_short, 1.0, kMaxSafeRttUs);
 
         if (short_rtt_us_ < long_rtt_us_) {
-            long_rtt_us_ =
+            const double next_long =
                 (1.0 - cfg_.ewma_long_alpha) * long_rtt_us_ + cfg_.ewma_long_alpha * short_rtt_us_;
+            long_rtt_us_ = detail::clamp_double(next_long, 1.0, kMaxSafeRttUs);
         } else {
-            long_rtt_us_ = long_rtt_us_ * cfg_.long_rtt_drift;
-            if (long_rtt_us_ > short_rtt_us_) {
-                long_rtt_us_ = short_rtt_us_;
-            }
-        }
-        if (long_rtt_us_ < 1.0) {
-            long_rtt_us_ = 1.0;
+            const double drifted = long_rtt_us_ * cfg_.long_rtt_drift;
+            long_rtt_us_ = (!std::isfinite(drifted) || drifted > short_rtt_us_)
+                               ? short_rtt_us_
+                               : detail::clamp_double(drifted, 1.0, short_rtt_us_);
         }
 
         const bool deadline_backoff =
             cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u;
+        // Divide before multiplying by tolerance so extreme tolerance never triggers Inf/Inf -> NaN.
+        const double ratio = long_rtt_us_ / short_rtt_us_;
         double gradient = detail::clamp_double(
-            (long_rtt_us_ * cfg_.tolerance) / short_rtt_us_,
+            ratio * cfg_.tolerance,
             cfg_.min_gradient,
             1.0);
         if (deadline_backoff) {
@@ -263,14 +263,22 @@ public:
         smoothed_limit_ = detail::clamp_double(
             (1.0 - cfg_.smoothing) * anchor + cfg_.smoothing * target, min_d, max_d);
 
-        const uint64_t next_u64 =
-            (smoothed_limit_ >= static_cast<double>((std::numeric_limits<uint64_t>::max)()))
-                ? s.max_limit
-                : static_cast<uint64_t>(smoothed_limit_ + 0.5);
-        return detail::clamp_u64(next_u64, s.min_limit, s.max_limit);
+        return round_to_limit(smoothed_limit_, s.min_limit, deadline_backoff ? cur : eff_max);
     }
 
 private:
+    [[nodiscard]] static uint64_t round_to_limit(
+        double val, uint64_t lo, uint64_t hi) noexcept {
+        if (!std::isfinite(val) || val <= 0.0) {
+            return lo;
+        }
+        // 2^64 (18446744073709551616.0) is the exact IEEE-754 double threshold where uint64_t
+        // conversion overflows; below it max double is 2^64 - 2048, so (val + 0.5) stays < 2^64.
+        if (val >= 18446744073709551616.0) {
+            return hi;
+        }
+        return detail::clamp_u64(static_cast<uint64_t>(val + 0.5), lo, hi);
+    }
     GradientConfig cfg_{};
     double short_rtt_us_ = 0.0;
     double long_rtt_us_ = 0.0;
@@ -449,8 +457,7 @@ public:
         }
         if (has_stepped_ &&
             cfg_.min_interval_ns > 0u &&
-            now_ns >= last_step_ns_ &&
-            (now_ns - last_step_ns_) < cfg_.min_interval_ns) {
+            (now_ns < last_step_ns_ || (now_ns - last_step_ns_) < cfg_.min_interval_ns)) {
             ++stats_.total_throttled;
             AdaptiveLaneStep out{};
             out.prev_limit = static_cast<uint32_t>(stats_.current_limit);
@@ -728,8 +735,7 @@ public:
         }
         if (has_stepped_ &&
             cfg_.min_interval_ns > 0u &&
-            now_ns >= last_step_ns_ &&
-            (now_ns - last_step_ns_) < cfg_.min_interval_ns) {
+            (now_ns < last_step_ns_ || (now_ns - last_step_ns_) < cfg_.min_interval_ns)) {
             ++stats_.total_throttled;
             AdaptiveGateStep out{};
             out.prev_budget_bytes = static_cast<int64_t>(stats_.current_limit);

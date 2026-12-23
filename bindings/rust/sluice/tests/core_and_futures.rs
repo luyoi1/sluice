@@ -391,4 +391,25 @@ fn test_committer_window_watch_and_drop_safety() {
     drop(cq_h);
     drop(cq_c);
     drop(comm);
+
+    // Regression (BLOCK-3): dropping armed OrderedCommitter + CqConsumer inside a Sluice
+    // worker callback (`SLC_ERR_WOULD_DEADLOCK`) in 100% safe Rust must neither panic
+    // nor Heap-UAF when Engine subsequently closes.
+    let lane = ResourceLane::new(&eng, 1, 0, DeadlineMode::Lazy, false).unwrap();
+    let (cq_h2, cq_c2) = CompletionQueue::new_split().unwrap();
+    let comm2 = OrderedCommitter::<u32>::new_manual_pull(&eng, 10, 2).unwrap();
+    assert!(comm2.watch_window(5, &cq_h2, 99).unwrap());
+    drop(cq_h2);
+    let flag = Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(lane.run_async(LaneClass::Fast, 0, move |_| {
+        drop(cq_c2);
+        drop(comm2);
+        Ok(())
+    }));
+    while matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    eng.request_close().unwrap();
 }

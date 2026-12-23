@@ -84,11 +84,10 @@ impl Drop for EngineInner {
         if !self.raw.is_null() {
             unsafe {
                 let _ = slc_engine_request_close(self.raw);
-                let rc = slc_engine_destroy(self.raw, 5_000);
-                // Gracefully tolerate FORK_POISONED without panicking in Drop.
-                if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_engine_destroy failed: {rc}");
-                }
+                // If dropped inside a worker callback (SLC_ERR_WOULD_DEADLOCK) or while a
+                // leaked child handle remains alive (SLC_ERR_BUSY), leak the native engine
+                // cleanly rather than panicking in Drop.
+                let _ = slc_engine_destroy(self.raw, 5_000);
             }
         }
     }
@@ -269,7 +268,7 @@ impl Drop for GateInner {
             unsafe {
                 let rc = slc_gate_destroy(self.raw);
                 if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_gate_destroy failed: {rc}");
+                    core::mem::forget(Arc::clone(&self._engine));
                 }
             }
         }
@@ -513,7 +512,7 @@ impl Drop for LaneInner {
             unsafe {
                 let rc = slc_lane_destroy(self.raw);
                 if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_lane_destroy failed: {rc}");
+                    core::mem::forget(Arc::clone(&self._engine));
                 }
             }
         }
@@ -720,7 +719,7 @@ impl ResourceLane {
         leaf: F,
     ) -> LaneRunFuture<'_, F>
     where
-        F: FnOnce(u32) -> Result<()> + Send,
+        F: FnOnce(u32) -> Result<()> + Send + 'static,
     {
         LaneRunFuture::new(self, cls, ordinal, SLC_LANE_PRIO_DEFAULT, 0, 0, leaf)
     }
@@ -969,22 +968,37 @@ impl<T: Send> OrderedCommitter<T> {
 
 impl<T> Drop for OrderedCommitter<T> {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                let rc = slc_committer_destroy(self.raw);
-                if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_committer_destroy failed: {rc}");
+        let destroyed = if !self.raw.is_null() {
+            let rc = unsafe { slc_committer_destroy(self.raw) };
+            if rc == SLC_OK || rc == SLC_ERR_FORK_POISONED {
+                self.raw = ptr::null_mut();
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if destroyed {
+            if let Ok(mut ws) = self.watch_state.lock() {
+                ws.take();
+            }
+            if !self.drain_out.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.drain_out));
+                }
+                self.drain_out = ptr::null_mut();
+            }
+        } else {
+            // C committer could not be destroyed (e.g. SLC_ERR_WOULD_DEADLOCK when dropped
+            // inside a Sluice worker callback). Intentionally leak watch_state's Arc<CqInner>,
+            // parent Arc<EngineInner>, and drain_out (`sink_ctx`) rather than risking Heap UAF.
+            core::mem::forget(Arc::clone(&self._engine));
+            if let Ok(mut ws) = self.watch_state.lock() {
+                if let Some((cq_inner, _)) = ws.take() {
+                    core::mem::forget(cq_inner);
                 }
             }
-        }
-        if let Ok(mut ws) = self.watch_state.lock() {
-            ws.take();
-        }
-        if !self.drain_out.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.drain_out));
-            }
-            self.drain_out = ptr::null_mut();
         }
     }
 }
@@ -1046,7 +1060,7 @@ impl Drop for TaskGroup {
             unsafe {
                 let rc = slc_group_destroy(self.raw);
                 if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_group_destroy failed: {rc}");
+                    core::mem::forget(Arc::clone(&self._engine));
                 }
             }
         }
@@ -1103,7 +1117,8 @@ impl Drop for Timer {
             unsafe {
                 let rc = slc_timer_destroy(self.raw);
                 if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    debug_assert_eq!(rc, SLC_OK, "slc_timer_destroy failed: {rc}");
+                    core::mem::forget(self._cq.clone());
+                    core::mem::forget(Arc::clone(&self._engine));
                 }
             }
         }
@@ -1157,21 +1172,44 @@ impl Drop for CqInner {
                 user_ctx: ptr::null_mut(),
                 user_tag: 0,
             }; 32];
-            loop {
-                let mut flags = 0u32;
-                let n = slc_cq_drain(cq, evs.as_mut_ptr(), evs.len(), &mut flags);
-                if n == 0 && (flags & SLC_CQ_FLAG_MORE) == 0 {
-                    break;
+            const MAX_DESTROY_RETRIES: u32 = 5_128; // 64 spins + 64 yields + ~5s sleep
+            let mut spins = 0u32;
+            let rc = loop {
+                loop {
+                    let mut flags = 0u32;
+                    let n = slc_cq_drain(cq, evs.as_mut_ptr(), evs.len(), &mut flags);
+                    if n == 0 && (flags & (SLC_CQ_FLAG_MORE | SLC_CQ_FLAG_TRANSIENT_EMPTY)) == 0 {
+                        break;
+                    }
+                    if n == 0 && (flags & SLC_CQ_FLAG_TRANSIENT_EMPTY) != 0 {
+                        core::hint::spin_loop();
+                        break;
+                    }
                 }
-            }
-            let rc = slc_cq_destroy(cq);
-            if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                debug_assert_eq!(rc, SLC_OK, "slc_cq_destroy failed: {rc}");
-            }
-            // Strictly after slc_cq_destroy() == SLC_OK, reclaim any remaining owned CQ nodes.
-            if let Ok(mut nodes) = self.owned_nodes.lock() {
-                for addr in nodes.drain(..) {
-                    drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                let rc = slc_cq_destroy(cq);
+                match rc {
+                    SLC_OK | SLC_ERR_FORK_POISONED => break rc,
+                    SLC_ERR_BUSY if spins < MAX_DESTROY_RETRIES => {
+                        if spins < 64 {
+                            core::hint::spin_loop();
+                        } else if spins < 128 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        spins += 1;
+                    }
+                    other => break other,
+                }
+            };
+            // Strictly after slc_cq_destroy() == SLC_OK (or FORK_POISONED), reclaim owned CQ nodes.
+            // If destroy could not complete (e.g. WOULD_DEADLOCK inside worker callback), leak
+            // owned_nodes intentionally rather than risking Heap UAF.
+            if rc == SLC_OK || rc == SLC_ERR_FORK_POISONED {
+                if let Ok(mut nodes) = self.owned_nodes.lock() {
+                    for addr in nodes.drain(..) {
+                        drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                    }
                 }
             }
         }

@@ -456,6 +456,12 @@ void test_checked_node_disarm_and_precedence() {
         W18_CHECK(!busy.has_value() && busy.error() == Error::busy);
         W18_CHECK(!probe.is_in_flight());
 
+        // Disarming an idle probe CheckedCqNode MUST return false without disarming `checked`.
+        auto d_probe = comm.disarm_window_watch(probe);
+        W18_CHECK(d_probe.has_value() && !*d_probe);
+        W18_CHECK(!probe.is_in_flight());
+        W18_CHECK(checked.is_in_flight());
+
         // Checked disarm clears checked.is_in_flight() so reuse and destruction succeed cleanly.
         auto d1 = comm.disarm_window_watch(checked);
         W18_CHECK(d1.has_value() && *d1);

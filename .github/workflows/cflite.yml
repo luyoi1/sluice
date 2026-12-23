@@ -4,6 +4,8 @@ on:
   pull_request:
     branches: [main, 'release/v*']
     paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
       - 'src/**'
       - 'include/**'
       - 'tests/fuzz/**'
@@ -16,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: 'Fuzz duration per target (seconds)'
+        description: 'Total fuzz budget across targets (seconds)'
         required: false
         default: '120'
         type: string
@@ -46,6 +48,7 @@ jobs:
         id: build
         uses: google/clusterfuzzlite/actions/build_fuzzers@v1
         with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           language: c++
           sanitizer: ${{ matrix.sanitizer }}
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Exhaustive BFS state-space model checker for SLUICE_1.5 OrderedCommitterCore
+Exhaustive BFS state-space model checker for SLUICE_1.5 / SLUICE_1.8 OrderedCommitterCore
 (unbounded streaming, MANUAL_PULL 4-state sink, ENGINE_P0 embedded TaskNode,
-three-state engine closing, dual DONE registration slots, and three-lifetime
-retirement protocol).
+three-state engine closing, dual DONE registration slots, one-shot producer
+window-entry watch, and three-lifetime retirement protocol).
 
-4 mandatory scenarios, 11 invariants, 7 --self-test mutations.
+6 mandatory scenarios, 13 invariants, 15 --self-test mutations.
 Budget: MAX_STATES_PER_SCENARIO = 500_000, total < 1_500_000.
 """
 

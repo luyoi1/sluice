@@ -597,6 +597,10 @@ static int cq_init(PySluiceCQ *self, PyObject *args, PyObject *kwds) {
         PyErr_SetString(PyExc_RuntimeError, "CompletionQueue is already initialized");
         return -1;
     }
+    if (kwds != NULL && PyDict_Size(kwds) != 0) {
+        PyErr_SetString(PyExc_TypeError, "CompletionQueue() takes no keyword arguments");
+        return -1;
+    }
     if (!PyArg_ParseTuple(args, ":CompletionQueue")) {
         return -1;
     }

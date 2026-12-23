@@ -502,14 +502,14 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         for (const auto& b : snap.circuit_breakers) {
             st.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.state)});
             inflight.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.half_open_inflight)});
-            gen.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.open_gen)});
-            to_open.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.transitions_to_open)});
-            to_closed.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.transitions_to_closed)});
-            rej_open.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.rejected_open)});
-            rej_ho.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.rejected_half_open_full)});
-            p_ok.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.probes_succeeded)});
-            p_fail.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.probes_failed)});
-            p_abort.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.probes_aborted)});
+            gen.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.open_gen)});
+            to_open.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.transitions_to_open)});
+            to_closed.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.transitions_to_closed)});
+            rej_open.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.rejected_open)});
+            rej_ho.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.rejected_half_open_full)});
+            p_ok.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_succeeded)});
+            p_fail.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_failed)});
+            p_abort.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_aborted)});
         }
         push_gauge("sluice.control.circuit_breaker.state", "CircuitBreaker state (0=closed, 1=open, 2=half_open).", "1", std::move(st));
         push_gauge("sluice.control.circuit_breaker.half_open_inflight", "Active HalfOpen probes.", "1", std::move(inflight));

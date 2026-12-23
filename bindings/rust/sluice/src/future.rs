@@ -297,7 +297,7 @@ impl Drop for GateAcquireFuture<'_> {
  * -------------------------------------------------------------------------- */
 pub struct LaneRunFuture<'l, F>
 where
-    F: FnOnce(u32) -> Result<()> + Send,
+    F: FnOnce(u32) -> Result<()> + Send + 'static,
 {
     lane: &'l ResourceLane,
     cls: LaneClass,
@@ -315,9 +315,9 @@ where
     _pin: PhantomPinned,
 }
 
-unsafe impl<F: FnOnce(u32) -> Result<()> + Send> Send for LaneRunFuture<'_, F> {}
+unsafe impl<F: FnOnce(u32) -> Result<()> + Send + 'static> Send for LaneRunFuture<'_, F> {}
 
-impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
+impl<'l, F: FnOnce(u32) -> Result<()> + Send + 'static> LaneRunFuture<'l, F> {
     pub fn new(
         lane: &'l ResourceLane,
         cls: LaneClass,
@@ -390,7 +390,7 @@ impl<'l, F: FnOnce(u32) -> Result<()> + Send> LaneRunFuture<'l, F> {
     }
 }
 
-impl<F: FnOnce(u32) -> Result<()> + Send> Future for LaneRunFuture<'_, F> {
+impl<F: FnOnce(u32) -> Result<()> + Send + 'static> Future for LaneRunFuture<'_, F> {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -474,7 +474,7 @@ impl<F: FnOnce(u32) -> Result<()> + Send> Future for LaneRunFuture<'_, F> {
     }
 }
 
-impl<F: FnOnce(u32) -> Result<()> + Send> Drop for LaneRunFuture<'_, F> {
+impl<F: FnOnce(u32) -> Result<()> + Send + 'static> Drop for LaneRunFuture<'_, F> {
     fn drop(&mut self) {
         let this: *mut Self = self as *mut Self;
         unsafe {

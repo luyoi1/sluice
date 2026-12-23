@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, cast
 import weakref
 
 from . import (
@@ -323,7 +323,11 @@ class _WindowWatchCancelHandle:
 
 
 class AsyncCompletionQueue:
-    """Binds a Sluice CompletionQueue wake fd to an asyncio event loop."""
+    """Binds a Sluice CompletionQueue wake fd to an asyncio event loop.
+
+    Note: user_tag values with top 16 bits == 0x534C (0x534C_0000_0000_0000..0x534C_FFFF_FFFF_FFFF)
+    are reserved for bridge-managed awaitables when sharing `ac.cq` with raw primitives.
+    """
 
     def __init__(
         self,
@@ -371,18 +375,17 @@ class AsyncCompletionQueue:
         return self._cq.stats()
 
     def _alloc_op_id(self) -> int:
-        seq = self._next_op_id & _BRIDGE_SEQ_MASK
-        if seq == 0:
-            seq = 1
-        op_id = _BRIDGE_TAG_PREFIX | seq
-        if op_id == _INTERNAL_FENCE_TAG:
-            seq = 1
+        while True:
+            seq = self._next_op_id & _BRIDGE_SEQ_MASK
+            if seq == 0:
+                seq = 1
             op_id = _BRIDGE_TAG_PREFIX | seq
-        next_seq = (seq + 1) & _BRIDGE_SEQ_MASK
-        if next_seq == 0:
-            next_seq = 1
-        self._next_op_id = next_seq
-        return op_id
+            next_seq = (seq + 1) & _BRIDGE_SEQ_MASK
+            if next_seq == 0:
+                next_seq = 1
+            self._next_op_id = next_seq
+            if op_id not in self._inflight:
+                return op_id
 
     def _register_op(
         self, box: Any, target: Any, kind_tag: str
@@ -472,7 +475,7 @@ class AsyncCompletionQueue:
         if lease is not None:
             return lease
         fut = self._register_op(box, gate, "gate")
-        return await fut
+        return cast(Lease, await fut)
 
     async def acquire_permit(
         self,
@@ -499,7 +502,7 @@ class AsyncCompletionQueue:
         if permit is not None:
             return permit
         fut = self._register_op(box, lane, "lane")
-        return await fut
+        return cast(Permit, await fut)
 
     async def sleep_ms(
         self, engine: Engine, delay_ms: int, *, trace_id: int = 0

@@ -57,6 +57,52 @@ inline void timer_coro_dispatch_trampoline(void* user_ctx,
     }
 }
 
+inline void timer_cpu_relax() noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__))
+    __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+/**
+ * Destroys a timer handle, waiting up to 5s with CPU-relax backoff when a
+ * callback/coro timer returns transient SLC_ERR_BUSY while slc-timer finishes
+ * its post-callback epilogue (--callback_inflight_) on a legal caller thread.
+ * CQ timers return SLC_ERR_BUSY immediately because the caller owns CQ draining.
+ */
+[[nodiscard]] inline slc_err_t destroy_timer_wait_inflight(slc_timer_t h,
+                                                           TimerMode mode) noexcept {
+    slc_err_t rc = slc_timer_destroy(h);
+    if (rc != SLC_ERR_BUSY ||
+        (mode != TimerMode::callback && mode != TimerMode::coro)) {
+        return rc;
+    }
+    constexpr uint32_t kForbiddenFlags =
+        SLC_THREAD_CTX_IN_WORKER | SLC_THREAD_CTX_IN_CALLBACK | SLC_THREAD_CTX_IN_TIMER;
+    if ((slc_thread_context_flags() & kForbiddenFlags) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    constexpr uint64_t kMaxSpinWaitNs = 5'000'000'000ULL;
+    const uint64_t deadline_ns = slc_monotonic_now_ns() + kMaxSpinWaitNs;
+    uint32_t pause_iters = 1u;
+    while (rc == SLC_ERR_BUSY) {
+        for (uint32_t i = 0u; i < pause_iters; ++i) {
+            timer_cpu_relax();
+        }
+        if (pause_iters < 512u) {
+            pause_iters <<= 1u;
+        }
+        rc = slc_timer_destroy(h);
+        if (rc != SLC_ERR_BUSY || slc_monotonic_now_ns() >= deadline_ns) {
+            break;
+        }
+    }
+    return rc;
+}
+
 } // namespace detail
 
 /**
@@ -170,7 +216,7 @@ public:
     Timer& operator=(Timer&& other) noexcept {
         if (this != &other) {
             if (handle_ != nullptr) {
-                const slc_err_t rc = slc_timer_destroy(handle_);
+                const slc_err_t rc = detail::destroy_timer_wait_inflight(handle_, mode_);
                 if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                     detail::fatal_dtor_error("Timer::operator=", from_raw_error(rc));
                 }
@@ -187,7 +233,7 @@ public:
 
     ~Timer() noexcept {
         if (handle_ != nullptr) {
-            const slc_err_t rc = slc_timer_destroy(handle_);
+            const slc_err_t rc = detail::destroy_timer_wait_inflight(handle_, mode_);
             if (rc != SLC_OK && rc != SLC_ERR_FORK_POISONED) {
                 detail::fatal_dtor_error("Timer", from_raw_error(rc));
             }
@@ -322,7 +368,12 @@ public:
         if (cancel_rc != SLC_OK && cancel_rc != SLC_ERR_FORK_POISONED) {
             return from_raw_error(cancel_rc);
         }
-        return destroy();
+        const slc_err_t rc = detail::destroy_timer_wait_inflight(handle_, mode_);
+        if (rc == SLC_OK) {
+            handle_ = nullptr;
+            mode_ = TimerMode::none;
+        }
+        return status_from_raw(rc);
     }
 
     /// Replaces the owned handle; on failure, preserves ownership of both handles.

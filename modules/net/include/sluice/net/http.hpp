@@ -944,7 +944,7 @@ public:
     ///   - In-flight requests finish cleanly and emit Connection: close
     /// Note: to make MetricsHealthRouter `/readyz` / `/healthz` reflect this server's drain state,
     /// pass the same DrainCoordinator* to both `HttpEndpointServer` and `MetricsHealthRouter` (or
-    /// wire `router.set_drain_coordinator(&server.drain_coordinator())`); if fresh readiness probes
+    /// wire `router.drain = &server.drain_coordinator()`); if fresh readiness probes
     /// must receive HTTP 503 during drain, expose `/readyz` on a separately admitted management server.
     bool begin_drain(uint64_t grace_timeout_ms = 0u) noexcept {
         return active_drain().begin_drain(grace_timeout_ms);

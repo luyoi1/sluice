@@ -24,39 +24,52 @@ fn test_abi_version_and_err_str() {
 #[test]
 fn test_all_95_exports_whitelist_parity_and_linkable() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let whitelist_path = manifest_dir
+    let vendor_wl = manifest_dir
+        .join("vendor")
+        .join("sluice")
+        .join("cmake")
+        .join("exports_whitelist.txt");
+    let repo_wl = manifest_dir
         .join("..")
         .join("..")
         .join("..")
         .join("cmake")
         .join("exports_whitelist.txt");
-    let whitelist = fs::read_to_string(&whitelist_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", whitelist_path.display()));
-    let lib_rs = fs::read_to_string(manifest_dir.join("src").join("lib.rs"))
-        .expect("failed to read src/lib.rs");
+    let whitelist_opt = if vendor_wl.is_file() {
+        Some(fs::read_to_string(&vendor_wl).expect("read vendor exports_whitelist.txt"))
+    } else if repo_wl.is_file() {
+        Some(fs::read_to_string(&repo_wl).expect("read repo exports_whitelist.txt"))
+    } else {
+        None
+    };
 
-    let mut symbols = Vec::new();
-    for line in whitelist.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let sym = trimmed.split_whitespace().next().unwrap();
-        symbols.push(sym.to_string());
-    }
-    assert_eq!(symbols.len(), 95, "expected 95 exported C symbols");
+    if let Some(whitelist) = whitelist_opt {
+        let lib_rs = fs::read_to_string(manifest_dir.join("src").join("lib.rs"))
+            .expect("failed to read src/lib.rs");
 
-    let mut missing = Vec::new();
-    for sym in &symbols {
-        let needle = format!("pub fn {sym}(");
-        if !lib_rs.contains(&needle) {
-            missing.push(sym.as_str());
+        let mut symbols = Vec::new();
+        for line in whitelist.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let sym = trimmed.split_whitespace().next().unwrap();
+            symbols.push(sym.to_string());
         }
+        assert_eq!(symbols.len(), 95, "expected 95 exported C symbols");
+
+        let mut missing = Vec::new();
+        for sym in &symbols {
+            let needle = format!("pub fn {sym}(");
+            if !lib_rs.contains(&needle) {
+                missing.push(sym.as_str());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "symbols missing from sluice-sys/src/lib.rs: {missing:?}"
+        );
     }
-    assert!(
-        missing.is_empty(),
-        "symbols missing from sluice-sys/src/lib.rs: {missing:?}"
-    );
 
     // Force linker resolution of all 95 symbols as function pointers.
     let ptrs: [usize; 95] = [

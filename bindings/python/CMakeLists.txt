@@ -19,7 +19,26 @@ if(_slc_py_gil_disabled STREQUAL "1")
             "automatic python313t.lib discovery, or pass -DPython3_LIBRARY=<path/to/python313t.lib>."
         )
     endif()
-    set(Python3_FIND_ABI "ANY" "ANY" "ANY")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
+        # CMake 3.30+ defines Python3_FIND_ABI as a 4-tuple (pydebug, pymalloc, unicode, gil_disabled);
+        # omitting the 4th element defaults gil_disabled to OFF and rejects free-threaded 3.13t+.
+        set(Python3_FIND_ABI "ANY" "ANY" "ANY" "ANY")
+    else()
+        # CMake < 3.30 only knows a 3-tuple without "t"; leave Python3_FIND_ABI unset and seed
+        # Python3_INCLUDE_DIR from sysconfig so include/python3.13t is discovered cleanly on POSIX.
+        unset(Python3_FIND_ABI)
+        if(NOT Python3_INCLUDE_DIR)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c "import sysconfig; print(sysconfig.get_path('include') or '')"
+                OUTPUT_VARIABLE _slc_py_inc_dir
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            if(_slc_py_inc_dir AND EXISTS "${_slc_py_inc_dir}/Python.h")
+                set(Python3_INCLUDE_DIR "${_slc_py_inc_dir}")
+            endif()
+        endif()
+    endif()
 endif()
 find_package(Python3 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
 

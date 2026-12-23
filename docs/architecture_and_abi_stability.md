@@ -143,9 +143,9 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_op_lifecycle.py` | End-to-end `ByteGate` / `ResourceLane` / Token Mode / `ACTIVE` deadline / CQ lifecycle (mirrors `op_lifecycle.tla`) | 24 | — | 12 |
 | `formal/check_byte_gate.py` | `ByteGateCore`: fast-reserve isolation, `try_resize_lease`, `GroupCancelSnapshotTable` + overflow chain, 2-pass group cancel | 4 | 7 | 10 |
 | `formal/check_task_group.py` | `GroupCore`: `Open → Sealed → Drained`, `cancel_seq_` seqlock microsteps, `MinOrdinalError`, fork/re-entry guards | 4 | 7 | 10 |
-| `formal/check_committer_lifecycle.py` | `SLUICE_1.5` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, 3-lifetime retire | 4 | 11 | 7 |
+| `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, one-shot window watch, 3-lifetime retire | 6 | 13 | 15 |
 | `formal/check_resize_lifecycle.py` | `SLUICE_1.5` online `try_resize_lease`, `set_budget`, and Token-Mode `set_limit` | 6 | 9 | 10 |
-| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 3 | 5 | 8 |
+| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 5 | 5 | 11 |
 | `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, fork poison | 4 | 6 | 8 |
 | `formal/check_timer_heap.py` | `TimerHeap`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch | 4 | 6 | 8 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |

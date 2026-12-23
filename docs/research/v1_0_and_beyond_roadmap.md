@@ -78,7 +78,7 @@ Original pre-research was anchored at `v0.8.0`. At the `v0.13.0` transitional st
 
 ## Track 2: Cross-Language Safe Bindings via Pure C99 ABI
 
-**Core Principle**: Bindings live in **optional `bindings/` subprojects** (default `OFF`) or separate repositories/packages linking solely against `Sluice::c` (`libsluice`, `SLUICE_1.0..1.7` C99 ABI). Zero foreign-language runtime dependencies ever enter `libsluice`.
+**Core Principle**: Bindings live in **optional `bindings/` subprojects** (default `OFF`) or separate repositories/packages linking solely against `Sluice::c` (`libsluice`, `SLUICE_1.0..1.8` C99 ABI). Zero foreign-language runtime dependencies ever enter `libsluice`.
 
 ### 2.1 Rust (`sluice-sys` + Safe `sluice` + Tokio CQ Bridge)
 
@@ -98,7 +98,7 @@ Original pre-research was anchored at `v0.8.0`. At the `v0.13.0` transitional st
 
 ### 2.2 Python 3.10+ & 3.13t / 3.14t Free-Threaded (In-Tree Pure C11 `bindings/python/`)
 
-- **Landed in `v0.12.0` (`-DSLUICE_BUILD_PYTHON=ON`, default `OFF`, also standalone)**: Instead of an external `nanobind` package, Sluice ships an in-tree **zero-dependency pure C11 CPython C-API extension** (`bindings/python/`, target `_sluice_ext`) wrapping `SLUICE_1.0..1.7` with zero external Python dependencies (stdlib only).
+- **Landed in `v0.12.0` (`-DSLUICE_BUILD_PYTHON=ON`, default `OFF`, also standalone)**: Instead of an external `nanobind` package, Sluice ships an in-tree **zero-dependency pure C11 CPython C-API extension** (`bindings/python/`, target `_sluice_ext`) wrapping `SLUICE_1.0..1.8` with zero external Python dependencies (stdlib only).
 - **Free-Threaded (`PEP 703` / `PEP 779`) & Subinterpreter Safety**:
   - Uses PEP 489 multi-phase initialization and declares `Py_MOD_GIL_NOT_USED` so CPython 3.13t/3.14t does not silently re-enable the GIL on import.
   - Does **not** define `Py_LIMITED_API`; pairs short, non-detaching leaf-level `Py_BEGIN_CRITICAL_SECTION` regions with a 64-bit lock-free atomic handle guard (`CLOSING | CLOSED | active_calls`) around GIL-released C calls.

@@ -1051,6 +1051,33 @@ void test_graceful_drain(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
             NET_TEST_CHECK(!r_res.has_value());
         }
 
+        // Regression (BLOCK-2): with active_fds == 0 and active_ops == 0, a coroutine suspended
+        // on loop.cq_dispatcher() (active C slc_cq_t binding, then queued C CQ event after seal)
+        // MUST keep drain_until_idle() non-idle until drained, and allow clean loop.shutdown().
+        {
+            auto grp_r = cxx::TaskGroup::create(eng, cxx::LaneClass::fast, 0u);
+            NET_TEST_CHECK(grp_r.has_value());
+            auto wait_grp = [](cxx::TaskGroup& g, NetLoop& lp) noexcept
+                -> cxx::coro::ExpectedTask<void> {
+                co_return co_await cxx::coro::wait_drained(g, lp.cq_dispatcher());
+            };
+            TaskRunner<cxx::Status> g_task;
+            g_task.start(wait_grp(*grp_r, loop));
+            NET_TEST_CHECK(!g_task.is_done());
+
+            // Unsealed group holds active CQ binding + CoroCqUsageGuard -> must timeout, not ok!
+            const cxx::Status cq_busy = loop.drain_until_idle(15u);
+            NET_TEST_CHECK(!cq_busy && cq_busy.error() == cxx::Error::timeout);
+            NET_TEST_CHECK(!g_task.is_done());
+
+            // Seal group -> posts SLC_CQ_EVENT_GROUP_DRAINED into C slc_cq_t (0 active fds/ops).
+            // drain_until_idle() MUST pump poll_once() and resume g_task before returning ok.
+            NET_TEST_CHECK(grp_r->seal().has_value());
+            NET_TEST_CHECK(loop.drain_until_idle(500u).has_value());
+            NET_TEST_CHECK(g_task.is_done());
+            NET_TEST_CHECK(g_task.take_result().has_value());
+        }
+
         NET_TEST_CHECK(loop.shutdown().has_value());
     }
 }

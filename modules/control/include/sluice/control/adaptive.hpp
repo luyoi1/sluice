@@ -191,7 +191,11 @@ public:
                 if (initialized_) {
                     smoothed_limit_ = reduced;
                 }
-                return detail::clamp_u64(static_cast<uint64_t>(reduced + 0.5), s.min_limit, s.max_limit);
+                const uint64_t reduced_u64 =
+                    (reduced >= static_cast<double>((std::numeric_limits<uint64_t>::max)()))
+                        ? s.max_limit
+                        : static_cast<uint64_t>(reduced + 0.5);
+                return detail::clamp_u64(reduced_u64, s.min_limit, s.max_limit);
             }
             return cur;
         }

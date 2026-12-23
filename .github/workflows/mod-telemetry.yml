@@ -5,11 +5,13 @@ on:
     branches: [main, 'release/v*']
     paths:
       - 'modules/telemetry/**'
+      - 'modules/control/**'
       - 'modules/CMakeLists.txt'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'include/**'
       - 'src/**'
+      - 'tests/packaging/**'
       - 'tests/scripts/test_install_package.sh'
       - 'tools/sluice_trace_analyze.py'
       - '.github/workflows/_reusable-module-ci.yml'
@@ -18,11 +20,13 @@ on:
     branches: [main, 'release/v*']
     paths:
       - 'modules/telemetry/**'
+      - 'modules/control/**'
       - 'modules/CMakeLists.txt'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'include/**'
       - 'src/**'
+      - 'tests/packaging/**'
       - 'tests/scripts/test_install_package.sh'
       - 'tools/sluice_trace_analyze.py'
       - '.github/workflows/_reusable-module-ci.yml'

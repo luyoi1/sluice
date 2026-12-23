@@ -1,4 +1,10 @@
 #include <sluice/telemetry.hpp>
+#if defined(SLUICE_TELEMETRY_TEST_HAS_CONTROL)
+#include <sluice/control/adaptive.hpp>
+#include <sluice/control/circuit_breaker.hpp>
+#include <sluice/control/gcra.hpp>
+#include <sluice/control/retry_budget.hpp>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -304,6 +310,12 @@ int main() {
           "UINT64_MAX clamps to INT64_MAX");
 
     TelemetrySnapshot edge_snap;
+    CircuitBreakerSnapshot edge_cb{};
+    edge_cb.state = 1u;
+    edge_cb.open_gen = (std::numeric_limits<uint64_t>::max)();
+    edge_cb.transitions_to_open = (std::numeric_limits<uint64_t>::max)();
+    edge_cb.rejected_open = (std::numeric_limits<uint64_t>::max)();
+    edge_snap.add_circuit_breaker("edge_cb", edge_cb);
     GcraRateLimiterSnapshot edge_gcra{};
     edge_gcra.rate_units = 1u;
     edge_gcra.burst_units = (std::numeric_limits<uint64_t>::max)();
@@ -315,9 +327,48 @@ int main() {
     const std::string edge_otlp = format_otlp_metrics_json(edge_snap);
     check(edge_otlp.find("\"-1\"") == std::string::npos, "OTLP JSON saturates UINT64_MAX without negative wrap");
     PftraceStreamWriter edge_sw;
+    edge_sw.record_circuit_breaker_stats(7999u, 2u, edge_cb);
     edge_sw.record_gcra_rate_limiter_stats(8000u, 2u, edge_gcra);
     edge_sw.record_adaptive_controller_stats(8001u, 2u, edge_adapt);
     check(!edge_sw.take().empty(), "Perfetto stream writer handles extreme control snapshots cleanly");
+
+#if defined(SLUICE_TELEMETRY_TEST_HAS_CONTROL)
+    {
+        sluice::control::CircuitBreakerStats real_cb{};
+        real_cb.state = sluice::control::BreakerState::open;
+        real_cb.open_gen = 9u;
+        real_cb.rejected_open = 42u;
+        const CircuitBreakerSnapshot cb_s = to_circuit_breaker_snapshot(real_cb);
+        check(cb_s.state == 1u && cb_s.open_gen == 9u && cb_s.rejected_open == 42u,
+              "real CircuitBreakerStats SFINAE parity");
+
+        sluice::control::RetryBudgetStats real_rb{};
+        real_rb.tokens = 77u;
+        real_rb.retries_rejected = 3u;
+        const RetryBudgetSnapshot rb_s = to_retry_budget_snapshot(real_rb);
+        check(rb_s.tokens == 77u && rb_s.retries_rejected == 3u, "real RetryBudgetStats SFINAE parity");
+
+        sluice::control::GcraStats real_gcra{};
+        real_gcra.rate_units = 500u;
+        real_gcra.debt_ns = 1234u;
+        real_gcra.remaining_burst_units = 19u;
+        const GcraRateLimiterSnapshot gc_s = to_gcra_rate_limiter_snapshot(real_gcra);
+        check(gc_s.rate_units == 500u && gc_s.debt_ns == 1234u && gc_s.remaining_burst_units == 19u,
+              "real GcraStats SFINAE parity");
+
+        sluice::control::AdaptiveControllerStats real_ac{};
+        real_ac.current_limit = 64u;
+        real_ac.prev_limit = 32u;
+        real_ac.fast_reserve = 16u;
+        real_ac.total_steps = 10u;
+        real_ac.total_applied = 4u;
+        real_ac.total_throttled = 6u;
+        const AdaptiveControllerSnapshot ac_s = to_adaptive_controller_snapshot(real_ac);
+        check(ac_s.current_limit == 64u && ac_s.prev_limit == 32u && ac_s.fast_reserve == 16u &&
+                  ac_s.total_steps == 10u && ac_s.total_applied == 4u && ac_s.total_throttled == 6u,
+              "real AdaptiveControllerStats SFINAE parity");
+    }
+#endif
 
     std::printf("PASS: test_telemetry_module_snapshots (prom=%zuB, otlp_json=%zuB, otlp_pb=%zuB, pf=%zuB)\n",
                 prom.size(), otlp_json.size(), otlp_pb.size(), batch_pf.size());

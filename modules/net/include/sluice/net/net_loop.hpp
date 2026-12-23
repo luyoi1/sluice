@@ -324,13 +324,30 @@ public:
     [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return reactor_.kevent_wake_count(); }
 
 private:
+    [[nodiscard]] bool is_cq_idle() const noexcept {
+        if (!cq_disp_.is_adapter_idle()) {
+            return false;
+        }
+        const cxx::CqRef cq = cq_disp_.cq_ref();
+        if (!cq.valid()) {
+            return true;
+        }
+        const auto st = cq.stats();
+        if (!st) {
+            return false;
+        }
+        return st->pending_events == 0u && st->active_bindings == 0u;
+    }
+
     [[nodiscard]] bool is_drain_idle(const DrainCoordinator* drain) noexcept {
         return reactor_.active_fds() == 0u &&
                reactor_.active_ops() == 0u &&
                !reactor_.has_draining_slots() &&
                !reactor_.has_local_ready() &&
                !reactor_.has_pending_cross_thread_work() &&
-               !cq_disp_.has_more_or_deferred() &&
+               reactor_.inflight_external_refs() == 0u &&
+               !reactor_.is_wake_pending_seq_cst() &&
+               is_cq_idle() &&
                (drain == nullptr || drain->inflight() == 0u);
     }
 

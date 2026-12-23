@@ -28,7 +28,8 @@
       "description": "Build opt-in Sluice::micro module"
     },
     "net": {
-      "description": "Build opt-in Sluice::net module"
+      "description": "Build opt-in Sluice::net module",
+      "supports": "(linux | osx | windows) & !uwp"
     },
     "telemetry": {
       "description": "Build opt-in Sluice::telemetry header-only exporters (Prometheus/OTLP/Perfetto)"

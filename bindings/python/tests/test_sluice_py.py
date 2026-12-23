@@ -1934,6 +1934,8 @@ class TestTaskGroupAndTyping(unittest.TestCase):
                 # Regression 3A-B4: dropping standalone CQ while watch/group pending must not hang/spin.
                 import gc
                 t0 = time.monotonic()
+                with self.assertRaises(TypeError):
+                    CompletionQueue(unexpected=1)  # type: ignore[call-arg]
                 cq_drop1 = CompletionQueue()
                 grp_drop = sluice.TaskGroup(eng)
                 grp_drop.notify_on_drained(cq_drop1, user_tag=77)

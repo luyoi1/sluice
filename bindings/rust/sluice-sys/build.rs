@@ -93,46 +93,75 @@ fn find_vendored_source_root(manifest_dir: &Path) -> Option<PathBuf> {
     })
 }
 
+fn emit_rerun_if_changed_tree(path: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    if path.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+            paths.sort();
+            for child in paths {
+                emit_rerun_if_changed_tree(&child);
+            }
+        }
+    }
+}
+
 fn build_vendored(manifest_dir: &Path) -> PathBuf {
     let src_root = find_vendored_source_root(manifest_dir).unwrap_or_else(|| {
         panic!(
-            "sluice-sys `vendored` feature enabled, but Sluice CMake source tree was not found under {}/vendor/sluice or repo root",
+            "sluice-sys `vendored` feature enabled, but Sluice CMake source tree was not found under {}/vendor/sluice or repo root (run `python3 bindings/rust/scripts/stage_vendor.py` before `cargo package`)",
             manifest_dir.display()
         )
     });
 
-    println!(
-        "cargo:rerun-if-changed={}",
-        src_root.join("CMakeLists.txt").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        src_root.join("cmake").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        src_root.join("modules").join("CMakeLists.txt").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        src_root.join("include").join("sluice").join("sluice_c.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        src_root.join("src").display()
-    );
+    emit_rerun_if_changed_tree(&src_root.join("CMakeLists.txt"));
+    emit_rerun_if_changed_tree(&src_root.join("cmake"));
+    emit_rerun_if_changed_tree(&src_root.join("modules").join("CMakeLists.txt"));
+    emit_rerun_if_changed_tree(&src_root.join("include").join("sluice"));
+    emit_rerun_if_changed_tree(&src_root.join("src"));
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let build_dir = out_dir.join("sluice-vendored-build");
     let profile = env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
-    let build_type = if profile == "debug" { "Debug" } else { "Release" };
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let is_win_msvc = target_os == "windows" && target_env == "msvc";
+
+    // On *-pc-windows-msvc, rustc always links the non-debug CRT (/MD or /MT under +crt-static)
+    // even when PROFILE=debug; building CMake in Debug would emit /MDd and _CrtDbgReportW.
+    let build_type = if is_win_msvc || profile != "debug" {
+        "Release"
+    } else {
+        "Debug"
+    };
 
     let mut cfg_cmd = Command::new("cmake");
-    if env::var_os("CMAKE_GENERATOR").is_none() && target_os == "windows" && target_env == "gnu" {
-        cfg_cmd.arg("-G").arg("Ninja");
+    if env::var_os("CMAKE_GENERATOR").is_none() {
+        if target_os == "windows" && target_env == "gnu" {
+            cfg_cmd.arg("-G").arg("Ninja");
+        } else if is_win_msvc {
+            let vs_arch = match target_arch.as_str() {
+                "x86_64" => Some("x64"),
+                "aarch64" => Some("ARM64"),
+                "x86" => Some("Win32"),
+                _ => None,
+            };
+            if let Some(arch) = vs_arch {
+                cfg_cmd.arg("-A").arg(arch);
+            }
+        }
+    }
+    if is_win_msvc {
+        let crt_static = target_features.split(',').any(|f| f.trim() == "crt-static");
+        let msvc_rt = if crt_static {
+            "MultiThreaded"
+        } else {
+            "MultiThreadedDLL"
+        };
+        cfg_cmd.arg(format!("-DCMAKE_MSVC_RUNTIME_LIBRARY={msvc_rt}"));
     }
     cfg_cmd
         .arg("-S")

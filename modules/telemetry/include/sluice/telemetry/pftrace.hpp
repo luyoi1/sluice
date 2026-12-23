@@ -462,9 +462,9 @@ public:
         emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 2u, "half_open_inflight", 2u,
                      static_cast<int64_t>(s.half_open_inflight));
         emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 3u, "rejected_open", 2u,
-                     static_cast<int64_t>(s.rejected_open));
+                     detail::clamp_u64_to_i64(s.rejected_open));
         emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 4u, "transitions_to_open", 2u,
-                     static_cast<int64_t>(s.transitions_to_open));
+                     detail::clamp_u64_to_i64(s.transitions_to_open));
     }
 
     template <typename StatsT>
@@ -669,9 +669,9 @@ public:
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 2u, "half_open_inflight", 2u,
                                     static_cast<int64_t>(s.half_open_inflight)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 3u, "rejected_open", 2u,
-                                    static_cast<int64_t>(s.rejected_open)});
+                                    detail::clamp_u64_to_i64(s.rejected_open)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 4u, "transitions_to_open", 2u,
-                                    static_cast<int64_t>(s.transitions_to_open)});
+                                    detail::clamp_u64_to_i64(s.transitions_to_open)});
     }
 
     template <typename StatsT>

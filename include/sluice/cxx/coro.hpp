@@ -2191,6 +2191,28 @@ public:
         return last_had_more_ || (deferred_head_.load(std::memory_order_seq_cst) != nullptr);
     }
 
+    // Adapter-layer idle check (mirrors is_quiesced() without requiring kClosingBit;
+    // calls zero C ABI functions to preserve zero symbol-version creep in <sluice/cxx/coro.hpp>).
+    [[nodiscard]] bool is_adapter_idle() const noexcept {
+        if (in_drain_) {
+            return false;
+        }
+        const uint64_t s = state_.load(std::memory_order_acquire);
+        if ((s & ~kClosingBit) != 0u) {
+            return false;
+        }
+        if (deferred_head_.load(std::memory_order_seq_cst) != nullptr) {
+            return false;
+        }
+        if (poke_armed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (last_had_more_) {
+            return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] bool try_acquire_user() noexcept {
         uint64_t cur = state_.load(std::memory_order_acquire);
         for (;;) {

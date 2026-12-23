@@ -10,6 +10,15 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 links = "sluice"
+include = [
+    "Cargo.toml",
+    "build.rs",
+    "src/**",
+    "tests/**",
+    "vendor/**",
+    "README*",
+    "LICENSE*",
+]
 
 [features]
 default = []

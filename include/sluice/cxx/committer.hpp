@@ -292,6 +292,15 @@ public:
     /// @SLUICE_1.8 disarms an armed window watch owned by `node` and retires `node` when
     /// disarmed before firing (serialized single-slot ownership required).
     [[nodiscard]] Expected<bool, Error> disarm_window_watch(CheckedCqNode& node) noexcept {
+        if (handle_ == nullptr) {
+            return Error::invalid_arg;
+        }
+        if ((slc_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+            return Error::would_deadlock;
+        }
+        if (!node.is_in_flight()) {
+            return false;
+        }
         bool disarmed = false;
         const slc_err_t rc = slc_committer_disarm_window_watch(handle_, &disarmed);
         if (rc != SLC_OK) {

@@ -114,3 +114,13 @@ jobs:
           CARGO_TARGET_DIR: '${{ runner.temp }}/rust-docsrs'
           DOCS_RS: '1'
         run: cargo check --manifest-path bindings/rust/Cargo.toml --workspace
+
+      - name: Verify crates.io Vendor Staging & Packaging
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-pkg'
+        run: |
+          set -euo pipefail
+          python3 bindings/rust/scripts/stage_vendor.py
+          trap 'python3 bindings/rust/scripts/stage_vendor.py --clean' EXIT
+          cargo package --manifest-path bindings/rust/Cargo.toml -p sluice-sys --features vendored --allow-dirty

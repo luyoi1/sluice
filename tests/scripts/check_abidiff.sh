@@ -108,10 +108,11 @@ if [[ -n "${SLUICE_ABIDIFF_EXTRA_ARGS:-}" ]]; then
 fi
 case "$BASELINE" in
   *.xml|*.abi) ;;
-  *)
-    ABIDIFF_ARGS+=(--headers-dir1 "$REPO_ROOT/include")
-    ABIDIFF_ARGS+=(--headers-dir2 "$REPO_ROOT/include")
-    ;;
+  *) ABIDIFF_ARGS+=(--headers-dir1 "$REPO_ROOT/include") ;;
+esac
+case "$CANDIDATE" in
+  *.xml|*.abi) ;;
+  *) ABIDIFF_ARGS+=(--headers-dir2 "$REPO_ROOT/include") ;;
 esac
 
 abidiff "${ABIDIFF_ARGS[@]}" "$BASELINE" "$CANDIDATE"

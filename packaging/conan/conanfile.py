@@ -1,9 +1,10 @@
 import os
 
 from conan import ConanFile
-from conan.tools.build import stdcpp_library
-from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
-from conan.tools.files import copy
+from conan.errors import ConanInvalidConfiguration
+from conan.tools.build import check_min_cppstd, stdcpp_library
+from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
+from conan.tools.files import copy, rmdir
 
 
 class SluiceConan(ConanFile):
@@ -68,10 +69,24 @@ class SluiceConan(ConanFile):
         if self.options.with_asio:
             self.requires("asio/1.38.2")
 
+    def validate(self):
+        if self.settings.compiler.get_safe("cppstd"):
+            if self.options.with_net or self.options.with_coro_ext:
+                check_min_cppstd(self, 20)
+            else:
+                check_min_cppstd(self, 17)
+        if self.options.with_net and self.settings.os not in ("Linux", "Macos", "Windows"):
+            raise ConanInvalidConfiguration(
+                f"Sluice::net supports Linux, Macos, and Windows only (got os={self.settings.os})"
+            )
+
     def layout(self):
         cmake_layout(self)
 
     def generate(self):
+        if self.options.with_asio:
+            deps = CMakeDeps(self)
+            deps.generate()
         tc = CMakeToolchain(self)
         tc.variables["SLUICE_BUILD_SHARED"] = bool(self.options.shared)
         tc.variables["SLUICE_BUILD_TESTS"] = False
@@ -103,6 +118,8 @@ class SluiceConan(ConanFile):
         )
         cmake = CMake(self)
         cmake.install()
+        rmdir(self, os.path.join(self.package_folder, "lib", "cmake"))
+        rmdir(self, os.path.join(self.package_folder, "lib", "pkgconfig"))
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "Sluice")
@@ -166,7 +183,7 @@ class SluiceConan(ConanFile):
                 c.defines = ["SLUICE_NET_STATIC=1"]
             if self.settings.os == "Windows":
                 c.system_libs.extend(["ws2_32", "mswsock"])
-            elif self.settings.os in ("Linux", "FreeBSD"):
+            elif self.settings.os == "Linux":
                 c.system_libs.append("pthread")
             c.requires = ["cxx_coro"]
 

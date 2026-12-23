@@ -69,12 +69,38 @@ void check_clean_report(const char* label, uint64_t step, int persistent,
                   r.alloc_ok_count, r.free_count, r.alloc_fail_count);
 }
 
+/* Indirect wrappers invoked through volatile function pointers so optimizing
+ * compilers (e.g. Clang -O2 builtin allocation elision / C++17 [expr.new]/10)
+ * cannot fold away unescaped allocation calls in test_interposer_primitives(). */
+void* call_malloc_raw(std::size_t sz) noexcept {
+    return std::malloc(sz);
+}
+void* call_calloc_raw(std::size_t n, std::size_t sz) noexcept {
+    return std::calloc(n, sz);
+}
+void* call_realloc_raw(void* ptr, std::size_t sz) noexcept {
+    return std::realloc(ptr, sz);
+}
+void call_free_raw(void* ptr) noexcept {
+    std::free(ptr);
+}
+void* call_aligned_new_nothrow(std::size_t sz, std::size_t al) noexcept {
+    return ::operator new(sz, std::align_val_t(al), std::nothrow);
+}
+
 /* 1. Self-test the interposer across malloc/calloc/realloc/aligned/nothrow new */
 void test_interposer_primitives() {
+    void* (*const volatile p_malloc)(std::size_t) noexcept = &call_malloc_raw;
+    void* (*const volatile p_calloc)(std::size_t, std::size_t) noexcept = &call_calloc_raw;
+    void* (*const volatile p_realloc)(void*, std::size_t) noexcept = &call_realloc_raw;
+    void (*const volatile p_free)(void*) noexcept = &call_free_raw;
+    void* (*const volatile p_aligned_new)(std::size_t, std::size_t) noexcept =
+        &call_aligned_new_nothrow;
+
     /* malloc */
     sluice_test_oom_track_begin();
     sluice_test_oom_arm(1u, 0);
-    void* p = std::malloc(64u);
+    void* p = p_malloc(64u);
     sluice_test_oom_disarm();
     sluice_test_oom_report_t rep{};
     sluice_test_oom_track_end(&rep);
@@ -85,7 +111,7 @@ void test_interposer_primitives() {
     /* calloc */
     sluice_test_oom_track_begin();
     sluice_test_oom_arm(1u, 0);
-    p = std::calloc(4u, 16u);
+    p = p_calloc(4u, 16u);
     sluice_test_oom_disarm();
     sluice_test_oom_track_end(&rep);
     OOM_CHECK(p == nullptr);
@@ -94,13 +120,13 @@ void test_interposer_primitives() {
 
     /* realloc failure preserves original pointer */
     sluice_test_oom_track_begin();
-    void* base = std::malloc(32u);
+    void* base = p_malloc(32u);
     OOM_CHECK(base != nullptr);
     sluice_test_oom_arm(1u, 0);
-    void* grown = std::realloc(base, 128u);
+    void* grown = p_realloc(base, 128u);
     sluice_test_oom_disarm();
     OOM_CHECK(grown == nullptr);
-    std::free(base);
+    p_free(base);
     sluice_test_oom_track_end(&rep);
     OOM_CHECK(rep.alloc_fail_count == 1u);
     check_clean_report("self_realloc", 1u, 0, rep);
@@ -109,7 +135,7 @@ void test_interposer_primitives() {
     for (std::size_t al : {static_cast<std::size_t>(64u), static_cast<std::size_t>(128u)}) {
         sluice_test_oom_track_begin();
         sluice_test_oom_arm(1u, 0);
-        void* ap = ::operator new(256u, std::align_val_t(al), std::nothrow);
+        void* ap = p_aligned_new(256u, al);
         sluice_test_oom_disarm();
         sluice_test_oom_track_end(&rep);
         OOM_CHECK(ap == nullptr);

@@ -25,6 +25,7 @@ set_target_properties(test_v013_oom_fault_injection PROPERTIES
 target_compile_options(test_v013_oom_fault_injection PRIVATE
     ${SLUICE_TEST_COMPILE_OPTIONS}
     $<$<BOOL:${MSVC}>:/WX>
+    $<$<NOT:$<BOOL:${MSVC}>>:-fno-builtin-malloc;-fno-builtin-calloc;-fno-builtin-realloc>
 )
 add_test(NAME test_v013_oom_fault_injection COMMAND test_v013_oom_fault_injection)
 set_tests_properties(test_v013_oom_fault_injection PROPERTIES TIMEOUT 90)

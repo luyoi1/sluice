@@ -1,0 +1,62 @@
+# Sluice static analysis configuration (C++17 core, -fno-exceptions, -fno-rtti, zero-STL).
+#
+# Usage (from repository root, after configuring with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON):
+#   clang-tidy -p /tmp/sluice-build src/core/*.cc src/capi/sluice_c_api.cc
+#
+# Policy:
+# - Focus on high-signal correctness, lifetime, UB, concurrency, performance, and
+#   portability checks (`bugprone-*`, `clang-analyzer-*`, `concurrency-*`,
+#   `performance-*`, `portability-*`, and targeted `misc-*`).
+# - Omit stylistic/churn check families (`modernize-*`, `readability-*`,
+#   `cppcoreguidelines-*`, `google-*`, `llvm-*`, `hicpp-*`) that conflict with
+#   zero-STL intrusive C++17 / C99-ABI core patterns.
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-branch-clone,
+  -bugprone-casting-through-void,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-implicit-widening-of-multiplication-result,
+  clang-analyzer-*,
+  -clang-analyzer-cplusplus.NewDeleteLeaks,
+  concurrency-*,
+  misc-definitions-in-headers,
+  misc-header-include-cycle,
+  misc-misleading-bidirectional,
+  misc-misleading-identifier,
+  misc-misplaced-const,
+  misc-new-delete-overloads,
+  misc-non-copyable-objects,
+  misc-redundant-expression,
+  misc-static-assert,
+  misc-unconventional-assign-operator,
+  misc-uniqueptr-reset-release,
+  misc-unused-alias-decls,
+  misc-unused-using-decls,
+  performance-*,
+  portability-*
+
+# Notes on tuned exclusions (verified against src/core/*.cc & src/capi/sluice_c_api.cc):
+# - bugprone-branch-clone: intentional explicit separation of SLC_OK vs error
+#   artifact destruction branches in ordered_committer.cc.
+# - bugprone-casting-through-void: intentional strict-aliasing-safe C++17 ABI tail
+#   zeroing via static_cast<unsigned char*>(static_cast<void*>(...)) in sluice_c_api.cc.
+# - bugprone-easily-swappable-parameters / implicit-widening-of-multiplication-result:
+#   high false-positive rate on low-level C99 ABI & integer/buffer math.
+# - clang-analyzer-cplusplus.NewDeleteLeaks: false positive on intentional POSIX
+#   fork-poison fast-exit in EngineCore::create() (priority_pool.cc), where forked
+#   children must return SLC_ERR_FORK_POISONED without running destructors on
+#   inherited locks/allocators.
+
+WarningsAsErrors: ''
+HeaderFilterRegex: '^(include/sluice/|src/)'
+FormatStyle: none
+CheckOptions:
+  - key: performance-move-const-arg.CheckTriviallyCopyableMove
+    value: 'true'
+  - key: bugprone-sizeof-expression.WarnOnSizeOfPointer
+    value: 'true'
+  - key: bugprone-suspicious-enum-usage.StrictMode
+    value: 'false'
+...

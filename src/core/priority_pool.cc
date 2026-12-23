@@ -5,15 +5,16 @@
 #include "core/cgroup_topology.h"
 #include "core/fork_guard.h"
 #include "core/group_core.h"
+#include "core/internal_helpers.h"
 #include "core/op_state.h"
 #include "core/ordered_committer.h"
 #include "core/resource_lane.h"
+#include "core/test_hooks.h"
 #include "core/timer_core.h"
+#include "core/usdt_probes.h"
 
 #include <algorithm>
 #include <cassert>
-#include "core/test_hooks.h"
-
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -21,7 +22,6 @@
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(int, sluice_test_should_fail_thread_start, (uint32_t slot_id))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_quiesce_wait_enter, (void))
-SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_before_post, (void))
 #endif
 
 namespace sluice {
@@ -33,15 +33,6 @@ constexpr uint32_t kDefaultFastSlowRatio = 3;
 constexpr uint32_t kDefaultAgingSeq = 64;
 constexpr size_t   kMaxCachedNodes = 1024;
 constexpr size_t   kPrewarmNodesPerWorker = 16;
-
-constexpr size_t kOpAttrsBoundaries[] = {
-    offsetof(slc_op_attrs_t, abi_version) + sizeof(uint32_t),
-    offsetof(slc_op_attrs_t, priority_key) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, queue_deadline_ms) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, cq_or_null) + sizeof(slc_cq_t),
-    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t),
-    sizeof(slc_op_attrs_t),
-};
 
 } // namespace
 
@@ -438,7 +429,8 @@ void EngineCore::unregister_timer(TimerCore* t) noexcept {
 }
 
 void EngineCore::cancel_all_timer_ops_on_closing(OpState*& batch_head,
-                                                 OpState*& batch_tail) noexcept {
+                                                 OpState*& batch_tail,
+                                                 uint64_t close_cause_id) noexcept {
     LockGuard lk(timer_op_mu_);
     timer_op_closing_ = true;
     while (!timer_op_tree_.empty()) {
@@ -446,6 +438,15 @@ void EngineCore::cancel_all_timer_ops_on_closing(OpState*& batch_head,
         timer_op_tree_.erase(op);
         op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
         op->result_code = SLC_ERR_ENGINE_CLOSING;
+        if (trace_enabled(SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL)) {
+            emit_primitive_trace(this, SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL,
+                                 SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_TIMER, kEngineObjId, 0u, 0u,
+                                 op->trace_ticket_id, close_cause_id, op->trace_id,
+                                 SLC_ERR_ENGINE_CLOSING, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_ENGINE_CLOSING, 0xFFu, 0u);
+        }
+        SLUICE_USDT_PROBE3(timer_cancelled, kEngineObjId, op->cq_user_tag,
+                           SLC_CANCEL_SRC_ENGINE_CLOSING);
         append_batch_node(batch_head, batch_tail, op);
     }
     timer_heap_.disarm_target(this, TimerTargetKind::UserTimerOp, &timer_op_heap_idx_);
@@ -549,7 +550,7 @@ slc_err_t EngineCore::timer_arm_op(uint64_t delay_ms_or_abs_ns,
     if (arm_mode == SLC_TIMER_ARM_RELATIVE_MS) {
         const uint64_t now_ns = timer_now_ns();
         const uint64_t delta_ns = ms_to_ns_sat(delay_ms_or_abs_ns);
-        deadline_ns = (delta_ns > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + delta_ns);
+        deadline_ns = saturating_add_u64(now_ns, delta_ns);
     }
 
     {
@@ -579,9 +580,22 @@ slc_err_t EngineCore::timer_arm_op(uint64_t delay_ms_or_abs_ns,
         op->cb_ctx = cb_or_cq_ctx;
         op->cq = cq;
         op->cq_user_tag = local_attrs.user_tag;
+        op->trace_id = local_attrs.trace_id;
         if (cq != nullptr) {
             op->op_flags |= OpState::kFlagHasCq;
         }
+        if (trace_enabled(SLC_TRACE_MASK_ENGINE)) {
+            const uint64_t tid = trace_next_ticket_id();
+            op->trace_ticket_id = tid;
+            emit_primitive_trace(this, SLC_TRACE_MASK_ENGINE, SLC_TRACE_EV_WAITING,
+                                 SLC_TRACE_PRIM_TIMER, kEngineObjId, 0u, 0u,
+                                 tid, 0u, local_attrs.trace_id,
+                                 SLC_PENDING, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, 0xFFu, 0u);
+        } else {
+            op->trace_ticket_id = 0u;
+        }
+        SLUICE_USDT_PROBE3(timer_armed, kEngineObjId, deadline_ns, local_attrs.user_tag);
         op->sync_word.store(OpState::kPhaseQueued, std::memory_order_release);
         if (out_op != nullptr) {
             *out_op = reinterpret_cast<slc_op_t>(op);
@@ -608,6 +622,19 @@ bool EngineCore::cancel_timer_op_from_api(OpState* op) noexcept {
             OpState::kPhaseQueued) {
             op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
             op->result_code = SLC_ERR_CANCELLED;
+            const uint64_t cause_id = emit_primitive_cancel_trigger(
+                this, SLC_TRACE_PRIM_TIMER, kEngineObjId, 0u, 0u,
+                op->trace_ticket_id, op->trace_id,
+                SLC_ERR_CANCELLED, SLC_CANCEL_SRC_OP_CANCEL_API);
+            if (trace_enabled(SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL)) {
+                emit_primitive_trace(this, SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL,
+                                     SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_TIMER, kEngineObjId, 0u, 0u,
+                                     op->trace_ticket_id, cause_id, op->trace_id,
+                                     SLC_ERR_CANCELLED, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                     SLC_CANCEL_SRC_OP_CANCEL_API, 0xFFu, 0u);
+            }
+            SLUICE_USDT_PROBE3(timer_cancelled, kEngineObjId, op->cq_user_tag,
+                               SLC_CANCEL_SRC_OP_CANCEL_API);
             timer_op_tree_.erase(op);
             if (timer_op_tree_.empty()) {
                 timer_heap_.disarm_target(this, TimerTargetKind::UserTimerOp, &timer_op_heap_idx_);
@@ -639,6 +666,14 @@ void EngineCore::on_timer_op_deadline(OpState*& batch_head, OpState*& batch_tail
         timer_op_tree_.erase(op);
         op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
         op->result_code = SLC_OK;
+        if (trace_enabled(SLC_TRACE_MASK_ENGINE)) {
+            emit_primitive_trace(this, SLC_TRACE_MASK_ENGINE, SLC_TRACE_EV_WOKEN,
+                                 SLC_TRACE_PRIM_TIMER, kEngineObjId, 0u, 0u,
+                                 op->trace_ticket_id, 0u, op->trace_id,
+                                 SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, 0xFFu, 0u);
+        }
+        SLUICE_USDT_PROBE3(timer_fired, kEngineObjId, op->cq_user_tag, SLC_OK);
         append_batch_node(batch_head, batch_tail, op);
     }
     if (!timer_op_tree_.empty()) {
@@ -708,9 +743,9 @@ bool EngineCore::broadcast_closing_to_children() noexcept {
             lanes_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
         for (size_t i = 0u; i < timers_.count; ++i) {
-            timers_.items[i]->on_engine_closing(claimed_timers_head, claimed_timers_tail);
+            timers_.items[i]->on_engine_closing(claimed_timers_head, claimed_timers_tail, close_cause_id);
         }
-        cancel_all_timer_ops_on_closing(batch_head, batch_tail);
+        cancel_all_timer_ops_on_closing(batch_head, batch_tail, close_cause_id);
         for (size_t i = 0u; i < groups_.count; ++i) {
             groups_.items[i]->on_engine_closing(batch_head, batch_tail, close_cause_id);
         }
@@ -809,7 +844,7 @@ slc_err_t EngineCore::request_close() noexcept {
         quiesce_cv_.notify_all();
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_before_post);
+    if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_engine_close_before_broadcast);
         fn != nullptr) {
         fn();
     }
@@ -849,9 +884,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
                 return SLC_ERR_BUSY;
             }
             const uint64_t now0 = monotonic_now_ms();
-            const uint64_t deadline = (quiesce_timeout_ms > UINT64_MAX - now0)
-                ? UINT64_MAX
-                : (now0 + quiesce_timeout_ms);
+            const uint64_t deadline = saturating_add_ms(now0, quiesce_timeout_ms);
             while (stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
                    tracked_ops_ > 0u || pending_timer_ops_ > 0u) {
                 const uint64_t now = monotonic_now_ms();

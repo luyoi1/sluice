@@ -4,6 +4,7 @@
 #include "core/completion_queue.h"
 #include "core/fork_guard.h"
 #include "core/group_core.h"
+#include "core/internal_helpers.h"
 #include "core/priority_pool.h"
 #include "core/test_hooks.h"
 #include "core/timer_heap.h"
@@ -19,8 +20,6 @@ SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_release_drained, (void))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_before_op_check, (void* grp, uint32_t ordinal))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_drain_op_granted, (void* grp, uint32_t ordinal))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_deadline_timer_locked, (void* gate))
-SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_committer_drain_ready_before_sink, (void))
-SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_group_finish_between_counters, (void))
 #endif
 
 namespace sluice {
@@ -28,16 +27,8 @@ namespace core {
 
 namespace {
 
-constexpr uint32_t kTokenIdxBits     = ByteGateCore::kLeaseSlotIndexBits;
-constexpr uint32_t kTokenGenBits     = 24u;
-constexpr uint32_t kTokenGateTagBits = 20u;
-
-constexpr uint32_t kTokenIdxMask     = (1u << kTokenIdxBits) - 1u;
-constexpr uint32_t kTokenGenMask     = (1u << kTokenGenBits) - 1u;
-constexpr uint32_t kTokenGateTagMask = (1u << kTokenGateTagBits) - 1u;
-
-constexpr uint32_t kTokenGenShift     = kTokenIdxBits;
-constexpr uint32_t kTokenGateTagShift = kTokenIdxBits + kTokenGenBits;
+static_assert(ByteGateCore::kLeaseSlotIndexBits == kTokenIdxBits,
+              "ByteGateCore lease index bits must match shared 20/24/20 token layout");
 
 constexpr size_t kGateOptsBoundaries[] = {
     offsetof(slc_gate_options_t, abi_version) + sizeof(uint32_t),
@@ -53,110 +44,6 @@ constexpr size_t kGateOptsBoundaries[] = {
     offsetof(slc_gate_options_t, prealloc_lease_slots) + sizeof(uint32_t),  /* 60B */
     sizeof(slc_gate_options_t),                                             /* 64B (SLUICE_1.4) */
 };
-
-constexpr size_t kGateOpAttrsBoundaries[] = {
-    offsetof(slc_op_attrs_t, abi_version) + sizeof(uint32_t),
-    offsetof(slc_op_attrs_t, priority_key) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, queue_deadline_ms) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, cq_or_null) + sizeof(slc_cq_t),
-    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t),
-    sizeof(slc_op_attrs_t),
-};
-
-inline void emit_gate_trace(EngineCore* engine,
-                            uint32_t mask_bit,
-                            uint8_t kind,
-                            uint32_t gate_obj_id,
-                            uint32_t grp_obj_id,
-                            uint32_t ordinal,
-                            uint64_t ticket_id,
-                            uint64_t cause_id,
-                            uint64_t trace_id,
-                            slc_err_t status_code,
-                            uint8_t wait_reason,
-                            uint8_t wake_reason,
-                            uint8_t cancel_src,
-                            uint8_t lane_cls,
-                            uint8_t flags,
-                            uint8_t primitive = SLC_TRACE_PRIM_GATE) noexcept {
-    if (!engine->trace_enabled(mask_bit)) {
-        return;
-    }
-    slc_trace_event_t ev{};
-    ev.ts_ns = monotonic_now_ns();
-    ev.ticket_id = ticket_id;
-    ev.cause_id = cause_id;
-    ev.trace_id = trace_id;
-    ev.obj_id = gate_obj_id;
-    ev.group_id = grp_obj_id;
-    ev.ordinal = ordinal;
-    ev.status_code = status_code;
-    ev.kind = kind;
-    ev.primitive = primitive;
-    ev.wait_reason = wait_reason;
-    ev.wake_reason = wake_reason;
-    ev.cancel_source = cancel_src;
-    ev.lane_cls = lane_cls;
-    ev.prio = 0xFFu;
-    ev.flags = flags;
-    engine->trace_emit(ev);
-}
-
-inline uint64_t emit_gate_cancel_trigger(EngineCore* engine,
-                                         uint8_t primitive,
-                                         uint32_t gate_obj_id,
-                                         uint32_t grp_obj_id,
-                                         uint32_t ordinal,
-                                         uint64_t ticket_id,
-                                         uint64_t trace_id,
-                                         slc_err_t status_code,
-                                         uint8_t cancel_src) noexcept {
-    if (!engine->trace_enabled(SLC_TRACE_MASK_CANCEL)) {
-        return 0u;
-    }
-    const uint64_t cause_id = engine->trace_next_cause_id();
-    slc_trace_event_t ev{};
-    ev.ts_ns = monotonic_now_ns();
-    ev.ticket_id = ticket_id;
-    ev.cause_id = cause_id;
-    ev.trace_id = trace_id;
-    ev.obj_id = gate_obj_id;
-    ev.group_id = grp_obj_id;
-    ev.ordinal = ordinal;
-    ev.status_code = status_code;
-    ev.kind = SLC_TRACE_EV_CANCEL_TRIGGER;
-    ev.primitive = primitive;
-    ev.cancel_source = cancel_src;
-    ev.lane_cls = 0xFFu;
-    ev.prio = 0xFFu;
-    engine->trace_emit(ev);
-    return cause_id;
-}
-
-inline uint64_t saturating_add_ms(uint64_t now_ms, uint64_t delta_ms) noexcept {
-    return (delta_ms > UINT64_MAX - now_ms) ? UINT64_MAX : (now_ms + delta_ms);
-}
-
-inline uint32_t compute_gate_tag(uint32_t salt) noexcept {
-    const uint32_t tag = salt & kTokenGateTagMask;
-    return (tag == 0u) ? 1u : tag;
-}
-
-inline uint32_t initial_slot_gen(uint32_t gate_salt, uint32_t idx) noexcept {
-    const uint32_t perm = ((idx * 0x9E3779u) ^ gate_salt) & ((1u << 23u) - 1u);
-    return (perm << 1u) | 1u;
-}
-
-inline uint32_t next_nonzero_gen(uint32_t gen) noexcept {
-    const uint32_t next = (gen + 1u) & kTokenGenMask;
-    return (next == 0u) ? 1u : next;
-}
-
-inline slc_lease_token_t make_lease_token(uint32_t gate_tag, uint32_t idx, uint32_t gen) noexcept {
-    return (static_cast<uint64_t>(gate_tag & kTokenGateTagMask) << kTokenGateTagShift) |
-           (static_cast<uint64_t>(gen & kTokenGenMask) << kTokenGenShift) |
-           static_cast<uint64_t>(idx & kTokenIdxMask);
-}
 
 struct SyncGateWaiter {
     Mutex             mu;
@@ -181,7 +68,7 @@ ByteGateCore::ByteGateCore(EngineCore* engine, uint32_t obj_id,
                            const slc_gate_options_t& opts, uint32_t salt) noexcept
     : engine_(engine),
       obj_id_(obj_id),
-      gate_tag_(compute_gate_tag(salt)),
+      gate_tag_(compute_nonzero_token_tag(salt)),
       gate_salt_(salt == 0u ? 1u : salt),
       clamp_oversized_(opts.clamp_oversized != 0u),
       track_latency_((opts.flags & SLC_FLAG_LATENCY_HIST) != 0u),
@@ -350,7 +237,7 @@ bool ByteGateCore::ensure_lease_slots_locked(size_t min_slots) noexcept {
     }
     for (size_t i = slots_cap_; i < new_cap; ++i) {
         next[i].bytes = 0;
-        next[i].gen = initial_slot_gen(gate_salt_, static_cast<uint32_t>(i));
+        next[i].gen = initial_token_gen(gate_salt_, static_cast<uint32_t>(i));
         next[i].active = false;
         next[i].is_slow = false;
         next[i].next_free = (i + 1u < new_cap) ? static_cast<uint32_t>(i + 1u) : free_head_;
@@ -376,7 +263,7 @@ slc_lease_token_t ByteGateCore::alloc_lease_locked(int64_t bytes, slc_lane_class
     }
     ++active_leases_;
     stat_active_leases_.store(active_leases_, std::memory_order_relaxed);
-    return make_lease_token(gate_tag_, idx, slot.gen);
+    return pack_tagged_token(gate_tag_, idx, slot.gen);
 }
 
 bool ByteGateCore::can_grant_fast_locked(int64_t eff_bytes) const noexcept {
@@ -453,11 +340,12 @@ void ByteGateCore::grant_queued_op_locked(OpState* op,
         const uint8_t flags = ((op->op_flags & OpState::kFlagSyncWaiter) != 0u)
             ? SLC_TRACE_FLAG_SYNC_WAITER
             : 0u;
-        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WOKEN,
-                        obj_id_, (op->group != nullptr) ? op->group->obj_id() : 0u,
-                        op->ordinal, op->trace_ticket_id, wake_cause_id, op->trace_id,
-                        SLC_OK, SLC_WAIT_REASON_NONE, wake_reason,
-                        SLC_CANCEL_SRC_NONE, op->lane_cls, flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WOKEN,
+                             SLC_TRACE_PRIM_GATE, obj_id_,
+                             (op->group != nullptr) ? op->group->obj_id() : 0u,
+                             op->ordinal, op->trace_ticket_id, wake_cause_id, op->trace_id,
+                             SLC_OK, SLC_WAIT_REASON_NONE, wake_reason,
+                             SLC_CANCEL_SRC_NONE, op->lane_cls, flags);
     }
     append_batch_node(batch_head, batch_tail, op);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -523,7 +411,7 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 (fast_q_.head->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= fast_q_.head->deadline_abs_ms) {
                 if (lazy_dl_cause_id == 0u) {
-                    lazy_dl_cause_id = emit_gate_cancel_trigger(
+                    lazy_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_GATE, obj_id_,
                         (fast_q_.head->group != nullptr) ? fast_q_.head->group->obj_id() : 0u,
                         fast_q_.head->ordinal, fast_q_.head->trace_ticket_id,
@@ -558,7 +446,7 @@ void ByteGateCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 (slow_q_.head->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= slow_q_.head->deadline_abs_ms) {
                 if (lazy_dl_cause_id == 0u) {
-                    lazy_dl_cause_id = emit_gate_cancel_trigger(
+                    lazy_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_GATE, obj_id_,
                         (slow_q_.head->group != nullptr) ? slow_q_.head->group->obj_id() : 0u,
                         slow_q_.head->ordinal, slow_q_.head->trace_ticket_id,
@@ -681,12 +569,12 @@ void ByteGateCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         const uint8_t flags = ((op->op_flags & OpState::kFlagSyncWaiter) != 0u)
             ? SLC_TRACE_FLAG_SYNC_WAITER
             : 0u;
-        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE | SLC_TRACE_MASK_CANCEL,
-                        SLC_TRACE_EV_CANCELLED, obj_id_,
-                        (op->group != nullptr) ? op->group->obj_id() : 0u,
-                        op->ordinal, op->trace_ticket_id, cause_id, op->trace_id,
-                        reason, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        cancel_src, op->lane_cls, flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_GATE | SLC_TRACE_MASK_CANCEL,
+                             SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_GATE, obj_id_,
+                             (op->group != nullptr) ? op->group->obj_id() : 0u,
+                             op->ordinal, op->trace_ticket_id, cause_id, op->trace_id,
+                             reason, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             cancel_src, op->lane_cls, flags);
     }
     append_batch_node(batch_head, batch_tail, op);
 }
@@ -834,11 +722,12 @@ slc_err_t ByteGateCore::try_acquire(GroupCore* grp, uint32_t ordinal, slc_lane_c
         wait_hist_.record_zero_locked();
     }
     if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
-        emit_gate_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
-                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                        ordinal, engine_->trace_next_ticket_id(), 0u, 0u,
-                        SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_FAST_PATH);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                             SLC_TRACE_PRIM_GATE, obj_id_,
+                             (grp != nullptr) ? grp->obj_id() : 0u,
+                             ordinal, engine_->trace_next_ticket_id(), 0u, 0u,
+                             SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_FAST_PATH);
     }
     mu_.unlock();
     if (grp != nullptr) {
@@ -873,7 +762,7 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
     local_attrs.priority_key = SLC_LANE_PRIO_DEFAULT;
     local_attrs.trace_id = 0u;
     if (attrs_or_null != nullptr) {
-        if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kGateOpAttrsBoundaries)) {
+        if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kOpAttrsBoundaries)) {
             return SLC_ERR_ABI_MISMATCH;
         }
     }
@@ -988,11 +877,12 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
         if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
             const uint8_t flags = static_cast<uint8_t>(
                 SLC_TRACE_FLAG_FAST_PATH | (is_sync_waiter ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
-            emit_gate_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
-                            obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                            ordinal, engine_->trace_next_ticket_id(), 0u, local_attrs.trace_id,
-                            SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                            SLC_CANCEL_SRC_NONE, cls, flags);
+            emit_primitive_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                                 SLC_TRACE_PRIM_GATE, obj_id_,
+                                 (grp != nullptr) ? grp->obj_id() : 0u,
+                                 ordinal, engine_->trace_next_ticket_id(), 0u, local_attrs.trace_id,
+                                 SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, cls, flags);
         }
         mu_.unlock();
         if (grp != nullptr) {
@@ -1099,11 +989,12 @@ slc_err_t ByteGateCore::acquire_async_impl(GroupCore* grp, uint32_t ordinal, slc
             ? SLC_WAIT_REASON_GATE_FIFO_OR_THROTTLE
             : SLC_WAIT_REASON_GATE_BUDGET;
         const uint8_t ev_flags = is_sync_waiter ? SLC_TRACE_FLAG_SYNC_WAITER : 0u;
-        emit_gate_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WAITING,
-                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                        ordinal, tid, 0u, local_attrs.trace_id,
-                        SLC_PENDING, wait_reason, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls, ev_flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_GATE, SLC_TRACE_EV_WAITING,
+                             SLC_TRACE_PRIM_GATE, obj_id_,
+                             (grp != nullptr) ? grp->obj_id() : 0u,
+                             ordinal, tid, 0u, local_attrs.trace_id,
+                             SLC_PENDING, wait_reason, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls, ev_flags);
     } else {
         op->trace_ticket_id = 0u;
     }
@@ -1213,11 +1104,10 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         return SLC_ERR_FORK_POISONED;
     }
 
-    const uint32_t token_gate_tag =
-        static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
-    const uint32_t gen =
-        static_cast<uint32_t>((lease >> kTokenGenShift) & kTokenGenMask);
-    const size_t idx = static_cast<size_t>(lease & kTokenIdxMask);
+    const UnpackedTaggedToken unpacked = unpack_tagged_token(lease);
+    const uint32_t token_gate_tag = unpacked.tag;
+    const uint32_t gen = unpacked.gen;
+    const size_t idx = static_cast<size_t>(unpacked.idx);
     if (token_gate_tag != gate_tag_ || gen == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1236,7 +1126,7 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
         debit_lease_bytes_locked(slot, slot.bytes);
         slot.is_slow = false;
         slot.active = false;
-        slot.gen = next_nonzero_gen(slot.gen);
+        slot.gen = next_nonzero_token_gen(slot.gen);
         slot.next_free = free_head_;
         free_head_ = static_cast<uint32_t>(idx);
 
@@ -1272,11 +1162,10 @@ slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes)
         return SLC_ERR_FORK_POISONED;
     }
 
-    const uint32_t token_gate_tag =
-        static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
-    const uint32_t gen =
-        static_cast<uint32_t>((lease >> kTokenGenShift) & kTokenGenMask);
-    const size_t idx = static_cast<size_t>(lease & kTokenIdxMask);
+    const UnpackedTaggedToken unpacked = unpack_tagged_token(lease);
+    const uint32_t token_gate_tag = unpacked.tag;
+    const uint32_t gen = unpacked.gen;
+    const size_t idx = static_cast<size_t>(unpacked.idx);
     if (token_gate_tag != gate_tag_ || gen == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1327,7 +1216,7 @@ bool ByteGateCore::cancel_op_from_api(OpState* op) noexcept {
         LockGuard lk(mu_);
         if ((op->sync_word.load(std::memory_order_acquire) & OpState::kPhaseMask) ==
             OpState::kPhaseQueued) {
-            const uint64_t cause_id = emit_gate_cancel_trigger(
+            const uint64_t cause_id = emit_primitive_cancel_trigger(
                 engine_, SLC_TRACE_PRIM_GATE, obj_id_,
                 (op->group != nullptr) ? op->group->obj_id() : 0u,
                 op->ordinal, op->trace_ticket_id, op->trace_id,
@@ -1416,7 +1305,7 @@ void ByteGateCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_tail)
                                         false, true, gc, gs);
             } else {
                 if (active_dl_cause_id == 0u) {
-                    active_dl_cause_id = emit_gate_cancel_trigger(
+                    active_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_TIMER, obj_id_,
                         (op->group != nullptr) ? op->group->obj_id() : 0u,
                         op->ordinal, op->trace_ticket_id, op->trace_id,
@@ -1516,11 +1405,10 @@ slc_err_t ByteGateCore::try_resize_lease(slc_lease_token_t lease,
         return SLC_ERR_FORK_POISONED;
     }
     const uint64_t entry_fork_gen = fork_guard_generation();
-    const uint32_t token_gate_tag =
-        static_cast<uint32_t>((lease >> kTokenGateTagShift) & kTokenGateTagMask);
-    const uint32_t gen =
-        static_cast<uint32_t>((lease >> kTokenGenShift) & kTokenGenMask);
-    const size_t idx = static_cast<size_t>(lease & kTokenIdxMask);
+    const UnpackedTaggedToken unpacked = unpack_tagged_token(lease);
+    const uint32_t token_gate_tag = unpacked.tag;
+    const uint32_t gen = unpacked.gen;
+    const size_t idx = static_cast<size_t>(unpacked.idx);
     if (token_gate_tag != gate_tag_ || gen == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1695,7 +1583,7 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
         stat_budget_slots_[next_slot].fast_reserve_bytes.store(fast_reserve_bytes_, std::memory_order_release);
         stat_budget_ver_.store(next_ver, std::memory_order_release);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_finish_between_counters);
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_gate_set_budget_after_publish);
             fn != nullptr) {
             fn();
         }
@@ -1725,7 +1613,7 @@ slc_err_t ByteGateCore::set_budget(int64_t new_total_bytes,
                                 reason = grp_reason;
                             } else {
                                 if (evict_cause_id == 0u) {
-                                    evict_cause_id = emit_gate_cancel_trigger(
+                                    evict_cause_id = emit_primitive_cancel_trigger(
                                         eng, SLC_TRACE_PRIM_GATE, obj_id_,
                                         (cur->group != nullptr) ? cur->group->obj_id() : 0u,
                                         cur->ordinal, cur->trace_ticket_id, cur->trace_id,
@@ -1792,7 +1680,7 @@ slc_err_t ByteGateCore::get_stats(slc_gate_stats_t& out) const noexcept {
         const size_t idx = static_cast<size_t>(v1 & 1u);
         snap_total = stat_budget_slots_[idx].total_bytes.load(std::memory_order_acquire);
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_committer_drain_ready_before_sink);
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_gate_get_stats_mid_read);
             fn != nullptr) {
             fn();
         }

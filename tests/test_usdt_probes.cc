@@ -26,6 +26,9 @@ static int run_readelf_check(const char* so_path) {
         "deadline_exceeded",
         "committer_sink_error",
         "trace_ring_drop",
+        "timer_armed",
+        "timer_fired",
+        "timer_cancelled",
     };
 
     std::string escaped_path;
@@ -92,7 +95,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Exercise all 7 control-plane / anomaly probe paths at runtime.
+    // Exercise all 10 control-plane / anomaly probe paths at runtime.
     slc_engine_options_t eopts{};
     eopts.struct_size = sizeof(eopts);
     eopts.abi_version = SLC_ABI_VERSION_1_6;
@@ -182,7 +185,41 @@ int main(int argc, char** argv) {
     }
     USDT_REQ(slc_group_destroy(grp2) == SLC_OK);
 
+    // 6. timer_armed, timer_fired, timer_cancelled (TimerCore & slc_timer_arm_op)
+    std::atomic<int> timer_fired_flag{0};
+    auto timer_cb = [](void* ctx, slc_err_t, uint64_t) {
+        static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_release);
+    };
+    slc_timer_options_t topts{};
+    USDT_REQ(slc_timer_options_init(&topts, sizeof(topts)) == SLC_OK);
+    topts.cb_or_null = timer_cb;
+    slc_timer_t t = nullptr;
+    USDT_REQ(slc_timer_create(eng, &topts, &t) == SLC_OK);
+    USDT_REQ(slc_timer_arm_after_ms(t, 0u, &timer_fired_flag, 1u) == SLC_OK);
+    while (timer_fired_flag.load(std::memory_order_acquire) < 1) {
+        ::usleep(1000);
+    }
+    bool was_armed = false;
+    USDT_REQ(slc_timer_arm_after_ms(t, 60000u, &timer_fired_flag, 2u) == SLC_OK);
+    USDT_REQ(slc_timer_cancel(t, &was_armed) == SLC_OK && was_armed);
+    while (slc_timer_destroy(t) == SLC_ERR_BUSY) {
+        ::usleep(1000);
+    }
+
+    slc_op_storage_t top_st{};
+    slc_op_t top = nullptr;
+    USDT_REQ(slc_timer_arm_op(eng, 0u, SLC_TIMER_ARM_RELATIVE_MS, nullptr,
+                              &top_st, timer_cb, &timer_fired_flag, &top) == SLC_PENDING);
+    while (timer_fired_flag.load(std::memory_order_acquire) < 2) {
+        ::usleep(1000);
+    }
+    slc_op_storage_t top_cancel_st{};
+    slc_op_t top_cancel = nullptr;
+    USDT_REQ(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, nullptr,
+                              &top_cancel_st, timer_cb, &timer_fired_flag, &top_cancel) == SLC_PENDING);
+    USDT_REQ(slc_op_cancel(top_cancel));
+
     USDT_REQ(slc_engine_destroy(eng, 5000) == SLC_OK);
-    std::printf("PASS: all 7 USDT probes verified in %s and exercised at runtime\n", so_path);
+    std::printf("PASS: all 10 USDT probes verified in %s and exercised at runtime\n", so_path);
     return 0;
 }

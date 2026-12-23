@@ -21,6 +21,9 @@ CORE_TARGETS=(
     fuzz_trace_ring
     fuzz_cgroup_topology
     fuzz_abi_negotiation
+    fuzz_timer_core
+    fuzz_group_core
+    fuzz_priority_pool
 )
 
 for target in "${CORE_TARGETS[@]}"; do

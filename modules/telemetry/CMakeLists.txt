@@ -38,11 +38,12 @@ if(NOT DEFINED SLUICE_INSTALL OR SLUICE_INSTALL)
             DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Sluice"
         )
         if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/sluice-module.pc.in")
-            set(SLUICE_MOD_PC_NAME "sluice-telemetry")
-            set(SLUICE_MOD_PC_DESCRIPTION "Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)")
+            set(SLUICE_MOD_PC_NAME "telemetry")
+            set(SLUICE_MOD_DESCRIPTION "Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)")
             set(SLUICE_MOD_PC_REQUIRES "sluice = ${PROJECT_VERSION}")
             set(SLUICE_MOD_PC_LIBS "")
-            set(SLUICE_MOD_PC_CFLAGS "")
+            set(SLUICE_MOD_PC_LIBS_PRIVATE "")
+            set(SLUICE_MOD_PC_CFLAGS "-I\${includedir}")
             if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
                 set(SLUICE_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
                 set(SLUICE_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
@@ -103,8 +104,10 @@ if(NOT DEFINED SLUICE_INSTALL OR SLUICE_INSTALL)
                 "Name: sluice-telemetry\n"
                 "Description: Optional header-only telemetry exporter for Sluice (Prometheus, OTLP, Perfetto .pftrace)\n"
                 "Version: ${PROJECT_VERSION}\n"
+                "URL: https://github.com/luyoi1/sluice\n"
                 "Requires: sluice = ${PROJECT_VERSION}\n"
                 "Libs:\n"
+                "Libs.private:\n"
                 "Cflags: -I\${includedir}\n"
             )
         endif()
@@ -151,6 +154,13 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME telemetry_pftrace COMMAND test_telemetry_pftrace)
     set_tests_properties(telemetry_pftrace PROPERTIES LABELS "mod_telemetry")
     _sluice_telemetry_set_win_dll_path(telemetry_pftrace)
+
+    add_executable(test_telemetry_pftrace_bounded tests/test_telemetry_pftrace_bounded.cc)
+    target_link_libraries(test_telemetry_pftrace_bounded PRIVATE Sluice::telemetry)
+    _sluice_telemetry_no_exc_opts(test_telemetry_pftrace_bounded)
+    add_test(NAME telemetry_pftrace_bounded COMMAND test_telemetry_pftrace_bounded)
+    set_tests_properties(telemetry_pftrace_bounded PROPERTIES LABELS "mod_telemetry" TIMEOUT 60)
+    _sluice_telemetry_set_win_dll_path(telemetry_pftrace_bounded)
 
     add_executable(test_telemetry_module_snapshots tests/test_telemetry_module_snapshots.cc)
     target_link_libraries(test_telemetry_module_snapshots PRIVATE Sluice::telemetry)

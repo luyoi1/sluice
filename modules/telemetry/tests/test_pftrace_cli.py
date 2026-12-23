@@ -99,6 +99,7 @@ def validate_pftrace(
     expect_slices: bool = True,
     expect_flows: bool = True,
     expect_terminating_flows: bool = True,
+    allow_reemitted_descriptors: bool = False,
     min_lanes_for_prim: Optional[Dict[str, int]] = None,
     expected_flow_edges: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -113,7 +114,9 @@ def validate_pftrace(
     track_uuids: Set[int] = set()
     track_parents: Dict[int, int] = {}
     track_names: Dict[int, str] = {}
+    track_meta: Dict[int, Tuple[Optional[str], Optional[int], bool, Optional[int]]] = {}
     counter_uuids: Set[int] = set()
+    reemitted_descriptors = 0
     saw_process_desc = False
     saw_thread_desc = False
     saw_seq_cleared = False
@@ -180,6 +183,8 @@ def validate_pftrace(
                 td_uuid = None
                 td_name = None
                 td_parent = None
+                td_is_counter = False
+                td_counter_unit: Optional[int] = None
                 for tf, twt, tval in decode_fields(pval):
                     if tf == 1:
                         assert twt == 0
@@ -212,14 +217,25 @@ def validate_pftrace(
                         if 6 in cd_f:
                             assert cd_f[6][0] == 2, "CounterDescriptor.unit_name must be tag 6 LEN"
                         assert td_uuid is not None
+                        td_is_counter = True
+                        td_counter_unit = cd_f[3][1]
                         counter_uuids.add(td_uuid)
                 assert td_uuid is not None and td_uuid != 0, "TrackDescriptor.uuid must be non-zero"
-                assert td_uuid not in track_uuids, f"duplicate TrackDescriptor.uuid={td_uuid}"
-                track_uuids.add(td_uuid)
-                if td_name is not None:
-                    track_names[td_uuid] = td_name
-                if td_parent is not None:
-                    track_parents[td_uuid] = td_parent
+                meta = (td_name, td_parent, td_is_counter, td_counter_unit)
+                if td_uuid in track_uuids:
+                    assert allow_reemitted_descriptors, f"duplicate TrackDescriptor.uuid={td_uuid}"
+                    assert track_meta[td_uuid] == meta, (
+                        f"conflicting re-emitted TrackDescriptor.uuid={td_uuid}: "
+                        f"prev={track_meta[td_uuid]} vs new={meta}"
+                    )
+                    reemitted_descriptors += 1
+                else:
+                    track_uuids.add(td_uuid)
+                    track_meta[td_uuid] = meta
+                    if td_name is not None:
+                        track_names[td_uuid] = td_name
+                    if td_parent is not None:
+                        track_parents[td_uuid] = td_parent
             elif pf == 11:
                 assert pwt == 2, "track_event must be LEN"
                 assert ts_ns is not None, "TrackEvent packet missing timestamp"
@@ -361,6 +377,7 @@ def validate_pftrace(
     return {
         "packets": len(top_fields),
         "tracks": len(track_uuids),
+        "reemitted_descriptors": reemitted_descriptors,
         "counters": len(counter_uuids),
         "counter_samples": counter_sample_count,
         "slices": slice_begin_count,
@@ -538,6 +555,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             expect_slices=False,
             expect_flows=True,
             expect_terminating_flows=False,
+            allow_reemitted_descriptors=True,
         )
         print(f"test_pftrace_cli (C++ stream): PASS {stats}")
 

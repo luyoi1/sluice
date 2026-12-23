@@ -25,14 +25,18 @@
      Transport (HTTP scrape endpoint, OTLP/HTTP, TLS, retry/backoff) is left to the host runtime.
 
 4. **Perfetto `cause_id` Streaming vs. Batch Semantics**:
-   - `PftraceBuilder` (and `tools/sluice_trace_analyze.py --pftrace`) emit unique per-edge flow
-     IDs (`(cause_id << 20) | (victim_idx + 1)`, chunked at 1024 edges per trigger packet) to
-     render a clean 1-to-N causal star without prematurely closing `terminating_flow_ids`.
+   - `PftraceBuilder` emits monotonic 64-bit per-edge flow IDs (chunked at 1024 edges per
+     trigger packet; `tools/sluice_trace_analyze.py --pftrace` likewise chunks at 1024 edges)
+     to render a clean 1-to-N causal star without bit-truncation collisions or prematurely
+     closing `terminating_flow_ids`.
    - `PftraceStreamWriter` uses fixed-capacity, zero-heap-allocation 4-way set-associative
      `FixedUuidCache` deduplication caches (`256` primitive slots / `64 sets × 4 ways` and
-     `512` counter slots / `128 sets × 4 ways`) to guarantee strict `O(1)` memory and `O(1)`
-     lookup/insert. If unique active tracks exceed cache capacity and evict an entry, the next
-     event for that UUID idempotently re-emits its `TrackDescriptor`. It emits linear
+     `512` counter slots / `128 sets × 4 ways`; ~6.3 KiB inline storage) with deterministic
+     per-set FIFO eviction to guarantee strict `O(1)` tracking memory and `O(1)` lookup/insert
+     regardless of stream length or unique track cardinality. If unique active tracks exceed
+     cache capacity and evict an entry, the next event for that UUID idempotently re-emits its
+     identical `TrackDescriptor`. Long-running streams should periodically drain encoded bytes
+     via `take()` so the output wire buffer remains bounded as well. It emits linear
      `flow_ids = [cause_id]` on trigger and cancelled events without `terminating_flow_ids`
      (no event buffering required).
    - When a `CANCEL_TRIGGER` event was dropped from `TraceRing`, batch emitters synthesize a root

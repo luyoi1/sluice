@@ -126,7 +126,7 @@ cmake --build build -j 8
 ctest --test-dir build -R test_usdt_probes --output-on-failure
 ```
 
-When enabled, Sluice emits zero-overhead `.note.stapsdt` ELF notes under provider `sluice` with zero writable `_semaphore` globals (preserving the exact 95-symbol export whitelist and clean `.data`/`.bss`), placed strictly on low-frequency control-plane / anomaly paths (see `src/core/usdt_probes.h`): `sluice:cancel_trigger`, `sluice:committer_sink_error`, `sluice:deadline_exceeded`, `sluice:gate_budget_changed`, `sluice:gate_overloaded`, `sluice:lane_limit_changed`, and `sluice:trace_ring_drop`.
+When enabled, Sluice emits zero-overhead `.note.stapsdt` ELF notes under provider `sluice` with zero writable `_semaphore` globals (preserving the exact 95-symbol export whitelist and clean `.data`/`.bss`), placed strictly on low-frequency control-plane / anomaly paths (see `src/core/usdt_probes.h`): `sluice:cancel_trigger`, `sluice:committer_sink_error`, `sluice:deadline_exceeded`, `sluice:gate_budget_changed`, `sluice:gate_overloaded`, `sluice:lane_limit_changed`, `sluice:timer_armed`, `sluice:timer_cancelled`, `sluice:timer_fired`, and `sluice:trace_ring_drop`.
 
 To install and consume via CMake `find_package(Sluice CONFIG REQUIRED)` (verified for both Shared and Static builds by `tests/scripts/test_install_package.sh`):
 

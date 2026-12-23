@@ -20,6 +20,7 @@ Checks: >
   -bugprone-implicit-widening-of-multiplication-result,
   clang-analyzer-*,
   -clang-analyzer-cplusplus.NewDeleteLeaks,
+  -clang-analyzer-optin.performance.Padding,
   concurrency-*,
   misc-definitions-in-headers,
   misc-header-include-cycle,
@@ -28,16 +29,16 @@ Checks: >
   misc-misplaced-const,
   misc-new-delete-overloads,
   misc-non-copyable-objects,
-  misc-redundant-expression,
   misc-static-assert,
   misc-unconventional-assign-operator,
   misc-uniqueptr-reset-release,
   misc-unused-alias-decls,
   misc-unused-using-decls,
   performance-*,
+  -performance-no-int-to-ptr,
   portability-*
 
-# Notes on tuned exclusions (verified against src/core/*.cc & src/capi/sluice_c_api.cc):
+# Notes on tuned exclusions (verified against src/core/*.{h,cc}, src/capi/sluice_c_api.cc & include/sluice/):
 # - bugprone-branch-clone: intentional explicit separation of SLC_OK vs error
 #   artifact destruction branches in ordered_committer.cc.
 # - bugprone-casting-through-void: intentional strict-aliasing-safe C++17 ABI tail
@@ -48,9 +49,18 @@ Checks: >
 #   fork-poison fast-exit in EngineCore::create() (priority_pool.cc), where forked
 #   children must return SLC_ERR_FORK_POISONED without running destructors on
 #   inherited locks/allocators.
+# - clang-analyzer-optin.performance.Padding: core structs (EngineCore, ByteGateCore,
+#   ResourceLaneCore, GroupCore, CompletionQueueCore, TraceRing) deliberately use
+#   alignas(kCacheLineBytes) padding between hot atomic/mutex/stats zones to avoid
+#   false sharing (enforced by static_assert offsetof checks).
+# - misc-redundant-expression: omitted due to Clang-Tidy 18 false positives on
+#   distinct type traits in static_assert(is_standard_layout<T>::value &&
+#   is_trivially_destructible<T>::value) (completion_queue.h:54, priority_pool.h:71).
+# - performance-no-int-to-ptr: intentional zero-symbol C99 ABI bit-unpacking helper
+#   slc_cq_event_extract_permit() in include/sluice/sluice_c.h:946.
 
 WarningsAsErrors: ''
-HeaderFilterRegex: '^(include/sluice/|src/)'
+HeaderFilterRegex: '(^|/)(include/sluice|src)/'
 FormatStyle: none
 CheckOptions:
   - key: performance-move-const-arg.CheckTriviallyCopyableMove

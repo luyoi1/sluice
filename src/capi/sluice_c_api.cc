@@ -392,7 +392,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_7;
+    return SLC_ABI_VERSION_1_8;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -1576,6 +1576,32 @@ SLC_API slc_err_t slc_engine_get_latency(slc_engine_t engine,
                     &local_exec, copy_bytes);
     }
     return SLC_OK;
+}
+
+/* --- SLUICE_1.8 OrderedCommitter One-Shot Producer Window-Entry Watch --- */
+
+SLC_API slc_err_t slc_committer_watch_window(slc_committer_t committer,
+                                             uint64_t target_ordinal,
+                                             slc_cq_t cq,
+                                             slc_cq_node_t* node,
+                                             void* user_ctx,
+                                             uint64_t user_tag) {
+    if (committer == nullptr || cq == nullptr || node == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->watch_window(
+        target_ordinal, as_cq(cq), node, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_committer_disarm_window_watch(slc_committer_t committer,
+                                                    bool* out_disarmed) {
+    if (out_disarmed != nullptr) {
+        *out_disarmed = false;
+    }
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->disarm_window_watch(out_disarmed);
 }
 
 } // extern "C"

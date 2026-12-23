@@ -25,6 +25,11 @@ extern "C" {
 #  endif
 #endif
 
+#define SLC_VERSION_MAJOR               0u
+#define SLC_VERSION_MINOR               13u
+#define SLC_VERSION_PATCH               0u
+#define SLC_VERSION_STRING              "0.13.0"
+
 #define SLC_ABI_VERSION_1               0x00010000u
 #define SLC_ABI_VERSION_1_1             0x00010100u
 #define SLC_ABI_VERSION_1_2             0x00010200u
@@ -33,6 +38,7 @@ extern "C" {
 #define SLC_ABI_VERSION_1_5             0x00010500u
 #define SLC_ABI_VERSION_1_6             0x00010600u
 #define SLC_ABI_VERSION_1_7             0x00010700u
+#define SLC_ABI_VERSION_1_8             0x00010800u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_5 /* 1.1(32B) -> 1.5(56B) */
@@ -48,14 +54,15 @@ extern "C" {
 #define SLC_GROUP_STATE_SEALED  ((uint32_t)1u)
 #define SLC_GROUP_STATE_DRAINED ((uint32_t)2u)
 
-#define SLC_CQ_EVENT_GATE            ((uint32_t)1u)
-#define SLC_CQ_EVENT_LANE            ((uint32_t)2u)
-#define SLC_CQ_EVENT_USER_NODE       ((uint32_t)3u)
-#define SLC_CQ_EVENT_GROUP_DRAINED   ((uint32_t)4u)
-#define SLC_CQ_EVENT_COMMITTER_DONE  ((uint32_t)5u)
-#define SLC_CQ_EVENT_LANE_PERMIT     ((uint32_t)6u)
-#define SLC_CQ_EVENT_COMMITTER_READY ((uint32_t)7u) /* SLUICE_1.5 MANUAL_PULL ready edge */
-#define SLC_CQ_EVENT_TIMER           ((uint32_t)8u) /* SLUICE_1.7 one-shot timer fire/cancel/close */
+#define SLC_CQ_EVENT_GATE             ((uint32_t)1u)
+#define SLC_CQ_EVENT_LANE             ((uint32_t)2u)
+#define SLC_CQ_EVENT_USER_NODE        ((uint32_t)3u)
+#define SLC_CQ_EVENT_GROUP_DRAINED    ((uint32_t)4u)
+#define SLC_CQ_EVENT_COMMITTER_DONE   ((uint32_t)5u)
+#define SLC_CQ_EVENT_LANE_PERMIT      ((uint32_t)6u)
+#define SLC_CQ_EVENT_COMMITTER_READY  ((uint32_t)7u) /* SLUICE_1.5 MANUAL_PULL ready edge */
+#define SLC_CQ_EVENT_TIMER            ((uint32_t)8u) /* SLUICE_1.7 one-shot timer fire/cancel/close */
+#define SLC_CQ_EVENT_COMMITTER_WINDOW ((uint32_t)9u) /* SLUICE_1.8 one-shot producer window-entry watch */
 
 #define SLC_CQ_FLAG_MORE            ((uint32_t)(1u << 0))
 #define SLC_CQ_FLAG_TRANSIENT_EMPTY ((uint32_t)(1u << 1))
@@ -1416,6 +1423,72 @@ SLC_API slc_err_t slc_cq_get_stats(slc_cq_t cq, slc_cq_stats_t* out_stats);
 SLC_API slc_err_t slc_engine_get_latency(slc_engine_t engine,
                                          slc_latency_hist_t* out_queue_wait_hist,
                                          slc_latency_hist_t* out_exec_hist);
+
+/* --- SLUICE_1.8 OrderedCommitter One-Shot Producer Window-Entry Watch --- */
+
+/*
+ * Atomically checks whether `target_ordinal` is inside the OrderedCommitter's logical reorder
+ * window `[next_commit_ord_64, next_commit_ord_64 + window_size)` and, if not yet in range,
+ * arms a single-slot one-shot CompletionQueue notification (`SLC_CQ_EVENT_COMMITTER_WINDOW`)
+ * using caller-owned `node` (initialized via `slc_cq_node_init()`).
+ *
+ * Semantics & Lifetime:
+ * - Zero heap allocation; zero per-item notification traffic when unused.
+ * - Returns `SLC_OK` immediately if `target_ordinal` is ALREADY within the logical reorder window
+ *   (no CQ event is enqueued and `node` remains idle). This fast-path check takes precedence over
+ *   `SLC_ERR_BUSY` for an already-armed distinct watch slot; only a second *pending* watch returns
+ *   `SLC_ERR_BUSY`.
+ * - Returns `SLC_PENDING` if the watch was armed; exactly ONE `SLC_CQ_EVENT_COMMITTER_WINDOW`
+ *   event will be enqueued onto `cq` (unless successfully disarmed before firing via
+ *   `slc_committer_disarm_window_watch()`):
+ *     - `op_ec == SLC_OK`: frontier advanced so `target_ordinal` entered the logical window
+ *       (strictly AFTER the sink completed and `next_commit_ord_64` advanced; hint to retry
+ *       `slc_committer_try_submit()`, NOT a slot reservation or ownership transfer).
+ *     - `op_ec == SLC_ERR_INVALID_ARG`: `slc_committer_finish(N)` sealed the stream excluding
+ *       `target_ordinal` (`target_ordinal >= N`).
+ *     - `op_ec == <sink_err>`: committer encountered a fatal sink error.
+ *     - `op_ec == SLC_ERR_ENGINE_CLOSING`: engine close or `slc_committer_destroy()` retired the
+ *       armed watch before `target_ordinal` entered the window.
+ * - Returns `< 0` without arming `node` (no CQ event posted):
+ *     - `SLC_ERR_INVALID_ARG`: NULL args, uninitialized/unaligned `node`, `node == ready_node`,
+ *       `target_ordinal == UINT64_MAX`, `target_ordinal < next_commit_ord_64`, in-flight ordinal,
+ *       or `finished && target_ordinal >= total_items`.
+ *     - `SLC_ERR_BUSY`: another pending window watch is already armed on this committer, or `node`
+ *       is already armed.
+ *     - `SLC_ERR_ENGINE_CLOSING`: committer/engine/CQ is closing or destroying.
+ *     - `SLC_ERR_WOULD_DEADLOCK`: called inside a CompletionQueue `wake_fn` (`IN_WAKE_FN`).
+ *     - `SLC_ERR_FORK_POISONED`: called in a forked child process.
+ *     - `<sink_err>`: committer already failed (cached `SLC_ERR_FORK_POISONED` mapped to
+ *       `SLC_ERR_INTERNAL`).
+ * - Single-Slot Ownership & Retirement: the committer provides ONE committer-wide watch slot with
+ *   no registration identity. Callers MUST externally serialize ownership of the watch slot across
+ *   arm, disarm, and rearm through retirement (do not arm a new watch B while an earlier owner A
+ *   may still call `slc_committer_disarm_window_watch()` without coordinating retirement). While
+ *   `SLC_PENDING` is outstanding under serialized ownership, caller MUST keep `node` alive and
+ *   pinned until either `slc_cq_drain()` pops the event OR `slc_committer_disarm_window_watch()`
+ *   reports `*out_disarmed == true`.
+ */
+SLC_API slc_err_t slc_committer_watch_window(slc_committer_t committer,
+                                             uint64_t target_ordinal,
+                                             slc_cq_t cq,
+                                             slc_cq_node_t* node,
+                                             void* user_ctx,
+                                             uint64_t user_tag);
+
+/*
+ * Attempts to disarm the currently armed window watch on `committer`.
+ * - Precondition: caller must hold serialized ownership of the single committer-wide watch slot
+ *   through retirement (this API cancels whichever pending watch is currently installed, with no
+ *   per-registration token).
+ * - If a watch was still armed, detaches it, resets `node` back to idle, releases its CQ binding,
+ *   writes `*out_disarmed = true` (if non-NULL), and returns `SLC_OK`. No CQ event will arrive.
+ * - If no watch was armed (never armed or already fired/enqueued onto `cq`), writes
+ *   `*out_disarmed = false` (if non-NULL) and returns `SLC_OK`; if a prior `watch_window()`
+ *   returned `SLC_PENDING`, the caller MUST wait to pop the event from `cq` before reusing `node`.
+ * - Forbidden inside `wake_fn` (`SLC_ERR_WOULD_DEADLOCK`); returns `SLC_ERR_FORK_POISONED` after fork.
+ */
+SLC_API slc_err_t slc_committer_disarm_window_watch(slc_committer_t committer,
+                                                    bool* out_disarmed);
 
 #ifdef __cplusplus
 }

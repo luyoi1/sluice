@@ -57,7 +57,7 @@ int main(void) {
     uint64_t t1;
     int flag = 0;
 
-    C99_T17_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_7);
+    C99_T17_CHECK(slc_abi_version() >= SLC_ABI_VERSION_1_7);
     t0 = slc_monotonic_now_ns();
     t1 = slc_monotonic_now_ns();
     C99_T17_CHECK(t1 >= t0);

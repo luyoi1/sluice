@@ -1693,5 +1693,325 @@ class TestLifetimeAndHardening(unittest.TestCase):
             gate.close()
 
 
+class TestTaskGroupAndTyping(unittest.TestCase):
+    """Suite 7: TaskGroup binding, SLUICE_1.8 window watch, and PEP 561 typing stubs."""
+
+    def test_abi_1_8_and_exports(self) -> None:
+        self.assertGreaterEqual(abi_version(), 0x00010800)
+        self.assertEqual(int(CqEventKind.COMMITTER_WINDOW), 9)
+        self.assertEqual(int(sluice.GroupState.OPEN), 0)
+        self.assertEqual(int(sluice.GroupState.SEALED), 1)
+        self.assertEqual(int(sluice.GroupState.DRAINED), 2)
+
+    def test_task_group_sync_and_error_reporting(self) -> None:
+        with Engine(compute_threads=2) as eng:
+            grp = sluice.TaskGroup(eng, cls=LaneClass.FAST, soft_deadline_ms=0)
+            self.assertFalse(grp.closed)
+            st = grp.stats()
+            self.assertEqual(st["state"], int(sluice.GroupState.OPEN))
+            self.assertEqual(st["cancel_active"], 0)
+
+            # Report out-of-order errors: MinOrdinalError must track lowest ordinal.
+            grp.report_error(10, int(ErrCode.TIMEOUT))
+            grp.report_error(4, int(ErrCode.OVER_BUDGET))
+            grp.report_error(7, int(ErrCode.INTERNAL))
+            min_ord, min_err = grp.min_error()
+            self.assertEqual(min_ord, 4)
+            self.assertEqual(min_err, int(ErrCode.OVER_BUDGET))
+
+            # ByteGate / ResourceLane ordinal >= 4 must be pruned immediately.
+            gate = ByteGate(eng, total_bytes=128)
+            lane = ResourceLane(eng, capacity_k=2)
+            with self.assertRaises(sluice.SluiceCancelledError):
+                gate.try_acquire(16, cls=LaneClass.FAST, ordinal=5, group=grp)
+            with self.assertRaises(sluice.SluiceCancelledError):
+                lane.try_acquire_permit(cls=LaneClass.FAST, ordinal=5, group=grp)
+
+            # Lower ordinal (2 < 4) is still allowed while group is open.
+            lease = gate.try_acquire(16, cls=LaneClass.FAST, ordinal=2, group=grp)
+            self.assertIsNotNone(lease)
+            lease.release()
+            permit = lane.try_acquire_permit(cls=LaneClass.FAST, ordinal=2, group=grp)
+            self.assertIsNotNone(permit)
+            permit.release()
+
+            grp.seal()
+            grp.wait_sync()
+            self.assertEqual(grp.stats()["state"], int(sluice.GroupState.DRAINED))
+            grp.close()
+            self.assertTrue(grp.closed)
+            grp.close()  # idempotent
+
+            with self.assertRaises(SluiceEngineClosingError):
+                grp.stats()
+
+            lane.close()
+            gate.close()
+
+    def test_task_group_asyncio_cancel_and_drain(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                gate = ByteGate(eng, total_bytes=64)
+                lane = ResourceLane(eng, capacity_k=1)
+                grp = sluice.TaskGroup(eng)
+                async with AsyncCompletionQueue() as ac:
+                    # Exhaust both gate and lane so group-tagged ops enqueue.
+                    g_hold = gate.acquire(64)
+                    l_hold = lane.acquire_permit()
+
+                    t_gate_hi = asyncio.create_task(
+                        ac.acquire_lease(gate, 32, ordinal=10, group=grp)
+                    )
+                    t_lane_hi = asyncio.create_task(
+                        ac.acquire_permit(lane, ordinal=12, group=grp)
+                    )
+                    t_gate_lo = asyncio.create_task(
+                        ac.acquire_lease(gate, 32, ordinal=2, group=grp)
+                    )
+                    await asyncio.sleep(0.01)
+
+                    # Prune [5, inf) -> ordinals 10 & 12 cancelled, ordinal 2 survives.
+                    grp.request_cancel(from_ordinal=5, reason=int(ErrCode.CANCELLED))
+                    with self.assertRaises(sluice.SluiceCancelledError):
+                        await t_gate_hi
+                    with self.assertRaises(sluice.SluiceCancelledError):
+                        await t_lane_hi
+
+                    # Arm wait_group_drained BEFORE sealing & releasing ordinal 2.
+                    drain_task = asyncio.create_task(ac.wait_group_drained(grp))
+                    await asyncio.sleep(0.005)
+                    grp.seal()
+                    g_hold.release()
+                    l_hold.release()
+
+                    lease_lo = await t_gate_lo
+                    self.assertTrue(lease_lo.active)
+                    lease_lo.release()
+
+                    drain_ec = await asyncio.wait_for(drain_task, timeout=2.0)
+                    self.assertEqual(drain_ec, int(ErrCode.CANCELLED))
+                    self.assertEqual(grp.stats()["state"], int(sluice.GroupState.DRAINED))
+
+                    # Cleanly drained group returns ErrCode.OK.
+                    grp_ok = sluice.TaskGroup(eng)
+                    grp_ok.seal()
+                    ok_ec = await asyncio.wait_for(ac.wait_group_drained(grp_ok), timeout=2.0)
+                    self.assertEqual(ok_ec, int(ErrCode.OK))
+                    grp_ok.close()
+
+                grp.close()
+                lane.close()
+                gate.close()
+
+        asyncio.run(_run())
+
+    def test_committer_watch_window_sync_and_asyncio(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=2) as eng:
+                cq = CompletionQueue()
+                comm = OrderedCommitter(eng, max_reorder_window=2, total_items=6)
+
+                # Already in window [0, 2) -> False (0 CQ events).
+                self.assertFalse(comm.watch_window(1, cq, user_tag=101))
+                evs, _ = cq.drain(16)
+                self.assertEqual(evs, [])
+
+                # Out of window (ordinal 3 >= 0 + 2) -> armed (True).
+                self.assertTrue(comm.watch_window(3, cq, user_tag=202))
+                # Second concurrent watch fails with BUSY.
+                with self.assertRaises(SluiceBusyError):
+                    comm.watch_window(4, cq, user_tag=203)
+                # Disarm before firing returns True; second disarm returns False.
+                self.assertTrue(comm.disarm_window_watch())
+                self.assertFalse(comm.disarm_window_watch())
+
+                # Re-arm and advance window via drain_ready().
+                self.assertTrue(comm.watch_window(3, cq, user_tag=303))
+                self.assertTrue(comm.try_submit(0, "a"))
+                self.assertTrue(comm.try_submit(1, "b"))
+                self.assertEqual(comm.drain_ready(), [(0, "a"), (1, "b")])
+                evs, _ = cq.drain(16)
+                self.assertEqual(len(evs), 1)
+                self.assertEqual(evs[0]["kind"], int(CqEventKind.COMMITTER_WINDOW))
+                self.assertEqual(evs[0]["op_ec"], int(ErrCode.OK))
+                self.assertEqual(evs[0]["user_tag"], 303)
+                # Already fired -> disarm returns False.
+                self.assertFalse(comm.disarm_window_watch())
+                comm.close()
+                cq.close()
+
+                # Asyncio wait_committer_window + cancellation disarm + ac.close() teardown.
+                comm2 = OrderedCommitter(eng, max_reorder_window=2, total_items=6)
+                async with AsyncCompletionQueue() as ac:
+                    # Immediate return when already in window.
+                    await ac.wait_committer_window(comm2, 0)
+
+                    # Cancellation cleanly disarms the watch so a subsequent watch succeeds.
+                    w_cancel = asyncio.create_task(ac.wait_committer_window(comm2, 4))
+                    await asyncio.sleep(0.005)
+                    w_cancel.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await w_cancel
+
+                    # Real wait awakened by drain_ready().
+                    w_real = asyncio.create_task(ac.wait_committer_window(comm2, 2))
+                    await asyncio.sleep(0.005)
+                    self.assertFalse(w_real.done())
+                    self.assertTrue(comm2.try_submit(0, "x"))
+                    self.assertEqual(comm2.drain_ready(), [(0, "x")])
+                    await asyncio.wait_for(w_real, timeout=2.0)
+
+                    # Pending watch when ac.close() runs must disarm cleanly (zero leaks/BUSY).
+                    w_close = asyncio.create_task(ac.wait_committer_window(comm2, 5))
+                    await asyncio.sleep(0.005)
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await w_close
+                comm2.close()
+
+                # Regression 3A-B1: cancelling stale watch A after it fired must NOT disarm new watch B.
+                comm3 = OrderedCommitter(eng, max_reorder_window=2, total_items=6)
+                cq_gen = CompletionQueue()
+                armed_a, gen_a = comm3._watch_window_gen(2, cq_gen, user_tag=11)
+                self.assertTrue(armed_a and gen_a >= 1)
+                self.assertTrue(comm3.try_submit(0, "g0"))
+                self.assertEqual(comm3.drain_ready(), [(0, "g0")])
+                # Watch A fired into cq_gen (not yet drained); arm Watch B immediately.
+                armed_b, gen_b = comm3._watch_window_gen(3, cq_gen, user_tag=22)
+                self.assertTrue(armed_b and gen_b > gen_a)
+                # Stale cancel of gen_a must return False and leave Watch B armed!
+                self.assertFalse(comm3._disarm_window_watch_if_gen(gen_a))
+                self.assertTrue(comm3._disarm_window_watch_if_gen(gen_b))
+                evs, _ = cq_gen.drain(16)
+                self.assertEqual(len(evs), 1)
+                self.assertEqual(evs[0]["user_tag"], 11)
+                comm3.close()
+                cq_gen.close()
+
+                # Regression 3A-B2: COMMITTER_READY on same CQ must not mis-resolve wait_committer_window.
+                ready_seen: list[int] = []
+                async with AsyncCompletionQueue(on_event=lambda e: ready_seen.append(e["kind"])) as ac2:
+                    comm4 = OrderedCommitter(
+                        eng, max_reorder_window=2, total_items=6,
+                        ready_cq=ac2.cq, ready_user_tag=1,
+                    )
+                    w4 = asyncio.create_task(ac2.wait_committer_window(comm4, 3))
+                    await asyncio.sleep(0.005)
+                    # Submit ordinal 0 -> emits COMMITTER_READY (user_tag=1); must NOT resolve w4!
+                    self.assertTrue(comm4.try_submit(0, "r0"))
+                    await asyncio.sleep(0.01)
+                    self.assertFalse(w4.done())
+                    self.assertIn(int(CqEventKind.COMMITTER_READY), ready_seen)
+                    self.assertEqual(comm4.drain_ready(), [(0, "r0")])
+                    self.assertTrue(comm4.try_submit(1, "r1"))
+                    self.assertEqual(comm4.drain_ready(), [(1, "r1")])
+                    await asyncio.wait_for(w4, timeout=2.0)
+                    comm4.close()
+
+                # Regression 3A-B3: cancelling wait_group_drained must allow retry & safe close().
+                grp_retry = sluice.TaskGroup(eng)
+                ac3 = AsyncCompletionQueue()
+                try:
+                    t_c1 = asyncio.create_task(ac3.wait_group_drained(grp_retry))
+                    await asyncio.sleep(0.005)
+                    t_c1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_c1
+                    # Closing ac3 while grp_retry is still open must raise BUSY without dismantling ac3.
+                    with self.assertRaises(SluiceBusyError):
+                        ac3.close()
+                    self.assertFalse(ac3.closed)
+                    # Retrying wait_group_drained on the same group must reuse the registration cleanly.
+                    t_c2 = asyncio.create_task(ac3.wait_group_drained(grp_retry))
+                    await asyncio.sleep(0.005)
+                    grp_retry.seal()
+                    ec_retry = await asyncio.wait_for(t_c2, timeout=2.0)
+                    self.assertEqual(ec_retry, int(ErrCode.OK))
+                finally:
+                    ac3.close()
+                    grp_retry.close()
+
+                # Regression 3A-B4: dropping standalone CQ while watch/group pending must not hang/spin.
+                import gc
+                t0 = time.monotonic()
+                cq_drop1 = CompletionQueue()
+                grp_drop = sluice.TaskGroup(eng)
+                grp_drop.notify_on_drained(cq_drop1, user_tag=77)
+                del cq_drop1
+                gc.collect()
+                grp_drop.seal()
+                grp_drop.close()
+
+                cq_drop2 = CompletionQueue()
+                comm_drop = OrderedCommitter(eng, max_reorder_window=2, total_items=6)
+                self.assertTrue(comm_drop.watch_window(4, cq_drop2, user_tag=88))
+                del cq_drop2
+                gc.collect()
+                comm_drop.close()
+                self.assertLess(time.monotonic() - t0, 2.0)
+
+        asyncio.run(_run())
+
+    def test_pep561_py_typed_and_stub_parity(self) -> None:
+        import ast
+        from sluice import _sluice_ext
+
+        pkg_dir = Path(sluice.__file__).resolve().parent
+        py_typed = pkg_dir / "py.typed"
+        stub_path = pkg_dir / "_sluice_ext.pyi"
+        self.assertTrue(py_typed.is_file(), f"missing PEP 561 marker: {py_typed}")
+        self.assertTrue(stub_path.is_file(), f"missing typing stub: {stub_path}")
+
+        tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=str(stub_path))
+        stub_top: set[str] = set()
+        stub_cls_members: dict[str, set[str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                stub_top.add(node.name)
+                members: set[str] = set()
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        members.add(item.target.id)
+                stub_cls_members[node.name] = members
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                stub_top.add(node.name)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                stub_top.add(node.target.id)
+
+        # Every public top-level symbol in _sluice_ext must be present in _sluice_ext.pyi.
+        runtime_top = {
+            name for name in dir(_sluice_ext) if not name.startswith("__")
+        }
+        missing_top = runtime_top - stub_top
+        self.assertEqual(missing_top, set(), f"symbols missing from _sluice_ext.pyi: {missing_top}")
+
+        # Every public method/property of every C extension class must be declared in _sluice_ext.pyi.
+        for cls_name in (
+            "Engine",
+            "ByteGate",
+            "Lease",
+            "ResourceLane",
+            "Permit",
+            "OrderedCommitter",
+            "TaskGroup",
+            "CompletionQueue",
+            "Timer",
+            "_OpBox",
+        ):
+            cls_obj = getattr(_sluice_ext, cls_name)
+            rt_members = {
+                m for m in cls_obj.__dict__.keys()
+                if not (m.startswith("__") and m.endswith("__"))
+            }
+            missing_members = rt_members - stub_cls_members.get(cls_name, set())
+            self.assertEqual(
+                missing_members,
+                set(),
+                f"{cls_name} members missing from _sluice_ext.pyi: {missing_members}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

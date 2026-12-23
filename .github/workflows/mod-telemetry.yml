@@ -1,0 +1,46 @@
+name: Module - Telemetry (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/telemetry/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-telemetry.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/telemetry/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-telemetry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  telemetry:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: telemetry
+      cmake_option: SLUICE_BUILD_MODULE_TELEMETRY
+      ctest_label: mod_telemetry
+      run_install_check: true

@@ -229,6 +229,81 @@ public:
             slc_committer_notify_on_done(handle_, cq.native_handle(), node, user_ctx, user_tag));
     }
 
+#if defined(SLC_ABI_VERSION_1_8)
+    /// @SLUICE_1.8 one-shot CQ watch for `target_ordinal` entering the logical reorder window.
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return watch_window_raw(target_ordinal, cq.ref(), node.raw(), user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CheckedCqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        node.debug_arm();
+        const slc_err_t rc = slc_committer_watch_window(
+            handle_, target_ordinal, cq.native_handle(), node.raw(), user_ctx, user_tag);
+        if (rc == SLC_PENDING) {
+            return WindowWatchStatus::armed;
+        }
+        node.debug_disarm();
+        if (rc == SLC_OK) {
+            return WindowWatchStatus::in_window;
+        }
+        return from_raw_error(rc);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window_raw(
+        uint64_t target_ordinal,
+        CqRef cq,
+        slc_cq_node_t* node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        const slc_err_t rc = slc_committer_watch_window(
+            handle_, target_ordinal, cq.native_handle(), node, user_ctx, user_tag);
+        if (rc == SLC_OK) {
+            return WindowWatchStatus::in_window;
+        }
+        if (rc == SLC_PENDING) {
+            return WindowWatchStatus::armed;
+        }
+        return from_raw_error(rc);
+    }
+
+    /// @SLUICE_1.8 disarms an armed window watch; returns true if disarmed before firing.
+    /// Precondition: caller must hold externally serialized ownership of the single committer
+    /// watch slot through retirement. If armed with CheckedCqNode, prefer the CheckedCqNode
+    /// overload (or call `node.mark_retired()` when this returns `true`).
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch() noexcept {
+        bool disarmed = false;
+        const slc_err_t rc = slc_committer_disarm_window_watch(handle_, &disarmed);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return disarmed;
+    }
+
+    /// @SLUICE_1.8 disarms an armed window watch owned by `node` and retires `node` when
+    /// disarmed before firing (serialized single-slot ownership required).
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch(CheckedCqNode& node) noexcept {
+        bool disarmed = false;
+        const slc_err_t rc = slc_committer_disarm_window_watch(handle_, &disarmed);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        if (disarmed) {
+            node.mark_retired();
+        }
+        return disarmed;
+    }
+#endif
+
     [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept {
         slc_committer_stats_t raw{};
         raw.struct_size = static_cast<uint32_t>(sizeof(raw));
@@ -1103,6 +1178,43 @@ public:
         return comm_.notify_on_done_raw(cq, node, user_ctx, user_tag);
     }
 
+#if defined(SLC_ABI_VERSION_1_8)
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CheckedCqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window_raw(
+        uint64_t target_ordinal,
+        CqRef cq,
+        slc_cq_node_t* node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window_raw(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch() noexcept {
+        return comm_.disarm_window_watch();
+    }
+
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch(CheckedCqNode& node) noexcept {
+        return comm_.disarm_window_watch(node);
+    }
+#endif
+
     [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept { return comm_.stats(); }
     [[nodiscard]] Status close() noexcept { return comm_.close(); }
 
@@ -1333,6 +1445,43 @@ public:
                                             uint64_t user_tag = 0u) noexcept {
         return comm_.notify_on_done_raw(cq, node, user_ctx, user_tag);
     }
+
+#if defined(SLC_ABI_VERSION_1_8)
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CheckedCqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchStatus, Error> watch_window_raw(
+        uint64_t target_ordinal,
+        CqRef cq,
+        slc_cq_node_t* node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return comm_.watch_window_raw(target_ordinal, cq, node, user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch() noexcept {
+        return comm_.disarm_window_watch();
+    }
+
+    [[nodiscard]] Expected<bool, Error> disarm_window_watch(CheckedCqNode& node) noexcept {
+        return comm_.disarm_window_watch(node);
+    }
+#endif
 
     [[nodiscard]] Expected<CommitterStats, Error> stats() const noexcept { return comm_.stats(); }
     [[nodiscard]] Status close() noexcept { return comm_.close(); }

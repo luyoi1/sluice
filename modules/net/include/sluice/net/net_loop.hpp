@@ -3,6 +3,7 @@
 
 #include <sluice/cxx/coro.hpp>
 #include <sluice/net/config.hpp>
+#include <sluice/net/drain.hpp>
 #include <sluice/net/reactor.hpp>
 
 #include <atomic>
@@ -221,6 +222,59 @@ public:
         return cxx::Status::ok();
     }
 
+    // Bounded caller-driven graceful drain helper (0 hidden threads, 0 heap alloc).
+    // Pumps poll_once() until active_fds() == 0, active_ops() == 0, no draining slots,
+    // no queued local/cross-thread/CQ completions remain, and (if provided)
+    // drain->inflight() == 0, or until timeout_ms elapses (returning Error::timeout).
+    [[nodiscard]] cxx::Status drain_until_idle(uint64_t timeout_ms,
+                                               const DrainCoordinator* drain = nullptr,
+                                               int64_t poll_slice_ms = 5) noexcept {
+        if (!initialized_.load(std::memory_order_acquire) ||
+            shutdown_done_.load(std::memory_order_acquire) ||
+            reactor_.is_closing()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (reactor_.is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (reactor_.in_poll()) {
+            return cxx::Error::busy;
+        }
+        if (poll_slice_ms <= 0) {
+            poll_slice_ms = 1;
+        }
+        constexpr uint64_t kNsPerMs = 1000000ULL;
+        constexpr uint64_t kMaxU64 = ~static_cast<uint64_t>(0u);
+        const uint64_t start_ns = cxx::monotonic_now_ns();
+        const uint64_t deadline_ns =
+            (timeout_ms >= kMaxU64 / kNsPerMs)
+                ? kMaxU64
+                : ((start_ns > kMaxU64 - timeout_ms * kNsPerMs) ? kMaxU64
+                                                               : (start_ns + timeout_ms * kNsPerMs));
+        for (;;) {
+            if (is_drain_idle(drain)) {
+                return cxx::Status::ok();
+            }
+            const uint64_t now_ns = cxx::monotonic_now_ns();
+            if (now_ns >= deadline_ns) {
+                auto final_poll = poll_once(0);
+                if (!final_poll) {
+                    return final_poll.error();
+                }
+                return is_drain_idle(drain) ? cxx::Status::ok() : cxx::Error::timeout;
+            }
+            const uint64_t rem_ns = deadline_ns - now_ns;
+            const uint64_t rem_ms = 1u + (rem_ns - 1u) / 1000000ULL;
+            const int64_t slice = (rem_ms < static_cast<uint64_t>(poll_slice_ms))
+                                      ? static_cast<int64_t>(rem_ms)
+                                      : poll_slice_ms;
+            auto r = poll_once(slice);
+            if (!r) {
+                return r.error();
+            }
+        }
+    }
+
     // Cross-thread safe wakeup requesting run_until() / poll_once() to exit.
     void request_stop() noexcept {
         stop_requested_.store(true, std::memory_order_seq_cst);
@@ -270,6 +324,16 @@ public:
     [[nodiscard]] uint64_t kevent_wake_count() const noexcept { return reactor_.kevent_wake_count(); }
 
 private:
+    [[nodiscard]] bool is_drain_idle(const DrainCoordinator* drain) noexcept {
+        return reactor_.active_fds() == 0u &&
+               reactor_.active_ops() == 0u &&
+               !reactor_.has_draining_slots() &&
+               !reactor_.has_local_ready() &&
+               !reactor_.has_pending_cross_thread_work() &&
+               !cq_disp_.has_more_or_deferred() &&
+               (drain == nullptr || drain->inflight() == 0u);
+    }
+
     void drain_for_shutdown() noexcept {
         (void)reactor_.drain_cancel_queue();
         (void)reactor_.drain_resume_queue();

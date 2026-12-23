@@ -1,13 +1,14 @@
 import os
 
 from conan import ConanFile
+from conan.tools.build import stdcpp_library
 from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
 from conan.tools.files import copy
 
 
 class SluiceConan(ConanFile):
     name = "sluice"
-    version = "0.12.0"
+    version = "0.13.0"
     license = "MIT"
     url = "https://github.com/luyoi1/sluice"
     homepage = "https://github.com/luyoi1/sluice"
@@ -40,17 +41,20 @@ class SluiceConan(ConanFile):
         "with_control": False,
     }
 
-    exports_sources = (
-        "CMakeLists.txt",
-        "LICENSE",
-        "cmake/*",
-        "include/*",
-        "src/*",
-        "modules/CMakeLists.txt",
-        "modules/*/CMakeLists.txt",
-        "modules/*/include/*",
-        "modules/*/src/*",
-    )
+    def export_sources(self):
+        repo_root = os.path.abspath(os.path.join(self.recipe_folder, "..", ".."))
+        for pattern in (
+            "CMakeLists.txt",
+            "LICENSE",
+            "cmake/*",
+            "include/*",
+            "src/*",
+            "modules/CMakeLists.txt",
+            "modules/*/CMakeLists.txt",
+            "modules/*/include/*",
+            "modules/*/src/*",
+        ):
+            copy(self, pattern, src=repo_root, dst=self.export_sources_folder)
 
     def config_options(self):
         if self.settings.os == "Windows":
@@ -102,14 +106,17 @@ class SluiceConan(ConanFile):
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "Sluice")
-        self.cpp_info.set_property("cmake_target_name", "Sluice::sluice")
-        self.cpp_info.set_property("pkg_config_name", "sluice")
+        self.cpp_info.set_property("cmake_target_name", "Sluice::all")
+        self.cpp_info.set_property("pkg_config_name", "sluice-all")
 
         self.cpp_info.components["sluice"].set_property("cmake_target_name", "Sluice::sluice")
         self.cpp_info.components["sluice"].set_property("pkg_config_name", "sluice")
         self.cpp_info.components["sluice"].libs = ["sluice"]
         if not self.options.shared:
             self.cpp_info.components["sluice"].defines = ["SLC_STATIC=1", "SLUICE_STATIC=1"]
+            stdcpp = stdcpp_library(self)
+            if stdcpp:
+                self.cpp_info.components["sluice"].system_libs.append(stdcpp)
         if self.settings.os in ("Linux", "FreeBSD"):
             self.cpp_info.components["sluice"].system_libs.append("pthread")
 
@@ -132,28 +139,51 @@ class SluiceConan(ConanFile):
             c = self.cpp_info.components["telemetry"]
             c.set_property("cmake_target_name", "Sluice::telemetry")
             c.set_property("pkg_config_name", "sluice-telemetry")
+            c.libs = []
+            c.bindirs = []
+            c.libdirs = []
             c.requires = ["cxx"]
 
         if self.options.with_micro:
             c = self.cpp_info.components["micro"]
             c.set_property("cmake_target_name", "Sluice::micro")
             c.set_property("pkg_config_name", "sluice-micro")
+            c.libs = ["sluice_micro"]
+            if not self.options.shared:
+                c.defines = ["SLUICE_MICRO_STATIC=1"]
+            if self.settings.os == "Windows":
+                c.system_libs.append("Synchronization")
+            elif self.settings.os in ("Linux", "FreeBSD"):
+                c.system_libs.append("pthread")
             c.requires = ["cxx"]
 
         if self.options.with_net:
             c = self.cpp_info.components["net"]
             c.set_property("cmake_target_name", "Sluice::net")
             c.set_property("pkg_config_name", "sluice-net")
-            c.requires = ["cxx"]
+            c.libs = ["sluice_net"]
+            if not self.options.shared:
+                c.defines = ["SLUICE_NET_STATIC=1"]
+            if self.settings.os == "Windows":
+                c.system_libs.extend(["ws2_32", "mswsock"])
+            elif self.settings.os in ("Linux", "FreeBSD"):
+                c.system_libs.append("pthread")
+            c.requires = ["cxx_coro"]
 
         if self.options.with_coro_ext:
             c = self.cpp_info.components["coro_ext"]
             c.set_property("cmake_target_name", "Sluice::coro_ext")
             c.set_property("pkg_config_name", "sluice-coro-ext")
+            c.libs = []
+            c.bindirs = []
+            c.libdirs = []
             c.requires = ["cxx_coro"]
 
         if self.options.with_control:
             c = self.cpp_info.components["control"]
             c.set_property("cmake_target_name", "Sluice::control")
             c.set_property("pkg_config_name", "sluice-control")
+            c.libs = []
+            c.bindirs = []
+            c.libdirs = []
             c.requires = ["cxx"]

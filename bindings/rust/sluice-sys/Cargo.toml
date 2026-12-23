@@ -1,10 +1,22 @@
 [package]
 name = "sluice-sys"
-description = "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.7)"
+description = "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.8)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 links = "sluice"
+
+[features]
+default = []
+# Opt-in source build of static libsluice via system `cmake` (zero extra Rust crates).
+vendored = []
+
+[package.metadata.docs.rs]
+all-features = false
 
 [dependencies]

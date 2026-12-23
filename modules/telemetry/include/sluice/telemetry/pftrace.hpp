@@ -30,9 +30,13 @@ inline constexpr std::size_t kFlowChunkSize = 1024u;
 
 inline constexpr uint64_t kProcUuid = (uint64_t{1} << 60u) | uint64_t{1};
 
-inline constexpr uint8_t kVirtualPrimMicroPool = 128u;
-inline constexpr uint8_t kVirtualPrimByteCache = 129u;
-inline constexpr uint8_t kVirtualPrimNetLoop   = 130u;
+inline constexpr uint8_t kVirtualPrimMicroPool      = 128u;
+inline constexpr uint8_t kVirtualPrimByteCache      = 129u;
+inline constexpr uint8_t kVirtualPrimNetLoop        = 130u;
+inline constexpr uint8_t kVirtualPrimCircuitBreaker = 131u;
+inline constexpr uint8_t kVirtualPrimRetryBudget    = 132u;
+inline constexpr uint8_t kVirtualPrimGcraLimiter    = 133u;
+inline constexpr uint8_t kVirtualPrimAdaptiveCtrl   = 134u;
 
 inline uint64_t mix64(uint64_t v) noexcept {
     v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -75,21 +79,25 @@ inline uint64_t counter_uuid(uint8_t prim, uint32_t obj_id, uint32_t counter_idx
 }
 
 // Positive 31-bit logical ThreadDescriptor.tid.
-// Known primitives map injectively into [1..9] << 27 | obj_id for obj_id < 2^27 (zero LSB aliasing);
+// Known primitives map injectively into [1..13] << 27 | obj_id for obj_id < 2^27 (zero LSB aliasing);
 // higher obj_id or unknown primitives hash into disjoint range [0x78000001, 0x7FFFFFFF].
 inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
     uint32_t compact = 0u;
     switch (prim) {
-        case SLC_TRACE_PRIM_ENGINE:    compact = 1u; break;
-        case SLC_TRACE_PRIM_GATE:      compact = 2u; break;
-        case SLC_TRACE_PRIM_LANE:      compact = 3u; break;
-        case SLC_TRACE_PRIM_COMMITTER: compact = 4u; break;
-        case SLC_TRACE_PRIM_GROUP:     compact = 5u; break;
-        case SLC_TRACE_PRIM_TIMER:     compact = 6u; break;
-        case kVirtualPrimMicroPool:    compact = 7u; break;
-        case kVirtualPrimByteCache:    compact = 8u; break;
-        case kVirtualPrimNetLoop:      compact = 9u; break;
-        default:                       compact = 0u; break;
+        case SLC_TRACE_PRIM_ENGINE:      compact = 1u; break;
+        case SLC_TRACE_PRIM_GATE:        compact = 2u; break;
+        case SLC_TRACE_PRIM_LANE:        compact = 3u; break;
+        case SLC_TRACE_PRIM_COMMITTER:   compact = 4u; break;
+        case SLC_TRACE_PRIM_GROUP:       compact = 5u; break;
+        case SLC_TRACE_PRIM_TIMER:       compact = 6u; break;
+        case kVirtualPrimMicroPool:      compact = 7u; break;
+        case kVirtualPrimByteCache:      compact = 8u; break;
+        case kVirtualPrimNetLoop:        compact = 9u; break;
+        case kVirtualPrimCircuitBreaker: compact = 10u; break;
+        case kVirtualPrimRetryBudget:    compact = 11u; break;
+        case kVirtualPrimGcraLimiter:    compact = 12u; break;
+        case kVirtualPrimAdaptiveCtrl:   compact = 13u; break;
+        default:                         compact = 0u; break;
     }
     if (compact != 0u && obj_id < (uint32_t{1u} << 27u)) {
         return (compact << 27u) | obj_id;
@@ -150,16 +158,20 @@ private:
 
 inline std::string_view prim_name(uint8_t prim) noexcept {
     switch (prim) {
-        case SLC_TRACE_PRIM_ENGINE:    return "Engine";
-        case SLC_TRACE_PRIM_GATE:      return "ByteGate";
-        case SLC_TRACE_PRIM_LANE:      return "ResourceLane";
-        case SLC_TRACE_PRIM_COMMITTER: return "OrderedCommitter";
-        case SLC_TRACE_PRIM_GROUP:     return "TaskGroup";
-        case SLC_TRACE_PRIM_TIMER:     return "TimerHeap";
-        case kVirtualPrimMicroPool:    return "MicroPool";
-        case kVirtualPrimByteCache:    return "ShardedByteCache";
-        case kVirtualPrimNetLoop:      return "NetLoop";
-        default:                       return "Unknown";
+        case SLC_TRACE_PRIM_ENGINE:      return "Engine";
+        case SLC_TRACE_PRIM_GATE:        return "ByteGate";
+        case SLC_TRACE_PRIM_LANE:        return "ResourceLane";
+        case SLC_TRACE_PRIM_COMMITTER:   return "OrderedCommitter";
+        case SLC_TRACE_PRIM_GROUP:       return "TaskGroup";
+        case SLC_TRACE_PRIM_TIMER:       return "TimerHeap";
+        case kVirtualPrimMicroPool:      return "MicroPool";
+        case kVirtualPrimByteCache:      return "ShardedByteCache";
+        case kVirtualPrimNetLoop:        return "NetLoop";
+        case kVirtualPrimCircuitBreaker: return "CircuitBreaker";
+        case kVirtualPrimRetryBudget:    return "RetryBudget";
+        case kVirtualPrimGcraLimiter:    return "GcraRateLimiter";
+        case kVirtualPrimAdaptiveCtrl:   return "AdaptiveController";
+        default:                         return "Unknown";
     }
 }
 
@@ -441,6 +453,56 @@ public:
                      static_cast<int64_t>(s.bytes_written));
     }
 
+    template <typename StatsT>
+    void record_circuit_breaker_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CircuitBreakerSnapshot s = to_circuit_breaker_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 1u, "state", 2u,
+                     static_cast<int64_t>(s.state));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 2u, "half_open_inflight", 2u,
+                     static_cast<int64_t>(s.half_open_inflight));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 3u, "rejected_open", 2u,
+                     static_cast<int64_t>(s.rejected_open));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 4u, "transitions_to_open", 2u,
+                     static_cast<int64_t>(s.transitions_to_open));
+    }
+
+    template <typename StatsT>
+    void record_retry_budget_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const RetryBudgetSnapshot s = to_retry_budget_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimRetryBudget, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 1u, "tokens", 2u,
+                     detail::clamp_u64_to_i64(s.tokens));
+        emit_counter(ts, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 2u, "retries_allowed_budget", 2u,
+                     detail::clamp_u64_to_i64(s.retries_allowed_budget));
+        emit_counter(ts, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 3u, "retries_rejected", 2u,
+                     detail::clamp_u64_to_i64(s.retries_rejected));
+    }
+
+    template <typename StatsT>
+    void record_gcra_rate_limiter_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const GcraRateLimiterSnapshot s = to_gcra_rate_limiter_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimGcraLimiter, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimGcraLimiter, obj_id, 1u, "remaining_burst_units", 2u,
+                     detail::clamp_u64_to_i64(s.remaining_burst_units));
+        emit_counter(ts, pftrace_detail::kVirtualPrimGcraLimiter, obj_id, 2u, "debt_ns", 1u,
+                     detail::clamp_u64_to_i64(s.debt_ns));
+    }
+
+    template <typename StatsT>
+    void record_adaptive_controller_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const AdaptiveControllerSnapshot s = to_adaptive_controller_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 1u, "current_limit", 2u,
+                     detail::clamp_u64_to_i64(s.current_limit));
+        emit_counter(ts, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 2u, "fast_reserve", 2u,
+                     detail::clamp_u64_to_i64(s.fast_reserve));
+        emit_counter(ts, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 3u, "observed_latency_ns", 1u,
+                     detail::us_to_nonnegative_ns_i64(s.observed_latency_us));
+        emit_counter(ts, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 4u, "total_applied", 2u,
+                     detail::clamp_u64_to_i64(s.total_applied));
+    }
+
     const std::string& data() const noexcept { return out_.data(); }
     std::string take() noexcept { return out_.take(); }
 
@@ -597,6 +659,52 @@ public:
                                     static_cast<int64_t>(s.bytes_read)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 5u, "bytes_written", 3u,
                                     static_cast<int64_t>(s.bytes_written)});
+    }
+
+    template <typename StatsT>
+    void record_circuit_breaker_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CircuitBreakerSnapshot s = to_circuit_breaker_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 1u, "state", 2u,
+                                    static_cast<int64_t>(s.state)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 2u, "half_open_inflight", 2u,
+                                    static_cast<int64_t>(s.half_open_inflight)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 3u, "rejected_open", 2u,
+                                    static_cast<int64_t>(s.rejected_open)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCircuitBreaker, obj_id, 4u, "transitions_to_open", 2u,
+                                    static_cast<int64_t>(s.transitions_to_open)});
+    }
+
+    template <typename StatsT>
+    void record_retry_budget_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const RetryBudgetSnapshot s = to_retry_budget_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 1u, "tokens", 2u,
+                                    detail::clamp_u64_to_i64(s.tokens)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 2u, "retries_allowed_budget", 2u,
+                                    detail::clamp_u64_to_i64(s.retries_allowed_budget)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimRetryBudget, obj_id, 3u, "retries_rejected", 2u,
+                                    detail::clamp_u64_to_i64(s.retries_rejected)});
+    }
+
+    template <typename StatsT>
+    void record_gcra_rate_limiter_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const GcraRateLimiterSnapshot s = to_gcra_rate_limiter_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimGcraLimiter, obj_id, 1u, "remaining_burst_units", 2u,
+                                    detail::clamp_u64_to_i64(s.remaining_burst_units)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimGcraLimiter, obj_id, 2u, "debt_ns", 1u,
+                                    detail::clamp_u64_to_i64(s.debt_ns)});
+    }
+
+    template <typename StatsT>
+    void record_adaptive_controller_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const AdaptiveControllerSnapshot s = to_adaptive_controller_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 1u, "current_limit", 2u,
+                                    detail::clamp_u64_to_i64(s.current_limit)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 2u, "fast_reserve", 2u,
+                                    detail::clamp_u64_to_i64(s.fast_reserve)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 3u, "observed_latency_ns", 1u,
+                                    detail::us_to_nonnegative_ns_i64(s.observed_latency_us)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 4u, "total_applied", 2u,
+                                    detail::clamp_u64_to_i64(s.total_applied)});
     }
 
     std::string build() const {

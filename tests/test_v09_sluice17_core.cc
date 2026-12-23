@@ -64,7 +64,7 @@ void test_monotonic_and_option_validation() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const uint64_t t1 = slc_monotonic_now_ns();
     T17_CHECK(t1 >= t0);
-    T17_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_7);
+    T17_CHECK(slc_abi_version() >= SLC_ABI_VERSION_1_7);
 
     /* slc_engine_options_init 3-tier version selection */
     slc_engine_options_t eopts{};

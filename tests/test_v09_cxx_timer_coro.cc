@@ -527,7 +527,7 @@ void test_coro_sleep_for_engine_and_timer() noexcept {
     Timer coro_timer = std::move(*timer_r);
     CHECK(coro_timer.mode() == TimerMode::coro);
 
-    TestPool pool;
+    static TestPool pool;
 
     // 5a. EngineScheduler sleep_for -> resumed on worker thread, never slc-timer, 0 alloc
     {
@@ -687,7 +687,7 @@ void test_coro_with_timeout_engine_and_timer() noexcept {
     CHECK(timer_r.has_value());
     Timer coro_timer = std::move(*timer_r);
 
-    TestPool pool;
+    static TestPool pool;
 
     // 6a. Engine backend: child finishes before timeout
     {

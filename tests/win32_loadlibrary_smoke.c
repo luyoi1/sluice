@@ -7,13 +7,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SLUICE_EXPECTED_ABI_VERSION 0x00010700u
+#define SLUICE_EXPECTED_ABI_VERSION 0x00010800u
 
-static const char* const kExpectedExports[93] = {
+static const char* const kExpectedExports[95] = {
     "slc_abi_version",
     "slc_committer_create",
     "slc_committer_create_ex",
     "slc_committer_destroy",
+    "slc_committer_disarm_window_watch",
     "slc_committer_drain_ready",
     "slc_committer_finish",
     "slc_committer_get_stats",
@@ -22,6 +23,7 @@ static const char* const kExpectedExports[93] = {
     "slc_committer_submit",
     "slc_committer_try_submit",
     "slc_committer_wait_all",
+    "slc_committer_watch_window",
     "slc_cq_close",
     "slc_cq_create",
     "slc_cq_destroy",
@@ -152,7 +154,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: %zu/93 symbols resolved, abi=0x%08x\n",
+    printf("Windows LoadLibraryW smoke passed: %zu/95 symbols resolved, abi=0x%08x\n",
            total, (unsigned)ver);
     return 0;
 }

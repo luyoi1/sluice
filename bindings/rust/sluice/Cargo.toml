@@ -5,11 +5,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = []
 tokio = ["dep:tokio"]
+vendored = ["sluice-sys/vendored"]
+
+[package.metadata.docs.rs]
+features = ["tokio"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-sluice-sys = { path = "../sluice-sys" }
+sluice-sys = { version = "0.13.0", path = "../sluice-sys" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

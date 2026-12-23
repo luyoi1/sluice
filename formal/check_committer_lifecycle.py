@@ -34,6 +34,7 @@ class CommitterConfig:
     max_ord: int
     has_ready_cq: bool
     fixed_total: int = 0
+    enable_window_watch: bool = False
     required_witnesses: Tuple[str, ...] = ()
 
 
@@ -105,6 +106,43 @@ SCENARIOS: Tuple[CommitterConfig, ...] = (
             "bounded_all_committed_ok",
         ),
     ),
+    CommitterConfig(
+        name="engine_p0_unbounded_w2_window_watch",
+        window=2,
+        unbounded=True,
+        mode="ENGINE_P0",
+        max_ord=4,
+        has_ready_cq=False,
+        enable_window_watch=True,
+        required_witnesses=(
+            "watch_immediate_in_window",
+            "watch_armed_pending",
+            "watch_fired_on_advance_mid_drain",
+            "watch_fired_on_finish_exclude",
+            "watch_fired_on_terminal",
+            "watch_disarmed_cleanly",
+            "watch_rearmed_after_pop",
+        ),
+    ),
+    CommitterConfig(
+        name="manual_pull_unbounded_w2_window_watch",
+        window=2,
+        unbounded=True,
+        mode="MANUAL_PULL",
+        max_ord=3,
+        has_ready_cq=False,
+        enable_window_watch=True,
+        required_witnesses=(
+            "watch_immediate_in_window",
+            "watch_armed_pending",
+            "watch_fired_on_advance_mid_drain",
+            "watch_fired_on_finish_exclude",
+            "watch_fired_on_terminal",
+            "watch_disarmed_cleanly",
+            "ownership_taken_ok",
+            "busy_cursor_retry_ok",
+        ),
+    ),
 )
 
 
@@ -138,6 +176,10 @@ class CommitterState:
     retire_fence_state: str  # "Unposted" | "PendingInCq" | "PoppedUndispatched" | "Dispatched"
     host_retired: bool
     wait_all_ec: Optional[str]
+    # SLUICE_1.8 single-slot window watch:
+    # (state, target_ord, enqueued_ec, expected_ec) where state in {"Idle", "Armed", "DetachedInBatch", "PendingInCq"}
+    window_watch: Tuple[str, Optional[int], Optional[str], Optional[str]]
+    watch_popped: bool  # Ghost flag: True strictly after at least one WatchCqPop
     # Ghost conservation counters (NEVER read by actions)
     submitted_ok: int
     destroy_count: int
@@ -175,6 +217,8 @@ def make_initial_state(cfg: CommitterConfig) -> CommitterState:
         retire_fence_state="Unposted",
         host_retired=False,
         wait_all_ec=None,
+        window_watch=("Idle", None, None, None),
+        watch_popped=False,
         submitted_ok=0,
         destroy_count=0,
         host_owned_count=0,
@@ -253,6 +297,8 @@ def finalize_to_done_and_detach(
         "retire_fence_state": s.retire_fence_state,
         "host_retired": s.host_retired,
         "wait_all_ec": s.wait_all_ec,
+        "window_watch": s.window_watch,
+        "watch_popped": s.watch_popped,
         "submitted_ok": s.submitted_ok,
         "destroy_count": s.destroy_count,
         "host_owned_count": s.host_owned_count,
@@ -261,6 +307,7 @@ def finalize_to_done_and_detach(
     base.update(overrides)
     tmp = CommitterState(**base)
     ec = impl_compute_done_ec(tmp, mut)
+    exp_term_ec = expected_terminal_ec_oracle(tmp)
     new_done_slots = list(tmp.done_slots)
     for k in range(2):
         st, enq_ec, disp_ec = new_done_slots[k]
@@ -268,7 +315,40 @@ def finalize_to_done_and_detach(
             new_done_slots[k] = (target_done_state, ec, None)
     base["done_slots"] = (new_done_slots[0], new_done_slots[1])
     base["wait_all_ec"] = ec
+    ww_st, ww_ord, _ww_ec, _ww_exp = tmp.window_watch
+    if ww_st == "Armed" and mut != "mut_watch_stranded_on_terminal":
+        is_finish_excluded = (
+            tmp.finished
+            and ww_ord is not None
+            and ww_ord >= tmp.total_items
+            and not tmp.failed
+            and not tmp.closing
+        )
+        oracle_watch_ec = "InvalidArg" if is_finish_excluded else exp_term_ec
+        if is_finish_excluded:
+            watch_ec = "OK" if mut == "mut_watch_wrong_finish_ec" else "InvalidArg"
+        else:
+            watch_ec = ec
+        base["window_watch"] = (target_done_state, None, watch_ec, oracle_watch_ec)
     return CommitterState(**base)
+
+
+def advance_window_watch(
+    ww: Tuple[str, Optional[int], Optional[str], Optional[str]],
+    new_next: int,
+    window: int,
+    mut: Optional[str],
+    in_loop: bool,
+    mark,
+) -> Tuple[str, Optional[int], Optional[str], Optional[str]]:
+    ww_st, ww_ord, _ww_ec, _ww_exp = ww
+    if ww_st == "Armed" and ww_ord is not None and (ww_ord < new_next or (ww_ord - new_next) < window):
+        if in_loop and mut == "mut_watch_misses_advance_in_loop":
+            return ww
+        if in_loop:
+            mark("watch_fired_on_advance_mid_drain")
+        return ("PendingInCq", None, "OK", "OK")
+    return ww
 
 
 def replace_state(s: CommitterState, **overrides) -> CommitterState:
@@ -304,6 +384,8 @@ def replace_state(s: CommitterState, **overrides) -> CommitterState:
         retire_fence_state=overrides.get("retire_fence_state", s.retire_fence_state),
         host_retired=overrides.get("host_retired", s.host_retired),
         wait_all_ec=overrides.get("wait_all_ec", s.wait_all_ec),
+        window_watch=overrides.get("window_watch", s.window_watch),
+        watch_popped=overrides.get("watch_popped", s.watch_popped),
         submitted_ok=overrides.get("submitted_ok", s.submitted_ok),
         destroy_count=overrides.get("destroy_count", s.destroy_count),
         host_owned_count=overrides.get("host_owned_count", s.host_owned_count),
@@ -366,7 +448,7 @@ def check_invariants(cfg: CommitterConfig, s: CommitterState) -> Optional[str]:
             if st == "Dispatched":
                 if disp_ec != exp_ec:
                     return (
-                        f"[ERR_COMMITTER_DONE_EC_MISMATCH] slot {k} "
+                        f"[ERR_COMMITTER_DONE_EC_MISMATCH] slot {k} ({st}) "
                         f"dispatched_ec={disp_ec} expected={exp_ec}"
                     )
             else:
@@ -434,6 +516,21 @@ def check_invariants(cfg: CommitterConfig, s: CommitterState) -> Optional[str]:
         return (
             "[ERR_COMMITTER_CLOSING_STRANDED] closing=True with done=False and no active/scheduled drain"
         )
+
+    # 13. [ERR_COMMITTER_WATCH_STRANDED] & [ERR_COMMITTER_WATCH_EC_MISMATCH] (SLUICE_1.8)
+    ww_st, ww_ord, ww_ec, ww_exp = s.window_watch
+    if ww_st == "Armed":
+        if ww_ord is None:
+            return "[ERR_COMMITTER_WATCH_STRANDED] Armed with None target_ord"
+        if s.done or s.destroyed or s.failed:
+            return f"[ERR_COMMITTER_WATCH_STRANDED] Armed in terminal state done={s.done} destroyed={s.destroyed} failed={s.failed}"
+        if s.finished and ww_ord >= s.total_items:
+            return f"[ERR_COMMITTER_WATCH_STRANDED] Armed target={ww_ord} excluded by total_items={s.total_items}"
+        if ww_ord < s.next_commit_ord or (ww_ord - s.next_commit_ord) < cfg.window:
+            return f"[ERR_COMMITTER_WATCH_STRANDED] Armed target={ww_ord} already in window next={s.next_commit_ord} W={cfg.window}"
+    elif ww_st in ("DetachedInBatch", "PendingInCq"):
+        if ww_ec not in ("OK", "InvalidArg", "Err", "Closing") or ww_ec != ww_exp:
+            return f"[ERR_COMMITTER_WATCH_EC_MISMATCH] watch ec={ww_ec} expected={ww_exp}"
 
     return None
 
@@ -606,11 +703,23 @@ def verify_scenario(
                 ):
                     if n_val == 0 and s.next_commit_ord == 0:
                         mark("empty_finish_zero_done")
+                    if s.window_watch[0] == "Armed" and s.window_watch[1] is not None and s.window_watch[1] >= n_val:
+                        mark("watch_fired_on_finish_exclude")
                     ns = finalize_to_done_and_detach(
                         s, "PendingInCq", mut, finished=True, total_items=n_val
                     )
                 else:
-                    ns = replace_state(s, finished=True, total_items=n_val)
+                    new_ww = s.window_watch
+                    if (
+                        new_ww[0] == "Armed"
+                        and new_ww[1] is not None
+                        and new_ww[1] >= n_val
+                        and mut != "mut_watch_ignores_finish_exclusion"
+                    ):
+                        mark("watch_fired_on_finish_exclude")
+                        actual_ec = "OK" if mut == "mut_watch_wrong_finish_ec" else "InvalidArg"
+                        new_ww = ("PendingInCq", None, actual_ec, "InvalidArg")
+                    ns = replace_state(s, finished=True, total_items=n_val, window_watch=new_ww)
                 err = enqueue_next(ns)
                 if err:
                     return err, len(visited), witnesses
@@ -720,6 +829,9 @@ def verify_scenario(
                         next_idx = new_next % cfg.window
                         if new_rem > 0 and not s.closing and not next_complete and s.slots[next_idx] is not None:
                             mark("max_items2_continued_same_call")
+                            new_ww = advance_window_watch(
+                                s.window_watch, new_next, cfg.window, mut, True, mark
+                            )
                             next_item = s.slots[next_idx]
                             new_slots = list(s.slots)
                             new_slots[next_idx] = None
@@ -732,18 +844,24 @@ def verify_scenario(
                                 slots=tuple(new_slots),
                                 in_flight=next_item,
                                 drain_rem=new_rem,
+                                window_watch=new_ww,
                             )
                             err = enqueue_next(ns)
                             if err:
                                 return err, len(visited), witnesses
                         else:
                             # Exit drain_ready
+                            new_ww = advance_window_watch(
+                                s.window_watch, new_next, cfg.window, mut, False, mark
+                            )
                             new_slots = s.slots
                             extra_dst = 0
                             if s.closing and not next_complete:
                                 new_slots, extra_dst = clear_slots_and_count(s.slots)
                             reached_term = s.closing or next_complete
                             if reached_term:
+                                if new_ww[0] == "Armed":
+                                    mark("watch_fired_on_terminal")
                                 ns = finalize_to_done_and_detach(
                                     s,
                                     "PendingInCq",
@@ -756,6 +874,7 @@ def verify_scenario(
                                     in_flight=None,
                                     drain_active=False,
                                     drain_rem=0,
+                                    window_watch=new_ww,
                                 )
                             else:
                                 new_ready = s.ready_node_state
@@ -785,6 +904,7 @@ def verify_scenario(
                                     drain_rem=0,
                                     ready_node_state=new_ready,
                                     ready_enqueuing=enter_ready_enq,
+                                    window_watch=new_ww,
                                 )
                             err = enqueue_next(ns)
                             if err:
@@ -810,6 +930,8 @@ def verify_scenario(
                                 extra_dst = 0
                             else:
                                 cleared, extra_dst = clear_slots_and_count(slots_t)
+                            if s.window_watch[0] == "Armed":
+                                mark("watch_fired_on_terminal")
                             ns = finalize_to_done_and_detach(
                                 s,
                                 "PendingInCq",
@@ -836,6 +958,8 @@ def verify_scenario(
 
                     else:  # ERR
                         mark("fatal_err_cleaned")
+                        if s.window_watch[0] == "Armed":
+                            mark("watch_fired_on_terminal")
                         cleared, extra_dst = clear_slots_and_count(s.slots)
                         ns = finalize_to_done_and_detach(
                             s,
@@ -860,6 +984,9 @@ def verify_scenario(
                         next_complete = s.finished and new_next >= s.total_items
                         next_idx = new_next % cfg.window
                         if not s.closing and not next_complete and s.slots[next_idx] is not None:
+                            new_ww = advance_window_watch(
+                                s.window_watch, new_next, cfg.window, mut, True, mark
+                            )
                             next_item = s.slots[next_idx]
                             new_slots = list(s.slots)
                             new_slots[next_idx] = None
@@ -870,8 +997,12 @@ def verify_scenario(
                                 destroy_count=new_dst,
                                 slots=tuple(new_slots),
                                 in_flight=next_item,
+                                window_watch=new_ww,
                             )
                         else:
+                            new_ww = advance_window_watch(
+                                s.window_watch, new_next, cfg.window, mut, False, mark
+                            )
                             new_slots = s.slots
                             extra_dst = 0
                             if s.closing and not next_complete:
@@ -879,6 +1010,8 @@ def verify_scenario(
                             if next_complete or s.closing:
                                 if next_complete and not cfg.unbounded:
                                     mark("bounded_all_committed_ok")
+                                if new_ww[0] == "Armed":
+                                    mark("watch_fired_on_terminal")
                                 ns = finalize_to_done_and_detach(
                                     s,
                                     "DetachedInBatch",
@@ -889,6 +1022,7 @@ def verify_scenario(
                                     slots=new_slots,
                                     in_flight=None,
                                     drain_scheduled=False,
+                                    window_watch=new_ww,
                                 )
                             else:
                                 ns = replace_state(
@@ -898,6 +1032,7 @@ def verify_scenario(
                                     destroy_count=new_dst,
                                     in_flight=None,
                                     drain_scheduled=False,
+                                    window_watch=new_ww,
                                 )
                         err = enqueue_next(ns)
                         if err:
@@ -905,6 +1040,8 @@ def verify_scenario(
                     else:  # TAKEN or ERR in ENGINE_P0 -> normalized fatal + destroy
                         if outcome == "TAKEN":
                             mark("p0_taken_normalized_fatal")
+                        if s.window_watch[0] == "Armed":
+                            mark("watch_fired_on_terminal")
                         cleared, extra_dst = clear_slots_and_count(s.slots)
                         ns = finalize_to_done_and_detach(
                             s,
@@ -1127,6 +1264,47 @@ def verify_scenario(
                 if err:
                     return err, len(visited), witnesses
 
+        # 13. SLUICE_1.8 WindowWatch: WatchWindow / DisarmWindowWatch / WatchCqEnqueueFromBatch / WatchCqPop
+        if cfg.enable_window_watch:
+            ww_st, ww_ord, ww_ec, ww_exp = s.window_watch
+            if not s.destroyed and not s.destroy_requested:
+                # WatchWindow(target_ord)
+                if ww_st == "Idle" and not s.failed and not s.closing and not s.atomic_closing:
+                    for target_ord in range(cfg.max_ord):
+                        if s.finished and target_ord >= s.total_items:
+                            continue
+                        if target_ord < s.next_commit_ord:
+                            continue
+                        if s.in_flight is not None and s.in_flight[0] == target_ord:
+                            continue
+                        if (target_ord - s.next_commit_ord) < cfg.window:
+                            mark("watch_immediate_in_window")
+                            continue
+                        mark("watch_armed_pending")
+                        if s.watch_popped:
+                            mark("watch_rearmed_after_pop")
+                        ns = replace_state(s, window_watch=("Armed", target_ord, None, None))
+                        err = enqueue_next(ns)
+                        if err:
+                            return err, len(visited), witnesses
+                # DisarmWindowWatch()
+                if ww_st == "Armed":
+                    mark("watch_disarmed_cleanly")
+                    ns = replace_state(s, window_watch=("Idle", None, None, None))
+                    err = enqueue_next(ns)
+                    if err:
+                        return err, len(visited), witnesses
+            if ww_st == "DetachedInBatch":
+                ns = replace_state(s, window_watch=("PendingInCq", None, ww_ec, ww_exp))
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+            elif ww_st == "PendingInCq" and mut != "mut_watch_pop_disabled":
+                ns = replace_state(s, window_watch=("Idle", None, None, None), watch_popped=True)
+                err = enqueue_next(ns)
+                if err:
+                    return err, len(visited), witnesses
+
     return None, len(visited), witnesses
 
 
@@ -1140,6 +1318,12 @@ MUTATIONS: Tuple[Tuple[str, str, int], ...] = (
     ("mut_retire_on_pop_before_dispatch", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
     ("mut_retire_ignores_inflight_ready", "[ERR_COMMITTER_EARLY_RETIRE]", 0),
     ("mut_rearm_unlock_skips_closing_recheck", "[ERR_COMMITTER_CLOSING_STRANDED]", 0),
+    ("mut_watch_misses_advance_in_loop", "[ERR_COMMITTER_WATCH_STRANDED]", 4),
+    ("mut_watch_ignores_finish_exclusion", "[ERR_COMMITTER_WATCH_STRANDED]", 4),
+    ("mut_watch_stranded_on_terminal", "[ERR_COMMITTER_WATCH_STRANDED]", 4),
+    ("mut_watch_wrong_finish_ec", "[ERR_COMMITTER_WATCH_EC_MISMATCH]", 4),
+    ("mut_watch_pop_disabled", "MISSING_WITNESS:watch_rearmed_after_pop", 4),
+    ("mut_watch_misses_advance_in_loop", "[ERR_COMMITTER_WATCH_STRANDED]", 5),
 )
 
 
@@ -1149,6 +1333,16 @@ def run_self_test() -> int:
     for mut_name, expected_tag, scen_idx in MUTATIONS:
         cfg = SCENARIOS[scen_idx]
         err, states, witnesses = verify_scenario(cfg, mut=mut_name)
+        if expected_tag.startswith("MISSING_WITNESS:"):
+            req_w = expected_tag.split(":", 1)[1]
+            if err is None and witnesses.get(req_w, 0) == 0:
+                print(f"  [PASS] {mut_name:36s} -> {expected_tag} (states={states})")
+            else:
+                print(
+                    f"  [FAIL] {mut_name:36s} expected {expected_tag}, got err={err}, count={witnesses.get(req_w, -1)}"
+                )
+                all_ok = False
+            continue
         if err is not None and expected_tag in err:
             if mut_name == "mut_max_items_drops_ready_cq":
                 rearm_ok = witnesses.get("max_items1_rearmed_ready", 0)
@@ -1187,8 +1381,8 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SLUICE_1.5 OrderedCommitter BFS model checker")
-    parser.add_argument("--self-test", action="store_true", help="Run 8 mandatory mutation probes")
+    parser = argparse.ArgumentParser(description="SLUICE_1.5/1.8 OrderedCommitter BFS model checker")
+    parser.add_argument("--self-test", action="store_true", help="Run mandatory mutation probes")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1197,7 +1391,7 @@ def main() -> int:
     t0 = time.monotonic()
     total_states = 0
     all_ok = True
-    print("=== check_committer_lifecycle.py (4 scenarios, 11 invariants) ===")
+    print(f"=== check_committer_lifecycle.py ({len(SCENARIOS)} scenarios, 13 invariants) ===")
     for cfg in SCENARIOS:
         ts = time.monotonic()
         err, states, witnesses = verify_scenario(cfg, mut=None)

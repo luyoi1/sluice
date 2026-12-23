@@ -321,7 +321,7 @@ void test_otlp_bounds_version_committer_and_ids() {
     snap.gates.push_back(ge);
 
     const std::string mjson = sluice::telemetry::format_otlp_metrics_json(snap);
-    SLC_TEL_CHECK(mjson.find("\"version\":\"0.12.0\"") != std::string::npos);
+    SLC_TEL_CHECK(mjson.find("\"version\":\"0.13.0\"") != std::string::npos);
     SLC_TEL_CHECK(mjson.find("\"explicitBounds\":[0,1,3,7,") != std::string::npos);
     SLC_TEL_CHECK(mjson.find(",4194303]") != std::string::npos);
 
@@ -379,7 +379,7 @@ void test_otlp_bounds_version_committer_and_ids() {
     comm[5].kind = SLC_TRACE_EV_CANCELLED;
 
     const std::string tjson = sluice::telemetry::format_otlp_traces_json(comm, 6u);
-    SLC_TEL_CHECK(tjson.find("\"version\":\"0.12.0\"") != std::string::npos);
+    SLC_TEL_CHECK(tjson.find("\"version\":\"0.13.0\"") != std::string::npos);
     SLC_TEL_CHECK(tjson.find("\"name\":\"CommitWindow\"") != std::string::npos);
     SLC_TEL_CHECK(tjson.find("\"name\":\"CommitReorder\"") != std::string::npos);
     SLC_TEL_CHECK(tjson.find("\"name\":\"Exec\"") != std::string::npos);

@@ -139,6 +139,7 @@ typedef struct sluice_mod_state_s {
     PyTypeObject *lane_type;
     PyTypeObject *permit_type;
     PyTypeObject *committer_type;
+    PyTypeObject *group_type;
     PyTypeObject *cq_type;
     PyTypeObject *timer_type;
     PyTypeObject *op_box_type;
@@ -172,6 +173,11 @@ typedef struct py_ready_node_box_s {
     struct py_ready_node_box_s *next_retired;
 } py_ready_node_box_t;
 
+/* Heap-boxed one-shot CQ node for TaskGroup::notify_on_drained & Committer::watch_window. */
+typedef struct py_cq_node_box_s {
+    slc_cq_node_t node;
+} py_cq_node_box_t;
+
 /* --------------------------------------------------------------------------
  * Wake transport context for CompletionQueue.
  * wake_ctx stays alive until slc_cq_destroy() == SLC_OK (Lifetime C).
@@ -193,8 +199,8 @@ typedef struct py_cq_wake_ctx_s {
  * Refcounted C handle control blocks.
  *
  * Each Python wrapper owns 1 ref to its C control block. Child wrappers
- * (Lease, Permit, ByteGate, ResourceLane, Timer, OrderedCommitter, _OpBox)
- * and pending CQ op pins retain C refs to parent control blocks.
+ * (Lease, Permit, ByteGate, ResourceLane, Timer, OrderedCommitter, TaskGroup,
+ * _OpBox) and pending CQ op pins retain C refs to parent control blocks.
  *
  * - Wrapper *_dealloc() never frees a guard/handle while active calls or
  *   child handles still reference it (zero UAF).
@@ -241,6 +247,14 @@ typedef struct py_timer_ctrl_s {
     py_cq_ctrl_t     *cq_ctrl;
 } py_timer_ctrl_t;
 
+typedef struct py_group_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    slc_py_guard_t    guard;
+    slc_group_t       grp;
+    py_engine_ctrl_t *engine_ctrl;
+    py_cq_ctrl_t     *notify_cq_ctrl; /* retained while notify_on_drained bound to CQ */
+} py_group_ctrl_t;
+
 typedef struct py_commit_entry_s {
     uint64_t ordinal;
     uint32_t slot_id;
@@ -259,7 +273,10 @@ typedef struct py_committer_ctrl_s {
     slc_committer_t       comm;
     py_engine_ctrl_t     *engine_ctrl;
     py_cq_ctrl_t         *cq_ctrl;
-    py_ready_node_box_t  *ready_box; /* heap-allocated if ready_cq attached */
+    py_ready_node_box_t  *ready_box;      /* heap-allocated if ready_cq attached */
+    py_cq_node_box_t     *watch_box;      /* active SLUICE_1.8 window-watch node box (if armed) */
+    py_cq_ctrl_t         *watch_cq_ctrl;  /* retained CQ control block for active/last window watch */
+    uint64_t              watch_gen;      /* monotonic generation for conditional disarm */
     py_commit_sink_buf_t  sink_buf;
 } py_committer_ctrl_t;
 
@@ -285,6 +302,7 @@ typedef struct py_op_pin_s {
     _Atomic uint32_t   orphaned;     /* 1 if _OpBox deallocated while pending */
     uint32_t           kind;         /* py_op_kind_t */
     void              *target_ctrl;  /* py_gate_ctrl_t* / py_lane_ctrl_t* / py_engine_ctrl_t* */
+    py_group_ctrl_t   *group_ctrl;   /* optional retained TaskGroup ctrl for pending group op */
 } py_op_pin_t;
 
 /* --------------------------------------------------------------------------
@@ -332,6 +350,11 @@ typedef struct PySluiceCommitter_s {
     uint32_t            *free_stack;  /* length = window */
     _Atomic uint32_t     drain_busy;
 } PySluiceCommitter;
+
+typedef struct PySluiceGroup_s {
+    PyObject_HEAD
+    py_group_ctrl_t *ctrl;
+} PySluiceGroup;
 
 typedef struct PySluiceCQ_s {
     PyObject_HEAD
@@ -388,6 +411,11 @@ static inline void py_timer_ctrl_retain(py_timer_ctrl_t *c) {
 }
 void py_timer_ctrl_release(py_timer_ctrl_t *c);
 
+static inline void py_group_ctrl_retain(py_group_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+void py_group_ctrl_release(py_group_ctrl_t *c);
+
 static inline void py_committer_ctrl_retain(py_committer_ctrl_t *c) {
     atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
 }
@@ -412,6 +440,7 @@ extern PyType_Spec slc_py_lease_spec;
 extern PyType_Spec slc_py_lane_spec;
 extern PyType_Spec slc_py_permit_spec;
 extern PyType_Spec slc_py_committer_spec;
+extern PyType_Spec slc_py_group_spec;
 extern PyType_Spec slc_py_cq_spec;
 extern PyType_Spec slc_py_timer_spec;
 extern PyType_Spec slc_py_op_box_spec;

@@ -7,7 +7,7 @@ use sluice_sys::*;
 #[test]
 fn test_abi_version_and_err_str() {
     unsafe {
-        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_7);
+        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_8);
         let ok_str = CStr::from_ptr(slc_err_str(SLC_OK))
             .to_str()
             .expect("utf8");
@@ -22,7 +22,7 @@ fn test_abi_version_and_err_str() {
 }
 
 #[test]
-fn test_all_93_exports_whitelist_parity_and_linkable() {
+fn test_all_95_exports_whitelist_parity_and_linkable() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let whitelist_path = manifest_dir
         .join("..")
@@ -44,7 +44,7 @@ fn test_all_93_exports_whitelist_parity_and_linkable() {
         let sym = trimmed.split_whitespace().next().unwrap();
         symbols.push(sym.to_string());
     }
-    assert_eq!(symbols.len(), 93, "expected 93 exported C symbols");
+    assert_eq!(symbols.len(), 95, "expected 95 exported C symbols");
 
     let mut missing = Vec::new();
     for sym in &symbols {
@@ -58,12 +58,13 @@ fn test_all_93_exports_whitelist_parity_and_linkable() {
         "symbols missing from sluice-sys/src/lib.rs: {missing:?}"
     );
 
-    // Force linker resolution of all 93 symbols as function pointers.
-    let ptrs: [usize; 93] = [
+    // Force linker resolution of all 95 symbols as function pointers.
+    let ptrs: [usize; 95] = [
         slc_abi_version as *const () as usize,
         slc_committer_create as *const () as usize,
         slc_committer_create_ex as *const () as usize,
         slc_committer_destroy as *const () as usize,
+        slc_committer_disarm_window_watch as *const () as usize,
         slc_committer_drain_ready as *const () as usize,
         slc_committer_finish as *const () as usize,
         slc_committer_get_stats as *const () as usize,
@@ -72,6 +73,7 @@ fn test_all_93_exports_whitelist_parity_and_linkable() {
         slc_committer_submit as *const () as usize,
         slc_committer_try_submit as *const () as usize,
         slc_committer_wait_all as *const () as usize,
+        slc_committer_watch_window as *const () as usize,
         slc_cq_close as *const () as usize,
         slc_cq_create as *const () as usize,
         slc_cq_destroy as *const () as usize,

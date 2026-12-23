@@ -1,0 +1,46 @@
+name: Module - Control (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/control/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-control.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/control/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-control.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  control:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: control
+      cmake_option: SLUICE_BUILD_MODULE_CONTROL
+      ctest_label: mod_control
+      include_check_script: modules/control/tests/check_control_includes.py
+      formal_check_script: modules/control/formal/check_control_fsm.py
+      run_install_check: true

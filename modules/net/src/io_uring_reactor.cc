@@ -1877,6 +1877,14 @@ void Reactor::on_op_cancel_trampoline(void* ctx) noexcept {
 }
 
 bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
+    if (!valid()) {
+        if (op != nullptr) {
+            op->has_error = true;
+            op->result_err = cxx::Error::invalid_arg;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        }
+        return false;
+    }
     auto* st = static_cast<UringState*>(backend_state_);
     FdSlot* const slot = get_slot(slot_idx, gen);
     if (slot == nullptr || op == nullptr || st == nullptr) {

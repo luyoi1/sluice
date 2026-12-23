@@ -4,12 +4,33 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "sluice-runtime"
-version = "0.12.0"
+version = "0.13.0"
 description = "Zero-dependency CPython C11 binding and asyncio bridge for the Sluice deterministic concurrency runtime"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary" }
+license = { text = "MIT" }
 dependencies = []
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/luyoi1/sluice"
+Repository = "https://github.com/luyoi1/sluice"
+Issues = "https://github.com/luyoi1/sluice/issues"
 
 [tool.scikit-build]
 cmake.version = ">=3.20"

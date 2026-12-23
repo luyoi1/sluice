@@ -537,6 +537,22 @@ struct TelemetrySnapshot {
         std::string name;
         NetLoopSnapshot stats{};
     };
+    struct CircuitBreakerEntry {
+        std::string name;
+        CircuitBreakerSnapshot stats{};
+    };
+    struct RetryBudgetEntry {
+        std::string name;
+        RetryBudgetSnapshot stats{};
+    };
+    struct GcraRateLimiterEntry {
+        std::string name;
+        GcraRateLimiterSnapshot stats{};
+    };
+    struct AdaptiveControllerEntry {
+        std::string name;
+        AdaptiveControllerSnapshot stats{};
+    };
 
     uint64_t start_time_unix_ns = 0u;
     uint64_t time_unix_ns = 0u;
@@ -549,6 +565,10 @@ struct TelemetrySnapshot {
     std::vector<MicroPoolEntry> micro_pools;
     std::vector<ShardedByteCacheEntry> byte_caches;
     std::vector<NetLoopEntry> net_loops;
+    std::vector<CircuitBreakerEntry> circuit_breakers;
+    std::vector<RetryBudgetEntry> retry_budgets;
+    std::vector<GcraRateLimiterEntry> gcra_limiters;
+    std::vector<AdaptiveControllerEntry> adaptive_controllers;
 
     void add_engine(std::string name, slc_engine_t eng, bool with_latency = true, bool with_trace_dropped = true) {
         EngineEntry e;
@@ -650,6 +670,26 @@ struct TelemetrySnapshot {
     template <typename StatsT>
     void add_net_loop(std::string name, const StatsT& stats) {
         net_loops.push_back({std::move(name), to_net_loop_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_circuit_breaker(std::string name, const StatsT& stats) {
+        circuit_breakers.push_back({std::move(name), to_circuit_breaker_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_retry_budget(std::string name, const StatsT& stats) {
+        retry_budgets.push_back({std::move(name), to_retry_budget_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_gcra_rate_limiter(std::string name, const StatsT& stats) {
+        gcra_limiters.push_back({std::move(name), to_gcra_rate_limiter_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_adaptive_controller(std::string name, const StatsT& stats) {
+        adaptive_controllers.push_back({std::move(name), to_adaptive_controller_snapshot(stats)});
     }
 };
 
@@ -975,6 +1015,76 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
         for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_cq_events_drained_total", {{"loop", n.name}}, n.stats.cq_events_drained);
         f.write_family_header("sluice_net_loop_resume_nodes_drained_total", "Total cross-thread NetResumeNodes drained.", "counter");
         for (const auto& n : snap.net_loops) f.write_sample_u64("sluice_net_loop_resume_nodes_drained_total", {{"loop", n.name}}, n.stats.resume_nodes_drained);
+    }
+
+    if (!snap.circuit_breakers.empty()) {
+        f.write_family_header("sluice_control_circuit_breaker_state", "CircuitBreaker state (0=closed, 1=open, 2=half_open).", "gauge");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_state", {{"breaker", b.name}}, b.stats.state);
+        f.write_family_header("sluice_control_circuit_breaker_half_open_inflight", "Currently active HalfOpen probe count.", "gauge");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_half_open_inflight", {{"breaker", b.name}}, b.stats.half_open_inflight);
+        f.write_family_header("sluice_control_circuit_breaker_open_generation", "Monotonic Open-state generation counter.", "gauge");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_open_generation", {{"breaker", b.name}}, b.stats.open_gen);
+        f.write_family_header("sluice_control_circuit_breaker_transitions_to_open_total", "Total transitions into Open state.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_transitions_to_open_total", {{"breaker", b.name}}, b.stats.transitions_to_open);
+        f.write_family_header("sluice_control_circuit_breaker_transitions_to_closed_total", "Total recoveries back to Closed state.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_transitions_to_closed_total", {{"breaker", b.name}}, b.stats.transitions_to_closed);
+        f.write_family_header("sluice_control_circuit_breaker_rejected_open_total", "Total requests rejected while Open.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_rejected_open_total", {{"breaker", b.name}}, b.stats.rejected_open);
+        f.write_family_header("sluice_control_circuit_breaker_rejected_half_open_full_total", "Total requests rejected because HalfOpen probe cap was full.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_rejected_half_open_full_total", {{"breaker", b.name}}, b.stats.rejected_half_open_full);
+        f.write_family_header("sluice_control_circuit_breaker_probes_succeeded_total", "Total HalfOpen probes recorded as success.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_probes_succeeded_total", {{"breaker", b.name}}, b.stats.probes_succeeded);
+        f.write_family_header("sluice_control_circuit_breaker_probes_failed_total", "Total HalfOpen probes recorded as failure.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_probes_failed_total", {{"breaker", b.name}}, b.stats.probes_failed);
+        f.write_family_header("sluice_control_circuit_breaker_probes_aborted_total", "Total HalfOpen probes released neutrally.", "counter");
+        for (const auto& b : snap.circuit_breakers) f.write_sample_u64("sluice_control_circuit_breaker_probes_aborted_total", {{"breaker", b.name}}, b.stats.probes_aborted);
+    }
+
+    if (!snap.retry_budgets.empty()) {
+        f.write_family_header("sluice_control_retry_budget_tokens", "Current tokens available in RetryBudget bank.", "gauge");
+        for (const auto& r : snap.retry_budgets) f.write_sample_u64("sluice_control_retry_budget_tokens", {{"budget", r.name}}, r.stats.tokens);
+        f.write_family_header("sluice_control_retry_budget_deposits_total", "Total normal-request token deposits.", "counter");
+        for (const auto& r : snap.retry_budgets) f.write_sample_u64("sluice_control_retry_budget_deposits_total", {{"budget", r.name}}, r.stats.deposits);
+        f.write_family_header("sluice_control_retry_budget_retries_allowed_budget_total", "Total retries admitted from token bank.", "counter");
+        for (const auto& r : snap.retry_budgets) f.write_sample_u64("sluice_control_retry_budget_retries_allowed_budget_total", {{"budget", r.name}}, r.stats.retries_allowed_budget);
+        f.write_family_header("sluice_control_retry_budget_retries_allowed_floor_total", "Total retries admitted by low-QPS GCRA floor.", "counter");
+        for (const auto& r : snap.retry_budgets) f.write_sample_u64("sluice_control_retry_budget_retries_allowed_floor_total", {{"budget", r.name}}, r.stats.retries_allowed_floor);
+        f.write_family_header("sluice_control_retry_budget_retries_rejected_total", "Total retries rejected by RetryBudget.", "counter");
+        for (const auto& r : snap.retry_budgets) f.write_sample_u64("sluice_control_retry_budget_retries_rejected_total", {{"budget", r.name}}, r.stats.retries_rejected);
+    }
+
+    if (!snap.gcra_limiters.empty()) {
+        f.write_family_header("sluice_control_gcra_rate_units", "Configured GCRA rate units per period.", "gauge");
+        for (const auto& g : snap.gcra_limiters) f.write_sample_u64("sluice_control_gcra_rate_units", {{"limiter", g.name}}, g.stats.rate_units);
+        f.write_family_header("sluice_control_gcra_burst_units", "Configured GCRA maximum burst units.", "gauge");
+        for (const auto& g : snap.gcra_limiters) f.write_sample_u64("sluice_control_gcra_burst_units", {{"limiter", g.name}}, g.stats.burst_units);
+        f.write_family_header("sluice_control_gcra_remaining_burst_units", "Remaining instantaneous burst units.", "gauge");
+        for (const auto& g : snap.gcra_limiters) f.write_sample_u64("sluice_control_gcra_remaining_burst_units", {{"limiter", g.name}}, g.stats.remaining_burst_units);
+        f.write_family_header("sluice_control_gcra_debt_nanoseconds", "Current GCRA TAT debt ahead of now in nanoseconds.", "gauge");
+        for (const auto& g : snap.gcra_limiters) f.write_sample_u64("sluice_control_gcra_debt_nanoseconds", {{"limiter", g.name}}, g.stats.debt_ns);
+    }
+
+    if (!snap.adaptive_controllers.empty()) {
+        f.write_family_header("sluice_control_adaptive_current_limit", "Current active limit or budget managed by AdaptiveController.", "gauge");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_current_limit", {{"controller", a.name}}, a.stats.current_limit);
+        f.write_family_header("sluice_control_adaptive_min_limit", "Configured hard lower limit.", "gauge");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_min_limit", {{"controller", a.name}}, a.stats.min_limit);
+        f.write_family_header("sluice_control_adaptive_max_limit", "Configured hard upper limit.", "gauge");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_max_limit", {{"controller", a.name}}, a.stats.max_limit);
+        f.write_family_header("sluice_control_adaptive_fast_reserve", "Current fast-lane reserve.", "gauge");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_fast_reserve", {{"controller", a.name}}, a.stats.fast_reserve);
+        f.write_family_header("sluice_control_adaptive_observed_latency_seconds", "Latest observed control signal latency in seconds.", "gauge");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_double("sluice_control_adaptive_observed_latency_seconds", {{"controller", a.name}}, a.stats.observed_latency_us * 1e-6);
+        f.write_family_header("sluice_control_adaptive_steps_total", "Total non-throttled adaptive control steps executed.", "counter");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_steps_total", {{"controller", a.name}}, a.stats.total_steps);
+        f.write_family_header("sluice_control_adaptive_applied_total", "Total steps that mutated the target limit or reserve.", "counter");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_applied_total", {{"controller", a.name}}, a.stats.total_applied);
+        f.write_family_header("sluice_control_adaptive_increases_total", "Total adaptive limit increases applied.", "counter");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_increases_total", {{"controller", a.name}}, a.stats.total_increases);
+        f.write_family_header("sluice_control_adaptive_decreases_total", "Total adaptive limit decreases applied.", "counter");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_decreases_total", {{"controller", a.name}}, a.stats.total_decreases);
+        f.write_family_header("sluice_control_adaptive_throttled_total", "Total steps skipped by min_interval_ns throttling.", "counter");
+        for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_throttled_total", {{"controller", a.name}}, a.stats.total_throttled);
     }
 
     return f.take();

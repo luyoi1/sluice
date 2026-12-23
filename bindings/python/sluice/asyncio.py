@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 import weakref
 
 from . import (
@@ -17,6 +17,7 @@ from . import (
     ErrCode,
     LaneClass,
     Lease,
+    OrderedCommitter,
     Permit,
     ResourceLane,
     SLC_LANE_PRIO_DEFAULT,
@@ -30,6 +31,7 @@ from . import (
     SluiceOverloadedError,
     SluiceTimeoutError,
     SluiceWouldDeadlockError,
+    TaskGroup,
     Timer,
     TimerArmMode,
     err_str,
@@ -37,6 +39,18 @@ from . import (
 
 # Must match PY_CQ_INTERNAL_FENCE_TAG in src/_sluice_internal.h.
 _INTERNAL_FENCE_TAG = 0xFFFFFFFFFFFFFFFE
+# High-bit namespace ("SL") reserved for AsyncCompletionQueue bridge-managed ops so
+# low application user_tags (e.g. ready_user_tag=1) never collide with bridge op IDs.
+_BRIDGE_TAG_PREFIX = 0x534C000000000000
+_BRIDGE_SEQ_MASK = 0x0000FFFFFFFFFFFF
+
+_EXPECTED_EV_KIND: dict[str, int] = {
+    "gate": int(CqEventKind.GATE),
+    "lane": int(CqEventKind.LANE_PERMIT),
+    "timer": int(CqEventKind.TIMER),
+    "group_drained": int(CqEventKind.GROUP_DRAINED),
+    "committer_window": int(CqEventKind.COMMITTER_WINDOW),
+}
 
 _ERR_CODE_MAP: dict[int, type[SluiceError]] = {
     int(ErrCode.BUSY): SluiceBusyError,
@@ -71,17 +85,32 @@ class _Win32ProactorBridge:
     _WAIT_OBJECT_0 = 0x00000000
     _INFINITE = 0xFFFFFFFF
 
+    _ctypes: Any
+    _wintypes: Any
+    _ws2: Any
+    _k32: Any
+    _sock: int
+    _loop: asyncio.AbstractEventLoop
+    _owner_ref: weakref.ReferenceType[AsyncCompletionQueue]
+    _stop_lock: threading.Lock
+    _stopped: bool
+    _read_ev: Any
+    _stop_ev: Any
+    _thread: Optional[threading.Thread]
+
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
         sock_fd: int,
         owner: AsyncCompletionQueue,
     ) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("_Win32ProactorBridge is only supported on Windows")
         import ctypes
         from ctypes import wintypes
 
-        ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ws2: Any = ctypes.WinDLL("ws2_32", use_last_error=True)
+        k32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
 
         ws2.WSACreateEvent.argtypes = []
         ws2.WSACreateEvent.restype = wintypes.HANDLE
@@ -266,6 +295,33 @@ class _Win32ProactorBridge:
             self._stop_ev = None
 
 
+class _WindowWatchCancelHandle:
+    """Generation-guarded cancel proxy for SLUICE_1.8 OrderedCommitter.watch_window()."""
+
+    __slots__ = ("_ac", "_committer", "_op_id", "_gen")
+
+    def __init__(
+        self,
+        ac: AsyncCompletionQueue,
+        committer: OrderedCommitter,
+        op_id: int,
+        watch_gen: int,
+    ) -> None:
+        self._ac = ac
+        self._committer = committer
+        self._op_id = op_id
+        self._gen = watch_gen
+
+    def cancel(self) -> bool:
+        if self._committer.closed:
+            return False
+        disarmed = self._committer._disarm_window_watch_if_gen(self._gen)
+        if disarmed:
+            # Disarmed before firing: no CQ event will arrive for this op_id.
+            self._ac._inflight.pop(self._op_id, None)
+        return disarmed
+
+
 class AsyncCompletionQueue:
     """Binds a Sluice CompletionQueue wake fd to an asyncio event loop."""
 
@@ -273,13 +329,14 @@ class AsyncCompletionQueue:
         self,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         *,
-        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_event: Optional[Callable[[Mapping[str, Any]], None]] = None,
     ) -> None:
         self._loop = loop if loop is not None else asyncio.get_running_loop()
         self._cq = CompletionQueue()
         self._rfd = self._cq.fileno()
         self._on_event = on_event
         self._inflight: dict[int, tuple[Any, asyncio.Future[Any], Any, str]] = {}
+        self._group_drained_regs: dict[int, tuple[TaskGroup, int, asyncio.Future[int]]] = {}
         self._next_op_id = 1
         self._reader_installed = False
         self._proactor_bridge: Optional[_Win32ProactorBridge] = None
@@ -314,12 +371,17 @@ class AsyncCompletionQueue:
         return self._cq.stats()
 
     def _alloc_op_id(self) -> int:
-        op_id = self._next_op_id
-        if op_id == _INTERNAL_FENCE_TAG or op_id == 0:
-            op_id = 1
-        self._next_op_id = (op_id + 1) & 0xFFFFFFFFFFFFFFFF
-        if self._next_op_id == 0 or self._next_op_id == _INTERNAL_FENCE_TAG:
-            self._next_op_id = 1
+        seq = self._next_op_id & _BRIDGE_SEQ_MASK
+        if seq == 0:
+            seq = 1
+        op_id = _BRIDGE_TAG_PREFIX | seq
+        if op_id == _INTERNAL_FENCE_TAG:
+            seq = 1
+            op_id = _BRIDGE_TAG_PREFIX | seq
+        next_seq = (seq + 1) & _BRIDGE_SEQ_MASK
+        if next_seq == 0:
+            next_seq = 1
+        self._next_op_id = next_seq
         return op_id
 
     def _register_op(
@@ -332,7 +394,7 @@ class AsyncCompletionQueue:
         def _on_done(done_fut: asyncio.Future[Any]) -> None:
             if done_fut.cancelled():
                 entry = self._inflight.get(op_id)
-                if entry is not None:
+                if entry is not None and entry[0] is not None:
                     # Keep box pinned in _inflight until slc_cq_drain() pops its event.
                     entry[0].cancel()
 
@@ -344,11 +406,18 @@ class AsyncCompletionQueue:
             events, flags = self._cq.drain(64)
             for ev in events:
                 tag = ev["user_tag"]
-                entry = self._inflight.pop(tag, None)
-                if entry is not None:
+                entry = self._inflight.get(tag)
+                if entry is not None and ev["kind"] == _EXPECTED_EV_KIND.get(entry[3]):
+                    self._inflight.pop(tag, None)
                     _box, fut, target, kind_tag = entry
                     op_ec = ev["op_ec"]
-                    if op_ec == int(ErrCode.OK):
+                    if kind_tag == "group_drained":
+                        reg = self._group_drained_regs.get(id(target))
+                        if reg is not None and reg[1] == tag:
+                            self._group_drained_regs.pop(id(target), None)
+                        if not fut.done():
+                            fut.set_result(op_ec)
+                    elif op_ec == int(ErrCode.OK):
                         resource: Any = None
                         if kind_tag == "gate":
                             resource = target._wrap_lease(ev["lease"])
@@ -386,6 +455,7 @@ class AsyncCompletionQueue:
         priority_key: int = SLC_LANE_PRIO_DEFAULT,
         queue_deadline_ms: int = 0,
         trace_id: int = 0,
+        group: Optional[TaskGroup] = None,
     ) -> Lease:
         op_id = self._alloc_op_id()
         lease, box = gate._acquire_async_cq(
@@ -397,6 +467,7 @@ class AsyncCompletionQueue:
             int(priority_key),
             int(queue_deadline_ms),
             int(trace_id),
+            group,
         )
         if lease is not None:
             return lease
@@ -412,6 +483,7 @@ class AsyncCompletionQueue:
         priority_key: int = SLC_LANE_PRIO_DEFAULT,
         queue_deadline_ms: int = 0,
         trace_id: int = 0,
+        group: Optional[TaskGroup] = None,
     ) -> Permit:
         op_id = self._alloc_op_id()
         permit, box = lane._acquire_permit_async_cq(
@@ -422,6 +494,7 @@ class AsyncCompletionQueue:
             int(priority_key),
             int(queue_deadline_ms),
             int(trace_id),
+            group,
         )
         if permit is not None:
             return permit
@@ -458,14 +531,68 @@ class AsyncCompletionQueue:
         fut = self._register_op(box, engine, "timer")
         await fut
 
+    async def wait_group_drained(self, group: TaskGroup) -> int:
+        """Await one-shot GROUP_DRAINED notification and return the group's terminal op_ec.
+
+        The underlying native registration is cached per group and shielded from individual
+        waiter cancellation so subsequent calls reuse the registration without SLC_ERR_BUSY.
+        Groups with active wait_group_drained() registrations must be sealed/drained before
+        closing the AsyncCompletionQueue.
+        """
+        reg = self._group_drained_regs.get(id(group))
+        if reg is not None and reg[0] is group:
+            base_fut = reg[2]
+        else:
+            op_id = self._alloc_op_id()
+            base_fut = self._loop.create_future()
+            self._inflight[op_id] = (None, base_fut, group, "group_drained")
+            self._group_drained_regs[id(group)] = (group, op_id, base_fut)
+            try:
+                group.notify_on_drained(self._cq, op_id)
+            except BaseException:
+                self._inflight.pop(op_id, None)
+                self._group_drained_regs.pop(id(group), None)
+                raise
+        return int(await asyncio.shield(base_fut))
+
+    async def wait_committer_window(
+        self, committer: OrderedCommitter, target_ordinal: int
+    ) -> None:
+        """Await SLUICE_1.8 one-shot window-entry for target_ordinal (0-polling)."""
+        op_id = self._alloc_op_id()
+        armed, watch_gen = committer._watch_window_gen(int(target_ordinal), self._cq, op_id)
+        if not armed:
+            return
+        fut: asyncio.Future[Any] = self._loop.create_future()
+        cancel_handle = _WindowWatchCancelHandle(self, committer, op_id, watch_gen)
+        self._inflight[op_id] = (cancel_handle, fut, committer, "committer_window")
+
+        def _on_done(done_fut: asyncio.Future[Any]) -> None:
+            if done_fut.cancelled():
+                entry = self._inflight.get(op_id)
+                if entry is not None and entry[0] is not None:
+                    entry[0].cancel()
+
+        fut.add_done_callback(_on_done)
+        await fut
+
     def close(self) -> None:
-        """Lifetime C teardown: cancel -> remove_reader -> slc_cq_close -> drain -> destroy."""
+        """Lifetime C teardown: check group regs -> cancel -> remove_reader -> close -> drain -> destroy."""
         with self._close_lock:
             if self._closed:
                 return
+            # 0. Drain any already-queued group notifications before checking active group bindings.
+            if self._group_drained_regs:
+                self._drain_and_dispatch(drain_until_empty=True)
+            if self._group_drained_regs:
+                raise SluiceBusyError(
+                    "cannot close AsyncCompletionQueue while TaskGroup wait_group_drained() "
+                    "registrations remain pending; seal and drain those TaskGroups first"
+                )
             # 1. Cancel all remaining in-flight ops.
             for box, fut, _target, _kind in list(self._inflight.values()):
-                box.cancel()
+                if box is not None:
+                    box.cancel()
                 if not fut.done():
                     fut.cancel()
             # 2. Remove reader / stop Proactor wake bridge before closing wake fds.

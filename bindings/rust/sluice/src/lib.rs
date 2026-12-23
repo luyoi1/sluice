@@ -8,7 +8,7 @@ pub mod tokio_cq;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use error::{Result, SluiceError, SubmitError};
 pub use future::{GateAcquireFuture, LaneRunFuture, TimerSleepFuture};
@@ -17,14 +17,15 @@ pub use sluice_sys::{
     slc_cq_stats_t as CqStats, slc_engine_stats_t as EngineStats, slc_gate_stats_t as GateStats,
     slc_group_stats_t as GroupStats, slc_lane_stats_t as LaneStats,
     slc_latency_hist_t as LatencyHist, slc_trace_event_t as TraceEvent, SLC_ABI_VERSION_1_7,
-    SLC_LANE_PRIO_DEFAULT, SLC_TRACE_DRAIN_FLAG_MORE, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP,
-    SLC_TRACE_MASK_ALL, SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
+    SLC_ABI_VERSION_1_8, SLC_CQ_EVENT_COMMITTER_WINDOW, SLC_LANE_PRIO_DEFAULT,
+    SLC_TRACE_DRAIN_FLAG_MORE, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP, SLC_TRACE_MASK_ALL,
+    SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
     SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_MASK_GATE, SLC_TRACE_MASK_LANE, SLC_TRACE_MASK_NONE,
     SLC_TRACE_MASK_WAIT_DIAG,
 };
 use sluice_sys::*;
 
-/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_7`).
+/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_8`).
 #[inline]
 pub fn abi_version() -> u32 {
     unsafe { slc_abi_version() }
@@ -761,6 +762,10 @@ pub struct OrderedCommitter<T> {
     // Raw pointer allocated via Box::into_raw to avoid Box `noalias` UB while
     // C holds `sink_ctx`, freed in Drop strictly after slc_committer_destroy.
     drain_out: *mut Vec<(u64, Box<T>)>,
+    // Active SLUICE_1.8 window-watch binding; Arc<CqInner> ensures CQ outlives
+    // slc_committer_destroy() so any terminal cancel event is safely delivered
+    // and its heap-pinned slc_cq_node_t is reclaimed in CqConsumer::drain() or CqInner::drop().
+    watch_state: Mutex<Option<(Arc<CqInner>, usize)>>,
     _marker: PhantomData<T>,
 }
 
@@ -830,6 +835,7 @@ impl<T: Send> OrderedCommitter<T> {
             raw,
             _engine: Arc::clone(&engine.inner),
             drain_out,
+            watch_state: Mutex::new(None),
             _marker: PhantomData,
         })
     }
@@ -873,6 +879,83 @@ impl<T: Send> OrderedCommitter<T> {
         }
     }
 
+    /// Arms a one-shot `SLUICE_1.8` window-entry watch for `target_ordinal` on `cq`.
+    ///
+    /// Returns `Ok(true)` if armed (`SLC_CQ_EVENT_COMMITTER_WINDOW` will be posted to `cq`),
+    /// or `Ok(false)` if `target_ordinal` is already inside the active window (0 CQ events).
+    pub fn watch_window(
+        &self,
+        target_ordinal: u64,
+        cq: &CqHandle,
+        user_tag: u64,
+    ) -> Result<bool> {
+        let mut ws = self
+            .watch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let node_ptr = Box::into_raw(Box::new(unsafe { core::mem::zeroed::<slc_cq_node_t>() }));
+        let init_rc = unsafe { slc_cq_node_init(node_ptr, core::mem::size_of::<slc_cq_node_t>()) };
+        if init_rc != SLC_OK {
+            unsafe {
+                drop(Box::from_raw(node_ptr));
+            }
+            return Err(SluiceError::new(init_rc));
+        }
+        let addr = node_ptr as usize;
+        cq.inner.register_owned_node(addr);
+        let rc = unsafe {
+            slc_committer_watch_window(
+                self.raw,
+                target_ordinal,
+                cq.raw(),
+                node_ptr,
+                node_ptr.cast::<c_void>(),
+                user_tag,
+            )
+        };
+        if rc == SLC_PENDING {
+            *ws = Some((Arc::clone(&cq.inner), addr));
+            return Ok(true);
+        }
+        if cq.inner.take_owned_node(addr) {
+            unsafe {
+                drop(Box::from_raw(node_ptr));
+            }
+        }
+        if rc == SLC_OK {
+            Ok(false)
+        } else {
+            Err(SluiceError::new(rc))
+        }
+    }
+
+    /// Disarms a previously armed `SLUICE_1.8` window-entry watch.
+    ///
+    /// Returns `Ok(true)` if disarmed before firing (no CQ event will arrive),
+    /// or `Ok(false)` if no watch was armed or the event was already posted.
+    pub fn disarm_window_watch(&self) -> Result<bool> {
+        let mut ws = self
+            .watch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut disarmed = false;
+        let rc = unsafe { slc_committer_disarm_window_watch(self.raw, &mut disarmed) };
+        if rc != SLC_OK {
+            return Err(SluiceError::new(rc));
+        }
+        let prev = ws.take();
+        if disarmed {
+            if let Some((cq_inner, addr)) = prev {
+                if cq_inner.take_owned_node(addr) {
+                    unsafe {
+                        drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                    }
+                }
+            }
+        }
+        Ok(disarmed)
+    }
+
     pub fn stats(&self) -> Result<CommitterStats> {
         let mut s = CommitterStats {
             struct_size: core::mem::size_of::<CommitterStats>() as u32,
@@ -893,6 +976,9 @@ impl<T> Drop for OrderedCommitter<T> {
                     debug_assert_eq!(rc, SLC_OK, "slc_committer_destroy failed: {rc}");
                 }
             }
+        }
+        if let Ok(mut ws) = self.watch_state.lock() {
+            ws.take();
         }
         if !self.drain_out.is_null() {
             unsafe {
@@ -1029,10 +1115,33 @@ impl Drop for Timer {
  * -------------------------------------------------------------------------- */
 struct CqInner {
     raw: NonNull<slc_cq_s>,
+    owned_nodes: Mutex<Vec<usize>>,
 }
 
 unsafe impl Send for CqInner {}
 unsafe impl Sync for CqInner {}
+
+impl CqInner {
+    fn register_owned_node(&self, addr: usize) {
+        self.owned_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(addr);
+    }
+
+    fn take_owned_node(&self, addr: usize) -> bool {
+        let mut guard = self
+            .owned_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|&x| x == addr) {
+            guard.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 impl Drop for CqInner {
     fn drop(&mut self) {
@@ -1058,6 +1167,12 @@ impl Drop for CqInner {
             let rc = slc_cq_destroy(cq);
             if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
                 debug_assert_eq!(rc, SLC_OK, "slc_cq_destroy failed: {rc}");
+            }
+            // Strictly after slc_cq_destroy() == SLC_OK, reclaim any remaining owned CQ nodes.
+            if let Ok(mut nodes) = self.owned_nodes.lock() {
+                for addr in nodes.drain(..) {
+                    drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                }
             }
         }
     }
@@ -1109,6 +1224,17 @@ impl CqConsumer {
                 &mut flags,
             )
         };
+        for ev in &mut out[..n] {
+            if ev.kind == SLC_CQ_EVENT_COMMITTER_WINDOW && !ev.user_ctx.is_null() {
+                let addr = ev.user_ctx as usize;
+                if self.inner.take_owned_node(addr) {
+                    unsafe {
+                        drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                    }
+                    ev.user_ctx = ptr::null_mut();
+                }
+            }
+        }
         (n, flags)
     }
 
@@ -1133,7 +1259,10 @@ impl CompletionQueue {
         let mut raw: slc_cq_t = ptr::null_mut();
         error::check(unsafe { slc_cq_create(&opts, &mut raw) })?;
         let nn = NonNull::new(raw).ok_or_else(|| SluiceError::new(SLC_ERR_INTERNAL))?;
-        let inner = Arc::new(CqInner { raw: nn });
+        let inner = Arc::new(CqInner {
+            raw: nn,
+            owned_nodes: Mutex::new(Vec::new()),
+        });
         Ok((
             CqHandle {
                 inner: Arc::clone(&inner),

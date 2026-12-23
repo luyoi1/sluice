@@ -50,6 +50,9 @@ void py_committer_ctrl_release(py_committer_ctrl_t *c) {
             PyMem_RawFree(box);
         }
     }
+    py_cq_ctrl_t *wcqc = c->watch_cq_ctrl;
+    c->watch_cq_ctrl = NULL;
+    py_cq_ctrl_release(wcqc);
     py_cq_ctrl_t *cqc = c->cq_ctrl;
     c->cq_ctrl = NULL;
     py_cq_ctrl_release(cqc);
@@ -605,6 +608,138 @@ static PyObject *committer_stats(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
     return d;
 }
 
+static PyObject *committer_watch_window_impl(PySluiceCommitter *self,
+                                             PyObject *args,
+                                             PyObject *kwds,
+                                             int return_gen) {
+    static char *kwlist[] = {"target_ordinal", "cq", "user_tag", NULL};
+    unsigned long long target_ordinal = 0ULL;
+    PyObject *cq_obj = NULL;
+    unsigned long long user_tag = 0ULL;
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "KO|K:watch_window", kwlist,
+            &target_ordinal, &cq_obj, &user_tag)) {
+        return NULL;
+    }
+    if (!PyObject_TypeCheck(cq_obj, st->cq_type)) {
+        PyErr_SetString(PyExc_TypeError, "cq must be a sluice.CompletionQueue");
+        return NULL;
+    }
+
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    py_cq_ctrl_t *cq_ctrl = ((PySluiceCQ *)cq_obj)->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "OrderedCommitter is closed");
+    }
+    if (cq_ctrl == NULL || !slc_py_guard_enter(&cq_ctrl->guard)) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "CompletionQueue is closed");
+    }
+
+    py_cq_node_box_t *box = (py_cq_node_box_t *)PyMem_RawCalloc(1u, sizeof(py_cq_node_box_t));
+    if (box == NULL) {
+        slc_py_guard_leave(&cq_ctrl->guard);
+        slc_py_guard_leave(&ctrl->guard);
+        return PyErr_NoMemory();
+    }
+    slc_err_t rc = slc_cq_node_init(&box->node, sizeof(box->node));
+    py_cq_ctrl_t *old_watch_cq = NULL;
+    uint64_t armed_gen = 0u;
+    if (rc == SLC_OK) {
+        Py_BEGIN_CRITICAL_SECTION(self);
+        rc = slc_committer_watch_window(
+            ctrl->comm, (uint64_t)target_ordinal, cq_ctrl->cq,
+            &box->node, (void *)box, (uint64_t)user_tag);
+        if (rc == SLC_PENDING) {
+            ctrl->watch_box = box;
+            ctrl->watch_gen += 1u;
+            armed_gen = ctrl->watch_gen;
+            py_cq_ctrl_retain(cq_ctrl);
+            old_watch_cq = ctrl->watch_cq_ctrl;
+            ctrl->watch_cq_ctrl = cq_ctrl;
+        }
+        Py_END_CRITICAL_SECTION();
+    }
+    slc_py_guard_leave(&cq_ctrl->guard);
+    slc_py_guard_leave(&ctrl->guard);
+    if (old_watch_cq != NULL) {
+        py_cq_ctrl_release(old_watch_cq);
+    }
+
+    if (rc == SLC_PENDING) {
+        if (return_gen) {
+            return Py_BuildValue("(OK)", Py_True, (unsigned long long)armed_gen);
+        }
+        Py_RETURN_TRUE; /* Armed: one-shot COMMITTER_WINDOW event will fire on cq (or disarm frees box). */
+    }
+    PyMem_RawFree(box);
+    if (rc == SLC_OK) {
+        if (return_gen) {
+            return Py_BuildValue("(OK)", Py_False, 0ULL);
+        }
+        Py_RETURN_FALSE; /* Already in window synchronously (0 CQ events). */
+    }
+    return slc_py_set_err(st, rc, "slc_committer_watch_window");
+}
+
+static PyObject *committer_watch_window(PySluiceCommitter *self, PyObject *args, PyObject *kwds) {
+    return committer_watch_window_impl(self, args, kwds, 0);
+}
+
+static PyObject *committer_watch_window_gen(PySluiceCommitter *self, PyObject *args, PyObject *kwds) {
+    return committer_watch_window_impl(self, args, kwds, 1);
+}
+
+static PyObject *committer_disarm_impl(PySluiceCommitter *self, int check_gen, uint64_t expected_gen) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "OrderedCommitter is closed");
+    }
+    bool disarmed = false;
+    py_cq_node_box_t *to_free = NULL;
+    py_cq_ctrl_t *old_watch_cq = NULL;
+    slc_err_t rc = SLC_OK;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (!check_gen || (ctrl->watch_box != NULL && ctrl->watch_gen == expected_gen)) {
+        rc = slc_committer_disarm_window_watch(ctrl->comm, &disarmed);
+        if (rc == SLC_OK) {
+            if (disarmed) {
+                to_free = ctrl->watch_box;
+                old_watch_cq = ctrl->watch_cq_ctrl;
+                ctrl->watch_cq_ctrl = NULL;
+            }
+            ctrl->watch_box = NULL;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+    slc_py_guard_leave(&ctrl->guard);
+    if (to_free != NULL) {
+        PyMem_RawFree(to_free);
+    }
+    if (old_watch_cq != NULL) {
+        py_cq_ctrl_release(old_watch_cq);
+    }
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_committer_disarm_window_watch");
+    }
+    return PyBool_FromLong(disarmed ? 1 : 0);
+}
+
+static PyObject *committer_disarm_window_watch(PySluiceCommitter *self, PyObject *Py_UNUSED(ignored)) {
+    return committer_disarm_impl(self, 0, 0u);
+}
+
+static PyObject *committer_disarm_window_watch_if_gen(PySluiceCommitter *self, PyObject *args) {
+    unsigned long long expected_gen = 0ULL;
+    if (!PyArg_ParseTuple(args, "K:_disarm_window_watch_if_gen", &expected_gen)) {
+        return NULL;
+    }
+    return committer_disarm_impl(self, 1, (uint64_t)expected_gen);
+}
+
 static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     py_committer_ctrl_t *ctrl = self->ctrl;
@@ -623,6 +758,9 @@ static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
     slc_err_t rc = slc_committer_destroy(ctrl->comm);
     if (rc == SLC_OK || rc == SLC_ERR_FORK_POISONED) {
         ctrl->comm = NULL;
+        ctrl->watch_box = NULL; /* Any armed watch was posted to CQ by destroy() and freed on cq.drain(). */
+        py_cq_ctrl_t *wcqc = ctrl->watch_cq_ctrl;
+        ctrl->watch_cq_ctrl = NULL;
         /* Lifetime A: retire ready_node_box via FIFO fence on ready_cq (or CQ destroy list). */
         py_ready_node_box_t *box = ctrl->ready_box;
         ctrl->ready_box = NULL;
@@ -641,6 +779,7 @@ static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
         /* All Py_DECREF run strictly on the calling Python thread. */
         committer_release_slot_table(self);
         slc_py_guard_finish_closed(&ctrl->guard);
+        py_cq_ctrl_release(wcqc);
         py_cq_ctrl_release(cqc);
         py_engine_ctrl_release(ec);
         Py_RETURN_NONE;
@@ -673,6 +812,14 @@ static PyMethodDef committer_methods[] = {
      "Seal an unbounded committer with final_total_items"},
     {"drain_ready", SLC_PY_CFUNC(committer_drain_ready), METH_VARARGS | METH_KEYWORDS,
      "Pull contiguous ready items as list[(ordinal, item)]"},
+    {"watch_window", SLC_PY_CFUNC(committer_watch_window), METH_VARARGS | METH_KEYWORDS,
+     "Arm one-shot SLUICE_1.8 window-entry watch on cq -> bool (True=armed, False=in_window)"},
+    {"_watch_window_gen", SLC_PY_CFUNC(committer_watch_window_gen), METH_VARARGS | METH_KEYWORDS,
+     "Internal: arm window watch and return (armed, generation)"},
+    {"disarm_window_watch", SLC_PY_CFUNC(committer_disarm_window_watch), METH_NOARGS,
+     "Disarm armed SLUICE_1.8 window-entry watch -> bool (True if disarmed before fire)"},
+    {"_disarm_window_watch_if_gen", SLC_PY_CFUNC(committer_disarm_window_watch_if_gen), METH_VARARGS,
+     "Internal: disarm window watch only if its generation matches expected_gen"},
     {"stats", SLC_PY_CFUNC(committer_stats), METH_NOARGS,
      "Return lock-free OrderedCommitter stats dict"},
     {"close", SLC_PY_CFUNC(committer_close), METH_NOARGS,

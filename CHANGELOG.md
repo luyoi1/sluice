@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-23
+
+Transitional stabilization release consolidating cross-platform Linux/Windows/macOS parity, Rust & Python bindings, performance improvements, and the additive `SLUICE_1.8` ABI ahead of the `v1.0.0` GA `SOVERSION 0 -> 1` cut (`SOVERSION 0` and `MACHO_COMPATIBILITY_VERSION 1.0.0` preserved; zero `SLUICE_1.0..1.7` ABI breakage).
+
+### Added
+- **`SLUICE_1.8` C99 ABI (+2 symbols, 95 total exports; `MACHO_CURRENT_VERSION 1.8.0`, `SOVERSION 0`, `SLC_VERSION_*` = `0.13.0`, Issue `#39`)**:
+  - Added `slc_committer_watch_window` and `slc_committer_disarm_window_watch` (`SLC_CQ_EVENT_COMMITTER_WINDOW = 9u`) providing zero-polling, single-slot one-shot producer window-entry notification for `OrderedCommitter` (returns `SLC_OK` immediately with 0 CQ events when `target_ordinal` is already in window, `SLC_PENDING` when armed, `SLC_ERR_BUSY` on concurrent watch, and cleanly retires armed watches on `finish()`, fatal sink error, `request_close()`, or `destroy()`).
+  - Added C++17/20 `WindowWatchStatus`, `OrderedCommitter::watch_window` / `disarm_window_watch`, `StreamingOrderedCommitter` / `TypedStreamingCommitter` wrappers (`include/sluice/cxx/{types,committer}.hpp`), expanded `formal/check_committer_lifecycle.py` (5 scenarios, 276,987 states, 12/12 `--self-test` mutations), froze `tests/abi/v1_7/sluice/sluice_c.h` + `tests/abi/baseline/libsluice_1_8_x86_64.xml`, expanded `test_abi_1_0_compat.sh` (Part 9 `SLUICE_1.7 -> 1.8`) and `fuzz_abi_negotiation.cc`, and added `test_v013_{c99_window_watch,abi_v17_compat,committer_window_watch}`.
+- **Cross-Platform `modules/net` (`epoll`, `io_uring`, `kqueue`, `IOCP`, `WSAPoll`) & Graceful Drain**:
+  - Landed Linux `epoll` (with `EPOLLONESHOT` persistent registration) and `io_uring` (with `O(1)` `IoOpNode::req_idx`, intrusive cancel-retry list, zero-copy `SEND_ZC`, `PBUF_RING` support, and `arm_op()` `!valid()` guard) plus Windows `IOCP` and `WSAPoll` reactor backends.
+  - Added zero-allocation OS-header-free `DrainCoordinator` (`modules/net/include/sluice/net/drain.hpp`), drain-aware `/readyz` & `/healthz` in `MetricsHealthRouter`, `HttpEndpointServer::begin_drain()` (rejects new connections, forces `Connection: close` on in-flight responses, immediately cancels idle keep-alive waits via merged `CancelToken`), and `NetLoop::drain_until_idle()`.
+- **`modules/control` × `modules/telemetry` Zero-Coupling Observability (`0.13.0`)**:
+  - Added `GcraStats` / `GcraRateLimiter::stats()` and `AdaptiveControllerStats` / `Adaptive{Lane,Gate}Controller::stats()` in `modules/control`.
+  - Wired `CircuitBreakerSnapshot`, `RetryBudgetSnapshot`, `GcraRateLimiterSnapshot`, and `AdaptiveControllerSnapshot` into `modules/telemetry` Prometheus Text v0.0.4, OTLP JSON/Protobuf (`SLUICE_TELEMETRY_SCOPE_VERSION = "0.13.0"`), and Perfetto `.pftrace` (`kVirtualPrimCircuitBreaker=131..kVirtualPrimAdaptiveCtrl=134`).
+- **First-Class Rust Binding (`bindings/rust/`, `0.13.0`)**:
+  - Shipped zero-dependency `sluice-sys` (all 95 C99 exports + compile-time golden layout assertions) and safe RAII `sluice` (`Pin<OpFuture>`, `OrderedCommitter` zero-copy `MANUAL_PULL`, `SLUICE_1.8` Lifetime-A/B/C safe `watch_window`/`disarm_window_watch`, cross-platform Tokio CQ driver with batch drain & fast-path try-acquire).
+  - Added `crates.io` / `docs.rs` metadata, `DOCS_RS` handling in `sluice-sys/build.rs`, and opt-in `--features vendored` static CMake source build (zero extra Rust crate dependencies).
+- **Python Binding Upgrades (`bindings/python/`, `0.13.0`)**:
+  - Added C11 `TaskGroup` binding (`seal`, `request_cancel`, `report_error`, `min_error`, `wait_sync`, `notify_on_drained`, `stats`, `close`; 3.13t-safe, zero Python C-API on Sluice threads), optional `group=` on `ByteGate` & `ResourceLane`, `SLUICE_1.8` `OrderedCommitter.{watch_window,disarm_window_watch}`, `AsyncCompletionQueue.{wait_group_drained,wait_committer_window}`, PEP 561 `py.typed` + `_sluice_ext.pyi` typing stubs, MIT license metadata in `pyproject.toml`, and Windows ProactorEventLoop / wheel CI support.
+- **Linux Opt-In USDT Probes, CI Governance (`#43`, `#44`, `#50`) & OSS Standards**:
+  - Added opt-in Linux USDT control-plane probes (`-DSLUICE_ENABLE_USDT=ON`, default `OFF`) and cross-platform Windows benchmarks.
+  - Wired `abigail-tools` + `tests/scripts/check_abidiff.sh` into `.github/workflows/ci.yml` (`#43`), updated `formal-and-hygiene` to run all **15** BFS checkers + `check_doc_metrics.py`, added soft-gated `.github/workflows/cflite.yml` (`if: vars.ENABLE_CFLITE == 'true'`, `#44`), and added Linux/macOS paths-triggered modular workflows (`_reusable-module-ci.yml`, `mod-{telemetry,micro,net,coro-ext,control}.yml`, `binding-{python,rust}.yml`, `#50`).
+  - Added open-source governance files: `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.md`, and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Performance
+- **Lock-Free & Sharded Hot-Path Upgrades (PRs `#91`–`#98`)**:
+  - Atomic fork-generation guard on `modules/micro` and `modules/net` hot paths (eliminating per-op `getpid()` syscalls).
+  - Lock-free `TaskGroup` entry and atomic worker completion (`src/core/group_core.cc`).
+  - Split waiter condition variables and coalesced drain broadcasts in `OrderedCommitter`.
+  - 8-shard / 128-bucket `CoroCqDispatcher` with splitmix64 pointer hashing.
+  - Interned CQ dict keys, GIL-released drain, and single-pass partial-batch drain in `bindings/python`; batched drain locks and uncontended try-acquire fast paths in `bindings/rust` Tokio driver.
+
+### Fixed
+- **Core, Net, Python & Packaging Fixes**:
+  - `src/core/ordered_committer.cc`: Eliminated unspecified C++17 argument evaluation order in `finish_claimed_closing_cleanup()` when collecting terminal CQ batches.
+  - `modules/net/src/io_uring_reactor.cc`: Guarded `Reactor::arm_op()` against `!valid()` reactor instances.
+  - `tests/test_v09_cxx_timer_coro.cc`: Moved two 512 KiB stack `TestPool` instances to `static` storage.
+  - `bindings/python/src/_sluice_cq.c`: Guarded drain buffer allocations against integer overflow (PR `#90`).
+  - `packaging/conan/conanfile.py` & `packaging/vcpkg/vcpkg.json`: Bumped to `0.13.0` and fixed `Sluice::micro` / `Sluice::net` compiled `libs`, static `SLUICE_{MICRO,NET}_STATIC=1` defines, `requires`, and platform `system_libs`.
+
 ## [0.12.0] - 2026-12-19
 
 ### Added

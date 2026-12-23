@@ -1,0 +1,50 @@
+name: Module - Micro (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/micro/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - 'tests/scripts/run_neg_compile.cmake'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-micro.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/micro/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/scripts/test_install_package.sh'
+      - 'tests/scripts/run_neg_compile.cmake'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-micro.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  micro:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: micro
+      cmake_option: SLUICE_BUILD_MODULE_MICRO
+      ctest_label: mod_micro
+      include_check_script: modules/micro/tests/check_micro_includes.py
+      formal_check_script: 'modules/micro/formal/check_micro_deque.py modules/micro/formal/check_sharded_byte_cache.py'
+      run_install_check: true

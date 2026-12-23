@@ -2,6 +2,7 @@
 #define SLUICE_NET_HPP
 
 #include <sluice/net/config.hpp>
+#include <sluice/net/drain.hpp>
 #include <sluice/net/framed.hpp>
 #include <sluice/net/http.hpp>
 #include <sluice/net/io_op.hpp>

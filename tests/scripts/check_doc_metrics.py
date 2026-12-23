@@ -224,13 +224,13 @@ def _check_forbidden_stale_patterns(
                 f"{rel_path}:{lineno}: stale claim that SLUICE_1.7 is still planned (live latest is {metrics.latest_version})"
             )
 
-        # 2. Stale MACHO_CURRENT_VERSION 1.6.0
-        if "MACHO_CURRENT_VERSION 1.6.0" in line:
+        # 2. Stale MACHO_CURRENT_VERSION 1.6.0 / 1.7.0
+        if "MACHO_CURRENT_VERSION 1.6.0" in line or "MACHO_CURRENT_VERSION 1.7.0" in line:
             errors.append(
-                f"{rel_path}:{lineno}: stale MACHO_CURRENT_VERSION 1.6.0"
+                f"{rel_path}:{lineno}: stale MACHO_CURRENT_VERSION (live latest is {metrics.latest_version})"
             )
 
-        # 3. Stale 83-symbol claims (allow historical SLUICE_1.6 cumulative table row)
+        # 3. Stale 83-symbol and 93-symbol claims (allow historical SLUICE_1.6 / SLUICE_1.7 cumulative table rows)
         if re.search(r"\b83\b", line):
             is_hist_v16_row = bool(
                 re.search(r"\|\s*`?SLUICE_1\.6`?\s*\|\s*\+3\s*\|\s*83\s*\|", line)
@@ -243,6 +243,19 @@ def _check_forbidden_stale_patterns(
             ):
                 errors.append(
                     f"{rel_path}:{lineno}: stale 83-symbol count (live exports={metrics.total_exports})"
+                )
+        if re.search(r"\b93\b", line):
+            is_hist_v17_row = bool(
+                re.search(r"\|\s*`?SLUICE_1\.7`?\s*\|\s*\+10\s*\|\s*(?:\*\*)?93(?:\*\*)?\s*\|", line)
+            )
+            if not is_hist_v17_row and re.search(
+                r"(exact\s+93[- ]symbol|strictly\s+the\s+93\s+C99|=\s*\*\*93\*\*|"
+                r"93[- ]symbol\s+(?:ELF|C99|whitelist|export)|93\s+exported\s+symbols)",
+                line,
+                re.IGNORECASE,
+            ):
+                errors.append(
+                    f"{rel_path}:{lineno}: stale 93-symbol count (live exports={metrics.total_exports})"
                 )
 
         # 4. Stale C++ header counts (16/16, 14 core, 15 core, 17 checked)
@@ -512,6 +525,7 @@ def run_self_tests() -> int:
     cases = [
         ("export_def_mismatch", lambda r: _write(r / "cmake" / "sluice.def", "EXPORTS\n    slc_a\n"), "mismatch"),
         ("stale_83_symbol", lambda r: _write(r / "README.md", (r / "README.md").read_text() + "exact 83-symbol `cmake/sluice.def`\n"), "stale 83-symbol"),
+        ("stale_93_symbol", lambda r: _write(r / "README.md", (r / "README.md").read_text() + "exact 93-symbol `cmake/sluice.def`\n"), "stale 93-symbol"),
         ("stale_16_16_headers", lambda r: _write(r / "README.md", (r / "README.md").read_text() + "**16/16** headers: 14 core + 2 opt-in exception\n"), "stale C++ header count"),
         ("stale_7_bfs", lambda r: _write(r / "README.md", (r / "README.md").read_text() + "**7** exhaustive BFS model checkers\n"), "stale BFS checker count"),
         ("stale_planned_1_7", lambda r: _write(r / "docs" / "architecture_and_abi_stability.md", (r / "docs" / "architecture_and_abi_stability.md").read_text() + "`SLUICE_1.7` (planned)\n"), "still planned"),

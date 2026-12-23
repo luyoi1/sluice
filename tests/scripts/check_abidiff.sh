@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_7_x86_64.xml"
+DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_8_x86_64.xml"
 SUPP_FILE="${SLUICE_ABIDIFF_SUPP:-$REPO_ROOT/tests/abi/abidiff.supp}"
 
 usage() {
@@ -65,7 +65,7 @@ fi
 if [[ $# -eq 1 ]]; then
   HOST_ARCH="$(uname -m)"
   if [[ "$HOST_ARCH" != "x86_64" && "$HOST_ARCH" != "amd64" ]]; then
-    echo "SKIP: default SLUICE_1.7 baseline is x86_64-only (host arch: $HOST_ARCH); pass an explicit baseline path." >&2
+    echo "SKIP: default SLUICE_1.8 baseline is x86_64-only (host arch: $HOST_ARCH); pass an explicit baseline path." >&2
     exit 0
   fi
   BASELINE="$DEFAULT_BASELINE"
@@ -102,6 +102,10 @@ ABIDIFF_ARGS=(
   --suppressions "$SUPP_FILE"
   --drop-private-types
 )
+if [[ -n "${SLUICE_ABIDIFF_EXTRA_ARGS:-}" ]]; then
+  read -r -a _extra_abidiff_args <<< "$SLUICE_ABIDIFF_EXTRA_ARGS"
+  ABIDIFF_ARGS+=("${_extra_abidiff_args[@]}")
+fi
 case "$BASELINE" in
   *.xml|*.abi) ;;
   *)

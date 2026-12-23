@@ -82,20 +82,134 @@ fn emit_link_for_dir(dir: &Path, is_static: bool) {
     }
 }
 
+fn find_vendored_source_root(manifest_dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        manifest_dir.join("vendor").join("sluice"),
+        manifest_dir.join("..").join("..").join(".."),
+    ];
+    candidates.into_iter().find(|cand| {
+        cand.join("CMakeLists.txt").is_file()
+            && cand.join("src").join("capi").join("sluice_c_api.cc").is_file()
+    })
+}
+
+fn build_vendored(manifest_dir: &Path) -> PathBuf {
+    let src_root = find_vendored_source_root(manifest_dir).unwrap_or_else(|| {
+        panic!(
+            "sluice-sys `vendored` feature enabled, but Sluice CMake source tree was not found under {}/vendor/sluice or repo root",
+            manifest_dir.display()
+        )
+    });
+
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_root.join("CMakeLists.txt").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_root.join("cmake").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_root.join("modules").join("CMakeLists.txt").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_root.join("include").join("sluice").join("sluice_c.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_root.join("src").display()
+    );
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let build_dir = out_dir.join("sluice-vendored-build");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
+    let build_type = if profile == "debug" { "Debug" } else { "Release" };
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    let mut cfg_cmd = Command::new("cmake");
+    if env::var_os("CMAKE_GENERATOR").is_none() && target_os == "windows" && target_env == "gnu" {
+        cfg_cmd.arg("-G").arg("Ninja");
+    }
+    cfg_cmd
+        .arg("-S")
+        .arg(&src_root)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg(format!("-DCMAKE_BUILD_TYPE={build_type}"))
+        .arg("-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
+        .arg("-DSLUICE_BUILD_SHARED=OFF")
+        .arg("-DSLUICE_BUILD_TESTS=OFF")
+        .arg("-DSLUICE_BUILD_EXAMPLES=OFF")
+        .arg("-DSLUICE_BUILD_BENCHMARKS=OFF")
+        .arg("-DSLUICE_INSTALL=OFF");
+
+    let cfg_status = cfg_cmd
+        .status()
+        .expect("failed to invoke `cmake` for sluice-sys vendored build (is cmake installed on PATH?)");
+    assert!(
+        cfg_status.success(),
+        "cmake configure failed for sluice-sys vendored build (status={cfg_status})"
+    );
+
+    let mut build_cmd = Command::new("cmake");
+    build_cmd
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--target")
+        .arg("sluice")
+        .arg("--config")
+        .arg(build_type)
+        .arg("--parallel");
+
+    let build_status = build_cmd
+        .status()
+        .expect("failed to invoke `cmake --build` for sluice-sys vendored build");
+    assert!(
+        build_status.success(),
+        "cmake build failed for sluice-sys vendored build (status={build_status})"
+    );
+
+    let multi_cfg_dir = build_dir.join(build_type);
+    if multi_cfg_dir.join("sluice.lib").is_file() || multi_cfg_dir.join("libsluice.a").is_file() {
+        multi_cfg_dir
+    } else {
+        build_dir
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=SLUICE_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SLUICE_STATIC");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
+    // On docs.rs there is no prebuilt libsluice; skip native linking cleanly.
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
+
     let is_static = env_is_truthy("SLUICE_STATIC");
 
-    // 1. Explicit SLUICE_LIB_DIR
+    // 1. Explicit SLUICE_LIB_DIR (always wins even when --all-features enables `vendored`)
     if let Ok(lib_dir) = env::var("SLUICE_LIB_DIR") {
         let dir = PathBuf::from(lib_dir.trim());
         if !dir.is_dir() {
             panic!("SLUICE_LIB_DIR points to non-existent directory: {}", dir.display());
         }
         emit_link_for_dir(&dir, is_static);
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+
+    // 2. Opt-in `vendored` feature: compile static libsluice from source into OUT_DIR.
+    if env::var_os("CARGO_FEATURE_VENDORED").is_some() {
+        let lib_dir = build_vendored(&manifest_dir);
+        emit_link_for_dir(&lib_dir, true);
         return;
     }
 
@@ -143,7 +257,6 @@ fn main() {
     }
 
     // 3. Fallback to ../../../build relative to CARGO_MANIFEST_DIR
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let fallback = manifest_dir.join("..").join("..").join("..").join("build");
     if fallback.is_dir() {
         emit_link_for_dir(&fallback, is_static);
@@ -151,7 +264,7 @@ fn main() {
     }
 
     panic!(
-        "Could not locate libsluice: set SLUICE_LIB_DIR, install sluice.pc in PKG_CONFIG_PATH, or build into {}",
+        "Could not locate libsluice: set SLUICE_LIB_DIR, install sluice.pc in PKG_CONFIG_PATH, enable `--features vendored`, or build into {}",
         fallback.display()
     );
 }

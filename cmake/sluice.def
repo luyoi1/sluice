@@ -3,6 +3,7 @@ EXPORTS
     slc_committer_create
     slc_committer_create_ex
     slc_committer_destroy
+    slc_committer_disarm_window_watch
     slc_committer_drain_ready
     slc_committer_finish
     slc_committer_get_stats
@@ -11,6 +12,7 @@ EXPORTS
     slc_committer_submit
     slc_committer_try_submit
     slc_committer_wait_all
+    slc_committer_watch_window
     slc_cq_close
     slc_cq_create
     slc_cq_destroy

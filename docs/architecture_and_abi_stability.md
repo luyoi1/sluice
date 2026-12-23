@@ -1,6 +1,6 @@
 # Architecture & ABI Stability Guide
 
-This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.7` shipped at `v0.12.0`, 93 exported symbols, plus the additive extension rules governing future `SLUICE_1.8+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
+This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.8` shipped at `v0.13.0`, 95 exported symbols, plus the additive extension rules governing future `SLUICE_1.9+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TD
 
 ---
 
-## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.7` & Additive `1.8+`)
+## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.8` & Additive `1.9+`)
 
 ### 2.1 Versioned Symbol Chain
 
@@ -52,17 +52,18 @@ Binaries linked against any older `SLUICE_1.x` baseline run unmodified (`LD_BIND
 | `SLUICE_1.4` | +7 | 71 | `slc_task_node_init`, `slc_{engine_post,group_submit}_node`, `slc_gate_try_acquire`, Token-Mode `ResourceLane` permit APIs |
 | `SLUICE_1.5` | +9 | 80 | Streaming/`MANUAL_PULL` `OrderedCommitter`, online `slc_gate_{set_budget,try_resize_lease}` & `slc_lane_set_limit`, `slc_thread_context_flags` |
 | `SLUICE_1.6` | +3 | 83 | `TraceRing` (`slc_engine_{set_trace_mask,get_trace_mask,drain_trace}`) |
-| `SLUICE_1.7` | +10 | **93** | Nanosecond `Timer` (`slc_monotonic_now_ns`, `slc_timer_{options_init,create,arm_after_ms,arm_at_ns,arm_op,cancel,destroy}`), `slc_cq_get_stats`, `slc_engine_get_latency` |
-| *`SLUICE_1.8+` (future)* | *additive* | *93 + N* | *Reserved next version node chained after `SLUICE_1.7`; must leave `SLUICE_1.0..1.7` untouched.* |
+| `SLUICE_1.7` | +10 | 93 | Nanosecond `Timer` (`slc_monotonic_now_ns`, `slc_timer_{options_init,create,arm_after_ms,arm_at_ns,arm_op,cancel,destroy}`), `slc_cq_get_stats`, `slc_engine_get_latency` |
+| `SLUICE_1.8` | +2 | **95** | `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLC_CQ_EVENT_COMMITTER_WINDOW`) |
+| *`SLUICE_1.9+` (future)* | *additive* | *95 + N* | *Reserved next version node chained after `SLUICE_1.8`; must leave `SLUICE_1.0..1.8` untouched.* |
 
-*(At `v0.12.0+`, `SLUICE_1.0..1.7` are shipped: **93** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.7.0`. All future `SLUICE_1.8+` additions chain directly after `SLUICE_1.7` in `cmake/sluice.lds`.)*
+*(At `v0.13.0`, `SLUICE_1.0..1.8` are shipped: **95** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`. All future `SLUICE_1.9+` additions chain directly after `SLUICE_1.8` in `cmake/sluice.lds`.)*
 
-### 2.2 Mandatory Rules for Adding `SLUICE_1.8+` or Any New Version Node
+### 2.2 Mandatory Rules for Adding `SLUICE_1.9+` or Any New Version Node
 
-1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.7` are immutable.
-2. **Keep all export tables in lockstep**: Add new symbols strictly under the new version node in `cmake/sluice.lds`, and update `cmake/exports_whitelist.txt`, `cmake/sluice.def`, `MACHO_CURRENT_VERSION`, and frozen ABI compatibility tests (`tests/abi/v1_0`..`v1_6`+, `tests/scripts/test_abi_1_0_compat.sh`).
+1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.8` are immutable.
+2. **Keep all export tables in lockstep**: Add new symbols strictly under the new version node in `cmake/sluice.lds`, and update `cmake/exports_whitelist.txt`, `cmake/sluice.def`, `MACHO_CURRENT_VERSION`, `tests/abi/baseline/` (`abidw`/`abidiff`), and frozen ABI compatibility tests (`tests/abi/v1_0`..`v1_7`+, `tests/scripts/test_abi_1_0_compat.sh`).
 3. **Zero symbol-version creep**: Legacy `<sluice/sluice.hpp>`, `Sluice::asio`, and `SLUICE_1.0` paths inside `<sluice/cxx.hpp>` must bind exclusively to `@SLUICE_1.0` symbols (verified by `test_abi_1_0_compat.sh` Part 3b/3c and `check_asio_1_0_symbols.py`).
-4. **Release binary hygiene**: Verify with `tests/scripts/audit_symbols.sh` (including `--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, zero unexpected `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended writable global state).
+4. **Release binary hygiene**: Verify with `tests/scripts/audit_symbols.sh` (including `--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, zero unexpected `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended writable global state) and `tests/scripts/check_abidiff.sh`.
 
 ### 2.3 `struct_size` / `abi_version` Negotiation
 
@@ -72,7 +73,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v0.12.0` / `SLUICE_1.7`) |
+| Struct | Frozen Historical Prefix | Current Size (`v0.13.0` / `SLUICE_1.8`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |

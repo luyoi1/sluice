@@ -1,4 +1,4 @@
-//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.7`).
+//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.8`).
 
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
@@ -18,6 +18,7 @@ pub const SLC_ABI_VERSION_1_4: u32 = 0x0001_0400;
 pub const SLC_ABI_VERSION_1_5: u32 = 0x0001_0500;
 pub const SLC_ABI_VERSION_1_6: u32 = 0x0001_0600;
 pub const SLC_ABI_VERSION_1_7: u32 = 0x0001_0700;
+pub const SLC_ABI_VERSION_1_8: u32 = 0x0001_0800;
 
 pub const SLC_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
 pub const SLC_ENGINE_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
@@ -47,6 +48,7 @@ pub const SLC_CQ_EVENT_COMMITTER_DONE: u32 = 5;
 pub const SLC_CQ_EVENT_LANE_PERMIT: u32 = 6;
 pub const SLC_CQ_EVENT_COMMITTER_READY: u32 = 7;
 pub const SLC_CQ_EVENT_TIMER: u32 = 8;
+pub const SLC_CQ_EVENT_COMMITTER_WINDOW: u32 = 9;
 
 pub const SLC_CQ_FLAG_MORE: u32 = 1 << 0;
 pub const SLC_CQ_FLAG_TRANSIENT_EMPTY: u32 = 1 << 1;
@@ -854,7 +856,7 @@ const _: () = {
 };
 
 /* --------------------------------------------------------------------------
- * All 93 SLUICE_1.0..1.7 extern "C" Functions
+ * All 95 SLUICE_1.0..1.8 extern "C" Functions
  * -------------------------------------------------------------------------- */
 extern "C" {
     // Version & diagnostics (2)
@@ -1131,6 +1133,18 @@ extern "C" {
         node: *mut slc_cq_node_t,
         user_ctx: *mut c_void,
         user_tag: u64,
+    ) -> slc_err_t;
+    pub fn slc_committer_watch_window(
+        committer: slc_committer_t,
+        target_ordinal: u64,
+        cq: slc_cq_t,
+        node: *mut slc_cq_node_t,
+        user_ctx: *mut c_void,
+        user_tag: u64,
+    ) -> slc_err_t;
+    pub fn slc_committer_disarm_window_watch(
+        committer: slc_committer_t,
+        out_disarmed: *mut bool,
     ) -> slc_err_t;
     pub fn slc_committer_wait_all(
         committer: slc_committer_t,

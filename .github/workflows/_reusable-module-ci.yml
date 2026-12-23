@@ -1,0 +1,280 @@
+name: Reusable Linux & macOS Module CI
+
+on:
+  workflow_call:
+    inputs:
+      module_name:
+        description: Short module name (e.g. telemetry, micro, coro_ext, control, net)
+        required: true
+        type: string
+      cmake_option:
+        description: CMake toggle enabling the module (e.g. SLUICE_BUILD_MODULE_NET)
+        required: true
+        type: string
+      ctest_label:
+        description: CTest label to execute (e.g. mod_net)
+        required: true
+        type: string
+      variant_name:
+        description: Optional variant label suffix for job names (e.g. EPOLL, IO_URING)
+        required: false
+        type: string
+        default: ''
+      extra_cmake_args:
+        description: Optional space-separated extra CMake -D arguments for Linux
+        required: false
+        type: string
+        default: ''
+      include_check_script:
+        description: Optional path to module header-hygiene script
+        required: false
+        type: string
+        default: ''
+      formal_check_script:
+        description: Optional space-separated path(s) to module formal BFS checker script(s)
+        required: false
+        type: string
+        default: ''
+      run_macos:
+        description: Whether to run the macOS arm64 job alongside Linux
+        required: false
+        type: boolean
+        default: true
+      run_asan:
+        description: Whether to run Linux ASan+UBSan alongside Linux GCC/Clang Release
+        required: false
+        type: boolean
+        default: true
+      run_install_check:
+        description: Whether to run test_install_package.sh --with-modules on Linux GCC Release
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Concurrency is owned by caller workflows; GitHub Actions does not evaluate
+# inputs.* in reusable workflow-level concurrency groups.
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.compiler }} (${{ inputs.module_name }}${{ inputs.variant_name != '' && format(' / {0}', inputs.variant_name) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake ninja-build python3 pkg-config
+
+      - name: Configure, Build & Test (${{ inputs.module_name }})
+        env:
+          COMP: ${{ matrix.compiler }}
+          MODULE_NAME: ${{ inputs.module_name }}
+          CMAKE_OPT: ${{ inputs.cmake_option }}
+          CTEST_LABEL: ${{ inputs.ctest_label }}
+          EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
+        run: |
+          set -euo pipefail
+          if [[ "$COMP" == "gcc" ]]; then
+            CC_BIN=gcc; CXX_BIN=g++
+          else
+            CC_BIN=clang; CXX_BIN=clang++
+          fi
+          mkdir -p build-mod/.cmake/api/v1/query
+          : > build-mod/.cmake/api/v1/query/codemodel-v2
+          extra_args=()
+          if [[ -n "$EXTRA_CMAKE_ARGS" ]]; then
+            read -r -a extra_args <<< "$EXTRA_CMAKE_ARGS"
+          fi
+          cmake -S . -B build-mod -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CC_BIN" \
+            -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            "-D${CMAKE_OPT}=ON" \
+            "${extra_args[@]}"
+          targets_out="$(python3 - build-mod "$MODULE_NAME" <<'PY'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          if len(out) <= 1:
+              sys.exit(f'no module build targets found under {prefix}')
+          print(' '.join(sorted(out)))
+          PY
+          )"
+          read -r -a mod_targets <<< "$targets_out"
+          echo "Building module targets: ${mod_targets[*]}"
+          cmake --build build-mod -j "$(nproc)" --target "${mod_targets[@]}"
+          ctest --test-dir build-mod -L "$CTEST_LABEL" --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Header Hygiene Check
+        if: matrix.compiler == 'gcc' && inputs.include_check_script != ''
+        run: python3 "${{ inputs.include_check_script }}"
+
+      - name: Formal BFS Checker & Mutation Self-Tests
+        if: matrix.compiler == 'gcc' && inputs.formal_check_script != ''
+        env:
+          FORMAL_CHECK_SCRIPTS: ${{ inputs.formal_check_script }}
+        run: |
+          set -euo pipefail
+          read -r -a scripts <<< "$FORMAL_CHECK_SCRIPTS"
+          for s in "${scripts[@]}"; do
+            python3 "$s"
+            python3 "$s" --self-test
+          done
+
+      - name: Packaging & Install Consumer Verification
+        if: matrix.compiler == 'gcc' && inputs.run_install_check
+        run: bash tests/scripts/test_install_package.sh --with-modules "${{ inputs.module_name }}"
+
+  linux-asan:
+    name: Linux GCC ASan+UBSan (${{ inputs.module_name }}${{ inputs.variant_name != '' && format(' / {0}', inputs.variant_name) || '' }})
+    if: inputs.run_asan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build python3
+
+      - name: Configure, Build & Run CTest under ASan+UBSan
+        env:
+          MODULE_NAME: ${{ inputs.module_name }}
+          CMAKE_OPT: ${{ inputs.cmake_option }}
+          CTEST_LABEL: ${{ inputs.ctest_label }}
+          EXTRA_CMAKE_ARGS: ${{ inputs.extra_cmake_args }}
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          mkdir -p build-asan/.cmake/api/v1/query
+          : > build-asan/.cmake/api/v1/query/codemodel-v2
+          extra_args=()
+          if [[ -n "$EXTRA_CMAKE_ARGS" ]]; then
+            read -r -a extra_args <<< "$EXTRA_CMAKE_ARGS"
+          fi
+          SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -O1 -g"
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$SAN_FLAGS" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="$SAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$SAN_FLAGS" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_ASSERTS=ON \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            "-D${CMAKE_OPT}=ON" \
+            "${extra_args[@]}"
+          targets_out="$(python3 - build-asan "$MODULE_NAME" <<'PY'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          print(' '.join(sorted(out)))
+          PY
+          )"
+          read -r -a mod_targets <<< "$targets_out"
+          cmake --build build-asan -j "$(nproc)" --target "${mod_targets[@]}"
+          setarch "$(uname -m)" -R ctest --test-dir build-asan -L "$CTEST_LABEL" --no-tests=error --timeout 180 --output-on-failure
+
+  macos:
+    name: macOS arm64 (${{ inputs.module_name }})
+    if: inputs.run_macos
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Ninja if needed
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Configure, Build & Test (${{ inputs.module_name }})
+        env:
+          MODULE_NAME: ${{ inputs.module_name }}
+          CMAKE_OPT: ${{ inputs.cmake_option }}
+          CTEST_LABEL: ${{ inputs.ctest_label }}
+        run: |
+          set -euo pipefail
+          mkdir -p build-mac/.cmake/api/v1/query
+          : > build-mac/.cmake/api/v1/query/codemodel-v2
+          cmake -S . -B build-mac -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            "-D${CMAKE_OPT}=ON"
+          targets_out="$(python3 - build-mac "$MODULE_NAME" <<'PY'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          print(' '.join(sorted(out)))
+          PY
+          )"
+          read -r -a mod_targets <<< "$targets_out"
+          cmake --build build-mac -j "$(sysctl -n hw.ncpu)" --target "${mod_targets[@]}"
+          ctest --test-dir build-mac -L "$CTEST_LABEL" --no-tests=error --timeout 120 --output-on-failure

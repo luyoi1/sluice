@@ -361,8 +361,11 @@ int main() {
 #if defined(SLC_ABI_VERSION_1_7)
                 case CqEventKind::timer:
 #endif
+#if defined(SLC_ABI_VERSION_1_8)
+                case CqEventKind::committer_window:
+#endif
                 {
-                    std::fprintf(stderr, "EX_CHECK failed: unexpected user_node/lane_permit/committer_ready/timer event\n");
+                    std::fprintf(stderr, "EX_CHECK failed: unexpected user_node/lane_permit/committer_ready/timer/committer_window event\n");
                     std::abort();
                     break;
                 }

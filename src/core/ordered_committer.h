@@ -34,6 +34,9 @@ public:
     slc_err_t wait_all(uint32_t* out_err_ord, slc_err_t* out_err) noexcept;
     slc_err_t notify_on_done(CompletionQueueCore* cq, slc_cq_node_t* raw_node,
                              void* user_ctx, uint64_t user_tag) noexcept;
+    slc_err_t watch_window(uint64_t target_ordinal, CompletionQueueCore* cq,
+                           slc_cq_node_t* raw_node, void* user_ctx, uint64_t user_tag) noexcept;
+    slc_err_t disarm_window_watch(bool* out_disarmed) noexcept;
     slc_err_t destroy() noexcept;
 
     /* Two-phase engine closing cleanup (L0 -> L2 claim under registry_mu_, Step 2/3 outside) */
@@ -71,6 +74,7 @@ private:
     bool is_stream_complete_locked() const noexcept;
     slc_err_t compute_done_ec_locked() const noexcept;
     CqNode* take_notify_if_done_locked(CompletionQueueCore** out_cq) noexcept;
+    CqNode* take_window_watch_locked(slc_err_t ec, CompletionQueueCore** out_cq) noexcept;
     CqNode* try_arm_ready_notify_locked(CompletionQueueCore** out_cq) noexcept;
 
     /* Zone 0: Read-only immutable creation config + ring buffer pointer & power-of-2 mask */
@@ -124,6 +128,12 @@ private:
     CqNode*               notify_node_ = nullptr;
     void*                 notify_ctx_ = nullptr;
     uint64_t              notify_tag_ = 0u;
+    /* Single-slot one-shot COMMITTER_WINDOW CQ notification (SLUICE_1.8) */
+    CompletionQueueCore*  window_watch_cq_ = nullptr;
+    CqNode*               window_watch_node_ = nullptr;
+    void*                 window_watch_ctx_ = nullptr;
+    uint64_t              window_watch_tag_ = 0u;
+    uint64_t              window_watch_ord_ = 0u;
     OrderedCommitterCore* closing_next_ = nullptr;
 
     /* Zone 2: Lock-free observation mirrors */

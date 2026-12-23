@@ -101,6 +101,27 @@ set_target_properties(test_v09_abi_v16_compat PROPERTIES
 target_compile_options(test_v09_abi_v16_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
 add_test(NAME test_v09_abi_v16_compat COMMAND test_v09_abi_v16_compat)
 
+add_executable(test_v013_c99_window_watch "${PROJECT_SOURCE_DIR}/tests/test_v013_c99_window_watch.c")
+target_link_libraries(test_v013_c99_window_watch PRIVATE Sluice::c)
+set_target_properties(test_v013_c99_window_watch PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_compile_options(test_v013_c99_window_watch PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+add_test(NAME test_v013_c99_window_watch COMMAND test_v013_c99_window_watch)
+
+add_executable(test_v013_abi_v17_compat "${PROJECT_SOURCE_DIR}/tests/test_v013_abi_v17_compat.c")
+target_include_directories(test_v013_abi_v17_compat BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/v1_7")
+target_link_libraries(test_v013_abi_v17_compat PRIVATE sluice ${CMAKE_DL_LIBS})
+set_target_properties(test_v013_abi_v17_compat PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_compile_options(test_v013_abi_v17_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+add_test(NAME test_v013_abi_v17_compat COMMAND test_v013_abi_v17_compat)
+
 add_executable(test_abi_layout_golden "${PROJECT_SOURCE_DIR}/tests/test_abi_layout_golden.c")
 target_link_libraries(test_abi_layout_golden PRIVATE Sluice::c)
 set_target_properties(test_abi_layout_golden PROPERTIES

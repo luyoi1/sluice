@@ -811,6 +811,7 @@ static int sluice_mod_exec(PyObject *mod) {
         add_type(mod, &st->lane_type, &slc_py_lane_spec, "ResourceLane") < 0 ||
         add_type(mod, &st->permit_type, &slc_py_permit_spec, "Permit") < 0 ||
         add_type(mod, &st->committer_type, &slc_py_committer_spec, "OrderedCommitter") < 0 ||
+        add_type(mod, &st->group_type, &slc_py_group_spec, "TaskGroup") < 0 ||
         add_type(mod, &st->cq_type, &slc_py_cq_spec, "CompletionQueue") < 0 ||
         add_type(mod, &st->timer_type, &slc_py_timer_spec, "Timer") < 0 ||
         add_type(mod, &st->op_box_type, &slc_py_op_box_spec, "_OpBox") < 0) {
@@ -849,6 +850,7 @@ static int sluice_mod_traverse(PyObject *mod, visitproc visit, void *arg) {
     Py_VISIT(st->lane_type);
     Py_VISIT(st->permit_type);
     Py_VISIT(st->committer_type);
+    Py_VISIT(st->group_type);
     Py_VISIT(st->cq_type);
     Py_VISIT(st->timer_type);
     Py_VISIT(st->op_box_type);
@@ -876,6 +878,7 @@ static int sluice_mod_clear(PyObject *mod) {
     Py_CLEAR(st->lane_type);
     Py_CLEAR(st->permit_type);
     Py_CLEAR(st->committer_type);
+    Py_CLEAR(st->group_type);
     Py_CLEAR(st->cq_type);
     Py_CLEAR(st->timer_type);
     Py_CLEAR(st->op_box_type);
@@ -919,7 +922,7 @@ static PyModuleDef_Slot sluice_mod_slots[] = {
 static struct PyModuleDef sluice_module_def = {
     .m_base = PyModuleDef_HEAD_INIT,
     .m_name = "sluice._sluice_ext",
-    .m_doc = "Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.7).",
+    .m_doc = "Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.8).",
     .m_size = sizeof(sluice_mod_state_t),
     .m_methods = module_methods,
     .m_slots = sluice_mod_slots,

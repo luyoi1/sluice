@@ -70,17 +70,27 @@ enum class GroupState : uint32_t {
 };
 
 enum class CqEventKind : uint32_t {
-    gate            = SLC_CQ_EVENT_GATE,
-    lane            = SLC_CQ_EVENT_LANE,
-    user_node       = SLC_CQ_EVENT_USER_NODE,
-    group_drained   = SLC_CQ_EVENT_GROUP_DRAINED,
-    committer_done  = SLC_CQ_EVENT_COMMITTER_DONE,
-    lane_permit     = SLC_CQ_EVENT_LANE_PERMIT,
-    committer_ready = SLC_CQ_EVENT_COMMITTER_READY,
+    gate             = SLC_CQ_EVENT_GATE,
+    lane             = SLC_CQ_EVENT_LANE,
+    user_node        = SLC_CQ_EVENT_USER_NODE,
+    group_drained    = SLC_CQ_EVENT_GROUP_DRAINED,
+    committer_done   = SLC_CQ_EVENT_COMMITTER_DONE,
+    lane_permit      = SLC_CQ_EVENT_LANE_PERMIT,
+    committer_ready  = SLC_CQ_EVENT_COMMITTER_READY,
 #if defined(SLC_ABI_VERSION_1_7)
-    timer           = SLC_CQ_EVENT_TIMER,
+    timer            = SLC_CQ_EVENT_TIMER,
+#endif
+#if defined(SLC_ABI_VERSION_1_8)
+    committer_window = SLC_CQ_EVENT_COMMITTER_WINDOW,
 #endif
 };
+
+#if defined(SLC_ABI_VERSION_1_8)
+enum class WindowWatchStatus : uint8_t {
+    in_window = 0u, /* SLC_OK: target ordinal is already inside the logical reorder window */
+    armed     = 1u, /* SLC_PENDING: one-shot CQ watch armed; SLC_CQ_EVENT_COMMITTER_WINDOW will fire unless disarmed */
+};
+#endif
 
 enum class CommitterDrainMode : uint32_t {
     engine_p0   = SLC_COMMITTER_DRAIN_ENGINE_P0,

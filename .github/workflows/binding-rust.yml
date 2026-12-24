@@ -1,0 +1,126 @@
+name: Binding - Rust (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/rust/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - '.github/workflows/binding-rust.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/rust/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - '.github/workflows/binding-rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: ${{ matrix.os }} Rust (Shared + Static + Tokio + Vendored + docs.rs)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config
+
+      - name: Install Ninja if needed (macOS)
+        if: runner.os == 'macOS'
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Ensure stable Rust & clippy
+        run: |
+          rustup component add clippy
+          rustc --version
+          cargo --version
+
+      - name: Build Core Sluice (Shared & Static Release)
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          cmake -S . -B build-shared -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-shared -j "$JOBS" --target sluice
+
+          cmake -S . -B build-static -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=OFF \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build build-static -j "$JOBS" --target sluice
+
+      - name: Test & Clippy (Shared, Default + Tokio)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-shared'
+        run: |
+          set -euo pipefail
+          export SLUICE_LIB_DIR="$(pwd)/build-shared"
+          cargo test --manifest-path bindings/rust/Cargo.toml
+          cargo test --manifest-path bindings/rust/Cargo.toml --features tokio
+          cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Test (Static, SLUICE_STATIC=1 + Tokio)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-static'
+          SLUICE_STATIC: '1'
+        run: |
+          set -euo pipefail
+          export SLUICE_LIB_DIR="$(pwd)/build-static"
+          cargo test --manifest-path bindings/rust/Cargo.toml --features tokio
+
+      - name: Test Opt-In Vendored Source Build (--features vendored)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-vendored'
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path bindings/rust/Cargo.toml --features vendored
+
+      - name: Verify DOCS_RS=1 Metadata Check
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-docsrs'
+          DOCS_RS: '1'
+        run: cargo check --manifest-path bindings/rust/Cargo.toml --workspace
+
+      - name: Verify crates.io Vendor Staging & Packaging
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-pkg'
+        run: |
+          set -euo pipefail
+          python3 bindings/rust/scripts/stage_vendor.py
+          trap 'python3 bindings/rust/scripts/stage_vendor.py --clean' EXIT
+          cargo package --manifest-path bindings/rust/Cargo.toml -p sluice-sys --features vendored --allow-dirty

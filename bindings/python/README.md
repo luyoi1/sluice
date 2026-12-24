@@ -1,7 +1,7 @@
 # Sluice Python Binding (`bindings/python`)
 
 Zero-dependency pure C11 CPython C-API extension (`_sluice_ext`) wrapping Sluice's
-C99 ABI (`SLUICE_1.0..1.7`), plus an `asyncio` `CompletionQueue` bridge and
+C99 ABI (`SLUICE_1.0..1.8`), plus an `asyncio` `CompletionQueue` bridge and
 `TraceRing` JSONL helper compatible with `tools/sluice_trace_analyze.py`.
 
 ## Requirements

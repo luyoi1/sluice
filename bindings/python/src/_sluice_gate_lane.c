@@ -406,27 +406,43 @@ static PyObject *gate_get_closed(PySluiceGate *self, void *closure) {
 }
 
 static PyObject *gate_acquire(PySluiceGate *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"est_bytes", "cls", "ordinal", NULL};
+    static char *kwlist[] = {"est_bytes", "cls", "ordinal", "group", NULL};
     long long est_bytes = 0;
     unsigned int cls = SLC_LANE_FAST;
     unsigned int ordinal = 0u;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "L|II:acquire", kwlist,
-                                     &est_bytes, &cls, &ordinal)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "L|IIO:acquire", kwlist,
+                                     &est_bytes, &cls, &ordinal, &grp_obj)) {
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     py_gate_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
 
     slc_lease_token_t tok = 0u;
     slc_err_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_gate_acquire_sync(ctrl->gate, NULL, ordinal, (slc_lane_class_t)cls,
-                               (int64_t)est_bytes, &tok);
+    rc = slc_gate_acquire_sync(ctrl->gate, grp_ctrl ? grp_ctrl->grp : NULL, ordinal,
+                               (slc_lane_class_t)cls, (int64_t)est_bytes, &tok);
     Py_END_ALLOW_THREADS
+    if (grp_ctrl != NULL) {
+        slc_py_guard_leave(&grp_ctrl->guard);
+    }
     slc_py_guard_leave(&ctrl->guard);
 
     if (rc != SLC_OK) {
@@ -441,23 +457,39 @@ static PyObject *gate_acquire(PySluiceGate *self, PyObject *args, PyObject *kwds
 }
 
 static PyObject *gate_try_acquire(PySluiceGate *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"est_bytes", "cls", "ordinal", NULL};
+    static char *kwlist[] = {"est_bytes", "cls", "ordinal", "group", NULL};
     long long est_bytes = 0;
     unsigned int cls = SLC_LANE_FAST;
     unsigned int ordinal = 0u;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "L|II:try_acquire", kwlist,
-                                     &est_bytes, &cls, &ordinal)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "L|IIO:try_acquire", kwlist,
+                                     &est_bytes, &cls, &ordinal, &grp_obj)) {
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     py_gate_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ByteGate is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
     slc_lease_token_t tok = 0u;
-    slc_err_t rc = slc_gate_try_acquire(ctrl->gate, NULL, ordinal,
+    slc_err_t rc = slc_gate_try_acquire(ctrl->gate, grp_ctrl ? grp_ctrl->grp : NULL, ordinal,
                                         (slc_lane_class_t)cls, (int64_t)est_bytes, &tok);
+    if (grp_ctrl != NULL) {
+        slc_py_guard_leave(&grp_ctrl->guard);
+    }
     slc_py_guard_leave(&ctrl->guard);
     if (rc == SLC_ERR_BUSY) {
         Py_RETURN_NONE;
@@ -476,7 +508,7 @@ static PyObject *gate_try_acquire(PySluiceGate *self, PyObject *args, PyObject *
 static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     static char *kwlist[] = {
         "est_bytes", "cq", "op_id", "cls", "ordinal",
-        "priority_key", "queue_deadline_ms", "trace_id", NULL
+        "priority_key", "queue_deadline_ms", "trace_id", "group", NULL
     };
     long long est_bytes = 0;
     PyObject *cq_obj = NULL;
@@ -486,17 +518,26 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
     unsigned long long priority_key = (unsigned long long)SLC_LANE_PRIO_DEFAULT;
     unsigned long long queue_deadline_ms = 0ULL;
     unsigned long long trace_id = 0ULL;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "LOK|IIKKK:_acquire_async_cq", kwlist,
+            args, kwds, "LOK|IIKKKO:_acquire_async_cq", kwlist,
             &est_bytes, &cq_obj, &op_id, &cls, &ordinal,
-            &priority_key, &queue_deadline_ms, &trace_id)) {
+            &priority_key, &queue_deadline_ms, &trace_id, &grp_obj)) {
         return NULL;
     }
     if (!PyObject_TypeCheck(cq_obj, st->cq_type)) {
         PyErr_SetString(PyExc_TypeError, "cq must be a sluice.CompletionQueue");
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     if (op_id == 0ULL || op_id == (unsigned long long)PY_CQ_INTERNAL_FENCE_TAG) {
         PyErr_SetString(PyExc_ValueError, "invalid op_id");
@@ -512,16 +553,26 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
         slc_py_guard_leave(&ctrl->guard);
         return slc_py_set_closed_err(st, "CompletionQueue is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&cq_ctrl->guard);
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
 
     PySluiceOpBox *box = slc_py_op_box_new(st, cq_ctrl, (void *)ctrl,
                                            (uint64_t)op_id, PY_OP_KIND_GATE);
     if (box == NULL) {
+        if (grp_ctrl != NULL) slc_py_guard_leave(&grp_ctrl->guard);
         slc_py_guard_leave(&cq_ctrl->guard);
         slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
 
     py_op_pin_t *pin = box->pin;
+    if (grp_ctrl != NULL) {
+        py_group_ctrl_retain(grp_ctrl);
+        pin->group_ctrl = grp_ctrl;
+    }
     /* Retain CQ-owned pin ref BEFORE submitting so concurrent cq.drain() cannot UAF. */
     py_op_pin_retain(pin);
 
@@ -539,9 +590,10 @@ static PyObject *gate_acquire_async_cq(PySluiceGate *self, PyObject *args, PyObj
     slc_op_t op = NULL;
     if (rc == SLC_OK) {
         rc = slc_gate_acquire_async_ex(
-            ctrl->gate, NULL, ordinal, (slc_lane_class_t)cls, (int64_t)est_bytes,
-            &attrs, &pin->storage, NULL, (void *)pin, &tok, &op);
+            ctrl->gate, grp_ctrl ? grp_ctrl->grp : NULL, ordinal, (slc_lane_class_t)cls,
+            (int64_t)est_bytes, &attrs, &pin->storage, NULL, (void *)pin, &tok, &op);
     }
+    if (grp_ctrl != NULL) slc_py_guard_leave(&grp_ctrl->guard);
     slc_py_guard_leave(&cq_ctrl->guard);
     slc_py_guard_leave(&ctrl->guard);
 
@@ -1144,21 +1196,39 @@ static PyObject *lane_get_closed(PySluiceLane *self, void *closure) {
 }
 
 static PyObject *lane_try_acquire_permit(PySluiceLane *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"cls", "ordinal", NULL};
+    static char *kwlist[] = {"cls", "ordinal", "group", NULL};
     unsigned int cls = SLC_LANE_FAST;
     unsigned int ordinal = 0u;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|II:try_acquire_permit", kwlist, &cls, &ordinal)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|IIO:try_acquire_permit", kwlist,
+                                     &cls, &ordinal, &grp_obj)) {
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     py_lane_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
     slc_lane_permit_t p;
     memset(&p, 0, sizeof(p));
-    slc_err_t rc = slc_lane_try_acquire_permit(ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
+    slc_err_t rc = slc_lane_try_acquire_permit(ctrl->lane, grp_ctrl ? grp_ctrl->grp : NULL,
+                                               ordinal, (slc_lane_class_t)cls, &p);
+    if (grp_ctrl != NULL) {
+        slc_py_guard_leave(&grp_ctrl->guard);
+    }
     slc_py_guard_leave(&ctrl->guard);
     if (rc == SLC_ERR_BUSY) {
         Py_RETURN_NONE;
@@ -1175,31 +1245,47 @@ static PyObject *lane_try_acquire_permit(PySluiceLane *self, PyObject *args, PyO
 }
 
 static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"cls", "ordinal", "priority_key", "queue_deadline_ms", "trace_id", NULL};
+    static char *kwlist[] = {
+        "cls", "ordinal", "priority_key", "queue_deadline_ms", "trace_id", "group", NULL
+    };
     unsigned int cls = SLC_LANE_FAST;
     unsigned int ordinal = 0u;
     unsigned long long priority_key = (unsigned long long)SLC_LANE_PRIO_DEFAULT;
     unsigned long long queue_deadline_ms = 0ULL;
     unsigned long long trace_id = 0ULL;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "|IIKKK:acquire_permit", kwlist,
-            &cls, &ordinal, &priority_key, &queue_deadline_ms, &trace_id)) {
+            args, kwds, "|IIKKKO:acquire_permit", kwlist,
+            &cls, &ordinal, &priority_key, &queue_deadline_ms, &trace_id, &grp_obj)) {
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     py_lane_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
         return slc_py_set_closed_err(st, "ResourceLane is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
 
+    slc_group_t grp_raw = grp_ctrl ? grp_ctrl->grp : NULL;
     slc_lane_permit_t p;
     memset(&p, 0, sizeof(p));
     slc_err_t rc = SLC_OK;
     int wait_init_err = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = slc_lane_try_acquire_permit(ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls, &p);
+    rc = slc_lane_try_acquire_permit(ctrl->lane, grp_raw, ordinal, (slc_lane_class_t)cls, &p);
     if (rc == SLC_ERR_BUSY) {
         sync_permit_waiter_t waiter;
         if (sync_permit_waiter_init(&waiter) != 0) {
@@ -1225,7 +1311,7 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
                     attrs.user_tag = UINT64_C(1);
                     attrs.trace_id = (uint64_t)trace_id;
                     rc = slc_lane_acquire_permit_async(
-                        ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls,
+                        ctrl->lane, grp_raw, ordinal, (slc_lane_class_t)cls,
                         &attrs, &storage, NULL, &p, &op);
                 }
                 if (rc == SLC_PENDING) {
@@ -1259,6 +1345,9 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
     }
     Py_END_ALLOW_THREADS
 
+    if (grp_ctrl != NULL) {
+        slc_py_guard_leave(&grp_ctrl->guard);
+    }
     slc_py_guard_leave(&ctrl->guard);
 
     if (wait_init_err) {
@@ -1279,7 +1368,7 @@ static PyObject *lane_acquire_permit(PySluiceLane *self, PyObject *args, PyObjec
 static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     static char *kwlist[] = {
         "cq", "op_id", "cls", "ordinal",
-        "priority_key", "queue_deadline_ms", "trace_id", NULL
+        "priority_key", "queue_deadline_ms", "trace_id", "group", NULL
     };
     PyObject *cq_obj = NULL;
     unsigned long long op_id = 0ULL;
@@ -1288,17 +1377,26 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
     unsigned long long priority_key = (unsigned long long)SLC_LANE_PRIO_DEFAULT;
     unsigned long long queue_deadline_ms = 0ULL;
     unsigned long long trace_id = 0ULL;
+    PyObject *grp_obj = Py_None;
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "OK|IIKKK:_acquire_permit_async_cq", kwlist,
+            args, kwds, "OK|IIKKKO:_acquire_permit_async_cq", kwlist,
             &cq_obj, &op_id, &cls, &ordinal,
-            &priority_key, &queue_deadline_ms, &trace_id)) {
+            &priority_key, &queue_deadline_ms, &trace_id, &grp_obj)) {
         return NULL;
     }
     if (!PyObject_TypeCheck(cq_obj, st->cq_type)) {
         PyErr_SetString(PyExc_TypeError, "cq must be a sluice.CompletionQueue");
         return NULL;
+    }
+    py_group_ctrl_t *grp_ctrl = NULL;
+    if (grp_obj != Py_None) {
+        if (!PyObject_TypeCheck(grp_obj, st->group_type)) {
+            PyErr_SetString(PyExc_TypeError, "group must be a sluice.TaskGroup or None");
+            return NULL;
+        }
+        grp_ctrl = ((PySluiceGroup *)grp_obj)->ctrl;
     }
     if (op_id == 0ULL || op_id == (unsigned long long)PY_CQ_INTERNAL_FENCE_TAG) {
         PyErr_SetString(PyExc_ValueError, "invalid op_id");
@@ -1314,16 +1412,26 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
         slc_py_guard_leave(&ctrl->guard);
         return slc_py_set_closed_err(st, "CompletionQueue is closed");
     }
+    if (grp_obj != Py_None && (grp_ctrl == NULL || !slc_py_guard_enter(&grp_ctrl->guard))) {
+        slc_py_guard_leave(&cq_ctrl->guard);
+        slc_py_guard_leave(&ctrl->guard);
+        return slc_py_set_closed_err(st, "TaskGroup is closed");
+    }
 
     PySluiceOpBox *box = slc_py_op_box_new(st, cq_ctrl, (void *)ctrl,
                                            (uint64_t)op_id, PY_OP_KIND_LANE);
     if (box == NULL) {
+        if (grp_ctrl != NULL) slc_py_guard_leave(&grp_ctrl->guard);
         slc_py_guard_leave(&cq_ctrl->guard);
         slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
 
     py_op_pin_t *pin = box->pin;
+    if (grp_ctrl != NULL) {
+        py_group_ctrl_retain(grp_ctrl);
+        pin->group_ctrl = grp_ctrl;
+    }
     /* Retain CQ-owned pin ref BEFORE submitting so concurrent cq.drain() cannot UAF. */
     py_op_pin_retain(pin);
 
@@ -1342,9 +1450,10 @@ static PyObject *lane_acquire_permit_async_cq(PySluiceLane *self, PyObject *args
     slc_op_t op = NULL;
     if (rc == SLC_OK) {
         rc = slc_lane_acquire_permit_async(
-            ctrl->lane, NULL, ordinal, (slc_lane_class_t)cls,
+            ctrl->lane, grp_ctrl ? grp_ctrl->grp : NULL, ordinal, (slc_lane_class_t)cls,
             &attrs, &pin->storage, (void *)pin, &p, &op);
     }
+    if (grp_ctrl != NULL) slc_py_guard_leave(&grp_ctrl->guard);
     slc_py_guard_leave(&cq_ctrl->guard);
     slc_py_guard_leave(&ctrl->guard);
 

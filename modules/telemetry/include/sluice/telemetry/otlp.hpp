@@ -20,7 +20,7 @@
 #include <vector>
 
 #ifndef SLUICE_TELEMETRY_SCOPE_VERSION
-#define SLUICE_TELEMETRY_SCOPE_VERSION "0.12.0"
+#define SLUICE_TELEMETRY_SCOPE_VERSION "0.13.0"
 #endif
 
 namespace sluice {
@@ -493,6 +493,94 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         push_sum("sluice.net_loop.stale_event_drops", "Total stale events dropped.", "1", std::move(stale));
         push_sum("sluice.net_loop.cq_events_drained", "Total CQ events drained.", "1", std::move(cqd));
         push_sum("sluice.net_loop.resume_nodes_drained", "Total cross-thread NetResumeNodes drained.", "1", std::move(rnd));
+    }
+
+    // --- CircuitBreaker (zero-coupling POD snapshot) ---
+    if (!snap.circuit_breakers.empty()) {
+        std::vector<OtlpDataPoint> st, inflight, gen;
+        std::vector<OtlpDataPoint> to_open, to_closed, rej_open, rej_ho, p_ok, p_fail, p_abort;
+        for (const auto& b : snap.circuit_breakers) {
+            st.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.state)});
+            inflight.push_back({{sa("breaker", b.name)}, static_cast<int64_t>(b.stats.half_open_inflight)});
+            gen.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.open_gen)});
+            to_open.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.transitions_to_open)});
+            to_closed.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.transitions_to_closed)});
+            rej_open.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.rejected_open)});
+            rej_ho.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.rejected_half_open_full)});
+            p_ok.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_succeeded)});
+            p_fail.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_failed)});
+            p_abort.push_back({{sa("breaker", b.name)}, detail::clamp_u64_to_i64(b.stats.probes_aborted)});
+        }
+        push_gauge("sluice.control.circuit_breaker.state", "CircuitBreaker state (0=closed, 1=open, 2=half_open).", "1", std::move(st));
+        push_gauge("sluice.control.circuit_breaker.half_open_inflight", "Active HalfOpen probes.", "1", std::move(inflight));
+        push_gauge("sluice.control.circuit_breaker.open_generation", "Monotonic Open generation.", "1", std::move(gen));
+        push_sum("sluice.control.circuit_breaker.transitions_to_open", "Total transitions into Open state.", "1", std::move(to_open));
+        push_sum("sluice.control.circuit_breaker.transitions_to_closed", "Total recoveries to Closed state.", "1", std::move(to_closed));
+        push_sum("sluice.control.circuit_breaker.rejected_open", "Total requests rejected while Open.", "1", std::move(rej_open));
+        push_sum("sluice.control.circuit_breaker.rejected_half_open_full", "Total requests rejected when HalfOpen probes full.", "1", std::move(rej_ho));
+        push_sum("sluice.control.circuit_breaker.probes_succeeded", "Total HalfOpen probes succeeded.", "1", std::move(p_ok));
+        push_sum("sluice.control.circuit_breaker.probes_failed", "Total HalfOpen probes failed.", "1", std::move(p_fail));
+        push_sum("sluice.control.circuit_breaker.probes_aborted", "Total HalfOpen probes released neutrally.", "1", std::move(p_abort));
+    }
+
+    // --- RetryBudget (zero-coupling POD snapshot) ---
+    if (!snap.retry_budgets.empty()) {
+        std::vector<OtlpDataPoint> tok, dep, ab, af, rej;
+        for (const auto& r : snap.retry_budgets) {
+            tok.push_back({{sa("budget", r.name)}, detail::clamp_u64_to_i64(r.stats.tokens)});
+            dep.push_back({{sa("budget", r.name)}, detail::clamp_u64_to_i64(r.stats.deposits)});
+            ab.push_back({{sa("budget", r.name)}, detail::clamp_u64_to_i64(r.stats.retries_allowed_budget)});
+            af.push_back({{sa("budget", r.name)}, detail::clamp_u64_to_i64(r.stats.retries_allowed_floor)});
+            rej.push_back({{sa("budget", r.name)}, detail::clamp_u64_to_i64(r.stats.retries_rejected)});
+        }
+        push_gauge("sluice.control.retry_budget.tokens", "Current available retry budget tokens.", "1", std::move(tok));
+        push_sum("sluice.control.retry_budget.deposits", "Total normal-request token deposits.", "1", std::move(dep));
+        push_sum("sluice.control.retry_budget.retries_allowed_budget", "Total retries admitted from token bank.", "1", std::move(ab));
+        push_sum("sluice.control.retry_budget.retries_allowed_floor", "Total retries admitted by low-QPS floor.", "1", std::move(af));
+        push_sum("sluice.control.retry_budget.retries_rejected", "Total retries rejected.", "1", std::move(rej));
+    }
+
+    // --- GcraRateLimiter (zero-coupling POD snapshot) ---
+    if (!snap.gcra_limiters.empty()) {
+        std::vector<OtlpDataPoint> rate, burst, rem, debt;
+        for (const auto& g : snap.gcra_limiters) {
+            rate.push_back({{sa("limiter", g.name)}, detail::clamp_u64_to_i64(g.stats.rate_units)});
+            burst.push_back({{sa("limiter", g.name)}, detail::clamp_u64_to_i64(g.stats.burst_units)});
+            rem.push_back({{sa("limiter", g.name)}, detail::clamp_u64_to_i64(g.stats.remaining_burst_units)});
+            debt.push_back({{sa("limiter", g.name)}, detail::clamp_u64_to_i64(g.stats.debt_ns)});
+        }
+        push_gauge("sluice.control.gcra.rate_units", "Configured GCRA rate units per period.", "1", std::move(rate));
+        push_gauge("sluice.control.gcra.burst_units", "Configured GCRA maximum burst units.", "1", std::move(burst));
+        push_gauge("sluice.control.gcra.remaining_burst_units", "Remaining instantaneous burst units.", "1", std::move(rem));
+        push_gauge("sluice.control.gcra.debt_ns", "Current GCRA TAT debt in nanoseconds.", "ns", std::move(debt));
+    }
+
+    // --- AdaptiveController (zero-coupling POD snapshot) ---
+    if (!snap.adaptive_controllers.empty()) {
+        std::vector<OtlpDataPoint> cur, mn, mx, resv, lat;
+        std::vector<OtlpDataPoint> steps, applied, inc, dec, thr;
+        for (const auto& a : snap.adaptive_controllers) {
+            cur.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.current_limit)});
+            mn.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.min_limit)});
+            mx.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.max_limit)});
+            resv.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.fast_reserve)});
+            lat.push_back({{sa("controller", a.name)}, detail::rounded_nonnegative_i64(a.stats.observed_latency_us)});
+            steps.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.total_steps)});
+            applied.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.total_applied)});
+            inc.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.total_increases)});
+            dec.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.total_decreases)});
+            thr.push_back({{sa("controller", a.name)}, detail::clamp_u64_to_i64(a.stats.total_throttled)});
+        }
+        push_gauge("sluice.control.adaptive.current_limit", "Current active limit or budget.", "1", std::move(cur));
+        push_gauge("sluice.control.adaptive.min_limit", "Configured lower limit bound.", "1", std::move(mn));
+        push_gauge("sluice.control.adaptive.max_limit", "Configured upper limit bound.", "1", std::move(mx));
+        push_gauge("sluice.control.adaptive.fast_reserve", "Current fast-lane reserve.", "1", std::move(resv));
+        push_gauge("sluice.control.adaptive.observed_latency", "Latest observed control signal latency.", "us", std::move(lat));
+        push_sum("sluice.control.adaptive.steps", "Total non-throttled control steps.", "1", std::move(steps));
+        push_sum("sluice.control.adaptive.applied", "Total limit/reserve mutations applied.", "1", std::move(applied));
+        push_sum("sluice.control.adaptive.increases", "Total limit increases applied.", "1", std::move(inc));
+        push_sum("sluice.control.adaptive.decreases", "Total limit decreases applied.", "1", std::move(dec));
+        push_sum("sluice.control.adaptive.throttled", "Total steps skipped by min_interval_ns.", "1", std::move(thr));
     }
 
     return metrics;

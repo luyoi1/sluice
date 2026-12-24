@@ -281,3 +281,20 @@ set_target_properties(test_v08_core_vuln_fixes PROPERTIES
 target_compile_options(test_v08_core_vuln_fixes PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
 add_test(NAME test_v08_core_vuln_fixes COMMAND test_v08_core_vuln_fixes)
 set_tests_properties(test_v08_core_vuln_fixes PROPERTIES TIMEOUT 90)
+
+# SLUICE_1.8 (v0.13.0) OrderedCommitter one-shot producer window-entry watch (Issue #39)
+add_executable(test_v013_committer_window_watch
+    "${PROJECT_SOURCE_DIR}/tests/test_v013_committer_window_watch.cc"
+    "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+)
+target_link_libraries(test_v013_committer_window_watch PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+target_compile_definitions(test_v013_committer_window_watch PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+set_target_properties(test_v013_committer_window_watch PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
+)
+target_compile_options(test_v013_committer_window_watch PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+add_test(NAME test_v013_committer_window_watch COMMAND test_v013_committer_window_watch)
+set_tests_properties(test_v013_committer_window_watch PROPERTIES TIMEOUT 90)

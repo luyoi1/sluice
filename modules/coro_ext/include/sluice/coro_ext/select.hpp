@@ -1177,19 +1177,78 @@ constexpr std::size_t find_default_branch_index() noexcept {
 }
 
 inline uint32_t next_select_rr_cursor(const void* awaiter_addr) noexcept {
-    constexpr std::size_t kStripes = 64u;
-    static std::atomic<uint32_t> s_rr_cursors[kStripes]{};
+    constexpr std::size_t kSlots = 256u;
+    constexpr std::size_t kProbeLen = 8u;
+    constexpr uint64_t kCntBits = 24u;
+    constexpr uint64_t kCntMask = (uint64_t{1u} << kCntBits) - 1u;
+    constexpr uint64_t kTagMask = (uint64_t{1u} << (64u - kCntBits)) - 1u;
+    static std::atomic<uint64_t> s_rr_slots[kSlots]{};
+
+    // Pack a 40-bit address tag with a 24-bit monotonic counter and probe up to
+    // kProbeLen slots so two coroutines hashing to the same primary bucket under
+    // ASLR never share a counter and starve branches in lockstep.
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(awaiter_addr));
+    const uint64_t raw_tag = addr >> 2u; // SelectAwaiter is at least 4-byte aligned.
+    uint64_t tag = (raw_tag ^ (raw_tag >> (64u - kCntBits))) & kTagMask;
+    if (tag == 0u) {
+        tag = 1u;
+    }
+
     // Mix awaiter frame address (SplitMix64 finalizer) so coroutines allocated
-    // at power-of-2 pool strides map to independent stripes instead of sharing
-    // one cursor and starving branches in lockstep.
-    uint64_t h = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(awaiter_addr));
+    // at power-of-2 pool strides spread across independent primary buckets.
+    uint64_t h = addr;
     h ^= h >> 16u;
     h *= 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27u;
     h *= 0x94d049bb133111ebULL;
     h ^= h >> 31u;
-    const std::size_t stripe = static_cast<std::size_t>(h) & (kStripes - 1u);
-    return s_rr_cursors[stripe].fetch_add(1u, std::memory_order_relaxed);
+    const std::size_t base = static_cast<std::size_t>(h) & (kSlots - 1u);
+
+    for (std::size_t p = 0u; p < kProbeLen; ++p) {
+        std::atomic<uint64_t>& slot = s_rr_slots[(base + p) & (kSlots - 1u)];
+        uint64_t cur = slot.load(std::memory_order_relaxed);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint64_t cur_tag = cur >> kCntBits;
+            if (cur_tag == tag) {
+                const uint32_t cnt = static_cast<uint32_t>(cur & kCntMask);
+                const uint64_t next =
+                    (tag << kCntBits) | ((static_cast<uint64_t>(cnt) + 1u) & kCntMask);
+                if (slot.compare_exchange_weak(
+                        cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    return cnt;
+                }
+                continue;
+            }
+            if (cur_tag == 0u) {
+                const uint64_t init = (tag << kCntBits) | 1u;
+                if (slot.compare_exchange_strong(
+                        cur, init, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    return 0u;
+                }
+                continue;
+            }
+            break; // Occupied by a different awaiter address; probe next slot.
+        }
+    }
+
+    // All kProbeLen slots in this window are occupied by other awaiters; claim a
+    // deterministic victim slot while preserving monotonic rotation.
+    std::atomic<uint64_t>& victim =
+        s_rr_slots[(base + (static_cast<std::size_t>(tag) & (kProbeLen - 1u))) & (kSlots - 1u)];
+    uint64_t cur = victim.load(std::memory_order_relaxed);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t cnt = static_cast<uint32_t>(cur & kCntMask);
+        const uint64_t next =
+            (tag << kCntBits) | ((static_cast<uint64_t>(cnt) + 1u) & kCntMask);
+        if (victim.compare_exchange_weak(
+                cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return cnt;
+        }
+    }
+    const uint32_t cnt = static_cast<uint32_t>(cur & kCntMask);
+    victim.store((tag << kCntBits) | ((static_cast<uint64_t>(cnt) + 1u) & kCntMask),
+                 std::memory_order_relaxed);
+    return cnt;
 }
 
 template <typename ResumeTarget, typename... Branches>

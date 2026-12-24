@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.12.0 LANGUAGES C CXX)
+project(sluice VERSION 0.13.0 LANGUAGES C CXX)
 
 # CMake 3.20 predates PROJECT_IS_TOP_LEVEL (added in 3.21).
 set(_sluice_is_top_level OFF)
@@ -103,7 +103,7 @@ if(SLUICE_BUILD_SHARED)
         sluice_apply_macos_test_hooks(sluice)
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.7.0
+            MACHO_CURRENT_VERSION 1.8.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )

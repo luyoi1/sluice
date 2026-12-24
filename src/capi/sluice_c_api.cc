@@ -21,7 +21,9 @@ static_assert(alignof(slc_op_storage_t) >= 8, "slc_op_storage_t must be at least
 static_assert(sizeof(slc_cq_node_t) == 48, "slc_cq_node_t must be 48 bytes");
 static_assert(alignof(slc_cq_node_t) == 8, "slc_cq_node_t must be 8-byte aligned");
 static_assert(sizeof(slc_cq_event_t) == 40, "slc_cq_event_t must be 40 bytes");
-static_assert(sizeof(slc_cq_options_t) == 32, "slc_cq_options_t must be 32 bytes");
+static_assert((sizeof(void*) == 8u && sizeof(slc_cq_options_t) == 32u) ||
+              (sizeof(void*) == 4u && sizeof(slc_cq_options_t) == 24u),
+              "slc_cq_options_t must be 32 bytes (64-bit) or 24 bytes (32-bit)");
 static_assert(sizeof(slc_op_attrs_t) == 48, "slc_op_attrs_t must be 48 bytes in SLUICE_1.6");
 constexpr size_t kOpAttrsV13Size =
     offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t);
@@ -115,7 +117,9 @@ static_assert(offsetof(slc_lane_permit_t, permit_ctx) == 16u,
               "slc_lane_permit_t::permit_ctx must be at offset 16");
 static_assert(sizeof(slc_lane_permit_t) == 24u || sizeof(void*) != 8u,
               "slc_lane_permit_t must be 24 bytes on 64-bit platforms");
-static_assert(sizeof(slc_lane_options_t) == 40, "slc_lane_options_t must be 40 bytes");
+static_assert((sizeof(void*) == 8u && sizeof(slc_lane_options_t) == 40u) ||
+              (sizeof(void*) == 4u && sizeof(slc_lane_options_t) == 36u),
+              "slc_lane_options_t must be 40 bytes (64-bit) or 36 bytes (32-bit)");
 static_assert(sizeof(slc_latency_hist_t) == 224, "slc_latency_hist_t must be 224 bytes");
 static_assert(sizeof(slc_gate_stats_t) == 112, "slc_gate_stats_t must be 112 bytes");
 static_assert(sizeof(slc_err_t) == sizeof(int32_t) && sizeof(slc_err_t) == 4u &&
@@ -392,7 +396,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_7;
+    return SLC_ABI_VERSION_1_8;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -1576,6 +1580,32 @@ SLC_API slc_err_t slc_engine_get_latency(slc_engine_t engine,
                     &local_exec, copy_bytes);
     }
     return SLC_OK;
+}
+
+/* --- SLUICE_1.8 OrderedCommitter One-Shot Producer Window-Entry Watch --- */
+
+SLC_API slc_err_t slc_committer_watch_window(slc_committer_t committer,
+                                             uint64_t target_ordinal,
+                                             slc_cq_t cq,
+                                             slc_cq_node_t* node,
+                                             void* user_ctx,
+                                             uint64_t user_tag) {
+    if (committer == nullptr || cq == nullptr || node == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->watch_window(
+        target_ordinal, as_cq(cq), node, user_ctx, user_tag);
+}
+
+SLC_API slc_err_t slc_committer_disarm_window_watch(slc_committer_t committer,
+                                                    bool* out_disarmed) {
+    if (out_disarmed != nullptr) {
+        *out_disarmed = false;
+    }
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->disarm_window_watch(out_disarmed);
 }
 
 } // extern "C"

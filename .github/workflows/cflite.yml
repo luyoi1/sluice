@@ -1,0 +1,82 @@
+name: ClusterFuzzLite
+
+on:
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'include/**'
+      - 'tests/fuzz/**'
+      - 'modules/telemetry/**'
+      - 'modules/net/**'
+      - '.clusterfuzzlite/**'
+      - '.github/workflows/cflite.yml'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Total fuzz budget across targets (seconds)'
+        required: false
+        default: '120'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzzing:
+    name: ClusterFuzzLite (${{ matrix.sanitizer }})
+    # Soft-gated repository variable so forks or PRs without CFLite enabled stay green.
+    # Enable in GitHub repo Settings -> Secrets and variables -> Actions -> Variables:
+    #   ENABLE_CFLITE = true
+    if: vars.ENABLE_CFLITE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined]
+    steps:
+      - name: Build Fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          language: c++
+          sanitizer: ${{ matrix.sanitizer }}
+
+      - name: Run Fuzzers (PR code-change)
+        if: github.event_name == 'pull_request'
+        id: run_pr
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 120
+          mode: 'code-change'
+          sanitizer: ${{ matrix.sanitizer }}
+
+      - name: Run Fuzzers (Batch / Scheduled / Manual)
+        if: github.event_name != 'pull_request'
+        id: run_batch
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: ${{ inputs.fuzz_seconds || '600' }}
+          mode: 'batch'
+          sanitizer: ${{ matrix.sanitizer }}
+
+      - name: Upload Crash Artifacts
+        if: failure() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cflite-crashes-${{ matrix.sanitizer }}
+          path: ./out/artifacts
+          if-no-files-found: ignore
+          retention-days: 14

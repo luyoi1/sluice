@@ -1,0 +1,64 @@
+name: Module - Net (Linux epoll/io_uring & macOS kqueue)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/net/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/packaging/**'
+      - 'tests/scripts/test_install_package.sh'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-net.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/net/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/packaging/**'
+      - 'tests/scripts/test_install_package.sh'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-net.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  net-epoll-and-macos:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: net
+      variant_name: EPOLL
+      cmake_option: SLUICE_BUILD_MODULE_NET
+      ctest_label: mod_net
+      extra_cmake_args: '-DSLUICE_NET_LINUX_BACKEND=EPOLL'
+      include_check_script: modules/net/tests/check_net_includes.py
+      formal_check_script: modules/net/formal/check_net_op_lifecycle.py
+      run_macos: true
+      run_install_check: true
+
+  net-io-uring:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: net
+      variant_name: IO_URING
+      cmake_option: SLUICE_BUILD_MODULE_NET
+      ctest_label: mod_net
+      extra_cmake_args: '-DSLUICE_NET_LINUX_BACKEND=IO_URING'
+      run_macos: false
+      run_install_check: false

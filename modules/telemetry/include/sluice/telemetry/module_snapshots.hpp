@@ -1,15 +1,52 @@
 #ifndef SLUICE_TELEMETRY_MODULE_SNAPSHOTS_HPP
 #define SLUICE_TELEMETRY_MODULE_SNAPSHOTS_HPP
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
 namespace sluice {
 namespace telemetry {
 
+namespace detail {
+
+inline int64_t clamp_u64_to_i64(uint64_t v) noexcept {
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+    return (v >= kMaxI64) ? (std::numeric_limits<int64_t>::max)() : static_cast<int64_t>(v);
+}
+
+inline int64_t rounded_nonnegative_i64(double v) noexcept {
+    if (!std::isfinite(v) || !(v > 0.0)) {
+        return 0;
+    }
+    // Largest IEEE-754 double strictly below 2^63 (0x1p63) is 2^63 - 1024 = 9223372036854774784.0.
+    // Clamping at or above this threshold guarantees (v + 0.5) < 2^63 with zero float-to-int UB.
+    if (v >= 9223372036854774784.0) {
+        return (std::numeric_limits<int64_t>::max)();
+    }
+    const double rounded = v + 0.5;
+    if (!(rounded < 9223372036854775808.0)) {
+        return (std::numeric_limits<int64_t>::max)();
+    }
+    return static_cast<int64_t>(rounded);
+}
+
+inline int64_t us_to_nonnegative_ns_i64(double us) noexcept {
+    if (!std::isfinite(us) || !(us > 0.0)) {
+        return 0;
+    }
+    if (us >= 9223372036854774.0) {
+        return (std::numeric_limits<int64_t>::max)();
+    }
+    return rounded_nonnegative_i64(us * 1000.0);
+}
+
+} // namespace detail
+
 // Plain POD snapshots decoupling Sluice::telemetry from optional runtime modules
-// (Sluice::micro, Sluice::net). Zero header or link dependencies on those modules.
+// (Sluice::micro, Sluice::net, Sluice::control). Zero header or link dependencies on those modules.
 
 struct MicroPoolSnapshot {
     uint32_t worker_count = 0u;
@@ -62,6 +99,55 @@ struct NetLoopSnapshot {
     uint64_t resume_nodes_drained = 0u;
 };
 
+struct CircuitBreakerSnapshot {
+    uint8_t state = 0u; // 0=closed, 1=open, 2=half_open
+    uint32_t half_open_inflight = 0u;
+    uint64_t open_gen = 0u;
+    uint64_t transitions_to_open = 0u;
+    uint64_t transitions_to_closed = 0u;
+    uint64_t rejected_open = 0u;
+    uint64_t rejected_half_open_full = 0u;
+    uint64_t probes_succeeded = 0u;
+    uint64_t probes_failed = 0u;
+    uint64_t probes_aborted = 0u;
+};
+
+struct RetryBudgetSnapshot {
+    uint64_t tokens = 0u;
+    uint64_t deposits = 0u;
+    uint64_t retries_allowed_budget = 0u;
+    uint64_t retries_allowed_floor = 0u;
+    uint64_t retries_rejected = 0u;
+};
+
+struct GcraRateLimiterSnapshot {
+    uint64_t rate_units = 0u;
+    uint64_t period_ns = 0u;
+    uint64_t burst_units = 0u;
+    uint64_t emission_interval_ns = 0u;
+    uint64_t burst_tolerance_ns = 0u;
+    uint64_t tat_ns = 0u;
+    uint64_t debt_ns = 0u;
+    uint64_t remaining_burst_units = 0u;
+};
+
+struct AdaptiveControllerSnapshot {
+    uint64_t current_limit = 0u;
+    uint64_t prev_limit = 0u;
+    uint64_t min_limit = 0u;
+    uint64_t max_limit = 0u;
+    uint64_t fast_reserve = 0u;
+    double   observed_latency_us = 0.0;
+    uint64_t delta_samples = 0u;
+    uint64_t delta_overloaded = 0u;
+    uint64_t delta_deadline_expired = 0u;
+    uint64_t total_steps = 0u;
+    uint64_t total_applied = 0u;
+    uint64_t total_increases = 0u;
+    uint64_t total_decreases = 0u;
+    uint64_t total_throttled = 0u;
+};
+
 namespace snapshot_detail {
 
 #define SLUICE_TELEMETRY_HAS_FIELD(TraitName, FieldName)                                     \
@@ -91,11 +177,54 @@ SLUICE_TELEMETRY_HAS_FIELD(has_stale_event_drops, stale_event_drops);
 SLUICE_TELEMETRY_HAS_FIELD(has_cq_events_drained, cq_events_drained);
 SLUICE_TELEMETRY_HAS_FIELD(has_resume_nodes_drained, resume_nodes_drained);
 
+SLUICE_TELEMETRY_HAS_FIELD(has_half_open_inflight, half_open_inflight);
+SLUICE_TELEMETRY_HAS_FIELD(has_open_gen, open_gen);
+SLUICE_TELEMETRY_HAS_FIELD(has_transitions_to_open, transitions_to_open);
+SLUICE_TELEMETRY_HAS_FIELD(has_transitions_to_closed, transitions_to_closed);
+SLUICE_TELEMETRY_HAS_FIELD(has_rejected_open, rejected_open);
+SLUICE_TELEMETRY_HAS_FIELD(has_rejected_half_open_full, rejected_half_open_full);
+SLUICE_TELEMETRY_HAS_FIELD(has_probes_succeeded, probes_succeeded);
+SLUICE_TELEMETRY_HAS_FIELD(has_probes_failed, probes_failed);
+SLUICE_TELEMETRY_HAS_FIELD(has_probes_aborted, probes_aborted);
+
+SLUICE_TELEMETRY_HAS_FIELD(has_deposits, deposits);
+SLUICE_TELEMETRY_HAS_FIELD(has_retries_allowed_budget, retries_allowed_budget);
+SLUICE_TELEMETRY_HAS_FIELD(has_retries_allowed_floor, retries_allowed_floor);
+SLUICE_TELEMETRY_HAS_FIELD(has_retries_rejected, retries_rejected);
+
+SLUICE_TELEMETRY_HAS_FIELD(has_period_ns, period_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_burst_units, burst_units);
+SLUICE_TELEMETRY_HAS_FIELD(has_emission_interval_ns, emission_interval_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_burst_tolerance_ns, burst_tolerance_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_tat_ns, tat_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_debt_ns, debt_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_remaining_burst_units, remaining_burst_units);
+
+SLUICE_TELEMETRY_HAS_FIELD(has_current_limit, current_limit);
+SLUICE_TELEMETRY_HAS_FIELD(has_new_limit, new_limit);
+SLUICE_TELEMETRY_HAS_FIELD(has_new_budget_bytes, new_budget_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_prev_limit, prev_limit);
+SLUICE_TELEMETRY_HAS_FIELD(has_prev_budget_bytes, prev_budget_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_min_limit, min_limit);
+SLUICE_TELEMETRY_HAS_FIELD(has_max_limit, max_limit);
+SLUICE_TELEMETRY_HAS_FIELD(has_fast_reserve, fast_reserve);
+SLUICE_TELEMETRY_HAS_FIELD(has_new_fast_reserve, new_fast_reserve);
+SLUICE_TELEMETRY_HAS_FIELD(has_new_fast_reserve_bytes, new_fast_reserve_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_observed_latency_us, observed_latency_us);
+SLUICE_TELEMETRY_HAS_FIELD(has_delta_samples, delta_samples);
+SLUICE_TELEMETRY_HAS_FIELD(has_delta_overloaded, delta_overloaded);
+SLUICE_TELEMETRY_HAS_FIELD(has_delta_deadline_expired, delta_deadline_expired);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_steps, total_steps);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_applied, total_applied);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_increases, total_increases);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_decreases, total_decreases);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_throttled, total_throttled);
+
 #undef SLUICE_TELEMETRY_HAS_FIELD
 
 } // namespace snapshot_detail
 
-// C++17 SFINAE duck-typed converters: accept POD snapshots directly, v0.11/v0.12
+// C++17 SFINAE duck-typed converters: accept POD snapshots directly, v0.11/v0.12/v0.13
 // module stats structs, or custom user structs exposing matching fields.
 
 template <typename StatsT>
@@ -201,6 +330,163 @@ inline NetLoopSnapshot to_net_loop_snapshot(const StatsT& s) noexcept {
         }
         if constexpr (snapshot_detail::has_resume_nodes_drained<StatsT>::value) {
             out.resume_nodes_drained = static_cast<uint64_t>(s.resume_nodes_drained);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline CircuitBreakerSnapshot to_circuit_breaker_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, CircuitBreakerSnapshot>) {
+        return s;
+    } else {
+        CircuitBreakerSnapshot out{};
+        out.state = static_cast<uint8_t>(s.state);
+        if constexpr (snapshot_detail::has_half_open_inflight<StatsT>::value) {
+            out.half_open_inflight = static_cast<uint32_t>(s.half_open_inflight);
+        }
+        if constexpr (snapshot_detail::has_open_gen<StatsT>::value) {
+            out.open_gen = static_cast<uint64_t>(s.open_gen);
+        }
+        if constexpr (snapshot_detail::has_transitions_to_open<StatsT>::value) {
+            out.transitions_to_open = static_cast<uint64_t>(s.transitions_to_open);
+        }
+        if constexpr (snapshot_detail::has_transitions_to_closed<StatsT>::value) {
+            out.transitions_to_closed = static_cast<uint64_t>(s.transitions_to_closed);
+        }
+        if constexpr (snapshot_detail::has_rejected_open<StatsT>::value) {
+            out.rejected_open = static_cast<uint64_t>(s.rejected_open);
+        }
+        if constexpr (snapshot_detail::has_rejected_half_open_full<StatsT>::value) {
+            out.rejected_half_open_full = static_cast<uint64_t>(s.rejected_half_open_full);
+        }
+        if constexpr (snapshot_detail::has_probes_succeeded<StatsT>::value) {
+            out.probes_succeeded = static_cast<uint64_t>(s.probes_succeeded);
+        }
+        if constexpr (snapshot_detail::has_probes_failed<StatsT>::value) {
+            out.probes_failed = static_cast<uint64_t>(s.probes_failed);
+        }
+        if constexpr (snapshot_detail::has_probes_aborted<StatsT>::value) {
+            out.probes_aborted = static_cast<uint64_t>(s.probes_aborted);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline RetryBudgetSnapshot to_retry_budget_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, RetryBudgetSnapshot>) {
+        return s;
+    } else {
+        RetryBudgetSnapshot out{};
+        out.tokens = static_cast<uint64_t>(s.tokens);
+        if constexpr (snapshot_detail::has_deposits<StatsT>::value) {
+            out.deposits = static_cast<uint64_t>(s.deposits);
+        }
+        if constexpr (snapshot_detail::has_retries_allowed_budget<StatsT>::value) {
+            out.retries_allowed_budget = static_cast<uint64_t>(s.retries_allowed_budget);
+        }
+        if constexpr (snapshot_detail::has_retries_allowed_floor<StatsT>::value) {
+            out.retries_allowed_floor = static_cast<uint64_t>(s.retries_allowed_floor);
+        }
+        if constexpr (snapshot_detail::has_retries_rejected<StatsT>::value) {
+            out.retries_rejected = static_cast<uint64_t>(s.retries_rejected);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline GcraRateLimiterSnapshot to_gcra_rate_limiter_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, GcraRateLimiterSnapshot>) {
+        return s;
+    } else {
+        GcraRateLimiterSnapshot out{};
+        out.rate_units = static_cast<uint64_t>(s.rate_units);
+        if constexpr (snapshot_detail::has_period_ns<StatsT>::value) {
+            out.period_ns = static_cast<uint64_t>(s.period_ns);
+        }
+        if constexpr (snapshot_detail::has_burst_units<StatsT>::value) {
+            out.burst_units = static_cast<uint64_t>(s.burst_units);
+        }
+        if constexpr (snapshot_detail::has_emission_interval_ns<StatsT>::value) {
+            out.emission_interval_ns = static_cast<uint64_t>(s.emission_interval_ns);
+        }
+        if constexpr (snapshot_detail::has_burst_tolerance_ns<StatsT>::value) {
+            out.burst_tolerance_ns = static_cast<uint64_t>(s.burst_tolerance_ns);
+        }
+        if constexpr (snapshot_detail::has_tat_ns<StatsT>::value) {
+            out.tat_ns = static_cast<uint64_t>(s.tat_ns);
+        }
+        if constexpr (snapshot_detail::has_debt_ns<StatsT>::value) {
+            out.debt_ns = static_cast<uint64_t>(s.debt_ns);
+        }
+        if constexpr (snapshot_detail::has_remaining_burst_units<StatsT>::value) {
+            out.remaining_burst_units = static_cast<uint64_t>(s.remaining_burst_units);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline AdaptiveControllerSnapshot to_adaptive_controller_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, AdaptiveControllerSnapshot>) {
+        return s;
+    } else {
+        AdaptiveControllerSnapshot out{};
+        if constexpr (snapshot_detail::has_current_limit<StatsT>::value) {
+            out.current_limit = static_cast<uint64_t>(s.current_limit);
+        } else if constexpr (snapshot_detail::has_new_limit<StatsT>::value) {
+            out.current_limit = static_cast<uint64_t>(s.new_limit);
+        } else if constexpr (snapshot_detail::has_new_budget_bytes<StatsT>::value) {
+            out.current_limit = (s.new_budget_bytes > 0) ? static_cast<uint64_t>(s.new_budget_bytes) : 0u;
+        }
+        if constexpr (snapshot_detail::has_prev_limit<StatsT>::value) {
+            out.prev_limit = static_cast<uint64_t>(s.prev_limit);
+        } else if constexpr (snapshot_detail::has_prev_budget_bytes<StatsT>::value) {
+            out.prev_limit = (s.prev_budget_bytes > 0) ? static_cast<uint64_t>(s.prev_budget_bytes) : 0u;
+        }
+        if constexpr (snapshot_detail::has_min_limit<StatsT>::value) {
+            out.min_limit = static_cast<uint64_t>(s.min_limit);
+        }
+        if constexpr (snapshot_detail::has_max_limit<StatsT>::value) {
+            out.max_limit = static_cast<uint64_t>(s.max_limit);
+        }
+        if constexpr (snapshot_detail::has_fast_reserve<StatsT>::value) {
+            out.fast_reserve = static_cast<uint64_t>(s.fast_reserve);
+        } else if constexpr (snapshot_detail::has_new_fast_reserve<StatsT>::value) {
+            out.fast_reserve = static_cast<uint64_t>(s.new_fast_reserve);
+        } else if constexpr (snapshot_detail::has_new_fast_reserve_bytes<StatsT>::value) {
+            out.fast_reserve = (s.new_fast_reserve_bytes > 0)
+                                   ? static_cast<uint64_t>(s.new_fast_reserve_bytes)
+                                   : 0u;
+        }
+        if constexpr (snapshot_detail::has_observed_latency_us<StatsT>::value) {
+            out.observed_latency_us = static_cast<double>(s.observed_latency_us);
+        }
+        if constexpr (snapshot_detail::has_delta_samples<StatsT>::value) {
+            out.delta_samples = static_cast<uint64_t>(s.delta_samples);
+        }
+        if constexpr (snapshot_detail::has_delta_overloaded<StatsT>::value) {
+            out.delta_overloaded = static_cast<uint64_t>(s.delta_overloaded);
+        }
+        if constexpr (snapshot_detail::has_delta_deadline_expired<StatsT>::value) {
+            out.delta_deadline_expired = static_cast<uint64_t>(s.delta_deadline_expired);
+        }
+        if constexpr (snapshot_detail::has_total_steps<StatsT>::value) {
+            out.total_steps = static_cast<uint64_t>(s.total_steps);
+        }
+        if constexpr (snapshot_detail::has_total_applied<StatsT>::value) {
+            out.total_applied = static_cast<uint64_t>(s.total_applied);
+        }
+        if constexpr (snapshot_detail::has_total_increases<StatsT>::value) {
+            out.total_increases = static_cast<uint64_t>(s.total_increases);
+        }
+        if constexpr (snapshot_detail::has_total_decreases<StatsT>::value) {
+            out.total_decreases = static_cast<uint64_t>(s.total_decreases);
+        }
+        if constexpr (snapshot_detail::has_total_throttled<StatsT>::value) {
+            out.total_throttled = static_cast<uint64_t>(s.total_throttled);
         }
         return out;
     }

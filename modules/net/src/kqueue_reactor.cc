@@ -747,6 +747,10 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         constexpr uint64_t kNsPerMs = 1000000ULL;
         constexpr uint64_t kNsPerSec = 1000000000ULL;
         constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
+        // Clamp each ::kevent() call to 1 day so Darwin XNU (which returns EINVAL for
+        // very large tv_sec) and 32/64-bit BSD kernels never reject large timeout_ms.
+        constexpr uint64_t kMaxKeventSliceSec = 86400ULL;
+        constexpr uint64_t kMaxKeventSliceNs = kMaxKeventSliceSec * kNsPerSec;
         const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
         const uint64_t delta_ns =
             (req_ms >= kMaxDeltaMs) ? std::numeric_limits<uint64_t>::max() : (req_ms * kNsPerMs);
@@ -758,20 +762,26 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
         for (;;) {
             const uint64_t cur = slc_monotonic_now_ns();
             const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
-            constexpr uint64_t kMaxTvSec =
-                static_cast<uint64_t>(std::numeric_limits<time_t>::max());
             const uint64_t rem_sec = rem_ns / kNsPerSec;
             struct timespec ts{};
-            if (rem_sec > kMaxTvSec) {
-                ts.tv_sec = std::numeric_limits<time_t>::max();
-                ts.tv_nsec = 999999999L;
+            bool clamped = false;
+            if (rem_ns > kMaxKeventSliceNs) {
+                ts.tv_sec = static_cast<time_t>(kMaxKeventSliceSec);
+                ts.tv_nsec = 0L;
+                clamped = true;
             } else {
                 ts.tv_sec = static_cast<time_t>(rem_sec);
                 ts.tv_nsec = static_cast<long>(rem_ns % kNsPerSec);
             }
             nev = ::kevent(kqfd, nullptr, 0, ev_buf, static_cast<int>(kPollEventBatchSize), &ts);
-            if (nev >= 0) {
+            if (nev > 0) {
                 break;
+            }
+            if (nev == 0) {
+                if (!clamped || slc_monotonic_now_ns() >= deadline_ns) {
+                    break;
+                }
+                continue;
             }
             if (errno != EINTR) {
                 break;

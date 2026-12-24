@@ -774,8 +774,12 @@ int main(int argc, char** argv) {
     const uint64_t allocs_before = sluice_test_malloc_calls();
 
     constexpr uint64_t kTraceId = UINT64_C(0xA5A50000DEADBEEF);
+    std::atomic<bool> node_done{false};
+    auto mark_node_done = [](void* raw) noexcept {
+        static_cast<std::atomic<bool>*>(raw)->store(true, std::memory_order_release);
+    };
     M1_CHECK(eng.post_node_raw(node, Priority::p1_compute, LaneClass::fast,
-                               &noop_work, nullptr, nullptr).has_value());
+                               &noop_work, &node_done, +mark_node_done).has_value());
 
     OpAttrs attrs{};
     attrs.trace_id = kTraceId;
@@ -790,6 +794,13 @@ int main(int argc, char** argv) {
                                        &noop_gate_cb, &cb_ec, &lease2, &op) == SLC_PENDING);
     M1_CHECK(slc_op_cancel(op));
     M1_CHECK(cb_ec == SLC_ERR_CANCELLED);
+
+    // Wait for the posted TaskNode to finish (destroy_ctx runs strictly after
+    // worker trace_emit) so the worker cannot create a TRANSIENT_GAP ahead of
+    // the gate trace events or emit late events after draining.
+    while (!node_done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
 
     // Non-destructive query must report buffered events without consuming them
     auto q0 = eng.query_trace_status();
@@ -837,6 +848,7 @@ int main(int argc, char** argv) {
     // Drain any remaining batches if ring exceeded scratch size
     while (df && df->has_more()) {
         df = eng.drain_trace(Span<slc_trace_event_t>(scratch.data(), scratch.size()));
+        M1_CHECK(df.has_value());
     }
     auto q1 = eng.query_trace_status();
     M1_CHECK(q1.has_value() && !q1->has_more());

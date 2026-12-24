@@ -107,6 +107,18 @@ jobs:
           rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "MSVC Static cargo clippy failed (exit $LASTEXITCODE)" }
 
+      - name: Test Opt-In Vendored Source Build (MSVC, --features vendored)
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}\t\mv'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:SLUICE_LIB_DIR -ErrorAction SilentlyContinue
+          Remove-Item Env:SLUICE_STATIC -ErrorAction SilentlyContinue
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --features vendored
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Vendored cargo test failed (exit $LASTEXITCODE)" }
+
   rust-mingw:
     name: Windows Rust x86_64-pc-windows-gnu (Shared + Static)
     runs-on: windows-latest

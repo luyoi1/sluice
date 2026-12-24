@@ -206,6 +206,15 @@ void test_burst_and_pacing() noexcept {
         CHECK(!d8.allowed);
         CHECK(d8.retry_after_ns > 0u);
 
+        const sluice::control::GcraStats gs = lim.stats(t0 + 5'000'000'000u);
+        CHECK(gs.rate_units == 10u);
+        CHECK(gs.period_ns == 1'000'000'000u);
+        CHECK(gs.burst_units == 3u);
+        CHECK(gs.emission_interval_ns == 100'000'000u);
+        CHECK(gs.burst_tolerance_ns == 300'000'000u);
+        CHECK(gs.debt_ns > 0u);
+        CHECK(gs.remaining_burst_units == 0u);
+
         CHECK(alloc.count() == 0u);
     }
 }

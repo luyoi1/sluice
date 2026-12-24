@@ -31,7 +31,7 @@ fn test_engine_gate_lane_raii_and_child_drop_order() {
     assert!(!eng.in_worker_thread());
     assert_eq!(thread_context_flags(), 0);
     assert!(monotonic_now_ns() > 0);
-    assert_eq!(abi_version(), SLC_ABI_VERSION_1_7);
+    assert_eq!(abi_version(), SLC_ABI_VERSION_1_8);
 
     let gate = ByteGate::new(
         &eng,
@@ -342,4 +342,74 @@ fn test_timer_owns_cq_handle_after_caller_drop() {
     let was_armed = tm.cancel().unwrap();
     assert!(was_armed);
     drop(tm);
+}
+
+#[test]
+fn test_committer_window_watch_and_drop_safety() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let (cq_h, mut cq_c) = CompletionQueue::new_split().unwrap();
+    let mut comm = OrderedCommitter::<u32>::new_manual_pull(&eng, 6, 2).unwrap();
+
+    // Already in window [0, 2) -> Ok(false) (0 CQ events).
+    assert!(!comm.watch_window(1, &cq_h, 11).unwrap());
+    let mut evs = [CqEvent {
+        kind: 0,
+        op_ec: 0,
+        leaf_rc: 0,
+        reserved: 0,
+        lease: 0,
+        user_ctx: core::ptr::null_mut(),
+        user_tag: 0,
+    }; 8];
+    assert_eq!(cq_c.drain(&mut evs).0, 0);
+
+    // Out of window -> armed Ok(true); second watch returns BUSY; disarm returns Ok(true).
+    assert!(comm.watch_window(3, &cq_h, 22).unwrap());
+    assert!(comm.watch_window(4, &cq_h, 23).unwrap_err().is_busy());
+    assert!(comm.disarm_window_watch().unwrap());
+    assert!(!comm.disarm_window_watch().unwrap());
+
+    // Re-arm and advance window via drain_ready -> SLC_CQ_EVENT_COMMITTER_WINDOW fires.
+    assert!(comm.watch_window(3, &cq_h, 33).unwrap());
+    comm.try_submit(0, Box::new(10)).unwrap();
+    comm.try_submit(1, Box::new(20)).unwrap();
+    let drained = comm.drain_ready(4).unwrap();
+    assert_eq!(drained.len(), 2);
+    let (n, _) = cq_c.drain(&mut evs);
+    assert_eq!(n, 1);
+    assert_eq!(evs[0].kind, SLC_CQ_EVENT_COMMITTER_WINDOW);
+    assert_eq!(evs[0].op_ec, 0);
+    assert_eq!(evs[0].user_tag, 33);
+    assert!(!comm.disarm_window_watch().unwrap());
+
+    // Arm a final watch, drop CQ halves FIRST, then drop Committer -> zero UB / leak!
+    assert!(comm.watch_window(5, &cq_h, 44).unwrap());
+    drop(cq_h);
+    drop(cq_c);
+    drop(comm);
+
+    // Regression (BLOCK-3): dropping armed OrderedCommitter + CqConsumer inside a Sluice
+    // worker callback (`SLC_ERR_WOULD_DEADLOCK`) in 100% safe Rust must neither panic
+    // nor Heap-UAF when Engine subsequently closes.
+    let lane = ResourceLane::new(&eng, 1, 0, DeadlineMode::Lazy, false).unwrap();
+    let (cq_h2, cq_c2) = CompletionQueue::new_split().unwrap();
+    let comm2 = OrderedCommitter::<u32>::new_manual_pull(&eng, 10, 2).unwrap();
+    assert!(comm2.watch_window(5, &cq_h2, 99).unwrap());
+    drop(cq_h2);
+    let flag = Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(lane.run_async(LaneClass::Fast, 0, move |_| {
+        drop(cq_c2);
+        drop(comm2);
+        Ok(())
+    }));
+    while matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    eng.request_close().unwrap();
 }

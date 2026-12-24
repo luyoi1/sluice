@@ -1,0 +1,98 @@
+name: Binding - Python (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/python/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/binding-python.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'bindings/python/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tools/sluice_trace_analyze.py'
+      - '.github/workflows/binding-python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: ${{ matrix.os }} Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python-version: ['3.12', '3.13', '3.13t']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build
+
+      - name: Install Ninja if needed (macOS)
+        if: runner.os == 'macOS'
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify Python interpreter & free-threaded mode
+        env:
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          python -c "import sys, sysconfig; print(sys.executable); print(sys.version); print('Py_GIL_DISABLED=', sysconfig.get_config_var('Py_GIL_DISABLED')); print('_is_gil_enabled=', sys._is_gil_enabled() if hasattr(sys, '_is_gil_enabled') else 'N/A')"
+          if [[ "$PY_VER" == "3.13t" ]]; then
+            python -c "import sys; assert not sys._is_gil_enabled(), 'expected GIL disabled on 3.13t'"
+          fi
+
+      - name: Configure, Build & Run Python CTest Suite (binding_python)
+        run: |
+          set -euo pipefail
+          PY_EXE="$(python -c 'import sys; print(sys.executable)')"
+          cmake -S . -B build-py -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            -DSLUICE_BUILD_PYTHON=ON \
+            "-DPython3_EXECUTABLE=$PY_EXE"
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          cmake --build build-py -j "$JOBS" --target sluice _sluice_ext
+          ctest --test-dir build-py -L binding_python --no-tests=error --timeout 120 --output-on-failure
+
+      - name: Strict Type Check (mypy --strict) & Bundled Wheel Smoke
+        if: matrix.python-version == '3.13'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip mypy
+          python -m mypy --strict --platform linux bindings/python/sluice
+          python -m mypy --strict --platform win32 bindings/python/sluice
+          python -m pip wheel --wheel-dir dist-wheel ./bindings/python
+          python -m venv /tmp/slc-clean-venv
+          /tmp/slc-clean-venv/bin/pip install --no-index --find-links=dist-wheel sluice
+          (cd /tmp && /tmp/slc-clean-venv/bin/python -c "import sluice; assert sluice.abi_version() == 0x00010800; eng = sluice.Engine(compute_threads=1); grp = sluice.TaskGroup(eng); grp.seal(); grp.close(); eng.close()")

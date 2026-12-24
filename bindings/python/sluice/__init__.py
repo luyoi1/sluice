@@ -34,6 +34,7 @@ from ._sluice_ext import (
     SluiceOverloadedError,
     SluiceTimeoutError,
     SluiceWouldDeadlockError,
+    TaskGroup,
     Timer,
     abi_version,
     err_str,
@@ -84,6 +85,12 @@ class TimerArmMode(IntEnum):
     ABSOLUTE_NS = 1
 
 
+class GroupState(IntEnum):
+    OPEN = 0
+    SEALED = 1
+    DRAINED = 2
+
+
 class CqEventKind(IntEnum):
     GATE = 1
     LANE = 2
@@ -93,6 +100,7 @@ class CqEventKind(IntEnum):
     LANE_PERMIT = 6
     COMMITTER_READY = 7
     TIMER = 8
+    COMMITTER_WINDOW = 9
 
 
 class CqFlag(IntFlag):
@@ -228,6 +236,7 @@ __all__ = [
     "DeadlineMode",
     "Engine",
     "ErrCode",
+    "GroupState",
     "LaneClass",
     "Lease",
     "OrderedCommitter",
@@ -246,6 +255,7 @@ __all__ = [
     "SluiceWouldDeadlockError",
     "TRACE_EVENT_SIZE",
     "TRACE_EVENT_STRUCT_FORMAT",
+    "TaskGroup",
     "ThreadContextFlag",
     "Timer",
     "TimerArmMode",

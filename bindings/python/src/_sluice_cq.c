@@ -302,8 +302,11 @@ void py_op_pin_release(py_op_pin_t *p) {
     }
     void *target = p->target_ctrl;
     uint32_t kind = p->kind;
+    py_group_ctrl_t *grp_ctrl = p->group_ctrl;
     p->target_ctrl = NULL;
+    p->group_ctrl = NULL;
     PyMem_RawFree(p);
+    py_group_ctrl_release(grp_ctrl);
     py_op_pin_release_target(kind, target);
 }
 
@@ -311,6 +314,12 @@ static bool cq_event_has_op_pin(const slc_cq_event_t *ev) {
     return ((ev->kind == SLC_CQ_EVENT_GATE ||
              ev->kind == SLC_CQ_EVENT_LANE_PERMIT ||
              ev->kind == SLC_CQ_EVENT_TIMER) &&
+            ev->user_ctx != NULL);
+}
+
+static bool cq_event_has_oneshot_node_box(const slc_cq_event_t *ev) {
+    return ((ev->kind == SLC_CQ_EVENT_GROUP_DRAINED ||
+             ev->kind == SLC_CQ_EVENT_COMMITTER_WINDOW) &&
             ev->user_ctx != NULL);
 }
 
@@ -368,6 +377,9 @@ void slc_py_cq_drain_raw(py_cq_ctrl_t *ctrl) {
                 evs[i].user_tag == PY_CQ_INTERNAL_FENCE_TAG &&
                 evs[i].user_ctx != NULL) {
                 PyMem_RawFree((py_ready_node_box_t *)evs[i].user_ctx);
+            } else if (cq_event_has_oneshot_node_box(&evs[i])) {
+                PyMem_RawFree((py_cq_node_box_t *)evs[i].user_ctx);
+                evs[i].user_ctx = NULL;
             } else if (cq_event_has_op_pin(&evs[i])) {
                 py_op_pin_t *pin = (py_op_pin_t *)evs[i].user_ctx;
                 atomic_store_explicit(&pin->drained, 1u, memory_order_release);
@@ -585,6 +597,10 @@ static int cq_init(PySluiceCQ *self, PyObject *args, PyObject *kwds) {
         PyErr_SetString(PyExc_RuntimeError, "CompletionQueue is already initialized");
         return -1;
     }
+    if (kwds != NULL && PyDict_Size(kwds) != 0) {
+        PyErr_SetString(PyExc_TypeError, "CompletionQueue() takes no keyword arguments");
+        return -1;
+    }
     if (!PyArg_ParseTuple(args, ":CompletionQueue")) {
         return -1;
     }
@@ -725,6 +741,11 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
             PyMem_RawFree((py_ready_node_box_t *)ev->user_ctx);
             ev->user_ctx = NULL;
             ev->kind = 0u; /* sentinel: skip in Pass 2 */
+            continue;
+        }
+        if (cq_event_has_oneshot_node_box(ev)) {
+            PyMem_RawFree((py_cq_node_box_t *)ev->user_ctx);
+            ev->user_ctx = NULL;
             continue;
         }
         if (cq_event_has_op_pin(ev)) {

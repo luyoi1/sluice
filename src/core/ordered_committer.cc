@@ -162,6 +162,7 @@ OrderedCommitterCore::~OrderedCommitterCore() noexcept {
                   offsetof(OrderedCommitterCore, stat_total_items_64_) + kCacheLineBytes &&
                   (offsetof(OrderedCommitterCore, drain_task_node_) % kCacheLineBytes) == 0u,
                   "OrderedCommitterCore Zone 3 (drain_task_node_) must be isolated from Zone 2");
+    assert(window_watch_node_ == nullptr && window_watch_cq_ == nullptr);
     delete[] slots_;
     slots_ = nullptr;
 }
@@ -349,6 +350,30 @@ CqNode* OrderedCommitterCore::take_notify_if_done_locked(CompletionQueueCore** o
         notify_cq_ = nullptr;
         notify_ctx_ = nullptr;
         notify_tag_ = 0u;
+        if (out_cq != nullptr) {
+            *out_cq = cq;
+        }
+        return n;
+    }
+    return nullptr;
+}
+
+CqNode* OrderedCommitterCore::take_window_watch_locked(
+    slc_err_t ec, CompletionQueueCore** out_cq) noexcept {
+    if (window_watch_node_ != nullptr) {
+        CqNode* n = window_watch_node_;
+        CompletionQueueCore* cq = window_watch_cq_;
+        n->link.kind = SLC_CQ_EVENT_COMMITTER_WINDOW;
+        n->op_ec = static_cast<int32_t>(ec);
+        n->leaf_rc = static_cast<int32_t>(SLC_OK);
+        n->user_ctx = window_watch_ctx_;
+        n->user_tag = window_watch_tag_;
+        n->aux_ptr = cq;
+        window_watch_node_ = nullptr;
+        window_watch_cq_ = nullptr;
+        window_watch_ctx_ = nullptr;
+        window_watch_tag_ = 0u;
+        window_watch_ord_ = 0u;
         if (out_cq != nullptr) {
             *out_cq = cq;
         }
@@ -576,6 +601,8 @@ slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
     }
     CqNode* done_node = nullptr;
     CompletionQueueCore* done_cq = nullptr;
+    CqNode* watch_node = nullptr;
+    CompletionQueueCore* watch_cq = nullptr;
     {
         LockGuard lk(mu_);
         if (failed_) {
@@ -601,6 +628,12 @@ slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
             stat_done_.store(1u, std::memory_order_release);
             done_node = take_notify_if_done_locked(&done_cq);
         }
+        if (window_watch_node_ != nullptr && (done_ || window_watch_ord_ >= total_items_)) {
+            const slc_err_t watch_ec = (window_watch_ord_ >= total_items_)
+                ? SLC_ERR_INVALID_ARG
+                : compute_done_ec_locked();
+            watch_node = take_window_watch_locked(watch_ec, &watch_cq);
+        }
         if (window_waiters_ > 0u) {
             window_cv_.notify_all();
         }
@@ -612,6 +645,13 @@ slc_err_t OrderedCommitterCore::finish(uint64_t final_total_items) noexcept {
         assert(done_cq != nullptr);
         done_node->aux_ptr = nullptr;
         if (!done_cq->enqueue_link(&done_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    if (watch_node != nullptr) {
+        assert(watch_cq != nullptr);
+        watch_node->aux_ptr = nullptr;
+        if (!watch_cq->enqueue_link(&watch_node->link)) {
             return SLC_ERR_FORK_POISONED;
         }
     }
@@ -640,6 +680,8 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
     CompletionQueueCore* done_cq = nullptr;
     CqNode* ready_node = nullptr;
     CompletionQueueCore* ready_cq = nullptr;
+    CqNode* watch_node = nullptr;
+    CompletionQueueCore* watch_cq = nullptr;
 
     mu_.lock();
     if (drain_active_) {
@@ -752,6 +794,26 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
                 window_cv_.notify_all();
                 unnotified_advanced = 0u;
             }
+            if (window_watch_node_ != nullptr &&
+                (window_watch_ord_ < next_commit_ord_ ||
+                 (window_watch_ord_ - next_commit_ord_) < static_cast<uint64_t>(window_size_))) {
+                CompletionQueueCore* step_watch_cq = nullptr;
+                CqNode* step_watch_node = take_window_watch_locked(SLC_OK, &step_watch_cq);
+                if (step_watch_node != nullptr) {
+                    step_watch_node->aux_ptr = nullptr;
+                    mu_.unlock();
+                    if (!step_watch_cq->enqueue_link(&step_watch_node->link)) {
+                        if (out_drained != nullptr) {
+                            *out_drained = drained;
+                        }
+                        return SLC_ERR_FORK_POISONED;
+                    }
+                    mu_.lock();
+                    if (!closing_ && engine_->is_closing()) {
+                        closing_ = true;
+                    }
+                }
+            }
             continue;
         }
 
@@ -794,6 +856,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         done_ = true;
         stat_done_.store(1u, std::memory_order_release);
         done_node = take_notify_if_done_locked(&done_cq);
+        watch_node = take_window_watch_locked(compute_done_ec_locked(), &watch_cq);
     } else if (ret_rc == SLC_OK && drained == max_items && !reached_terminal) {
         const size_t next_idx = static_cast<size_t>(next_commit_ord_ & slot_mask_);
         if (slots_[next_idx].present) {
@@ -824,6 +887,7 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
             done_ = true;
             stat_done_.store(1u, std::memory_order_release);
             done_node = take_notify_if_done_locked(&done_cq);
+            watch_node = take_window_watch_locked(compute_done_ec_locked(), &watch_cq);
         }
     }
 
@@ -832,6 +896,16 @@ slc_err_t OrderedCommitterCore::drain_ready(uint32_t max_items, uint32_t* out_dr
         done_node->aux_ptr = nullptr;
         mu_.unlock();
         if (!done_cq->enqueue_link(&done_node->link)) {
+            enqueue_ok = false;
+        }
+        mu_.lock();
+    }
+
+    if (enqueue_ok && watch_node != nullptr) {
+        assert(watch_cq != nullptr);
+        watch_node->aux_ptr = nullptr;
+        mu_.unlock();
+        if (!watch_cq->enqueue_link(&watch_node->link)) {
             enqueue_ok = false;
         }
         mu_.lock();
@@ -906,6 +980,8 @@ void OrderedCommitterCore::drain_entry(uint32_t /*slot_id*/, void* /*slot_ws*/, 
 void OrderedCommitterCore::drain_loop() noexcept {
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
+    CqNode* watch_node = nullptr;
+    CompletionQueueCore* watch_cq = nullptr;
     const uint32_t wake_watermark = std::max<uint32_t>(1u, window_size_ / 2u);
     uint32_t unnotified_advanced = 0u;
     mu_.lock();
@@ -987,6 +1063,23 @@ void OrderedCommitterCore::drain_loop() noexcept {
             window_cv_.notify_all();
             unnotified_advanced = 0u;
         }
+        if (window_watch_node_ != nullptr &&
+            (window_watch_ord_ < next_commit_ord_ ||
+             (window_watch_ord_ - next_commit_ord_) < static_cast<uint64_t>(window_size_))) {
+            CompletionQueueCore* step_watch_cq = nullptr;
+            CqNode* step_watch_node = take_window_watch_locked(SLC_OK, &step_watch_cq);
+            if (step_watch_node != nullptr) {
+                step_watch_node->aux_ptr = nullptr;
+                mu_.unlock();
+                if (!step_watch_cq->enqueue_link(&step_watch_node->link)) {
+                    return;
+                }
+                mu_.lock();
+                if (!closing_ && engine_->is_closing()) {
+                    closing_ = true;
+                }
+            }
+        }
     }
 
     if (failed_ || (closing_ && !is_stream_complete_locked())) {
@@ -998,11 +1091,22 @@ void OrderedCommitterCore::drain_loop() noexcept {
         done_ = true;
         stat_done_.store(1u, std::memory_order_release);
         fire_node = take_notify_if_done_locked(&fire_cq);
+        watch_node = take_window_watch_locked(compute_done_ec_locked(), &watch_cq);
     }
     if (fire_node != nullptr) {
         mu_.unlock();
         fire_node->aux_ptr = nullptr;
-        (void)fire_cq->enqueue_link(&fire_node->link);
+        if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return;
+        }
+        mu_.lock();
+    }
+    if (watch_node != nullptr) {
+        mu_.unlock();
+        watch_node->aux_ptr = nullptr;
+        if (!watch_cq->enqueue_link(&watch_node->link)) {
+            return;
+        }
         mu_.lock();
     }
     drain_scheduled_ = false;
@@ -1063,6 +1167,108 @@ slc_err_t OrderedCommitterCore::notify_on_done(CompletionQueueCore* cq, slc_cq_n
     if (fire_now) {
         if (!cq->enqueue_link(&n->link)) {
             return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return SLC_OK;
+}
+
+slc_err_t OrderedCommitterCore::watch_window(uint64_t target_ordinal,
+                                             CompletionQueueCore* cq,
+                                             slc_cq_node_t* raw_node,
+                                             void* user_ctx,
+                                             uint64_t user_tag) noexcept {
+    if (cq == nullptr || raw_node == nullptr || target_ordinal == UINT64_MAX) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (ready_node_raw_ != nullptr && raw_node == ready_node_raw_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (engine_->is_fork_poisoned() || cq->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if ((reinterpret_cast<uintptr_t>(raw_node) % alignof(CqNode)) != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    auto* const candidate = std::launder(reinterpret_cast<CqNode*>(raw_node->storage));
+    const uint32_t pre_st = candidate->link.state.load(std::memory_order_acquire);
+    if (pre_st == CompletionQueueCore::kArmed) {
+        return SLC_ERR_BUSY;
+    }
+    if (pre_st != CompletionQueueCore::kIdle) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (cq->is_closed()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+
+    LockGuard lk(mu_);
+    if (failed_) {
+        return (err_ == SLC_ERR_FORK_POISONED) ? SLC_ERR_INTERNAL : err_;
+    }
+    if (closing_ || destroying_ || engine_->is_closing()) {
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    if (finished_ && target_ordinal >= total_items_) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (target_ordinal < next_commit_ord_ || (in_flight_ && target_ordinal == in_flight_ord_)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if ((target_ordinal - next_commit_ord_) < static_cast<uint64_t>(window_size_)) {
+        return SLC_OK;
+    }
+    assert(!done_);
+    if (window_watch_node_ != nullptr) {
+        return SLC_ERR_BUSY;
+    }
+    CqNode* n = nullptr;
+    const slc_err_t arm_rc = CompletionQueueCore::arm_cq_node(raw_node, &n);
+    if (arm_rc != SLC_OK) {
+        return arm_rc;
+    }
+    if (!cq->try_add_binding()) {
+        n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
+        return SLC_ERR_ENGINE_CLOSING;
+    }
+    window_watch_cq_ = cq;
+    window_watch_node_ = n;
+    window_watch_ctx_ = user_ctx;
+    window_watch_tag_ = user_tag;
+    window_watch_ord_ = target_ordinal;
+    return SLC_PENDING;
+}
+
+slc_err_t OrderedCommitterCore::disarm_window_watch(bool* out_disarmed) noexcept {
+    if (out_disarmed != nullptr) {
+        *out_disarmed = false;
+    }
+    if (engine_->is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    CompletionQueueCore* cq = nullptr;
+    {
+        LockGuard lk(mu_);
+        if (window_watch_node_ != nullptr) {
+            CqNode* const n = window_watch_node_;
+            cq = window_watch_cq_;
+            window_watch_node_ = nullptr;
+            window_watch_cq_ = nullptr;
+            window_watch_ctx_ = nullptr;
+            window_watch_tag_ = 0u;
+            window_watch_ord_ = 0u;
+            n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
+        }
+    }
+    if (cq != nullptr) {
+        cq->release_binding();
+        if (out_disarmed != nullptr) {
+            *out_disarmed = true;
         }
     }
     return SLC_OK;
@@ -1151,8 +1357,10 @@ bool OrderedCommitterCore::finish_claimed_closing_cleanup(CqNode*& cq_batch_head
     }
     done_ = true;
     stat_done_.store(1u, std::memory_order_release);
-    CompletionQueueCore* cq = nullptr;
-    if (CqNode* n = take_notify_if_done_locked(&cq)) {
+    auto append_batch = [&](CqNode* n, CompletionQueueCore* cq) noexcept {
+        if (n == nullptr) {
+            return;
+        }
         n->link.next.store(nullptr, std::memory_order_relaxed);
         n->aux_ptr = cq;
         if (cq_batch_tail != nullptr) {
@@ -1161,7 +1369,13 @@ bool OrderedCommitterCore::finish_claimed_closing_cleanup(CqNode*& cq_batch_head
             cq_batch_head = n;
         }
         cq_batch_tail = n;
-    }
+    };
+    CompletionQueueCore* cq = nullptr;
+    CqNode* done_n = take_notify_if_done_locked(&cq);
+    append_batch(done_n, cq);
+    CompletionQueueCore* watch_cq = nullptr;
+    CqNode* watch_n = take_window_watch_locked(compute_done_ec_locked(), &watch_cq);
+    append_batch(watch_n, watch_cq);
     closing_cleanup_active_ = false;
     if (done_waiters_ > 0u || destroying_) {
         done_cv_.notify_all();
@@ -1181,6 +1395,8 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
 
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
+    CqNode* watch_node = nullptr;
+    CompletionQueueCore* watch_cq = nullptr;
     {
         UniqueLock lk(mu_);
         if (destroying_) {
@@ -1218,6 +1434,7 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
             done_ = true;
             stat_done_.store(1u, std::memory_order_release);
             fire_node = take_notify_if_done_locked(&fire_cq);
+            watch_node = take_window_watch_locked(compute_done_ec_locked(), &watch_cq);
             closing_cleanup_active_ = false;
             if (done_waiters_ > 0u) {
                 done_cv_.notify_all();
@@ -1233,6 +1450,13 @@ slc_err_t OrderedCommitterCore::destroy() noexcept {
         assert(fire_cq != nullptr);
         fire_node->aux_ptr = nullptr;
         if (!fire_cq->enqueue_link(&fire_node->link)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    if (watch_node != nullptr) {
+        assert(watch_cq != nullptr);
+        watch_node->aux_ptr = nullptr;
+        if (!watch_cq->enqueue_link(&watch_node->link)) {
             return SLC_ERR_FORK_POISONED;
         }
     }

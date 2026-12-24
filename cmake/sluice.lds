@@ -124,3 +124,9 @@ SLUICE_1.7 {
     slc_timer_destroy;
     slc_timer_options_init;
 } SLUICE_1.6;
+
+SLUICE_1.8 {
+  global:
+    slc_committer_disarm_window_watch;
+    slc_committer_watch_window;
+} SLUICE_1.7;

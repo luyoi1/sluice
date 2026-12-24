@@ -61,6 +61,14 @@ private:
 // co_await suspension points, so lock_shared/unlock_shared always pair on the
 // same thread. Allowing already-active readers to bypass pending_writers_
 // prevents same-thread nested borrow()/get() from deadlocking against a waiting writer.
+// Keep non-inlined so per-TU C++20 coroutine optimizations (notably MSVC) do not
+// hoist or cache the thread_local address in a coroutine frame across co_await
+// thread migrations (note: whole-program LTO/IPO builds may still require care).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 inline uint32_t& rw_spinlock_tls_read_depth() noexcept {
     thread_local uint32_t depth = 0u;
     return depth;

@@ -46,5 +46,6 @@ venv/
 .coverage
 htmlcov/
 
-# Rust bindings build artifacts
+# Rust bindings build & packaging staging artifacts
 bindings/rust/target/
+bindings/rust/sluice-sys/vendor/

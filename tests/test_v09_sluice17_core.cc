@@ -64,7 +64,7 @@ void test_monotonic_and_option_validation() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const uint64_t t1 = slc_monotonic_now_ns();
     T17_CHECK(t1 >= t0);
-    T17_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_7);
+    T17_CHECK(slc_abi_version() >= SLC_ABI_VERSION_1_7);
 
     /* slc_engine_options_init 3-tier version selection */
     slc_engine_options_t eopts{};
@@ -839,7 +839,7 @@ void test_issue69_cq_release_concurrent_drain_guard() {
                 for (size_t j = 0u; j < n; ++j) {
                     const uint64_t tag = evs[j].user_tag;
                     T17_CHECK(tag >= 1u && tag <= kTotal);
-                    const int prev = seen[tag - 1u].fetch_add(1, std::memory_order_relaxed);
+                    const int prev = seen[static_cast<size_t>(tag - 1u)].fetch_add(1, std::memory_order_relaxed);
                     T17_CHECK(prev == 0);
                 }
                 total_drained.fetch_add(n, std::memory_order_acq_rel);

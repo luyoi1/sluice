@@ -402,6 +402,16 @@ void test_closed_loop_lane_and_zero_alloc() noexcept {
     CHECK(ls_after_up.has_value());
     CHECK(ls_after_up->active_limit_k == 6u);
 
+    const AdaptiveControllerStats cstats = ctrl.stats();
+    CHECK(cstats.current_limit == 6u);
+    CHECK(cstats.prev_limit == 4u);
+    CHECK(cstats.min_limit == 2u && cstats.max_limit == 16u);
+    CHECK(cstats.fast_reserve == 1u);
+    CHECK(cstats.total_steps == 2u);
+    CHECK(cstats.total_applied == 2u);
+    CHECK(cstats.total_increases == 1u && cstats.total_decreases == 1u);
+    CHECK(cstats.total_throttled == 1u);
+
     // Also test driving ResourceLane::set_limit() from Engine::latency().
     AdaptiveLaneConfig eng_acfg = acfg;
     eng_acfg.engine = eng.ref();

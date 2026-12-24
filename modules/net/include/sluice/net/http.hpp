@@ -7,6 +7,7 @@
 #include <sluice/cxx/span.hpp>
 #include <sluice/cxx/timer.hpp>
 #include <sluice/net/config.hpp>
+#include <sluice/net/drain.hpp>
 #include <sluice/net/leased_io.hpp>
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/tcp.hpp>
@@ -665,10 +666,12 @@ using MetricsWriteFn = void (*)(const HttpRequestView& req,
                                 void* ctx) noexcept;
 
 struct MetricsHealthRouter {
-    HealthCheckFn  health_fn = nullptr;
-    void*          health_ctx = nullptr;
-    MetricsWriteFn metrics_fn = nullptr;
-    void*          metrics_ctx = nullptr;
+    HealthCheckFn           health_fn = nullptr;
+    void*                   health_ctx = nullptr;
+    MetricsWriteFn          metrics_fn = nullptr;
+    void*                   metrics_ctx = nullptr;
+    const DrainCoordinator* drain = nullptr;
+    bool                    fail_healthz_on_drain = true;
 
     static void handle(const HttpRequestView& req,
                        HttpResponseWriter& res,
@@ -681,8 +684,28 @@ struct MetricsHealthRouter {
             (void)res.append_body(TextView::literal("method not allowed\n"));
             return;
         }
+        if (req.path.equals(TextView::literal("/readyz"))) {
+            const bool draining = (self != nullptr && self->drain != nullptr &&
+                                   self->drain->is_draining());
+            const bool healthy = !draining &&
+                                 (self == nullptr || self->health_fn == nullptr ||
+                                  self->health_fn(self->health_ctx));
+            res.set_content_type(TextView::literal("text/plain; charset=utf-8"));
+            if (healthy) {
+                res.set_status(200u, TextView::literal("OK"));
+                (void)res.append_body(TextView::literal("ready\n"));
+            } else {
+                res.set_status(503u, TextView::literal("Service Unavailable"));
+                (void)res.append_body(draining ? TextView::literal("draining\n")
+                                               : TextView::literal("unready\n"));
+            }
+            return;
+        }
         if (req.path.equals(TextView::literal("/healthz"))) {
-            const bool healthy = (self == nullptr || self->health_fn == nullptr ||
+            const bool draining = (self != nullptr && self->drain != nullptr &&
+                                   self->fail_healthz_on_drain && self->drain->is_draining());
+            const bool healthy = !draining &&
+                                 (self == nullptr || self->health_fn == nullptr ||
                                   self->health_fn(self->health_ctx));
             res.set_content_type(TextView::literal("text/plain; charset=utf-8"));
             if (healthy) {
@@ -690,7 +713,8 @@ struct MetricsHealthRouter {
                 (void)res.append_body(TextView::literal("ok\n"));
             } else {
                 res.set_status(503u, TextView::literal("Service Unavailable"));
-                (void)res.append_body(TextView::literal("unhealthy\n"));
+                (void)res.append_body(draining ? TextView::literal("draining\n")
+                                               : TextView::literal("unhealthy\n"));
             }
             return;
         }
@@ -899,8 +923,9 @@ class HttpEndpointServer {
 public:
     HttpEndpointServer(const HttpServerConfig& cfg,
                        HttpHandlerFn handler,
-                       void* handler_ctx) noexcept
-        : cfg_(cfg), handler_(handler), handler_ctx_(handler_ctx) {}
+                       void* handler_ctx,
+                       DrainCoordinator* external_drain = nullptr) noexcept
+        : cfg_(cfg), handler_(handler), handler_ctx_(handler_ctx), ext_drain_(external_drain) {}
 
     HttpEndpointServer(const HttpEndpointServer&) = delete;
     HttpEndpointServer& operator=(const HttpEndpointServer&) = delete;
@@ -912,6 +937,35 @@ public:
         return active_conns_.load(std::memory_order_acquire);
     }
 
+    /// Transitions server into graceful-drain mode:
+    ///   - New serve_connection() calls reject immediately with Error::engine_closing
+    ///   - Idle keep-alive connections (served > 0) waiting for the next request close immediately
+    ///     (connections still awaiting their very first request header are bounded by header_timeout_ms)
+    ///   - In-flight requests finish cleanly and emit Connection: close
+    /// Note: to make MetricsHealthRouter `/readyz` / `/healthz` reflect this server's drain state,
+    /// pass the same DrainCoordinator* to both `HttpEndpointServer` and `MetricsHealthRouter` (or
+    /// wire `router.drain = &server.drain_coordinator()`); if fresh readiness probes
+    /// must receive HTTP 503 during drain, expose `/readyz` on a separately admitted management server.
+    bool begin_drain(uint64_t grace_timeout_ms = 0u) noexcept {
+        return active_drain().begin_drain(grace_timeout_ms);
+    }
+
+    [[nodiscard]] bool is_draining() const noexcept {
+        return active_drain().is_draining();
+    }
+
+    [[nodiscard]] bool is_drained() const noexcept {
+        return active_drain().is_drained();
+    }
+
+    [[nodiscard]] DrainCoordinator& drain_coordinator() noexcept {
+        return active_drain();
+    }
+
+    [[nodiscard]] const DrainCoordinator& drain_coordinator() const noexcept {
+        return active_drain();
+    }
+
 #define SLUICE_NET_HTTP_SERVE_BODY(WRITEV_EXPR, WRITE_ERR_EXPR, READ_HDR_EXPR, ACQ_GATE_EXPR)       \
     const std::size_t hdr_cap =                                                                     \
         (cfg_.max_header_bytes < HeaderSlabBytes) ? cfg_.max_header_bytes : HeaderSlabBytes;        \
@@ -919,6 +973,12 @@ public:
         cfg_.max_concurrent_conns == 0u || conn_slot >= cfg_.max_concurrent_conns) {                \
         (void)stream.close();                                                                       \
         co_return cxx::Error::invalid_arg;                                                          \
+    }                                                                                               \
+    DrainCoordinator& drain_ref = active_drain();                                                   \
+    DrainCoordinator::Guard drain_guard = drain_ref.enter_guard();                                  \
+    if (!drain_guard) {                                                                             \
+        (void)stream.close();                                                                       \
+        co_return cxx::Error::engine_closing;                                                       \
     }                                                                                               \
     {                                                                                               \
         uint32_t cur = active_conns_.load(std::memory_order_acquire);                               \
@@ -943,7 +1003,8 @@ public:
     std::size_t tail_len = 0u;                                                                      \
     uint32_t served = 0u;                                                                           \
     for (;;) {                                                                                      \
-        if (stop_tok.valid() && stop_tok.is_cancelled()) {                                          \
+        if ((stop_tok.valid() && stop_tok.is_cancelled()) ||                                        \
+            (served > 0u && drain_ref.is_draining())) {                                             \
             break;                                                                                  \
         }                                                                                           \
         uint64_t header_deadline_ns = 0u;                                                           \
@@ -958,9 +1019,29 @@ public:
             if (wait_ms == 0u) {                                                                    \
                 break;                                                                              \
             }                                                                                       \
+            cxx::coro::CancelSource idle_merge{};                                                   \
+            cxx::coro::CancelCallbackNode stop_cb{};                                                \
+            cxx::coro::CancelCallbackNode drain_cb{};                                               \
+            cxx::coro::CancelToken eff_wait_tok = stop_tok;                                         \
+            if (served > 0u) {                                                                      \
+                const cxx::coro::CancelToken dtok = drain_ref.idle_cancel_token();                  \
+                if (stop_tok.valid()) {                                                             \
+                    auto fwd = +[](void* p) noexcept {                                              \
+                        (void)static_cast<cxx::coro::CancelSource*>(p)->request_cancel(             \
+                            cxx::Error::engine_closing);                                            \
+                    };                                                                              \
+                    if (!stop_cb.try_register(stop_tok, fwd, &idle_merge) ||                        \
+                        !drain_cb.try_register(dtok, fwd, &idle_merge)) {                           \
+                        (void)idle_merge.request_cancel(cxx::Error::engine_closing);                \
+                    }                                                                               \
+                    eff_wait_tok = idle_merge.token();                                              \
+                } else {                                                                            \
+                    eff_wait_tok = dtok;                                                            \
+                }                                                                                   \
+            }                                                                                       \
             auto wr = co_await net::with_timeout(                                                   \
                 loop, timer_backend, cxx::coro::DurationMs::from_ms(wait_ms),                       \
-                stream.async_wait_readable(), stop_tok);                                            \
+                stream.async_wait_readable(), eff_wait_tok);                                        \
             if (!wr) {                                                                              \
                 break;                                                                              \
             }                                                                                       \
@@ -1014,8 +1095,8 @@ public:
         if (tail_len > 0u) {                                                                        \
             std::memcpy(slab, tail_buf, tail_len);                                                  \
         }                                                                                           \
-        const bool allow_ka =                                                                       \
-            cfg_.enable_keep_alive && (served + 1u < cfg_.max_requests_per_conn);                   \
+        const bool allow_ka = cfg_.enable_keep_alive && !drain_ref.is_draining() &&                 \
+                              (served + 1u < cfg_.max_requests_per_conn);                           \
         auto pr_res = co_await net::with_timeout(                                                   \
             loop, timer_backend, cxx::coro::DurationMs::from_ms(read_rem_ms),                       \
             READ_HDR_EXPR, stop_tok);                                                               \
@@ -1049,7 +1130,7 @@ public:
         const std::size_t extra = (pr.bytes_in_buf > req.header_bytes)                              \
                                       ? (pr.bytes_in_buf - req.header_bytes)                        \
                                       : 0u;                                                         \
-        if (extra > 0u && extra <= sizeof(tail_buf) && req.keep_alive) {                            \
+        if (extra > 0u && extra <= sizeof(tail_buf) && req.keep_alive && !drain_ref.is_draining()) {\
             std::memcpy(tail_buf, slab + req.header_bytes, extra);                                  \
             tail_len = extra;                                                                       \
         } else {                                                                                    \
@@ -1069,7 +1150,7 @@ public:
         /* borrowing TextViews/spans from req into response headers/external body never UAF. */     \
         char hdr_out[512]{};                                                                        \
         const bool do_ka = req.keep_alive && !(stop_tok.valid() && stop_tok.is_cancelled()) &&      \
-                           (extra <= sizeof(tail_buf));                                             \
+                           !drain_ref.is_draining() && (extra <= sizeof(tail_buf));                 \
         const std::size_t hdr_out_len =                                                             \
             writer.format_header_block(cxx::Span<char>(hdr_out, sizeof(hdr_out)), do_ka);           \
         if (hdr_out_len == 0u) {                                                                    \
@@ -1154,9 +1235,15 @@ public:
 #undef SLUICE_NET_HTTP_SERVE_BODY
 
 private:
+    [[nodiscard]] DrainCoordinator& active_drain() const noexcept {
+        return (ext_drain_ != nullptr) ? *ext_drain_ : own_drain_;
+    }
+
     HttpServerConfig              cfg_{};
     HttpHandlerFn                 handler_ = nullptr;
     void*                         handler_ctx_ = nullptr;
+    DrainCoordinator*             ext_drain_ = nullptr;
+    mutable DrainCoordinator      own_drain_{};
     mutable std::atomic<uint32_t> active_conns_{0u};
 };
 

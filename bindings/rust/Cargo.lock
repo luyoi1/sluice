@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "sluice"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "sluice-sys",
  "tokio",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "sluice-sys"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "socket2"

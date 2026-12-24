@@ -1,3 +1,5 @@
+# Release checklist: replace SHA512 0 with the actual SHA-512 of the immutable
+# GitHub release archive for tag v${VERSION} before publishing to vcpkg registry.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO luyoi1/sluice

@@ -1840,6 +1840,12 @@ struct TimerScheduleOpts {
     LaneClass     lane_class       = LaneClass::fast;
     PriorityFlags flags            = PriorityFlags::none;
     OpAttrs       attrs{};
+    // Contract: applies only to completions that enter SLC_PENDING (including
+    // T5a/T8 races), hopping out of timer callback context onto an Engine worker.
+    // Synchronous returns, immediate errors, and pre-cancel (T0/T1b/T2) deliver
+    // inline on the initiator thread without an additional Engine post or thread
+    // hop (preserving the caller's thread context). If slc_engine_post_node()
+    // fails, the error is delivered inline in the current thread context.
     bool          resume_on_engine = true;
 };
 
@@ -1927,10 +1933,7 @@ public:
         }
         // T3 / T5 / T8.
         if (this->commit_pending_and_release_initiator(raw_op)) {
-            if (resume_guard_.valid()) {
-                (void)resume_guard_.end();
-            }
-            deliver(pending_ec_);
+            this->dispatch_finalize();
         }
     }
 
@@ -2068,6 +2071,14 @@ struct GateAcquireOpts {
     uint32_t  ordinal       = 0u;
     GroupRef  group{};
     bool      try_fast_path = true;
+    // Contract: callback mode only (ignored in CQ mode); applies only to
+    // completions that enter SLC_PENDING (including T5a/T8 races), hopping out
+    // of gate callback context onto an Engine worker. Synchronous fast paths,
+    // immediate errors, and pre-cancel (T0/T0b/T1b/T2) deliver inline on the
+    // initiator thread without an additional Engine post or thread hop
+    // (preserving the caller's thread context). If slc_engine_post_node() fails,
+    // any acquired lease is released and the error is delivered inline in the
+    // current thread context.
     Engine*   resume_engine = nullptr;
     Priority  resume_prio   = Priority::p1_compute;
 };
@@ -2244,10 +2255,7 @@ public:
         }
         // T3 / T5 / T8.
         if (this->commit_pending_and_release_initiator(op)) {
-            if (resume_guard_.valid()) {
-                (void)resume_guard_.end();
-            }
-            deliver_result(pending_ec_, pending_tok_);
+            this->dispatch_finalize_cb();
         }
     }
 

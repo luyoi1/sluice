@@ -1,9 +1,45 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice_python VERSION 0.12.0 LANGUAGES C)
+project(sluice_python VERSION 0.13.0 LANGUAGES C)
 
 # Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
 set(Python3_FIND_FRAMEWORK LAST)
 set(Python3_FIND_VIRTUALENV FIRST)
+find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
+
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED') or 0)"
+    OUTPUT_VARIABLE _slc_py_gil_disabled
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(_slc_py_gil_disabled STREQUAL "1")
+    if(WIN32 AND CMAKE_VERSION VERSION_LESS "3.31" AND NOT Python3_LIBRARY AND NOT Python3_LIBRARY_RELEASE)
+        message(FATAL_ERROR
+            "Free-threaded Python on Windows (Py_GIL_DISABLED=1) requires CMake >= 3.31 for "
+            "automatic python313t.lib discovery, or pass -DPython3_LIBRARY=<path/to/python313t.lib>."
+        )
+    endif()
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
+        # CMake 3.30+ defines Python3_FIND_ABI as a 4-tuple (pydebug, pymalloc, unicode, gil_disabled);
+        # omitting the 4th element defaults gil_disabled to OFF and rejects free-threaded 3.13t+.
+        set(Python3_FIND_ABI "ANY" "ANY" "ANY" "ANY")
+    else()
+        # CMake < 3.30 only knows a 3-tuple without "t"; leave Python3_FIND_ABI unset and seed
+        # Python3_INCLUDE_DIR from sysconfig so include/python3.13t is discovered cleanly on POSIX.
+        unset(Python3_FIND_ABI)
+        if(NOT Python3_INCLUDE_DIR)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c "import sysconfig; print(sysconfig.get_path('include') or '')"
+                OUTPUT_VARIABLE _slc_py_inc_dir
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            if(_slc_py_inc_dir AND EXISTS "${_slc_py_inc_dir}/Python.h")
+                set(Python3_INCLUDE_DIR "${_slc_py_inc_dir}")
+            endif()
+        endif()
+    endif()
+endif()
 find_package(Python3 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
 
 # CMake 3.20 compatible top-level check (PROJECT_IS_TOP_LEVEL was added in 3.21).
@@ -95,12 +131,16 @@ Python3_add_library(_sluice_ext MODULE WITH_SOABI
     src/_sluice_ext.c
     src/_sluice_gate_lane.c
     src/_sluice_committer.c
+    src/_sluice_group.c
     src/_sluice_cq.c
 )
 
 target_link_libraries(_sluice_ext PRIVATE "${_slc_link_target}")
 if(WIN32)
     target_link_libraries(_sluice_ext PRIVATE ws2_32)
+    if(_slc_py_gil_disabled STREQUAL "1")
+        target_compile_definitions(_sluice_ext PRIVATE Py_GIL_DISABLED=1)
+    endif()
 endif()
 target_include_directories(_sluice_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
@@ -176,8 +216,8 @@ if(WIN32)
     endif()
 endif()
 
-# Stage pure-Python package files into build tree (zero in-source build pollution).
-foreach(_py_file IN ITEMS __init__.py asyncio.py)
+# Stage pure-Python package files and PEP 561 typing stubs into build tree (zero in-source build pollution).
+foreach(_py_file IN ITEMS __init__.py asyncio.py py.typed _sluice_ext.pyi)
     add_custom_command(TARGET _sluice_ext POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -203,6 +243,8 @@ install(TARGETS _sluice_ext
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/__init__.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/py.typed"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/_sluice_ext.pyi"
     DESTINATION sluice
 )
 # Bundle shared libsluice inside sluice/ for self-contained wheel installs.
@@ -270,6 +312,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_mt_stress:TestMTStressAndFork"
         "test_python_trace_e2e:TestTraceE2E"
         "test_python_lifetime_hardening:TestLifetimeAndHardening"
+        "test_python_task_group:TestTaskGroupAndTyping"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

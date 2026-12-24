@@ -24,6 +24,17 @@ struct GcraDecision {
     bool exceeds_burst = false;
 };
 
+struct GcraStats {
+    uint64_t rate_units = 0u;
+    uint64_t period_ns = 0u;
+    uint64_t burst_units = 0u;
+    uint64_t emission_interval_ns = 0u;
+    uint64_t burst_tolerance_ns = 0u;
+    uint64_t tat_ns = 0u;
+    uint64_t debt_ns = 0u;
+    uint64_t remaining_burst_units = 0u;
+};
+
 /**
  * Lock-free, zero-allocation Generic Cell Rate Algorithm (GCRA) rate limiter.
  *
@@ -195,6 +206,29 @@ public:
     /// Convenience overload reading slc_monotonic_now_ns().
     [[nodiscard]] GcraDecision try_acquire_now(uint64_t cost = 1u) noexcept {
         return try_acquire(detail::monotonic_now_ns(), cost);
+    }
+
+    /// Read-only point-in-time snapshot at monotonic timestamp `now_ns` (zero hot-path overhead).
+    [[nodiscard]] GcraStats stats(uint64_t now_ns) const noexcept {
+        GcraStats out{};
+        if (!valid_) {
+            return out;
+        }
+        const uint64_t tat = tat_ns_.load(std::memory_order_relaxed);
+        out.rate_units = rate_units_;
+        out.period_ns = period_ns_;
+        out.burst_units = burst_units_;
+        out.emission_interval_ns = emission_interval_ns_;
+        out.burst_tolerance_ns = burst_tolerance_ns_;
+        out.tat_ns = tat;
+        out.debt_ns = (tat > now_ns) ? (tat - now_ns) : 0u;
+        out.remaining_burst_units = remaining_units_at(tat, now_ns);
+        return out;
+    }
+
+    /// Convenience snapshot overload reading slc_monotonic_now_ns().
+    [[nodiscard]] GcraStats stats_now() const noexcept {
+        return stats(detail::monotonic_now_ns());
     }
 
 private:

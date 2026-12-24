@@ -173,7 +173,7 @@ if(Python3_Interpreter_FOUND)
             --flagship-bin "$<TARGET_FILE:example_flagship_streaming_pipeline>"
             --pftrace-cli "${PROJECT_SOURCE_DIR}/modules/telemetry/tests/test_pftrace_cli.py"
     )
-    set_tests_properties(test_v082_trace_pipeline_e2e PROPERTIES TIMEOUT 60)
+    set_tests_properties(test_v082_trace_pipeline_e2e PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 if(SLUICE_BUILD_ASIO_TESTS)

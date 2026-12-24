@@ -1,4 +1,10 @@
 #include <sluice/telemetry.hpp>
+#if defined(SLUICE_TELEMETRY_TEST_HAS_CONTROL)
+#include <sluice/control/adaptive.hpp>
+#include <sluice/control/circuit_breaker.hpp>
+#include <sluice/control/gcra.hpp>
+#include <sluice/control/retry_budget.hpp>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -60,6 +66,52 @@ struct MinimalNetStats {
     uint64_t kevent_polls = 42u;
 };
 
+enum class DuckBreakerState : uint8_t { closed = 0u, open = 1u, half_open = 2u };
+
+struct DuckCircuitBreakerStats {
+    DuckBreakerState state = DuckBreakerState::half_open;
+    uint32_t half_open_inflight = 2u;
+    uint64_t open_gen = 3u;
+    uint64_t transitions_to_open = 3u;
+    uint64_t transitions_to_closed = 2u;
+    uint64_t rejected_open = 55u;
+    uint64_t rejected_half_open_full = 4u;
+    uint64_t probes_succeeded = 6u;
+    uint64_t probes_failed = 1u;
+    uint64_t probes_aborted = 1u;
+};
+
+struct DuckRetryBudgetStats {
+    uint64_t tokens = 120u;
+    uint64_t deposits = 500u;
+    uint64_t retries_allowed_budget = 14u;
+    uint64_t retries_allowed_floor = 2u;
+    uint64_t retries_rejected = 7u;
+};
+
+struct DuckGcraStats {
+    uint64_t rate_units = 1000u;
+    uint64_t period_ns = 1000000000u;
+    uint64_t burst_units = 50u;
+    uint64_t emission_interval_ns = 1000000u;
+    uint64_t burst_tolerance_ns = 50000000u;
+    uint64_t tat_ns = 9000000u;
+    uint64_t debt_ns = 3000000u;
+    uint64_t remaining_burst_units = 47u;
+};
+
+struct DuckAdaptiveGateStep {
+    bool applied = true;
+    bool throttled = false;
+    int64_t prev_budget_bytes = 65536;
+    int64_t new_budget_bytes = 131072;
+    int64_t new_fast_reserve_bytes = 16384;
+    double observed_latency_us = 1250.0;
+    uint64_t delta_samples = 64u;
+    uint64_t delta_overloaded = 0u;
+    uint64_t delta_deadline_expired = 0u;
+};
+
 } // namespace
 
 int main() {
@@ -80,7 +132,22 @@ int main() {
               ns_min.bytes_read == 0u && ns_min.bytes_written == 0u,
           "minimal net conversion");
 
-    // 2. Full v0.12 POD snapshots + multi-instance Prometheus single-header invariant
+    const CircuitBreakerSnapshot cb_duck = to_circuit_breaker_snapshot(DuckCircuitBreakerStats{});
+    check(cb_duck.state == 2u && cb_duck.half_open_inflight == 2u && cb_duck.rejected_open == 55u,
+          "duck circuit breaker conversion");
+    const RetryBudgetSnapshot rb_duck = to_retry_budget_snapshot(DuckRetryBudgetStats{});
+    check(rb_duck.tokens == 120u && rb_duck.retries_allowed_floor == 2u && rb_duck.retries_rejected == 7u,
+          "duck retry budget conversion");
+    const GcraRateLimiterSnapshot gcra_duck = to_gcra_rate_limiter_snapshot(DuckGcraStats{});
+    check(gcra_duck.rate_units == 1000u && gcra_duck.debt_ns == 3000000u &&
+              gcra_duck.remaining_burst_units == 47u,
+          "duck gcra conversion");
+    const AdaptiveControllerSnapshot adapt_duck = to_adaptive_controller_snapshot(DuckAdaptiveGateStep{});
+    check(adapt_duck.current_limit == 131072u && adapt_duck.prev_limit == 65536u &&
+              adapt_duck.fast_reserve == 16384u && adapt_duck.observed_latency_us == 1250.0,
+          "duck adaptive gate step conversion");
+
+    // 2. Full v0.12/v0.13 POD snapshots + multi-instance Prometheus single-header invariant
     MicroPoolSnapshot ms_full{};
     ms_full.worker_count = 8u;
     ms_full.parked_workers = 2u;
@@ -106,6 +173,19 @@ int main() {
     ns_full.read_throttles = 4u;
     ns_full.read_resumes = 4u;
 
+    AdaptiveControllerSnapshot adapt_full{};
+    adapt_full.current_limit = 64u;
+    adapt_full.prev_limit = 32u;
+    adapt_full.min_limit = 8u;
+    adapt_full.max_limit = 128u;
+    adapt_full.fast_reserve = 16u;
+    adapt_full.observed_latency_us = 2400.0;
+    adapt_full.total_steps = 10u;
+    adapt_full.total_applied = 4u;
+    adapt_full.total_increases = 3u;
+    adapt_full.total_decreases = 1u;
+    adapt_full.total_throttled = 2u;
+
     TelemetrySnapshot snap;
     snap.add_micro_pool("compute_a", LegacyMicroStats{});
     snap.add_micro_pool("compute_b", ms_full);
@@ -113,6 +193,14 @@ int main() {
     snap.add_sharded_byte_cache("scratch_b", cs_full);
     snap.add_net_loop("edge_a", MinimalNetStats{});
     snap.add_net_loop("edge_b", ns_full);
+    snap.add_circuit_breaker("upstream_a", DuckCircuitBreakerStats{});
+    snap.add_circuit_breaker("upstream_b", cb_duck);
+    snap.add_retry_budget("rpc_a", DuckRetryBudgetStats{});
+    snap.add_retry_budget("rpc_b", rb_duck);
+    snap.add_gcra_rate_limiter("api_a", DuckGcraStats{});
+    snap.add_gcra_rate_limiter("api_b", gcra_duck);
+    snap.add_adaptive_controller("gate_step", DuckAdaptiveGateStep{});
+    snap.add_adaptive_controller("lane_ctrl", adapt_full);
 
     const std::string prom = format_prometheus(snap);
     check(count_occurrences(prom, "# HELP sluice_micro_pool_tasks_executed_total ") == 1u,
@@ -123,11 +211,27 @@ int main() {
           "single # HELP for byte cache backing_bytes");
     check(count_occurrences(prom, "# HELP sluice_net_loop_bytes_read_total ") == 1u,
           "single # HELP for net loop bytes_read");
+    check(count_occurrences(prom, "# HELP sluice_control_circuit_breaker_state ") == 1u,
+          "single # HELP for circuit breaker state");
+    check(count_occurrences(prom, "# HELP sluice_control_retry_budget_tokens ") == 1u,
+          "single # HELP for retry budget tokens");
+    check(count_occurrences(prom, "# HELP sluice_control_gcra_debt_nanoseconds ") == 1u,
+          "single # HELP for gcra debt");
+    check(count_occurrences(prom, "# HELP sluice_control_adaptive_current_limit ") == 1u,
+          "single # HELP for adaptive current_limit");
     check(prom.find("pool=\"compute_b\"") != std::string::npos, "compute_b label present");
     check(prom.find("cache=\"scratch_b\"") != std::string::npos, "scratch_b label present");
     check(prom.find("loop=\"edge_b\"") != std::string::npos, "edge_b label present");
     check(prom.find("sluice_net_loop_bytes_written_total{loop=\"edge_b\"} 8192") != std::string::npos,
           "bytes_written sample present");
+    check(prom.find("sluice_control_circuit_breaker_rejected_open_total{breaker=\"upstream_b\"} 55") != std::string::npos,
+          "circuit breaker rejected_open sample present");
+    check(prom.find("sluice_control_retry_budget_tokens{budget=\"rpc_b\"} 120") != std::string::npos,
+          "retry budget tokens sample present");
+    check(prom.find("sluice_control_gcra_remaining_burst_units{limiter=\"api_b\"} 47") != std::string::npos,
+          "gcra remaining burst sample present");
+    check(prom.find("sluice_control_adaptive_current_limit{controller=\"lane_ctrl\"} 64") != std::string::npos,
+          "adaptive current_limit sample present");
 
     // 3. OTLP JSON & Protobuf export
     const std::string otlp_json = format_otlp_metrics_json(snap);
@@ -137,31 +241,134 @@ int main() {
           "OTLP JSON byte_cache.backing_bytes");
     check(otlp_json.find("sluice.net_loop.bytes_read") != std::string::npos,
           "OTLP JSON net_loop.bytes_read");
+    check(otlp_json.find("sluice.control.circuit_breaker.rejected_open") != std::string::npos,
+          "OTLP JSON circuit_breaker.rejected_open");
+    check(otlp_json.find("sluice.control.retry_budget.tokens") != std::string::npos,
+          "OTLP JSON retry_budget.tokens");
+    check(otlp_json.find("sluice.control.gcra.debt_ns") != std::string::npos,
+          "OTLP JSON gcra.debt_ns");
+    check(otlp_json.find("sluice.control.adaptive.current_limit") != std::string::npos,
+          "OTLP JSON adaptive.current_limit");
     const std::string otlp_pb = encode_otlp_metrics_protobuf(snap);
     check(!otlp_pb.empty(), "OTLP protobuf non-empty");
     check(otlp_pb.find("sluice.micro_pool.tasks_executed") != std::string::npos,
           "OTLP protobuf contains micro_pool metric name");
+    check(otlp_pb.find("sluice.control.circuit_breaker.state") != std::string::npos,
+          "OTLP protobuf contains circuit_breaker metric name");
+    check(otlp_pb.find("sluice.control.adaptive.applied") != std::string::npos,
+          "OTLP protobuf contains adaptive metric name");
 
-    // 4. Perfetto batch & stream counter tracks via virtual primitive IDs 128..130
+    // 4. Perfetto batch & stream counter tracks via virtual primitive IDs 128..134
     PftraceBuilder pb;
     pb.record_micro_pool_stats(1000u, 1u, ms_full);
     pb.record_sharded_byte_cache_stats(2000u, 1u, cs_full);
     pb.record_net_loop_stats(3000u, 1u, ns_full);
+    pb.record_circuit_breaker_stats(4000u, 1u, cb_duck);
+    pb.record_retry_budget_stats(5000u, 1u, rb_duck);
+    pb.record_gcra_rate_limiter_stats(6000u, 1u, gcra_duck);
+    pb.record_adaptive_controller_stats(7000u, 1u, adapt_full);
     const std::string batch_pf = pb.build();
     check(!batch_pf.empty(), "PftraceBuilder module stats non-empty");
     check(batch_pf.find("MicroPool") != std::string::npos, "PftraceBuilder contains MicroPool");
     check(batch_pf.find("ShardedByteCache") != std::string::npos, "PftraceBuilder contains ShardedByteCache");
     check(batch_pf.find("NetLoop") != std::string::npos, "PftraceBuilder contains NetLoop");
+    check(batch_pf.find("CircuitBreaker") != std::string::npos, "PftraceBuilder contains CircuitBreaker");
+    check(batch_pf.find("RetryBudget") != std::string::npos, "PftraceBuilder contains RetryBudget");
+    check(batch_pf.find("GcraRateLimiter") != std::string::npos, "PftraceBuilder contains GcraRateLimiter");
+    check(batch_pf.find("AdaptiveController") != std::string::npos, "PftraceBuilder contains AdaptiveController");
+    check(batch_pf.find("observed_latency_ns") != std::string::npos, "PftraceBuilder emits observed_latency_ns track");
 
     PftraceStreamWriter sw;
     sw.record_micro_pool_stats(1000u, 1u, ms_full);
     sw.record_sharded_byte_cache_stats(2000u, 1u, cs_full);
     sw.record_net_loop_stats(3000u, 1u, ns_full);
+    sw.record_circuit_breaker_stats(4000u, 1u, cb_duck);
+    sw.record_retry_budget_stats(5000u, 1u, rb_duck);
+    sw.record_gcra_rate_limiter_stats(6000u, 1u, gcra_duck);
+    sw.record_adaptive_controller_stats(7000u, 1u, adapt_full);
     const std::string stream_pf = sw.take();
     check(!stream_pf.empty(), "PftraceStreamWriter module stats non-empty");
     check(stream_pf.find("MicroPool") != std::string::npos, "PftraceStreamWriter contains MicroPool");
     check(stream_pf.find("ShardedByteCache") != std::string::npos, "PftraceStreamWriter contains ShardedByteCache");
     check(stream_pf.find("NetLoop") != std::string::npos, "PftraceStreamWriter contains NetLoop");
+    check(stream_pf.find("CircuitBreaker") != std::string::npos, "PftraceStreamWriter contains CircuitBreaker");
+    check(stream_pf.find("RetryBudget") != std::string::npos, "PftraceStreamWriter contains RetryBudget");
+    check(stream_pf.find("GcraRateLimiter") != std::string::npos, "PftraceStreamWriter contains GcraRateLimiter");
+    check(stream_pf.find("AdaptiveController") != std::string::npos, "PftraceStreamWriter contains AdaptiveController");
+    check(stream_pf.find("observed_latency_ns") != std::string::npos, "PftraceStreamWriter emits observed_latency_ns track");
+
+    // 5. Extreme numeric boundary & unit scaling regression (zero float-cast UB, no negative u64 wrap)
+    check(detail::us_to_nonnegative_ns_i64(1250.0) == 1250000, "1250.0 us scales to 1250000 ns");
+    check(detail::rounded_nonnegative_i64(9223372036854775808.0) == (std::numeric_limits<int64_t>::max)(),
+          "0x1p63 clamps to INT64_MAX");
+    check(detail::us_to_nonnegative_ns_i64(9223372036854775808.0) == (std::numeric_limits<int64_t>::max)(),
+          "0x1p63 us clamps to INT64_MAX ns");
+    check(detail::rounded_nonnegative_i64(std::numeric_limits<double>::infinity()) == 0, "+Inf normalizes to 0");
+    check(detail::us_to_nonnegative_ns_i64(std::numeric_limits<double>::infinity()) == 0, "+Inf ns normalizes to 0");
+    check(detail::rounded_nonnegative_i64(std::numeric_limits<double>::quiet_NaN()) == 0, "NaN normalizes to 0");
+    check(detail::clamp_u64_to_i64((std::numeric_limits<uint64_t>::max)()) == (std::numeric_limits<int64_t>::max)(),
+          "UINT64_MAX clamps to INT64_MAX");
+
+    TelemetrySnapshot edge_snap;
+    CircuitBreakerSnapshot edge_cb{};
+    edge_cb.state = 1u;
+    edge_cb.open_gen = (std::numeric_limits<uint64_t>::max)();
+    edge_cb.transitions_to_open = (std::numeric_limits<uint64_t>::max)();
+    edge_cb.rejected_open = (std::numeric_limits<uint64_t>::max)();
+    edge_snap.add_circuit_breaker("edge_cb", edge_cb);
+    GcraRateLimiterSnapshot edge_gcra{};
+    edge_gcra.rate_units = 1u;
+    edge_gcra.burst_units = (std::numeric_limits<uint64_t>::max)();
+    edge_gcra.remaining_burst_units = (std::numeric_limits<uint64_t>::max)();
+    edge_snap.add_gcra_rate_limiter("edge", edge_gcra);
+    AdaptiveControllerSnapshot edge_adapt{};
+    edge_adapt.observed_latency_us = 9223372036854775808.0;
+    edge_snap.add_adaptive_controller("edge", edge_adapt);
+    const std::string edge_otlp = format_otlp_metrics_json(edge_snap);
+    check(edge_otlp.find("\"-1\"") == std::string::npos, "OTLP JSON saturates UINT64_MAX without negative wrap");
+    PftraceStreamWriter edge_sw;
+    edge_sw.record_circuit_breaker_stats(7999u, 2u, edge_cb);
+    edge_sw.record_gcra_rate_limiter_stats(8000u, 2u, edge_gcra);
+    edge_sw.record_adaptive_controller_stats(8001u, 2u, edge_adapt);
+    check(!edge_sw.take().empty(), "Perfetto stream writer handles extreme control snapshots cleanly");
+
+#if defined(SLUICE_TELEMETRY_TEST_HAS_CONTROL)
+    {
+        sluice::control::CircuitBreakerStats real_cb{};
+        real_cb.state = sluice::control::BreakerState::open;
+        real_cb.open_gen = 9u;
+        real_cb.rejected_open = 42u;
+        const CircuitBreakerSnapshot cb_s = to_circuit_breaker_snapshot(real_cb);
+        check(cb_s.state == 1u && cb_s.open_gen == 9u && cb_s.rejected_open == 42u,
+              "real CircuitBreakerStats SFINAE parity");
+
+        sluice::control::RetryBudgetStats real_rb{};
+        real_rb.tokens = 77u;
+        real_rb.retries_rejected = 3u;
+        const RetryBudgetSnapshot rb_s = to_retry_budget_snapshot(real_rb);
+        check(rb_s.tokens == 77u && rb_s.retries_rejected == 3u, "real RetryBudgetStats SFINAE parity");
+
+        sluice::control::GcraStats real_gcra{};
+        real_gcra.rate_units = 500u;
+        real_gcra.debt_ns = 1234u;
+        real_gcra.remaining_burst_units = 19u;
+        const GcraRateLimiterSnapshot gc_s = to_gcra_rate_limiter_snapshot(real_gcra);
+        check(gc_s.rate_units == 500u && gc_s.debt_ns == 1234u && gc_s.remaining_burst_units == 19u,
+              "real GcraStats SFINAE parity");
+
+        sluice::control::AdaptiveControllerStats real_ac{};
+        real_ac.current_limit = 64u;
+        real_ac.prev_limit = 32u;
+        real_ac.fast_reserve = 16u;
+        real_ac.total_steps = 10u;
+        real_ac.total_applied = 4u;
+        real_ac.total_throttled = 6u;
+        const AdaptiveControllerSnapshot ac_s = to_adaptive_controller_snapshot(real_ac);
+        check(ac_s.current_limit == 64u && ac_s.prev_limit == 32u && ac_s.fast_reserve == 16u &&
+                  ac_s.total_steps == 10u && ac_s.total_applied == 4u && ac_s.total_throttled == 6u,
+              "real AdaptiveControllerStats SFINAE parity");
+    }
+#endif
 
     std::printf("PASS: test_telemetry_module_snapshots (prom=%zuB, otlp_json=%zuB, otlp_pb=%zuB, pf=%zuB)\n",
                 prom.size(), otlp_json.size(), otlp_pb.size(), batch_pf.size());

@@ -191,7 +191,11 @@ public:
                 if (initialized_) {
                     smoothed_limit_ = reduced;
                 }
-                return detail::clamp_u64(static_cast<uint64_t>(reduced + 0.5), s.min_limit, s.max_limit);
+                const uint64_t reduced_u64 =
+                    (reduced >= static_cast<double>((std::numeric_limits<uint64_t>::max)()))
+                        ? s.max_limit
+                        : static_cast<uint64_t>(reduced + 0.5);
+                return detail::clamp_u64(reduced_u64, s.min_limit, s.max_limit);
             }
             return cur;
         }
@@ -272,6 +276,23 @@ private:
     double long_rtt_us_ = 0.0;
     double smoothed_limit_ = 0.0;
     bool initialized_ = false;
+};
+
+struct AdaptiveControllerStats {
+    uint64_t current_limit = 0u;
+    uint64_t prev_limit = 0u;
+    uint64_t min_limit = 0u;
+    uint64_t max_limit = 0u;
+    uint64_t fast_reserve = 0u;
+    double   observed_latency_us = 0.0;
+    uint64_t delta_samples = 0u;
+    uint64_t delta_overloaded = 0u;
+    uint64_t delta_deadline_expired = 0u;
+    uint64_t total_steps = 0u;
+    uint64_t total_applied = 0u;
+    uint64_t total_increases = 0u;
+    uint64_t total_decreases = 0u;
+    uint64_t total_throttled = 0u;
 };
 
 // ---------------------------------------------------------------------------
@@ -381,6 +402,12 @@ public:
         prev_wait_hist_ = init_wait_hist;
         last_step_ns_ = 0u;
         has_stepped_ = false;
+        stats_ = AdaptiveControllerStats{};
+        stats_.current_limit = (st_res->active_limit_k > 0u) ? st_res->active_limit_k : st_res->capacity_k;
+        stats_.prev_limit = stats_.current_limit;
+        stats_.min_limit = cfg.min_limit;
+        stats_.max_limit = cfg.max_limit;
+        stats_.fast_reserve = st_res->fast_reserve_k;
         valid_ = true;
         return sluice::cxx::Status::ok();
     }
@@ -389,12 +416,25 @@ public:
         policy_.reset();
         has_stepped_ = false;
         last_step_ns_ = 0u;
+        stats_.delta_samples = 0u;
+        stats_.delta_overloaded = 0u;
+        stats_.delta_deadline_expired = 0u;
+        stats_.observed_latency_us = 0.0;
+        stats_.total_steps = 0u;
+        stats_.total_applied = 0u;
+        stats_.total_increases = 0u;
+        stats_.total_decreases = 0u;
+        stats_.total_throttled = 0u;
     }
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const AdaptiveLaneConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const Policy& policy() const noexcept { return policy_; }
     [[nodiscard]] Policy& policy() noexcept { return policy_; }
+    /// Returns cumulative controller statistics.
+    /// Synchronization: not internally locked; must be called serialized with `step()` / `reset()`
+    /// (same control thread or external lock, matching AdaptiveLaneController's single-owner model).
+    [[nodiscard]] AdaptiveControllerStats stats() const noexcept { return stats_; }
 
     /// Caller-driven closed-loop control step. Never spawns hidden threads.
     /// Rejects illegal calls from wake_fn or TimerHeap threads with Error::would_deadlock.
@@ -411,7 +451,12 @@ public:
             cfg_.min_interval_ns > 0u &&
             now_ns >= last_step_ns_ &&
             (now_ns - last_step_ns_) < cfg_.min_interval_ns) {
+            ++stats_.total_throttled;
             AdaptiveLaneStep out{};
+            out.prev_limit = static_cast<uint32_t>(stats_.current_limit);
+            out.new_limit = static_cast<uint32_t>(stats_.current_limit);
+            out.new_fast_reserve = static_cast<uint32_t>(stats_.fast_reserve);
+            out.observed_latency_us = stats_.observed_latency_us;
             out.throttled = true;
             return out;
         }
@@ -501,7 +546,23 @@ public:
                 return set_st.error();
             }
             out.applied = true;
+            ++stats_.total_applied;
+            if (new_limit > cur_limit) {
+                ++stats_.total_increases;
+            } else if (new_limit < cur_limit) {
+                ++stats_.total_decreases;
+            }
         }
+        ++stats_.total_steps;
+        stats_.prev_limit = cur_limit;
+        stats_.current_limit = new_limit;
+        stats_.min_limit = eff_min;
+        stats_.max_limit = eff_max;
+        stats_.fast_reserve = new_reserve;
+        stats_.observed_latency_us = obs_us;
+        stats_.delta_samples = sig_delta.count;
+        stats_.delta_overloaded = d_overload;
+        stats_.delta_deadline_expired = d_expired;
         return out;
     }
 
@@ -519,6 +580,7 @@ private:
     uint64_t prev_overloaded_ = 0u;
     uint64_t prev_deadline_expired_ = 0u;
     uint64_t last_step_ns_ = 0u;
+    AdaptiveControllerStats stats_{};
     bool has_stepped_ = false;
     bool valid_ = false;
 };
@@ -618,6 +680,13 @@ public:
         prev_engine_exec_hist_ = init_engine_exec_hist;
         last_step_ns_ = 0u;
         has_stepped_ = false;
+        stats_ = AdaptiveControllerStats{};
+        stats_.current_limit = (st_res->total_bytes > 0) ? static_cast<uint64_t>(st_res->total_bytes) : 0u;
+        stats_.prev_limit = stats_.current_limit;
+        stats_.min_limit = static_cast<uint64_t>(cfg.min_budget_bytes);
+        stats_.max_limit = static_cast<uint64_t>(cfg.max_budget_bytes);
+        stats_.fast_reserve =
+            (st_res->fast_reserve_bytes > 0) ? static_cast<uint64_t>(st_res->fast_reserve_bytes) : 0u;
         valid_ = true;
         return sluice::cxx::Status::ok();
     }
@@ -626,12 +695,25 @@ public:
         policy_.reset();
         has_stepped_ = false;
         last_step_ns_ = 0u;
+        stats_.delta_samples = 0u;
+        stats_.delta_overloaded = 0u;
+        stats_.delta_deadline_expired = 0u;
+        stats_.observed_latency_us = 0.0;
+        stats_.total_steps = 0u;
+        stats_.total_applied = 0u;
+        stats_.total_increases = 0u;
+        stats_.total_decreases = 0u;
+        stats_.total_throttled = 0u;
     }
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const AdaptiveGateConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const Policy& policy() const noexcept { return policy_; }
     [[nodiscard]] Policy& policy() noexcept { return policy_; }
+    /// Returns cumulative controller statistics.
+    /// Synchronization: not internally locked; must be called serialized with `step()` / `reset()`
+    /// (same control thread or external lock, matching AdaptiveGateController's single-owner model).
+    [[nodiscard]] AdaptiveControllerStats stats() const noexcept { return stats_; }
 
     /// Caller-driven closed-loop control step. Never spawns hidden threads.
     /// Rejects illegal calls from wake_fn or TimerHeap threads with Error::would_deadlock.
@@ -648,7 +730,12 @@ public:
             cfg_.min_interval_ns > 0u &&
             now_ns >= last_step_ns_ &&
             (now_ns - last_step_ns_) < cfg_.min_interval_ns) {
+            ++stats_.total_throttled;
             AdaptiveGateStep out{};
+            out.prev_budget_bytes = static_cast<int64_t>(stats_.current_limit);
+            out.new_budget_bytes = static_cast<int64_t>(stats_.current_limit);
+            out.new_fast_reserve_bytes = static_cast<int64_t>(stats_.fast_reserve);
+            out.observed_latency_us = stats_.observed_latency_us;
             out.throttled = true;
             return out;
         }
@@ -749,7 +836,23 @@ public:
                 return set_st.error();
             }
             out.applied = true;
+            ++stats_.total_applied;
+            if (new_budget > gs.total_bytes) {
+                ++stats_.total_increases;
+            } else if (new_budget < gs.total_bytes) {
+                ++stats_.total_decreases;
+            }
         }
+        ++stats_.total_steps;
+        stats_.prev_limit = (gs.total_bytes > 0) ? static_cast<uint64_t>(gs.total_bytes) : 0u;
+        stats_.current_limit = static_cast<uint64_t>(new_budget);
+        stats_.min_limit = static_cast<uint64_t>(cfg_.min_budget_bytes);
+        stats_.max_limit = static_cast<uint64_t>(cfg_.max_budget_bytes);
+        stats_.fast_reserve = static_cast<uint64_t>(new_reserve);
+        stats_.observed_latency_us = obs_us;
+        stats_.delta_samples = sig_delta.count;
+        stats_.delta_overloaded = d_overload;
+        stats_.delta_deadline_expired = d_expired;
         return out;
     }
 
@@ -767,6 +870,7 @@ private:
     uint64_t prev_overloaded_ = 0u;
     uint64_t prev_deadline_expired_ = 0u;
     uint64_t last_step_ns_ = 0u;
+    AdaptiveControllerStats stats_{};
     bool has_stepped_ = false;
     bool valid_ = false;
 };

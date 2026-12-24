@@ -856,6 +856,232 @@ void test_http_borrowed_view_and_limits(cxx::Engine& eng, cxx::ByteGate& gate) n
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+void test_graceful_drain(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
+    // 1. DrainCoordinator state transitions & zero-inflight fast path
+    {
+        DrainCoordinator d0;
+        NET_TEST_CHECK(d0.state() == DrainState::running);
+        NET_TEST_CHECK(!d0.is_draining() && !d0.is_drained() && d0.inflight() == 0u);
+        NET_TEST_CHECK(d0.begin_drain(250u));
+        NET_TEST_CHECK(!d0.begin_drain(250u)); // idempotent
+        NET_TEST_CHECK(d0.state() == DrainState::drained);
+        NET_TEST_CHECK(d0.is_draining() && d0.is_drained());
+        NET_TEST_CHECK(!d0.try_enter());
+        NET_TEST_CHECK(d0.idle_cancel_token().is_cancelled());
+    }
+    {
+        DrainCoordinator d1;
+        auto g1 = d1.enter_guard();
+        auto g2 = d1.enter_guard();
+        NET_TEST_CHECK(g1.engaged() && g2.engaged() && d1.inflight() == 2u);
+        NET_TEST_CHECK(d1.begin_drain(1000u));
+        NET_TEST_CHECK(d1.state() == DrainState::draining && !d1.is_drained());
+        NET_TEST_CHECK(!d1.try_enter());
+        g1.release();
+        NET_TEST_CHECK(d1.inflight() == 1u && !d1.is_drained());
+        g2.release();
+        NET_TEST_CHECK(d1.inflight() == 0u && d1.is_drained());
+        NET_TEST_CHECK(d1.state() == DrainState::drained);
+    }
+
+    // 2. MetricsHealthRouter /readyz and drain-aware /healthz
+    {
+        DrainCoordinator drain;
+        MetricsHealthRouter router{};
+        router.drain = &drain;
+        router.fail_healthz_on_drain = true;
+
+        std::byte rbuf[256]{};
+        auto call_path = [&](const char* path) noexcept -> uint16_t {
+            HttpRequestView req{};
+            req.method = HttpMethod::get;
+            req.path = TextView::from_cstr(path);
+            HttpResponseWriter w(cxx::Span<std::byte>(rbuf, sizeof(rbuf)));
+            MetricsHealthRouter::handle(req, w, &router);
+            return w.status_code();
+        };
+
+        NET_TEST_CHECK(call_path("/readyz") == 200u);
+        NET_TEST_CHECK(call_path("/healthz") == 200u);
+        (void)drain.begin_drain(0u);
+        NET_TEST_CHECK(call_path("/readyz") == 503u);
+        NET_TEST_CHECK(call_path("/healthz") == 503u);
+        router.fail_healthz_on_drain = false;
+        NET_TEST_CHECK(call_path("/readyz") == 503u);
+        NET_TEST_CHECK(call_path("/healthz") == 200u);
+    }
+
+    // 3. Live HttpEndpointServer: idle keep-alive wakes immediately, in-flight finishes with
+    //    Connection: close, post-drain connection rejected with Error::engine_closing, and
+    //    NetLoop::drain_until_idle() returns timeout when busy and ok once drained.
+    {
+        NetLoop loop;
+        NET_TEST_CHECK(loop.init().has_value());
+        auto l = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+        NET_TEST_CHECK(l.has_value());
+
+        DrainCoordinator drain;
+        struct DrainCtx {
+            DrainCoordinator* drain = nullptr;
+            std::atomic<int> calls{0};
+        } dctx{&drain, 0};
+
+        auto handler = +[](const HttpRequestView& req, HttpResponseWriter& res, void* raw) noexcept {
+            auto* c = static_cast<DrainCtx*>(raw);
+            c->calls.fetch_add(1, std::memory_order_relaxed);
+            if (req.path.equals(TextView::literal("/trigger-drain"))) {
+                (void)c->drain->begin_drain(500u);
+            }
+            res.set_status(200u);
+            (void)res.append_body(TextView::literal("ok\n"));
+        };
+
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 2048u;
+        hcfg.max_response_bytes = 2048u;
+        hcfg.max_concurrent_conns = 4u;
+        hcfg.max_requests_per_conn = 8u;
+        hcfg.header_timeout_ms = 2000u;
+        hcfg.write_timeout_ms = 2000u;
+        hcfg.keepalive_idle_ms = 10000u; // 10s idle; drain must wake it immediately!
+        hcfg.enable_keep_alive = true;
+
+        HttpEndpointServer server(hcfg, handler, &dctx, &drain);
+        cxx::EngineRef eng_ref = eng.ref();
+
+        TcpStream srv1, cli1;
+        setup_tcp_pair(loop, *l, srv1, cli1);
+        TcpStream srv2, cli2;
+        setup_tcp_pair(loop, *l, srv2, cli2);
+
+        std::byte resp1[2048]{};
+        std::byte resp2[2048]{};
+        TaskRunner<cxx::Status> conn1;
+        TaskRunner<cxx::Status> conn2;
+        conn1.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv1), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp1, sizeof(resp1)), 0u));
+        conn2.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv2), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp2, sizeof(resp2)), 1u));
+
+        auto read_once = [](TcpStream& s, char* dst, std::size_t cap) noexcept
+            -> cxx::coro::ExpectedTask<std::size_t> {
+            co_return co_await s.async_read(
+                cxx::Span<std::byte>(reinterpret_cast<std::byte*>(dst), cap));
+        };
+
+        // Send req 1 on cli1 (keep-alive) -> receives Connection: keep-alive, then sits idle.
+        const TextView req_ka = TextView::literal("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        NET_TEST_CHECK(drive_task(loop, cli1.async_write_all(req_ka.as_bytes())).has_value());
+        char got1[512]{};
+        std::size_t n1 = 0u;
+        while (n1 < sizeof(got1) && std::strstr(got1, "\r\n\r\nok\n") == nullptr) {
+            auto r = drive_task(loop, read_once(cli1, got1 + n1, sizeof(got1) - 1u - n1));
+            NET_TEST_CHECK(r.has_value() && *r > 0u);
+            n1 += *r;
+        }
+        NET_TEST_CHECK(std::strstr(got1, "Connection: keep-alive") != nullptr);
+        NET_TEST_CHECK(!conn1.is_done());
+
+        // NetLoop::drain_until_idle with short 20ms timeout must return Error::timeout while active.
+        const cxx::Status busy_st = loop.drain_until_idle(20u, &drain, 5);
+        NET_TEST_CHECK(!busy_st && busy_st.error() == cxx::Error::timeout);
+
+        // Send /trigger-drain on cli2 -> handler calls drain.begin_drain():
+        //   - conn2 finishes cleanly with Connection: close
+        //   - idle conn1 wakes immediately (NOT after 10s!) and closes
+        const uint64_t t_drain0 = cxx::monotonic_now_ns();
+        const TextView req_tr = TextView::literal("GET /trigger-drain HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        NET_TEST_CHECK(drive_task(loop, cli2.async_write_all(req_tr.as_bytes())).has_value());
+        char got2[512]{};
+        std::size_t n2 = 0u;
+        while (n2 < sizeof(got2)) {
+            auto r = drive_task(loop, read_once(cli2, got2 + n2, sizeof(got2) - 1u - n2));
+            NET_TEST_CHECK(r.has_value());
+            if (*r == 0u) break;
+            n2 += *r;
+        }
+        NET_TEST_CHECK(std::strstr(got2, "200 OK") != nullptr);
+        NET_TEST_CHECK(std::strstr(got2, "Connection: close") != nullptr);
+
+        while (!conn1.is_done() || !conn2.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        const uint64_t elapsed_ms = (cxx::monotonic_now_ns() - t_drain0) / 1000000ULL;
+        NET_TEST_CHECK(elapsed_ms < 2000u); // Well under 10s keepalive_idle_ms!
+        NET_TEST_CHECK(conn1.take_result().has_value());
+        NET_TEST_CHECK(conn2.take_result().has_value());
+        NET_TEST_CHECK(drain.is_drained() && server.is_drained() && server.active_connections() == 0u);
+
+        // New connection after drain must reject immediately with Error::engine_closing.
+        TcpStream srv3, cli3;
+        setup_tcp_pair(loop, *l, srv3, cli3);
+        const cxx::Status rej = drive_task(loop, server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv3), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp1, sizeof(resp1)), 0u));
+        NET_TEST_CHECK(!rej && rej.error() == cxx::Error::engine_closing);
+
+        NET_TEST_CHECK(cli1.close().has_value());
+        NET_TEST_CHECK(cli2.close().has_value());
+        NET_TEST_CHECK(cli3.close().has_value());
+        NET_TEST_CHECK(l->close().has_value());
+        NET_TEST_CHECK(loop.drain_until_idle(500u, &drain).has_value());
+
+        // Regression (2-B1): arm an async read then close the descriptor outside poll_once().
+        // active_fds()/active_ops() drop to 0 while the cancellation completion sits in local_ready;
+        // drain_until_idle() MUST pump and deliver the completion before returning Status::ok().
+        {
+            auto l2 = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+            NET_TEST_CHECK(l2.has_value());
+            TcpStream s_srv, s_cli;
+            setup_tcp_pair(loop, *l2, s_srv, s_cli);
+            NET_TEST_CHECK(l2->close().has_value());
+            char rbuf[16]{};
+            TaskRunner<cxx::Expected<std::size_t, cxx::Error>> r_pend;
+            r_pend.start(read_once(s_srv, rbuf, sizeof(rbuf)));
+            NET_TEST_CHECK(loop.poll_once(0).has_value());
+            NET_TEST_CHECK(!r_pend.is_done());
+            // Close both ends outside poll_once -> cancellation completion enters local_ready queue.
+            NET_TEST_CHECK(s_srv.close().has_value());
+            NET_TEST_CHECK(s_cli.close().has_value());
+            NET_TEST_CHECK(loop.drain_until_idle(500u).has_value());
+            NET_TEST_CHECK(r_pend.is_done());
+            auto r_res = r_pend.take_result();
+            NET_TEST_CHECK(!r_res.has_value());
+        }
+
+        // Regression (BLOCK-2): with active_fds == 0 and active_ops == 0, a coroutine suspended
+        // on loop.cq_dispatcher() (active C slc_cq_t binding, then queued C CQ event after seal)
+        // MUST keep drain_until_idle() non-idle until drained, and allow clean loop.shutdown().
+        {
+            auto grp_r = cxx::TaskGroup::create(eng, cxx::LaneClass::fast, 0u);
+            NET_TEST_CHECK(grp_r.has_value());
+            auto wait_grp = [](cxx::TaskGroup& g, NetLoop& lp) noexcept
+                -> cxx::coro::ExpectedTask<void> {
+                co_return co_await cxx::coro::wait_drained(g, lp.cq_dispatcher());
+            };
+            TaskRunner<cxx::Status> g_task;
+            g_task.start(wait_grp(*grp_r, loop));
+            NET_TEST_CHECK(!g_task.is_done());
+
+            // Unsealed group holds active CQ binding + CoroCqUsageGuard -> must timeout, not ok!
+            const cxx::Status cq_busy = loop.drain_until_idle(15u);
+            NET_TEST_CHECK(!cq_busy && cq_busy.error() == cxx::Error::timeout);
+            NET_TEST_CHECK(!g_task.is_done());
+
+            // Seal group -> posts SLC_CQ_EVENT_GROUP_DRAINED into C slc_cq_t (0 active fds/ops).
+            // drain_until_idle() MUST pump poll_once() and resume g_task before returning ok.
+            NET_TEST_CHECK(grp_r->seal().has_value());
+            NET_TEST_CHECK(loop.drain_until_idle(500u).has_value());
+            NET_TEST_CHECK(g_task.is_done());
+            NET_TEST_CHECK(g_task.take_result().has_value());
+        }
+
+        NET_TEST_CHECK(loop.shutdown().has_value());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -935,6 +1161,11 @@ int main() {
     std::fprintf(stderr, "[framed_http] http regression (#5/#9/#10/#12b)\n");
     std::fflush(stderr);
     test_http_borrowed_view_and_limits(*eng, *gate);
+
+    // Graceful Drain (DrainCoordinator, /readyz & /healthz, keep-alive wake, NetLoop::drain_until_idle)
+    std::fprintf(stderr, "[framed_http] graceful drain\n");
+    std::fflush(stderr);
+    test_graceful_drain(*eng, *gate);
 
     std::printf("test_net_framed_http PASS\n");
     return 0;

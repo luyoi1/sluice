@@ -1,0 +1,685 @@
+/*
+ * Optional C++17 CPython C-API extension: sluice._telemetry_ext
+ *
+ * Wraps Sluice::telemetry (Prometheus text formatter, Perfetto .pftrace
+ * encoder & streaming writer, OTLP protobuf metrics/traces encoder) with:
+ * - {Py_mod_gil, Py_MOD_GIL_NOT_USED} (Python 3.13t/3.14t free-threaded safe)
+ * - -fno-exceptions -fno-rtti (zero C++ exceptions across CPython boundary)
+ * - Zero hidden background threads, zero built-in network push clients
+ * - Guarded snapshot reads via sluice._sluice_ext._C_API capsule (zero UAF)
+ */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+#include "_sluice_capi_bridge.h"
+
+#include <sluice/sluice_c.h>
+#include <sluice/telemetry/otlp.hpp>
+#include <sluice/telemetry/pftrace.hpp>
+#include <sluice/telemetry/prometheus.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifndef Py_TPFLAGS_IMMUTABLETYPE
+#  define Py_TPFLAGS_IMMUTABLETYPE 0
+#endif
+
+#define SLC_TEL_BASE_TPFLAGS \
+    (Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE)
+
+#define SLC_TEL_CFUNC(fn) ((PyCFunction)(void (*)(void))(fn))
+
+namespace {
+
+struct TelemetryModState {
+    std::atomic<const slc_py_c_api_t*> c_api;
+    PyTypeObject* pftrace_writer_type;
+};
+
+const slc_py_c_api_t* get_c_api(PyObject* mod) noexcept {
+    auto* st = static_cast<TelemetryModState*>(PyModule_GetState(mod));
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "telemetry module state is not initialized");
+        return nullptr;
+    }
+    const slc_py_c_api_t* cached = st->c_api.load(std::memory_order_acquire);
+    if (cached == nullptr) {
+        const void* ptr = PyCapsule_Import(SLC_PY_C_API_CAPSULE_NAME, 0);
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        const auto* api = static_cast<const slc_py_c_api_t*>(ptr);
+        if (api->version != SLC_PY_C_API_VERSION) {
+            PyErr_SetString(PyExc_RuntimeError, "sluice._sluice_ext._C_API version mismatch");
+            return nullptr;
+        }
+        st->c_api.store(api, std::memory_order_release);
+        cached = api;
+    }
+    return cached;
+}
+
+int parse_named_pairs(PyObject* seq_obj,
+                      const char* arg_name,
+                      std::vector<std::pair<std::string, PyObject*>>& out_pairs) {
+    if (seq_obj == nullptr || seq_obj == Py_None) {
+        return 0;
+    }
+    PyObject* seq = PySequence_Fast(seq_obj, "expected a sequence of (name, handle) pairs");
+    if (seq == nullptr) {
+        return -1;
+    }
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    out_pairs.reserve(static_cast<std::size_t>(n > 0 ? n : 0));
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+        PyObject* pair = PySequence_Fast(item, "each entry must be a 2-tuple (name, handle)");
+        if (pair == nullptr) {
+            Py_DECREF(seq);
+            return -1;
+        }
+        if (PySequence_Fast_GET_SIZE(pair) != 2) {
+            Py_DECREF(pair);
+            Py_DECREF(seq);
+            PyErr_Format(PyExc_ValueError, "%s entries must be (name, handle) 2-tuples", arg_name);
+            return -1;
+        }
+        PyObject* name_obj = PySequence_Fast_GET_ITEM(pair, 0);
+        PyObject* handle_obj = PySequence_Fast_GET_ITEM(pair, 1);
+        Py_ssize_t name_len = 0;
+        const char* name_ptr = PyUnicode_AsUTF8AndSize(name_obj, &name_len);
+        if (name_ptr == nullptr) {
+            Py_DECREF(pair);
+            Py_DECREF(seq);
+            return -1;
+        }
+        Py_INCREF(handle_obj);
+        out_pairs.emplace_back(std::string(name_ptr, static_cast<std::size_t>(name_len)),
+                               handle_obj);
+        Py_DECREF(pair);
+    }
+    Py_DECREF(seq);
+    return 0;
+}
+
+void decref_pairs(std::vector<std::pair<std::string, PyObject*>>& pairs) noexcept {
+    for (auto& p : pairs) {
+        Py_XDECREF(p.second);
+        p.second = nullptr;
+    }
+    pairs.clear();
+}
+
+int populate_snapshot(const slc_py_c_api_t* api,
+                      PyObject* eng_obj,
+                      PyObject* gates_obj,
+                      PyObject* lanes_obj,
+                      PyObject* committers_obj,
+                      PyObject* cqs_obj,
+                      sluice::telemetry::TelemetrySnapshot& snap) {
+    sluice::telemetry::TelemetrySnapshot::EngineEntry ee{};
+    ee.name = "default";
+    int has_lat = 0;
+    int has_drop = 0;
+    uint64_t dropped = 0u;
+    if (api->snapshot_engine(eng_obj, &ee.stats,
+                             &ee.latency.queue_wait, &ee.latency.exec,
+                             &has_lat, &dropped, &has_drop) < 0) {
+        return -1;
+    }
+    ee.has_latency = (has_lat != 0);
+    ee.has_trace_dropped = (has_drop != 0);
+    ee.trace_dropped_events = dropped;
+    snap.engines.push_back(std::move(ee));
+
+    std::vector<std::pair<std::string, PyObject*>> gate_pairs;
+    std::vector<std::pair<std::string, PyObject*>> lane_pairs;
+    std::vector<std::pair<std::string, PyObject*>> comm_pairs;
+    std::vector<std::pair<std::string, PyObject*>> cq_pairs;
+
+    int rc = 0;
+    if (parse_named_pairs(gates_obj, "gates", gate_pairs) < 0 ||
+        parse_named_pairs(lanes_obj, "lanes", lane_pairs) < 0 ||
+        parse_named_pairs(committers_obj, "committers", comm_pairs) < 0 ||
+        parse_named_pairs(cqs_obj, "cqs", cq_pairs) < 0) {
+        rc = -1;
+    }
+
+    for (std::size_t i = 0; rc == 0 && i < gate_pairs.size(); ++i) {
+        sluice::telemetry::TelemetrySnapshot::GateEntry ge{};
+        ge.name = gate_pairs[i].first;
+        int glat = 0;
+        if (api->snapshot_gate(gate_pairs[i].second, &ge.stats, &ge.wait_hist, &glat) < 0) {
+            rc = -1;
+            break;
+        }
+        ge.has_latency = (glat != 0);
+        snap.gates.push_back(std::move(ge));
+    }
+
+    for (std::size_t i = 0; rc == 0 && i < lane_pairs.size(); ++i) {
+        sluice::telemetry::TelemetrySnapshot::LaneEntry le{};
+        le.name = lane_pairs[i].first;
+        int llat = 0;
+        if (api->snapshot_lane(lane_pairs[i].second, &le.stats,
+                               &le.latency.wait, &le.latency.exec, &llat) < 0) {
+            rc = -1;
+            break;
+        }
+        le.has_latency = (llat != 0);
+        snap.lanes.push_back(std::move(le));
+    }
+
+    for (std::size_t i = 0; rc == 0 && i < comm_pairs.size(); ++i) {
+        sluice::telemetry::TelemetrySnapshot::CommitterEntry ce{};
+        ce.name = comm_pairs[i].first;
+        if (api->snapshot_committer(comm_pairs[i].second, &ce.stats) < 0) {
+            rc = -1;
+            break;
+        }
+        snap.committers.push_back(std::move(ce));
+    }
+
+    for (std::size_t i = 0; rc == 0 && i < cq_pairs.size(); ++i) {
+        sluice::telemetry::TelemetrySnapshot::CqEntry qe{};
+        qe.name = cq_pairs[i].first;
+        if (api->snapshot_cq(cq_pairs[i].second, &qe.stats) < 0) {
+            rc = -1;
+            break;
+        }
+        snap.cqs.push_back(std::move(qe));
+    }
+
+    decref_pairs(gate_pairs);
+    decref_pairs(lane_pairs);
+    decref_pairs(comm_pairs);
+    decref_pairs(cq_pairs);
+    return rc;
+}
+
+std::string apply_prom_prefix(const std::string& text, std::string_view prefix) {
+    if (prefix.empty() || prefix == "sluice") {
+        return text;
+    }
+    std::string out;
+    out.reserve(text.size() + 256u);
+    std::size_t pos = 0u;
+    while (pos < text.size()) {
+        std::size_t nl = text.find('\n', pos);
+        const std::size_t end = (nl == std::string::npos) ? text.size() : (nl + 1u);
+        std::string_view line(text.data() + pos, end - pos);
+        if (line.size() >= 14u && line.substr(0u, 14u) == "# HELP sluice_") {
+            out.append("# HELP ");
+            out.append(prefix);
+            out.push_back('_');
+            out.append(line.substr(14u));
+        } else if (line.size() >= 14u && line.substr(0u, 14u) == "# TYPE sluice_") {
+            out.append("# TYPE ");
+            out.append(prefix);
+            out.push_back('_');
+            out.append(line.substr(14u));
+        } else if (line.size() >= 7u && line.substr(0u, 7u) == "sluice_") {
+            out.append(prefix);
+            out.push_back('_');
+            out.append(line.substr(7u));
+        } else {
+            out.append(line);
+        }
+        pos = end;
+    }
+    return out;
+}
+
+/* ==========================================================================
+ * 1. render_prometheus
+ * ========================================================================== */
+PyObject* mod_render_prometheus(PyObject* mod, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("engine"),
+        const_cast<char*>("gates"),
+        const_cast<char*>("lanes"),
+        const_cast<char*>("committers"),
+        const_cast<char*>("cqs"),
+        const_cast<char*>("prefix"),
+        nullptr
+    };
+    PyObject* eng_obj = nullptr;
+    PyObject* gates_obj = Py_None;
+    PyObject* lanes_obj = Py_None;
+    PyObject* committers_obj = Py_None;
+    PyObject* cqs_obj = Py_None;
+    const char* prefix_cstr = "sluice";
+    Py_ssize_t prefix_len = 6;
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "O|$OOOOs#:render_prometheus", kwlist,
+            &eng_obj, &gates_obj, &lanes_obj, &committers_obj, &cqs_obj,
+            &prefix_cstr, &prefix_len)) {
+        return nullptr;
+    }
+
+    const slc_py_c_api_t* api = get_c_api(mod);
+    if (api == nullptr) {
+        return nullptr;
+    }
+
+    sluice::telemetry::TelemetrySnapshot snap{};
+    snap.time_unix_ns = slc_monotonic_now_ns();
+    if (populate_snapshot(api, eng_obj, gates_obj, lanes_obj, committers_obj, cqs_obj, snap) < 0) {
+        return nullptr;
+    }
+
+    std::string rendered;
+    const std::string_view prefix_sv(prefix_cstr, static_cast<std::size_t>(prefix_len));
+    Py_BEGIN_ALLOW_THREADS
+    rendered = sluice::telemetry::format_prometheus(snap);
+    if (!prefix_sv.empty() && prefix_sv != "sluice") {
+        rendered = apply_prom_prefix(rendered, prefix_sv);
+    }
+    Py_END_ALLOW_THREADS
+
+    return PyUnicode_FromStringAndSize(rendered.data(), static_cast<Py_ssize_t>(rendered.size()));
+}
+
+/* ==========================================================================
+ * 2. encode_pftrace & PftraceStreamWriter
+ * ========================================================================== */
+PyObject* mod_encode_pftrace(PyObject* mod, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("raw_trace_bytes"),
+        const_cast<char*>("process_name"),
+        nullptr
+    };
+    Py_buffer view{};
+    const char* proc_name = "sluice";
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "y*|$s:encode_pftrace", kwlist,
+            &view, &proc_name)) {
+        return nullptr;
+    }
+    (void)proc_name;
+    if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_ValueError,
+                        "raw_trace_bytes length must be a multiple of 64 bytes (sizeof(slc_trace_event_t))");
+        return nullptr;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
+    std::string encoded;
+    Py_BEGIN_ALLOW_THREADS
+    sluice::telemetry::PftraceBuilder builder;
+    if (count > 0u) {
+        std::vector<slc_trace_event_t> events(count);
+        std::memcpy(events.data(), view.buf, count * sizeof(slc_trace_event_t));
+        builder.add_events(events.data(), count);
+    }
+    encoded = builder.build();
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&view);
+    return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
+}
+
+struct PftraceWriterState {
+    std::mutex mu;
+    sluice::telemetry::PftraceStreamWriter writer;
+    std::size_t max_bytes = 0u;
+};
+
+struct PyPftraceStreamWriter {
+    PyObject_HEAD
+    PftraceWriterState* state;
+};
+
+int pfwriter_traverse(PyPftraceStreamWriter* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int pfwriter_clear(PyPftraceStreamWriter* self) {
+    return 0;
+}
+
+void pfwriter_dealloc(PyPftraceStreamWriter* self) {
+    PyObject_GC_UnTrack(self);
+    delete self->state;
+    self->state = nullptr;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* pfwriter_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyPftraceStreamWriter*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        self->state = nullptr;
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int pfwriter_init(PyPftraceStreamWriter* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("max_bytes"), nullptr};
+    Py_ssize_t max_bytes = 0;
+
+    if (self->state != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|n:PftraceStreamWriter", kwlist, &max_bytes)) {
+        return -1;
+    }
+    if (max_bytes < 0) {
+        PyErr_SetString(PyExc_ValueError, "max_bytes must be >= 0");
+        return -1;
+    }
+
+    auto* st = new (std::nothrow) PftraceWriterState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    st->max_bytes = static_cast<std::size_t>(max_bytes);
+    self->state = st;
+    return 0;
+}
+
+PyObject* pfwriter_write_raw(PyPftraceStreamWriter* self, PyObject* args) {
+    Py_buffer view{};
+    if (self->state == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTuple(args, "y*:write_raw", &view)) {
+        return nullptr;
+    }
+    if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_ValueError,
+                        "raw_trace_bytes length must be a multiple of 64 bytes");
+        return nullptr;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
+    std::size_t written = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(self->state->mu);
+    const auto* raw_ptr = static_cast<const uint8_t*>(view.buf);
+    for (std::size_t i = 0u; i < count; ++i) {
+        if (self->state->max_bytes > 0u &&
+            self->state->writer.data().size() >= self->state->max_bytes) {
+            break;
+        }
+        slc_trace_event_t ev{};
+        std::memcpy(&ev, raw_ptr + i * sizeof(slc_trace_event_t), sizeof(slc_trace_event_t));
+        self->state->writer.record_trace_event(ev);
+        ++written;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&view);
+    return PyLong_FromSize_t(written);
+}
+
+PyObject* pfwriter_flush(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
+    if (self->state == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
+        return nullptr;
+    }
+    std::string chunk;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(self->state->mu);
+    chunk = self->state->writer.take();
+    Py_END_ALLOW_THREADS
+    return PyBytes_FromStringAndSize(chunk.data(), static_cast<Py_ssize_t>(chunk.size()));
+}
+
+PyObject* pfwriter_finish(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
+    if (self->state == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
+        return nullptr;
+    }
+    std::string chunk;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(self->state->mu);
+    chunk = self->state->writer.take();
+    self->state->writer.reset();
+    Py_END_ALLOW_THREADS
+    return PyBytes_FromStringAndSize(chunk.data(), static_cast<Py_ssize_t>(chunk.size()));
+}
+
+PyObject* pfwriter_reset(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
+    if (self->state == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(self->state->mu);
+    self->state->writer.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* pfwriter_size(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
+    if (self->state == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
+        return nullptr;
+    }
+    std::size_t sz = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(self->state->mu);
+    sz = self->state->writer.data().size();
+    Py_END_ALLOW_THREADS
+    return PyLong_FromSize_t(sz);
+}
+
+PyMethodDef pfwriter_methods[] = {
+    {"write_raw", SLC_TEL_CFUNC(pfwriter_write_raw), METH_VARARGS,
+     "Write 64-byte slc_trace_event_t records -> number of events written"},
+    {"flush", SLC_TEL_CFUNC(pfwriter_flush), METH_NOARGS,
+     "Drain buffered .pftrace bytes while keeping incremental track descriptor state"},
+    {"finish", SLC_TEL_CFUNC(pfwriter_finish), METH_NOARGS,
+     "Drain remaining .pftrace bytes and reset the stream writer"},
+    {"reset", SLC_TEL_CFUNC(pfwriter_reset), METH_NOARGS,
+     "Clear buffered bytes and descriptor cache"},
+    {"size", SLC_TEL_CFUNC(pfwriter_size), METH_NOARGS,
+     "Return current buffered byte count"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot pfwriter_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Bounded incremental Perfetto .pftrace stream writer (O(1) UUID cache)")},
+    {Py_tp_new, reinterpret_cast<void*>(pfwriter_new)},
+    {Py_tp_init, reinterpret_cast<void*>(pfwriter_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(pfwriter_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(pfwriter_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(pfwriter_clear)},
+    {Py_tp_methods, pfwriter_methods},
+    {0, nullptr}
+};
+
+PyType_Spec pfwriter_spec = {
+    "sluice._telemetry_ext.PftraceStreamWriter",
+    sizeof(PyPftraceStreamWriter),
+    0,
+    SLC_TEL_BASE_TPFLAGS,
+    pfwriter_slots
+};
+
+/* ==========================================================================
+ * 3. encode_otlp_metrics & encode_otlp_traces
+ * ========================================================================== */
+PyObject* mod_encode_otlp_metrics(PyObject* mod, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("engine"),
+        const_cast<char*>("gates"),
+        const_cast<char*>("lanes"),
+        const_cast<char*>("committers"),
+        const_cast<char*>("cqs"),
+        const_cast<char*>("service_name"),
+        nullptr
+    };
+    PyObject* eng_obj = nullptr;
+    PyObject* gates_obj = Py_None;
+    PyObject* lanes_obj = Py_None;
+    PyObject* committers_obj = Py_None;
+    PyObject* cqs_obj = Py_None;
+    const char* svc_name = "sluice";
+    Py_ssize_t svc_len = 6;
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "O|$OOOOs#:encode_otlp_metrics", kwlist,
+            &eng_obj, &gates_obj, &lanes_obj, &committers_obj, &cqs_obj,
+            &svc_name, &svc_len)) {
+        return nullptr;
+    }
+
+    const slc_py_c_api_t* api = get_c_api(mod);
+    if (api == nullptr) {
+        return nullptr;
+    }
+
+    sluice::telemetry::TelemetrySnapshot snap{};
+    snap.service_name.assign(svc_name, static_cast<std::size_t>(svc_len));
+    snap.time_unix_ns = slc_monotonic_now_ns();
+    if (populate_snapshot(api, eng_obj, gates_obj, lanes_obj, committers_obj, cqs_obj, snap) < 0) {
+        return nullptr;
+    }
+
+    std::string encoded;
+    Py_BEGIN_ALLOW_THREADS
+    encoded = sluice::telemetry::encode_otlp_metrics_protobuf(snap);
+    Py_END_ALLOW_THREADS
+
+    return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
+}
+
+PyObject* mod_encode_otlp_traces(PyObject* mod, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("raw_trace_bytes"),
+        const_cast<char*>("service_name"),
+        nullptr
+    };
+    Py_buffer view{};
+    const char* svc_name = "sluice";
+    Py_ssize_t svc_len = 6;
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "y*|$s#:encode_otlp_traces", kwlist,
+            &view, &svc_name, &svc_len)) {
+        return nullptr;
+    }
+    if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_ValueError,
+                        "raw_trace_bytes length must be a multiple of 64 bytes");
+        return nullptr;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
+    const std::string_view svc_sv(svc_name, static_cast<std::size_t>(svc_len));
+    std::string encoded;
+    Py_BEGIN_ALLOW_THREADS
+    std::vector<slc_trace_event_t> events(count);
+    if (count > 0u) {
+        std::memcpy(events.data(), view.buf, count * sizeof(slc_trace_event_t));
+    }
+    encoded = sluice::telemetry::encode_otlp_traces_protobuf(
+        events.empty() ? nullptr : events.data(), count, svc_sv);
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&view);
+    return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
+}
+
+PyMethodDef telemetry_methods[] = {
+    {"render_prometheus", SLC_TEL_CFUNC(mod_render_prometheus), METH_VARARGS | METH_KEYWORDS,
+     "Render lock-free Sluice snapshots as Prometheus text v0.0.4"},
+    {"encode_pftrace", SLC_TEL_CFUNC(mod_encode_pftrace), METH_VARARGS | METH_KEYWORDS,
+     "Encode raw 64-byte slc_trace_event_t bytes as Perfetto .pftrace protobuf bytes"},
+    {"encode_otlp_metrics", SLC_TEL_CFUNC(mod_encode_otlp_metrics), METH_VARARGS | METH_KEYWORDS,
+     "Encode lock-free Sluice snapshots as OTLP ExportMetricsServiceRequest protobuf bytes"},
+    {"encode_otlp_traces", SLC_TEL_CFUNC(mod_encode_otlp_traces), METH_VARARGS | METH_KEYWORDS,
+     "Encode raw 64-byte slc_trace_event_t bytes as OTLP ExportTraceServiceRequest protobuf bytes"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+/* ==========================================================================
+ * PEP 489 Module Initialization
+ * ========================================================================== */
+int telemetry_mod_exec(PyObject* mod) {
+    auto* st = static_cast<TelemetryModState*>(PyModule_GetState(mod));
+    if (st == nullptr) {
+        return -1;
+    }
+    new (&st->c_api) std::atomic<const slc_py_c_api_t*>(nullptr);
+    PyObject* tp = PyType_FromModuleAndSpec(mod, &pfwriter_spec, nullptr);
+    if (tp == nullptr) {
+        return -1;
+    }
+    st->pftrace_writer_type = reinterpret_cast<PyTypeObject*>(tp);
+    if (PyModule_AddObjectRef(mod, "PftraceStreamWriter", tp) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int telemetry_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
+    auto* st = static_cast<TelemetryModState*>(PyModule_GetState(mod));
+    if (st == nullptr) {
+        return 0;
+    }
+    Py_VISIT(st->pftrace_writer_type);
+    return 0;
+}
+
+int telemetry_mod_clear(PyObject* mod) {
+    auto* st = static_cast<TelemetryModState*>(PyModule_GetState(mod));
+    if (st == nullptr) {
+        return 0;
+    }
+    Py_CLEAR(st->pftrace_writer_type);
+    st->c_api.store(nullptr, std::memory_order_release);
+    return 0;
+}
+
+void telemetry_mod_free(void* mod) {
+    (void)telemetry_mod_clear(static_cast<PyObject*>(mod));
+}
+
+PyModuleDef_Slot telemetry_mod_slots[] = {
+    {Py_mod_exec, reinterpret_cast<void*>(telemetry_mod_exec)},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, nullptr}
+};
+
+PyModuleDef telemetry_module_def = {
+    PyModuleDef_HEAD_INIT,
+    "sluice._telemetry_ext",
+    "Optional C++17 telemetry exporters for Sluice (Prometheus, Perfetto .pftrace, OTLP).",
+    sizeof(TelemetryModState),
+    telemetry_methods,
+    telemetry_mod_slots,
+    telemetry_mod_traverse,
+    telemetry_mod_clear,
+    telemetry_mod_free
+};
+
+} // namespace
+
+PyMODINIT_FUNC PyInit__telemetry_ext(void) {
+    return PyModuleDef_Init(&telemetry_module_def);
+}

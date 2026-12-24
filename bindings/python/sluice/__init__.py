@@ -23,6 +23,7 @@ from ._sluice_ext import (
     OrderedCommitter,
     Permit,
     ResourceLane,
+    SLC_COMMITTER_WATCH_NEXT_ADVANCE,
     SLC_LANE_PRIO_DEFAULT,
     SluiceBusyError,
     SluiceCancelledError,
@@ -41,6 +42,20 @@ from ._sluice_ext import (
     monotonic_now_ns,
     thread_context_flags,
 )
+
+# Optional C++17 extensions (built only when SLUICE_BUILD_PYTHON_CONTROL / _TELEMETRY=ON).
+try:
+    from . import _control_ext as _control_ext
+except ImportError:
+    _control_ext = None  # type: ignore[assignment]
+
+try:
+    from . import _telemetry_ext as _telemetry_ext
+except ImportError:
+    _telemetry_ext = None  # type: ignore[assignment]
+
+HAS_CONTROL_EXT: bool = _control_ext is not None
+HAS_TELEMETRY_EXT: bool = _telemetry_ext is not None
 
 # Exact 64-byte slc_trace_event_t layout for Engine.drain_trace(raw=True).
 TRACE_EVENT_STRUCT_FORMAT = "<QQQQQIIIiBBBBBBBB"
@@ -237,11 +252,14 @@ __all__ = [
     "Engine",
     "ErrCode",
     "GroupState",
+    "HAS_CONTROL_EXT",
+    "HAS_TELEMETRY_EXT",
     "LaneClass",
     "Lease",
     "OrderedCommitter",
     "Permit",
     "ResourceLane",
+    "SLC_COMMITTER_WATCH_NEXT_ADVANCE",
     "SLC_LANE_PRIO_DEFAULT",
     "SluiceBusyError",
     "SluiceCancelledError",
@@ -266,6 +284,8 @@ __all__ = [
     "TracePrimitive",
     "WaitReason",
     "WakeReason",
+    "_control_ext",
+    "_telemetry_ext",
     "abi_version",
     "err_str",
     "monotonic_now_ns",

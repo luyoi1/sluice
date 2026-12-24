@@ -173,10 +173,27 @@ typedef struct py_ready_node_box_s {
     struct py_ready_node_box_s *next_retired;
 } py_ready_node_box_t;
 
-/* Heap-boxed one-shot CQ node for TaskGroup::notify_on_drained & Committer::watch_window. */
-typedef struct py_cq_node_box_s {
-    slc_cq_node_t node;
-} py_cq_node_box_t;
+/* Refcounted registry for SLUICE_1.9 multi-slot watch_window_ex boxes (zero cycles). */
+typedef struct py_cq_node_box_s py_cq_node_box_t;
+
+typedef struct py_watch_registry_s {
+    _Atomic uint32_t  refcnt;
+#if defined(_WIN32)
+    CRITICAL_SECTION  mu;
+#else
+    pthread_mutex_t   mu;
+#endif
+    py_cq_node_box_t *head;
+} py_watch_registry_t;
+
+/* Heap-boxed one-shot CQ node for TaskGroup::notify_on_drained & Committer::watch_window(_ex). */
+struct py_cq_node_box_s {
+    slc_cq_node_t             node;
+    slc_window_watch_token_t  token; /* 0 for SLUICE_1.8 / group_drained; non-zero for watch_window_ex */
+    py_watch_registry_t      *reg;   /* retained registry for watch_window_ex boxes; NULL otherwise */
+    py_cq_node_box_t         *prev;
+    py_cq_node_box_t         *next;
+};
 
 /* --------------------------------------------------------------------------
  * Wake transport context for CompletionQueue.
@@ -277,6 +294,7 @@ typedef struct py_committer_ctrl_s {
     py_cq_node_box_t     *watch_box;      /* active SLUICE_1.8 window-watch node box (if armed) */
     py_cq_ctrl_t         *watch_cq_ctrl;  /* retained CQ control block for active/last window watch */
     uint64_t              watch_gen;      /* monotonic generation for conditional disarm */
+    py_watch_registry_t  *watch_reg;      /* refcounted SLUICE_1.9 multi-slot watch box registry */
     py_commit_sink_buf_t  sink_buf;
 } py_committer_ctrl_t;
 
@@ -433,6 +451,7 @@ PySluiceOpBox *slc_py_op_box_new(sluice_mod_state_t *st, py_cq_ctrl_t *cq_ctrl,
                                  void *target_ctrl, uint64_t op_id, uint32_t kind);
 void slc_py_cq_retire_ready_box(py_cq_ctrl_t *cq_ctrl, py_ready_node_box_t *box);
 void slc_py_cq_drain_raw(py_cq_ctrl_t *cq_ctrl);
+void slc_py_cq_node_box_free(py_cq_node_box_t *box);
 
 /* Type specs initialized in sluice_mod_exec(). */
 extern PyType_Spec slc_py_gate_spec;

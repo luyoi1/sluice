@@ -378,7 +378,7 @@ void slc_py_cq_drain_raw(py_cq_ctrl_t *ctrl) {
                 evs[i].user_ctx != NULL) {
                 PyMem_RawFree((py_ready_node_box_t *)evs[i].user_ctx);
             } else if (cq_event_has_oneshot_node_box(&evs[i])) {
-                PyMem_RawFree((py_cq_node_box_t *)evs[i].user_ctx);
+                slc_py_cq_node_box_free((py_cq_node_box_t *)evs[i].user_ctx);
                 evs[i].user_ctx = NULL;
             } else if (cq_event_has_op_pin(&evs[i])) {
                 py_op_pin_t *pin = (py_op_pin_t *)evs[i].user_ctx;
@@ -744,7 +744,7 @@ static PyObject *cq_drain_impl(PySluiceCQ *self, Py_ssize_t max_events, Py_ssize
             continue;
         }
         if (cq_event_has_oneshot_node_box(ev)) {
-            PyMem_RawFree((py_cq_node_box_t *)ev->user_ctx);
+            slc_py_cq_node_box_free((py_cq_node_box_t *)ev->user_ctx);
             ev->user_ctx = NULL;
             continue;
         }
@@ -937,6 +937,28 @@ static PyObject *cq_begin_close(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) 
     Py_RETURN_NONE;
 }
 
+static PyObject *cq_close_and_quiesce(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    py_cq_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return Py_BuildValue("(OK)", Py_True, 0ULL);
+    }
+    uint64_t active_bindings = 0u;
+    slc_err_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = slc_cq_close_and_quiesce(ctrl->cq, &active_bindings);
+    Py_END_ALLOW_THREADS
+    atomic_store_explicit(&ctrl->cq_closed, 1u, memory_order_release);
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc == SLC_OK) {
+        return Py_BuildValue("(OK)", Py_True, (unsigned long long)active_bindings);
+    }
+    if (rc == SLC_ERR_BUSY) {
+        return Py_BuildValue("(OK)", Py_False, (unsigned long long)active_bindings);
+    }
+    return slc_py_set_err(st, rc, "slc_cq_close_and_quiesce");
+}
+
 static PyObject *cq_close(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     py_cq_ctrl_t *ctrl = self->ctrl;
@@ -1000,6 +1022,8 @@ static PyMethodDef cq_methods[] = {
     {"stats", SLC_PY_CFUNC(cq_stats), METH_NOARGS, "Return lock-free CompletionQueue stats dict"},
     {"begin_close", SLC_PY_CFUNC(cq_begin_close), METH_NOARGS,
      "Call slc_cq_close() without destroying yet (for AsyncCompletionQueue drain)"},
+    {"close_and_quiesce", SLC_PY_CFUNC(cq_close_and_quiesce), METH_NOARGS,
+     "Atomically close CQ and check exact quiesce -> (quiesced, active_bindings)"},
     {"close", SLC_PY_CFUNC(cq_close), METH_NOARGS,
      "Destroy CQ, verify Lifetime C, free retired nodes, and close wake fds"},
     {"__enter__", SLC_PY_CFUNC(cq_enter), METH_NOARGS, "Enter context manager"},

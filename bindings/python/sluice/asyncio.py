@@ -72,40 +72,228 @@ def _make_error(code: int) -> SluiceError:
     return exc
 
 
-class _Win32ProactorBridge:
-    """Wake bridge for Windows event loops without add_reader() (ProactorEventLoop).
+class _Win32RelayEntry:
+    __slots__ = ("entry_id", "sock_fd", "read_ev", "loop", "owner_ref")
 
-    Uses WSAEventSelect(FD_READ | FD_CLOSE) + WaitForMultipleObjects with a
-    dedicated stop event — zero extra sockets/ports, zero polling, and safe
-    shutdown with no kernel handle leaks.
+    def __init__(
+        self,
+        entry_id: int,
+        sock_fd: int,
+        read_ev: Any,
+        loop: asyncio.AbstractEventLoop,
+        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
+    ) -> None:
+        self.entry_id = entry_id
+        self.sock_fd = sock_fd
+        self.read_ev = read_ev
+        self.loop = loop
+        self.owner_ref = owner_ref
+
+
+class _Win32ProactorRelayShard:
+    """Single shared daemon relay thread multiplexing up to 63 CQs on Win32.
+
+    Win32 WaitForMultipleObjects supports at most MAXIMUM_WAIT_OBJECTS (64)
+    handles: slot 0 is a manual-reset ctrl_ev, slots 1..63 are per-CQ WSAEvents.
+    On unregister(), the caller signals ctrl_ev and waits on an ack_event set
+    by the relay thread at the top of its next loop iteration (after exiting
+    WaitForMultipleObjects and any WSAResetEvent), guaranteeing zero UAF and
+    zero kernel handle leaks when closing read_ev.
     """
 
+    _MAX_ENTRIES = 63
     _FD_READ = 0x01
     _FD_CLOSE = 0x20
     _WAIT_OBJECT_0 = 0x00000000
     _INFINITE = 0xFFFFFFFF
 
-    _ctypes: Any
-    _wintypes: Any
-    _ws2: Any
-    _k32: Any
-    _sock: int
-    _loop: asyncio.AbstractEventLoop
-    _owner_ref: weakref.ReferenceType[AsyncCompletionQueue]
-    _stop_lock: threading.Lock
-    _stopped: bool
-    _read_ev: Any
-    _stop_ev: Any
-    _thread: Optional[threading.Thread]
+    def __init__(self, ctypes_mod: Any, wintypes_mod: Any, ws2: Any, k32: Any) -> None:
+        self._ctypes = ctypes_mod
+        self._wintypes = wintypes_mod
+        self._ws2 = ws2
+        self._k32 = k32
+        self._lock = threading.Lock()
+        self._entries: dict[int, _Win32RelayEntry] = {}
+        self._pending_acks: list[threading.Event] = []
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = False
 
-    def __init__(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        sock_fd: int,
-        owner: AsyncCompletionQueue,
+        ctrl_ev = k32.CreateEventW(None, True, False, None)
+        if not ctrl_ev:
+            raise OSError(ctypes_mod.get_last_error(), "CreateEventW failed")
+        self._ctrl_ev: Any = ctrl_ev
+
+    @staticmethod
+    def _dispatch_readable(
+        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
     ) -> None:
-        if sys.platform != "win32":
-            raise RuntimeError("_Win32ProactorBridge is only supported on Windows")
+        owner = owner_ref()
+        if owner is not None and not owner.closed:
+            owner._on_readable()
+
+    def try_register(
+        self,
+        entry_id: int,
+        sock_fd: int,
+        loop: asyncio.AbstractEventLoop,
+        owner: AsyncCompletionQueue,
+    ) -> bool:
+        read_ev = self._ws2.WSACreateEvent()
+        if not read_ev:
+            raise OSError(self._ctypes.get_last_error(), "WSACreateEvent failed")
+        rc = self._ws2.WSAEventSelect(sock_fd, read_ev, self._FD_READ | self._FD_CLOSE)
+        if rc != 0:
+            err = self._ctypes.get_last_error()
+            if not self._ws2.WSACloseEvent(read_ev):
+                self._k32.CloseHandle(read_ev)
+            raise OSError(err, "WSAEventSelect failed")
+
+        entry = _Win32RelayEntry(entry_id, sock_fd, read_ev, loop, weakref.ref(owner))
+        with self._lock:
+            if self._stopped or len(self._entries) >= self._MAX_ENTRIES:
+                # Shard full or already exited: clean up read_ev and let pool pick/create another.
+                if not owner._cq.closed:
+                    self._ws2.WSAEventSelect(sock_fd, None, 0)
+                if not self._ws2.WSACloseEvent(read_ev):
+                    self._k32.CloseHandle(read_ev)
+                return False
+            self._entries[entry_id] = entry
+            if self._thread is None:
+                thread = threading.Thread(
+                    target=self._relay_loop,
+                    name="sluice-cq-proactor-relay",
+                    daemon=True,
+                )
+                try:
+                    thread.start()
+                except BaseException:
+                    self._entries.pop(entry_id, None)
+                    if not owner._cq.closed:
+                        self._ws2.WSAEventSelect(sock_fd, None, 0)
+                    if not self._ws2.WSACloseEvent(read_ev):
+                        self._k32.CloseHandle(read_ev)
+                    raise
+                self._thread = thread
+            self._k32.SetEvent(self._ctrl_ev)
+        return True
+
+    def unregister(self, entry_id: int, cq_closed: bool = False) -> None:
+        ack: Optional[threading.Event] = None
+        with self._lock:
+            entry = self._entries.pop(entry_id, None)
+            if entry is None:
+                return
+            thread = self._thread
+            if (
+                not self._stopped
+                and thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                ack = threading.Event()
+                self._pending_acks.append(ack)
+                if self._ctrl_ev is not None:
+                    self._k32.SetEvent(self._ctrl_ev)
+
+        if ack is not None:
+            ack.wait()
+
+        # Relay thread is guaranteed to have exited WaitForMultipleObjects and
+        # any WSAResetEvent on entry.read_ev before setting ack.
+        if not cq_closed:
+            owner = entry.owner_ref()
+            if owner is not None and not owner._cq.closed:
+                self._ws2.WSAEventSelect(entry.sock_fd, None, 0)
+        if not self._ws2.WSACloseEvent(entry.read_ev):
+            self._k32.CloseHandle(entry.read_ev)
+
+    def _relay_loop(self) -> None:
+        handle_t = self._wintypes.HANDLE
+        wait_fn = self._k32.WaitForMultipleObjects
+        reset_wsa = self._ws2.WSAResetEvent
+        wait_ctrl = self._WAIT_OBJECT_0
+        infinite = self._INFINITE
+        ctrl_ev_to_close: Any = None
+
+        try:
+            while True:
+                with self._lock:
+                    if self._ctrl_ev is not None:
+                        self._k32.ResetEvent(self._ctrl_ev)
+                    acks = self._pending_acks
+                    self._pending_acks = []
+                    for ack in acks:
+                        ack.set()
+                    if not self._entries or self._ctrl_ev is None:
+                        self._thread = None
+                        self._stopped = True
+                        ctrl_ev_to_close = self._ctrl_ev
+                        self._ctrl_ev = None
+                        break
+                    snapshot = list(self._entries.values())
+                    ctrl_ev = self._ctrl_ev
+
+                n = 1 + len(snapshot)
+                handles = (handle_t * n)(ctrl_ev, *(e.read_ev for e in snapshot))
+                res = wait_fn(n, handles, False, infinite)
+                if res == wait_ctrl:
+                    continue
+                idx = int(res) - (wait_ctrl + 1)
+                if 0 <= idx < len(snapshot):
+                    entry = snapshot[idx]
+                    reset_wsa(entry.read_ev)
+                    owner = entry.owner_ref()
+                    dead = owner is None or owner.closed
+                    # Drop strong ref BEFORE call_soon_threadsafe() so queued Handle
+                    # never pins AsyncCompletionQueue.
+                    owner = None
+                    if dead or entry.loop.is_closed():
+                        continue
+                    try:
+                        entry.loop.call_soon_threadsafe(
+                            self._dispatch_readable, entry.owner_ref
+                        )
+                    except RuntimeError:
+                        continue
+                else:
+                    # WAIT_FAILED or unexpected return: unwind cleanly to avoid spin.
+                    with self._lock:
+                        acks = self._pending_acks
+                        self._pending_acks = []
+                        for ack in acks:
+                            ack.set()
+                        self._thread = None
+                        self._stopped = True
+                        ctrl_ev_to_close = self._ctrl_ev
+                        self._ctrl_ev = None
+                    break
+        finally:
+            with self._lock:
+                acks = self._pending_acks
+                self._pending_acks = []
+                for ack in acks:
+                    ack.set()
+                if not self._stopped:
+                    self._thread = None
+                    self._stopped = True
+                    ctrl_ev_to_close = self._ctrl_ev
+                    self._ctrl_ev = None
+            if ctrl_ev_to_close is not None:
+                self._k32.CloseHandle(ctrl_ev_to_close)
+
+
+class _Win32ProactorRelay:
+    """Process-wide shared Windows ProactorEventLoop relay pool (63 CQs/thread)."""
+
+    _pool_lock = threading.Lock()
+    _shards: list[_Win32ProactorRelayShard] = []
+    _next_entry_id = 1
+    _win_apis: Optional[tuple[Any, Any, Any, Any]] = None
+
+    @classmethod
+    def _get_win_apis(cls) -> tuple[Any, Any, Any, Any]:
+        if cls._win_apis is not None:
+            return cls._win_apis
         import ctypes
         from ctypes import wintypes
 
@@ -130,6 +318,8 @@ class _Win32ProactorBridge:
         k32.CreateEventW.restype = wintypes.HANDLE
         k32.SetEvent.argtypes = [wintypes.HANDLE]
         k32.SetEvent.restype = wintypes.BOOL
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.ResetEvent.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
         k32.WaitForMultipleObjects.argtypes = [
@@ -140,186 +330,116 @@ class _Win32ProactorBridge:
         ]
         k32.WaitForMultipleObjects.restype = wintypes.DWORD
 
-        self._ctypes = ctypes
-        self._wintypes = wintypes
-        self._ws2 = ws2
-        self._k32 = k32
-        self._sock = int(sock_fd)
-        self._loop = loop
-        self._owner_ref: weakref.ReferenceType[AsyncCompletionQueue] = weakref.ref(owner)
-        self._stop_lock = threading.Lock()
-        self._stopped = False
-        self._read_ev: Any = None
-        self._stop_ev: Any = None
-        self._thread: Optional[threading.Thread] = None
+        cls._win_apis = (ctypes, wintypes, ws2, k32)
+        return cls._win_apis
 
-        read_ev = ws2.WSACreateEvent()
-        if not read_ev:
-            raise OSError(ctypes.get_last_error(), "WSACreateEvent failed")
-        stop_ev = k32.CreateEventW(None, True, False, None)
-        if not stop_ev:
-            err = ctypes.get_last_error()
-            ws2.WSACloseEvent(read_ev)
-            raise OSError(err, "CreateEventW failed")
-
-        rc = ws2.WSAEventSelect(self._sock, read_ev, self._FD_READ | self._FD_CLOSE)
-        if rc != 0:
-            err = ctypes.get_last_error()
-            ws2.WSACloseEvent(read_ev)
-            k32.CloseHandle(stop_ev)
-            raise OSError(err, "WSAEventSelect failed")
-
-        self._read_ev = read_ev
-        self._stop_ev = stop_ev
-        # Use a staticmethod entry with copied local values so the running daemon
-        # thread holds NO strong reference to self (keeping __del__ reachable).
-        thread = threading.Thread(
-            target=self._wait_loop,
-            args=(
-                wintypes.HANDLE,
-                stop_ev,
-                read_ev,
-                k32.WaitForMultipleObjects,
-                ws2.WSAResetEvent,
-                self._WAIT_OBJECT_0,
-                self._WAIT_OBJECT_0 + 1,
-                self._INFINITE,
-                self._loop,
-                self._owner_ref,
-                self._dispatch_readable,
-            ),
-            name="sluice-cq-proactor-bridge",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except BaseException:
-            self._stopped = True
-            if not owner._cq.closed:
-                ws2.WSAEventSelect(self._sock, None, 0)
-            ws2.WSACloseEvent(read_ev)
-            k32.CloseHandle(stop_ev)
-            self._read_ev = None
-            self._stop_ev = None
-            raise
-        self._thread = thread
-
-    @staticmethod
-    def _dispatch_readable(
-        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
-    ) -> None:
-        owner = owner_ref()
-        if owner is not None and not owner.closed:
-            owner._on_readable()
-
-    @staticmethod
-    def _wait_loop(
-        handle_t: Any,
-        stop_ev: Any,
-        read_ev: Any,
-        wait_fn: Any,
-        reset_fn: Any,
-        wait_stop: int,
-        wait_read: int,
-        infinite: int,
+    @classmethod
+    def register(
+        cls,
+        sock_fd: int,
         loop: asyncio.AbstractEventLoop,
-        owner_ref: weakref.ReferenceType[AsyncCompletionQueue],
-        dispatch_fn: Callable[[weakref.ReferenceType[AsyncCompletionQueue]], None],
-    ) -> None:
-        handle_arr_t = handle_t * 2
-        handles = handle_arr_t(stop_ev, read_ev)
+        owner: AsyncCompletionQueue,
+    ) -> tuple[_Win32ProactorRelayShard, int]:
+        if sys.platform != "win32":
+            raise RuntimeError("_Win32ProactorRelay is only supported on Windows")
+        with cls._pool_lock:
+            apis = cls._get_win_apis()
+            entry_id = cls._next_entry_id
+            cls._next_entry_id += 1
+            # Prune stopped shards and try existing active shards.
+            live_shards: list[_Win32ProactorRelayShard] = []
+            for shard in cls._shards:
+                if not shard._stopped:
+                    live_shards.append(shard)
+            cls._shards = live_shards
 
-        while True:
-            res = wait_fn(2, handles, False, infinite)
-            if res == wait_stop:
-                return
-            if res != wait_read:
-                return
-            reset_fn(read_ev)
-            owner = owner_ref()
-            dead = owner is None or owner.closed
-            # Drop the strong ref BEFORE call_soon_threadsafe() so neither
-            # _write_to_self() nor the queued Handle pins AsyncCompletionQueue.
-            owner = None
-            if dead or loop.is_closed():
-                return
+            for shard in cls._shards:
+                if shard.try_register(entry_id, sock_fd, loop, owner):
+                    return shard, entry_id
+
+            shard = _Win32ProactorRelayShard(*apis)
             try:
-                loop.call_soon_threadsafe(dispatch_fn, owner_ref)
-            except RuntimeError:
-                return
+                registered = shard.try_register(entry_id, sock_fd, loop, owner)
+            except BaseException:
+                if shard._ctrl_ev is not None:
+                    shard._k32.CloseHandle(shard._ctrl_ev)
+                    shard._ctrl_ev = None
+                    shard._stopped = True
+                raise
+            if not registered:
+                if shard._ctrl_ev is not None:
+                    shard._k32.CloseHandle(shard._ctrl_ev)
+                    shard._ctrl_ev = None
+                    shard._stopped = True
+                raise RuntimeError("failed to register entry on fresh _Win32ProactorRelayShard")
+            cls._shards.append(shard)
+            return shard, entry_id
 
-    def stop(self) -> None:
-        with self._stop_lock:
+
+class _Win32ProactorBridge:
+    """Per-AsyncCompletionQueue handle bound to the shared _Win32ProactorRelay."""
+
+    __slots__ = ("_shard", "_entry_id", "_lock", "_stopped")
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        sock_fd: int,
+        owner: AsyncCompletionQueue,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._shard: Optional[_Win32ProactorRelayShard] = None
+        self._entry_id = 0
+        shard, entry_id = _Win32ProactorRelay.register(int(sock_fd), loop, owner)
+        self._shard = shard
+        self._entry_id = entry_id
+
+    def stop(self, *, cq_closed: bool = False) -> None:
+        with self._lock:
             if self._stopped:
                 return
             self._stopped = True
-            thread = self._thread
-            self._thread = None
-            read_ev = self._read_ev
-            self._read_ev = None
-            stop_ev = self._stop_ev
-            self._stop_ev = None
-            if stop_ev is not None:
-                self._k32.SetEvent(stop_ev)
-            if thread is not None and thread is not threading.current_thread():
-                thread.join()
-            if read_ev is not None:
-                owner = self._owner_ref()
-                if owner is not None and not owner._cq.closed:
-                    self._ws2.WSAEventSelect(self._sock, None, 0)
-                if not self._ws2.WSACloseEvent(read_ev):
-                    self._k32.CloseHandle(read_ev)
-            if stop_ev is not None:
-                self._k32.CloseHandle(stop_ev)
+            shard = self._shard
+            entry_id = self._entry_id
+            self._shard = None
+        if shard is not None:
+            shard.unregister(entry_id, cq_closed=cq_closed)
 
     def __del__(self) -> None:
         if getattr(self, "_stopped", True):
             return
-        thread = self._thread
-        if self._stop_ev is not None:
-            self._k32.SetEvent(self._stop_ev)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-            if thread.is_alive():
-                return
-        self._stopped = True
-        self._thread = None
-        # Skip WSAEventSelect in __del__ because _sock may already be closed.
-        if self._read_ev is not None:
-            # Fall back to CloseHandle if WSACloseEvent fails (e.g. after final WSACleanup()).
-            if not self._ws2.WSACloseEvent(self._read_ev):
-                self._k32.CloseHandle(self._read_ev)
-            self._read_ev = None
-        if self._stop_ev is not None:
-            self._k32.CloseHandle(self._stop_ev)
-            self._stop_ev = None
+        try:
+            self.stop(cq_closed=True)
+        except Exception:
+            pass
 
 
-class _WindowWatchCancelHandle:
-    """Generation-guarded cancel proxy for SLUICE_1.8 OrderedCommitter.watch_window()."""
+class _WindowWatchExCancelHandle:
+    """SLUICE_1.9 generational-token cancel proxy for OrderedCommitter.watch_window_ex()."""
 
-    __slots__ = ("_ac", "_committer", "_op_id", "_gen")
+    __slots__ = ("_ac", "_committer", "_op_id", "_token")
 
     def __init__(
         self,
         ac: AsyncCompletionQueue,
         committer: OrderedCommitter,
         op_id: int,
-        watch_gen: int,
+        token: int,
     ) -> None:
         self._ac = ac
         self._committer = committer
         self._op_id = op_id
-        self._gen = watch_gen
+        self._token = token
 
     def cancel(self) -> bool:
         if self._committer.closed:
             return False
-        disarmed = self._committer._disarm_window_watch_if_gen(self._gen)
-        if disarmed:
-            # Disarmed before firing: no CQ event will arrive for this op_id.
+        cancelled = self._committer.cancel_window_watch(self._token)
+        if cancelled:
+            # Cancelled before firing: no CQ event will arrive for this op_id.
             self._ac._inflight.pop(self._op_id, None)
-        return disarmed
+        return cancelled
 
 
 class AsyncCompletionQueue:
@@ -558,16 +678,23 @@ class AsyncCompletionQueue:
                 raise
         return int(await asyncio.shield(base_fut))
 
-    async def wait_committer_window(
+    async def watch_committer_window(
         self, committer: OrderedCommitter, target_ordinal: int
     ) -> None:
-        """Await SLUICE_1.8 one-shot window-entry for target_ordinal (0-polling)."""
+        """Await SLUICE_1.9 multi-slot window-entry for target_ordinal (0-polling).
+
+        Supports concurrent coroutines awaiting the same OrderedCommitter and
+        cancels selectively by generational token when a coroutine is cancelled.
+        Also accepts SLC_COMMITTER_WATCH_NEXT_ADVANCE to await the next advance.
+        """
         op_id = self._alloc_op_id()
-        armed, watch_gen = committer._watch_window_gen(int(target_ordinal), self._cq, op_id)
-        if not armed:
+        already_ready, token = committer.watch_window_ex(
+            int(target_ordinal), self._cq, op_id
+        )
+        if already_ready:
             return
         fut: asyncio.Future[Any] = self._loop.create_future()
-        cancel_handle = _WindowWatchCancelHandle(self, committer, op_id, watch_gen)
+        cancel_handle = _WindowWatchExCancelHandle(self, committer, op_id, token)
         self._inflight[op_id] = (cancel_handle, fut, committer, "committer_window")
 
         def _on_done(done_fut: asyncio.Future[Any]) -> None:
@@ -578,6 +705,8 @@ class AsyncCompletionQueue:
 
         fut.add_done_callback(_on_done)
         await fut
+
+    wait_committer_window = watch_committer_window
 
     def close(self) -> None:
         """Lifetime C teardown: check group regs -> cancel -> remove_reader -> close -> drain -> destroy."""

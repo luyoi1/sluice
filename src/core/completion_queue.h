@@ -43,10 +43,12 @@ static_assert(sizeof(std::atomic<uint32_t>) == 4u,
               "atomic<uint32_t> must be 4 bytes");
 static_assert(sizeof(std::atomic<CqLink*>) == sizeof(void*),
               "atomic<CqLink*> must match pointer size");
-static_assert(sizeof(CqLink) == 16u,
-              "CqLink must be 16 bytes");
-static_assert(sizeof(CqNode) == 48u,
-              "CqNode must be 48 bytes");
+static_assert((sizeof(void*) == 8u && sizeof(CqLink) == 16u) ||
+              (sizeof(void*) == 4u && sizeof(CqLink) == 12u),
+              "CqLink must be 16 bytes (64-bit) or 12 bytes (32-bit)");
+static_assert((sizeof(void*) == 8u && sizeof(CqNode) == 48u) ||
+              (sizeof(void*) == 4u && sizeof(CqNode) <= sizeof(slc_cq_node_t)),
+              "CqNode must be 48 bytes (64-bit) and fit in slc_cq_node_t (32-bit)");
 static_assert(alignof(CqNode) <= 8u,
               "CqNode alignment must not exceed 8 bytes");
 static_assert(offsetof(CqNode, link) == 0u,

@@ -705,8 +705,15 @@ private:
     uint64_t default_close_timeout_ms_ = kDefaultCloseTimeoutMs;
 };
 
-static_assert(sizeof(Engine) == sizeof(slc_engine_t) + sizeof(uint64_t),
-              "Engine size must equal pointer + uint64_t");
+namespace detail {
+struct EngineLayoutCheck {
+    slc_engine_t handle;
+    uint64_t timeout_ms;
+};
+} // namespace detail
+
+static_assert(sizeof(Engine) == sizeof(detail::EngineLayoutCheck),
+              "Engine size must match {slc_engine_t, uint64_t} layout");
 
 inline Expected<TrackedOpGuard, Error> TrackedOpGuard::begin(Engine& eng) noexcept {
     return begin(eng.native_handle());

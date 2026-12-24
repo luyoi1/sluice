@@ -1,6 +1,7 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -211,15 +212,30 @@ void test_cancel_close_race_during_armed_write(cxx::Engine& eng) noexcept {
     (void)srv->set_sndbuf(4096);
     (void)cli->set_rcvbuf(4096);
 
-    // Pre-fill kernel send buffer until try_write returns EAGAIN/busy.
+    // Pre-fill both srv's send buffer and cli's receive buffer until Error::busy persists
+    // (on macOS XNU loopback, a single EAGAIN can asynchronously drain into cli's auto-tuned
+    // receive buffer and let subsequent frames complete before close_and_begin_retire()).
     std::byte filler[4096]{};
     std::memset(filler, 0x5A, sizeof(filler));
-    for (int i = 0; i < 1024; ++i) {
+    bool saturated = false;
+    int busy_rounds = 0;
+    for (int i = 0; i < 4096; ++i) {
         auto fw = srv->try_write(cxx::Span<const std::byte>(filler, sizeof(filler)));
-        if (!fw.has_value() && fw.error() == cxx::Error::busy) {
-            break;
+        if (fw.has_value()) {
+            busy_rounds = 0;
+            continue;
         }
+        if (fw.error() == cxx::Error::busy) {
+            saturated = true;
+            if (++busy_rounds >= 10) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        NET_TEST_CHECK(false);
     }
+    NET_TEST_CHECK(saturated && busy_rounds >= 10);
 
     constexpr uint32_t kBurst = 8u;
     OrderedFrameWriter<RpcFrame, PoolFrameDeleter> writer;

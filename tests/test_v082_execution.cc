@@ -374,6 +374,9 @@ void test_deadlock_guards(Engine& eng, ex::ExecutionCqDispatcher& cq_disp) {
         Lease held = std::move(*held_exp);
 
         std::atomic<int> got_err{0};
+        std::atomic<bool> start_done{false};
+        std::atomic<bool> done{false};
+        std::atomic<int> result_status{0};
         ex::GateAcquireOpts opts{};
         opts.try_fast_path = false;
         opts.resume_engine = nullptr; // run downstream directly inside IN_CALLBACK
@@ -388,14 +391,43 @@ void test_deadlock_guards(Engine& eng, ex::ExecutionCqDispatcher& cq_disp) {
                   (void)l.reset();
               });
 
+        struct DirectRcvr {
+            std::atomic<bool>* done_flag;
+            std::atomic<int>*  status;
+
+            void set_value() noexcept {
+                status->store(1, std::memory_order_relaxed);
+                done_flag->store(true, std::memory_order_release);
+            }
+            void set_stopped() noexcept {
+                status->store(2, std::memory_order_relaxed);
+                done_flag->store(true, std::memory_order_release);
+            }
+            void set_error(Error) noexcept {
+                status->store(3, std::memory_order_relaxed);
+                done_flag->store(true, std::memory_order_release);
+            }
+            [[nodiscard]] ex::empty_env get_env() const noexcept { return {}; }
+        };
+
         std::thread releaser([&]() {
             wait_gate_waiter(gate);
+            // Wait until ex::start(op) returns (past T3 commit_pending_and_release_initiator)
+            // so held.reset() deterministically exercises direct IN_CALLBACK (T7), not T8.
+            while (!start_done.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
             CHECK(held.reset().has_value());
         });
 
-        const Status st = ex::sync_wait(std::move(sndr));
+        auto op = ex::connect(std::move(sndr), DirectRcvr{&done, &result_status});
+        ex::start(op);
+        start_done.store(true, std::memory_order_release);
+        while (!done.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
         releaser.join();
-        CHECK(st.has_value());
+        CHECK(result_status.load(std::memory_order_acquire) == 1);
         CHECK(got_err.load(std::memory_order_acquire) == 1);
         CHECK(gate.close().has_value());
     }

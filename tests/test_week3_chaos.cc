@@ -695,7 +695,15 @@ void run_scenario_c_lockfree_observer() {
     SLC_CHECK(poll_count.load(std::memory_order_relaxed) > 0u);
 
     slc_engine_stats_t es{};
-    SLC_CHECK(eng.stats(es) == SLC_OK);
+    const auto active_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    for (;;) {
+        const bool expired = (std::chrono::steady_clock::now() >= active_deadline);
+        SLC_CHECK(eng.stats(es) == SLC_OK);
+        if (es.active_tasks == 0u || expired) {
+            break;
+        }
+        std::this_thread::yield();
+    }
     SLC_CHECK(es.worker_count == 4u);
     SLC_CHECK(es.active_tasks == 0u);
     SLC_CHECK(es.completed_tasks >= kTotal);

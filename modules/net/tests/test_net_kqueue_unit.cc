@@ -563,23 +563,33 @@ void test_multithread_request_stop_and_stats_vs_shutdown() noexcept {
 }
 
 void test_large_timeout_ms_no_overflow() noexcept {
-    // Issue #72 #12a: INT64_MAX timeout_ms must not overflow ms->ns multiplication.
+    // Issue #72 #12a & Issue #101: Large timeout_ms must not overflow ms->ns multiplication
+    // and must not trigger EINVAL from Darwin XNU kevent() tv_sec limits.
+    const int64_t kTimeouts[] = {
+        100'000'001LL * 1000LL,     // > 100,000,000s (classic Darwin/BSD threshold)
+        10'000'000'000LL * 1000LL,  // > UINT32_MAX s without overflowing uint64_t ms->ns
+        std::numeric_limits<int64_t>::max(),
+    };
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
 
-    std::thread waker([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        loop.request_stop();
-    });
+    for (const int64_t timeout_ms : kTimeouts) {
+        std::thread waker([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            loop.request_stop();
+        });
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto p = loop.poll_once(std::numeric_limits<int64_t>::max());
-    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    waker.join();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto p = loop.poll_once(timeout_ms);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        waker.join();
 
-    NET_TEST_CHECK(p.has_value());
-    NET_TEST_CHECK(elapsed_ms >= 8);
+        NET_TEST_CHECK(p.has_value());
+        NET_TEST_CHECK(elapsed_ms >= 8);
+        loop.clear_stop();
+    }
+
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
@@ -618,23 +628,31 @@ void test_half_close_saturated_write_no_hup_spin() noexcept {
     (void)cli->set_rcvbuf(16384);
     NET_TEST_CHECK(cli->shutdown_write().has_value());
 
-    // Saturate srv's send buffer until try_write() returns Error::busy.
+    // Saturate both srv's send buffer and cli's receive buffer until Error::busy persists
+    // (on macOS XNU loopback, a single EAGAIN before a 5 ms sleep can drain into cli's
+    // auto-tuned receive buffer and leave srv writable again).
     static const std::byte kFill[16384]{};
     bool saturated = false;
     std::size_t filled_bytes = 0u;
-    for (int i = 0; i < 2048; ++i) {
+    int busy_rounds = 0;
+    for (int i = 0; i < 4096; ++i) {
         auto wr = srv->try_write(cxx::Span<const std::byte>(kFill, sizeof(kFill)));
         if (wr.has_value()) {
             filled_bytes += *wr;
+            busy_rounds = 0;
             continue;
         }
         if (wr.error() == cxx::Error::busy) {
             saturated = true;
-            break;
+            if (++busy_rounds >= 10) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
         }
         NET_TEST_CHECK(false);
     }
-    NET_TEST_CHECK(saturated);
+    NET_TEST_CHECK(saturated && busy_rounds >= 10);
 
     // Ensure the peer FIN / POLLHUP is delivered before timing.
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

@@ -34,7 +34,7 @@ static_assert(sizeof(CqRef) == sizeof(void*), "CqRef size");
 static_assert(sizeof(GroupRef) == sizeof(void*), "GroupRef size");
 static_assert(sizeof(OpHandle) == sizeof(void*), "OpHandle size");
 static_assert(sizeof(Lease) == 16u, "Lease size");
-static_assert(sizeof(Engine) == sizeof(void*) + sizeof(uint64_t), "Engine size");
+static_assert(sizeof(Engine) == sizeof(detail::EngineLayoutCheck), "Engine size");
 static_assert(sizeof(ByteGate) == sizeof(void*), "ByteGate size");
 static_assert(sizeof(ResourceLane) == sizeof(void*), "ResourceLane size");
 static_assert(sizeof(OrderedCommitter) == sizeof(void*), "OrderedCommitter size");

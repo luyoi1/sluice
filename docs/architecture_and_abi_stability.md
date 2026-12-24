@@ -147,7 +147,7 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_resize_lifecycle.py` | `SLUICE_1.5` online `try_resize_lease`, `set_budget`, and Token-Mode `set_limit` | 6 | 9 | 10 |
 | `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 5 | 5 | 11 |
 | `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, fork poison | 4 | 6 | 8 |
-| `formal/check_timer_heap.py` | `TimerHeap`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch | 4 | 6 | 8 |
+| `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |
 
 ### 4.2 Six Opt-In Module BFS Model Checkers (`modules/*/formal/`)
@@ -161,14 +161,12 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `modules/micro/formal/check_sharded_byte_cache.py` | `ShardedByteCache` `close()` vs `try_acquire()` CAS race & byte conservation |
 | `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` Dekker wakeup, changelist coalescing, Lifetime C teardown |
 
-### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (`tests/fuzz/`)
+### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (10 Harnesses)
 
-`tests/fuzz/fuzz_harness.h` provides a dual-mode `FuzzCursor` that runs deterministically via `Xoshiro256ss` in standard CTest builds and consumes raw `(data, size)` bytes under `libFuzzer`:
+`tests/fuzz/fuzz_harness.h` provides a dual-mode `FuzzCursor` that runs deterministically via `Xoshiro256ss` in standard CTest builds and consumes raw `(data, size)` bytes under `libFuzzer` / `.clusterfuzzlite/`:
 
-- `test_v081_fuzz_ordered_committer` (`tests/fuzz/fuzz_ordered_committer.cc`): 64-bit out-of-order ordinals, `MANUAL_PULL` backpressure, artifact ownership oracle.
-- `test_v081_fuzz_gate_lane` (`tests/fuzz/fuzz_gate_lane.cc`): interleaved `ByteGate` / `ResourceLane` acquire, shrink, resize, budget/limit updates, cancellation, and stats invariants.
-- `test_v081_fuzz_trace_ring` (`tests/fuzz/fuzz_trace_ring.cc`): concurrent producers, dynamic `trace_mask` toggles, wrap/drop accounting, and monotonic `event_seq` checks.
-- `test_v081_fuzz_cgroup_topology` (`tests/fuzz/fuzz_cgroup_topology.cc`): synthetic cgroup / topology parsing edge cases.
+- `tests/fuzz/` (8 core targets): `fuzz_ordered_committer.cc`, `fuzz_gate_lane.cc`, `fuzz_trace_ring.cc`, `fuzz_cgroup_topology.cc`, `fuzz_abi_negotiation.cc`, `fuzz_timer_core.cc`, `fuzz_group_core.cc`, `fuzz_priority_pool.cc`.
+- `modules/*/fuzz/` (2 module parser targets): `modules/telemetry/fuzz/fuzz_pftrace_otlp.cc` (Perfetto/OTLP wire framing) and `modules/net/fuzz/fuzz_http_framed_parser.cc` (framed/HTTP parser).
 
 ### 4.4 Standard Verification Gates
 

@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <linux/io_uring.h>
@@ -28,6 +29,47 @@
 #define __NR_io_uring_register 427
 #endif
 
+// Local fallbacks for modern io_uring constants (zero liburing or high-version header dependency).
+#ifndef IOSQE_FIXED_FILE
+#define IOSQE_FIXED_FILE (1U << 0)
+#endif
+#ifndef IORING_SETUP_R_DISABLED
+#define IORING_SETUP_R_DISABLED (1U << 6)
+#endif
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+#ifndef IORING_SQ_TASKRUN
+#define IORING_SQ_TASKRUN (1U << 2)
+#endif
+#ifndef IORING_ENTER_EXT_ARG
+#define IORING_ENTER_EXT_ARG (1U << 3)
+#endif
+#ifndef IORING_FEAT_EXT_ARG
+#define IORING_FEAT_EXT_ARG (1U << 8)
+#endif
+#ifndef IORING_REGISTER_FILES
+#define IORING_REGISTER_FILES 2U
+#endif
+#ifndef IORING_UNREGISTER_FILES
+#define IORING_UNREGISTER_FILES 3U
+#endif
+#ifndef IORING_REGISTER_FILES_UPDATE
+#define IORING_REGISTER_FILES_UPDATE 6U
+#endif
+#ifndef IORING_REGISTER_ENABLE_RINGS
+#define IORING_REGISTER_ENABLE_RINGS 12U
+#endif
+#ifndef IORING_REGISTER_SEND_MSG_RING
+#define IORING_REGISTER_SEND_MSG_RING 31U
+#endif
+#ifndef IORING_OP_MSG_RING
+#define IORING_OP_MSG_RING 40U
+#endif
+
 namespace sluice {
 namespace net {
 namespace {
@@ -38,6 +80,33 @@ static_assert(kInvalidReq == kInvalidSlot, "kInvalidReq must match kInvalidSlot"
 constexpr uint32_t kMaxPbufGroups = 4u;
 constexpr uint32_t kDefaultSqEntries = 256u;
 constexpr uint32_t kReqGenMask = 0x3FFFFFFFu; // Top 2 bits reserved (wake & cancel tag)
+constexpr uint8_t  kSlotAuxFixedRegistered = 1u << 0; // Stored in FdSlot::reserved[0]
+
+struct SluiceUringFilesUpdate {
+    uint32_t offset;
+    uint32_t resv;
+    uint64_t fds;
+};
+static_assert(sizeof(SluiceUringFilesUpdate) == 16u, "SluiceUringFilesUpdate ABI");
+
+struct SluiceKernelTimespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+static_assert(sizeof(SluiceKernelTimespec) == 16u, "SluiceKernelTimespec ABI");
+
+struct SluiceUringGeteventsArg {
+    uint64_t sigmask;
+    uint32_t sigmask_sz;
+    uint32_t pad;
+    uint64_t ts;
+};
+static_assert(sizeof(SluiceUringGeteventsArg) == 24u, "SluiceUringGeteventsArg ABI");
+
+inline bool env_flag_enabled(const char* name) noexcept {
+    const char* val = std::getenv(name);
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+}
 
 inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* params) noexcept {
     return static_cast<int>(::syscall(__NR_io_uring_setup, entries, params));
@@ -50,6 +119,18 @@ inline int sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete,
 
 inline int sys_io_uring_register(int fd, uint32_t opcode, void* arg, uint32_t nr_args) noexcept {
     return static_cast<int>(::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+}
+
+inline bool send_msg_ring_wake(int ring_fd) noexcept {
+    if (ring_fd < 0) {
+        return false;
+    }
+    struct io_uring_sqe msg{};
+    msg.opcode = IORING_OP_MSG_RING;
+    msg.fd = ring_fd;
+    msg.len = 0u;
+    msg.off = Reactor::kWakeUdata;
+    return sys_io_uring_register(-1, IORING_REGISTER_SEND_MSG_RING, &msg, 1u) == 0;
 }
 
 inline void write_eventfd_raw(int wake_efd) noexcept {
@@ -69,21 +150,27 @@ inline void write_eventfd_raw(int wake_efd) noexcept {
     }
 }
 
-inline void drain_eventfd_raw(int wake_efd) noexcept {
+inline bool drain_eventfd_check(int wake_efd) noexcept {
     if (wake_efd < 0) {
-        return;
+        return false;
     }
+    bool drained = false;
     uint64_t val = 0u;
     for (;;) {
         const ssize_t n = ::read(wake_efd, &val, sizeof(val));
         if (n > 0) {
+            drained = true;
             continue;
         }
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        return;
+        return drained;
     }
+}
+
+inline void drain_eventfd_raw(int wake_efd) noexcept {
+    (void)drain_eventfd_check(wake_efd);
 }
 
 inline uint32_t next_slot_generation(uint32_t g) noexcept {
@@ -222,6 +309,14 @@ struct UringState {
     ZeroCopyStats           zc_stats{};
     bool                    wake_armed = false;
     bool                    wake_multishot = false;
+    bool                    has_ext_arg = false;
+    bool                    ring_needs_enable = false;
+    bool                    want_msg_ring_wake = false;
+    bool                    pre_enable_wake_seen = false;
+    int32_t                 wake_efd_ref = -1;
+    std::atomic<bool>*      wake_pending_ptr = nullptr;
+    std::atomic<bool>       atomic_msg_ring_wake{false};
+    std::atomic<bool>       msg_ring_fallback_requested{false};
 
     InFlightReq*            reqs = nullptr;
     uint32_t                req_cap = 0u;
@@ -259,9 +354,99 @@ struct UringState {
                (__atomic_load_n(sq_kflags, __ATOMIC_RELAXED) & IORING_SQ_CQ_OVERFLOW) != 0u;
     }
 
+    bool needs_taskrun_enter() const noexcept {
+        return sq_kflags != nullptr &&
+               (__atomic_load_n(sq_kflags, __ATOMIC_RELAXED) &
+                (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0u;
+    }
+
+    bool update_fixed_file(int ring_fd, uint32_t slot_idx, int32_t fd) noexcept {
+        if (ring_fd < 0 || !caps.has_fixed_files || slot_idx >= caps.fixed_file_capacity) {
+            return false;
+        }
+        int32_t fds[1] = {fd};
+        SluiceUringFilesUpdate upd{};
+        upd.offset = slot_idx;
+        upd.resv = 0u;
+        upd.fds = reinterpret_cast<uint64_t>(&fds[0]);
+        return sys_io_uring_register(ring_fd, IORING_REGISTER_FILES_UPDATE, &upd, 1u) == 1;
+    }
+
+    bool probe_msg_ring_self(int ring_fd) noexcept {
+        if (!send_msg_ring_wake(ring_fd)) {
+            return false;
+        }
+        // In DEFER_TASKRUN mode, flush deferred task_work without submitting pending SQEs or blocking.
+        (void)sys_io_uring_enter(ring_fd, 0u, 0u, IORING_ENTER_GETEVENTS, nullptr, 0u);
+
+        const uint32_t mask = *cq_kring_mask;
+        uint32_t head = *cq_khead;
+        uint32_t tail = __atomic_load_n(cq_ktail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            (void)sys_io_uring_enter(ring_fd, 0u, 0u, IORING_ENTER_GETEVENTS, nullptr, 0u);
+            tail = __atomic_load_n(cq_ktail, __ATOMIC_ACQUIRE);
+        }
+        if (head != tail) {
+            const struct io_uring_cqe& first = cqes[head & mask];
+            if (first.user_data == Reactor::kWakeUdata && first.res >= 0) {
+                __atomic_store_n(cq_khead, head + 1u, __ATOMIC_RELEASE);
+                return true;
+            }
+            for (uint32_t cur = head; cur != tail; ++cur) {
+                const struct io_uring_cqe& cqe = cqes[cur & mask];
+                if (cqe.user_data == Reactor::kWakeUdata && cqe.res >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    int ensure_ring_enabled(int ring_fd) noexcept {
+        if (!ring_needs_enable) {
+            return 0;
+        }
+        if (ring_fd < 0) {
+            return -EBADF;
+        }
+        if (sys_io_uring_register(ring_fd, IORING_REGISTER_ENABLE_RINGS, nullptr, 0u) < 0) {
+            return -errno;
+        }
+        ring_needs_enable = false;
+
+        if (wake_pending_ptr != nullptr &&
+            wake_pending_ptr->load(std::memory_order_seq_cst)) {
+            pre_enable_wake_seen = true;
+        }
+
+        if (want_msg_ring_wake) {
+            if (probe_msg_ring_self(ring_fd)) {
+                caps.has_msg_ring_wake = true;
+                // Dekker publish: publish atomic_msg_ring_wake = true (seq_cst) BEFORE draining wake_efd.
+                atomic_msg_ring_wake.store(true, std::memory_order_seq_cst);
+                if (drain_eventfd_check(wake_efd_ref)) {
+                    pre_enable_wake_seen = true;
+                }
+            } else {
+                caps.has_msg_ring_wake = false;
+                atomic_msg_ring_wake.store(false, std::memory_order_release);
+                arm_wake_poll(wake_efd_ref);
+            }
+        } else {
+            arm_wake_poll(wake_efd_ref);
+        }
+        return 0;
+    }
+
     int flush_sq(int ring_fd, uint32_t min_complete = 0u, uint32_t enter_flags = 0u) noexcept {
         if (ring_fd < 0) {
             return -EBADF;
+        }
+        if (ring_needs_enable) {
+            const int erc = ensure_ring_enabled(ring_fd);
+            if (erc < 0) {
+                return erc;
+            }
         }
         const uint32_t to_submit = sq_unsubmitted;
         if (to_submit == 0u && min_complete == 0u && enter_flags == 0u) {
@@ -290,6 +475,39 @@ struct UringState {
             }
             return -err;
         }
+    }
+
+    int flush_sq_timed(int ring_fd, uint64_t timeout_ms) noexcept {
+        if (ring_fd < 0) {
+            return -EBADF;
+        }
+        if (ring_needs_enable) {
+            const int erc = ensure_ring_enabled(ring_fd);
+            if (erc < 0) {
+                return erc;
+            }
+        }
+        const uint32_t to_submit = sq_unsubmitted;
+        if (to_submit > 0u) {
+            __atomic_store_n(sq_ktail, sq_pending_tail, __ATOMIC_RELEASE);
+            sq_unsubmitted = 0u;
+        }
+        SluiceKernelTimespec ts{};
+        ts.tv_sec = static_cast<int64_t>(timeout_ms / 1000u);
+        ts.tv_nsec = static_cast<int64_t>((timeout_ms % 1000u) * 1000000u);
+        SluiceUringGeteventsArg arg{};
+        arg.sigmask = 0u;
+        arg.sigmask_sz = 0u;
+        arg.pad = 0u;
+        arg.ts = reinterpret_cast<uint64_t>(&ts);
+        const int rc = sys_io_uring_enter(
+            ring_fd, to_submit, 1u,
+            IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+            &arg, sizeof(arg));
+        if (rc >= 0) {
+            return rc;
+        }
+        return -errno;
     }
 
     uint32_t alloc_req() noexcept {
@@ -614,7 +832,14 @@ inline bool prepare_sqe_for_op(
     }
 
     sqe->user_data = req.user_data;
-    sqe->fd = slot.fd;
+    if (st.caps.has_fixed_files &&
+        (slot.reserved[0] & kSlotAuxFixedRegistered) != 0u &&
+        req.slot_idx < st.caps.fixed_file_capacity) {
+        sqe->flags |= IOSQE_FIXED_FILE;
+        sqe->fd = static_cast<int32_t>(req.slot_idx);
+    } else {
+        sqe->fd = slot.fd;
+    }
 
     switch (op.kind) {
     case IoOpKind::wait_readable:
@@ -744,13 +969,15 @@ void process_single_cqe(
     const struct io_uring_cqe& cqe) noexcept {
     const uint64_t udata = cqe.user_data;
 
-    // 1. eventfd wake CQE
+    // 1. Wake CQE (IORING_REGISTER_SEND_MSG_RING or eventfd POLL_ADD)
     if (udata == Reactor::kWakeUdata) {
-        drain_eventfd_raw(reactor.native_wake_fd());
-        reactor_add(wake_events_received, uint64_t{1u});
-        if ((cqe.flags & IORING_CQE_F_MORE) == 0u) {
-            st.wake_armed = false;
+        if (!st.caps.has_msg_ring_wake) {
+            drain_eventfd_raw(reactor.native_wake_fd());
+            if ((cqe.flags & IORING_CQE_F_MORE) == 0u) {
+                st.wake_armed = false;
+            }
         }
+        reactor_add(wake_events_received, uint64_t{1u});
         return;
     }
 
@@ -1126,10 +1353,39 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         }
     }
 
+    const bool force_legacy = env_flag_enabled("SLUICE_NET_URING_FORCE_LEGACY");
+    const bool want_defer =
+        !force_legacy &&
+        cfg.uring_tuning.enable_single_issuer_defer &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_DEFER");
+    const bool want_msg_ring =
+        !force_legacy &&
+        cfg.uring_tuning.enable_msg_ring_wake &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_MSG_RING");
+    const bool want_fixed_files =
+        !force_legacy &&
+        cfg.uring_tuning.enable_fixed_files &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_FIXED_FILES");
+
     struct io_uring_params params{};
-    params.flags = IORING_SETUP_CLAMP;
     const uint32_t req_sq = (cap < kDefaultSqEntries) ? kDefaultSqEntries : cap;
-    const int ring_fd = sys_io_uring_setup(req_sq, &params);
+    int ring_fd = -1;
+    bool using_single_issuer_defer = false;
+    if (want_defer) {
+        params.flags = IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER |
+                       IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED;
+        ring_fd = sys_io_uring_setup(req_sq, &params);
+        if (ring_fd >= 0) {
+            using_single_issuer_defer = true;
+        } else {
+            std::memset(&params, 0, sizeof(params));
+            params.flags = IORING_SETUP_CLAMP;
+            ring_fd = sys_io_uring_setup(req_sq, &params);
+        }
+    } else {
+        params.flags = IORING_SETUP_CLAMP;
+        ring_fd = sys_io_uring_setup(req_sq, &params);
+    }
     if (ring_fd < 0) {
         return detail::map_posix_errno(errno);
     }
@@ -1243,6 +1499,32 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     }
 
     st->probe_capabilities(ring_fd);
+    st->has_ext_arg = (params.features & IORING_FEAT_EXT_ARG) != 0u;
+    st->caps.has_single_issuer_defer = using_single_issuer_defer;
+    st->ring_needs_enable = using_single_issuer_defer;
+    st->want_msg_ring_wake = want_msg_ring;
+    st->wake_efd_ref = static_cast<int32_t>(efd);
+    st->wake_pending_ptr = &wake_pending_;
+
+    // Register fixed file table (legal while ring is R_DISABLED; silent fallback on failure).
+    if (want_fixed_files && cap > 0u) {
+        const uint32_t target_fixed =
+            (cfg.uring_tuning.fixed_file_table_size != 0u)
+                ? cfg.uring_tuning.fixed_file_table_size
+                : 4096u;
+        const uint32_t fixed_n = (cap < target_fixed) ? cap : target_fixed;
+        auto* init_fds = new (std::nothrow) int32_t[fixed_n];
+        if (init_fds != nullptr) {
+            for (uint32_t i = 0u; i < fixed_n; ++i) {
+                init_fds[i] = -1;
+            }
+            if (sys_io_uring_register(ring_fd, IORING_REGISTER_FILES, init_fds, fixed_n) == 0) {
+                st->caps.has_fixed_files = true;
+                st->caps.fixed_file_capacity = fixed_n;
+            }
+            delete[] init_fds;
+        }
+    }
 
     if (!cfg.external_slots.empty()) {
         slots_ = cfg.external_slots.data();
@@ -1250,6 +1532,9 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     } else {
         slots_ = new (std::nothrow) FdSlot[cap]{};
         if (slots_ == nullptr) {
+            if (st->caps.has_fixed_files) {
+                (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0u);
+            }
             delete[] st->reqs;
             st->unmap_rings();
             delete st;
@@ -1306,11 +1591,21 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
     closing_.store(false, std::memory_order_relaxed);
-    closed_.store(false, std::memory_order_release);
 
-    // Arm eventfd wake poll SQE immediately.
-    st->arm_wake_poll(wake_efd_.load(std::memory_order_relaxed));
-    (void)st->flush_sq(kq_fd_.load(std::memory_order_relaxed));
+    // For legacy (non-R_DISABLED) rings, probe msg_ring or arm eventfd wake poll immediately.
+    // For SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED rings, NEVER call io_uring_enter in init()
+    // so T_reactor can safely bind as the sole issuer on its first wait_and_dispatch() / flush_sq().
+    if (!st->ring_needs_enable) {
+        if (st->want_msg_ring_wake && st->probe_msg_ring_self(ring_fd)) {
+            st->caps.has_msg_ring_wake = true;
+            st->atomic_msg_ring_wake.store(true, std::memory_order_release);
+        } else {
+            st->arm_wake_poll(efd);
+            (void)st->flush_sq(ring_fd);
+        }
+    }
+
+    closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
 }
 
@@ -1351,7 +1646,9 @@ UringCapabilities Reactor::uring_capabilities() const noexcept {
     if (st == nullptr) {
         return UringCapabilities{};
     }
-    return st->caps;
+    UringCapabilities out = st->caps;
+    out.has_msg_ring_wake = st->atomic_msg_ring_wake.load(std::memory_order_acquire);
+    return out;
 }
 
 cxx::Status Reactor::configure_zero_copy(const ZeroCopyConfig& cfg) noexcept {
@@ -1546,8 +1843,22 @@ void Reactor::notify_wake() noexcept {
     // Coalesce redundant wakeups; seq_cst pairs with poll_once()'s Dekker store(false).
     if (!wake_pending_.exchange(true, std::memory_order_seq_cst)) {
         wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
-        // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
-        write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+        auto* st = static_cast<UringState*>(backend_state_);
+        if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_acquire)) {
+            const int32_t ring_fd = kq_fd_.load(std::memory_order_acquire);
+            if (!send_msg_ring_wake(ring_fd)) {
+                st->msg_ring_fallback_requested.store(true, std::memory_order_release);
+                write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+            }
+        } else {
+            // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
+            write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+            // Dekker check: if T_reactor enabled msg_ring and drained wake_efd right before
+            // our write_eventfd_raw(), also inject a msg_ring wake so it is never lost.
+            if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_seq_cst)) {
+                (void)send_msg_ring_wake(kq_fd_.load(std::memory_order_acquire));
+            }
+        }
     }
     inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
 }
@@ -1601,6 +1912,12 @@ cxx::Expected<uint32_t, cxx::Error> Reactor::register_fd(
     slot.reserved[0] = 0u;
     slot.reserved[1] = 0u;
     slot.reserved[2] = 0u;
+    auto* st = static_cast<UringState*>(backend_state_);
+    if (st != nullptr && st->caps.has_fixed_files && idx < st->caps.fixed_file_capacity) {
+        if (st->update_fixed_file(kq_fd_.load(std::memory_order_relaxed), idx, fd)) {
+            slot.reserved[0] = kSlotAuxFixedRegistered;
+        }
+    }
     out_gen = slot.generation;
     reactor_add(active_fds_, uint32_t{1u});
     return idx;
@@ -1615,6 +1932,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
         return cxx::Error::invalid_arg;
     }
     const int32_t fd = slot->fd;
+    const bool was_fixed = (slot->reserved[0] & kSlotAuxFixedRegistered) != 0u;
     IoOpNode* const r_op = slot->read_op;
     IoOpNode* const w_op = slot->write_op;
     slot->read_op = nullptr;
@@ -1707,7 +2025,8 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
                     st->unlink_cancel_retry(req_idx);
                 }
             }
-            (void)st->flush_sq(ring_fd);
+            (void)st->flush_sq(
+                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
             uint32_t cq_head = *st->cq_khead;
             const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
             if (cq_head == cq_tail) {
@@ -1728,6 +2047,12 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 
     cancel_and_reap(r_op);
     cancel_and_reap(w_op);
+
+    // Synchronously clear fixed file slot BEFORE closing the OS fd or recycling slot_idx,
+    // releasing the kernel's struct file reference and preventing fd reuse cross-slot bugs.
+    if (was_fixed && st != nullptr) {
+        (void)st->update_fixed_file(kq_fd_.load(std::memory_order_relaxed), slot_idx, -1);
+    }
 
     int32_t close_err = 0;
     const cxx::Status cst = SocketApi::close_raw(fd, close_err);
@@ -2145,14 +2470,35 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
     const int32_t wake_fd = wake_efd_.load(std::memory_order_relaxed);
     const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
 
+    if (st->ring_needs_enable) {
+        const int erc = st->ensure_ring_enabled(ring_fd);
+        if (erc < 0) {
+            return detail::map_posix_errno(-erc);
+        }
+    }
+
+    if (st->msg_ring_fallback_requested.load(std::memory_order_acquire)) {
+        st->atomic_msg_ring_wake.store(false, std::memory_order_seq_cst);
+        st->caps.has_msg_ring_wake = false;
+        st->msg_ring_fallback_requested.store(false, std::memory_order_relaxed);
+    }
+
+    if (st->pre_enable_wake_seen) {
+        st->pre_enable_wake_seen = false;
+        reactor_add(wake_events_received_, uint64_t{1u});
+        timeout_ms = 0;
+    }
+
     if (st->pending_cancel_retries > 0u) {
         (void)st->retry_pending_cancels(ring_fd);
     }
 
-    // Ensure eventfd wake poll is armed before potentially blocking.
-    st->arm_wake_poll(wake_fd);
+    // Ensure eventfd wake poll is armed before potentially blocking (only when msg_ring is inactive).
+    if (!st->caps.has_msg_ring_wake) {
+        st->arm_wake_poll(wake_fd);
+    }
 
-    if (st->cq_overflow()) {
+    if (st->needs_taskrun_enter()) {
         const int frc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
         if (frc < 0 && frc != -EINTR) {
             return detail::map_posix_errno(-frc);
@@ -2168,10 +2514,18 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             if (rc < 0 && rc != -EINTR) {
                 return detail::map_posix_errno(-rc);
             }
+        } else if (st->has_ext_arg) {
+            constexpr uint64_t kMaxExtMs =
+                static_cast<uint64_t>(std::numeric_limits<int>::max());
+            const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
+            const uint64_t clamped_ms = (req_ms > kMaxExtMs) ? kMaxExtMs : req_ms;
+            const int rc = st->flush_sq_timed(ring_fd, clamped_ms);
+            if (rc < 0 && rc != -EINTR && rc != -ETIME) {
+                return detail::map_posix_errno(-rc);
+            }
         } else {
-            // Bounded wait using poll() on ring_fd after flushing pending SQEs.
-            // Works on every kernel version without needing IORING_OP_TIMEOUT cleanup SQEs.
-            const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+            // Bounded wait fallback using poll() on ring_fd for older kernels without IORING_FEAT_EXT_ARG.
+            const uint32_t enter_flags = st->needs_taskrun_enter() ? IORING_ENTER_GETEVENTS : 0u;
             const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
             if (frc < 0 && frc != -EINTR) {
                 return detail::map_posix_errno(-frc);
@@ -2213,7 +2567,7 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
                         break;
                     }
                 }
-                if (st->cq_overflow()) {
+                if (st->needs_taskrun_enter()) {
                     const int ofrc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
                     if (ofrc < 0 && ofrc != -EINTR) {
                         return detail::map_posix_errno(-ofrc);
@@ -2222,7 +2576,11 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             }
         }
     } else {
-        const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+        const uint32_t enter_flags =
+            (st->needs_taskrun_enter() ||
+             (st->caps.has_single_issuer_defer && st->sq_unsubmitted > 0u))
+                ? IORING_ENTER_GETEVENTS
+                : 0u;
         const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
         if (frc < 0 && frc != -EINTR) {
             return detail::map_posix_errno(-frc);
@@ -2280,6 +2638,9 @@ void Reactor::finalize_close_kq() noexcept {
     const int32_t efd = wake_efd_.exchange(-1, std::memory_order_acq_rel);
     auto* st = static_cast<UringState*>(backend_state_);
     if (st != nullptr) {
+        if (st->caps.has_fixed_files && ring_fd >= 0) {
+            (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0u);
+        }
         st->free_pbuf_rings(ring_fd, /*unregister_kernel=*/true);
         delete[] st->reqs;
         st->reqs = nullptr;

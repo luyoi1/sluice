@@ -273,6 +273,11 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_net_cancel_close_stress PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_net_io_uring_modern tests/test_net_io_uring_modern.cc)
+        _sluice_net_configure_exe(test_net_io_uring_modern)
+        add_test(NAME test_net_io_uring_modern COMMAND test_net_io_uring_modern)
+        set_tests_properties(test_net_io_uring_modern PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
         add_executable(test_net_uring_high_max_fds tests/test_net_uring_high_max_fds.cc)
         _sluice_net_configure_exe(test_net_uring_high_max_fds)
         add_test(NAME test_net_uring_high_max_fds COMMAND test_net_uring_high_max_fds)

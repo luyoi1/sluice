@@ -79,6 +79,20 @@ public:
         write_varint(static_cast<uint64_t>(static_cast<int64_t>(val)));
     }
 
+    void write_sint32(uint32_t field_number, int32_t val) {
+        write_tag(field_number, 0u);
+        const uint32_t mask = (val < 0) ? 0xFFFFFFFFu : 0u;
+        const uint32_t zz = (static_cast<uint32_t>(val) << 1u) ^ mask;
+        write_varint(static_cast<uint64_t>(zz));
+    }
+
+    void write_sint64(uint32_t field_number, int64_t val) {
+        write_tag(field_number, 0u);
+        const uint64_t mask = (val < 0) ? 0xFFFFFFFFFFFFFFFFULL : 0u;
+        const uint64_t zz = (static_cast<uint64_t>(val) << 1u) ^ mask;
+        write_varint(zz);
+    }
+
     void write_bool(uint32_t field_number, bool val) {
         write_tag(field_number, 0u);
         write_varint(val ? 1u : 0u);
@@ -136,6 +150,17 @@ public:
 
     void write_message(uint32_t field_number, std::string_view serialized) {
         write_bytes(field_number, serialized.data(), serialized.size());
+    }
+
+    void write_packed_uint64(uint32_t field_number, const uint64_t* vals, std::size_t count) {
+        if (count == 0u) {
+            return;
+        }
+        WireWriter packed(count * 2u);
+        for (std::size_t i = 0u; i < count; ++i) {
+            packed.write_varint(vals[i]);
+        }
+        write_message(field_number, packed);
     }
 
     void write_packed_fixed64(uint32_t field_number, const uint64_t* vals, std::size_t count) {

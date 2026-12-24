@@ -583,6 +583,73 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         push_sum("sluice.control.adaptive.throttled", "Total steps skipped by min_interval_ns.", "1", std::move(thr));
     }
 
+    // --- CodelShedder (zero-coupling POD snapshot) ---
+    if (!snap.codel_shedders.empty()) {
+        std::vector<OtlpDataPoint> drop_st, drop_cnt, min_soj;
+        std::vector<OtlpDataPoint> deq, acc, shed, lifo, trans;
+        for (const auto& c : snap.codel_shedders) {
+            drop_st.push_back({{sa("shedder", c.name)}, c.stats.dropping ? 1 : 0});
+            drop_cnt.push_back({{sa("shedder", c.name)}, static_cast<int64_t>(c.stats.drop_count)});
+            min_soj.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.min_sojourn_ns)});
+            deq.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.total_dequeued)});
+            acc.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.total_accepted)});
+            shed.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.total_shed)});
+            lifo.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.total_lifo_preferred)});
+            trans.push_back({{sa("shedder", c.name)}, detail::clamp_u64_to_i64(c.stats.drop_transitions)});
+        }
+        push_gauge("sluice.control.codel.dropping", "1 if CodelShedder is dropping.", "1", std::move(drop_st));
+        push_gauge("sluice.control.codel.drop_count", "Current CoDel drop_count.", "1", std::move(drop_cnt));
+        push_gauge("sluice.control.codel.min_sojourn_ns", "Minimum sojourn time in current CoDel window.", "ns", std::move(min_soj));
+        push_sum("sluice.control.codel.dequeued", "Total items evaluated by CodelShedder.", "1", std::move(deq));
+        push_sum("sluice.control.codel.accepted", "Total items accepted by CodelShedder.", "1", std::move(acc));
+        push_sum("sluice.control.codel.shed", "Total items shed by CodelShedder.", "1", std::move(shed));
+        push_sum("sluice.control.codel.lifo_preferred", "Total LIFO recommendations emitted.", "1", std::move(lifo));
+        push_sum("sluice.control.codel.drop_transitions", "Total transitions into CoDel dropping state.", "1", std::move(trans));
+    }
+
+    // --- HedgeController (zero-coupling POD snapshot) ---
+    if (!snap.hedge_controllers.empty()) {
+        std::vector<OtlpDataPoint> tok, win, prim, allow, rej;
+        for (const auto& h : snap.hedge_controllers) {
+            tok.push_back({{sa("hedge", h.name)}, detail::clamp_u64_to_i64(h.stats.tokens_available)});
+            win.push_back({{sa("hedge", h.name)}, detail::clamp_u64_to_i64(h.stats.active_window_hedges)});
+            prim.push_back({{sa("hedge", h.name)}, detail::clamp_u64_to_i64(h.stats.primary_recorded)});
+            allow.push_back({{sa("hedge", h.name)}, detail::clamp_u64_to_i64(h.stats.hedges_allowed)});
+            rej.push_back({{sa("hedge", h.name)}, detail::clamp_u64_to_i64(h.stats.hedges_rejected)});
+        }
+        push_gauge("sluice.control.hedge.tokens_available", "Available hedge budget tokens.", "1", std::move(tok));
+        push_gauge("sluice.control.hedge.active_window_hedges", "Hedges admitted in current window.", "1", std::move(win));
+        push_sum("sluice.control.hedge.primary_recorded", "Total primary requests recorded.", "1", std::move(prim));
+        push_sum("sluice.control.hedge.allowed", "Total hedged requests allowed.", "1", std::move(allow));
+        push_sum("sluice.control.hedge.rejected", "Total hedged requests rejected.", "1", std::move(rej));
+    }
+
+    // --- IpcRing (zero-coupling POD snapshot) ---
+    if (!snap.ipc_rings.empty()) {
+        std::vector<OtlpDataPoint> cap, used, pclosed, cclosed, ep;
+        std::vector<OtlpDataPoint> fcom, bcom, fcon, bcon;
+        for (const auto& r : snap.ipc_rings) {
+            cap.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.data_capacity)});
+            used.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.used_bytes)});
+            pclosed.push_back({{sa("ring", r.name)}, r.stats.producer_closed ? 1 : 0});
+            cclosed.push_back({{sa("ring", r.name)}, r.stats.consumer_closed ? 1 : 0});
+            ep.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.epoch)});
+            fcom.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.frames_committed)});
+            bcom.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.bytes_committed)});
+            fcon.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.frames_consumed)});
+            bcon.push_back({{sa("ring", r.name)}, detail::clamp_u64_to_i64(r.stats.bytes_consumed)});
+        }
+        push_gauge("sluice.ipc.ring.data_capacity", "Configured ShmRing data capacity.", "By", std::move(cap));
+        push_gauge("sluice.ipc.ring.used_bytes", "Currently unread bytes in ShmRing.", "By", std::move(used));
+        push_gauge("sluice.ipc.ring.producer_closed", "1 if ShmRing producer is closed.", "1", std::move(pclosed));
+        push_gauge("sluice.ipc.ring.consumer_closed", "1 if ShmRing consumer is closed.", "1", std::move(cclosed));
+        push_gauge("sluice.ipc.ring.epoch", "ShmRing header epoch.", "1", std::move(ep));
+        push_sum("sluice.ipc.ring.frames_committed", "Total frames committed to ShmRing.", "1", std::move(fcom));
+        push_sum("sluice.ipc.ring.bytes_committed", "Total payload bytes committed to ShmRing.", "By", std::move(bcom));
+        push_sum("sluice.ipc.ring.frames_consumed", "Total frames consumed from ShmRing.", "1", std::move(fcon));
+        push_sum("sluice.ipc.ring.bytes_consumed", "Total payload bytes consumed from ShmRing.", "By", std::move(bcon));
+    }
+
     return metrics;
 }
 
@@ -1170,6 +1237,138 @@ inline std::string encode_otlp_traces_protobuf(const slc_trace_event_t* events,
     WireWriter req;
     req.write_message(1u, rs);
     return req.take();
+}
+
+// Serialize an HdrHistogram as an OTLP/Protobuf-wire ExportMetricsServiceRequest
+// containing a native OpenTelemetry ExponentialHistogram metric (zero third-party deps).
+// Field numbers verified against opentelemetry/proto/metrics/v1/metrics.proto:
+//   Metric.exponential_histogram = 10 (LEN)
+//   ExponentialHistogram: data_points = 1 (LEN), aggregation_temporality = 2 (varint)
+//   ExponentialHistogramDataPoint: attributes = 1 (LEN), start_time_unix_nano = 2 (f64),
+//     time_unix_nano = 3 (f64), count = 4 (f64), sum = 5 (double), scale = 6 (sint32),
+//     zero_count = 7 (f64), positive = 8 (Buckets LEN), min = 12 (double), max = 13 (double)
+//   Buckets: offset = 1 (sint32), bucket_counts = 2 (packed uint64 varints)
+template <uint8_t SubBucketBits, uint8_t MaxMagnitudeBits>
+inline std::string encode_exponential_histogram(
+    std::string_view name,
+    std::string_view description,
+    const HdrHistogram<SubBucketBits, MaxMagnitudeBits>& hist,
+    const std::initializer_list<PromLabel>& attributes = {},
+    std::string_view unit = "ns",
+    std::string_view service_name = "sluice",
+    uint64_t start_time_unix_ns = 0u,
+    uint64_t time_unix_ns = 0u) {
+    using HistT = HdrHistogram<SubBucketBits, MaxMagnitudeBits>;
+    const int32_t scale = static_cast<int32_t>(SubBucketBits > 0u ? (SubBucketBits - 1u) : 0u);
+    const double scale_factor = static_cast<double>(uint64_t{1u} << static_cast<unsigned>(scale));
+    const uint64_t zero_count = hist.bucket_count(0u);
+
+    bool has_pos = false;
+    int32_t min_k = 0;
+    int32_t max_k = 0;
+    uint64_t total_count = zero_count;
+
+    auto map_bucket_k = [&](std::size_t idx) noexcept -> int32_t {
+        const double v = static_cast<double>(HistT::bucket_midpoint(idx));
+        const double x = std::log2(v) * scale_factor;
+        return static_cast<int32_t>(std::ceil(x)) - 1;
+    };
+
+    for (std::size_t i = 1u; i < HistT::kBucketCount; ++i) {
+        const uint64_t c = hist.bucket_count(i);
+        if (c == 0u) {
+            continue;
+        }
+        total_count += c;
+        const int32_t k = map_bucket_k(i);
+        if (!has_pos) {
+            min_k = k;
+            max_k = k;
+            has_pos = true;
+        } else {
+            if (k < min_k) min_k = k;
+            if (k > max_k) max_k = k;
+        }
+    }
+
+    std::vector<uint64_t> pos_counts;
+    if (has_pos) {
+        pos_counts.assign(static_cast<std::size_t>(max_k - min_k) + 1u, 0u);
+        for (std::size_t i = 1u; i < HistT::kBucketCount; ++i) {
+            const uint64_t c = hist.bucket_count(i);
+            if (c == 0u) {
+                continue;
+            }
+            const int32_t k = map_bucket_k(i);
+            pos_counts[static_cast<std::size_t>(k - min_k)] += c;
+        }
+    }
+
+    WireWriter dp;
+    for (const auto& kv : attributes) {
+        otlp_detail::write_pb_kv_str(dp, 1u, kv.key, kv.value);
+    }
+    dp.write_fixed64(2u, start_time_unix_ns);
+    dp.write_fixed64(3u, time_unix_ns);
+    dp.write_fixed64(4u, total_count);
+    dp.write_double(5u, static_cast<double>(hist.sum()));
+    dp.write_sint32(6u, scale);
+    dp.write_fixed64(7u, zero_count);
+    if (has_pos) {
+        WireWriter buckets;
+        buckets.write_sint32(1u, min_k);
+        buckets.write_packed_uint64(2u, pos_counts.data(), pos_counts.size());
+        dp.write_message(8u, buckets);
+    }
+    if (total_count > 0u) {
+        dp.write_double(12u, static_cast<double>(hist.min_value()));
+        dp.write_double(13u, static_cast<double>(hist.max_value()));
+    }
+
+    WireWriter eh;
+    eh.write_message(1u, dp);
+    eh.write_uint32(2u, 2u); // AGGREGATION_TEMPORALITY_CUMULATIVE
+
+    WireWriter mw;
+    mw.write_string(1u, name);
+    mw.write_string(2u, description);
+    mw.write_string(3u, unit);
+    mw.write_message(10u, eh); // Metric.exponential_histogram = 10
+
+    WireWriter sm;
+    {
+        WireWriter scope;
+        scope.write_string(1u, "sluice.telemetry");
+        scope.write_string(2u, SLUICE_TELEMETRY_SCOPE_VERSION);
+        sm.write_message(1u, scope);
+    }
+    sm.write_message(2u, mw);
+
+    WireWriter res;
+    otlp_detail::write_pb_kv_str(res, 1u, "service.name", service_name);
+
+    WireWriter rm;
+    rm.write_message(1u, res);
+    rm.write_message(2u, sm);
+
+    WireWriter req;
+    req.write_message(1u, rm);
+    return req.take();
+}
+
+template <uint8_t SubBucketBits, uint8_t MaxMagnitudeBits>
+inline std::string encode_exponential_histogram(
+    std::string_view name,
+    std::string_view description,
+    const AtomicHdrHistogram<SubBucketBits, MaxMagnitudeBits>& hist,
+    const std::initializer_list<PromLabel>& attributes = {},
+    std::string_view unit = "ns",
+    std::string_view service_name = "sluice",
+    uint64_t start_time_unix_ns = 0u,
+    uint64_t time_unix_ns = 0u) {
+    return encode_exponential_histogram(name, description, hist.snapshot(),
+                                        attributes, unit, service_name,
+                                        start_time_unix_ns, time_unix_ns);
 }
 
 } // namespace telemetry

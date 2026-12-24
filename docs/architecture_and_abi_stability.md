@@ -1,6 +1,6 @@
 # Architecture & ABI Stability Guide
 
-This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.8` frozen at `v1.0.0` GA, 95 exported symbols, plus the additive extension rules governing future `SLUICE_1.9+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
+This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.9`, 100 exported symbols on `SOVERSION 1`, plus the additive extension rules governing future `SLUICE_1.10+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
 
 ---
 
@@ -30,14 +30,14 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Pure C99 ABI** | `Sluice::c` (`c_std_99`) | `include/sluice/sluice_c.h` | `-std=c99 -Werror` clean; zero STL/Asio; sole exported dynamic-symbol surface (`cmake/exports_whitelist.txt`, `cmake/sluice.lds`, `cmake/sluice.def`). |
 | **Core Runtime** | `sluice` (shared/static) | Internal `src/core/*.{h,cc}` | `PriorityPool`, `ByteGate`, `ResourceLane`, `OrderedCommitter`, `TaskGroup`, `CompletionQueue`, `TimerHeap`, `TraceRing`, `OpState`, `platform_thread`, `fork_guard`, `cgroup_topology`. Owns lock order, state machines, memory ordering, and cache-line layout. |
-| **First-Class C++17/20** | `Sluice::cxx` (`cxx_std_17`), `Sluice::cxx_coro` (`cxx_std_20`), `Sluice::execution` (`cxx_std_20`) | `include/sluice/cxx.hpp`, `include/sluice/cxx/*.hpp`, `include/sluice/execution.hpp` | **18 checked C++ public headers**: **16 core** `-fno-exceptions -fno-rtti` headers (strictly acyclic DAG verified by `tests/scripts/check_cxx_includes.py`) + **2 independent opt-in exception headers** (`cxx/exceptions.hpp`, `cxx/coro_exceptions.hpp`). |
+| **First-Class C++17/20/23** | `Sluice::cxx` (`cxx_std_17`), `Sluice::cxx_coro` (`cxx_std_20`), `Sluice::execution` (`cxx_std_20`) | `include/sluice/cxx.hpp`, `include/sluice/cxx/*.hpp`, `include/sluice/execution.hpp` | **19 checked C++ public headers**: **17 core** `-fno-exceptions -fno-rtti` headers (incl. C++23 `cxx/std_compat.hpp`, strictly acyclic DAG verified by `tests/scripts/check_cxx_includes.py`) + **2 independent opt-in exception headers** (`cxx/exceptions.hpp`, `cxx/coro_exceptions.hpp`). |
 | **Optional Adapters & Legacy** | `Sluice::asio` (`COMPONENTS Asio`), `Sluice::sluice` | `include/sluice/asio.hpp`, `include/sluice/sluice.hpp` | `Sluice::asio` is Standalone Asio header-only with **zero hidden background threads** and **zero `::asio::detail::` coupling**. `Sluice::sluice` preserves 100% backward compatibility with v0.1–v0.8 C++ callers. |
 
 **Platform boundary**: OS differences are confined to `platform_thread.{h,cc}`, `cgroup_topology.{h,cc}`, and `fork_guard.{h,cc}` across Linux (`x86_64` / `aarch64`), macOS (`arm64` Darwin), and Windows (`x64` MSVC / MinGW-w64).
 
 ---
 
-## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.8` & Additive `1.9+`)
+## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.9` & Additive `1.10+`)
 
 ### 2.1 Versioned Symbol Chain
 
@@ -53,14 +53,15 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.5` | +9 | 80 | Streaming/`MANUAL_PULL` `OrderedCommitter`, online `slc_gate_{set_budget,try_resize_lease}` & `slc_lane_set_limit`, `slc_thread_context_flags` |
 | `SLUICE_1.6` | +3 | 83 | `TraceRing` (`slc_engine_{set_trace_mask,get_trace_mask,drain_trace}`) |
 | `SLUICE_1.7` | +10 | 93 | Nanosecond `Timer` (`slc_monotonic_now_ns`, `slc_timer_{options_init,create,arm_after_ms,arm_at_ns,arm_op,cancel,destroy}`), `slc_cq_get_stats`, `slc_engine_get_latency` |
-| `SLUICE_1.8` | +2 | **95** | `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLC_CQ_EVENT_COMMITTER_WINDOW`) |
-| *`SLUICE_1.9+` (future)* | *additive* | *95 + N* | *Reserved next version node chained after `SLUICE_1.8`; must leave `SLUICE_1.0..1.8` untouched.* |
+| `SLUICE_1.8` | +2 | 95 | `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLC_CQ_EVENT_COMMITTER_WINDOW`) |
+| `SLUICE_1.9` | +5 | **100** | Multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`) |
+| *`SLUICE_1.10+` (future)* | *additive* | *100 + N* | *Reserved next version node chained after `SLUICE_1.9`; must leave `SLUICE_1.0..1.9` untouched.* |
 
-*(At `v1.0.0` GA, `SLUICE_1.0..1.8` are frozen: **95** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`. All future `SLUICE_1.9+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.8` in `cmake/sluice.lds`.)*
+*(At `v1.1.0-dev`, `SLUICE_1.0..1.9` export **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. All future `SLUICE_1.10+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
 
-### 2.2 Mandatory Rules for Adding `SLUICE_1.9+` or Any New Version Node
+### 2.2 Mandatory Rules for Adding `SLUICE_1.10+` or Any New Version Node
 
-1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.8` are immutable.
+1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.9` are immutable.
 2. **Keep all export tables in lockstep**: Add new symbols strictly under the new version node in `cmake/sluice.lds`, and update `cmake/exports_whitelist.txt`, `cmake/sluice.def`, `MACHO_CURRENT_VERSION`, `tests/abi/baseline/` (`abidw`/`abidiff`), and frozen ABI compatibility tests (`tests/abi/v1_0`..`v1_7`+, `tests/scripts/test_abi_1_0_compat.sh`).
 3. **Zero symbol-version creep**: Legacy `<sluice/sluice.hpp>`, `Sluice::asio`, and `SLUICE_1.0` paths inside `<sluice/cxx.hpp>` must bind exclusively to `@SLUICE_1.0` symbols (verified by `test_abi_1_0_compat.sh` Part 3b/3c and `check_asio_1_0_symbols.py`).
 4. **Release binary hygiene**: Verify with `tests/scripts/audit_symbols.sh` (including `--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, zero unexpected `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended writable global state) and `tests/scripts/check_abidiff.sh`.
@@ -73,7 +74,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.0.0` / `SLUICE_1.8`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.1.0-dev` / `SLUICE_1.9`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -83,10 +84,11 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 | `slc_engine_options_t` | `SLUICE_1.0`: `64 B` / `SLUICE_1.6`: `72 B` (64-bit) | `80 B` (64-bit) / `56 B` (32-bit, `SLUICE_1.7`) |
 | `slc_timer_options_t` | — | `32 B` (64-bit) / `24 B` (32-bit, `SLUICE_1.7`) |
 | `slc_op_attrs_t` | `SLUICE_1.3`: `40 B` | `48 B` (`SLUICE_1.6`) |
-| `slc_gate_options_t` | `SLUICE_1.3`: `56 B` | `64 B` (`SLUICE_1.4`) |
-| `slc_lane_options_t` | — | `40 B` |
+| `slc_gate_options_t` | `SLUICE_1.3`: `56 B`, `SLUICE_1.4`: `64 B` | `72 B` (`SLUICE_1.9`) |
+| `slc_lane_options_t` | `SLUICE_1.3`: `40 B` (64-bit) / `36 B` (32-bit) | `48 B` (64-bit) / `44 B` (32-bit, `SLUICE_1.9`) |
 | `slc_lane_permit_t` | — | `24 B` (64-bit, `SLUICE_1.4`) |
-| `slc_committer_options_t` | — | `88 B` (64-bit) / `64 B` (32-bit, `SLUICE_1.5`) |
+| `slc_committer_options_t` | `SLUICE_1.5`: `88 B` (64-bit) / `64 B` (32-bit) | `96 B` (64-bit) / `72 B` (32-bit, `SLUICE_1.9`) |
+| `slc_engine_batch_item_t` / `slc_committer_batch_item_t` | — | `40 B` / `16 B` (64-bit, `SLUICE_1.9`) |
 | `slc_latency_hist_t` | — | `224 B` |
 | `slc_gate_stats_t` | `SLUICE_1.1`: `80 B` | `112 B` (`SLUICE_1.3`) |
 | `slc_lane_stats_t` | `SLUICE_1.1`: `56 B`, `SLUICE_1.3`: `72 B` | `80 B` (`SLUICE_1.5`) |
@@ -101,7 +103,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 
 - **C++ wrapper layer**: Pinned inline primitives (`InPlaceTask`, `TaskNode`, `OpStorage`, `CqNode`, `ValueSlot`, `ValueOrderedCommitter::submit_in_place`, `TypedOrderedCommitter<T, NoopDeleter<T>>`) perform **0 heap allocations**.
 - **Compile-time enforcement**: Building with `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1` deletes heap-boxing overloads (`post_boxed`, `submit_boxed`).
-- **L0 prewarm & interposition**: Cross-DSO zero-`malloc`/`free` guarantees are verified via `dlsym` interposition (Linux) and `malloc_logger` (macOS `arm64`) on intrusive submission (`slc_engine_post_node` / `slc_group_submit_node`), prewarmed `TaskNode` / `ByteGate` lease-slot pools (default `64`, configurable via `prealloc_lease_slots`), and zero-alloc `GroupCancelSnapshotTable` intrusive overflow chaining (`ByteGate` and Token-Mode `ResourceLane`).
+- **L0 prewarm & interposition**: Cross-DSO zero-`malloc`/`free` guarantees are verified via `dlsym` interposition (Linux) and `malloc_logger` (macOS `arm64`) on intrusive submission (`slc_engine_post_node` / `slc_engine_post_batch` / `slc_group_submit_node`), prewarmed `TaskNode` / `ByteGate` lease-slot pools (default `64`, configurable via `prealloc_lease_slots`), `max_cancel_groups` preallocation (`SLUICE_1.9`), and zero-alloc `GroupCancelSnapshotTable` intrusive overflow chaining (`ByteGate` and Token-Mode `ResourceLane`).
 - **Cache-line isolation (`src/core/cacheline.h`)**: `kCacheLineBytes` is `128 B` on Apple Silicon (`arm64` Darwin), `powerpc64`, and `s390x`, and `64 B` on Linux `x86_64`/`aarch64` and Win64. Single-writer-under-mutex counters use `inc_stat_locked()` (relaxed load/store) to avoid unnecessary atomic RMW traffic while remaining race-free against concurrent `get_stats()` readers.
 
 ### 3.2 Universal Non-Blocking Callback & Worker-Wait Law
@@ -126,13 +128,13 @@ Sluice tracks execution context in `slc_thread_context_flags()` (`SLUICE_1.5`):
   2. *Cancellation*: `slc_op_cancel(op)` is safe anytime `slc_op_storage_t` is alive (returns `false` if already completed or fork-poisoned). L0 may access `slc_op_storage_t` while `slc_op_cancel(op)` runs.
   3. *Retirement*: Caller may reclaim `slc_op_storage_t` only after `complete_fn` / `done_cb` has been entered **and** every concurrent `slc_op_cancel(op)` call has returned.
 - **POSIX `fork()` Safety**: After `fork()`, inherited Engine handles are fork-poisoned in the child; APIs unwind cleanly with `SLC_ERR_FORK_POISONED` (no mutex acquisition in `slc_op_cancel`, zero writes in `TraceRing::emit()`), and the child must call `exec*()` or `_exit()`.
-- **`MANUAL_PULL` & `CompletionQueue` Three-Lifetime Retirement**: Releasing `user_ctx` or `wake_ctx` follows distinct fences — Lifetime A (node retirement via DONE pop / post-destroy FIFO fence), Lifetime B (host dispatch completion), and Lifetime C (`slc_cq_close()` + `slc_cq_destroy() == SLC_OK` proving `ww_ == 0`). See `include/sluice/sluice_c.h` and `KNOWN_LIMITATIONS.md` §15 for full details.
+- **`MANUAL_PULL` & `CompletionQueue` Three-Lifetime Retirement**: Releasing `user_ctx` or `wake_ctx` follows distinct fences — Lifetime A (node retirement via DONE pop / post-destroy FIFO fence), Lifetime B (host dispatch completion), and Lifetime C (`slc_cq_close()` + `slc_cq_destroy() == SLC_OK` or non-terminal `SLUICE_1.9` `slc_cq_close_and_quiesce() == SLC_OK` proving `active_bindings == 0 && ww_ == 0`). See `include/sluice/sluice_c.h` and `KNOWN_LIMITATIONS.md` §15 for full details.
 
 ---
 
 ## 4. Formal Verification & Deterministic Fuzz Stack
 
-Across the repository, Sluice maintains **15 exhaustive BFS model checkers** (**9 core** under `formal/` + **6 opt-in module** checkers under `modules/{control,coro_ext,micro,net}/formal/`), each supporting `--self-test` mutation probes.
+Across the repository, Sluice maintains **17 exhaustive BFS model checkers** (**9 core** + **8 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
 
 ### 4.1 Nine Core Exhaustive BFS Model Checkers (`formal/`)
 
@@ -143,23 +145,25 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_op_lifecycle.py` | End-to-end `ByteGate` / `ResourceLane` / Token Mode / `ACTIVE` deadline / CQ lifecycle (mirrors `op_lifecycle.tla`) | 24 | — | 12 |
 | `formal/check_byte_gate.py` | `ByteGateCore`: fast-reserve isolation, `try_resize_lease`, `GroupCancelSnapshotTable` + overflow chain, 2-pass group cancel | 4 | 7 | 10 |
 | `formal/check_task_group.py` | `GroupCore`: `Open → Sealed → Drained`, `cancel_seq_` seqlock microsteps, `MinOrdinalError`, fork/re-entry guards | 4 | 7 | 10 |
-| `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, one-shot window watch, 3-lifetime retire | 6 | 13 | 15 |
+| `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8`/`1.9` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, single/multi-slot generational window watch & ABA cancel, 3-lifetime retire | 7 | 17 | 17 |
 | `formal/check_resize_lifecycle.py` | `SLUICE_1.5` online `try_resize_lease`, `set_budget`, and Token-Mode `set_limit` | 6 | 9 | 10 |
-| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 5 | 5 | 11 |
-| `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, fork poison | 4 | 6 | 8 |
+| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, batched wakeup (`post_batch`), off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 6 | 5 | 13 |
+| `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, `close_and_quiesce`, fork poison | 5 | 7 | 9 |
 | `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |
 
-### 4.2 Six Opt-In Module BFS Model Checkers (`modules/*/formal/`)
+### 4.2 Eight Opt-In Module BFS Model Checkers (`modules/*/formal/`)
 
 | Script | Verified Module / Protocol |
 | :--- | :--- |
 | `modules/control/formal/check_control_fsm.py` | `CircuitBreaker` packed 64-bit atomic 3-state FSM (`CLOSED` / `OPEN` / `HALF_OPEN`) & `open_until_gen_` publication |
+| `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` structured concurrency join/cancel/exception propagation & zero-leak retirement |
 | `modules/coro_ext/formal/check_coro_select_lifecycle.py` | `SelectAwaiter` Two-Phase Claim-Before-Pop, `seq_cst` Dekker arm-vs-cancel, timer/ambient cancel guards |
 | `modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py` | `BatchRecvAwaiter` partial-batch preservation & `Watch<T>` final-update-before-close drain |
+| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), futex Dekker wake, untrusted header validation |
 | `modules/micro/formal/check_micro_deque.py` | `BoundedChaseLevDeque` + owner LIFO slot + 64-bit index wraparound |
 | `modules/micro/formal/check_sharded_byte_cache.py` | `ShardedByteCache` `close()` vs `try_acquire()` CAS race & byte conservation |
-| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` Dekker wakeup, changelist coalescing, Lifetime C teardown |
+| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, fixed-file slot recycle, Lifetime C teardown |
 
 ### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (10 Harnesses)
 
@@ -182,7 +186,7 @@ bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
 bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 bash tests/scripts/test_install_package.sh
 
-# Formal checkers — 9 core + 6 module (run changed subsystem(s) + --self-test)
+# Formal checkers — 9 core + 8 module (run changed subsystem(s) + --self-test)
 python3 formal/check_op_lifecycle.py --self-test
 python3 formal/check_byte_gate.py --self-test
 python3 formal/check_task_group.py --self-test
@@ -193,8 +197,10 @@ python3 formal/check_completion_queue.py --self-test
 python3 formal/check_timer_heap.py --self-test
 python3 formal/check_trace_ring.py --self-test
 python3 modules/control/formal/check_control_fsm.py --self-test
+python3 modules/coro_ext/formal/check_coro_scope_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_select_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py --self-test
+python3 modules/ipc/formal/check_ipc_ring.py --self-test
 python3 modules/micro/formal/check_micro_deque.py --self-test
 python3 modules/micro/formal/check_sharded_byte_cache.py --self-test
 python3 modules/net/formal/check_net_op_lifecycle.py --self-test

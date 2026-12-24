@@ -184,3 +184,15 @@ GCC 13.3.0 Release (`-O3 -DNDEBUG`), Linux `x86_64` (`4P/4L`), zero-copy lock-fr
 | 64 | **651** | **787** |
 | 4,096 | **634** | **880** |
 
+---
+
+## 5. Wave 4E — `modules/net` `io_uring` Multishot (`IORING_OP_ACCEPT` / `IORING_OP_RECV` Multishot)
+
+`net_linux_backend_bench --payload-bytes 65536 --pbuf-ring` (GCC 13.3.0 Release, Linux 6.18 `accept_mshot=1 recv_mshot=1`, 5,000 msgs):
+
+| Mode | Throughput (msg/s) | Bandwidth (MB/s) | RTT P50 (µs) | RTT P99 (µs) | Delta vs `--no-multishot` |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `io_uring(modern)+pbuf` (`--no-multishot`) | 19,640 | 2,455.05 | 44.29 | 154.39 | baseline |
+| **`io_uring(modern)+pbuf+mshot`** | **22,846** | **2,855.80** | **39.39** | **115.08** | **+16.3% msg/s, -25.5% P99** (`mshot(acc=1 rcv=20000 enobufs=0)`) |
+
+

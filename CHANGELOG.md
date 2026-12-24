@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] (v1.1.0-dev)
+
+Strictly additive `v1.1.0` development wave on **`SOVERSION 1`** (`SLUICE_1.9`, **100** exported C99 symbols, `MACHO_CURRENT_VERSION 1.9.0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`; zero breaking changes against the frozen `v1.0.0` GA `libabigail` baseline).
+
+### Added
+- **Wave 1 — Core `SLUICE_1.9` ABI (+5 symbols, 100 total), Modern `io_uring`, MicroPool Idle-First & Win32 High-Res Timer**:
+  - **Multi-Slot Generational Window Watch (`SLUICE_1.9`)**: Added `slc_committer_watch_window_ex` and `slc_committer_cancel_window_watch` (`slc_window_watch_token_t`, `SLC_COMMITTER_WATCH_NEXT_ADVANCE`, `slc_committer_options_t::max_window_watches` with 16 zero-alloc inline slots up to 4096 preallocated), ABA-safe token cancellation, and C++17/20 `OrderedCommitter::{watch_window_ex,cancel_window_watch}` wrappers.
+  - **Exact Non-Terminal CQ Quiesce (`SLUICE_1.9`)**: Added `slc_cq_close_and_quiesce` and C++ `CompletionQueue::close_and_quiesce()`, integrated into `basic_cq_asio_bridge::async_close_and_quiesce()` via `if constexpr (!DoFinalize)` (zero `SLUICE_1.9` symbol creep on `async_shutdown()` / `SLUICE_1.0..1.3` paths).
+  - **Preallocated Cancel Groups & Batched Submission (`SLUICE_1.9`)**: Added `max_cancel_groups` tail extensions on `slc_gate_options_t` (72B) and `slc_lane_options_t` (48B/44B), `slc_engine_post_batch` (`slc_engine_batch_item_t`) with amortized lock & wakeup, and `slc_committer_complete_batch` (`slc_committer_batch_item_t`).
+  - **Win32 High-Resolution `TimerHeap`**: Added `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + `WaitForMultipleObjects` wait path on Windows 10 1803+ with automatic fallback.
+  - **Modern Linux `io_uring` (`modules/net`)**: Enabled `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED` deferred ring enable, zero-`eventfd` `IORING_REGISTER_SEND_MSG_RING` cross-thread wakeup with Dekker handshake, and `IORING_REGISTER_FILES` 1:1 fixed-file slot sync.
+  - **`modules/micro` Idle-First Posting & Win32 Benchmarks**: Added Idle-First direct wakeup posting in `MicroPool` and fixed Win32 RSS/topology reporting in benchmarks.
+- **Wave 2 — C++26 `stdexec` Interop & Rust/Python `SLUICE_1.9` Bindings**:
+  - **`Sluice::execution` (`SLUICE_EXEC_STD_INTEROP`)**: Added dual-mode NVIDIA `stdexec` / C++26 `std::execution` interoperability in `include/sluice/execution.hpp`.
+  - **Rust Binding (`bindings/rust/`)**: Upgraded `sluice-sys` and `sluice` to all 100 `SLUICE_1.9` symbols, added `TokioCqDriver` watch/drained support and FFI microbenchmarks.
+  - **Python Binding (`bindings/python/`)**: Added `SLUICE_1.9` C11 support, Win32 shared CQ relay, and opt-in `sluice._control_ext` & `sluice._telemetry_ext` extensions.
+- **Wave 3 — New Opt-In `modules/ipc` (6th Module), AI Streaming Gateway Demo & Cross-Library Benchmarks**:
+  - **`modules/ipc` (`Sluice::ipc`, `-DSLUICE_BUILD_MODULE_IPC=ON`, default `OFF`)**: Zero-dependency cross-process shared-memory `ShmRegion`, 256B cache-line-isolated `ShmRing` (`kFrameFlagSkipWrap`, untrusted header validation, optional Linux futex wake), `IpcGateBridge`, `modules/ipc/formal/check_ipc_ring.py`, real `fork()` multi-process chaos tests, and `ipc_ring_bench`.
+  - **AI Streaming Gateway Showcase (`examples/ai_streaming_gateway_demo.cc`)**: End-to-end demo uniting `ByteGate`, Token-Mode `ResourceLane`, `Sluice::control`, `Sluice::ipc`, `SLUICE_1.9` `OrderedCommitter`, and `Sluice::telemetry`.
+  - **Isolated Cross-Library Benchmark Suite (`benchmarks/cross_lib/` & `docs/benchmarks/v110_linux_benchmark.md`)**: Benchmarks comparing Sluice against Standalone Asio, Tokio, `libuv`, `NVIDIA/stdexec`, and Python `asyncio`.
+- **Wave 4 — Opt-In Module Expansions, C++23 `std_compat`, & `io_uring` Multishot**:
+  - **`modules/control`**: Added `CodelShedder`, `BackoffPolicy` / `HedgeController`, and `WeightedFairQuota`.
+  - **`modules/coro_ext`**: Added zero-alloc `AsyncScope` (with `modules/coro_ext/formal/check_coro_scope_lifecycle.py`), `with_timeout` / `when_any`, and lazy `stream_ops`.
+  - **`modules/telemetry`**: Added zero-alloc `HdrHistogram`, OTLP `ExponentialHistogram`, and expanded module snapshots.
+  - **C++23 Compatibility (`include/sluice/cxx/std_compat.hpp`)**: Added C++23 `std::expected` / `std::span` interop, sender pipe operators (`|`), and C++23 test gates (**19** checked C++ headers: 17 core + 2 opt-in exception).
+  - **`modules/net` `io_uring` Multishot**: Added `IORING_ACCEPT_MULTISHOT` and `IORING_RECV_MULTISHOT` with `PBUF_RING` (+16.3% 64 KiB throughput / -25.5% P99 latency).
+  - **Formal BFS Suite**: Expanded to **17** exhaustive BFS model checkers (**9** core + **8** module, all with `--self-test`).
+
 ## [1.0.0] - 2026-12-24
 
 General Availability (`v1.0.0`) release executing the planned one-time **`SOVERSION 0 -> 1`** cut while preserving the entire **`SLUICE_1.0..1.8`** C99 symbol version chain (95 exports unchanged) and `MACHO_COMPATIBILITY_VERSION 1.0.0` (`MACHO_CURRENT_VERSION 1.8.0`). All future `1.x` releases remain permanently on `SOVERSION 1` with strictly additive symbol versions (`SLUICE_1.9+`).

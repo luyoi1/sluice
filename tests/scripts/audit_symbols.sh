@@ -229,7 +229,7 @@ audit_one_so() {
   local wl="$2"
   local expect_pass="$3"        # "pass" or "fail"
   local ver_suffix="$4"         # e.g. "@@SLUICE_1.0"
-  local expected_soname="${5:-libsluice.so.0}"
+  local expected_soname="${5:-libsluice.so.1}"
   local check_ver_needs="${6:-0}"
   local max_glibc="${7:-}"
   local max_glibcxx="${8:-}"
@@ -252,7 +252,7 @@ audit_one_so() {
 
   local failed=0
 
-  # 0. Verify DT_SONAME matches expected soname (e.g. libsluice.so.0)
+  # 0. Verify DT_SONAME matches expected soname (e.g. libsluice.so.1)
   if [[ -n "$expected_soname" ]]; then
     local actual_soname
     actual_soname="$(printf '%s\n' "$dyn_info" | awk '
@@ -487,7 +487,7 @@ run_negative_case() {
   local max_glibc="${10:-}"
   local expect_static_cpp="${11:-0}"
 
-  if ! audit_one_so "$so" "$wl" "fail" "$ver_suffix" "libsluice.so.0" \
+  if ! audit_one_so "$so" "$wl" "fail" "$ver_suffix" "libsluice.so.1" \
       "$check_ver" "$max_glibc" "3.4.28" "1.3.12" "7.0.0" "$expect_static_cpp" > "$log_file" 2>&1; then
     echo "  [FAIL] Negative control ($label) failed to reject!"
     cat "$log_file"
@@ -545,7 +545,7 @@ REJECT_SANITIZERS=0
 if [[ -n "$RELEASE_PROFILE" ]]; then
   REJECT_SANITIZERS=1
 fi
-audit_one_so "$SO_PATH" "$WHITELIST" "pass" "@@SLUICE_1.0" "libsluice.so.0" \
+audit_one_so "$SO_PATH" "$WHITELIST" "pass" "@@SLUICE_1.0" "libsluice.so.1" \
   "$CHECK_VER_NEEDS" "$MAX_GLIBC" "$MAX_GLIBCXX" "$MAX_CXXABI" "$MAX_GCC" "$EXPECT_STATIC_CPP" "$REJECT_SANITIZERS"
 echo "  [PASS] Primary symbol (@@SLUICE_1.0/1.1/1.2/1.3), DT_SONAME, DT_NEEDED, FLAGS_1 NODELETE, zero dlsym/basic_string/__throw_length_error, .symtab & writable-state audit passed."
 
@@ -571,7 +571,7 @@ cat > "$NEG_DIR/neg_extra_export.c" <<'EOF'
 __attribute__((visibility("default"))) int slc_neg_dummy_export(void) { return 1; }
 __attribute__((visibility("default"))) int slc_neg_extra_export(void) { return 42; }
 EOF
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_extra_export.c" -o "$NEG_DIR/libneg_extra_export.so"
 run_negative_case "extra-export-only" "$NEG_DIR/libneg_extra_export.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
   "[FAIL] Exported dynamic symbols mismatch whitelist:" "$NEG_DIR/neg_extra_export.log" 0 \
@@ -581,7 +581,7 @@ run_negative_case "extra-export-only" "$NEG_DIR/libneg_extra_export.so" "$NEG_DI
 cat > "$NEG_DIR/neg_base.c" <<'EOF'
 __attribute__((visibility("default"))) int slc_neg_dummy_export(void) { return 1; }
 EOF
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_base.c" -o "$NEG_DIR/libneg_missing_export.so"
 run_negative_case "missing-export-only" "$NEG_DIR/libneg_missing_export.so" "$NEG_DIR/neg_wl_2.txt" "@@SLUICE_1.0" \
   "[FAIL] Exported dynamic symbols mismatch whitelist:" "$NEG_DIR/neg_missing_export.log" 0 \
@@ -594,13 +594,13 @@ __attribute__((visibility("default"))) int slc_neg_dummy_export(void) {
     return g_deliberate_writable_leak;
 }
 EOF
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_writable.c" -o "$NEG_DIR/libneg_writable.so"
 run_negative_case "writable-global-only" "$NEG_DIR/libneg_writable.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
   "[FAIL] Unexpected writable/TLS symbol in .data/.bss/.tdata/.tbss: g_deliberate_writable_leak" "$NEG_DIR/neg_writable.log"
 
 # Neg 4: Missing NODELETE ONLY
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_base.c" -o "$NEG_DIR/libneg_no_nodelete.so"
 run_negative_case "missing-nodelete-only" "$NEG_DIR/libneg_no_nodelete.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
   "[FAIL] NODELETE flag missing in DT_FLAGS_1" "$NEG_DIR/neg_no_nodelete.log"
@@ -610,7 +610,7 @@ cat > "$NEG_DIR/neg_dummy_dep.c" <<'EOF'
 __attribute__((visibility("default"))) int slc_dummy_dep_fn(void) { return 9; }
 EOF
 cc -shared -fPIC "$NEG_DIR/neg_dummy_dep.c" -o "$NEG_DIR/libneg_dummy_dep.so"
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   -Wl,--no-as-needed "$NEG_DIR/neg_base.c" "$NEG_DIR/libneg_dummy_dep.so" -Wl,-rpath,"$NEG_DIR" \
   -o "$NEG_DIR/libneg_bad_needed.so"
 run_negative_case "forbidden-dt-needed-only" "$NEG_DIR/libneg_bad_needed.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
@@ -627,13 +627,13 @@ extern "C" __attribute__((visibility("default"))) int slc_neg_dummy_export() {
     return obj.v;
 }
 EOF
-c++ -std=c++17 -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+c++ -std=c++17 -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_tls_dtor.cc" -o "$NEG_DIR/libneg_tls_dtor.so"
 run_negative_case "forbidden-tls-dtor" "$NEG_DIR/libneg_tls_dtor.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
   "[FAIL] Forbidden TLS runtime references found: __cxa_thread_atexit" "$NEG_DIR/neg_tls_dtor.log" 1
 
 # Neg 6: Stripped binary check (.symtab missing ONLY)
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_base.c" -o "$NEG_DIR/libneg_stripped.so"
 strip --strip-all "$NEG_DIR/libneg_stripped.so"
 run_negative_case "stripped-symtab-missing" "$NEG_DIR/libneg_stripped.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
@@ -646,7 +646,7 @@ __attribute__((visibility("default"))) int slc_neg_dummy_export(void) {
     return dlsym((void*)0, "slc_neg_dummy_export") != (void*)0 ? 1 : 0;
 }
 EOF
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_dlsym.c" -o "$NEG_DIR/libneg_dlsym.so"
 run_negative_case "forbidden-dlsym-only" "$NEG_DIR/libneg_dlsym.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
   "[FAIL] Forbidden dynamic symbol(s) found: dlsym" "$NEG_DIR/neg_dlsym.log"
@@ -660,7 +660,7 @@ extern "C" __attribute__((visibility("default"))) int slc_neg_dummy_export() {
     return static_cast<int>(s.size());
 }
 EOF
-c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete \
+c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete \
   -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_basic_string.cc" -o "$NEG_DIR/libneg_basic_string.so"
 run_negative_case "forbidden-basic-string-only" "$NEG_DIR/libneg_basic_string.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
@@ -679,7 +679,7 @@ extern "C" __attribute__((visibility("default"))) int slc_neg_dummy_export() {
     return p != nullptr ? call_const_find(p) : 1;
 }
 EOF
-c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -D_GLIBCXX_USE_CXX11_ABI=0 -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete \
+c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -D_GLIBCXX_USE_CXX11_ABI=0 -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete \
   -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_old_abi_const_string.cc" -o "$NEG_DIR/libneg_old_abi_const_string.so"
 run_negative_case "forbidden-old-abi-const-string" "$NEG_DIR/libneg_old_abi_const_string.so" "$NEG_DIR/neg_wl_1.txt" "@@SLUICE_1.0" \
@@ -699,7 +699,7 @@ __attribute__((visibility("default"))) int slc_neg_dummy_export(void) {
     return (int)strtol((const char*)s, (char**)0, 10);
 }
 EOF
-cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+cc -shared -fPIC -fvisibility=hidden -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   "$NEG_DIR/neg_glibc_cap.c" -o "$NEG_DIR/libneg_glibc_cap.so"
 # Pre-assert fixture truly has zero dynamic C++ / libgcc_s DT_NEEDED so GLIBC over-cap is the sole failure
 if readelf -Wd "$NEG_DIR/libneg_glibc_cap.so" | grep -E '\(NEEDED\).*\[(libstdc\+\+\.so\.6|libgcc_s\.so\.1)\]' >/dev/null; then
@@ -714,7 +714,7 @@ cat > "$NEG_DIR/neg_dyn_stdcxx.cc" <<'EOF'
 extern "C" __attribute__((visibility("default"))) int slc_neg_dummy_export() { return 1; }
 EOF
 c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -shared -fPIC -fvisibility=hidden \
-  -Wl,-soname,libsluice.so.0 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
+  -Wl,-soname,libsluice.so.1 -Wl,-z,nodelete -Wl,--version-script="$NEG_DIR/neg_ver_1.lds" \
   -Wl,--no-as-needed "$NEG_DIR/neg_dyn_stdcxx.cc" -lstdc++ -o "$NEG_DIR/libneg_dyn_stdcxx.so"
 if ! readelf -Wd "$NEG_DIR/libneg_dyn_stdcxx.so" | grep -q 'libstdc++\.so\.6'; then
   echo "  [FAIL] Precondition failed: libneg_dyn_stdcxx.so missing libstdc++.so.6 DT_NEEDED"

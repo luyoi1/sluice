@@ -94,12 +94,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-case "${BUILD_DIR}" in
-    "${REPO_ROOT}"|"${REPO_ROOT}"/*)
-        echo "ERROR: --build-dir must be out-of-tree (outside ${REPO_ROOT})" >&2
+CANON_REPO_ROOT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${REPO_ROOT}")"
+CANON_BUILD_DIR="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BUILD_DIR}")"
+case "${CANON_BUILD_DIR}" in
+    "${CANON_REPO_ROOT}"|"${CANON_REPO_ROOT}"/*)
+        echo "ERROR: --build-dir must be out-of-tree (outside ${CANON_REPO_ROOT})" >&2
         exit 2
         ;;
 esac
+BUILD_DIR="${CANON_BUILD_DIR}"
 
 if [[ "${CLEAN_AFTER}" -eq 1 ]]; then
     trap 'rm -rf "${BUILD_DIR}"' EXIT

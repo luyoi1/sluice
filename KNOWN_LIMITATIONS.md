@@ -1,4 +1,4 @@
-# Known Limitations (v0.13)
+# Known Limitations (v1.0)
 
 1. **Custom third-party forwarding executors erased inside `asio::any_io_executor` (`R6-01`)**
    - Standard C++ RTTI (and `-fno-rtti` builds) still cannot inspect arbitrary unknown third-party wrapper types erased inside `asio::any_io_executor` without modifying Asio itself.

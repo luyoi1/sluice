@@ -29,5 +29,5 @@ features = ["tokio"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-sluice-sys = { version = "0.13.0", path = "../sluice-sys" }
+sluice-sys = { version = "1.0.0", path = "../sluice-sys" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

@@ -89,7 +89,7 @@ jobs:
           fi
 
       - name: Audit ELF ABI & Symbol Whitelist
-        run: bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
+        run: bash tests/scripts/audit_symbols.sh build/libsluice.so.1 cmake/exports_whitelist.txt
 
       - name: Packaging & ABI Compat Check (GCC Release)
         if: matrix.compiler == 'gcc' && matrix.hooks == 'OFF'
@@ -517,22 +517,16 @@ jobs:
 
       - name: Audit symbols & run frozen-header ABI compatibility checks
         run: |
-          bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.0 cmake/exports_whitelist.txt
-          bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.0
+          bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.1 cmake/exports_whitelist.txt
+          bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.1
 
-      - name: Structural libabigail ABI Diff Gate (SLUICE_1.7 zero-change + SLUICE_1.8 exact)
+      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA exact)
         run: |
-          # Strict zero-change check against SLUICE_1.7: ignore added SLUICE_1.8 symbols only,
-          # fail on ANY removed/changed function signature or struct layout (must exit 0).
-          SLUICE_ABIDIFF_EXTRA_ARGS="--no-added-syms" \
-            bash tests/scripts/check_abidiff.sh \
-              tests/abi/baseline/libsluice_1_7_x86_64.xml \
-              build-abi-dbg/libsluice.so.0
-          echo "PASS: SLUICE_1.7 -> SLUICE_1.8 zero structural ABI changes (--no-added-syms rc=0)"
-          # Exact unfiltered comparison against committed SLUICE_1.8 baseline (must exit 0).
+          # Exact unfiltered comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8, must exit 0).
           bash tests/scripts/check_abidiff.sh \
-            tests/abi/baseline/libsluice_1_8_x86_64.xml \
-            build-abi-dbg/libsluice.so.0
+            tests/abi/baseline/libsluice_1_0_ga_x86_64.xml \
+            build-abi-dbg/libsluice.so.1
+          echo "PASS: v1.0.0 GA structural ABI exact match (rc=0)"
 
   formal-and-hygiene:
     name: Formal BFS Model Checkers (15) & Repo Hygiene
@@ -621,7 +615,7 @@ jobs:
 
       - name: Mach-O Gate Audit (Release dylib)
         run: |
-          DYLIB="$(pwd)/build-rel/libsluice.0.dylib"
+          DYLIB="$(pwd)/build-rel/libsluice.1.dylib"
           test -f "$DYLIB"
 
           # 1. Verify exact 95 exported _slc_* symbols matching cmake/exports_whitelist.txt
@@ -640,13 +634,13 @@ jobs:
             exit 1
           fi
 
-          # 3. Verify install_name is @rpath/libsluice.0.dylib and no third-party dylib deps
+          # 3. Verify install_name is @rpath/libsluice.1.dylib and no third-party dylib deps
           otool_d_out="$(otool -D "$DYLIB")"
           install_name="$(printf '%s\n' "$otool_d_out" | tail -n 1)"
           echo "otool -D: $install_name"
-          test "$install_name" = "@rpath/libsluice.0.dylib"
+          test "$install_name" = "@rpath/libsluice.1.dylib"
           otool_l_out="$(otool -L "$DYLIB")"
-          self_line="$(printf '%s\n' "$otool_l_out" | grep '@rpath/libsluice.0.dylib' | head -n 1)"
+          self_line="$(printf '%s\n' "$otool_l_out" | grep '@rpath/libsluice.1.dylib' | head -n 1)"
           echo "otool -L self: $self_line"
           printf '%s\n' "$self_line" | grep -q 'compatibility version 1.0.0'
           printf '%s\n' "$self_line" | grep -q 'current version 1.8.0'
@@ -656,7 +650,7 @@ jobs:
           while IFS= read -r dep; do
             [[ -z "$dep" ]] && continue
             case "$dep" in
-              "@rpath/libsluice.0.dylib"|"/usr/lib/libSystem.B.dylib"|"/usr/lib/libc++.1.dylib"|"/usr/lib/libc++abi.dylib") ;;
+              "@rpath/libsluice.1.dylib"|"/usr/lib/libSystem.B.dylib"|"/usr/lib/libc++.1.dylib"|"/usr/lib/libc++abi.dylib") ;;
               *) bad_deps="${bad_deps}${dep}"$'\n' ;;
             esac
           done <<< "$deps_list"
@@ -717,7 +711,7 @@ jobs:
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
           # Export list must remain exact 95 _slc_* symbols even with TEST_HOOKS=ON
-          nm -gU build-hooks/libsluice.0.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
+          nm -gU build-hooks/libsluice.1.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
 
   windows-msvc:

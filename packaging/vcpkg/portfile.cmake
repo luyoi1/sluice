@@ -1,10 +1,10 @@
-# Immutable GitHub release archive SHA-512 for tag v0.13.0.
-# Update whenever vcpkg.json version is bumped for a new tagged release.
+# Release checklist: replace SHA512 0 with the actual SHA-512 of the immutable
+# GitHub release archive for tag v${VERSION} (v1.0.0) once tagged.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO luyoi1/sluice
     REF "v${VERSION}"
-    SHA512 c2199813198a1f6ec04dc9b1e25e0c704d788abc0faa0e3d12ba2b2c95f79350c6e5df9fdc07a2387e1ab8d5058195c212afa542e965d1d196bbe36b35945f3c
+    SHA512 0
     HEAD_REF main
 )
 

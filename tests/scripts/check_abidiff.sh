@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lightweight libabigail structural ABI diff wrapper for libsluice.so.0.
+# Lightweight libabigail structural ABI diff wrapper for libsluice.so.1.
 # Compares a baseline .so or .abi XML against the candidate shared library
 # using tests/abi/abidiff.supp. Fails closed if baseline/candidate are missing.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_8_x86_64.xml"
+DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_0_ga_x86_64.xml"
 SUPP_FILE="${SLUICE_ABIDIFF_SUPP:-$REPO_ROOT/tests/abi/abidiff.supp}"
 
 usage() {

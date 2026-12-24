@@ -9,7 +9,7 @@ from conan.tools.files import copy, rmdir
 
 class SluiceConan(ConanFile):
     name = "sluice"
-    version = "0.13.0"
+    version = "1.0.0"
     license = "MIT"
     url = "https://github.com/luyoi1/sluice"
     homepage = "https://github.com/luyoi1/sluice"

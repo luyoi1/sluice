@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-24
+
+General Availability (`v1.0.0`) release executing the planned one-time **`SOVERSION 0 -> 1`** cut while preserving the entire **`SLUICE_1.0..1.8`** C99 symbol version chain (95 exports unchanged) and `MACHO_COMPATIBILITY_VERSION 1.0.0` (`MACHO_CURRENT_VERSION 1.8.0`). All future `1.x` releases remain permanently on `SOVERSION 1` with strictly additive symbol versions (`SLUICE_1.9+`).
+
+### Changed
+- **GA ABI Freeze & `SOVERSION 0 -> 1` Cut**:
+  - Bumped CMake project version, `SLC_VERSION_*` (`include/sluice/sluice_c.h`), `SLUICE_TELEMETRY_SCOPE_VERSION`, Rust workspace (`sluice-sys` & `sluice`), Python (`sluice-runtime`, classifier `Development Status :: 5 - Production/Stable`), Conan recipe, and vcpkg manifest to **`1.0.0`**.
+  - Cut shared library `SOVERSION` from `0` to `1` (`libsluice.so.1` / `@rpath/libsluice.1.dylib`), keeping `SluiceConfigVersion.cmake` at `COMPATIBILITY SameMajorVersion` and zero structural ABI changes from `SLUICE_1.8`.
+  - Froze permanent `v1.0.0` GA `libabigail` baseline `tests/abi/baseline/libsluice_1_0_ga_x86_64.xml` and pointed `tests/scripts/check_abidiff.sh` default comparison, `audit_symbols.sh`, `test_abi_1_0_compat.sh`, `test_install_package.sh`, and `.github/workflows/ci.yml` to `SOVERSION 1`.
+
+### Added
+- **Pre-`v1.0.0` Hardening Foundation (PR `#105`, 0-ABI)**:
+  - **Core Refactoring & Timer Observability**: Added `TimerCore` / `TimerHeap` `TraceRing` events and 3 new Linux USDT probes (`sluice:timer_armed`, `sluice:timer_fired`, `sluice:timer_cancelled`; **10** `.note.stapsdt` probes total, zero writable `_semaphore` globals), factored shared core helpers (`src/core/internal_helpers.h`), split test hooks, and packed `OpState` to `240 B` (`<= 256 B`).
+  - **Formal, OOM & Behavioral Fuzz Coverage**: Extended `formal/check_timer_heap.py` for `SLUICE_1.7` `UserTimer` / `UserTimerOp` (7 scenarios, **18/18** `--self-test` mutations), added deterministic `malloc` OOM fault-injection sweep `test_v013_oom_fault_injection` exercising all **26/26** `src/` `std::nothrow` sites (GCC & Clang `-O2`, 0 crashes / 0 leaks), and added behavioral fuzz targets (`test_fuzz_timer_core`, `test_fuzz_group_core`, `test_fuzz_priority_pool`).
+  - **Rust, Modules, Packaging & Tooling Hardening**: Replaced Rust `OpFuture` `Drop` spin with `thread::park` + added `Engine::close()` and hardened Tokio CQ wake coalescing; hardened bounded `PftraceStreamWriter` (`FixedUuidCache`) and standalone `sluice-telemetry.pc`; added static `-DSLUICE_{MICRO,NET}_STATIC=1` macros and Windows `Libs.private` in `pkg-config`; hardened `modules/control` numeric/clock/wraparound edge cases + `test_control_properties{,_exc}`; added tuned `.clang-tidy` config and portable out-of-tree `tools/run_coverage.sh`.
+
+### Fixed
+- **`tools/run_coverage.sh` & `modules/control`**: Canonicalized `BUILD_DIR` and `REPO_ROOT` via `os.path.realpath` before the out-of-tree guard and documented the quiescent administrative reset contract on `CircuitBreaker::reset()`.
+
 ## [0.13.0] - 2026-12-23
 
 Transitional stabilization release consolidating cross-platform Linux/Windows/macOS parity, Rust & Python bindings, performance improvements, and the additive `SLUICE_1.8` ABI ahead of the `v1.0.0` GA `SOVERSION 0 -> 1` cut (`SOVERSION 0` and `MACHO_COMPATIBILITY_VERSION 1.0.0` preserved; zero `SLUICE_1.0..1.7` ABI breakage).

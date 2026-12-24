@@ -929,13 +929,13 @@ run_mode() {
 
   if [[ "$shared_flag" == "ON" ]] && [[ "$(uname -s)" == "Linux" ]]; then
     local installed_so=""
-    if [[ -f "$reloc_prefix_dir/lib/libsluice.so.0" ]]; then
-      installed_so="$reloc_prefix_dir/lib/libsluice.so.0"
-    elif [[ -f "$reloc_prefix_dir/lib64/libsluice.so.0" ]]; then
-      installed_so="$reloc_prefix_dir/lib64/libsluice.so.0"
+    if [[ -f "$reloc_prefix_dir/lib/libsluice.so.1" ]]; then
+      installed_so="$reloc_prefix_dir/lib/libsluice.so.1"
+    elif [[ -f "$reloc_prefix_dir/lib64/libsluice.so.1" ]]; then
+      installed_so="$reloc_prefix_dir/lib64/libsluice.so.1"
     fi
     if [[ -z "$installed_so" ]]; then
-      echo "Installed libsluice.so.0 not found under $reloc_prefix_dir" >&2
+      echo "Installed libsluice.so.1 not found under $reloc_prefix_dir" >&2
       return 1
     fi
     local compat_args=("$installed_so" "--sluice-include" "$reloc_prefix_dir/$custom_inc")

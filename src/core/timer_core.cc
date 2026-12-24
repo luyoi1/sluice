@@ -2,7 +2,9 @@
 
 #include "core/abi_utils.h"
 #include "core/fork_guard.h"
+#include "core/internal_helpers.h"
 #include "core/priority_pool.h"
+#include "core/usdt_probes.h"
 #include "core/worker_slot.h"
 
 #include <atomic>
@@ -27,10 +29,12 @@ constexpr size_t kTimerOptsBoundaries[] = {
 } // namespace
 
 TimerCore::TimerCore(EngineCore* engine,
+                     uint32_t obj_id,
                      uint64_t fork_gen,
                      slc_timer_fire_fn_t cb,
                      CompletionQueueCore* cq) noexcept
     : engine_(engine),
+      obj_id_(obj_id),
       create_fork_gen_(fork_gen),
       cb_(cb),
       cq_(cq) {
@@ -76,7 +80,7 @@ slc_err_t TimerCore::create(EngineCore* engine,
     }
 
     auto* timer = new (std::nothrow) TimerCore(
-        engine, engine->create_fork_gen(), local_opts.cb_or_null, cq);
+        engine, engine->alloc_obj_id(), engine->create_fork_gen(), local_opts.cb_or_null, cq);
     if (timer == nullptr) {
         return SLC_ERR_NO_MEM;
     }
@@ -123,9 +127,7 @@ slc_err_t TimerCore::arm_after_ms(uint64_t delay_ms, void* user_ctx, uint64_t us
     }
     const uint64_t now_ns = timer_now_ns();
     const uint64_t delta_ns = ms_to_ns_sat(delay_ms);
-    const uint64_t deadline_ns = (delta_ns > UINT64_MAX - now_ns)
-        ? UINT64_MAX
-        : (now_ns + delta_ns);
+    const uint64_t deadline_ns = saturating_add_u64(now_ns, delta_ns);
     return arm_at_ns(deadline_ns, user_ctx, user_tag);
 }
 
@@ -170,6 +172,18 @@ slc_err_t TimerCore::arm_at_ns(uint64_t deadline_abs_ns, void* user_ctx, uint64_
     user_ctx_ = user_ctx;
     user_tag_ = user_tag;
     armed_ = true;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_ENGINE)) {
+        const uint64_t tid = engine_->trace_next_ticket_id();
+        trace_ticket_id_ = tid;
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_ENGINE, SLC_TRACE_EV_WAITING,
+                             SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                             tid, 0u, user_tag,
+                             SLC_PENDING, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, 0xFFu, 0u);
+    } else {
+        trace_ticket_id_ = 0u;
+    }
+    SLUICE_USDT_PROBE3(timer_armed, obj_id_, deadline_abs_ns, user_tag);
 
     engine_->timer_heap().upsert_target_ns_nonblocking(
         this, TimerTargetKind::UserTimer, deadline_abs_ns, gen, &timer_heap_idx_);
@@ -196,6 +210,20 @@ slc_err_t TimerCore::cancel(bool* out_was_armed) noexcept {
     if (arm_gen_ == 0u) {
         ++arm_gen_;
     }
+    const uint64_t tid = trace_ticket_id_;
+    const uint64_t tag = user_tag_;
+    trace_ticket_id_ = 0u;
+    const uint64_t cause_id = emit_primitive_cancel_trigger(
+        engine_, SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+        tid, tag, SLC_ERR_CANCELLED, SLC_CANCEL_SRC_OP_CANCEL_API);
+    if (engine_->trace_enabled(SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL)) {
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL,
+                             SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                             tid, cause_id, tag,
+                             SLC_ERR_CANCELLED, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_OP_CANCEL_API, 0xFFu, 0u);
+    }
+    SLUICE_USDT_PROBE3(timer_cancelled, obj_id_, tag, SLC_CANCEL_SRC_OP_CANCEL_API);
     engine_->timer_heap().disarm_target(this, TimerTargetKind::UserTimer, &timer_heap_idx_);
     if (cq_ != nullptr) {
         cq_node_.link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
@@ -230,6 +258,20 @@ slc_err_t TimerCore::destroy() noexcept {
             if (arm_gen_ == 0u) {
                 ++arm_gen_;
             }
+            const uint64_t tid = trace_ticket_id_;
+            const uint64_t tag = user_tag_;
+            trace_ticket_id_ = 0u;
+            const uint64_t cause_id = emit_primitive_cancel_trigger(
+                engine_, SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                tid, tag, SLC_ERR_CANCELLED, SLC_CANCEL_SRC_OP_CANCEL_API);
+            if (engine_->trace_enabled(SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL)) {
+                emit_primitive_trace(engine_, SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL,
+                                     SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                                     tid, cause_id, tag,
+                                     SLC_ERR_CANCELLED, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                     SLC_CANCEL_SRC_OP_CANCEL_API, 0xFFu, 0u);
+            }
+            SLUICE_USDT_PROBE3(timer_cancelled, obj_id_, tag, SLC_CANCEL_SRC_OP_CANCEL_API);
             engine_->timer_heap().disarm_target(this, TimerTargetKind::UserTimer, &timer_heap_idx_);
             if (cq_ != nullptr) {
                 cq_node_.link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
@@ -255,6 +297,16 @@ void TimerCore::on_timer_fire(uint64_t fired_gen, TimerFireInfo& out) noexcept {
         return;
     }
     armed_ = false;
+    const uint64_t tid = trace_ticket_id_;
+    trace_ticket_id_ = 0u;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_ENGINE)) {
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_ENGINE, SLC_TRACE_EV_WOKEN,
+                             SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                             tid, 0u, user_tag_,
+                             SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, 0xFFu, 0u);
+    }
+    SLUICE_USDT_PROBE3(timer_fired, obj_id_, user_tag_, SLC_OK);
     if (cb_ != nullptr) {
         ++callback_inflight_;
     }
@@ -285,7 +337,8 @@ void TimerCore::on_timer_callback_done() noexcept {
     }
 }
 
-void TimerCore::on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_tail) noexcept {
+void TimerCore::on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_tail,
+                                  uint64_t close_cause_id) noexcept {
     LockGuard lk(mu_);
     closing_ = true;
     if (!armed_) {
@@ -296,6 +349,16 @@ void TimerCore::on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_
     if (arm_gen_ == 0u) {
         ++arm_gen_;
     }
+    const uint64_t tid = trace_ticket_id_;
+    trace_ticket_id_ = 0u;
+    if (engine_->trace_enabled(SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL)) {
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_ENGINE | SLC_TRACE_MASK_CANCEL,
+                             SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_TIMER, obj_id_, 0u, 0u,
+                             tid, close_cause_id, user_tag_,
+                             SLC_ERR_ENGINE_CLOSING, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_ENGINE_CLOSING, 0xFFu, 0u);
+    }
+    SLUICE_USDT_PROBE3(timer_cancelled, obj_id_, user_tag_, SLC_CANCEL_SRC_ENGINE_CLOSING);
     pending_close_dispatch_ = 1u;
     closing_user_ctx_ = user_ctx_;
     closing_user_tag_ = user_tag_;

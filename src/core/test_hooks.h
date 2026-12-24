@@ -78,6 +78,17 @@ inline Fn lookup_win32_test_hook(std::atomic<void*>& cache, const char* name) no
 
 #endif /* defined(_WIN32) */
 
+/*
+ * Dedicated test-only fault-injection hooks shared across core TUs and test drivers.
+ * Platform resolution:
+ * - Linux/ELF: weak undefined extern "C" symbols resolved from test binary (ENABLE_EXPORTS ON).
+ * - macOS: weak_import extern "C" symbols whitelisted via -Wl,-U in cmake/SluiceTestHooks.cmake.
+ * - Windows: GetProcAddress(GetModuleHandleW(nullptr), name) against __declspec(dllexport) in test binary.
+ */
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_set_budget_after_publish, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_gate_get_stats_mid_read, (void))
+SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_engine_close_before_broadcast, (void))
+
 #endif /* defined(SLUICE_ENABLE_TEST_HOOKS) */
 
 #endif /* SLUICE_CORE_TEST_HOOKS_H */

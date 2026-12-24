@@ -105,12 +105,15 @@ mod wake_impl {
                 for fd in fds {
                     unsafe {
                         let fd_fl = fcntl(fd, F_GETFD);
-                        let fl = fcntl(fd, F_GETFL);
                         if fd_fl >= 0 {
                             let _ = fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
                         }
-                        if fl >= 0 {
-                            let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                        let fl = fcntl(fd, F_GETFL);
+                        if fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 {
+                            let err = io::Error::last_os_error();
+                            let _ = close(fds[0]);
+                            let _ = close(fds[1]);
+                            return Err(err);
                         }
                     }
                 }
@@ -125,7 +128,7 @@ mod wake_impl {
         /// Lock-free, alloc-free `IN_WAKE_FN`-safe wakeup callback.
         pub(super) unsafe extern "C" fn wake_fn(ctx: *mut c_void) {
             let this = &*(ctx as *const WakeTransport);
-            if this.notified.swap(1, Ordering::AcqRel) == 0 {
+            if this.notified.swap(1, Ordering::SeqCst) == 0 {
                 #[cfg(target_os = "linux")]
                 {
                     let val: u64 = 1;
@@ -180,6 +183,17 @@ mod wake_impl {
 
     /// Non-Unix (e.g. Windows) wake transport backed by `tokio::sync::Notify`.
     /// Requires no OS pipes/sockets/handles and never leaks handles.
+    ///
+    /// # `IN_WAKE_FN` Audit Note
+    ///
+    /// `Notify::notify_one()` never re-enters any Sluice C API (`slc_*`) and
+    /// never polls `drain_task` inline, so there is no Sluice lock-order cycle.
+    /// However, when `drain_task` is parked in `notified().await` (`WAITING`),
+    /// `Notify::notify_one()` acquires Tokio's internal `waiters` mutex
+    /// (`SRWLOCK` on Windows, shared with `drain_task`'s `Notified::poll`/drop)
+    /// and invokes Tokio's `Waker::wake()` (which touches Tokio's runtime
+    /// scheduler lock / IOCP driver and may drop an aborted task header). See
+    /// `KNOWN_LIMITATIONS.md` for details.
     pub(super) struct WakeTransport {
         pub(super) notify: Notify,
         pub(super) notified: AtomicU8,
@@ -193,11 +207,13 @@ mod wake_impl {
             })
         }
 
-        /// Non-blocking, alloc-free, unwind-guarded `IN_WAKE_FN`-safe callback.
+        /// Unwind-guarded `CompletionQueue` wake callback for non-Unix targets.
+        /// Uses `Ordering::SeqCst` paired with `clear_notified()` to uphold the
+        /// Dekker coalescing fence on weak-memory targets (e.g. Windows ARM64).
         pub(super) unsafe extern "C" fn wake_fn(ctx: *mut c_void) {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let this = &*(ctx as *const WakeTransport);
-                if this.notified.swap(1, Ordering::AcqRel) == 0 {
+                if this.notified.swap(1, Ordering::SeqCst) == 0 {
                     this.notify.notify_one();
                 }
             }));
@@ -208,7 +224,7 @@ mod wake_impl {
 
         #[inline]
         pub(super) fn clear_notified(&self) {
-            self.notified.store(0, Ordering::SeqCst);
+            let _ = self.notified.swap(0, Ordering::SeqCst);
         }
     }
 }

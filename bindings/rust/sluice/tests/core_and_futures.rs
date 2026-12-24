@@ -413,3 +413,223 @@ fn test_committer_window_watch_and_drop_safety() {
     }
     eng.request_close().unwrap();
 }
+
+#[test]
+fn test_future_drop_parks_while_lane_leaf_in_flight() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let lane = ResourceLane::new(&eng, 1, 0, DeadlineMode::Lazy, false).unwrap();
+
+    // Hold the sole permit via an async leaf on a helper thread so a second
+    // LaneRunFuture enters Pending, then transitions into executing its leaf
+    // while another thread drops the future. This deterministically exercises
+    // `wait_for_drop_done`'s `register_drop_waiter` + `thread::park`/`unpark`
+    // slow path because `slc_op_cancel` cannot cancel an in-flight leaf.
+    let leaf_entered = Arc::new(AtomicBool::new(false));
+    let release_leaf = Arc::new(AtomicBool::new(false));
+    let leaf_finished = Arc::new(AtomicBool::new(false));
+
+    let blocker_entered = Arc::new(AtomicBool::new(false));
+    let release_blocker = Arc::new(AtomicBool::new(false));
+
+    let l_block = lane.clone();
+    let be = Arc::clone(&blocker_entered);
+    let rb = Arc::clone(&release_blocker);
+    let blocker_thread = thread::spawn(move || {
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(l_block.run_async(LaneClass::Fast, 1, move |_| {
+            be.store(true, Ordering::Release);
+            while !rb.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }));
+        while matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !blocker_entered.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(blocker_entered.load(Ordering::Acquire));
+
+    let waker = Waker::from(Arc::new(NoopWaker));
+    let mut cx = Context::from_waker(&waker);
+    let le = Arc::clone(&leaf_entered);
+    let rl = Arc::clone(&release_leaf);
+    let lf = Arc::clone(&leaf_finished);
+    let mut victim = Box::pin(lane.run_async(LaneClass::Fast, 2, move |_| {
+        le.store(true, Ordering::Release);
+        while !rl.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        lf.store(true, Ordering::Release);
+        Ok(())
+    }));
+    assert!(matches!(victim.as_mut().poll(&mut cx), Poll::Pending));
+
+    // Release blocker so `victim`'s leaf starts executing inline on blocker's thread.
+    release_blocker.store(true, Ordering::Release);
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while !leaf_entered.load(Ordering::Acquire) && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(leaf_entered.load(Ordering::Acquire));
+
+    // Schedule leaf release after 30 ms so `drop(victim)` exceeds the 64-spin
+    // fast path, registers `DropWaiter`, parks via `thread::park()`, and wakes
+    // cleanly on `done_trampoline`'s `Thread::unpark()`.
+    let rl2 = Arc::clone(&release_leaf);
+    let unblocker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        rl2.store(true, Ordering::Release);
+    });
+
+    drop(victim);
+    assert!(
+        leaf_finished.load(Ordering::Acquire),
+        "Drop must not return before in-flight leaf and done_trampoline complete"
+    );
+
+    unblocker.join().unwrap();
+    blocker_thread.join().unwrap();
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+    drop(lane);
+    eng.close(Engine::DEFAULT_CLOSE_TIMEOUT_MS).unwrap();
+}
+
+#[test]
+fn test_gate_and_timer_future_drop_while_pending_and_unpolled() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+
+    // Dropping unpolled (STATE_UNINIT) futures must be a clean no-op.
+    {
+        let _unpolled_gate = gate.acquire_async(32, LaneClass::Fast, 0);
+        let _unpolled_timer = eng.sleep_ms(1_000);
+    }
+
+    // Dropping pending GateAcquireFuture & TimerSleepFuture cancels cleanly.
+    let blocker = gate.acquire_sync(64, LaneClass::Fast, 1).unwrap();
+    let waker = Waker::from(Arc::new(NoopWaker));
+    let mut cx = Context::from_waker(&waker);
+    {
+        let mut g_fut = Box::pin(gate.acquire_async(64, LaneClass::Fast, 2));
+        assert!(matches!(g_fut.as_mut().poll(&mut cx), Poll::Pending));
+        let mut t_fut = Box::pin(eng.sleep_ms(5_000));
+        assert!(matches!(t_fut.as_mut().poll(&mut cx), Poll::Pending));
+        drop(t_fut);
+        drop(g_fut);
+    }
+    drop(blocker);
+
+    // Timer firing vs drop race stress.
+    for _ in 0..64 {
+        let mut t_fut = Box::pin(eng.sleep_ms(1));
+        if matches!(t_fut.as_mut().poll(&mut cx), Poll::Pending) {
+            thread::sleep(Duration::from_micros(500));
+        }
+        drop(t_fut);
+    }
+
+    let st = gate.stats().unwrap();
+    assert_eq!(st.active_leases, 0);
+    assert_eq!(st.used_bytes, 0);
+    drop(gate);
+    eng.close(Engine::DEFAULT_CLOSE_TIMEOUT_MS).unwrap();
+}
+
+#[test]
+fn test_engine_explicit_close_and_timeout_config() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(eng.close_timeout_ms(), Engine::DEFAULT_CLOSE_TIMEOUT_MS);
+    eng.set_close_timeout_ms(2_500);
+    assert_eq!(eng.close_timeout_ms(), 2_500);
+
+    // 1. Live clone prevents close -> returns SLC_ERR_BUSY and gives Engine back.
+    let eng_clone = eng.clone();
+    assert_eq!(eng_clone.close_timeout_ms(), 2_500);
+    let err = eng.close(100).unwrap_err();
+    assert!(err.error.is_busy());
+    let eng = err.engine;
+    drop(eng_clone);
+
+    // 2. Live child handle prevents close -> returns SLC_ERR_BUSY and gives Engine back.
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let err = eng.close(100).unwrap_err();
+    assert!(err.error.is_busy());
+    let eng = err.engine;
+    drop(gate);
+
+    // 3. Quiesce timeout while an active timer op is in flight -> BUSY, then retry succeeds.
+    //    Use a short raw tracked op via sluice_sys to hold Phase 1 Quiesce deterministically.
+    assert_eq!(
+        unsafe { sluice_sys::slc_engine_track_op_begin(eng.raw()) },
+        sluice_sys::SLC_OK
+    );
+    let raw_ptr = eng.raw() as usize;
+    let err = eng.close(15).unwrap_err();
+    assert!(err.error.is_busy());
+    let eng = err.engine;
+    assert_eq!(
+        unsafe { sluice_sys::slc_engine_track_op_end(raw_ptr as sluice_sys::slc_engine_t) },
+        sluice_sys::SLC_OK
+    );
+    eng.close(2_000).expect("explicit close after tracked op ends");
+
+    // 4. Attempting to close a foreign Engine from inside a Sluice callback returns WOULD_DEADLOCK
+    //    and hands the Engine back so the host thread can close it cleanly.
+    let host_eng = Engine::new(EngineOptions {
+        compute_threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let foreign_eng = Engine::new(EngineOptions {
+        compute_threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let lane = ResourceLane::new(&host_eng, 1, 0, DeadlineMode::Lazy, false).unwrap();
+    let returned = Arc::new(std::sync::Mutex::new(None));
+    let saw_would_deadlock = Arc::new(AtomicBool::new(false));
+    let ret_clone = Arc::clone(&returned);
+    let swd = Arc::clone(&saw_would_deadlock);
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(lane.run_async(LaneClass::Fast, 0, move |_| {
+        let err = foreign_eng.close(100).unwrap_err();
+        swd.store(err.error.is_would_deadlock(), Ordering::Release);
+        *ret_clone.lock().unwrap() = Some(err.engine);
+        Ok(())
+    }));
+    while matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(fut);
+    assert!(saw_would_deadlock.load(Ordering::Acquire));
+    let foreign_eng = returned.lock().unwrap().take().expect("returned foreign engine");
+    foreign_eng.close(2_000).expect("foreign engine closes cleanly on host thread");
+    drop(lane);
+    host_eng.close(2_000).expect("host engine closes cleanly");
+}
+

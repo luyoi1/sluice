@@ -118,6 +118,16 @@ ctest --test-dir build -C Release --no-tests=error --output-on-failure
 
 Under MSVC, the Windows shared build produces `sluice.dll` and import library `sluice.lib` (under MinGW-w64, CMake's defaults are `libsluice.dll` and `libsluice.dll.a`), exporting strictly the 95 C99 `slc_*` symbols defined in `cmake/sluice.def` (zero C++ or test-hook exports), suitable for both link-time import and runtime `LoadLibraryW` + `GetProcAddress` loading. For static linking on Windows (`-DSLUICE_BUILD_SHARED=OFF`), CMake propagates `SLC_STATIC=1` / `SLUICE_STATIC=1` automatically via `Sluice::sluice`.
 
+To enable opt-in Linux USDT control-plane probes (`-DSLUICE_ENABLE_USDT=ON`, default `OFF`; requires `<sys/sdt.h>` from `systemtap-sdt-dev` on Linux, emits a CMake warning and compiles to `((void)0)` on non-Linux platforms):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_ENABLE_USDT=ON
+cmake --build build -j 8
+ctest --test-dir build -R test_usdt_probes --output-on-failure
+```
+
+When enabled, Sluice emits zero-overhead `.note.stapsdt` ELF notes under provider `sluice` with zero writable `_semaphore` globals (preserving the exact 95-symbol export whitelist and clean `.data`/`.bss`), placed strictly on low-frequency control-plane / anomaly paths (see `src/core/usdt_probes.h`): `sluice:cancel_trigger`, `sluice:committer_sink_error`, `sluice:deadline_exceeded`, `sluice:gate_budget_changed`, `sluice:gate_overloaded`, `sluice:lane_limit_changed`, `sluice:timer_armed`, `sluice:timer_cancelled`, `sluice:timer_fired`, and `sluice:trace_ring_drop`.
+
 To install and consume via CMake `find_package(Sluice CONFIG REQUIRED)` (verified for both Shared and Static builds by `tests/scripts/test_install_package.sh`):
 
 ```cmake

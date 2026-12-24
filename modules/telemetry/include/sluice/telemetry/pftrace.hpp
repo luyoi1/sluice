@@ -118,13 +118,37 @@ class FixedUuidCache {
 public:
     static_assert((NumSets & (NumSets - 1u)) == 0u && NumSets > 0u,
                   "NumSets must be a power of two");
-    static_assert(Ways >= 1u, "Ways must be >= 1");
+    static_assert(Ways >= 1u && Ways <= 255u, "Ways must be in [1, 255]");
 
     static constexpr std::size_t kCapacity = NumSets * Ways;
 
     void clear() noexcept {
         slots_.fill(0u);
         evict_cursor_.fill(0u);
+    }
+
+    bool contains(uint64_t key) const noexcept {
+        if (key == 0u) {
+            return false;
+        }
+        const std::size_t set_idx = static_cast<std::size_t>(mix64(key)) & (NumSets - 1u);
+        const std::size_t base = set_idx * Ways;
+        for (std::size_t w = 0u; w < Ways; ++w) {
+            if (slots_[base + w] == key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::size_t occupied() const noexcept {
+        std::size_t n = 0u;
+        for (uint64_t s : slots_) {
+            if (s != 0u) {
+                ++n;
+            }
+        }
+        return n;
     }
 
     // Returns true if `key` was not present in the cache (caller should emit descriptor).
@@ -392,23 +416,27 @@ public:
 
     void record_gate_stats(uint64_t ts_ns, uint32_t obj_id, const slc_gate_stats_t& s) {
         const uint64_t ts = ensure_header_and_prim(ts_ns, SLC_TRACE_PRIM_GATE, obj_id);
+        const uint64_t queued_total =
+            (s.queued_slow > (UINT64_MAX - s.queued_fast)) ? UINT64_MAX : (s.queued_fast + s.queued_slow);
         emit_counter(ts, SLC_TRACE_PRIM_GATE, obj_id, 1u, "used_bytes", 3u, s.used_bytes);
         emit_counter(ts, SLC_TRACE_PRIM_GATE, obj_id, 2u, "used_slow_bytes", 3u, s.used_slow_bytes);
         emit_counter(ts, SLC_TRACE_PRIM_GATE, obj_id, 3u, "queued_bytes", 3u, s.queued_bytes);
         emit_counter(ts, SLC_TRACE_PRIM_GATE, obj_id, 4u, "active_leases", 2u,
-                     static_cast<int64_t>(s.active_leases));
+                     detail::clamp_u64_to_i64(s.active_leases));
         emit_counter(ts, SLC_TRACE_PRIM_GATE, obj_id, 5u, "queued_waiters", 2u,
-                     static_cast<int64_t>(s.queued_fast + s.queued_slow));
+                     detail::clamp_u64_to_i64(queued_total));
     }
 
     void record_lane_stats(uint64_t ts_ns, uint32_t obj_id, const slc_lane_stats_t& s) {
         const uint64_t ts = ensure_header_and_prim(ts_ns, SLC_TRACE_PRIM_LANE, obj_id);
+        const uint64_t queued_total =
+            (s.queued_slow > (UINT64_MAX - s.queued_fast)) ? UINT64_MAX : (s.queued_fast + s.queued_slow);
         emit_counter(ts, SLC_TRACE_PRIM_LANE, obj_id, 1u, "active_permits", 2u,
                      static_cast<int64_t>(s.active_permits));
         emit_counter(ts, SLC_TRACE_PRIM_LANE, obj_id, 2u, "active_limit_k", 2u,
                      static_cast<int64_t>(s.active_limit_k));
         emit_counter(ts, SLC_TRACE_PRIM_LANE, obj_id, 3u, "queued_waiters", 2u,
-                     static_cast<int64_t>(s.queued_fast + s.queued_slow));
+                     detail::clamp_u64_to_i64(queued_total));
     }
 
     template <typename StatsT>
@@ -420,9 +448,9 @@ public:
         emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 2u, "active_searchers", 2u,
                      static_cast<int64_t>(s.active_searchers));
         emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 3u, "tasks_executed", 2u,
-                     static_cast<int64_t>(s.tasks_executed));
+                     detail::clamp_u64_to_i64(s.tasks_executed));
         emit_counter(ts, pftrace_detail::kVirtualPrimMicroPool, obj_id, 4u, "steals_succeeded", 2u,
-                     static_cast<int64_t>(s.steals_succeeded));
+                     detail::clamp_u64_to_i64(s.steals_succeeded));
     }
 
     template <typename StatsT>
@@ -434,7 +462,7 @@ public:
         emit_counter(ts, pftrace_detail::kVirtualPrimByteCache, obj_id, 2u, "total_cached_idle", 3u,
                      s.total_cached_idle);
         emit_counter(ts, pftrace_detail::kVirtualPrimByteCache, obj_id, 3u, "fast_hits", 2u,
-                     static_cast<int64_t>(s.fast_hits));
+                     detail::clamp_u64_to_i64(s.fast_hits));
     }
 
     template <typename StatsT>
@@ -446,11 +474,11 @@ public:
         emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 2u, "active_ops", 2u,
                      static_cast<int64_t>(s.active_ops));
         emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 3u, "read_throttles", 2u,
-                     static_cast<int64_t>(s.read_throttles));
+                     detail::clamp_u64_to_i64(s.read_throttles));
         emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 4u, "bytes_read", 3u,
-                     static_cast<int64_t>(s.bytes_read));
+                     detail::clamp_u64_to_i64(s.bytes_read));
         emit_counter(ts, pftrace_detail::kVirtualPrimNetLoop, obj_id, 5u, "bytes_written", 3u,
-                     static_cast<int64_t>(s.bytes_written));
+                     detail::clamp_u64_to_i64(s.bytes_written));
     }
 
     template <typename StatsT>
@@ -604,22 +632,26 @@ public:
     }
 
     void record_gate_stats(uint64_t ts_ns, uint32_t obj_id, const slc_gate_stats_t& s) {
+        const uint64_t queued_total =
+            (s.queued_slow > (UINT64_MAX - s.queued_fast)) ? UINT64_MAX : (s.queued_fast + s.queued_slow);
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_GATE, obj_id, 1u, "used_bytes", 3u, s.used_bytes});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_GATE, obj_id, 2u, "used_slow_bytes", 3u, s.used_slow_bytes});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_GATE, obj_id, 3u, "queued_bytes", 3u, s.queued_bytes});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_GATE, obj_id, 4u, "active_leases", 2u,
-                                    static_cast<int64_t>(s.active_leases)});
+                                    detail::clamp_u64_to_i64(s.active_leases)});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_GATE, obj_id, 5u, "queued_waiters", 2u,
-                                    static_cast<int64_t>(s.queued_fast + s.queued_slow)});
+                                    detail::clamp_u64_to_i64(queued_total)});
     }
 
     void record_lane_stats(uint64_t ts_ns, uint32_t obj_id, const slc_lane_stats_t& s) {
+        const uint64_t queued_total =
+            (s.queued_slow > (UINT64_MAX - s.queued_fast)) ? UINT64_MAX : (s.queued_fast + s.queued_slow);
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_LANE, obj_id, 1u, "active_permits", 2u,
                                     static_cast<int64_t>(s.active_permits)});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_LANE, obj_id, 2u, "active_limit_k", 2u,
                                     static_cast<int64_t>(s.active_limit_k)});
         counter_samples_.push_back({ts_ns, SLC_TRACE_PRIM_LANE, obj_id, 3u, "queued_waiters", 2u,
-                                    static_cast<int64_t>(s.queued_fast + s.queued_slow)});
+                                    detail::clamp_u64_to_i64(queued_total)});
     }
 
     template <typename StatsT>
@@ -630,9 +662,9 @@ public:
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 2u, "active_searchers", 2u,
                                     static_cast<int64_t>(s.active_searchers)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 3u, "tasks_executed", 2u,
-                                    static_cast<int64_t>(s.tasks_executed)});
+                                    detail::clamp_u64_to_i64(s.tasks_executed)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimMicroPool, obj_id, 4u, "steals_succeeded", 2u,
-                                    static_cast<int64_t>(s.steals_succeeded)});
+                                    detail::clamp_u64_to_i64(s.steals_succeeded)});
     }
 
     template <typename StatsT>
@@ -643,7 +675,7 @@ public:
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id, 2u, "total_cached_idle", 3u,
                                     s.total_cached_idle});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimByteCache, obj_id, 3u, "fast_hits", 2u,
-                                    static_cast<int64_t>(s.fast_hits)});
+                                    detail::clamp_u64_to_i64(s.fast_hits)});
     }
 
     template <typename StatsT>
@@ -654,11 +686,11 @@ public:
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 2u, "active_ops", 2u,
                                     static_cast<int64_t>(s.active_ops)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 3u, "read_throttles", 2u,
-                                    static_cast<int64_t>(s.read_throttles)});
+                                    detail::clamp_u64_to_i64(s.read_throttles)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 4u, "bytes_read", 3u,
-                                    static_cast<int64_t>(s.bytes_read)});
+                                    detail::clamp_u64_to_i64(s.bytes_read)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimNetLoop, obj_id, 5u, "bytes_written", 3u,
-                                    static_cast<int64_t>(s.bytes_written)});
+                                    detail::clamp_u64_to_i64(s.bytes_written)});
     }
 
     template <typename StatsT>

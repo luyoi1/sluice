@@ -47,6 +47,7 @@ struct OpState {
     static constexpr uint8_t kFlagSyncWaiter      = 1u << 3;
     static constexpr uint8_t kFlagLanePermitToken = 1u << 4;
     static constexpr uint8_t kFlagDlRbRed         = 1u << 5;
+    static constexpr uint8_t kFlagLaneRbRed       = 1u << 6;
 
     struct GateFields {
         int64_t                eff_bytes;          /* +0  (8B) */
@@ -79,13 +80,18 @@ struct OpState {
 
         uint32_t           permit_id;      /* +0  (4B) */
         LeafRcOrSnapReason rc_or_snap;     /* +4  (4B) */
-        void*              permit_ctx;     /* +8  (8B) */
-        ModeData           mode;           /* +16 (24B) */
-        uint64_t           lane_prio_key;  /* +40 (8B) */
-        uint64_t           lane_enq_seq;   /* +48 (8B) */
-        OpState*           lane_rb_parent; /* +56 (8B) */
-        OpState*           lane_rb_left;   /* +64 (8B) */
-        OpState*           lane_rb_right;  /* +72 (8B) */
+        ModeData           mode;           /* +8  (24B) */
+        uint64_t           lane_prio_key;  /* +32 (8B) */
+        uint64_t           lane_enq_seq;   /* +40 (8B) */
+        /* Strictly lifecycle-disjoint: lane_rb_parent is active only while queued in
+         * PriorityOpQueue::prio_ (listed first so value-init activates it); permit_ctx is
+         * written only after dequeue in grant_queued_op_locked / cancel_queued_op_locked. */
+        union {
+            OpState*       lane_rb_parent; /* +48 (8B) */
+            void*          permit_ctx;     /* +48 (8B) */
+        };
+        OpState*           lane_rb_left;   /* +56 (8B) */
+        OpState*           lane_rb_right;  /* +64 (8B) */
     };
 
     struct TimerFields {
@@ -94,7 +100,7 @@ struct OpState {
     };
 
     /* Standard-layout union of mutually exclusive ByteGate / ResourceLane / UserTimer fields.
-     * LaneFields is listed first (80B >= 48B >= 16B) so value-initialization zeroes the full union. */
+     * LaneFields is listed first (72B >= 48B >= 16B) so value-initialization zeroes the full union. */
     union KindPayload {
         LaneFields  lane;
         GateFields  gate;
@@ -121,7 +127,6 @@ struct OpState {
     bool                  grp_cancel_sent = false;
     bool                  grp_drain_check = false;
     bool                  sync_permit_handoff = false;
-    uint8_t               lane_rb_color = 0; /* 0 = Black, 1 = Red */
     uint8_t               op_flags = 0;
 
     KindPayload payload{};
@@ -142,13 +147,15 @@ struct OpState {
     CompletionQueueCore* cq = nullptr;
     uint64_t             cq_user_tag = 0;
 
-    /* SLUICE_1.6 trace correlation fields (16B; total 248B / 256B, 8B headroom) */
+    /* SLUICE_1.6 trace correlation fields (16B; total 240B / 256B, 16B headroom) */
     uint64_t             trace_ticket_id = 0u;
     uint64_t             trace_id = 0u;
 };
 
 static_assert(offsetof(OpState, cq_link) == 0u,
               "OpState::cq_link must be at offset 0 for C++17 pointer-interconvertibility");
+static_assert(sizeof(void*) != 8u || offsetof(OpState, sync_word) == 64u,
+              "OpState::sync_word must start on cache line 1 (+64B) on 64-bit platforms");
 
 static_assert(sizeof(OpState::GateFields) == 48u || sizeof(void*) != 8u,
               "GateFields must be 48 bytes on 64-bit platforms");
@@ -160,16 +167,21 @@ static_assert(sizeof(OpState::LaneFields::LeafRcOrSnapReason) == 4u,
               "LeafRcOrSnapReason must be 4 bytes");
 static_assert(sizeof(OpState::LaneFields::ModeData) == 24u || sizeof(void*) != 8u,
               "ModeData must be 24 bytes on 64-bit platforms");
-static_assert(sizeof(OpState::LaneFields) == 80u || sizeof(void*) != 8u,
-              "LaneFields must remain 80 bytes on 64-bit platforms");
-static_assert(sizeof(void*) != 8u || sizeof(OpState) == 248u,
-              "OpState must remain 248 bytes on 64-bit platforms");
+static_assert(sizeof(OpState::LaneFields) == 72u || sizeof(void*) != 8u,
+              "LaneFields must remain 72 bytes on 64-bit platforms");
+static_assert(sizeof(void*) != 8u || sizeof(OpState) == 240u,
+              "OpState must remain 240 bytes on 64-bit platforms");
 static_assert(sizeof(OpState) <= sizeof(slc_op_storage_t),
               "OpState must fit inside 256-byte slc_op_storage_t");
 static_assert(alignof(OpState) <= alignof(slc_op_storage_t),
               "OpState alignment must not exceed slc_op_storage_t alignment");
 static_assert(offsetof(OpState, op_flags) < offsetof(OpState, payload),
               "OpState::op_flags must reside in the hot header before payload");
+static_assert((OpState::kFlagLaneRbRed &
+               (OpState::kFlagHasDeadline | OpState::kFlagHasCq |
+                OpState::kFlagTrackLatency | OpState::kFlagSyncWaiter |
+                OpState::kFlagLanePermitToken | OpState::kFlagDlRbRed)) == 0u,
+              "OpState::kFlagLaneRbRed must not collide with other op_flags");
 static_assert(offsetof(OpState, dl_rb_parent) >=
                   offsetof(OpState, payload) + sizeof(OpState::KindPayload),
               "OpState::dl_rb_* must be strictly disjoint from payload.lane.lane_rb_*");
@@ -238,7 +250,7 @@ struct IntrusiveOpQueue {
 
 /*
  * Link-Traits for ResourceLane priority RB-Tree ordered strictly by (lane_prio_key, lane_enq_seq).
- * Uses payload.lane.lane_rb_{parent,left,right} and lane_rb_color.
+ * Uses payload.lane.lane_rb_{parent,left,right} and kFlagLaneRbRed in op_flags (mutated under ResourceLaneCore::mu_).
  */
 struct LanePrioRbTraits {
     static OpState*& parent(OpState* n) noexcept { return n->payload.lane.lane_rb_parent; }
@@ -249,10 +261,14 @@ struct LanePrioRbTraits {
     static OpState*  right(const OpState* n) noexcept { return n->payload.lane.lane_rb_right; }
 
     static bool is_red(const OpState* n) noexcept {
-        return n != nullptr && n->lane_rb_color != 0u;
+        return n != nullptr && (n->op_flags & OpState::kFlagLaneRbRed) != 0u;
     }
     static void set_red(OpState* n, bool red) noexcept {
-        n->lane_rb_color = red ? 1u : 0u;
+        if (red) {
+            n->op_flags |= OpState::kFlagLaneRbRed;
+        } else {
+            n->op_flags &= static_cast<uint8_t>(~OpState::kFlagLaneRbRed);
+        }
     }
 
     static bool less(const OpState* a, const OpState* b) noexcept {

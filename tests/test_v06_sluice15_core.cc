@@ -104,7 +104,7 @@ extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_after_arm_befor
     }
 }
 
-extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_before_post(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_engine_close_before_broadcast(void) {
     if (!g_wcm2_close_armed.load(std::memory_order_acquire)) {
         return;
     }
@@ -123,14 +123,16 @@ extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_wait_enter(void
     }
 }
 
-extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_group_finish_between_counters(void) {
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_gate_set_budget_after_publish(void) {
     if (g_budget_pub_armed.load(std::memory_order_acquire)) {
         g_budget_pub_entered.store(true, std::memory_order_release);
         while (!g_budget_pub_release.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        return;
     }
+}
+
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_group_finish_between_counters(void) {
     if (!g_grp_between_armed.load(std::memory_order_acquire)) {
         return;
     }
@@ -153,8 +155,10 @@ extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_committer_drain_ready_bef
         while (!g_wcm2_before_sink_release.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        return;
     }
+}
+
+extern "C" SLUICE_TEST_HOOK_EXPORT void sluice_test_on_gate_get_stats_mid_read(void) {
     if (!g_stats_mid_armed.load(std::memory_order_acquire)) {
         return;
     }

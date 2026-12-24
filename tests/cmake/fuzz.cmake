@@ -47,6 +47,22 @@ if(SLUICE_BUILD_FUZZERS)
     add_test(NAME test_fuzz_abi_negotiation COMMAND test_fuzz_abi_negotiation)
     set_tests_properties(test_fuzz_abi_negotiation PROPERTIES TIMEOUT 60)
 
+    foreach(_beh_fuzz_tgt IN ITEMS
+        timer_core
+        group_core
+        priority_pool)
+        add_executable(test_fuzz_${_beh_fuzz_tgt} "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_${_beh_fuzz_tgt}.cc")
+        target_link_libraries(test_fuzz_${_beh_fuzz_tgt} PRIVATE sluice Threads::Threads)
+        set_target_properties(test_fuzz_${_beh_fuzz_tgt} PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_fuzz_${_beh_fuzz_tgt} PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+        add_test(NAME test_fuzz_${_beh_fuzz_tgt} COMMAND test_fuzz_${_beh_fuzz_tgt})
+        set_tests_properties(test_fuzz_${_beh_fuzz_tgt} PROPERTIES TIMEOUT 60)
+    endforeach()
+
     add_executable(test_fuzz_pftrace_otlp "${PROJECT_SOURCE_DIR}/modules/telemetry/fuzz/fuzz_pftrace_otlp.cc")
     target_include_directories(test_fuzz_pftrace_otlp PRIVATE
         "${PROJECT_SOURCE_DIR}/tests/fuzz"

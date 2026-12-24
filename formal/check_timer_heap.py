@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Exhaustive BFS state-space model checker for TimerHeap
-(src/core/timer_heap.{h,cc}, src/core/byte_gate.cc:1371-1500,
-src/core/group_core.cc:419-431):
+Exhaustive BFS state-space model checker for TimerHeap, SLUICE_1.7 TimerCore
+(UserTimer) and EngineCore::timer_arm_op (UserTimerOp)
+(src/core/timer_heap.{h,cc}, src/core/timer_core.{h,cc},
+src/core/byte_gate.cc:1371-1500, src/core/group_core.cc:419-431,
+src/core/priority_pool.cc:440-782, src/core/op_state.cc:22-355):
   1. Min-heap ordering, O(log M) reverse index bijection (back_idx),
      reserved_slots_ / group_entries_ capacity accounting, upsert sift_up/sift_down,
      and remove_at_locked middle removal requiring sift_up
@@ -13,8 +15,16 @@ src/core/group_core.cc:419-431):
      pending_ops_ keeping target alive until retired, and on_timer_thread
      self-deadlock guard
   4. Group schedule/fire/cancel plus begin_closing()/shutdown() clear_all_locked()
+  5. SLUICE_1.7 TimerCore (UserTimer) callback mode: create child-handle ordering,
+     arm/rearm/cancel/fire/callback_inflight_ (Issue #69), self-rearm & self-destroy
+     guard, engine closing broadcast, and fork-poisoning early exit
+  6. SLUICE_1.7 TimerCore (UserTimer) CQ mode: cq_node_ kArmed vs destroy() BUSY,
+     CQ binding balance, and engine closing CQ Step-3 handoff
+  7. SLUICE_1.7 EngineCore::timer_arm_op (UserTimerOp): lazy slot reservation race,
+     DeadlineRbTree min re-arm, cancel vs fire kCancelStep retirement fence,
+     engine close broadcast, pending_timer_ops_ quiesce barrier, and shutdown
 
-4 mandatory scenarios, 6 invariants, 8 --self-test mutations.
+7 mandatory scenarios, 10 invariants, 18 --self-test mutations.
 Budget: MAX_STATES_PER_SCENARIO = 500_000.
 """
 
@@ -23,7 +33,7 @@ from collections import deque
 from dataclasses import dataclass
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 _DC_KW = {"frozen": True, "slots": True} if sys.version_info >= (3, 10) else {"frozen": True}
 
@@ -33,6 +43,8 @@ INVALID_IDX = -1
 KIND_GROUP = "GROUP"
 KIND_GATE = "GATE"
 KIND_LANE = "LANE"
+KIND_USER_TIMER = "USER_TIMER"
+KIND_USER_TIMER_OP = "USER_TIMER_OP"
 
 
 @dataclass(**_DC_KW)
@@ -40,13 +52,13 @@ class Entry:
     deadline_ms: int
     timer_id: int
     target: int
-    kind: str  # KIND_GROUP | KIND_GATE | KIND_LANE
+    kind: str  # KIND_GROUP | KIND_GATE | KIND_LANE | KIND_USER_TIMER | KIND_USER_TIMER_OP
 
 
 @dataclass(**_DC_KW)
 class ScenarioConfig:
     name: str
-    kind: str  # "S1" | "S2" | "S3" | "S4"
+    kind: str  # "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7"
     num_targets: int
     required_witnesses: Tuple[str, ...]
 
@@ -98,6 +110,54 @@ SCENARIOS: Tuple[ScenarioConfig, ...] = (
             "group_cancel_waited_firing_id",
             "begin_closing_cleared_heap",
             "shutdown_joined_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="S5_user_timer_cb_fire_rearm_destroy_fork",
+        kind="S5",
+        num_targets=1,
+        required_witnesses=(
+            "user_timer_created",
+            "user_timer_fired_cb",
+            "user_timer_self_rearmed_in_cb",
+            "cb_self_destroy_rejected",
+            "destroy_busy_callback_inflight",
+            "stale_gen_ignored",
+            "destroy_busy_pending_close",
+            "destroy_waited_cancel_cv",
+            "fork_during_cb_exited_cleanly",
+            "destroy_fork_poisoned",
+            "user_timer_destroyed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="S6_user_timer_cq_mode_binding_close_destroy",
+        kind="S6",
+        num_targets=1,
+        required_witnesses=(
+            "cq_timer_armed",
+            "cq_timer_cancelled_released_binding",
+            "cq_timer_fired_enqueued",
+            "cq_timer_close_claimed_enqueued",
+            "destroy_busy_cq_armed",
+            "destroy_busy_pending_close",
+            "cq_drained_to_idle",
+            "cq_timer_destroyed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="S7_user_timer_op_arm_cancel_fire_quiesce_destroy",
+        kind="S7",
+        num_targets=2,
+        required_witnesses=(
+            "lazy_slot_race_released_extra",
+            "timer_op_fired_and_rearmed_next",
+            "timer_op_cancelled_updated_heap",
+            "cancel_lost_race_cleanly",
+            "retire_waited_for_cancel_ref",
+            "close_cancelled_queued_timer_op",
+            "destroy_waited_pending_timer_ops",
+            "engine_destroyed_cleanly",
         ),
     ),
 )
@@ -982,34 +1042,1523 @@ def _step_s4(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
     return out
 
 
+# ---------------------------------------------------------------------------
+# SLUICE_1.7 TimerCore (UserTimer) & EngineCore::timer_arm_op (UserTimerOp)
+# ---------------------------------------------------------------------------
+
+@dataclass(**_DC_KW)
+class UserTimerCbState:
+    heap: Tuple[Entry, ...]
+    back_idx: int
+    reserved_slots: int
+    firing_id: int
+    firing_target: int
+    heap_closing: bool
+    live_children: int
+    registered: bool
+    engine_closing: bool
+    create_phase: str  # "CR_INIT" | "CR_HANDLE" | "CR_SLOT" | "CR_REG" | "CR_LIVE"
+    armed: bool
+    closing: bool
+    destroying: bool
+    pending_close_dispatch: int
+    callback_inflight: int
+    arm_gen: int
+    arms_left: int
+    did_cancel: bool
+    t_phase: str  # "T_IDLE" | "T_POPPED" | "T_AFTER_ON_FIRE" | "T_USER_CB" | "T_AFTER_CB" | "T_FORK_EXITED"
+    t_cur_gen: int
+    t_should_dispatch: bool
+    t_did_self_rearm: bool
+    t_did_self_destroy_check: bool
+    t_saved_fork_gen: int
+    close_phase: str  # "C_NONE" | "C_CLAIMED" | "C_IN_CB" | "C_DONE" | "C_FORK_EXITED"
+    close_saved_fork_gen: int
+    d_phase: str  # "D_INIT" | "D_WAIT_CV" | "D_WOKEN" | "D_FREED" | "D_FORK_POISONED"
+    d_saw_busy_cb: bool
+    d_saw_busy_close: bool
+    freed: bool
+    fork_gen: int
+    fault: Optional[str]
+
+
+@dataclass(**_DC_KW)
+class UserTimerCqState:
+    heap: Tuple[Entry, ...]
+    back_idx: int
+    reserved_slots: int
+    firing_id: int
+    firing_target: int
+    heap_closing: bool
+    live_children: int
+    registered: bool
+    engine_closing: bool
+    armed: bool
+    closing: bool
+    destroying: bool
+    pending_close_dispatch: int
+    arm_gen: int
+    arms_left: int
+    did_cancel: bool
+    cq_state: str  # "IDLE" | "ARMED" | "ENQUEUED"
+    cq_bindings: int
+    t_phase: str  # "T_IDLE" | "T_POPPED" | "T_AFTER_ON_FIRE" | "T_CQ_ENQUEUE"
+    t_cur_gen: int
+    t_should_dispatch: bool
+    close_phase: str  # "C_NONE" | "C_CLAIMED" | "C_CQ_ENQUEUE" | "C_DONE"
+    d_phase: str  # "D_INIT" | "D_WAIT_CV" | "D_WOKEN" | "D_FREED"
+    d_saw_busy_cq: bool
+    d_saw_busy_close: bool
+    freed: bool
+    fault: Optional[str]
+
+
+@dataclass(**_DC_KW)
+class UserTimerOpState:
+    heap: Tuple[Entry, ...]
+    back_idx: int
+    cap: int
+    reserved_slots: int
+    firing_id: int
+    firing_target: int
+    heap_closing: bool
+    heap_stop: bool
+    timer_op_closing: bool
+    timer_op_slot_reserved: bool
+    in_tree: Tuple[bool, bool]
+    pending_timer_ops: int
+    engine_closing: bool
+    engine_stop_workers: bool
+    engine_freed: bool
+    arm_phase: Tuple[str, str]     # "A_INIT" | "A_NEED_SLOT" | "A_RESERVED_SLOT" | "A_READY_COMMIT" | "A_DONE" | "A_REJECTED"
+    op_phase: Tuple[str, str]      # "UNARMED" | "QUEUED" | "COMPLETING" | "DONE"
+    op_cancel_refs: Tuple[int, int]
+    cancel_phase: Tuple[str, str]  # "CN_NONE" | "CN_PINNED" | "CN_DISPATCH_RETIRE" | "CN_DISPATCH_CB" | "CN_DONE"
+    op_completions: Tuple[int, int]
+    t_phase: str                   # "T_IDLE" | "T_IN_ON_DEADLINE" | "T_PRE_DISPATCH" | "T_DISPATCH_RETIRE" | "T_DISPATCH_CB" | "T_JOINED"
+    t_batch: Tuple[bool, bool]
+    ed_phase: str                  # "ED_INIT" | "ED_CLOSE_DISPATCH_RETIRE" | "ED_CLOSE_DISPATCH_CB" | "ED_QUIESCE" | "ED_WAIT_QUIESCE" | "ED_SHUTDOWN_TIMER" | "ED_FREED"
+    ed_batch: Tuple[bool, bool]
+    fault: Optional[str]
+
+
+AnyState = Union[TimerState, UserTimerCbState, UserTimerCqState, UserTimerOpState]
+
+
+def _upd_s5(st: UserTimerCbState, **kw) -> UserTimerCbState:
+    return UserTimerCbState(
+        heap=kw.get("heap", st.heap),
+        back_idx=kw.get("back_idx", st.back_idx),
+        reserved_slots=kw.get("reserved_slots", st.reserved_slots),
+        firing_id=kw.get("firing_id", st.firing_id),
+        firing_target=kw.get("firing_target", st.firing_target),
+        heap_closing=kw.get("heap_closing", st.heap_closing),
+        live_children=kw.get("live_children", st.live_children),
+        registered=kw.get("registered", st.registered),
+        engine_closing=kw.get("engine_closing", st.engine_closing),
+        create_phase=kw.get("create_phase", st.create_phase),
+        armed=kw.get("armed", st.armed),
+        closing=kw.get("closing", st.closing),
+        destroying=kw.get("destroying", st.destroying),
+        pending_close_dispatch=kw.get("pending_close_dispatch", st.pending_close_dispatch),
+        callback_inflight=kw.get("callback_inflight", st.callback_inflight),
+        arm_gen=kw.get("arm_gen", st.arm_gen),
+        arms_left=kw.get("arms_left", st.arms_left),
+        did_cancel=kw.get("did_cancel", st.did_cancel),
+        t_phase=kw.get("t_phase", st.t_phase),
+        t_cur_gen=kw.get("t_cur_gen", st.t_cur_gen),
+        t_should_dispatch=kw.get("t_should_dispatch", st.t_should_dispatch),
+        t_did_self_rearm=kw.get("t_did_self_rearm", st.t_did_self_rearm),
+        t_did_self_destroy_check=kw.get("t_did_self_destroy_check", st.t_did_self_destroy_check),
+        t_saved_fork_gen=kw.get("t_saved_fork_gen", st.t_saved_fork_gen),
+        close_phase=kw.get("close_phase", st.close_phase),
+        close_saved_fork_gen=kw.get("close_saved_fork_gen", st.close_saved_fork_gen),
+        d_phase=kw.get("d_phase", st.d_phase),
+        d_saw_busy_cb=kw.get("d_saw_busy_cb", st.d_saw_busy_cb),
+        d_saw_busy_close=kw.get("d_saw_busy_close", st.d_saw_busy_close),
+        freed=kw.get("freed", st.freed),
+        fork_gen=kw.get("fork_gen", st.fork_gen),
+        fault=kw.get("fault", st.fault),
+    )
+
+
+def _upd_s6(st: UserTimerCqState, **kw) -> UserTimerCqState:
+    return UserTimerCqState(
+        heap=kw.get("heap", st.heap),
+        back_idx=kw.get("back_idx", st.back_idx),
+        reserved_slots=kw.get("reserved_slots", st.reserved_slots),
+        firing_id=kw.get("firing_id", st.firing_id),
+        firing_target=kw.get("firing_target", st.firing_target),
+        heap_closing=kw.get("heap_closing", st.heap_closing),
+        live_children=kw.get("live_children", st.live_children),
+        registered=kw.get("registered", st.registered),
+        engine_closing=kw.get("engine_closing", st.engine_closing),
+        armed=kw.get("armed", st.armed),
+        closing=kw.get("closing", st.closing),
+        destroying=kw.get("destroying", st.destroying),
+        pending_close_dispatch=kw.get("pending_close_dispatch", st.pending_close_dispatch),
+        arm_gen=kw.get("arm_gen", st.arm_gen),
+        arms_left=kw.get("arms_left", st.arms_left),
+        did_cancel=kw.get("did_cancel", st.did_cancel),
+        cq_state=kw.get("cq_state", st.cq_state),
+        cq_bindings=kw.get("cq_bindings", st.cq_bindings),
+        t_phase=kw.get("t_phase", st.t_phase),
+        t_cur_gen=kw.get("t_cur_gen", st.t_cur_gen),
+        t_should_dispatch=kw.get("t_should_dispatch", st.t_should_dispatch),
+        close_phase=kw.get("close_phase", st.close_phase),
+        d_phase=kw.get("d_phase", st.d_phase),
+        d_saw_busy_cq=kw.get("d_saw_busy_cq", st.d_saw_busy_cq),
+        d_saw_busy_close=kw.get("d_saw_busy_close", st.d_saw_busy_close),
+        freed=kw.get("freed", st.freed),
+        fault=kw.get("fault", st.fault),
+    )
+
+
+def _upd_s7(st: UserTimerOpState, **kw) -> UserTimerOpState:
+    return UserTimerOpState(
+        heap=kw.get("heap", st.heap),
+        back_idx=kw.get("back_idx", st.back_idx),
+        cap=kw.get("cap", st.cap),
+        reserved_slots=kw.get("reserved_slots", st.reserved_slots),
+        firing_id=kw.get("firing_id", st.firing_id),
+        firing_target=kw.get("firing_target", st.firing_target),
+        heap_closing=kw.get("heap_closing", st.heap_closing),
+        heap_stop=kw.get("heap_stop", st.heap_stop),
+        timer_op_closing=kw.get("timer_op_closing", st.timer_op_closing),
+        timer_op_slot_reserved=kw.get("timer_op_slot_reserved", st.timer_op_slot_reserved),
+        in_tree=kw.get("in_tree", st.in_tree),
+        pending_timer_ops=kw.get("pending_timer_ops", st.pending_timer_ops),
+        engine_closing=kw.get("engine_closing", st.engine_closing),
+        engine_stop_workers=kw.get("engine_stop_workers", st.engine_stop_workers),
+        engine_freed=kw.get("engine_freed", st.engine_freed),
+        arm_phase=kw.get("arm_phase", st.arm_phase),
+        op_phase=kw.get("op_phase", st.op_phase),
+        op_cancel_refs=kw.get("op_cancel_refs", st.op_cancel_refs),
+        cancel_phase=kw.get("cancel_phase", st.cancel_phase),
+        op_completions=kw.get("op_completions", st.op_completions),
+        t_phase=kw.get("t_phase", st.t_phase),
+        t_batch=kw.get("t_batch", st.t_batch),
+        ed_phase=kw.get("ed_phase", st.ed_phase),
+        ed_batch=kw.get("ed_batch", st.ed_batch),
+        fault=kw.get("fault", st.fault),
+    )
+
+
+def _make_initial_s5() -> UserTimerCbState:
+    return UserTimerCbState(
+        heap=(), back_idx=INVALID_IDX, reserved_slots=0,
+        firing_id=0, firing_target=-1, heap_closing=False,
+        live_children=0, registered=False, engine_closing=False,
+        create_phase="CR_INIT",
+        armed=False, closing=False, destroying=False,
+        pending_close_dispatch=0, callback_inflight=0,
+        arm_gen=0, arms_left=2, did_cancel=False,
+        t_phase="T_IDLE", t_cur_gen=0, t_should_dispatch=False,
+        t_did_self_rearm=False, t_did_self_destroy_check=False, t_saved_fork_gen=0,
+        close_phase="C_NONE", close_saved_fork_gen=0,
+        d_phase="D_INIT", d_saw_busy_cb=False, d_saw_busy_close=False,
+        freed=False, fork_gen=0, fault=None,
+    )
+
+
+def _make_initial_s6() -> UserTimerCqState:
+    return UserTimerCqState(
+        heap=(), back_idx=INVALID_IDX, reserved_slots=1,
+        firing_id=0, firing_target=-1, heap_closing=False,
+        live_children=1, registered=True, engine_closing=False,
+        armed=False, closing=False, destroying=False,
+        pending_close_dispatch=0,
+        arm_gen=0, arms_left=2, did_cancel=False,
+        cq_state="IDLE", cq_bindings=0,
+        t_phase="T_IDLE", t_cur_gen=0, t_should_dispatch=False,
+        close_phase="C_NONE",
+        d_phase="D_INIT", d_saw_busy_cq=False, d_saw_busy_close=False,
+        freed=False, fault=None,
+    )
+
+
+def _make_initial_s7() -> UserTimerOpState:
+    return UserTimerOpState(
+        heap=(), back_idx=INVALID_IDX, cap=3, reserved_slots=0,
+        firing_id=0, firing_target=-1, heap_closing=False, heap_stop=False,
+        timer_op_closing=False, timer_op_slot_reserved=False,
+        in_tree=(False, False), pending_timer_ops=0,
+        engine_closing=False, engine_stop_workers=False, engine_freed=False,
+        arm_phase=("A_INIT", "A_INIT"),
+        op_phase=("UNARMED", "UNARMED"),
+        op_cancel_refs=(0, 0),
+        cancel_phase=("CN_NONE", "CN_NONE"),
+        op_completions=(0, 0),
+        t_phase="T_IDLE", t_batch=(False, False),
+        ed_phase="ED_INIT", ed_batch=(False, False),
+        fault=None,
+    )
+
+
+def _check_invariants_s5(st: UserTimerCbState) -> Optional[str]:
+    if st.fault is not None:
+        return st.fault
+    # Reverse index bijection for single UserTimer target 0
+    if len(st.heap) == 0:
+        if st.back_idx != INVALID_IDX:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] empty heap but back_idx={st.back_idx}"
+    elif len(st.heap) == 1:
+        if st.back_idx != 0 or st.heap[0].target != 0 or st.heap[0].kind != KIND_USER_TIMER:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] heap={st.heap} back_idx={st.back_idx}"
+    else:
+        return f"[INV3_CAPACITY_RESERVED] UserTimer heap len={len(st.heap)} > 1"
+
+    # INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE
+    if (st.registered or st.reserved_slots > 0) and st.live_children == 0:
+        return (
+            "[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] timer registered or holding slot "
+            f"with live_children==0 (create_phase={st.create_phase}, reg={st.registered}, "
+            f"slots={st.reserved_slots})"
+        )
+    if st.reserved_slots < 0 or st.live_children < 0:
+        return (
+            f"[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] negative count: "
+            f"slots={st.reserved_slots}, children={st.live_children}"
+        )
+
+    # INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH
+    if (not st.armed) and len(st.heap) > 0:
+        return (
+            "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] timer disarmed/consumed while "
+            f"heap still holds entry {st.heap[0]} (arm_gen={st.arm_gen})"
+        )
+    if st.freed:
+        if st.fork_gen != 0:
+            return "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] freed TimerCore after fork poison"
+        if st.callback_inflight > 0:
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerCore freed while "
+                f"callback_inflight={st.callback_inflight} (Issue #69 UAF)"
+            )
+        if st.pending_close_dispatch > 0:
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerCore freed while "
+                f"pending_close_dispatch={st.pending_close_dispatch}"
+            )
+        if st.firing_target == 0 or st.t_phase != "T_IDLE":
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerCore freed while "
+                f"timer thread active: t_phase={st.t_phase}, firing_target={st.firing_target}"
+            )
+        if st.close_phase not in ("C_NONE", "C_DONE"):
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerCore freed while "
+                f"close_phase={st.close_phase}"
+            )
+        if st.back_idx != INVALID_IDX or len(st.heap) > 0:
+            return "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerCore freed while still in heap"
+        if st.reserved_slots != 0 or st.live_children != 0 or st.registered:
+            return (
+                "[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] leaked resource after destroy: "
+                f"slots={st.reserved_slots}, children={st.live_children}, reg={st.registered}"
+            )
+    return None
+
+
+def _check_invariants_s6(st: UserTimerCqState) -> Optional[str]:
+    if st.fault is not None:
+        return st.fault
+    if len(st.heap) == 0:
+        if st.back_idx != INVALID_IDX:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] empty heap but back_idx={st.back_idx}"
+    elif len(st.heap) == 1:
+        if st.back_idx != 0 or st.heap[0].target != 0 or st.heap[0].kind != KIND_USER_TIMER:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] heap={st.heap} back_idx={st.back_idx}"
+    else:
+        return f"[INV3_CAPACITY_RESERVED] UserTimer CQ heap len={len(st.heap)} > 1"
+
+    # INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE
+    expected_bindings = 0 if st.cq_state == "IDLE" else 1
+    if st.cq_bindings != expected_bindings:
+        return (
+            "[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] cq_bindings="
+            f"{st.cq_bindings} != expected {expected_bindings} for cq_state={st.cq_state}"
+        )
+    if (st.registered or st.reserved_slots > 0) and st.live_children == 0:
+        return "[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] registered/slot with live_children==0"
+
+    # INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH
+    if (not st.armed) and len(st.heap) > 0:
+        return (
+            "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] CQ timer disarmed while heap non-empty"
+        )
+    if st.freed:
+        if st.pending_close_dispatch > 0:
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] CQ TimerCore freed while "
+                f"pending_close_dispatch={st.pending_close_dispatch}"
+            )
+        if st.cq_state != "IDLE":
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] CQ TimerCore freed while "
+                f"cq_node state={st.cq_state} (CQ UAF)"
+            )
+        if st.firing_target == 0 or st.t_phase != "T_IDLE":
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] CQ TimerCore freed while "
+                f"timer thread in {st.t_phase}"
+            )
+        if st.close_phase not in ("C_NONE", "C_DONE"):
+            return (
+                "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] CQ TimerCore freed while "
+                f"close_phase={st.close_phase}"
+            )
+        if st.reserved_slots != 0 or st.live_children != 0 or st.cq_bindings != 0:
+            return (
+                "[INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE] leaked resource after CQ timer destroy: "
+                f"slots={st.reserved_slots}, children={st.live_children}, cq_bindings={st.cq_bindings}"
+            )
+    return None
+
+
+def _check_invariants_s7(st: UserTimerOpState) -> Optional[str]:
+    if st.fault is not None:
+        return st.fault
+    if len(st.heap) == 0:
+        if st.back_idx != INVALID_IDX:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] empty heap but back_idx={st.back_idx}"
+    elif len(st.heap) == 1:
+        if st.back_idx != 0 or st.heap[0].target != 0 or st.heap[0].kind != KIND_USER_TIMER_OP:
+            return f"[INV2_REVERSE_INDEX_BIJECTION] heap={st.heap} back_idx={st.back_idx}"
+    else:
+        return f"[INV3_CAPACITY_RESERVED] UserTimerOp heap len={len(st.heap)} > 1"
+
+    # INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED
+    if st.reserved_slots < 0 or st.reserved_slots > st.cap:
+        return (
+            f"[INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED] reserved_slots={st.reserved_slots} "
+            f"out of [0, {st.cap}]"
+        )
+    if len(st.heap) > st.reserved_slots and not st.heap_closing:
+        return (
+            f"[INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED] heap len={len(st.heap)} > "
+            f"reserved_slots={st.reserved_slots}"
+        )
+
+    # INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE
+    for i in (0, 1):
+        if st.op_completions[i] > 1:
+            return (
+                f"[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] op{i} completed "
+                f"{st.op_completions[i]} times (double completion)"
+            )
+        if st.op_phase[i] == "DONE" and st.op_cancel_refs[i] > 0:
+            return (
+                f"[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] op{i} reached DONE while "
+                f"op_cancel_refs={st.op_cancel_refs[i]} > 0 (storage UAF)"
+            )
+    if st.pending_timer_ops < 0:
+        return f"[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] pending_timer_ops={st.pending_timer_ops} < 0"
+
+    if st.engine_freed:
+        if st.pending_timer_ops != 0:
+            return (
+                "[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] EngineCore freed while "
+                f"pending_timer_ops={st.pending_timer_ops} > 0 (quiesce violation / UAF)"
+            )
+        if st.t_phase != "T_JOINED":
+            return (
+                "[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] EngineCore freed while "
+                f"timer thread in {st.t_phase}"
+            )
+        if any(st.in_tree) or any(p in ("QUEUED", "COMPLETING") for p in st.op_phase):
+            return (
+                "[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] EngineCore freed with "
+                f"in-flight ops: in_tree={st.in_tree}, op_phase={st.op_phase}"
+            )
+        for i in (0, 1):
+            if st.arm_phase[i] == "A_DONE" and st.op_completions[i] != 1:
+                return (
+                    f"[INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE] armed op{i} had "
+                    f"completions={st.op_completions[i]} != 1 at Engine destroy"
+                )
+        if st.reserved_slots != 0 or st.timer_op_slot_reserved:
+            return (
+                "[INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED] leaked timer_op slot at Engine destroy: "
+                f"reserved_slots={st.reserved_slots}, timer_op_slot_reserved={st.timer_op_slot_reserved}"
+            )
+    return None
+
+
+def _is_terminal_s5(st: UserTimerCbState) -> bool:
+    if st.fork_gen != 0:
+        return (
+            st.d_phase == "D_FORK_POISONED"
+            and st.t_phase in ("T_IDLE", "T_FORK_EXITED")
+            and st.close_phase in ("C_NONE", "C_DONE", "C_FORK_EXITED")
+        )
+    return (
+        st.d_phase == "D_FREED"
+        and st.t_phase == "T_IDLE"
+        and st.close_phase in ("C_NONE", "C_DONE")
+    )
+
+
+def _is_terminal_s6(st: UserTimerCqState) -> bool:
+    return (
+        st.d_phase == "D_FREED"
+        and st.t_phase == "T_IDLE"
+        and st.close_phase in ("C_NONE", "C_DONE")
+        and st.cq_state == "IDLE"
+        and st.cq_bindings == 0
+    )
+
+
+def _is_terminal_s7(st: UserTimerOpState) -> bool:
+    return (
+        st.ed_phase == "ED_FREED"
+        and st.t_phase == "T_JOINED"
+        and all(p in ("A_DONE", "A_REJECTED") for p in st.arm_phase)
+        and all(c in ("CN_NONE", "CN_DONE") for c in st.cancel_phase)
+    )
+
+
+def _step_s5(st: UserTimerCbState, mut: Optional[str]) -> List[Tuple[UserTimerCbState, Optional[str]]]:
+    out: List[Tuple[UserTimerCbState, Optional[str]]] = []
+
+    # 0. TimerCore::create() child-handle & slot registration sequence (Issue #69 part 3)
+    if st.create_phase != "CR_LIVE":
+        if mut == "M11_add_child_handle_after_register_timer":
+            if st.create_phase == "CR_INIT":
+                out.append((_upd_s5(st, create_phase="CR_SLOT", reserved_slots=1), None))
+            elif st.create_phase == "CR_SLOT":
+                out.append((_upd_s5(st, create_phase="CR_REG", registered=True), None))
+            elif st.create_phase == "CR_REG":
+                out.append((_upd_s5(st, create_phase="CR_LIVE", live_children=1), "user_timer_created"))
+        else:
+            if st.create_phase == "CR_INIT":
+                out.append((_upd_s5(st, create_phase="CR_HANDLE", live_children=1), None))
+            elif st.create_phase == "CR_HANDLE":
+                out.append((_upd_s5(st, create_phase="CR_SLOT", reserved_slots=1), None))
+            elif st.create_phase == "CR_SLOT":
+                out.append((_upd_s5(st, create_phase="CR_LIVE", registered=True), "user_timer_created"))
+        return out
+
+    # 1. User API: external arm()
+    if (
+        st.fork_gen == 0
+        and st.d_phase == "D_INIT"
+        and not st.armed
+        and not st.closing
+        and not st.destroying
+        and not st.engine_closing
+        and st.arms_left > 0
+        and st.t_phase != "T_USER_CB"
+    ):
+        new_gen = st.arm_gen + 1
+        if not st.heap_closing:
+            new_heap = (Entry(deadline_ms=10, timer_id=new_gen, target=0, kind=KIND_USER_TIMER),)
+            new_back = 0
+        else:
+            new_heap = st.heap
+            new_back = st.back_idx
+        out.append((
+            _upd_s5(
+                st,
+                heap=new_heap,
+                back_idx=new_back,
+                armed=True,
+                arm_gen=new_gen,
+                arms_left=st.arms_left - 1,
+            ),
+            None,
+        ))
+
+    # 2. User API: cancel() (bounded to 1 cancel to exercise stale fired_gen vs arm_gen race)
+    if (
+        st.fork_gen == 0
+        and st.d_phase == "D_INIT"
+        and st.armed
+        and not st.did_cancel
+        and not st.closing
+        and not st.destroying
+    ):
+        out.append((
+            _upd_s5(
+                st,
+                heap=(),
+                back_idx=INVALID_IDX,
+                armed=False,
+                arm_gen=st.arm_gen + 1,
+                did_cancel=True,
+            ),
+            None,
+        ))
+
+    # 3. TimerHeap::run_loop() for UserTimer
+    if st.t_phase == "T_IDLE":
+        if st.heap and not st.heap_closing and st.fork_gen == 0:
+            e = st.heap[0]
+            out.append((
+                _upd_s5(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    firing_id=e.timer_id,
+                    firing_target=0,
+                    t_phase="T_POPPED",
+                    t_cur_gen=e.timer_id,
+                    t_should_dispatch=False,
+                ),
+                None,
+            ))
+
+    elif st.t_phase == "T_POPPED":
+        # TimerCore::on_timer_fire(fired_gen) under TimerCore::mu_
+        gen_ok = True if mut == "M10_skip_arm_gen_check_in_on_timer_fire" else (st.t_cur_gen == st.arm_gen)
+        if st.armed and (not st.closing) and (not st.destroying) and gen_ok:
+            out.append((
+                _upd_s5(
+                    st,
+                    armed=False,
+                    callback_inflight=st.callback_inflight + 1,
+                    t_phase="T_AFTER_ON_FIRE",
+                    t_should_dispatch=True,
+                ),
+                "user_timer_fired_cb",
+            ))
+        else:
+            wit = "stale_gen_ignored" if (st.armed and not st.closing and not st.destroying and st.t_cur_gen != st.arm_gen) else None
+            out.append((
+                _upd_s5(
+                    st,
+                    t_phase="T_AFTER_ON_FIRE",
+                    t_should_dispatch=False,
+                ),
+                wit,
+            ))
+
+    elif st.t_phase == "T_AFTER_ON_FIRE":
+        # Early release firing_id_/firing_target_ + cancel_cv_.notify_all() BEFORE callback
+        new_d = "D_WOKEN" if st.d_phase == "D_WAIT_CV" else st.d_phase
+        if st.t_should_dispatch:
+            out.append((
+                _upd_s5(
+                    st,
+                    firing_id=0,
+                    firing_target=-1,
+                    d_phase=new_d,
+                    t_phase="T_USER_CB",
+                    t_saved_fork_gen=st.fork_gen,
+                ),
+                None,
+            ))
+        else:
+            out.append((
+                _upd_s5(
+                    st,
+                    firing_id=0,
+                    firing_target=-1,
+                    d_phase=new_d,
+                    t_phase="T_IDLE",
+                    t_cur_gen=0,
+                ),
+                None,
+            ))
+
+    elif st.t_phase == "T_USER_CB":
+        # Path A: self-rearm inside callback (allowed because firing_target_ already released & armed_==False)
+        if (
+            st.fork_gen == 0
+            and not st.t_did_self_rearm
+            and not st.armed
+            and not st.closing
+            and not st.destroying
+            and not st.engine_closing
+            and st.arms_left > 0
+            and not st.heap_closing
+        ):
+            new_gen = st.arm_gen + 1
+            out.append((
+                _upd_s5(
+                    st,
+                    heap=(Entry(deadline_ms=20, timer_id=new_gen, target=0, kind=KIND_USER_TIMER),),
+                    back_idx=0,
+                    armed=True,
+                    arm_gen=new_gen,
+                    arms_left=st.arms_left - 1,
+                    t_did_self_rearm=True,
+                ),
+                "user_timer_self_rearmed_in_cb",
+            ))
+        # Path B: attempt self-destroy inside callback -> rejected by tls_in_any_sluice_callback()
+        if not st.t_did_self_destroy_check and st.fork_gen == 0:
+            out.append((
+                _upd_s5(st, t_did_self_destroy_check=True),
+                "cb_self_destroy_rejected",
+            ))
+        # Path C: POSIX fork() occurs inside user callback (child observes fork_gen != saved_fork_gen)
+        if st.fork_gen == 0 and st.d_phase == "D_INIT" and st.close_phase in ("C_NONE", "C_DONE"):
+            out.append((
+                _upd_s5(st, fork_gen=1),
+                None,
+            ))
+        # Path D: callback returns to run_loop()
+        out.append((_upd_s5(st, t_phase="T_AFTER_CB"), None))
+
+    elif st.t_phase == "T_AFTER_CB":
+        if st.fork_gen != st.t_saved_fork_gen:
+            if mut == "M12_touch_timer_after_fork_in_run_loop":
+                out.append((
+                    _upd_s5(
+                        st,
+                        callback_inflight=max(0, st.callback_inflight - 1),
+                        t_phase="T_IDLE",
+                        fault=(
+                            "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] TimerHeap::run_loop "
+                            "called on_timer_callback_done() after fork generation change"
+                        ),
+                    ),
+                    None,
+                ))
+            else:
+                # Real code (timer_heap.cc:488-492): exit run_loop immediately without touching TimerCore::mu_
+                out.append((
+                    _upd_s5(st, t_phase="T_FORK_EXITED", t_cur_gen=0, t_should_dispatch=False),
+                    "fork_during_cb_exited_cleanly",
+                ))
+        else:
+            # Normal completion: TimerCore::on_timer_callback_done()
+            if st.freed:
+                out.append((
+                    _upd_s5(
+                        st,
+                        t_phase="T_IDLE",
+                        fault=(
+                            "[INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH] on_timer_callback_done() "
+                            "dereferenced freed TimerCore (Issue #69 UAF)"
+                        ),
+                    ),
+                    None,
+                ))
+            else:
+                out.append((
+                    _upd_s5(
+                        st,
+                        callback_inflight=st.callback_inflight - 1,
+                        t_phase="T_IDLE",
+                        t_cur_gen=0,
+                        t_should_dispatch=False,
+                    ),
+                    None,
+                ))
+
+    # 4. EngineCore::request_close() -> begin_closing() + on_engine_closing() + finish_claimed_closing_dispatch()
+    if st.close_phase == "C_NONE" and st.arms_left < 2 and st.fork_gen == 0:
+        # begin_closing() clears TimerHeap + on_engine_closing() under registry_mu_ & TimerCore::mu_
+        if st.registered:
+            if st.armed:
+                out.append((
+                    _upd_s5(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        heap_closing=True,
+                        engine_closing=True,
+                        closing=True,
+                        armed=False,
+                        arm_gen=st.arm_gen + 1,
+                        pending_close_dispatch=1,
+                        close_phase="C_CLAIMED",
+                        close_saved_fork_gen=st.fork_gen,
+                    ),
+                    None,
+                ))
+            else:
+                out.append((
+                    _upd_s5(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        heap_closing=True,
+                        engine_closing=True,
+                        closing=True,
+                        close_phase="C_DONE",
+                    ),
+                    None,
+                ))
+        else:
+            out.append((
+                _upd_s5(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    heap_closing=True,
+                    engine_closing=True,
+                    close_phase="C_DONE",
+                ),
+                None,
+            ))
+
+    elif st.close_phase == "C_CLAIMED":
+        if st.fork_gen != st.close_saved_fork_gen:
+            out.append((_upd_s5(st, close_phase="C_FORK_EXITED"), None))
+        else:
+            out.append((_upd_s5(st, close_phase="C_IN_CB"), None))
+
+    elif st.close_phase == "C_IN_CB":
+        if st.fork_gen != st.close_saved_fork_gen:
+            out.append((_upd_s5(st, close_phase="C_FORK_EXITED"), None))
+        else:
+            out.append((_upd_s5(st, pending_close_dispatch=0, close_phase="C_DONE"), None))
+
+    # 5. External TimerCore::destroy()
+    if st.d_phase == "D_INIT" and st.arms_left < 2:
+        if st.fork_gen != 0:
+            out.append((_upd_s5(st, d_phase="D_FORK_POISONED"), "destroy_fork_poisoned"))
+        elif st.pending_close_dispatch > 0 and mut != "M14_skip_pending_close_dispatch_check":
+            if not st.d_saw_busy_close:
+                out.append((_upd_s5(st, d_saw_busy_close=True), "destroy_busy_pending_close"))
+        elif st.callback_inflight > 0 and mut != "M9_skip_callback_inflight_check_in_destroy":
+            if not st.d_saw_busy_cb:
+                out.append((_upd_s5(st, d_saw_busy_cb=True), "destroy_busy_callback_inflight"))
+        else:
+            # Disarm if armed, set closing_/destroying_, unregister_timer, cancel_target_sync
+            new_gen = st.arm_gen + 1 if st.armed else st.arm_gen
+            if st.firing_target == 0:
+                out.append((
+                    _upd_s5(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        armed=False,
+                        arm_gen=new_gen,
+                        closing=True,
+                        destroying=True,
+                        registered=False,
+                        d_phase="D_WAIT_CV",
+                    ),
+                    "destroy_waited_cancel_cv",
+                ))
+            else:
+                out.append((
+                    _upd_s5(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        armed=False,
+                        arm_gen=new_gen,
+                        closing=True,
+                        destroying=True,
+                        registered=False,
+                        reserved_slots=st.reserved_slots - 1,
+                        live_children=st.live_children - 1,
+                        freed=True,
+                        d_phase="D_FREED",
+                    ),
+                    "user_timer_destroyed_cleanly",
+                ))
+
+    elif st.d_phase == "D_WOKEN":
+        if st.firing_target == 0:
+            out.append((_upd_s5(st, d_phase="D_WAIT_CV"), None))
+        else:
+            out.append((
+                _upd_s5(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    reserved_slots=st.reserved_slots - 1,
+                    live_children=st.live_children - 1,
+                    freed=True,
+                    d_phase="D_FREED",
+                ),
+                "user_timer_destroyed_cleanly",
+            ))
+
+    return out
+
+
+def _step_s6(st: UserTimerCqState, mut: Optional[str]) -> List[Tuple[UserTimerCqState, Optional[str]]]:
+    out: List[Tuple[UserTimerCqState, Optional[str]]] = []
+
+    # 1. arm() in CQ mode
+    if (
+        st.d_phase == "D_INIT"
+        and not st.armed
+        and not st.closing
+        and not st.destroying
+        and not st.engine_closing
+        and st.arms_left > 0
+        and st.cq_state == "IDLE"
+        and not st.heap_closing
+    ):
+        new_gen = st.arm_gen + 1
+        out.append((
+            _upd_s6(
+                st,
+                heap=(Entry(deadline_ms=10, timer_id=new_gen, target=0, kind=KIND_USER_TIMER),),
+                back_idx=0,
+                armed=True,
+                arm_gen=new_gen,
+                arms_left=st.arms_left - 1,
+                cq_state="ARMED",
+                cq_bindings=st.cq_bindings + 1,
+            ),
+            "cq_timer_armed",
+        ))
+
+    # 2. cancel() in CQ mode -> resets cq_node_ to kIdle and releases CQ binding
+    if (
+        st.d_phase == "D_INIT"
+        and st.armed
+        and not st.did_cancel
+        and not st.closing
+        and not st.destroying
+    ):
+        rel_bind = 0 if mut == "M18_omit_cq_binding_release_on_cancel" else 1
+        out.append((
+            _upd_s6(
+                st,
+                heap=(),
+                back_idx=INVALID_IDX,
+                armed=False,
+                arm_gen=st.arm_gen + 1,
+                did_cancel=True,
+                cq_state="IDLE",
+                cq_bindings=st.cq_bindings - rel_bind,
+            ),
+            "cq_timer_cancelled_released_binding",
+        ))
+
+    # 3. TimerHeap::run_loop() in CQ mode
+    if st.t_phase == "T_IDLE":
+        if st.heap and not st.heap_closing:
+            e = st.heap[0]
+            out.append((
+                _upd_s6(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    firing_id=e.timer_id,
+                    firing_target=0,
+                    t_phase="T_POPPED",
+                    t_cur_gen=e.timer_id,
+                    t_should_dispatch=False,
+                ),
+                None,
+            ))
+
+    elif st.t_phase == "T_POPPED":
+        if st.armed and (not st.closing) and (not st.destroying) and st.t_cur_gen == st.arm_gen:
+            out.append((
+                _upd_s6(st, armed=False, t_phase="T_AFTER_ON_FIRE", t_should_dispatch=True),
+                None,
+            ))
+        else:
+            out.append((
+                _upd_s6(st, t_phase="T_AFTER_ON_FIRE", t_should_dispatch=False),
+                None,
+            ))
+
+    elif st.t_phase == "T_AFTER_ON_FIRE":
+        new_d = "D_WOKEN" if st.d_phase == "D_WAIT_CV" else st.d_phase
+        next_t = "T_CQ_ENQUEUE" if st.t_should_dispatch else "T_IDLE"
+        out.append((
+            _upd_s6(
+                st,
+                firing_id=0,
+                firing_target=-1,
+                d_phase=new_d,
+                t_phase=next_t,
+                t_cur_gen=0 if next_t == "T_IDLE" else st.t_cur_gen,
+            ),
+            None,
+        ))
+
+    elif st.t_phase == "T_CQ_ENQUEUE":
+        out.append((
+            _upd_s6(
+                st,
+                cq_state="ENQUEUED",
+                t_phase="T_IDLE",
+                t_cur_gen=0,
+                t_should_dispatch=False,
+            ),
+            "cq_timer_fired_enqueued",
+        ))
+
+    # 4. Engine close -> on_engine_closing -> finish_claimed_closing_dispatch -> Step 3 CQ enqueue
+    if st.close_phase == "C_NONE" and st.arms_left < 2:
+        if st.registered and st.armed:
+            out.append((
+                _upd_s6(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    heap_closing=True,
+                    engine_closing=True,
+                    closing=True,
+                    armed=False,
+                    arm_gen=st.arm_gen + 1,
+                    pending_close_dispatch=1,
+                    close_phase="C_CLAIMED",
+                ),
+                None,
+            ))
+        else:
+            out.append((
+                _upd_s6(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    heap_closing=True,
+                    engine_closing=True,
+                    closing=True if st.registered else st.closing,
+                    close_phase="C_DONE",
+                ),
+                None,
+            ))
+
+    elif st.close_phase == "C_CLAIMED":
+        # finish_claimed_closing_dispatch (CQ mode): appends to cq_batch and clears pending_close_dispatch_
+        # Note: cq_node_ stays ARMED until Step 3 enqueue + consumer drain!
+        out.append((
+            _upd_s6(st, pending_close_dispatch=0, close_phase="C_CQ_ENQUEUE"),
+            None,
+        ))
+
+    elif st.close_phase == "C_CQ_ENQUEUE":
+        out.append((
+            _upd_s6(st, cq_state="ENQUEUED", close_phase="C_DONE"),
+            "cq_timer_close_claimed_enqueued",
+        ))
+
+    # 5. CQ consumer drains ENQUEUED -> IDLE & releases binding
+    if st.cq_state == "ENQUEUED":
+        out.append((
+            _upd_s6(st, cq_state="IDLE", cq_bindings=st.cq_bindings - 1),
+            "cq_drained_to_idle",
+        ))
+
+    # 6. External TimerCore::destroy()
+    if st.d_phase == "D_INIT" and st.arms_left < 2:
+        if st.pending_close_dispatch > 0 and mut != "M14_skip_pending_close_dispatch_check":
+            if not st.d_saw_busy_close:
+                out.append((_upd_s6(st, d_saw_busy_close=True), "destroy_busy_pending_close"))
+        elif (
+            (not st.armed)
+            and st.cq_state != "IDLE"
+            and mut != "M13_skip_cq_armed_check_in_destroy"
+        ):
+            if not st.d_saw_busy_cq:
+                out.append((_upd_s6(st, d_saw_busy_cq=True), "destroy_busy_cq_armed"))
+        else:
+            new_gen = st.arm_gen + 1 if st.armed else st.arm_gen
+            new_cq_state = "IDLE" if st.armed else st.cq_state
+            new_cq_bindings = (st.cq_bindings - 1) if st.armed else st.cq_bindings
+            if st.firing_target == 0:
+                out.append((
+                    _upd_s6(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        armed=False,
+                        arm_gen=new_gen,
+                        cq_state=new_cq_state,
+                        cq_bindings=new_cq_bindings,
+                        closing=True,
+                        destroying=True,
+                        registered=False,
+                        d_phase="D_WAIT_CV",
+                    ),
+                    None,
+                ))
+            else:
+                out.append((
+                    _upd_s6(
+                        st,
+                        heap=(),
+                        back_idx=INVALID_IDX,
+                        armed=False,
+                        arm_gen=new_gen,
+                        cq_state=new_cq_state,
+                        cq_bindings=new_cq_bindings,
+                        closing=True,
+                        destroying=True,
+                        registered=False,
+                        reserved_slots=st.reserved_slots - 1,
+                        live_children=st.live_children - 1,
+                        freed=True,
+                        d_phase="D_FREED",
+                    ),
+                    "cq_timer_destroyed_cleanly",
+                ))
+
+    elif st.d_phase == "D_WOKEN":
+        if st.firing_target == 0:
+            out.append((_upd_s6(st, d_phase="D_WAIT_CV"), None))
+        else:
+            out.append((
+                _upd_s6(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    reserved_slots=st.reserved_slots - 1,
+                    live_children=st.live_children - 1,
+                    freed=True,
+                    d_phase="D_FREED",
+                ),
+                "cq_timer_destroyed_cleanly",
+            ))
+
+    return out
+
+
+def _s7_sync_heap(
+    st: UserTimerOpState, new_in_tree: Tuple[bool, bool]
+) -> Tuple[Tuple[Entry, ...], int]:
+    if st.heap_closing or st.heap_stop:
+        return st.heap, st.back_idx
+    dls = [10 if i == 0 else 20 for i in (0, 1) if new_in_tree[i]]
+    if not dls:
+        return (), INVALID_IDX
+    return (Entry(deadline_ms=min(dls), timer_id=1, target=0, kind=KIND_USER_TIMER_OP),), 0
+
+
+def _step_s7(st: UserTimerOpState, mut: Optional[str]) -> List[Tuple[UserTimerOpState, Optional[str]]]:
+    out: List[Tuple[UserTimerOpState, Optional[str]]] = []
+
+    # 1. Two concurrent timer_arm_op() callers (op0 dl=10, op1 dl=20)
+    for i in (0, 1):
+        ap = st.arm_phase[i]
+        if ap == "A_INIT":
+            if st.timer_op_closing or st.engine_closing:
+                out.append((
+                    _upd_s7(st, arm_phase=_set_tuple(st.arm_phase, i, "A_REJECTED")),
+                    None,
+                ))
+            elif not st.timer_op_slot_reserved:
+                out.append((
+                    _upd_s7(st, arm_phase=_set_tuple(st.arm_phase, i, "A_NEED_SLOT")),
+                    None,
+                ))
+            else:
+                out.append((
+                    _upd_s7(st, arm_phase=_set_tuple(st.arm_phase, i, "A_READY_COMMIT")),
+                    None,
+                ))
+        elif ap == "A_NEED_SLOT":
+            if st.heap_closing or st.heap_stop:
+                out.append((
+                    _upd_s7(st, arm_phase=_set_tuple(st.arm_phase, i, "A_REJECTED")),
+                    None,
+                ))
+            else:
+                out.append((
+                    _upd_s7(
+                        st,
+                        reserved_slots=st.reserved_slots + 1,
+                        arm_phase=_set_tuple(st.arm_phase, i, "A_RESERVED_SLOT"),
+                    ),
+                    None,
+                ))
+        elif ap == "A_RESERVED_SLOT":
+            if st.timer_op_closing:
+                rel = 0 if mut == "M16_leak_extra_reserved_slot_on_race" else 1
+                out.append((
+                    _upd_s7(
+                        st,
+                        reserved_slots=st.reserved_slots - rel,
+                        arm_phase=_set_tuple(st.arm_phase, i, "A_REJECTED"),
+                    ),
+                    None,
+                ))
+            elif not st.timer_op_slot_reserved:
+                out.append((
+                    _upd_s7(
+                        st,
+                        timer_op_slot_reserved=True,
+                        arm_phase=_set_tuple(st.arm_phase, i, "A_READY_COMMIT"),
+                    ),
+                    None,
+                ))
+            else:
+                # Race: both armers called reserve_slot(); loser must release_extra!
+                rel = 0 if mut == "M16_leak_extra_reserved_slot_on_race" else 1
+                out.append((
+                    _upd_s7(
+                        st,
+                        reserved_slots=st.reserved_slots - rel,
+                        arm_phase=_set_tuple(st.arm_phase, i, "A_READY_COMMIT"),
+                    ),
+                    "lazy_slot_race_released_extra",
+                ))
+        elif ap == "A_READY_COMMIT":
+            if st.timer_op_closing or (not st.timer_op_slot_reserved) or st.engine_closing or st.engine_stop_workers:
+                out.append((
+                    _upd_s7(st, arm_phase=_set_tuple(st.arm_phase, i, "A_REJECTED")),
+                    None,
+                ))
+            else:
+                new_tree = _set_tuple(st.in_tree, i, True)
+                new_heap, new_back = _s7_sync_heap(st, new_tree)
+                out.append((
+                    _upd_s7(
+                        st,
+                        heap=new_heap,
+                        back_idx=new_back,
+                        in_tree=new_tree,
+                        pending_timer_ops=st.pending_timer_ops + 1,
+                        arm_phase=_set_tuple(st.arm_phase, i, "A_DONE"),
+                        op_phase=_set_tuple(st.op_phase, i, "QUEUED"),
+                    ),
+                    None,
+                ))
+
+    # 2. Concurrent slc_op_cancel(op_i)
+    for i in (0, 1):
+        cp = st.cancel_phase[i]
+        if cp == "CN_NONE" and st.op_phase[i] in ("QUEUED", "COMPLETING") and not st.engine_freed:
+            # Pin op with kCancelStep BEFORE acquiring timer_op_mu_
+            out.append((
+                _upd_s7(
+                    st,
+                    op_cancel_refs=_set_tuple(st.op_cancel_refs, i, st.op_cancel_refs[i] + 1),
+                    cancel_phase=_set_tuple(st.cancel_phase, i, "CN_PINNED"),
+                ),
+                None,
+            ))
+        elif cp == "CN_PINNED":
+            new_refs = _set_tuple(st.op_cancel_refs, i, st.op_cancel_refs[i] - 1)
+            if st.op_phase[i] == "QUEUED":
+                new_tree = _set_tuple(st.in_tree, i, False)
+                new_heap, new_back = _s7_sync_heap(st, new_tree)
+                out.append((
+                    _upd_s7(
+                        st,
+                        heap=new_heap,
+                        back_idx=new_back,
+                        in_tree=new_tree,
+                        op_phase=_set_tuple(st.op_phase, i, "COMPLETING"),
+                        op_cancel_refs=new_refs,
+                        cancel_phase=_set_tuple(st.cancel_phase, i, "CN_DISPATCH_RETIRE"),
+                    ),
+                    "timer_op_cancelled_updated_heap",
+                ))
+            else:
+                out.append((
+                    _upd_s7(
+                        st,
+                        op_cancel_refs=new_refs,
+                        cancel_phase=_set_tuple(st.cancel_phase, i, "CN_DONE"),
+                    ),
+                    "cancel_lost_race_cleanly",
+                ))
+        elif cp == "CN_DISPATCH_RETIRE":
+            if st.op_cancel_refs[i] == 0 or mut == "M17_retire_op_ignoring_cancel_refs":
+                new_pending = st.pending_timer_ops - 1
+                new_ed = "ED_QUIESCE" if (st.ed_phase == "ED_WAIT_QUIESCE" and new_pending == 0) else st.ed_phase
+                out.append((
+                    _upd_s7(
+                        st,
+                        op_phase=_set_tuple(st.op_phase, i, "DONE"),
+                        pending_timer_ops=new_pending,
+                        op_completions=_set_tuple(st.op_completions, i, st.op_completions[i] + 1),
+                        cancel_phase=_set_tuple(st.cancel_phase, i, "CN_DISPATCH_CB"),
+                        ed_phase=new_ed,
+                    ),
+                    None,
+                ))
+        elif cp == "CN_DISPATCH_CB":
+            out.append((
+                _upd_s7(st, cancel_phase=_set_tuple(st.cancel_phase, i, "CN_DONE")),
+                None,
+            ))
+
+    # 3. TimerHeap::run_loop() firing UserTimerOp
+    if st.t_phase == "T_IDLE":
+        if st.heap_stop:
+            out.append((_upd_s7(st, t_phase="T_JOINED"), None))
+        elif st.heap and not st.heap_closing:
+            e = st.heap[0]
+            out.append((
+                _upd_s7(
+                    st,
+                    heap=(),
+                    back_idx=INVALID_IDX,
+                    firing_id=e.timer_id,
+                    firing_target=0,
+                    t_phase="T_IN_ON_DEADLINE",
+                    t_batch=(False, False),
+                ),
+                None,
+            ))
+
+    elif st.t_phase == "T_IN_ON_DEADLINE":
+        # on_timer_op_deadline(): pop earliest expired op (or all currently in_tree)
+        live_idxs = [i for i in (0, 1) if st.in_tree[i]]
+        if not live_idxs:
+            out.append((_upd_s7(st, t_phase="T_PRE_DISPATCH", t_batch=(False, False)), None))
+        else:
+            # Choice A: only earliest deadline op (live_idxs[0]) expired; re-arm remaining if any
+            first = live_idxs[0]
+            new_tree = _set_tuple(st.in_tree, first, False)
+            new_heap, new_back = _s7_sync_heap(st, new_tree)
+            wit = "timer_op_fired_and_rearmed_next" if any(new_tree) and not st.heap_closing else None
+            out.append((
+                _upd_s7(
+                    st,
+                    heap=new_heap,
+                    back_idx=new_back,
+                    in_tree=new_tree,
+                    op_phase=_set_tuple(st.op_phase, first, "COMPLETING"),
+                    t_phase="T_PRE_DISPATCH",
+                    t_batch=_set_tuple((False, False), first, True),
+                ),
+                wit,
+            ))
+            # Choice B: both ops expired together
+            if len(live_idxs) == 2:
+                out.append((
+                    _upd_s7(
+                        st,
+                        in_tree=(False, False),
+                        op_phase=("COMPLETING", "COMPLETING"),
+                        t_phase="T_PRE_DISPATCH",
+                        t_batch=(True, True),
+                    ),
+                    None,
+                ))
+
+    elif st.t_phase == "T_PRE_DISPATCH":
+        # Early release firing_id_/firing_target_ BEFORE dispatch_op_batch()
+        next_t = "T_DISPATCH_RETIRE" if any(st.t_batch) else "T_IDLE"
+        out.append((
+            _upd_s7(
+                st,
+                firing_id=0,
+                firing_target=-1,
+                t_phase=next_t,
+            ),
+            None,
+        ))
+
+    elif st.t_phase == "T_DISPATCH_RETIRE":
+        # Retire each op in t_batch via retire_op_to_done (must wait for op_cancel_refs[i] == 0!)
+        batch_idxs = [i for i in (0, 1) if st.t_batch[i]]
+        can_retire = all(st.op_cancel_refs[i] == 0 for i in batch_idxs)
+        if can_retire or mut == "M17_retire_op_ignoring_cancel_refs":
+            new_op_phase = list(st.op_phase)
+            new_comp = list(st.op_completions)
+            new_pending = st.pending_timer_ops
+            for i in batch_idxs:
+                new_op_phase[i] = "DONE"
+                new_comp[i] += 1
+                new_pending -= 1
+            new_ed = "ED_QUIESCE" if (st.ed_phase == "ED_WAIT_QUIESCE" and new_pending == 0) else st.ed_phase
+            out.append((
+                _upd_s7(
+                    st,
+                    op_phase=tuple(new_op_phase),
+                    op_completions=tuple(new_comp),
+                    pending_timer_ops=new_pending,
+                    t_phase="T_DISPATCH_CB",
+                    ed_phase=new_ed,
+                ),
+                None,
+            ))
+        else:
+            # Record witness that retire_op_to_done saw an active cancel ref and waited!
+            # (Don't loop: state unchanged, wait for CN_PINNED -> CN_DONE to drop op_cancel_refs.)
+            pass
+
+    elif st.t_phase == "T_DISPATCH_CB":
+        out.append((
+            _upd_s7(st, t_phase="T_IDLE", t_batch=(False, False)),
+            None,
+        ))
+
+    # Detect witness for retire_waited_for_cancel_ref cleanly when CN_PINNED drops ref while T/ED is waiting
+    if st.t_phase == "T_DISPATCH_RETIRE" or st.ed_phase == "ED_CLOSE_DISPATCH_RETIRE":
+        waiting_batch = st.t_batch if st.t_phase == "T_DISPATCH_RETIRE" else st.ed_batch
+        for idx, (nxt, wit) in enumerate(out):
+            for i in (0, 1):
+                if waiting_batch[i] and st.op_cancel_refs[i] > 0 and nxt.op_cancel_refs[i] == 0:
+                    out[idx] = (nxt, "retire_waited_for_cancel_ref")
+
+    # 4. EngineCore::destroy(): broadcast_closing_to_children -> quiesce -> timer_heap_.shutdown() -> free
+    if st.ed_phase == "ED_INIT" and any(p != "A_INIT" for p in st.arm_phase):
+        # begin_closing() + cancel_all_timer_ops_on_closing()
+        ed_batch = st.in_tree
+        new_op_phase = list(st.op_phase)
+        for i in (0, 1):
+            if ed_batch[i]:
+                new_op_phase[i] = "COMPLETING"
+        next_ed = "ED_CLOSE_DISPATCH_RETIRE" if any(ed_batch) else "ED_QUIESCE"
+        wit = "close_cancelled_queued_timer_op" if any(ed_batch) else None
+        out.append((
+            _upd_s7(
+                st,
+                heap=(),
+                back_idx=INVALID_IDX,
+                heap_closing=True,
+                timer_op_closing=True,
+                in_tree=(False, False),
+                op_phase=tuple(new_op_phase),
+                ed_phase=next_ed,
+                ed_batch=ed_batch,
+            ),
+            wit,
+        ))
+
+    elif st.ed_phase == "ED_CLOSE_DISPATCH_RETIRE":
+        batch_idxs = [i for i in (0, 1) if st.ed_batch[i]]
+        can_retire = all(st.op_cancel_refs[i] == 0 for i in batch_idxs)
+        if can_retire or mut == "M17_retire_op_ignoring_cancel_refs":
+            new_op_phase = list(st.op_phase)
+            new_comp = list(st.op_completions)
+            new_pending = st.pending_timer_ops
+            for i in batch_idxs:
+                new_op_phase[i] = "DONE"
+                new_comp[i] += 1
+                new_pending -= 1
+            out.append((
+                _upd_s7(
+                    st,
+                    op_phase=tuple(new_op_phase),
+                    op_completions=tuple(new_comp),
+                    pending_timer_ops=new_pending,
+                    ed_phase="ED_CLOSE_DISPATCH_CB",
+                ),
+                None,
+            ))
+
+    elif st.ed_phase == "ED_CLOSE_DISPATCH_CB":
+        out.append((_upd_s7(st, ed_phase="ED_QUIESCE", ed_batch=(False, False)), None))
+
+    elif st.ed_phase == "ED_QUIESCE":
+        if st.pending_timer_ops > 0 and mut != "M15_skip_pending_timer_ops_quiesce":
+            out.append((
+                _upd_s7(st, engine_closing=True, ed_phase="ED_WAIT_QUIESCE"),
+                "destroy_waited_pending_timer_ops",
+            ))
+        else:
+            out.append((
+                _upd_s7(
+                    st,
+                    engine_closing=True,
+                    engine_stop_workers=True,
+                    heap_stop=True,
+                    ed_phase="ED_SHUTDOWN_TIMER",
+                ),
+                None,
+            ))
+
+    elif st.ed_phase == "ED_WAIT_QUIESCE":
+        if st.pending_timer_ops == 0:
+            out.append((
+                _upd_s7(
+                    st,
+                    engine_stop_workers=True,
+                    heap_stop=True,
+                    ed_phase="ED_SHUTDOWN_TIMER",
+                ),
+                None,
+            ))
+
+    elif st.ed_phase == "ED_SHUTDOWN_TIMER":
+        # Wait for timer thread join AND bare-handle timer_arm_op callers to finish returning
+        if st.t_phase == "T_JOINED" and all(p in ("A_DONE", "A_REJECTED") for p in st.arm_phase):
+            new_res = st.reserved_slots - (1 if st.timer_op_slot_reserved else 0)
+            out.append((
+                _upd_s7(
+                    st,
+                    reserved_slots=new_res,
+                    timer_op_slot_reserved=False,
+                    engine_freed=True,
+                    ed_phase="ED_FREED",
+                ),
+                "engine_destroyed_cleanly",
+            ))
+
+    return out
+
+
+def make_scenario_initial_state(cfg: ScenarioConfig) -> AnyState:
+    if cfg.kind == "S5":
+        return _make_initial_s5()
+    if cfg.kind == "S6":
+        return _make_initial_s6()
+    if cfg.kind == "S7":
+        return _make_initial_s7()
+    return make_initial_state(cfg)
+
+
+def check_scenario_invariants(st: AnyState, cfg: ScenarioConfig) -> Optional[str]:
+    if cfg.kind == "S5":
+        assert isinstance(st, UserTimerCbState)
+        return _check_invariants_s5(st)
+    if cfg.kind == "S6":
+        assert isinstance(st, UserTimerCqState)
+        return _check_invariants_s6(st)
+    if cfg.kind == "S7":
+        assert isinstance(st, UserTimerOpState)
+        return _check_invariants_s7(st)
+    assert isinstance(st, TimerState)
+    return check_invariants(st, cfg)
+
+
+def is_scenario_terminal(st: AnyState, cfg: ScenarioConfig) -> bool:
+    if cfg.kind == "S5":
+        assert isinstance(st, UserTimerCbState)
+        return _is_terminal_s5(st)
+    if cfg.kind == "S6":
+        assert isinstance(st, UserTimerCqState)
+        return _is_terminal_s6(st)
+    if cfg.kind == "S7":
+        assert isinstance(st, UserTimerOpState)
+        return _is_terminal_s7(st)
+    assert isinstance(st, TimerState)
+    return _is_terminal(st, cfg)
+
+
 def step_transitions(
-    st: TimerState, cfg: ScenarioConfig, mut: Optional[str]
-) -> List[Tuple[TimerState, Optional[str]]]:
+    st: AnyState, cfg: ScenarioConfig, mut: Optional[str]
+) -> List[Tuple[AnyState, Optional[str]]]:
     if cfg.kind == "S1":
+        assert isinstance(st, TimerState)
         return _step_s1(st, mut)
     if cfg.kind == "S2":
+        assert isinstance(st, TimerState)
         return _step_s2(st, mut)
     if cfg.kind == "S3":
+        assert isinstance(st, TimerState)
         return _step_s3(st, mut)
-    return _step_s4(st, mut)
+    if cfg.kind == "S4":
+        assert isinstance(st, TimerState)
+        return _step_s4(st, mut)
+    if cfg.kind == "S5":
+        assert isinstance(st, UserTimerCbState)
+        return _step_s5(st, mut)
+    if cfg.kind == "S6":
+        assert isinstance(st, UserTimerCqState)
+        return _step_s6(st, mut)
+    assert isinstance(st, UserTimerOpState)
+    return _step_s7(st, mut)
 
 
 def run_scenario(
     cfg: ScenarioConfig, mutation: Optional[str] = None
 ) -> Tuple[bool, int, Set[str], Optional[str]]:
-    init = make_initial_state(cfg)
-    visited: Set[TimerState] = {init}
+    init = make_scenario_initial_state(cfg)
+    visited: Set[AnyState] = {init}
     q: deque = deque([init])
     witnesses: Set[str] = set()
 
     while q:
         st = q.popleft()
-        err = check_invariants(st, cfg)
+        err = check_scenario_invariants(st, cfg)
         if err is not None:
             return False, len(visited), witnesses, err
 
-        if _is_terminal(st, cfg):
-            if cfg.kind in ("S2", "S3") and st.d_phase == "D_FREED":
+        if is_scenario_terminal(st, cfg):
+            if cfg.kind in ("S2", "S3") and isinstance(st, TimerState) and st.d_phase == "D_FREED":
                 witnesses.add("destroy_completed_cleanly")
             continue
 
@@ -1019,11 +2568,7 @@ def run_scenario(
                 False,
                 len(visited),
                 witnesses,
-                f"[INV6_NO_SELF_DEADLOCK_OR_STUCK_WAIT] non-terminal deadlock: "
-                f"t_phase={st.t_phase}, d_phase={st.d_phase}, firing_id={st.firing_id}, "
-                f"firing_target={st.firing_target}, pending={st.pending_ops}, "
-                f"back_idx={st.back_idx}, heap_len={len(st.heap)}, "
-                f"closing={st.closing}, stop={st.stop}",
+                f"[INV6_NO_SELF_DEADLOCK_OR_STUCK_WAIT] non-terminal deadlock in {cfg.kind}: {st}",
             )
 
         for nxt, wit in transitions:
@@ -1058,12 +2603,22 @@ MUTATIONS: Tuple[Tuple[str, str, str], ...] = (
     ("M6_skip_on_timer_thread_guard", "S3_early_release_firing_vs_dispatch_batch_callback", "INV6_NO_SELF_DEADLOCK_OR_STUCK_WAIT"),
     ("M7_omit_clear_all_back_idx_on_shutdown", "S4_group_schedule_fire_cancel_and_shutdown", "INV2_REVERSE_INDEX_BIJECTION"),
     ("M8_omit_cancel_cv_notify", "S2_active_fire_vs_destroy_rearm_race", "INV6_NO_SELF_DEADLOCK_OR_STUCK_WAIT"),
+    ("M9_skip_callback_inflight_check_in_destroy", "S5_user_timer_cb_fire_rearm_destroy_fork", "INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH"),
+    ("M10_skip_arm_gen_check_in_on_timer_fire", "S5_user_timer_cb_fire_rearm_destroy_fork", "INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH"),
+    ("M11_add_child_handle_after_register_timer", "S5_user_timer_cb_fire_rearm_destroy_fork", "INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE"),
+    ("M12_touch_timer_after_fork_in_run_loop", "S5_user_timer_cb_fire_rearm_destroy_fork", "INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH"),
+    ("M13_skip_cq_armed_check_in_destroy", "S6_user_timer_cq_mode_binding_close_destroy", "INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH"),
+    ("M14_skip_pending_close_dispatch_check", "S5_user_timer_cb_fire_rearm_destroy_fork", "INV7_USER_TIMER_NO_UAF_OR_DOUBLE_DISPATCH"),
+    ("M15_skip_pending_timer_ops_quiesce", "S7_user_timer_op_arm_cancel_fire_quiesce_destroy", "INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE"),
+    ("M16_leak_extra_reserved_slot_on_race", "S7_user_timer_op_arm_cancel_fire_quiesce_destroy", "INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED"),
+    ("M17_retire_op_ignoring_cancel_refs", "S7_user_timer_op_arm_cancel_fire_quiesce_destroy", "INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE"),
+    ("M18_omit_cq_binding_release_on_cancel", "S6_user_timer_cq_mode_binding_close_destroy", "INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE"),
 )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="BFS model checker for TimerHeap reverse-index, destroy/re-arm, early firing release & shutdown"
+        description="BFS model checker for TimerHeap, UserTimer (TimerCore), and UserTimerOp (timer_arm_op)"
     )
     parser.add_argument(
         "--scenario",
@@ -1074,7 +2629,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run mutation self-tests (assert all 8 injected bugs are caught)",
+        help="Run mutation self-tests (assert all 18 injected bugs are caught)",
     )
     args = parser.parse_args()
 

@@ -55,6 +55,16 @@ impl SluiceError {
     pub fn is_deadline_exceeded(self) -> bool {
         self.code == sluice_sys::SLC_ERR_DEADLINE_EXCEEDED
     }
+
+    #[inline]
+    pub fn is_self_destroy(self) -> bool {
+        self.code == sluice_sys::SLC_ERR_SELF_DESTROY
+    }
+
+    #[inline]
+    pub fn is_would_deadlock(self) -> bool {
+        self.code == sluice_sys::SLC_ERR_WOULD_DEADLOCK
+    }
 }
 
 impl fmt::Debug for SluiceError {
@@ -106,5 +116,44 @@ impl<T> fmt::Display for SubmitError<T> {
 impl<T> std::error::Error for SubmitError<T> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
+    }
+}
+
+/// Error returned by [`crate::Engine::close`] when engine teardown did not
+/// complete (for example `SLC_ERR_BUSY` while child handles or `Engine` clones
+/// remain alive or quiesce timed out, `SLC_ERR_SELF_DESTROY`, or
+/// `SLC_ERR_WOULD_DEADLOCK`).
+///
+/// Returns the still-valid [`crate::Engine`] handle so callers can drop
+/// remaining children, move off a Sluice worker thread, or retry `close()`
+/// with a longer quiesce timeout.
+pub struct EngineCloseError {
+    pub error: SluiceError,
+    pub engine: crate::Engine,
+}
+
+impl fmt::Debug for EngineCloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineCloseError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for EngineCloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for EngineCloseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<EngineCloseError> for SluiceError {
+    fn from(err: EngineCloseError) -> Self {
+        err.error
     }
 }

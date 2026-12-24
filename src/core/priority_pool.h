@@ -357,7 +357,8 @@ private:
                                    IntrusiveTaskQueue& q_slow,
                                    uint32_t& fast_burst) noexcept;
     [[nodiscard]] bool broadcast_closing_to_children() noexcept;
-    void cancel_all_timer_ops_on_closing(OpState*& batch_head, OpState*& batch_tail) noexcept;
+    void cancel_all_timer_ops_on_closing(OpState*& batch_head, OpState*& batch_tail,
+                                         uint64_t close_cause_id = 0u) noexcept;
 
     /* Zone 0: Read-only + write-once closing flag (64B, shared S-state across all cores) */
     uint64_t              create_fork_gen_ = 0;

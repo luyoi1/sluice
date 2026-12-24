@@ -146,23 +146,20 @@ target_link_libraries(sluice_net
 )
 
 if(COMMAND sluice_install_module)
-    if(_sluice_net_pc_libs_private)
-        string(JOIN " " _sluice_net_pc_libs_str ${_sluice_net_pc_libs_private})
-        sluice_install_module(
-            NAME net
-            TARGET sluice_net
-            PC_NAME net
-            LIBS_PRIVATE "${_sluice_net_pc_libs_str}"
-            DESCRIPTION "Optional cross-platform async networking module for Sluice (macOS kqueue, Linux epoll/io_uring, Windows IOCP/WSAPoll)"
-        )
-    else()
-        sluice_install_module(
-            NAME net
-            TARGET sluice_net
-            PC_NAME net
-            DESCRIPTION "Optional cross-platform async networking module for Sluice (macOS kqueue, Linux epoll/io_uring, Windows IOCP/WSAPoll)"
-        )
+    set(_sluice_net_pc_args)
+    if(NOT SLUICE_BUILD_SHARED)
+        list(APPEND _sluice_net_pc_args EXTRA_CFLAGS "-DSLUICE_NET_STATIC=1")
     endif()
+    if(_sluice_net_pc_libs_private)
+        list(APPEND _sluice_net_pc_args LIBS_PRIVATE ${_sluice_net_pc_libs_private})
+    endif()
+    sluice_install_module(
+        NAME net
+        TARGET sluice_net
+        PC_NAME net
+        ${_sluice_net_pc_args}
+        DESCRIPTION "Optional cross-platform async networking module for Sluice (macOS kqueue, Linux epoll/io_uring, Windows IOCP/WSAPoll)"
+    )
 endif()
 
 function(_sluice_net_configure_exe tgt)

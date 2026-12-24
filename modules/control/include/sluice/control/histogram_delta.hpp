@@ -126,12 +126,14 @@ struct HistogramDelta {
         const double rank = q * static_cast<double>(count);
         uint64_t cum_prev = 0u;
         std::size_t last_non_empty = 0u;
+        bool found_any = false;
         for (std::size_t i = 0u; i < kBuckets; ++i) {
             const uint64_t c = buckets[i];
             if (c == 0u) {
                 continue;
             }
             last_non_empty = i;
+            found_any = true;
             const uint64_t cum_cur = detail::sat_add_u64(cum_prev, c);
             if (static_cast<double>(cum_cur) >= rank) {
                 const double lo = static_cast<double>(bucket_lower_bound_us(i));
@@ -152,8 +154,12 @@ struct HistogramDelta {
             cum_prev = cum_cur;
         }
 
-        if (last_non_empty == (kBuckets - 1u) && max_us > kOverflowBucketLowerUs) {
-            return static_cast<double>(max_us);
+        if (!found_any) {
+            return 0.0;
+        }
+        if (last_non_empty == (kBuckets - 1u)) {
+            return static_cast<double>(
+                (max_us > kOverflowBucketLowerUs) ? max_us : kOverflowBucketLowerUs);
         }
         return static_cast<double>(bucket_upper_bound_us(last_non_empty));
     }

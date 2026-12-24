@@ -55,24 +55,28 @@ public:
     void on_timer_callback_done() noexcept;
 
     /* Called by EngineCore::broadcast_closing_to_children() under registry_mu_. */
-    void on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_tail) noexcept;
+    void on_engine_closing(TimerCore*& claimed_head, TimerCore*& claimed_tail,
+                           uint64_t close_cause_id = 0u) noexcept;
 
     /* Called by EngineCore::broadcast_closing_to_children() outside registry_mu_ under TlsCallbackScope. */
     [[nodiscard]] bool finish_claimed_closing_dispatch(CqNode*& cq_batch_head,
                                                        CqNode*& cq_batch_tail) noexcept;
 
+    uint32_t obj_id() const noexcept { return obj_id_; }
     bool is_fork_poisoned() const noexcept;
 
     TimerCore* closing_next_ = nullptr;
 
 private:
     TimerCore(EngineCore* engine,
+              uint32_t obj_id,
               uint64_t fork_gen,
               slc_timer_fire_fn_t cb,
               CompletionQueueCore* cq) noexcept;
     ~TimerCore() noexcept = default;
 
     EngineCore* const          engine_;
+    const uint32_t             obj_id_;
     const uint64_t             create_fork_gen_;
     const slc_timer_fire_fn_t  cb_;
     CompletionQueueCore* const cq_;
@@ -84,6 +88,7 @@ private:
     uint32_t pending_close_dispatch_ = 0u;
     uint32_t callback_inflight_ = 0u;
     uint64_t arm_gen_ = 0u;
+    uint64_t trace_ticket_id_ = 0u;
     size_t   timer_heap_idx_ = kInvalidTimerHeapIndex;
     void*    user_ctx_ = nullptr;
     uint64_t user_tag_ = 0u;

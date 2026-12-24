@@ -71,10 +71,18 @@ endif()
 # Do NOT pass -Wl,-exported_symbols_list with unmangled C++ names on macOS;
 # shared visibility is enforced via CXX_VISIBILITY_PRESET hidden + SLUICE_MICRO_API.
 if(COMMAND sluice_install_module)
+    set(_sluice_micro_pc_args)
+    if(NOT SLUICE_BUILD_SHARED)
+        list(APPEND _sluice_micro_pc_args EXTRA_CFLAGS "-DSLUICE_MICRO_STATIC=1")
+    endif()
+    if(WIN32)
+        list(APPEND _sluice_micro_pc_args LIBS_PRIVATE "-lsynchronization")
+    endif()
     sluice_install_module(
         NAME micro
         TARGET sluice_micro
         PC_NAME micro
+        ${_sluice_micro_pc_args}
         DESCRIPTION "Optional ultra-low-latency Chase-Lev work-stealing pool and sharded ByteGate cache for Sluice"
     )
 else()

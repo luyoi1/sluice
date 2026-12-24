@@ -45,7 +45,7 @@ static_assert((kCacheLineBytes & (kCacheLineBytes - 1u)) == 0u && kCacheLineByte
 }
 
 [[nodiscard]] constexpr double clamp_double(double v, double lo, double hi) noexcept {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
+    return !(v >= lo) ? lo : ((v > hi) ? hi : v);
 }
 
 struct MulDivResult {

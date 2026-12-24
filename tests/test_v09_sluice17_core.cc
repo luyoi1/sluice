@@ -868,6 +868,267 @@ void test_issue69_cq_release_concurrent_drain_guard() {
 }
 #endif
 
+void test_timer_trace_observability() {
+    auto drain_all = [](slc_engine_t eng) -> std::vector<slc_trace_event_t> {
+        std::vector<slc_trace_event_t> out;
+        slc_trace_event_t buf[128];
+        uint64_t dropped = 0u;
+        uint32_t flags = 0u;
+        for (;;) {
+            size_t n = 0u;
+            T17_CHECK(slc_engine_drain_trace(eng, buf, 128u, &n, &dropped, &flags) == SLC_OK);
+            T17_CHECK(dropped == 0u);
+            for (size_t i = 0u; i < n; ++i) {
+                if (!out.empty()) {
+                    T17_CHECK(buf[i].event_seq > out.back().event_seq);
+                }
+                out.push_back(buf[i]);
+            }
+            if ((flags & SLC_TRACE_DRAIN_FLAG_MORE) == 0u) {
+                break;
+            }
+        }
+        return out;
+    };
+
+    slc_engine_options_t eopts{};
+    T17_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+    eopts.compute_threads = 2u;
+    eopts.trace_ring_capacity = 1024u;
+    eopts.trace_init_mask = SLC_TRACE_MASK_ALL;
+    slc_engine_t eng = nullptr;
+    T17_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+    struct TraceTimerCtx {
+        std::atomic<int> called{0};
+        std::atomic<int> ec{0};
+    };
+    auto cb = [](void* raw, slc_err_t ec, uint64_t) {
+        auto* c = static_cast<TraceTimerCtx*>(raw);
+        c->ec.store(ec, std::memory_order_relaxed);
+        c->called.fetch_add(1, std::memory_order_release);
+    };
+
+    /* 1. TimerCore handle: arm (WAITING) -> fire (WOKEN) */
+    slc_timer_options_t topts{};
+    T17_CHECK(slc_timer_options_init(&topts, sizeof(topts)) == SLC_OK);
+    topts.cb_or_null = cb;
+    slc_timer_t timer = nullptr;
+    T17_CHECK(slc_timer_create(eng, &topts, &timer) == SLC_OK);
+
+    TraceTimerCtx fire_ctx;
+    T17_CHECK(slc_timer_arm_after_ms(timer, 1u, &fire_ctx, 0x1111u) == SLC_OK);
+    wait_until_atomic(fire_ctx.called, 1);
+    T17_CHECK(fire_ctx.ec.load() == SLC_OK);
+
+    {
+        const auto evs = drain_all(eng);
+        bool saw_wait = false, saw_woken = false;
+        uint32_t timer_obj_id = 0u;
+        uint64_t ticket_id = 0u;
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_TIMER && ev.trace_id == 0x1111u) {
+                if (ev.kind == SLC_TRACE_EV_WAITING) {
+                    T17_CHECK(ev.obj_id >= 2u && ev.ticket_id != 0u);
+                    T17_CHECK(ev.status_code == SLC_PENDING);
+                    timer_obj_id = ev.obj_id;
+                    ticket_id = ev.ticket_id;
+                    saw_wait = true;
+                } else if (ev.kind == SLC_TRACE_EV_WOKEN) {
+                    T17_CHECK(saw_wait && ev.obj_id == timer_obj_id && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.status_code == SLC_OK);
+                    saw_woken = true;
+                }
+            }
+        }
+        T17_CHECK(saw_wait && saw_woken);
+    }
+
+    /* 2. TimerCore handle: arm (WAITING) -> cancel (CANCEL_TRIGGER + CANCELLED) */
+    bool was_armed = false;
+    T17_CHECK(slc_timer_arm_after_ms(timer, 60000u, &fire_ctx, 0x2222u) == SLC_OK);
+    T17_CHECK(slc_timer_cancel(timer, &was_armed) == SLC_OK && was_armed);
+
+    {
+        const auto evs = drain_all(eng);
+        bool saw_wait = false, saw_trig = false, saw_canc = false;
+        uint32_t timer_obj_id = 0u;
+        uint64_t ticket_id = 0u, cause_id = 0u;
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_TIMER && ev.trace_id == 0x2222u) {
+                if (ev.kind == SLC_TRACE_EV_WAITING) {
+                    timer_obj_id = ev.obj_id;
+                    ticket_id = ev.ticket_id;
+                    T17_CHECK(timer_obj_id >= 2u && ticket_id != 0u);
+                    saw_wait = true;
+                } else if (ev.kind == SLC_TRACE_EV_CANCEL_TRIGGER) {
+                    T17_CHECK(saw_wait && ev.obj_id == timer_obj_id && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.cause_id != 0u && ev.cancel_source == SLC_CANCEL_SRC_OP_CANCEL_API);
+                    T17_CHECK(ev.status_code == SLC_ERR_CANCELLED);
+                    cause_id = ev.cause_id;
+                    saw_trig = true;
+                } else if (ev.kind == SLC_TRACE_EV_CANCELLED) {
+                    T17_CHECK(saw_trig && ev.obj_id == timer_obj_id && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.cause_id == cause_id && ev.cancel_source == SLC_CANCEL_SRC_OP_CANCEL_API);
+                    T17_CHECK(ev.status_code == SLC_ERR_CANCELLED);
+                    saw_canc = true;
+                }
+            }
+        }
+        T17_CHECK(saw_wait && saw_trig && saw_canc);
+    }
+
+    /* 3. slc_timer_arm_op: arm (WAITING) -> fire (WOKEN) */
+    slc_op_attrs_t attrs{};
+    T17_CHECK(slc_op_attrs_init(&attrs, sizeof(attrs)) == SLC_OK);
+    attrs.user_tag = 33u;
+    attrs.trace_id = 0x3333u;
+    slc_op_storage_t st1{};
+    slc_op_t op1 = nullptr;
+    TraceTimerCtx op1_ctx;
+    T17_CHECK(slc_timer_arm_op(eng, 1u, SLC_TIMER_ARM_RELATIVE_MS, &attrs,
+                               &st1, cb, &op1_ctx, &op1) == SLC_PENDING);
+    wait_until_atomic(op1_ctx.called, 1);
+    T17_CHECK(op1_ctx.ec.load() == SLC_OK);
+
+    {
+        const auto evs = drain_all(eng);
+        bool saw_wait = false, saw_woken = false;
+        uint64_t ticket_id = 0u;
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_TIMER && ev.trace_id == 0x3333u) {
+                if (ev.kind == SLC_TRACE_EV_WAITING) {
+                    T17_CHECK(ev.obj_id == 1u && ev.ticket_id != 0u);
+                    T17_CHECK(ev.status_code == SLC_PENDING);
+                    ticket_id = ev.ticket_id;
+                    saw_wait = true;
+                } else if (ev.kind == SLC_TRACE_EV_WOKEN) {
+                    T17_CHECK(saw_wait && ev.obj_id == 1u && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.status_code == SLC_OK);
+                    saw_woken = true;
+                }
+            }
+        }
+        T17_CHECK(saw_wait && saw_woken);
+    }
+
+    /* 4. slc_timer_arm_op: arm (WAITING) -> slc_op_cancel (CANCEL_TRIGGER + CANCELLED) */
+    attrs.user_tag = 44u;
+    attrs.trace_id = 0x4444u;
+    slc_op_storage_t st2{};
+    slc_op_t op2 = nullptr;
+    TraceTimerCtx op2_ctx;
+    T17_CHECK(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, &attrs,
+                               &st2, cb, &op2_ctx, &op2) == SLC_PENDING);
+    T17_CHECK(slc_op_cancel(op2));
+    T17_CHECK(op2_ctx.called.load(std::memory_order_acquire) == 1);
+    T17_CHECK(op2_ctx.ec.load() == SLC_ERR_CANCELLED);
+
+    {
+        const auto evs = drain_all(eng);
+        bool saw_wait = false, saw_trig = false, saw_canc = false;
+        uint64_t ticket_id = 0u, cause_id = 0u;
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_TIMER && ev.trace_id == 0x4444u) {
+                if (ev.kind == SLC_TRACE_EV_WAITING) {
+                    T17_CHECK(ev.obj_id == 1u && ev.ticket_id != 0u);
+                    ticket_id = ev.ticket_id;
+                    saw_wait = true;
+                } else if (ev.kind == SLC_TRACE_EV_CANCEL_TRIGGER) {
+                    T17_CHECK(saw_wait && ev.obj_id == 1u && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.cause_id != 0u && ev.cancel_source == SLC_CANCEL_SRC_OP_CANCEL_API);
+                    cause_id = ev.cause_id;
+                    saw_trig = true;
+                } else if (ev.kind == SLC_TRACE_EV_CANCELLED) {
+                    T17_CHECK(saw_trig && ev.obj_id == 1u && ev.ticket_id == ticket_id);
+                    T17_CHECK(ev.cause_id == cause_id && ev.cancel_source == SLC_CANCEL_SRC_OP_CANCEL_API);
+                    T17_CHECK(ev.status_code == SLC_ERR_CANCELLED);
+                    saw_canc = true;
+                }
+            }
+        }
+        T17_CHECK(saw_wait && saw_trig && saw_canc);
+    }
+
+    /* 5. Zero-alloc steady-state check with TraceRing enabled */
+    if (sluice_test_alloc_interpose_active()) {
+        slc_trace_event_t stack_buf[128];
+        slc_op_storage_t op_st{};
+        slc_op_t op_tmp = nullptr;
+        TraceTimerCtx tmp_ctx;
+        const uint64_t m0 = sluice_test_malloc_calls();
+        for (uint64_t i = 0u; i < 32u; ++i) {
+            bool wa = false;
+            T17_CHECK(slc_timer_arm_after_ms(timer, 60000u, &tmp_ctx, 0x7000u + i) == SLC_OK);
+            T17_CHECK(slc_timer_cancel(timer, &wa) == SLC_OK && wa);
+            attrs.trace_id = 0x8000u + i;
+            T17_CHECK(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, &attrs,
+                                       &op_st, cb, &tmp_ctx, &op_tmp) == SLC_PENDING);
+            T17_CHECK(slc_op_cancel(op_tmp));
+            size_t cnt = 0u;
+            uint64_t dropped = 0u;
+            uint32_t fl = 0u;
+            T17_CHECK(slc_engine_drain_trace(eng, stack_buf, 128u, &cnt, &dropped, &fl) == SLC_OK);
+            T17_CHECK(dropped == 0u);
+        }
+        T17_CHECK(sluice_test_malloc_calls() == m0);
+    } else {
+        (void)drain_all(eng);
+    }
+
+    /* 6. Engine request_close() 1-to-N cancel causality across TimerCore + slc_timer_arm_op */
+    TraceTimerCtx close_t_ctx, close_op_ctx;
+    T17_CHECK(slc_timer_arm_after_ms(timer, 60000u, &close_t_ctx, 0x5555u) == SLC_OK);
+    attrs.user_tag = 66u;
+    attrs.trace_id = 0x6666u;
+    slc_op_storage_t st3{};
+    slc_op_t op3 = nullptr;
+    T17_CHECK(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, &attrs,
+                               &st3, cb, &close_op_ctx, &op3) == SLC_PENDING);
+    T17_CHECK(slc_engine_request_close(eng) == SLC_OK);
+    wait_until_atomic(close_t_ctx.called, 1);
+    wait_until_atomic(close_op_ctx.called, 1);
+    T17_CHECK(close_t_ctx.ec.load() == SLC_ERR_ENGINE_CLOSING);
+    T17_CHECK(close_op_ctx.ec.load() == SLC_ERR_ENGINE_CLOSING);
+
+    {
+        const auto evs = drain_all(eng);
+        uint64_t close_cause_id = 0u;
+        bool saw_timer_canc = false, saw_op_canc = false;
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_ENGINE &&
+                ev.kind == SLC_TRACE_EV_CANCEL_TRIGGER &&
+                ev.cancel_source == SLC_CANCEL_SRC_ENGINE_CLOSING) {
+                T17_CHECK(ev.cause_id != 0u);
+                close_cause_id = ev.cause_id;
+            }
+        }
+        T17_CHECK(close_cause_id != 0u);
+        for (const auto& ev : evs) {
+            if (ev.primitive == SLC_TRACE_PRIM_TIMER && ev.kind == SLC_TRACE_EV_CANCELLED &&
+                ev.cancel_source == SLC_CANCEL_SRC_ENGINE_CLOSING) {
+                T17_CHECK(ev.cause_id == close_cause_id);
+                T17_CHECK(ev.status_code == SLC_ERR_ENGINE_CLOSING);
+                if (ev.trace_id == 0x5555u && ev.obj_id >= 2u) {
+                    saw_timer_canc = true;
+                } else if (ev.trace_id == 0x6666u && ev.obj_id == 1u) {
+                    saw_op_canc = true;
+                }
+            }
+        }
+        T17_CHECK(saw_timer_canc && saw_op_canc);
+    }
+
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    slc_err_t drc = SLC_ERR_BUSY;
+    while ((drc = slc_timer_destroy(timer)) == SLC_ERR_BUSY &&
+           std::chrono::steady_clock::now() < dl) {
+        std::this_thread::yield();
+    }
+    T17_CHECK(drc == SLC_OK);
+    T17_CHECK(slc_engine_destroy(eng, 2000u) == SLC_OK);
+}
+
 } // namespace
 
 int main() {
@@ -875,6 +1136,7 @@ int main() {
     test_timer_handle_callback_and_zero_alloc();
     test_timer_handle_cq_and_close();
     test_timer_arm_op_and_cancel();
+    test_timer_trace_observability();
     test_cq_stats_concurrent();
     test_engine_latency_hist();
     test_issue69_timer_destroy_during_callback_and_rearm();

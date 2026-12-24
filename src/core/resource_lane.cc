@@ -4,11 +4,11 @@
 #include "core/completion_queue.h"
 #include "core/fork_guard.h"
 #include "core/group_core.h"
+#include "core/internal_helpers.h"
 #include "core/priority_pool.h"
+#include "core/test_hooks.h"
 #include "core/timer_heap.h"
 #include "core/usdt_probes.h"
-
-#include "core/test_hooks.h"
 
 #include <algorithm>
 #include <cassert>
@@ -45,117 +45,7 @@ constexpr size_t kLaneOptsBoundaries[] = {
     sizeof(slc_lane_options_t),
 };
 
-constexpr size_t kLaneOpAttrsBoundaries[] = {
-    offsetof(slc_op_attrs_t, abi_version) + sizeof(uint32_t),
-    offsetof(slc_op_attrs_t, priority_key) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, queue_deadline_ms) + sizeof(uint64_t),
-    offsetof(slc_op_attrs_t, cq_or_null) + sizeof(slc_cq_t),
-    offsetof(slc_op_attrs_t, user_tag) + sizeof(uint64_t),
-    sizeof(slc_op_attrs_t),
-};
-
-inline void emit_lane_trace(EngineCore* engine,
-                            uint32_t mask_bit,
-                            uint8_t kind,
-                            uint32_t lane_obj_id,
-                            uint32_t grp_obj_id,
-                            uint32_t ordinal,
-                            uint64_t ticket_id,
-                            uint64_t cause_id,
-                            uint64_t trace_id,
-                            slc_err_t status_code,
-                            uint8_t wait_reason,
-                            uint8_t wake_reason,
-                            uint8_t cancel_src,
-                            uint8_t lane_cls,
-                            uint8_t flags,
-                            uint8_t primitive = SLC_TRACE_PRIM_LANE) noexcept {
-    if (!engine->trace_enabled(mask_bit)) {
-        return;
-    }
-    slc_trace_event_t ev{};
-    ev.ts_ns = monotonic_now_ns();
-    ev.ticket_id = ticket_id;
-    ev.cause_id = cause_id;
-    ev.trace_id = trace_id;
-    ev.obj_id = lane_obj_id;
-    ev.group_id = grp_obj_id;
-    ev.ordinal = ordinal;
-    ev.status_code = status_code;
-    ev.kind = kind;
-    ev.primitive = primitive;
-    ev.wait_reason = wait_reason;
-    ev.wake_reason = wake_reason;
-    ev.cancel_source = cancel_src;
-    ev.lane_cls = lane_cls;
-    ev.prio = 0xFFu;
-    ev.flags = flags;
-    engine->trace_emit(ev);
-}
-
-inline uint64_t emit_lane_cancel_trigger(EngineCore* engine,
-                                         uint8_t primitive,
-                                         uint32_t lane_obj_id,
-                                         uint32_t grp_obj_id,
-                                         uint32_t ordinal,
-                                         uint64_t ticket_id,
-                                         uint64_t trace_id,
-                                         slc_err_t status_code,
-                                         uint8_t cancel_src) noexcept {
-    if (!engine->trace_enabled(SLC_TRACE_MASK_CANCEL)) {
-        return 0u;
-    }
-    const uint64_t cause_id = engine->trace_next_cause_id();
-    slc_trace_event_t ev{};
-    ev.ts_ns = monotonic_now_ns();
-    ev.ticket_id = ticket_id;
-    ev.cause_id = cause_id;
-    ev.trace_id = trace_id;
-    ev.obj_id = lane_obj_id;
-    ev.group_id = grp_obj_id;
-    ev.ordinal = ordinal;
-    ev.status_code = status_code;
-    ev.kind = SLC_TRACE_EV_CANCEL_TRIGGER;
-    ev.primitive = primitive;
-    ev.cancel_source = cancel_src;
-    ev.lane_cls = 0xFFu;
-    ev.prio = 0xFFu;
-    engine->trace_emit(ev);
-    return cause_id;
-}
-
-inline uint64_t saturating_add_ms(uint64_t now_ms, uint64_t delta_ms) noexcept {
-    return (delta_ms > UINT64_MAX - now_ms) ? UINT64_MAX : (now_ms + delta_ms);
-}
-
-constexpr uint32_t kPermitIdBits      = 20u;
-constexpr uint32_t kPermitGenBits     = 24u;
-constexpr uint32_t kPermitLaneTagBits = 20u;
-constexpr uint32_t kPermitIdMask      = (1u << kPermitIdBits) - 1u;
-constexpr uint32_t kPermitGenMask     = (1u << kPermitGenBits) - 1u;
-constexpr uint32_t kPermitLaneTagMask = (1u << kPermitLaneTagBits) - 1u;
-constexpr uint32_t kPermitGenShift    = kPermitIdBits;
-constexpr uint32_t kPermitTagShift    = kPermitIdBits + kPermitGenBits;
-constexpr uint32_t kMaxTokenCapacityK = (1u << kPermitIdBits);
-
-inline uint32_t initial_permit_gen(uint32_t lane_tag, uint32_t pid) noexcept {
-    const uint32_t perm = ((pid * 0x9E3779u) ^ lane_tag) & ((1u << 23u) - 1u);
-    return (perm << 1u) | 1u;
-}
-
-inline uint32_t next_nonzero_permit_gen(uint32_t gen) noexcept {
-    const uint32_t next = (gen + 1u) & kPermitGenMask;
-    return (next == 0u) ? 1u : next;
-}
-
-inline slc_permit_token_t make_permit_token(uint32_t lane_tag, uint32_t pid, uint32_t gen) noexcept {
-    assert(lane_tag != 0u && lane_tag <= kPermitLaneTagMask);
-    assert(gen != 0u && gen <= kPermitGenMask);
-    assert(pid <= kPermitIdMask);
-    return (static_cast<uint64_t>(lane_tag & kPermitLaneTagMask) << kPermitTagShift) |
-           (static_cast<uint64_t>(gen & kPermitGenMask) << kPermitGenShift) |
-           static_cast<uint64_t>(pid & kPermitIdMask);
-}
+constexpr uint32_t kMaxTokenCapacityK = kTokenMaxSlots;
 
 struct SyncLaneWaiter {
     Mutex     mu;
@@ -339,7 +229,7 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
     for (uint32_t i = 0; i < local_opts.capacity_k; ++i) {
         lane->permits_[i].ctx = nullptr;
         lane->permits_[i].acquire_ts_ns = 0u;
-        lane->permits_[i].gen = token_mode ? initial_permit_gen(lane_tag, i) : 1u;
+        lane->permits_[i].gen = token_mode ? initial_token_gen(lane_tag, i) : 1u;
         lane->permits_[i].active = false;
         lane->permits_[i].is_slow = false;
         lane->permits_[i].next_free = (i + 1u < local_opts.capacity_k) ? (i + 1u) : UINT32_MAX;
@@ -475,7 +365,7 @@ void ResourceLaneCore::free_permit_locked(uint32_t permit_id) noexcept {
     permits_[permit_id].active = false;
     permits_[permit_id].acquire_ts_ns = 0u;
     if (token_mode_) {
-        permits_[permit_id].gen = next_nonzero_permit_gen(permits_[permit_id].gen);
+        permits_[permit_id].gen = next_nonzero_token_gen(permits_[permit_id].gen);
     }
     if (permits_[permit_id].is_slow) {
         permits_[permit_id].is_slow = false;
@@ -529,7 +419,7 @@ void ResourceLaneCore::advance_fast_path_skips_locked(slc_lane_class_t cls) noex
 slc_lane_permit_t ResourceLaneCore::snapshot_fast_grant_locked(slc_lane_class_t cls) noexcept {
     const uint64_t now_ns = track_latency_ ? monotonic_now_ns() : 0u;
     const uint32_t pid = alloc_permit_locked(cls, now_ns);
-    const slc_permit_token_t tok = make_permit_token(lane_tag_, pid, permits_[pid].gen);
+    const slc_permit_token_t tok = pack_tagged_token(lane_tag_, pid, permits_[pid].gen);
     assert(tok != 0u);
     inc_stat_locked(stat_total_runs_);
     if (track_latency_) {
@@ -616,11 +506,12 @@ void ResourceLaneCore::commit_queued_op_locked(slc_op_storage_t* storage, GroupC
         const uint8_t ev_flags = static_cast<uint8_t>(
             (is_token_mode ? SLC_TRACE_FLAG_TOKEN_MODE : 0u) |
             (sync_handoff ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
-        emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_WAITING,
-                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                        ordinal, tid, 0u, local_attrs.trace_id,
-                        SLC_PENDING, wait_reason, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls, ev_flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_WAITING,
+                             SLC_TRACE_PRIM_LANE, obj_id_,
+                             (grp != nullptr) ? grp->obj_id() : 0u,
+                             ordinal, tid, 0u, local_attrs.trace_id,
+                             SLC_PENDING, wait_reason, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls, ev_flags);
     } else {
         op->trace_ticket_id = 0u;
     }
@@ -683,7 +574,7 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
     op->payload.lane.permit_id = pid;
     op->payload.lane.permit_ctx = permits_[pid].ctx;
     if (token_mode_) {
-        const slc_permit_token_t tok = make_permit_token(lane_tag_, pid, permits_[pid].gen);
+        const slc_permit_token_t tok = pack_tagged_token(lane_tag_, pid, permits_[pid].gen);
         assert(tok != 0u);
         op->payload.lane.mode.token.permit_token = tok;
     }
@@ -693,11 +584,12 @@ void ResourceLaneCore::grant_queued_op_locked(OpState* op,
         const uint8_t ev_flags = static_cast<uint8_t>(
             (token_mode_ ? SLC_TRACE_FLAG_TOKEN_MODE : 0u) |
             (((op->op_flags & OpState::kFlagSyncWaiter) != 0u) ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
-        emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_WOKEN,
-                        obj_id_, (op->group != nullptr) ? op->group->obj_id() : 0u,
-                        op->ordinal, op->trace_ticket_id, wake_cause_id, op->trace_id,
-                        SLC_OK, SLC_WAIT_REASON_NONE, wake_reason,
-                        SLC_CANCEL_SRC_NONE, op->lane_cls, ev_flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_WOKEN,
+                             SLC_TRACE_PRIM_LANE, obj_id_,
+                             (op->group != nullptr) ? op->group->obj_id() : 0u,
+                             op->ordinal, op->trace_ticket_id, wake_cause_id, op->trace_id,
+                             SLC_OK, SLC_WAIT_REASON_NONE, wake_reason,
+                             SLC_CANCEL_SRC_NONE, op->lane_cls, ev_flags);
     }
     append_batch_node(batch_head, batch_tail, op);
 
@@ -769,7 +661,7 @@ void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 (fast_cand->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= fast_cand->deadline_abs_ms) {
                 if (lazy_dl_cause_id == 0u) {
-                    lazy_dl_cause_id = emit_lane_cancel_trigger(
+                    lazy_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_LANE, obj_id_,
                         (fast_cand->group != nullptr) ? fast_cand->group->obj_id() : 0u,
                         fast_cand->ordinal, fast_cand->trace_ticket_id,
@@ -804,7 +696,7 @@ void ResourceLaneCore::drain_fifo_with_gen_locked(uint64_t drain_gen,
                 (slow_cand->op_flags & OpState::kFlagHasDeadline) != 0u &&
                 get_now_ms() >= slow_cand->deadline_abs_ms) {
                 if (lazy_dl_cause_id == 0u) {
-                    lazy_dl_cause_id = emit_lane_cancel_trigger(
+                    lazy_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_LANE, obj_id_,
                         (slow_cand->group != nullptr) ? slow_cand->group->obj_id() : 0u,
                         slow_cand->ordinal, slow_cand->trace_ticket_id,
@@ -910,9 +802,10 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         inc_stat_locked(stat_total_cancellations_);
     }
     op->sync_word.fetch_add(1u, std::memory_order_acq_rel); /* kPhaseQueued -> kPhaseCompleting */
+    /* Always activate permit_ctx (unioned with lane_rb_parent) after dequeue before dispatch_op_batch. */
+    op->payload.lane.permit_id = 0u;
+    op->payload.lane.permit_ctx = nullptr;
     if (token_mode_) {
-        op->payload.lane.permit_id = 0u;
-        op->payload.lane.permit_ctx = nullptr;
         op->payload.lane.mode.token.permit_token = 0u;
     }
     op->result_code = reason;
@@ -920,12 +813,12 @@ void ResourceLaneCore::cancel_queued_op_locked(OpState* op, slc_err_t reason,
         const uint8_t ev_flags = static_cast<uint8_t>(
             (token_mode_ ? SLC_TRACE_FLAG_TOKEN_MODE : 0u) |
             (((op->op_flags & OpState::kFlagSyncWaiter) != 0u) ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
-        emit_lane_trace(engine_, SLC_TRACE_MASK_LANE | SLC_TRACE_MASK_CANCEL,
-                        SLC_TRACE_EV_CANCELLED, obj_id_,
-                        (op->group != nullptr) ? op->group->obj_id() : 0u,
-                        op->ordinal, op->trace_ticket_id, cause_id, op->trace_id,
-                        reason, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        cancel_src, op->lane_cls, ev_flags);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE | SLC_TRACE_MASK_CANCEL,
+                             SLC_TRACE_EV_CANCELLED, SLC_TRACE_PRIM_LANE, obj_id_,
+                             (op->group != nullptr) ? op->group->obj_id() : 0u,
+                             op->ordinal, op->trace_ticket_id, cause_id, op->trace_id,
+                             reason, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             cancel_src, op->lane_cls, ev_flags);
     }
     append_batch_node(batch_head, batch_tail, op);
 }
@@ -1021,7 +914,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
     local_attrs.priority_key = default_prio_key;
     local_attrs.trace_id = 0u;
     if (attrs_or_null != nullptr) {
-        if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kLaneOpAttrsBoundaries)) {
+        if (!copy_versioned_input_struct(attrs_or_null, local_attrs, kOpAttrsBoundaries)) {
             return SLC_ERR_ABI_MISMATCH;
         }
     }
@@ -1075,10 +968,11 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             fast_ticket_id = engine_->trace_next_ticket_id();
             const uint8_t ev_flags = static_cast<uint8_t>(
                 SLC_TRACE_FLAG_FAST_PATH | (sync_handoff ? SLC_TRACE_FLAG_SYNC_WAITER : 0u));
-            emit_lane_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
-                            obj_id_, trace_grp_id, ordinal, fast_ticket_id, 0u,
-                            local_attrs.trace_id, SLC_OK, SLC_WAIT_REASON_NONE,
-                            SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, cls, ev_flags);
+            emit_primitive_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                                 SLC_TRACE_PRIM_LANE, obj_id_, trace_grp_id, ordinal,
+                                 fast_ticket_id, 0u, local_attrs.trace_id, SLC_OK,
+                                 SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, cls, ev_flags);
         } else if (engine_->trace_enabled(SLC_TRACE_MASK_LANE)) {
             fast_ticket_id = engine_->trace_next_ticket_id();
         }
@@ -1089,10 +983,11 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
 
         const uint8_t leaf_flags = sync_handoff ? SLC_TRACE_FLAG_SYNC_WAITER : 0u;
         if (fast_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_LANE)) {
-            emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_STARTED,
-                            obj_id_, trace_grp_id, ordinal, fast_ticket_id, 0u,
-                            local_attrs.trace_id, SLC_OK, SLC_WAIT_REASON_NONE,
-                            SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, cls, leaf_flags);
+            emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_STARTED,
+                                 SLC_TRACE_PRIM_LANE, obj_id_, trace_grp_id, ordinal,
+                                 fast_ticket_id, 0u, local_attrs.trace_id, SLC_OK,
+                                 SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, cls, leaf_flags);
         }
         const uint64_t t0 = track_latency_ ? monotonic_now_ns() : 0u;
         slc_err_t leaf_rc = SLC_OK;
@@ -1104,10 +999,11 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
             return SLC_ERR_FORK_POISONED;
         }
         if (fast_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_LANE)) {
-            emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_FINISHED,
-                            obj_id_, trace_grp_id, ordinal, fast_ticket_id, 0u,
-                            local_attrs.trace_id, leaf_rc, SLC_WAIT_REASON_NONE,
-                            SLC_WAKE_REASON_NONE, SLC_CANCEL_SRC_NONE, cls, leaf_flags);
+            emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_FINISHED,
+                                 SLC_TRACE_PRIM_LANE, obj_id_, trace_grp_id, ordinal,
+                                 fast_ticket_id, 0u, local_attrs.trace_id, leaf_rc,
+                                 SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, cls, leaf_flags);
         }
         if (track_latency_) {
             record_exec_latency_ns(pid, t0, monotonic_now_ns());
@@ -1249,12 +1145,13 @@ slc_err_t ResourceLaneCore::try_acquire_permit(GroupCore* grp, uint32_t ordinal,
     advance_fast_path_skips_locked(cls);
     const slc_lane_permit_t granted = snapshot_fast_grant_locked(cls);
     if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
-        emit_lane_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
-                        obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                        ordinal, engine_->trace_next_ticket_id(), 0u, 0u,
-                        SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls,
-                        static_cast<uint8_t>(SLC_TRACE_FLAG_FAST_PATH | SLC_TRACE_FLAG_TOKEN_MODE));
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                             SLC_TRACE_PRIM_LANE, obj_id_,
+                             (grp != nullptr) ? grp->obj_id() : 0u,
+                             ordinal, engine_->trace_next_ticket_id(), 0u, 0u,
+                             SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls,
+                             static_cast<uint8_t>(SLC_TRACE_FLAG_FAST_PATH | SLC_TRACE_FLAG_TOKEN_MODE));
     }
     mu_.unlock();
     if (grp != nullptr) {
@@ -1287,7 +1184,7 @@ slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordina
     local_attrs.abi_version = SLC_ABI_VERSION_1_3;
     local_attrs.priority_key = SLC_LANE_PRIO_DEFAULT;
     local_attrs.trace_id = 0u;
-    if (!copy_versioned_input_struct(attrs, local_attrs, kLaneOpAttrsBoundaries)) {
+    if (!copy_versioned_input_struct(attrs, local_attrs, kOpAttrsBoundaries)) {
         return SLC_ERR_ABI_MISMATCH;
     }
 
@@ -1328,12 +1225,13 @@ slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordina
         advance_fast_path_skips_locked(cls);
         const slc_lane_permit_t granted = snapshot_fast_grant_locked(cls);
         if (engine_->trace_enabled(SLC_TRACE_MASK_FAST_PATH)) {
-            emit_lane_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
-                            obj_id_, (grp != nullptr) ? grp->obj_id() : 0u,
-                            ordinal, engine_->trace_next_ticket_id(), 0u, local_attrs.trace_id,
-                            SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                            SLC_CANCEL_SRC_NONE, cls,
-                            static_cast<uint8_t>(SLC_TRACE_FLAG_FAST_PATH | SLC_TRACE_FLAG_TOKEN_MODE));
+            emit_primitive_trace(engine_, SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_EV_FAST_GRANT,
+                                 SLC_TRACE_PRIM_LANE, obj_id_,
+                                 (grp != nullptr) ? grp->obj_id() : 0u,
+                                 ordinal, engine_->trace_next_ticket_id(), 0u, local_attrs.trace_id,
+                                 SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                                 SLC_CANCEL_SRC_NONE, cls,
+                                 static_cast<uint8_t>(SLC_TRACE_FLAG_FAST_PATH | SLC_TRACE_FLAG_TOKEN_MODE));
         }
         mu_.unlock();
         if (grp != nullptr) {
@@ -1388,9 +1286,10 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
     if (!token_mode_ || token == 0u) {
         return SLC_ERR_INVALID_ARG;
     }
-    const uint32_t tok_tag = static_cast<uint32_t>((token >> kPermitTagShift) & kPermitLaneTagMask);
-    const uint32_t tok_gen = static_cast<uint32_t>((token >> kPermitGenShift) & kPermitGenMask);
-    const uint32_t pid     = static_cast<uint32_t>(token & kPermitIdMask);
+    const UnpackedTaggedToken unpacked = unpack_tagged_token(token);
+    const uint32_t tok_tag = unpacked.tag;
+    const uint32_t tok_gen = unpacked.gen;
+    const uint32_t pid     = unpacked.idx;
     if (tok_tag != lane_tag_ || tok_gen == 0u || pid >= capacity_k_) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1470,10 +1369,11 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
     }
     const uint32_t trace_grp_id = (grp != nullptr) ? grp->obj_id() : 0u;
     if (waiter.trace_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_LANE)) {
-        emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_STARTED,
-                        obj_id_, trace_grp_id, ordinal, waiter.trace_ticket_id, 0u, 0u,
-                        SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_SYNC_WAITER);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_STARTED,
+                             SLC_TRACE_PRIM_LANE, obj_id_, trace_grp_id, ordinal,
+                             waiter.trace_ticket_id, 0u, 0u,
+                             SLC_OK, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_SYNC_WAITER);
     }
     const uint64_t t0 = track_latency_ ? monotonic_now_ns() : 0u;
     slc_err_t leaf_rc = SLC_OK;
@@ -1485,10 +1385,11 @@ slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_
         return SLC_ERR_FORK_POISONED;
     }
     if (waiter.trace_ticket_id != 0u && engine_->trace_enabled(SLC_TRACE_MASK_LANE)) {
-        emit_lane_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_FINISHED,
-                        obj_id_, trace_grp_id, ordinal, waiter.trace_ticket_id, 0u, 0u,
-                        leaf_rc, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
-                        SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_SYNC_WAITER);
+        emit_primitive_trace(engine_, SLC_TRACE_MASK_LANE, SLC_TRACE_EV_FINISHED,
+                             SLC_TRACE_PRIM_LANE, obj_id_, trace_grp_id, ordinal,
+                             waiter.trace_ticket_id, 0u, 0u,
+                             leaf_rc, SLC_WAIT_REASON_NONE, SLC_WAKE_REASON_NONE,
+                             SLC_CANCEL_SRC_NONE, cls, SLC_TRACE_FLAG_SYNC_WAITER);
     }
     if (track_latency_) {
         record_exec_latency_ns(waiter.permit_id, t0, monotonic_now_ns());
@@ -1516,7 +1417,7 @@ bool ResourceLaneCore::cancel_op_from_api(OpState* op) noexcept {
         LockGuard lk(mu_);
         if ((op->sync_word.load(std::memory_order_acquire) & OpState::kPhaseMask) ==
             OpState::kPhaseQueued) {
-            const uint64_t cause_id = emit_lane_cancel_trigger(
+            const uint64_t cause_id = emit_primitive_cancel_trigger(
                 engine_, SLC_TRACE_PRIM_LANE, obj_id_,
                 (op->group != nullptr) ? op->group->obj_id() : 0u,
                 op->ordinal, op->trace_ticket_id, op->trace_id,
@@ -1607,7 +1508,7 @@ void ResourceLaneCore::on_deadline_timer(OpState*& batch_head, OpState*& batch_t
                 cancel_queued_op_locked(op, reason, batch_head, batch_tail, false, gc, gs);
             } else {
                 if (active_dl_cause_id == 0u) {
-                    active_dl_cause_id = emit_lane_cancel_trigger(
+                    active_dl_cause_id = emit_primitive_cancel_trigger(
                         engine_, SLC_TRACE_PRIM_TIMER, obj_id_,
                         (op->group != nullptr) ? op->group->obj_id() : 0u,
                         op->ordinal, op->trace_ticket_id, op->trace_id,

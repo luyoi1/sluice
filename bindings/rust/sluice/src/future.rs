@@ -19,12 +19,20 @@ const STATE_UNINIT: u8 = 0;
 const STATE_ARMED: u8 = 1;
 const STATE_DONE: u8 = 2;
 
-/// Tiny non-blocking spinlock protecting `(completed, Option<Waker>)` without
-/// allocating. Prevents lost wakeups when `poll()` races with completion.
+enum SlotState {
+    Empty,
+    Waker(Waker),
+    DropWaiter(std::thread::Thread),
+    Completed,
+}
+
+/// Tiny non-blocking spinlock protecting completion handoff (`Waker` vs
+/// `DropWaiter`) without allocating on the hot path. Prevents lost wakeups
+/// when `poll()` or `Drop::drop()` races with completion, and keeps all
+/// `Waker` cloning/dropping strictly outside the spinlock.
 struct WakerSlot {
     locked: AtomicBool,
-    completed: UnsafeCell<bool>,
-    waker: UnsafeCell<Option<Waker>>,
+    state: UnsafeCell<SlotState>,
 }
 
 unsafe impl Send for WakerSlot {}
@@ -34,8 +42,7 @@ impl WakerSlot {
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
-            completed: UnsafeCell::new(false),
-            waker: UnsafeCell::new(None),
+            state: UnsafeCell::new(SlotState::Empty),
         }
     }
 
@@ -57,32 +64,65 @@ impl WakerSlot {
     /// `WakerSlot`. Returns `false` if already completed (caller must spin
     /// briefly until `state == STATE_DONE` and return `Poll::Ready`).
     fn try_set(&self, waker: &Waker) -> bool {
+        let mut pending = Some(waker.clone());
+        let mut displaced = SlotState::Empty;
+        let registered;
         self.lock();
-        let done = unsafe { *self.completed.get() };
-        if !done {
-            unsafe {
-                *self.waker.get() = Some(waker.clone());
+        unsafe {
+            let slot = &mut *self.state.get();
+            if matches!(*slot, SlotState::Completed) {
+                registered = false;
+            } else {
+                displaced =
+                    core::mem::replace(slot, SlotState::Waker(pending.take().unwrap()));
+                registered = true;
             }
         }
         self.unlock();
-        !done
+        drop(pending);
+        drop(displaced);
+        registered
     }
 
-    /// Marks the slot completed and takes any registered waker while holding
-    /// the lock. Caller must store `STATE_DONE` (Release) before invoking
-    /// `wake_abort_on_panic` on the returned waker so the future is never
-    /// touched after `STATE_DONE` is visible.
-    fn complete_and_take_waker(&self) -> Option<Waker> {
+    /// Registers the dropping thread to be unparked on completion and clears
+    /// any stale `Waker`, unless completion was already published. Returns
+    /// `true` if registered, `false` if `complete_and_take()` already ran.
+    fn register_drop_waiter(&self, thread: std::thread::Thread) -> bool {
+        let mut pending = Some(thread);
+        let mut displaced = SlotState::Empty;
+        let registered;
         self.lock();
         unsafe {
-            *self.completed.get() = true;
+            let slot = &mut *self.state.get();
+            if matches!(*slot, SlotState::Completed) {
+                registered = false;
+            } else {
+                displaced =
+                    core::mem::replace(slot, SlotState::DropWaiter(pending.take().unwrap()));
+                registered = true;
+            }
         }
-        let w = unsafe { (*self.waker.get()).take() };
         self.unlock();
-        w
+        drop(pending);
+        drop(displaced);
+        registered
+    }
+
+    /// Marks the slot completed and takes any registered waiter (`Waker` or
+    /// `DropWaiter`) while holding the lock. Caller MUST store `STATE_DONE`
+    /// (`Ordering::Release`) as the very last access to `self` before calling
+    /// `notify_after_done` on the returned state.
+    fn complete_and_take(&self) -> SlotState {
+        self.lock();
+        let prev = unsafe { core::mem::replace(&mut *self.state.get(), SlotState::Completed) };
+        self.unlock();
+        prev
     }
 }
 
+/// Spins briefly until `STATE_DONE` is published. Only invoked after
+/// `WakerSlot` already observed `SlotState::Completed`, when the completion
+/// trampoline is immediately executing `state.store(STATE_DONE, Release)`.
 #[inline]
 fn wait_for_done(state: &AtomicU8) {
     while state.load(Ordering::Acquire) != STATE_DONE {
@@ -90,12 +130,46 @@ fn wait_for_done(state: &AtomicU8) {
     }
 }
 
-#[inline]
-fn wake_abort_on_panic(waker: Option<Waker>) {
-    if let Some(w) = waker {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.wake())).is_err() {
-            std::process::abort();
+/// Waits for an in-flight callback-mode op to publish `STATE_DONE` during
+/// `Drop::drop()` without unbounded busy-spinning or hidden background threads.
+/// Uses a short bounded `spin_loop()` fast path for immediate races, then
+/// registers `std::thread::current()` in `WakerSlot` and parks until the
+/// completion trampoline stores `STATE_DONE` and calls `Thread::unpark()`.
+fn wait_for_drop_done(state: &AtomicU8, slot: &WakerSlot) {
+    if state.load(Ordering::Acquire) == STATE_DONE {
+        return;
+    }
+    for _ in 0..64 {
+        core::hint::spin_loop();
+        if state.load(Ordering::Acquire) == STATE_DONE {
+            return;
         }
+    }
+    let cur = std::thread::current();
+    if slot.register_drop_waiter(cur) {
+        while state.load(Ordering::Acquire) != STATE_DONE {
+            std::thread::park();
+        }
+    } else {
+        wait_for_done(state);
+    }
+}
+
+/// Wakes a registered `Waker` or unparks a dropping thread strictly AFTER
+/// `state.store(STATE_DONE, Ordering::Release)` so the future is never touched
+/// again once `STATE_DONE` is visible.
+#[inline]
+fn notify_after_done(waiter: SlotState) {
+    match waiter {
+        SlotState::Waker(w) => {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.wake())).is_err() {
+                std::process::abort();
+            }
+        }
+        SlotState::DropWaiter(t) => {
+            t.unpark();
+        }
+        SlotState::Empty | SlotState::Completed => {}
     }
 }
 
@@ -160,10 +234,10 @@ impl<'g> GateAcquireFuture<'g> {
         // Write result before publishing completion.
         *(*ptr::addr_of!((*this).result_ec)).get() = ec;
         *(*ptr::addr_of!((*this).result_lease)).get() = lease;
-        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
+        let waiter = (*ptr::addr_of!((*this).waker)).complete_and_take();
         // VERY LAST instruction touching `this`:
         (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
-        wake_abort_on_panic(waker);
+        notify_after_done(waiter);
     }
 
     #[inline]
@@ -273,10 +347,7 @@ impl Drop for GateAcquireFuture<'_> {
                 if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
-                while state.load(Ordering::Acquire) != STATE_DONE {
-                    core::hint::spin_loop();
-                    std::thread::yield_now();
-                }
+                wait_for_drop_done(state, &*ptr::addr_of!((*this).waker));
             }
             // Release any lease that won the cancel-vs-grant race before poll consumed it.
             let consumed = *(*ptr::addr_of!((*this).consumed)).get();
@@ -371,9 +442,10 @@ impl<'l, F: FnOnce(u32) -> Result<()> + Send + 'static> LaneRunFuture<'l, F> {
         let this = user_ctx as *const Self;
         *(*ptr::addr_of!((*this).result_ec)).get() = op_ec;
         *(*ptr::addr_of!((*this).leaf_rc)).get() = leaf_rc;
-        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
+        let waiter = (*ptr::addr_of!((*this).waker)).complete_and_take();
+        // VERY LAST instruction touching `this`:
         (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
-        wake_abort_on_panic(waker);
+        notify_after_done(waiter);
     }
 
     #[inline]
@@ -484,10 +556,7 @@ impl<F: FnOnce(u32) -> Result<()> + Send + 'static> Drop for LaneRunFuture<'_, F
                 if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
-                while state.load(Ordering::Acquire) != STATE_DONE {
-                    core::hint::spin_loop();
-                    std::thread::yield_now();
-                }
+                wait_for_drop_done(state, &*ptr::addr_of!((*this).waker));
             }
         }
     }
@@ -528,9 +597,10 @@ impl<'e> TimerSleepFuture<'e> {
     unsafe extern "C" fn trampoline(user_ctx: *mut c_void, ec: slc_err_t, _user_tag: u64) {
         let this = user_ctx as *const Self;
         *(*ptr::addr_of!((*this).result_ec)).get() = ec;
-        let waker = (*ptr::addr_of!((*this).waker)).complete_and_take_waker();
+        let waiter = (*ptr::addr_of!((*this).waker)).complete_and_take();
+        // VERY LAST instruction touching `this`:
         (*ptr::addr_of!((*this).state)).store(STATE_DONE, Ordering::Release);
-        wake_abort_on_panic(waker);
+        notify_after_done(waiter);
     }
 
     #[inline]
@@ -618,10 +688,7 @@ impl Drop for TimerSleepFuture<'_> {
                 if !op.is_null() {
                     let _ = slc_op_cancel(op);
                 }
-                while state.load(Ordering::Acquire) != STATE_DONE {
-                    core::hint::spin_loop();
-                    std::thread::yield_now();
-                }
+                wait_for_drop_done(state, &*ptr::addr_of!((*this).waker));
             }
         }
     }

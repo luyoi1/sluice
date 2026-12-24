@@ -14,6 +14,7 @@ include = [
     "Cargo.toml",
     "build.rs",
     "src/**",
+    "examples/**",
     "tests/**",
     "README*",
     "LICENSE*",
@@ -27,6 +28,10 @@ vendored = ["sluice-sys/vendored"]
 [package.metadata.docs.rs]
 features = ["tokio"]
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "rust_ffi_bench"
+required-features = ["tokio"]
 
 [dependencies]
 sluice-sys = { version = "1.0.0", path = "../sluice-sys" }

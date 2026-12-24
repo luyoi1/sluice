@@ -604,3 +604,140 @@ async fn test_tokio_cancelled_raced_release_cascades_to_next_waiter() {
     assert_eq!(lane.stats().unwrap().active_permits, 0);
     Arc::try_unwrap(driver).ok().unwrap().close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_committer_watch_window_multi_slot_and_drop_cancel() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let driver = TokioCqDriver::new(64).unwrap();
+    let mut comm = OrderedCommitter::<u64>::new_manual_pull_with_options(
+        &eng,
+        CommitterOptions {
+            total_items: 16,
+            max_reorder_window: 2,
+            max_window_watches: 32,
+        },
+    )
+    .unwrap();
+
+    // 1. Already inside window [0, 2) -> completes immediately with 0 CQ events.
+    driver.watch_window(&comm, 1).await.unwrap();
+    assert_eq!(driver.free_slots(), 64);
+
+    // 2. Multiple concurrent watchers on the same committer (target_ordinal + WATCH_NEXT_ADVANCE).
+    let w_ord3 = tokio::spawn(driver.watch_window(&comm, 3));
+    let w_ord4 = tokio::spawn(driver.watch_window(&comm, 4));
+    let w_next = tokio::spawn(driver.watch_window(&comm, SLC_COMMITTER_WATCH_NEXT_ADVANCE));
+
+    // Wait until all 3 watches are armed in the slab.
+    for _ in 0..50 {
+        if driver.free_slots() <= 61 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Submit & drain ordinal 0 -> advances next_commit_ord to 1: w_next wakes!
+    comm.try_submit(0, Box::new(100)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_next)
+        .await
+        .expect("w_next timed out")
+        .unwrap()
+        .unwrap();
+
+    // Submit & drain ordinal 1 -> window becomes [2, 4): w_ord3 wakes!
+    comm.try_submit(1, Box::new(101)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_ord3)
+        .await
+        .expect("w_ord3 timed out")
+        .unwrap()
+        .unwrap();
+
+    // Submit & drain ordinal 2 -> window becomes [3, 5): w_ord4 wakes!
+    comm.try_submit(2, Box::new(102)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_ord4)
+        .await
+        .expect("w_ord4 timed out")
+        .unwrap()
+        .unwrap();
+
+    // 3. Cancellation via tokio::time::timeout (Drop calls slc_committer_cancel_window_watch).
+    for _ in 0..64 {
+        let fut = driver.watch_window(&comm, 10);
+        let res = tokio::time::timeout(Duration::from_millis(1), fut).await;
+        assert!(res.is_err(), "watch for ordinal 10 should time out");
+    }
+
+    for _ in 0..50 {
+        if driver.free_slots() == 64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(driver.free_slots(), 64, "slab slots leaked after watch_window cancels");
+
+    drop(comm);
+    driver.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_group_drained_and_drop_safety() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let driver = TokioCqDriver::new(32).unwrap();
+
+    // 1. Normal completion: submit tasks, arm group_drained, seal, await completion.
+    let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+    let done_count = Arc::new(AtomicUsize::new(0));
+    for i in 0..8u32 {
+        let c = Arc::clone(&done_count);
+        grp.submit(i, Priority::P1Compute, move || {
+            std::thread::sleep(Duration::from_millis(2));
+            c.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    }
+    let drained_fut = driver.group_drained(&grp);
+    grp.seal().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drained_fut)
+        .await
+        .expect("group_drained timed out")
+        .unwrap();
+    assert_eq!(done_count.load(Ordering::Relaxed), 8);
+    assert_eq!(driver.free_slots(), 32);
+
+    // 2. Drop-while-pending safety: drop future before group drains, then seal group;
+    //    drain_task must reclaim the abandoned OpSlot with zero leaks or UAF.
+    let grp2 = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+    grp2.submit(0, Priority::P1Compute, || {
+        std::thread::sleep(Duration::from_millis(5));
+    })
+    .unwrap();
+    let timed_out = tokio::time::timeout(Duration::from_millis(1), driver.group_drained(&grp2)).await;
+    assert!(timed_out.is_err());
+    grp2.seal().unwrap();
+
+    for _ in 0..100 {
+        if driver.free_slots() == 32 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(driver.free_slots(), 32, "slab slot leaked after abandoned group_drained");
+
+    drop(grp2);
+    drop(grp);
+    driver.close().await.unwrap();
+}

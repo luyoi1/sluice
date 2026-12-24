@@ -7,7 +7,7 @@ use sluice_sys::*;
 #[test]
 fn test_abi_version_and_err_str() {
     unsafe {
-        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_8);
+        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_9);
         let ok_str = CStr::from_ptr(slc_err_str(SLC_OK))
             .to_str()
             .expect("utf8");
@@ -22,7 +22,7 @@ fn test_abi_version_and_err_str() {
 }
 
 #[test]
-fn test_all_95_exports_whitelist_parity_and_linkable() {
+fn test_all_100_exports_whitelist_parity_and_linkable() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let vendor_wl = manifest_dir
         .join("vendor")
@@ -56,7 +56,7 @@ fn test_all_95_exports_whitelist_parity_and_linkable() {
             let sym = trimmed.split_whitespace().next().unwrap();
             symbols.push(sym.to_string());
         }
-        assert_eq!(symbols.len(), 95, "expected 95 exported C symbols");
+        assert_eq!(symbols.len(), 100, "expected 100 exported C symbols");
 
         let mut missing = Vec::new();
         for sym in &symbols {
@@ -71,9 +71,11 @@ fn test_all_95_exports_whitelist_parity_and_linkable() {
         );
     }
 
-    // Force linker resolution of all 95 symbols as function pointers.
-    let ptrs: [usize; 95] = [
+    // Force linker resolution of all 100 symbols as function pointers.
+    let ptrs: [usize; 100] = [
         slc_abi_version as *const () as usize,
+        slc_committer_cancel_window_watch as *const () as usize,
+        slc_committer_complete_batch as *const () as usize,
         slc_committer_create as *const () as usize,
         slc_committer_create_ex as *const () as usize,
         slc_committer_destroy as *const () as usize,
@@ -87,7 +89,9 @@ fn test_all_95_exports_whitelist_parity_and_linkable() {
         slc_committer_try_submit as *const () as usize,
         slc_committer_wait_all as *const () as usize,
         slc_committer_watch_window as *const () as usize,
+        slc_committer_watch_window_ex as *const () as usize,
         slc_cq_close as *const () as usize,
+        slc_cq_close_and_quiesce as *const () as usize,
         slc_cq_create as *const () as usize,
         slc_cq_destroy as *const () as usize,
         slc_cq_drain as *const () as usize,
@@ -104,6 +108,7 @@ fn test_all_95_exports_whitelist_parity_and_linkable() {
         slc_engine_in_worker_thread as *const () as usize,
         slc_engine_options_init as *const () as usize,
         slc_engine_post as *const () as usize,
+        slc_engine_post_batch as *const () as usize,
         slc_engine_post_node as *const () as usize,
         slc_engine_request_close as *const () as usize,
         slc_engine_set_trace_mask as *const () as usize,

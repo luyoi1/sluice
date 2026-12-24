@@ -14,7 +14,7 @@ Sluice's core differentiator is its **zero-dependency, deterministic concurrency
 2. **Track 2 — Cross-Language Safe Bindings via Pure C99 ABI**: In-tree zero-dependency pure C11 Python binding (`bindings/python/`, `_sluice_ext`, 3.13t/3.14t-safe + `TaskGroup` + `asyncio` CQ bridge + PEP 561 stubs) and in-tree zero-dependency Rust crates (`bindings/rust/`, `sluice-sys` / `sluice` + Tokio CQ bridge + opt-in `vendored` build), plus future Zig (`@cImport`) and Go (zero-callback `netpoll` CQ bridge) bindings.
 3. **Track 3 — Hybrid I/O + Deterministic Compute (`io_uring` / `kqueue` / IOCP)**: Optional Layer 4 reactor adapters built on `CompletionQueue`'s Dekker-fenced `wake_fn`, `ByteGate` ingress backpressure, and `MANUAL_PULL` zero-copy egress (`modules/net` ships macOS `kqueue`, Linux `epoll` & `io_uring`, and Windows `IOCP` & `WSAPoll` with zero-alloc Graceful Drain).
 4. **Track 4 — Production Observability (`TraceRing` → Perfetto / OTLP / USDT)**: Out-of-band, zero-hot-path exporters mapping `SLUICE_1.6` `TraceRing` (`cause_id`) and `SLUICE_1.3`/`1.7` `slc_latency_hist_t` onto native `.pftrace`, OTLP metrics/traces, and semaphore-guarded Linux USDT probes (`modules/telemetry` Prometheus/OTLP/Perfetto + `micro`/`net`/`control` snapshots and `-DSLUICE_ENABLE_USDT=ON` Linux probes are landed).
-5. **Track 5 — `v1.0` Packaging, Fuzzing & Long-Term ABI Governance**: One-time `SOVERSION 0 → 1` cut while preserving the `SLUICE_1.0..1.x` version chain, `abidiff` CI gate (wired in `v0.13.0`), vcpkg/Conan 2 recipes, and ClusterFuzzLite (`cflite.yml`) → OSS-Fuzz onboarding (building on 7 dual-mode libFuzzer harnesses and `tests/test_abi_layout_golden.c`).
+5. **Track 5 — `v1.0` Packaging, Fuzzing & Long-Term ABI Governance**: One-time `SOVERSION 0 → 1` cut while preserving the `SLUICE_1.0..1.x` version chain, `abidiff` CI gate (wired in `v0.13.0`), vcpkg/Conan 2 recipes, and ClusterFuzzLite (`cflite.yml`) → OSS-Fuzz onboarding (building on 10 dual-mode libFuzzer harnesses and `tests/test_abi_layout_golden.c`).
 
 ---
 
@@ -26,7 +26,7 @@ Original pre-research was anchored at `v0.8.0`. At the `v1.0.0` GA baseline (fol
 - **Track 1 Phase B**: `include/sluice/execution.hpp` (`Sluice::execution`) ships queryable environments, `inplace_stop_token`, 3-clause-safe cancellation, `when_all`/`let_value`/`upon_stopped`/`starts_on`/`continues_on`, P3149 `counting_scope`, and `schedule_after`.
 - **Track 2 Python & Rust Bindings**: `bindings/python/` (`_sluice_ext`, `-DSLUICE_BUILD_PYTHON=ON`, 3.13t-safe + `TaskGroup` + `SLUICE_1.8` watch + PEP 561 stubs) and `bindings/rust/` (`sluice-sys` / `sluice` + Tokio CQ bridge + `vendored` build + `docs.rs` support).
 - **Track 3 & 4 Opt-In Modules**: `modules/telemetry` (with `micro`/`net`/`control` snapshots), `modules/micro`, `modules/net` (Linux `epoll`/`io_uring`, macOS `kqueue`, Windows `IOCP`/`WSAPoll`, Graceful Drain), `modules/coro_ext`, `modules/control`, and opt-in Linux USDT (`-DSLUICE_ENABLE_USDT=ON`).
-- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 7 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (22 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`), and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
+- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 10 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (22 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`), and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
 - **Formal Model Checkers**: **15** exhaustive BFS model checkers across the repository (**9** core `formal/check_*.py` + **6** module checkers in `modules/{control,coro_ext,micro,net}/formal/check_*.py`).
 
 ---
@@ -221,7 +221,7 @@ Current state (`CMakeLists.txt`, `v1.0.0` GA): **`SOVERSION 1`** (`libsluice.so.
 
 ### 5.4 Continuous Fuzzing (Existing `tests/fuzz/` → ClusterFuzzLite → OSS-Fuzz)
 
-Building on the 7 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_committer,gate_lane,trace_ring,cgroup_topology,abi_negotiation}`, `modules/telemetry/fuzz/fuzz_pftrace_otlp`, `modules/net/fuzz/fuzz_http_framed_parser`) and `.clusterfuzzlite/` + soft-gated `.github/workflows/cflite.yml`:
+Building on the 10 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_committer,gate_lane,trace_ring,cgroup_topology,abi_negotiation,timer_core,group_core,priority_pool}`, `modules/telemetry/fuzz/fuzz_pftrace_otlp`, `modules/net/fuzz/fuzz_http_framed_parser`) and `.clusterfuzzlite/` + soft-gated `.github/workflows/cflite.yml`:
 
 1. Enable `ENABLE_CFLITE = true` in repository Actions variables for continuous PR & scheduled ASan/UBSan fuzzing.
 2. Submit to **Google OSS-Fuzz** post-`v1.0.0` GA for continuous fuzzing and OpenSSF Scorecard coverage.
@@ -233,7 +233,7 @@ Building on the 7 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_comm
 | Initiative | Track | Impact | Effort | Core Cleanliness Risk | ABI Impact | Status / Target |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1. `SOVERSION 0→1` + `BUILD_SHARED_LIBS` + `abidiff` CI + vcpkg/Conan 2** | T5 | **Very High** | Low–Med | **Zero** (build/CI only) | `SOVERSION 1`, preserve `SLUICE_1.x` | **Landed (`v1.0.0` GA)** |
-| **2. ClusterFuzzLite (7 harnesses incl. `fuzz_abi_negotiation` under ASan/UBSan)** | T5 | **High** | Low–Med | **Zero** (opt-in target) | 0-ABI | **Landed (`v0.13.0`, soft-gated `cflite.yml`)** |
+| **2. ClusterFuzzLite (10 harnesses incl. `fuzz_abi_negotiation` under ASan/UBSan)** | T5 | **High** | Low–Med | **Zero** (opt-in target) | 0-ABI | **Landed (`v0.13.0`–`v1.0.0`, soft-gated `cflite.yml`)** |
 | **3. Zero-Dep Perfetto `.pftrace` Wire Emitter (`cause_id` → `flow_ids`)** | T4 | **High** | Low | **Zero** (tool/module) | 0-ABI (`SLUICE_1.6`) | **Landed (`v0.10.0+`)** |
 | **4. `execution.hpp` Phase B (`get_env`/`stop_token`/`schedule_after`)** | T1 | **High** | Medium | **Low** (Layer 3 header) | 0-ABI (`SLUICE_1.7`) | **Landed (`v0.10.0+`)**; std bridge **`v1.1`** |
 | **5. Python 3.13t/3.14t Free-Threaded (`bindings/python/` + `TaskGroup` + PEP 561)** | T2 | **Very High** (AI/ML wedge) | Medium | **Zero** (opt-in binding) | 0-ABI (`SLUICE_1.0..1.8`) | **Landed (`v0.12.0`–`v1.0.0`)** |

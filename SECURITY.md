@@ -35,6 +35,6 @@ Please include as much of the following as possible:
 Sluice Core (`libsluice`) and all opt-in modules are built with zero third-party runtime dependencies, hardened with:
 
 - AddressSanitizer, UndefinedBehaviorSanitizer, and ThreadSanitizer CI matrices.
-- 7 dual-mode libFuzzer / ClusterFuzzLite harnesses (`tests/fuzz/`, `modules/telemetry/fuzz/`, `modules/net/fuzz/`).
+- 10 dual-mode libFuzzer / ClusterFuzzLite harnesses (`tests/fuzz/`, `modules/telemetry/fuzz/`, `modules/net/fuzz/`).
 - 15 exhaustive BFS state-space model checkers (`formal/`, `modules/*/formal/`).
 - Strict symbol visibility (`-fvisibility=hidden`), exact export whitelists (`cmake/exports_whitelist.txt`, `cmake/sluice.lds`, `cmake/sluice.def`), and structural `libabigail` (`abidiff`) ABI checks.

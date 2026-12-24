@@ -42,6 +42,16 @@ struct CommitterDrainResult {
     Status   status  = Status::ok();
 };
 
+#if defined(SLC_ABI_VERSION_1_9)
+using WindowWatchToken = slc_window_watch_token_t;
+inline constexpr uint64_t kCommitterWatchNextAdvance = SLC_COMMITTER_WATCH_NEXT_ADVANCE;
+
+struct WindowWatchResult {
+    bool             ready_now = false;
+    WindowWatchToken token = 0u;
+};
+#endif
+
 /**
  * RAII owner for slc_committer_t (requires C exclusive-ownership and non-callback thread on destroy).
  */
@@ -310,6 +320,73 @@ public:
             node.mark_retired();
         }
         return disarmed;
+    }
+#endif
+
+#if defined(SLC_ABI_VERSION_1_9)
+    /// @SLUICE_1.9 multi-slot generational-token window watch.
+    [[nodiscard]] Expected<WindowWatchResult, Error> watch_window_ex(
+        uint64_t target_ordinal,
+        CqRef cq,
+        CqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return watch_window_ex_raw(target_ordinal, cq, node.raw(), user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchResult, Error> watch_window_ex(
+        uint64_t target_ordinal,
+        CompletionQueue& cq,
+        CqNode& node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        return watch_window_ex_raw(target_ordinal, cq.ref(), node.raw(), user_ctx, user_tag);
+    }
+
+    [[nodiscard]] Expected<WindowWatchResult, Error> watch_window_ex_raw(
+        uint64_t target_ordinal,
+        CqRef cq,
+        slc_cq_node_t* node,
+        void* user_ctx = nullptr,
+        uint64_t user_tag = 0u) noexcept {
+        WindowWatchToken tok = 0u;
+        const slc_err_t rc = slc_committer_watch_window_ex(
+            handle_, target_ordinal, cq.native_handle(), node, user_ctx, user_tag, &tok);
+        if (rc == SLC_OK) {
+            return WindowWatchResult{true, 0u};
+        }
+        if (rc == SLC_PENDING) {
+            return WindowWatchResult{false, tok};
+        }
+        return from_raw_error(rc);
+    }
+
+    /// @SLUICE_1.9 cancels a specific multi-slot window watch by token (ABA-safe, idempotent).
+    [[nodiscard]] Expected<bool, Error> cancel_window_watch(WindowWatchToken token) noexcept {
+        bool cancelled = false;
+        const slc_err_t rc = slc_committer_cancel_window_watch(handle_, token, &cancelled);
+        if (rc != SLC_OK) {
+            return from_raw_error(rc);
+        }
+        return cancelled;
+    }
+
+    /// @SLUICE_1.9 batched non-blocking 64-bit submission (preserves exact prefix count on partial error).
+    [[nodiscard]] Status complete_batch(Span<const slc_committer_batch_item_t> items,
+                                        std::size_t& out_submitted) noexcept {
+        out_submitted = 0u;
+        return status_from_raw(
+            slc_committer_complete_batch(handle_, items.data(), items.size(), &out_submitted));
+    }
+
+    [[nodiscard]] Expected<std::size_t, Error> complete_batch(
+        Span<const slc_committer_batch_item_t> items) noexcept {
+        std::size_t submitted = 0u;
+        const Status st = complete_batch(items, submitted);
+        if (!st) {
+            return st.error();
+        }
+        return submitted;
     }
 #endif
 

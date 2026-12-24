@@ -7,10 +7,12 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SLUICE_EXPECTED_ABI_VERSION 0x00010800u
+#define SLUICE_EXPECTED_ABI_VERSION 0x00010900u
 
-static const char* const kExpectedExports[95] = {
+static const char* const kExpectedExports[100] = {
     "slc_abi_version",
+    "slc_committer_cancel_window_watch",
+    "slc_committer_complete_batch",
     "slc_committer_create",
     "slc_committer_create_ex",
     "slc_committer_destroy",
@@ -24,7 +26,9 @@ static const char* const kExpectedExports[95] = {
     "slc_committer_try_submit",
     "slc_committer_wait_all",
     "slc_committer_watch_window",
+    "slc_committer_watch_window_ex",
     "slc_cq_close",
+    "slc_cq_close_and_quiesce",
     "slc_cq_create",
     "slc_cq_destroy",
     "slc_cq_drain",
@@ -41,6 +45,7 @@ static const char* const kExpectedExports[95] = {
     "slc_engine_in_worker_thread",
     "slc_engine_options_init",
     "slc_engine_post",
+    "slc_engine_post_batch",
     "slc_engine_post_node",
     "slc_engine_request_close",
     "slc_engine_set_trace_mask",
@@ -154,7 +159,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: %zu/95 symbols resolved, abi=0x%08x\n",
+    printf("Windows LoadLibraryW smoke passed: %zu/100 symbols resolved, abi=0x%08x\n",
            total, (unsigned)ver);
     return 0;
 }

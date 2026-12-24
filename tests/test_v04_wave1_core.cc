@@ -181,7 +181,7 @@ void test_gate1_try_acquire_and_prealloc() {
     {
         slc_gate_options_t bad{};
         W1_CHECK(slc_gate_options_init(&bad, sizeof(bad)) == SLC_OK);
-        W1_CHECK(bad.abi_version == SLC_ABI_VERSION_1_4);
+        W1_CHECK(bad.abi_version == SLC_ABI_VERSION_1_9);
         bad.total_bytes = 1024;
         bad.prealloc_lease_slots = (1u << 20u) + 1u;
         slc_gate_t g = nullptr;

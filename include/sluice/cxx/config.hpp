@@ -70,6 +70,8 @@ struct GateConfig {
     int64_t max_queued_bytes = 0;
     bool enable_latency_hist = false;
     uint32_t prealloc_lease_slots = 0u;
+    /// @SLUICE_1.9 exact preallocated cancel-group capacity (0 = default; [1, 1u << 20]).
+    uint32_t max_cancel_groups = 0u;
 
     [[nodiscard]] Status to_raw(slc_gate_options_t& out) const noexcept {
         const slc_err_t rc = slc_gate_options_init(&out, sizeof(out));
@@ -85,6 +87,9 @@ struct GateConfig {
         out.max_queued_bytes = max_queued_bytes;
         out.flags = enable_latency_hist ? SLC_FLAG_LATENCY_HIST : 0u;
         out.prealloc_lease_slots = prealloc_lease_slots;
+#if defined(SLC_ABI_VERSION_1_9)
+        out.max_cancel_groups = max_cancel_groups;
+#endif
         return Status::ok();
     }
 };
@@ -102,6 +107,8 @@ struct LaneConfig {
     uint32_t max_waiters_slow = 0u;
     DeadlineMode deadline_mode = DeadlineMode::lazy;
     bool enable_latency_hist = false;
+    /// @SLUICE_1.9 exact preallocated cancel-group capacity (0 = default; [1, 1u << 20]).
+    uint32_t max_cancel_groups = 0u;
 
     [[nodiscard]] Status to_raw(slc_lane_options_t& out) const noexcept {
         const slc_err_t rc = slc_lane_options_init(&out, sizeof(out));
@@ -115,6 +122,9 @@ struct LaneConfig {
         out.max_waiters_slow = max_waiters_slow;
         out.deadline_mode = static_cast<uint32_t>(deadline_mode);
         out.flags = enable_latency_hist ? SLC_FLAG_LATENCY_HIST : 0u;
+#if defined(SLC_ABI_VERSION_1_9)
+        out.max_cancel_groups = max_cancel_groups;
+#endif
         return Status::ok();
     }
 };
@@ -198,6 +208,8 @@ struct CommitterConfig {
     void* ready_user_ctx = nullptr;
     uint64_t ready_user_tag = 0u;
     uint32_t flags = 0u;
+    /// @SLUICE_1.9 multi-slot window watch capacity (0 = default 16 inline slots; [1, 4096]).
+    uint32_t max_window_watches = 0u;
 
     [[nodiscard]] Status to_raw(slc_committer_options_t& out) const noexcept {
         const slc_err_t rc = slc_committer_options_init(&out, sizeof(out));
@@ -212,6 +224,9 @@ struct CommitterConfig {
         out.ready_user_ctx = ready_user_ctx;
         out.ready_user_tag = ready_user_tag;
         out.flags = flags;
+#if defined(SLC_ABI_VERSION_1_9)
+        out.max_window_watches = max_window_watches;
+#endif
         return Status::ok();
     }
 };

@@ -1,4 +1,6 @@
 slc_abi_version @@SLUICE_1.0
+slc_committer_cancel_window_watch @@SLUICE_1.9
+slc_committer_complete_batch @@SLUICE_1.9
 slc_committer_create @@SLUICE_1.0
 slc_committer_create_ex @@SLUICE_1.5
 slc_committer_destroy @@SLUICE_1.0
@@ -12,7 +14,9 @@ slc_committer_submit @@SLUICE_1.0
 slc_committer_try_submit @@SLUICE_1.5
 slc_committer_wait_all @@SLUICE_1.0
 slc_committer_watch_window @@SLUICE_1.8
+slc_committer_watch_window_ex @@SLUICE_1.9
 slc_cq_close @@SLUICE_1.3
+slc_cq_close_and_quiesce @@SLUICE_1.9
 slc_cq_create @@SLUICE_1.3
 slc_cq_destroy @@SLUICE_1.3
 slc_cq_drain @@SLUICE_1.3
@@ -29,6 +33,7 @@ slc_engine_get_trace_mask @@SLUICE_1.6
 slc_engine_in_worker_thread @@SLUICE_1.0
 slc_engine_options_init @@SLUICE_1.0
 slc_engine_post @@SLUICE_1.0
+slc_engine_post_batch @@SLUICE_1.9
 slc_engine_post_node @@SLUICE_1.4
 slc_engine_request_close @@SLUICE_1.0
 slc_engine_set_trace_mask @@SLUICE_1.6

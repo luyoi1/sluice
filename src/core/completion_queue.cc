@@ -410,6 +410,38 @@ slc_err_t CompletionQueueCore::close() noexcept {
     return SLC_OK;
 }
 
+slc_err_t CompletionQueueCore::close_and_quiesce(uint64_t* out_active_bindings) noexcept {
+    if (out_active_bindings != nullptr) {
+        *out_active_bindings = 0u;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    const uint64_t prev_bs = bs_.fetch_or(kClosed, std::memory_order_acq_rel);
+    const uint64_t active = prev_bs & ~kClosed;
+    if (out_active_bindings != nullptr) {
+        *out_active_bindings = active;
+    }
+    if (active != 0u) {
+        return SLC_ERR_BUSY;
+    }
+    const uint64_t ww = ww_.load(std::memory_order_acquire) & ~kWait;
+    if (ww != 0u) {
+        return SLC_ERR_BUSY;
+    }
+    if (draining_guard_.load(std::memory_order_acquire)) {
+        return SLC_ERR_BUSY;
+    }
+    if (head_.load(std::memory_order_acquire) != &stub_ ||
+        stub_.next.load(std::memory_order_acquire) != nullptr) {
+        return SLC_ERR_BUSY;
+    }
+    return SLC_OK;
+}
+
 slc_err_t CompletionQueueCore::destroy() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;

@@ -560,6 +560,16 @@ public:
     }
 #endif
 
+#if defined(SLC_ABI_VERSION_1_9)
+    /// @SLUICE_1.9 Batched task submission with amortized lock and wakeup.
+    [[nodiscard]] Status post_batch(Span<const slc_engine_batch_item_t> items,
+                                    std::size_t& out_submitted) noexcept {
+        out_submitted = 0u;
+        return status_from_raw(
+            slc_engine_post_batch(handle_, items.data(), items.size(), &out_submitted));
+    }
+#endif
+
     [[nodiscard]] Expected<BorrowedSlot, Error> borrow_slot_raw(uint64_t expected_type_tag) noexcept {
         BorrowedSlot out{};
         const slc_err_t rc = slc_slot_borrow(handle_, expected_type_tag, &out.slot_id, &out.workspace);

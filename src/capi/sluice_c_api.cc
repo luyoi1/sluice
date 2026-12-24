@@ -93,12 +93,19 @@ static_assert(offsetof(slc_trace_event_t, prio) == 62u, "prio @62");
 static_assert(offsetof(slc_trace_event_t, flags) == 63u, "flags @63");
 constexpr size_t kGateOptsV13Size =
     offsetof(slc_gate_options_t, reserved0) + sizeof(uint32_t);
+constexpr size_t kGateOptsV14Size =
+    offsetof(slc_gate_options_t, reserved1) + sizeof(uint32_t);
 static_assert(kGateOptsV13Size == 56u, "SLUICE_1.3 slc_gate_options_t prefix must remain 56 bytes");
 static_assert(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u,
               "slc_gate_options_t::prealloc_lease_slots must be at offset 56");
 static_assert(offsetof(slc_gate_options_t, reserved1) == 60u,
               "slc_gate_options_t::reserved1 must be at offset 60");
-static_assert(sizeof(slc_gate_options_t) == 64u, "slc_gate_options_t must be 64 bytes in SLUICE_1.4");
+static_assert(kGateOptsV14Size == 64u, "SLUICE_1.4 slc_gate_options_t prefix must remain 64 bytes");
+static_assert(offsetof(slc_gate_options_t, max_cancel_groups) == 64u,
+              "slc_gate_options_t::max_cancel_groups must be at offset 64");
+static_assert(offsetof(slc_gate_options_t, reserved2) == 68u,
+              "slc_gate_options_t::reserved2 must be at offset 68");
+static_assert(sizeof(slc_gate_options_t) == 72u, "slc_gate_options_t must be 72 bytes in SLUICE_1.9");
 static_assert(sizeof(slc_task_node_t) == 128u, "slc_task_node_t must be 128 bytes");
 static_assert(alignof(slc_task_node_t) >= 8u, "slc_task_node_t must be at least 8-byte aligned");
 static_assert(offsetof(slc_task_node_t, opaque_init_tag) == 0u,
@@ -117,9 +124,17 @@ static_assert(offsetof(slc_lane_permit_t, permit_ctx) == 16u,
               "slc_lane_permit_t::permit_ctx must be at offset 16");
 static_assert(sizeof(slc_lane_permit_t) == 24u || sizeof(void*) != 8u,
               "slc_lane_permit_t must be 24 bytes on 64-bit platforms");
-static_assert((sizeof(void*) == 8u && sizeof(slc_lane_options_t) == 40u) ||
-              (sizeof(void*) == 4u && sizeof(slc_lane_options_t) == 36u),
-              "slc_lane_options_t must be 40 bytes (64-bit) or 36 bytes (32-bit)");
+constexpr size_t kLaneOptsV13Size =
+    offsetof(slc_lane_options_t, flags) + sizeof(uint32_t);
+static_assert((sizeof(void*) == 8u && kLaneOptsV13Size == 40u &&
+               offsetof(slc_lane_options_t, max_cancel_groups) == 40u &&
+               offsetof(slc_lane_options_t, reserved0) == 44u &&
+               sizeof(slc_lane_options_t) == 48u) ||
+              (sizeof(void*) == 4u && kLaneOptsV13Size == 36u &&
+               offsetof(slc_lane_options_t, max_cancel_groups) == 36u &&
+               offsetof(slc_lane_options_t, reserved0) == 40u &&
+               sizeof(slc_lane_options_t) == 44u),
+              "slc_lane_options_t must be 48 bytes (64-bit) or 44 bytes (32-bit) in SLUICE_1.9");
 static_assert(sizeof(slc_latency_hist_t) == 224, "slc_latency_hist_t must be 224 bytes");
 static_assert(sizeof(slc_gate_stats_t) == 112, "slc_gate_stats_t must be 112 bytes");
 static_assert(sizeof(slc_err_t) == sizeof(int32_t) && sizeof(slc_err_t) == 4u &&
@@ -128,17 +143,47 @@ static_assert(offsetof(slc_committer_options_t, total_items) == 8u, "total_items
 static_assert(offsetof(slc_committer_options_t, max_reorder_window) == 16u, "window @16");
 static_assert(offsetof(slc_committer_options_t, drain_mode) == 20u, "drain_mode @20");
 static_assert(offsetof(slc_committer_options_t, sink_fn) == 24u, "sink_fn @24");
-static_assert((sizeof(void*) == 8u && sizeof(slc_committer_options_t) == 88u &&
+constexpr size_t kCommitterOptsV15Size =
+    offsetof(slc_committer_options_t, reserved0) + sizeof(uint32_t);
+static_assert((sizeof(void*) == 8u && kCommitterOptsV15Size == 88u &&
                offsetof(slc_committer_options_t, ready_user_ctx) == 64u &&
                offsetof(slc_committer_options_t, ready_user_tag) == 72u &&
                offsetof(slc_committer_options_t, flags) == 80u &&
-               offsetof(slc_committer_options_t, reserved0) == 84u) ||
-              (sizeof(void*) == 4u && sizeof(slc_committer_options_t) == 64u &&
+               offsetof(slc_committer_options_t, reserved0) == 84u &&
+               offsetof(slc_committer_options_t, max_window_watches) == 88u &&
+               offsetof(slc_committer_options_t, reserved1) == 92u &&
+               sizeof(slc_committer_options_t) == 96u) ||
+              (sizeof(void*) == 4u && kCommitterOptsV15Size == 64u &&
                offsetof(slc_committer_options_t, ready_user_ctx) == 44u &&
                offsetof(slc_committer_options_t, ready_user_tag) == 48u &&
                offsetof(slc_committer_options_t, flags) == 56u &&
-               offsetof(slc_committer_options_t, reserved0) == 60u),
+               offsetof(slc_committer_options_t, reserved0) == 60u &&
+               offsetof(slc_committer_options_t, max_window_watches) == 64u &&
+               offsetof(slc_committer_options_t, reserved1) == 68u &&
+               sizeof(slc_committer_options_t) == 72u),
               "slc_committer_options_t must have zero implicit padding on 32/64-bit ABIs");
+static_assert((sizeof(void*) == 8u && sizeof(slc_engine_batch_item_t) == 40u &&
+               offsetof(slc_engine_batch_item_t, fn) == 8u &&
+               offsetof(slc_engine_batch_item_t, task_ctx) == 16u &&
+               offsetof(slc_engine_batch_item_t, destroy_ctx) == 24u &&
+               offsetof(slc_engine_batch_item_t, prio) == 32u &&
+               offsetof(slc_engine_batch_item_t, lane_cls) == 33u &&
+               offsetof(slc_engine_batch_item_t, reserved) == 34u) ||
+              (sizeof(void*) == 4u && sizeof(slc_engine_batch_item_t) == 24u &&
+               offsetof(slc_engine_batch_item_t, fn) == 4u &&
+               offsetof(slc_engine_batch_item_t, task_ctx) == 8u &&
+               offsetof(slc_engine_batch_item_t, destroy_ctx) == 12u &&
+               offsetof(slc_engine_batch_item_t, prio) == 16u &&
+               offsetof(slc_engine_batch_item_t, lane_cls) == 17u &&
+               offsetof(slc_engine_batch_item_t, reserved) == 18u),
+              "slc_engine_batch_item_t must have zero implicit padding on 32/64-bit ABIs");
+static_assert((sizeof(void*) == 8u && sizeof(slc_committer_batch_item_t) == 16u &&
+               offsetof(slc_committer_batch_item_t, ordinal) == 0u &&
+               offsetof(slc_committer_batch_item_t, artifact) == 8u) ||
+              (sizeof(void*) == 4u &&
+               offsetof(slc_committer_batch_item_t, ordinal) == 0u &&
+               offsetof(slc_committer_batch_item_t, artifact) == 8u),
+              "slc_committer_batch_item_t layout must match SLUICE_1.9 ABI");
 static_assert(offsetof(slc_committer_stats_t, done) + sizeof(uint32_t) == 32u,
               "1.1 committer_stats prefix must remain 32B");
 static_assert(offsetof(slc_committer_stats_t, total_items_64) == 32u, "total_items_64 @32");
@@ -396,7 +441,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_8;
+    return SLC_ABI_VERSION_1_9;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -1046,7 +1091,9 @@ SLC_API slc_err_t slc_gate_options_init(slc_gate_options_t* opts, size_t opts_si
     }
     slc_gate_options_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = (opts_size <= kGateOptsV13Size) ? SLC_ABI_VERSION_1_3 : SLC_ABI_VERSION_1_4;
+    defaults.abi_version = (opts_size <= kGateOptsV13Size)
+        ? SLC_ABI_VERSION_1_3
+        : ((opts_size <= kGateOptsV14Size) ? SLC_ABI_VERSION_1_4 : SLC_ABI_VERSION_1_9);
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
     return SLC_OK;
@@ -1097,7 +1144,7 @@ SLC_API slc_err_t slc_lane_options_init(slc_lane_options_t* opts, size_t opts_si
     }
     slc_lane_options_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = SLC_ABI_VERSION_1_3;
+    defaults.abi_version = (opts_size <= kLaneOptsV13Size) ? SLC_ABI_VERSION_1_3 : SLC_ABI_VERSION_1_9;
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
     return SLC_OK;
@@ -1307,7 +1354,8 @@ SLC_API slc_err_t slc_committer_options_init(slc_committer_options_t* opts, size
     }
     slc_committer_options_t defaults{};
     defaults.struct_size = static_cast<uint32_t>(opts_size);
-    defaults.abi_version = SLC_ABI_VERSION_1_5;
+    defaults.abi_version =
+        (opts_size <= kCommitterOptsV15Size) ? SLC_ABI_VERSION_1_5 : SLC_ABI_VERSION_1_9;
     std::memset(opts, 0, opts_size);
     std::memcpy(opts, &defaults, std::min(opts_size, sizeof(defaults)));
     return SLC_OK;
@@ -1606,6 +1654,73 @@ SLC_API slc_err_t slc_committer_disarm_window_watch(slc_committer_t committer,
         return SLC_ERR_INVALID_ARG;
     }
     return as_committer(committer)->disarm_window_watch(out_disarmed);
+}
+
+/* --- SLUICE_1.9 Multi-Slot Window Watch, Exact CQ Quiesce & Core Batch Primitives --- */
+
+SLC_API slc_err_t slc_committer_watch_window_ex(slc_committer_t committer,
+                                                uint64_t target_ordinal,
+                                                slc_cq_t cq,
+                                                slc_cq_node_t* node,
+                                                void* user_ctx,
+                                                uint64_t user_tag,
+                                                slc_window_watch_token_t* out_token) {
+    if (out_token != nullptr) {
+        *out_token = 0u;
+    }
+    if (committer == nullptr || cq == nullptr || node == nullptr || out_token == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->watch_window_ex(
+        target_ordinal, as_cq(cq), node, user_ctx, user_tag, out_token);
+}
+
+SLC_API slc_err_t slc_committer_cancel_window_watch(slc_committer_t committer,
+                                                    slc_window_watch_token_t token,
+                                                    bool* out_cancelled) {
+    if (out_cancelled != nullptr) {
+        *out_cancelled = false;
+    }
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->cancel_window_watch(token, out_cancelled);
+}
+
+SLC_API slc_err_t slc_cq_close_and_quiesce(slc_cq_t cq, uint64_t* out_active_bindings) {
+    if (out_active_bindings != nullptr) {
+        *out_active_bindings = 0u;
+    }
+    if (cq == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_cq(cq)->close_and_quiesce(out_active_bindings);
+}
+
+SLC_API slc_err_t slc_engine_post_batch(slc_engine_t engine,
+                                        const slc_engine_batch_item_t* items,
+                                        size_t count,
+                                        size_t* out_submitted) {
+    if (out_submitted != nullptr) {
+        *out_submitted = 0u;
+    }
+    if (engine == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_engine(engine)->post_batch(items, count, out_submitted);
+}
+
+SLC_API slc_err_t slc_committer_complete_batch(slc_committer_t committer,
+                                               const slc_committer_batch_item_t* items,
+                                               size_t count,
+                                               size_t* out_submitted) {
+    if (out_submitted != nullptr) {
+        *out_submitted = 0u;
+    }
+    if (committer == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_committer(committer)->complete_batch(items, count, out_submitted);
 }
 
 } // extern "C"

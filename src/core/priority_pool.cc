@@ -994,9 +994,9 @@ slc_err_t EngineCore::track_op_end() noexcept {
     return SLC_OK;
 }
 
-bool EngineCore::enqueue_task_locked(TaskNode* node,
-                                     slc_priority_t prio,
-                                     slc_lane_class_t lane_cls) noexcept {
+void EngineCore::enqueue_task_no_wake_locked(TaskNode* node,
+                                             slc_priority_t prio,
+                                             slc_lane_class_t lane_cls) noexcept {
     node->enqueue_seq = ++enqueue_seq_;
     if (SLUICE_UNLIKELY(track_latency_)) {
         node->enqueue_ts_ns = monotonic_now_ns();
@@ -1041,6 +1041,12 @@ bool EngineCore::enqueue_task_locked(TaskNode* node,
             stat_queued_p2_slow_.store(q_p2_slow_.count, std::memory_order_relaxed);
         }
     }
+}
+
+bool EngineCore::enqueue_task_locked(TaskNode* node,
+                                     slc_priority_t prio,
+                                     slc_lane_class_t lane_cls) noexcept {
+    enqueue_task_no_wake_locked(node, prio, lane_cls);
     if (idle_workers_ > pending_wakeups_) {
         ++pending_wakeups_;
         active_notifiers_.fetch_add(1u, std::memory_order_relaxed);
@@ -1050,18 +1056,31 @@ bool EngineCore::enqueue_task_locked(TaskNode* node,
 }
 
 void EngineCore::finish_notify_offlock() noexcept {
-    work_cv_.notify_one();
+    finish_notify_batch_offlock(1u, false);
+}
+
+void EngineCore::finish_notify_batch_offlock(uint32_t to_wake, bool notify_all_hint) noexcept {
+    if (to_wake == 0u) {
+        return;
+    }
+    if (notify_all_hint) {
+        work_cv_.notify_all();
+    } else {
+        for (uint32_t w = 0u; w < to_wake; ++w) {
+            work_cv_.notify_one();
+        }
+    }
     uint32_t c = active_notifiers_.load(std::memory_order_relaxed);
     for (;;) {
         if ((c & kNotifierWait) != 0u) {
             LockGuard lk(mu_);
-            if ((active_notifiers_.fetch_sub(1u, std::memory_order_acq_rel) & ~kNotifierWait) == 1u) {
+            if ((active_notifiers_.fetch_sub(to_wake, std::memory_order_acq_rel) & ~kNotifierWait) == to_wake) {
                 quiesce_cv_.notify_all();
             }
             break;
         }
         if (active_notifiers_.compare_exchange_weak(
-                c, c - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                c, c - to_wake, std::memory_order_acq_rel, std::memory_order_acquire)) {
             break;
         }
     }
@@ -1280,6 +1299,238 @@ slc_err_t EngineCore::post_node(slc_task_node_t* raw, slc_priority_t prio, slc_l
     }
     return post_armed_node(node, base_prio, lane_cls, fn, task_ctx, destroy_ctx,
                            nullptr, 0u, pass_raw, allow_during_drain, nullptr, 0u);
+}
+
+slc_err_t EngineCore::post_batch(const slc_engine_batch_item_t* items, size_t count,
+                                 size_t* out_submitted) noexcept {
+    if (out_submitted != nullptr) {
+        *out_submitted = 0u;
+    }
+    if (count == 0u) {
+        return SLC_OK;
+    }
+    if (items == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (is_fork_poisoned()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+
+    auto rollback_intrusive = [&](size_t from, size_t to) noexcept {
+        for (size_t k = from; k < to; ++k) {
+            if (items[k].node_or_null != nullptr) {
+                auto* tn = std::launder(
+                    reinterpret_cast<TaskNode*>(items[k].node_or_null->opaque_storage));
+                tn->state.store(TaskNode::kStateIdle, std::memory_order_release);
+            }
+        }
+    };
+
+    auto populate_node = [](TaskNode* n, const slc_engine_batch_item_t& item,
+                            slc_priority_t base_prio, bool pass_raw, bool is_intrusive) noexcept {
+        n->next = nullptr;
+        n->prio = base_prio;
+        n->lane_cls = item.lane_cls;
+        n->pass_raw_slot_ws = pass_raw;
+        n->is_intrusive = is_intrusive;
+        n->fn = item.fn;
+        n->task_ctx = item.task_ctx;
+        n->destroy_ctx = item.destroy_ctx;
+        n->group = nullptr;
+        n->ordinal = 0u;
+        n->release_gate = nullptr;
+        n->release_lease = 0u;
+    };
+
+    /* Phase 1: Off-lock full validation & intrusive node arming (zero partial side effects) */
+    for (size_t i = 0u; i < count; ++i) {
+        const slc_engine_batch_item_t& it = items[i];
+        const slc_priority_t base_prio = static_cast<slc_priority_t>(
+            it.prio & ~(SLC_PRIO_FLAG_SCOPED_SLOT | SLC_PRIO_FLAG_COMPLETION_DRAIN));
+        if (it.fn == nullptr || base_prio > SLC_PRIO_P2_INGRESS || it.lane_cls > SLC_LANE_SLOW) {
+            rollback_intrusive(0u, i);
+            return SLC_ERR_INVALID_ARG;
+        }
+        for (size_t r = 0u; r < sizeof(it.reserved); ++r) {
+            if (it.reserved[r] != 0u) {
+                rollback_intrusive(0u, i);
+                return SLC_ERR_INVALID_ARG;
+            }
+        }
+        if (it.node_or_null != nullptr) {
+            TaskNode* tn = nullptr;
+            const slc_err_t arm_rc = arm_task_node(it.node_or_null, &tn);
+            if (arm_rc != SLC_OK) {
+                rollback_intrusive(0u, i);
+                return arm_rc;
+            }
+            const bool pass_raw = (it.prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
+            populate_node(tn, it, base_prio, pass_raw, true);
+        }
+    }
+
+    auto reserve_wakeups_locked = [&](size_t enq, uint32_t& out_to_wake, bool& out_wake_all) noexcept {
+        out_to_wake = 0u;
+        out_wake_all = false;
+        if (enq == 0u || idle_workers_ <= pending_wakeups_) {
+            return;
+        }
+        const uint32_t avail_idle = idle_workers_ - pending_wakeups_;
+        const uint32_t cap_enq = (enq > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(enq);
+        out_to_wake = (avail_idle < cap_enq) ? avail_idle : cap_enq;
+        out_wake_all = (out_to_wake >= idle_workers_ && out_to_wake > 1u);
+        pending_wakeups_ += out_to_wake;
+        active_notifiers_.fetch_add(out_to_wake, std::memory_order_relaxed);
+    };
+
+    /* Phase 2: Single lock acquisition fast path (all-intrusive or cache-hit pooled) */
+    size_t idx = 0u;
+    size_t submitted = 0u;
+    slc_err_t ret_rc = SLC_OK;
+    uint32_t to_wake1 = 0u;
+    bool wake_all1 = false;
+    {
+        LockGuard lk(mu_);
+        while (idx < count) {
+            const slc_engine_batch_item_t& it = items[idx];
+            const bool allow_during_drain = (it.prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0u;
+            if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0u))) {
+                ret_rc = SLC_ERR_ENGINE_CLOSING;
+                break;
+            }
+            const slc_priority_t base_prio = static_cast<slc_priority_t>(
+                it.prio & ~(SLC_PRIO_FLAG_SCOPED_SLOT | SLC_PRIO_FLAG_COMPLETION_DRAIN));
+            if (it.node_or_null != nullptr) {
+                auto* tn = std::launder(
+                    reinterpret_cast<TaskNode*>(it.node_or_null->opaque_storage));
+                enqueue_task_no_wake_locked(tn, base_prio, it.lane_cls);
+                ++submitted;
+                ++idx;
+            } else {
+                TaskNode* pn = free_nodes_.pop();
+                if (pn == nullptr) {
+                    assert(!closing_ || !allow_during_drain || tracked_ops_ > 0u);
+                    break;
+                }
+                const bool pass_raw = (it.prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
+                populate_node(pn, it, base_prio, pass_raw, false);
+                enqueue_task_no_wake_locked(pn, base_prio, it.lane_cls);
+                ++submitted;
+                ++idx;
+            }
+        }
+        reserve_wakeups_locked(submitted, to_wake1, wake_all1);
+    }
+
+    if (to_wake1 > 0u) {
+        finish_notify_batch_offlock(to_wake1, wake_all1);
+    }
+
+    if (ret_rc != SLC_OK || idx == count) {
+        if (idx < count) {
+            rollback_intrusive(idx, count);
+        }
+        if (out_submitted != nullptr) {
+            *out_submitted = submitted;
+        }
+        return ret_rc;
+    }
+
+    /* Phase 3: Off-lock allocation for remaining pooled items, then single re-lock enqueue */
+    size_t pooled_needed = 0u;
+    for (size_t k = idx; k < count; ++k) {
+        if (items[k].node_or_null == nullptr) {
+            ++pooled_needed;
+        }
+    }
+    TaskNode* extra_head = nullptr;
+    for (size_t a = 0u; a < pooled_needed; ++a) {
+        TaskNode* pn = new (std::nothrow) TaskNode();
+        if (pn == nullptr) {
+            while (extra_head != nullptr) {
+                TaskNode* nxt = extra_head->next;
+                delete extra_head;
+                extra_head = nxt;
+            }
+            rollback_intrusive(idx, count);
+            if (out_submitted != nullptr) {
+                *out_submitted = submitted;
+            }
+            return SLC_ERR_NO_MEM;
+        }
+        pn->next = extra_head;
+        extra_head = pn;
+    }
+
+    size_t enqueued_pass2 = 0u;
+    uint32_t to_wake2 = 0u;
+    bool wake_all2 = false;
+    TaskNode* delete_head = nullptr;
+    {
+        LockGuard lk(mu_);
+        while (idx < count) {
+            const slc_engine_batch_item_t& it = items[idx];
+            const bool allow_during_drain = (it.prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0u;
+            if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0u))) {
+                ret_rc = SLC_ERR_ENGINE_CLOSING;
+                break;
+            }
+            const slc_priority_t base_prio = static_cast<slc_priority_t>(
+                it.prio & ~(SLC_PRIO_FLAG_SCOPED_SLOT | SLC_PRIO_FLAG_COMPLETION_DRAIN));
+            if (it.node_or_null != nullptr) {
+                auto* tn = std::launder(
+                    reinterpret_cast<TaskNode*>(it.node_or_null->opaque_storage));
+                enqueue_task_no_wake_locked(tn, base_prio, it.lane_cls);
+            } else {
+                assert(extra_head != nullptr);
+                TaskNode* pn = extra_head;
+                extra_head = pn->next;
+                const bool pass_raw = (it.prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
+                populate_node(pn, it, base_prio, pass_raw, false);
+                enqueue_task_no_wake_locked(pn, base_prio, it.lane_cls);
+            }
+            ++submitted;
+            ++enqueued_pass2;
+            ++idx;
+        }
+        while (extra_head != nullptr) {
+            TaskNode* pn = extra_head;
+            extra_head = pn->next;
+            pn->next = nullptr;
+            if (free_nodes_.count < kMaxCachedNodes) {
+                pn->fn = nullptr;
+                pn->task_ctx = nullptr;
+                pn->destroy_ctx = nullptr;
+                pn->group = nullptr;
+                pn->release_gate = nullptr;
+                pn->release_lease = 0u;
+                free_nodes_.push(pn);
+            } else {
+                pn->next = delete_head;
+                delete_head = pn;
+            }
+        }
+        reserve_wakeups_locked(enqueued_pass2, to_wake2, wake_all2);
+    }
+
+    if (idx < count) {
+        rollback_intrusive(idx, count);
+    }
+    while (delete_head != nullptr) {
+        TaskNode* nxt = delete_head->next;
+        delete delete_head;
+        delete_head = nxt;
+    }
+    if (to_wake2 > 0u) {
+        finish_notify_batch_offlock(to_wake2, wake_all2);
+    }
+    if (out_submitted != nullptr) {
+        *out_submitted = submitted;
+    }
+    return ret_rc;
 }
 
 slc_err_t EngineCore::slot_borrow(uint64_t expected_type_tag,

@@ -140,9 +140,12 @@ typedef char slc_pin_task_node_size[(sizeof(slc_task_node_t) == 128u) ? 1 : -1];
 typedef char slc_pin_task_node_align[(offsetof(slc_task_node_align_probe_t, n) == 8u) ? 1 : -1];
 typedef char slc_pin_task_node_tag_off[(offsetof(slc_task_node_t, opaque_init_tag) == 0u) ? 1 : -1];
 typedef char slc_pin_task_node_storage_off[(offsetof(slc_task_node_t, opaque_storage) == 8u) ? 1 : -1];
-typedef char slc_pin_gate_opts_size[(sizeof(slc_gate_options_t) == 64u) ? 1 : -1];
+typedef char slc_pin_gate_opts_v14_prefix[((offsetof(slc_gate_options_t, reserved1) + sizeof(uint32_t)) == 64u) ? 1 : -1];
+typedef char slc_pin_gate_opts_size[(sizeof(slc_gate_options_t) == 72u) ? 1 : -1];
 typedef char slc_pin_gate_opts_prealloc_off[(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u) ? 1 : -1];
 typedef char slc_pin_gate_opts_res1_off[(offsetof(slc_gate_options_t, reserved1) == 60u) ? 1 : -1];
+typedef char slc_pin_gate_opts_mcg_off[(offsetof(slc_gate_options_t, max_cancel_groups) == 64u) ? 1 : -1];
+typedef char slc_pin_gate_opts_res2_off[(offsetof(slc_gate_options_t, reserved2) == 68u) ? 1 : -1];
 
 /* SLUICE_1.5 C99 compile-time layout assertions (Hunk 7) */
 #define SLC_C99_STATIC_ASSERT(name, cond) typedef char slc_c99_sa_##name[(cond) ? 1 : -1]
@@ -157,16 +160,24 @@ SLC_C99_STATIC_ASSERT(comm_opts_win_off, offsetof(slc_committer_options_t, max_r
 SLC_C99_STATIC_ASSERT(comm_opts_mode_off, offsetof(slc_committer_options_t, drain_mode) == 20u);
 SLC_C99_STATIC_ASSERT(comm_opts_sink_off, offsetof(slc_committer_options_t, sink_fn) == 24u);
 SLC_C99_STATIC_ASSERT(comm_opts_size_zero_pad,
-    (sizeof(void*) == 8u && sizeof(slc_committer_options_t) == 88u &&
+    (sizeof(void*) == 8u &&
+     (offsetof(slc_committer_options_t, reserved0) + sizeof(uint32_t)) == 88u &&
+     sizeof(slc_committer_options_t) == 96u &&
      offsetof(slc_committer_options_t, ready_user_ctx) == 64u &&
      offsetof(slc_committer_options_t, ready_user_tag) == 72u &&
      offsetof(slc_committer_options_t, flags) == 80u &&
-     offsetof(slc_committer_options_t, reserved0) == 84u) ||
-    (sizeof(void*) == 4u && sizeof(slc_committer_options_t) == 64u &&
+     offsetof(slc_committer_options_t, reserved0) == 84u &&
+     offsetof(slc_committer_options_t, max_window_watches) == 88u &&
+     offsetof(slc_committer_options_t, reserved1) == 92u) ||
+    (sizeof(void*) == 4u &&
+     (offsetof(slc_committer_options_t, reserved0) + sizeof(uint32_t)) == 64u &&
+     sizeof(slc_committer_options_t) == 72u &&
      offsetof(slc_committer_options_t, ready_user_ctx) == 44u &&
      offsetof(slc_committer_options_t, ready_user_tag) == 48u &&
      offsetof(slc_committer_options_t, flags) == 56u &&
-     offsetof(slc_committer_options_t, reserved0) == 60u));
+     offsetof(slc_committer_options_t, reserved0) == 60u &&
+     offsetof(slc_committer_options_t, max_window_watches) == 64u &&
+     offsetof(slc_committer_options_t, reserved1) == 68u));
 SLC_C99_STATIC_ASSERT(comm_stats_v11_prefix, offsetof(slc_committer_stats_t, done) + sizeof(uint32_t) == 32u);
 SLC_C99_STATIC_ASSERT(comm_stats_total64, offsetof(slc_committer_stats_t, total_items_64) == 32u);
 SLC_C99_STATIC_ASSERT(comm_stats_next64, offsetof(slc_committer_stats_t, next_commit_ord_64) == 40u);
@@ -191,9 +202,9 @@ SLC_C99_STATIC_ASSERT(lane_stats_size, sizeof(slc_lane_stats_t) == 80u);
 int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
-    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_8);
-    SLC_CHECK(SLC_VERSION_MAJOR == 1u && SLC_VERSION_MINOR == 0u && SLC_VERSION_PATCH == 0u);
-    SLC_CHECK(strcmp(SLC_VERSION_STRING, "1.0.0") == 0);
+    SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_9);
+    SLC_CHECK(SLC_VERSION_MAJOR == 1u && SLC_VERSION_MINOR == 1u && SLC_VERSION_PATCH == 0u);
+    SLC_CHECK(strcmp(SLC_VERSION_STRING, "1.1.0") == 0);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
     SLC_CHECK(SLC_COMMITTER_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);

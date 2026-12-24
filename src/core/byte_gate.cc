@@ -42,7 +42,9 @@ constexpr size_t kGateOptsBoundaries[] = {
     offsetof(slc_gate_options_t, flags) + sizeof(uint32_t),
     offsetof(slc_gate_options_t, reserved0) + sizeof(uint32_t),             /* 56B (SLUICE_1.3) */
     offsetof(slc_gate_options_t, prealloc_lease_slots) + sizeof(uint32_t),  /* 60B */
-    sizeof(slc_gate_options_t),                                             /* 64B (SLUICE_1.4) */
+    offsetof(slc_gate_options_t, reserved1) + sizeof(uint32_t),             /* 64B (SLUICE_1.4) */
+    offsetof(slc_gate_options_t, max_cancel_groups) + sizeof(uint32_t),     /* 68B */
+    sizeof(slc_gate_options_t),                                             /* 72B (SLUICE_1.9) */
 };
 
 struct SyncGateWaiter {
@@ -152,6 +154,8 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
         local_opts.max_queued_bytes < 0 ||
         local_opts.reserved0 != 0u ||
         local_opts.reserved1 != 0u ||
+        local_opts.reserved2 != 0u ||
+        local_opts.max_cancel_groups > (1u << 20) ||
         static_cast<size_t>(local_opts.prealloc_lease_slots) > ByteGateCore::kMaxLeaseSlots ||
         (local_opts.max_waiters_total > 0u && local_opts.max_waiters_slow > local_opts.max_waiters_total) ||
         local_opts.deadline_mode > SLC_DEADLINE_MODE_ACTIVE ||
@@ -194,9 +198,11 @@ slc_err_t ByteGateCore::create_ex(EngineCore* engine, const slc_gate_options_t* 
         return SLC_ERR_NO_MEM;
     }
 
-    const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
-        ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
-        : 32u;
+    const size_t prealloc_groups = (local_opts.max_cancel_groups > 0u)
+        ? static_cast<size_t>(local_opts.max_cancel_groups)
+        : ((local_opts.max_waiters_total > 0u)
+               ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
+               : 32u);
     if (!gate->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();

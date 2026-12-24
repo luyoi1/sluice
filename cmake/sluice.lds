@@ -130,3 +130,12 @@ SLUICE_1.8 {
     slc_committer_disarm_window_watch;
     slc_committer_watch_window;
 } SLUICE_1.7;
+
+SLUICE_1.9 {
+  global:
+    slc_committer_cancel_window_watch;
+    slc_committer_complete_batch;
+    slc_committer_watch_window_ex;
+    slc_cq_close_and_quiesce;
+    slc_engine_post_batch;
+} SLUICE_1.8;

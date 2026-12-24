@@ -29,6 +29,8 @@ public:
 
     slc_err_t submit(uint32_t ordinal, void* artifact) noexcept;
     slc_err_t try_submit(uint64_t ordinal, void* artifact) noexcept;
+    slc_err_t complete_batch(const slc_committer_batch_item_t* items, size_t count,
+                             size_t* out_submitted) noexcept;
     slc_err_t finish(uint64_t final_total_items) noexcept;
     slc_err_t drain_ready(uint32_t max_items, uint32_t* out_drained) noexcept;
     slc_err_t wait_all(uint32_t* out_err_ord, slc_err_t* out_err) noexcept;
@@ -37,6 +39,10 @@ public:
     slc_err_t watch_window(uint64_t target_ordinal, CompletionQueueCore* cq,
                            slc_cq_node_t* raw_node, void* user_ctx, uint64_t user_tag) noexcept;
     slc_err_t disarm_window_watch(bool* out_disarmed) noexcept;
+    slc_err_t watch_window_ex(uint64_t target_ordinal, CompletionQueueCore* cq,
+                              slc_cq_node_t* raw_node, void* user_ctx, uint64_t user_tag,
+                              slc_window_watch_token_t* out_token) noexcept;
+    slc_err_t cancel_window_watch(slc_window_watch_token_t token, bool* out_cancelled) noexcept;
     slc_err_t destroy() noexcept;
 
     /* Two-phase engine closing cleanup (L0 -> L2 claim under registry_mu_, Step 2/3 outside) */
@@ -49,9 +55,25 @@ public:
 private:
     friend class EngineCore;
 
+    static constexpr uint32_t kInlineWatchSlots = 16u;
+    static constexpr uint32_t kMaxWindowWatches = 4096u;
+    static constexpr uint32_t kInvalidWatchSlot = UINT32_MAX;
+
     struct Slot {
         bool  present = false;
         void* artifact = nullptr;
+    };
+
+    struct WatchSlot {
+        bool                 active = false;
+        bool                 watch_next_advance = false;
+        uint32_t             gen = 1u;
+        uint32_t             next_free = kInvalidWatchSlot;
+        uint64_t             target_ord = 0u; /* target ordinal OR snapshotted next_commit_ord_ */
+        CompletionQueueCore* cq = nullptr;
+        CqNode*              node = nullptr;
+        void*                user_ctx = nullptr;
+        uint64_t             user_tag = 0u;
     };
 
     OrderedCommitterCore(EngineCore* engine, uint32_t obj_id, uint64_t total_items, uint32_t window_size,
@@ -59,10 +81,12 @@ private:
                          slc_commit_sink_fn_t sink_fn32, slc_commit_sink64_fn_t sink_fn64,
                          void (*destroy_artifact)(void*), void* sink_ctx,
                          CompletionQueueCore* ready_cq, slc_cq_node_t* ready_node_raw,
-                         void* ready_user_ctx, uint64_t ready_user_tag) noexcept;
+                         void* ready_user_ctx, uint64_t ready_user_tag,
+                         uint32_t watch_cap, uint32_t watch_tag) noexcept;
     ~OrderedCommitterCore() noexcept;
 
     static size_t compute_slot_cap(uint32_t window_size) noexcept;
+    void init_watch_slots() noexcept;
 
     static slc_err_t publish_to_engine_and_out(EngineCore* engine, OrderedCommitterCore* comm,
                                                CompletionQueueCore* ready_cq,
@@ -75,6 +99,8 @@ private:
     slc_err_t compute_done_ec_locked() const noexcept;
     CqNode* take_notify_if_done_locked(CompletionQueueCore** out_cq) noexcept;
     CqNode* take_window_watch_locked(slc_err_t ec, CompletionQueueCore** out_cq) noexcept;
+    void take_triggered_watches_locked(bool terminal, slc_err_t terminal_ec,
+                                       CqNode*& batch_head, CqNode*& batch_tail) noexcept;
     CqNode* try_arm_ready_notify_locked(CompletionQueueCore** out_cq) noexcept;
 
     /* Zone 0: Read-only immutable creation config + ring buffer pointer & power-of-2 mask */
@@ -94,6 +120,9 @@ private:
     slc_cq_node_t* const         ready_node_raw_;    /* Caller-owned pinned dedicated slc_cq_node_t */
     void* const                  ready_user_ctx_;
     const uint64_t               ready_user_tag_;
+    const uint32_t               watch_cap_;         /* SLUICE_1.9 multi-slot watch capacity [1..4096] */
+    const uint32_t               watch_tag_;         /* SLUICE_1.9 non-zero 20-bit instance token tag */
+    WatchSlot*                   watch_slots_ = nullptr;
 
     /* Zone 1: mu_-protected hot reorder & lifecycle state */
     alignas(kCacheLineBytes) mutable Mutex mu_;
@@ -135,6 +164,10 @@ private:
     uint64_t              window_watch_tag_ = 0u;
     uint64_t              window_watch_ord_ = 0u;
     OrderedCommitterCore* closing_next_ = nullptr;
+    /* Multi-slot generational-token COMMITTER_WINDOW notifications (SLUICE_1.9) */
+    uint32_t              watch_free_head_ = kInvalidWatchSlot;
+    uint32_t              active_watch_count_ = 0u;
+    WatchSlot             inline_watch_slots_[kInlineWatchSlots]{};
 
     /* Zone 2: Lock-free observation mirrors */
     alignas(kCacheLineBytes) std::atomic<uint64_t> stat_total_items_64_{0u};

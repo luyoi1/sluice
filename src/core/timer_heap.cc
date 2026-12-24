@@ -13,6 +13,19 @@
 #include <climits>
 #include <new>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+#endif
+
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_timer_before_target_fire, (void* target))
 SLUICE_DECLARE_TEST_HOOK(void, sluice_test_on_timer_cancel_sync_wait, (void* target))
@@ -23,12 +36,36 @@ namespace sluice {
 namespace core {
 
 TimerHeap::~TimerHeap() noexcept {
+#if defined(_WIN32)
+    if (win_hi_timer_ != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(win_hi_timer_));
+        win_hi_timer_ = nullptr;
+    }
+    if (win_wake_event_ != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(win_wake_event_));
+        win_wake_event_ = nullptr;
+    }
+#endif
     delete[] heap_;
     heap_ = nullptr;
     size_ = 0;
     cap_ = 0;
     group_entries_ = 0;
     reserved_slots_ = 0;
+}
+
+void TimerHeap::notify_timer_thread_locked(bool notify_all) noexcept {
+#if defined(_WIN32)
+    win_wake_pending_ = true;
+    if (win_wake_event_ != nullptr) {
+        (void)::SetEvent(static_cast<HANDLE>(win_wake_event_));
+    }
+#endif
+    if (notify_all) {
+        wake_cv_.notify_all();
+    } else {
+        wake_cv_.notify_one();
+    }
 }
 
 bool TimerHeap::ensure_capacity_locked(size_t needed) noexcept {
@@ -57,6 +94,23 @@ bool TimerHeap::ensure_capacity_locked(size_t needed) noexcept {
 
 slc_err_t TimerHeap::ensure_thread_started_locked() noexcept {
     if (!started_) {
+#if defined(_WIN32)
+        if (win_hi_timer_ == nullptr && win_wake_event_ == nullptr) {
+            HANDLE h_timer = ::CreateWaitableTimerExW(
+                nullptr, nullptr,
+                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS);
+            if (h_timer != nullptr) {
+                HANDLE h_ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (h_ev != nullptr) {
+                    win_hi_timer_ = static_cast<void*>(h_timer);
+                    win_wake_event_ = static_cast<void*>(h_ev);
+                } else {
+                    ::CloseHandle(h_timer);
+                }
+            }
+        }
+#endif
         ThreadConfig cfg;
         cfg.stack_bytes = 256u * 1024u;
         cfg.guard_bytes = 65536u;
@@ -221,7 +275,7 @@ slc_err_t TimerHeap::schedule(uint64_t deadline_abs_ms, GroupCore* grp,
     sift_up_locked(size_ - 1u);
     *out_timer_id = id;
     if (*back_idx == 0u) {
-        wake_cv_.notify_one();
+        notify_timer_thread_locked(false);
     }
     return SLC_OK;
 }
@@ -238,7 +292,7 @@ void TimerHeap::cancel(uint64_t timer_id, size_t* back_idx) noexcept {
             heap_[idx].back_idx == back_idx) {
             remove_at_locked(idx);
             if (idx == 0u) {
-                wake_cv_.notify_one();
+                notify_timer_thread_locked(false);
             }
         }
     };
@@ -294,7 +348,7 @@ void TimerHeap::upsert_target_ns_nonblocking(void* target, TimerTargetKind kind,
             if (deadline_abs_ns < old_dl) {
                 sift_up_locked(idx);
                 if (*back_idx == 0u) {
-                    wake_cv_.notify_one();
+                    notify_timer_thread_locked(false);
                 }
             } else if (deadline_abs_ns > old_dl) {
                 sift_down_locked(idx);
@@ -323,7 +377,7 @@ void TimerHeap::upsert_target_ns_nonblocking(void* target, TimerTargetKind kind,
     ++size_;
     sift_up_locked(size_ - 1u);
     if (*back_idx == 0u) {
-        wake_cv_.notify_one();
+        notify_timer_thread_locked(false);
     }
 }
 
@@ -338,7 +392,7 @@ void TimerHeap::disarm_target(void* target, TimerTargetKind kind, size_t* back_i
         heap_[idx].back_idx == back_idx) {
         remove_at_locked(idx);
         if (idx == 0u) {
-            wake_cv_.notify_one();
+            notify_timer_thread_locked(false);
         }
     }
 }
@@ -356,7 +410,7 @@ void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind,
             heap_[idx].back_idx == back_idx) {
             remove_at_locked(idx);
             if (idx == 0u) {
-                wake_cv_.notify_one();
+                notify_timer_thread_locked(false);
             }
         }
     };
@@ -393,7 +447,7 @@ void TimerHeap::begin_closing() noexcept {
     LockGuard lk(mu_);
     closing_ = true;
     clear_all_locked();
-    wake_cv_.notify_all();
+    notify_timer_thread_locked(true);
 }
 
 bool TimerHeap::shutdown() noexcept {
@@ -406,7 +460,7 @@ bool TimerHeap::shutdown() noexcept {
         }
         stop_ = true;
         clear_all_locked();
-        wake_cv_.notify_all();
+        notify_timer_thread_locked(true);
     }
     return thread_.join();
 }
@@ -432,6 +486,32 @@ void TimerHeap::run_loop() noexcept {
         const uint64_t next_deadline = heap_[0].deadline_ns;
         const uint64_t now = timer_now_ns();
         if (now < next_deadline) {
+#if defined(_WIN32)
+            if (win_hi_timer_ != nullptr && win_wake_event_ != nullptr) {
+                if (win_wake_pending_) {
+                    win_wake_pending_ = false;
+                    continue;
+                }
+                constexpr uint64_t kMaxWaitSliceNs = UINT64_C(3600) * UINT64_C(1000000000);
+                const uint64_t diff_ns = next_deadline - now;
+                const uint64_t clamped_ns = (diff_ns > kMaxWaitSliceNs) ? kMaxWaitSliceNs : diff_ns;
+                const uint64_t ticks_100ns = (clamped_ns + 99u) / 100u;
+                LARGE_INTEGER due;
+                due.QuadPart = -static_cast<LONGLONG>(ticks_100ns > 0u ? ticks_100ns : UINT64_C(1));
+                if (::SetWaitableTimer(static_cast<HANDLE>(win_hi_timer_), &due, 0,
+                                       nullptr, nullptr, FALSE) != 0) {
+                    mu_.unlock();
+                    HANDLE hs[2] = {
+                        static_cast<HANDLE>(win_wake_event_),
+                        static_cast<HANDLE>(win_hi_timer_),
+                    };
+                    (void)::WaitForMultipleObjects(2u, hs, FALSE, INFINITE);
+                    mu_.lock();
+                    win_wake_pending_ = false;
+                    continue;
+                }
+            }
+#endif
             (void)wake_cv_.wait_until_ns(mu_, to_raw_wait_deadline_ns(now, next_deadline));
             continue;
         }

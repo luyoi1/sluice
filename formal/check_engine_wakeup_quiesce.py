@@ -34,6 +34,7 @@ class ScenarioConfig:
     required_witnesses: Tuple[str, ...] = ()
     num_grouped_producers: int = 0
     max_grouped_tasks: int = 0
+    allow_batch_post: bool = False
 
 
 SCENARIOS: Tuple[ScenarioConfig, ...] = (
@@ -114,6 +115,22 @@ SCENARIOS: Tuple[ScenarioConfig, ...] = (
             "grouped_offlock_dec_notified_quiesce",
             "grouped_deferred_recycle_on_exit",
             "destroy_waited_phase1_quiesce",
+            "destroy_completed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="batch_post_2w_2p_quiesce",
+        num_workers=2,
+        num_normal_producers=2,
+        num_drain_producers=0,
+        max_normal_tasks=3,
+        max_drain_tasks=0,
+        allow_spurious=True,
+        allow_batch_post=True,
+        required_witnesses=(
+            "batch_post_woke_two",
+            "batch_notifier_fast_cas",
+            "batch_notifier_slow_quiesce",
             "destroy_completed_cleanly",
         ),
     ),
@@ -253,7 +270,10 @@ def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[st
     if st.destroyer == "FREED":
         if any(w != "EXITED" for w in st.workers):
             return f"UAF: EngineCore freed while workers still active: {st.workers}"
-        if any(p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC") for p in st.producers):
+        if any(
+            p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC", "NEED_NOTIFY_2", "NOTIFY_CAS_2", "WAIT_MU_DEC_2")
+            for p in st.producers
+        ):
             return f"UAF: EngineCore freed while off-lock notifiers active: {st.producers}"
         if st.active_notifiers != 0:
             return f"UAF: EngineCore freed with active_notifiers={st.active_notifiers}"
@@ -275,7 +295,7 @@ def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[st
     total_q = st.q_normal + st.q_drain + st.q_grouped
     if not st.stop_workers and total_q > 0:
         all_sleeping = all(w == "IDLE_SLEEP" for w in st.workers)
-        any_notify_in_flight = any(p == "NEED_NOTIFY" for p in st.producers)
+        any_notify_in_flight = any(p in ("NEED_NOTIFY", "NEED_NOTIFY_2") for p in st.producers)
         if all_sleeping and not any_notify_in_flight:
             return (
                 f"LOST_WAKEUP: queue={total_q} > 0, all workers IDLE_SLEEP, "
@@ -292,7 +312,9 @@ def check_invariants(st: EngineState, cfg: ScenarioConfig, mutation: Optional[st
             f"out of [0, idle_workers={st.idle_workers}]"
         )
     expected_notifiers = sum(
-        1 for p in st.producers if p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC")
+        2 if p in ("NEED_NOTIFY_2", "NOTIFY_CAS_2", "WAIT_MU_DEC_2")
+        else (1 if p in ("NEED_NOTIFY", "NOTIFY_CAS", "WAIT_MU_DEC") else 0)
+        for p in st.producers
     )
     if st.active_notifiers != expected_notifiers:
         return (
@@ -401,6 +423,38 @@ def step_transitions(
                     st.posted_normal + 1, st.posted_drain, st.completed,
                 )
                 out.append(("prod_post_normal", nxt, wit))
+                non_spurious = True
+
+            # SLUICE_1.9 post_batch(2) with amortized wakeup
+            if cfg.allow_batch_post and not st.closing and (st.posted_normal + 2) <= cfg.max_normal_tasks:
+                w_list = list(st.workers)
+                p_list = list(st.producers)
+                avail_idle = max(0, st.idle_workers - st.pending_wakeups)
+                to_wake = min(avail_idle, 2)
+                if mutation == "batch_post_over_pending_wakeups":
+                    next_pending = st.pending_wakeups + 2
+                else:
+                    next_pending = st.pending_wakeups + to_wake
+                next_an = st.active_notifiers + to_wake
+                if to_wake == 2:
+                    p_list[idx] = "NEED_NOTIFY_2"
+                    wit = "batch_post_woke_two"
+                elif to_wake == 1:
+                    p_list[idx] = "NEED_NOTIFY"
+                    wit = "offlock_notify_sent"
+                else:
+                    p_list[idx] = "READY_N" if (st.posted_normal + 2 < cfg.max_normal_tasks) else "DONE"
+                    wit = "gating_suppressed_notify"
+                nxt = canonical(
+                    w_list, p_list, st.destroyer,
+                    st.q_normal + 2, st.q_drain,
+                    st.active_tasks + 2, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, next_pending,
+                    next_an, st.notifier_wait,
+                    st.posted_normal + 2, st.posted_drain, st.completed,
+                )
+                out.append(("prod_post_batch_2", nxt, wit))
                 non_spurious = True
 
             # Producer can also retire early (e.g. when closing_ or done posting)
@@ -574,6 +628,86 @@ def step_transitions(
                 st.posted_normal, st.posted_drain, st.completed,
             )
             out.append(("prod_slow_mu_dec", nxt, wit))
+            non_spurious = True
+
+        elif ps == "NEED_NOTIFY_2":
+            # Off-lock batch notify (2 workers or notify_all)
+            p_list = list(st.producers)
+            p_list[idx] = "NOTIFY_CAS_2"
+            w_list = list(st.workers)
+            woken = 0
+            for wi, ws in enumerate(w_list):
+                if ws == "IDLE_SLEEP" and woken < 2:
+                    w_list[wi] = "WOKEN"
+                    woken += 1
+            nxt = canonical(
+                w_list, p_list, st.destroyer,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                st.active_notifiers, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("prod_notify_batch_2", nxt, "batch_post_woke_two"))
+            non_spurious = True
+
+        elif ps == "NOTIFY_CAS_2":
+            p_list = list(st.producers)
+            if st.notifier_wait:
+                p_list[idx] = "WAIT_MU_DEC_2"
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_batch_see_kwait", nxt, None))
+                non_spurious = True
+            else:
+                can_post_more = (
+                    cfg.num_normal_producers > 0
+                    and st.posted_normal < cfg.max_normal_tasks
+                    and not st.closing
+                    and cfg.num_drain_producers == 0
+                )
+                p_list[idx] = "READY_N" if can_post_more else "DONE"
+                dec = 1 if mutation == "batch_post_wrong_notifier_dec" else 2
+                nxt = canonical(
+                    list(st.workers), p_list, st.destroyer,
+                    st.q_normal, st.q_drain,
+                    st.active_tasks, st.tracked_ops,
+                    st.closing, st.stop_workers,
+                    st.idle_workers, st.pending_wakeups,
+                    st.active_notifiers - dec, st.notifier_wait,
+                    st.posted_normal, st.posted_drain, st.completed,
+                )
+                out.append(("prod_batch_fast_cas_dec", nxt, "batch_notifier_fast_cas"))
+                non_spurious = True
+
+        elif ps == "WAIT_MU_DEC_2":
+            p_list = list(st.producers)
+            p_list[idx] = "DONE"
+            dec = 1 if mutation == "batch_post_wrong_notifier_dec" else 2
+            next_an = st.active_notifiers - dec
+            next_dest = st.destroyer
+            wit = None
+            if next_an == 0:
+                next_dest = wake_quiesce(st.destroyer)
+                wit = "batch_notifier_slow_quiesce"
+            nxt = canonical(
+                list(st.workers), p_list, next_dest,
+                st.q_normal, st.q_drain,
+                st.active_tasks, st.tracked_ops,
+                st.closing, st.stop_workers,
+                st.idle_workers, st.pending_wakeups,
+                next_an, st.notifier_wait,
+                st.posted_normal, st.posted_drain, st.completed,
+            )
+            out.append(("prod_batch_slow_mu_dec", nxt, wit))
             non_spurious = True
 
     # 2. Worker transitions (deduplicate by worker state)
@@ -1165,6 +1299,8 @@ MUTATIONS: Tuple[Tuple[str, str], ...] = (
     ("grouped_skip_closing_check", "quiesce_grouped_offlock_2w_2g_1d"),
     ("grouped_miss_quiesce_notify", "quiesce_grouped_offlock_2w_2g_1d"),
     ("grouped_leak_prev_pooled_on_exit", "quiesce_grouped_offlock_2w_2g_1d"),
+    ("batch_post_wrong_notifier_dec", "batch_post_2w_2p_quiesce"),
+    ("batch_post_over_pending_wakeups", "batch_post_2w_2p_quiesce"),
 )
 
 

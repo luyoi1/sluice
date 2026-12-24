@@ -22,5 +22,13 @@
    - Exact emission costs and burst tolerance are computed via overflow-safe 128-bit ceiling division (`ceil(units * period_ns / rate_units)`). For non-dividing rates where `period_ns < rate_units`, long-term throughput is strictly conservative (`<= rate_units / period_ns`) within 1 ns per request.
    - A single request with `cost > burst_units` is always rejected with `exceeds_burst = true` and `retry_after_ns = UINT64_MAX`.
 
-6. **No Built-in Coroutine Racer / Hedged Requests**:
-   - Hedging is intentionally left to higher-level composition (e.g., `Sluice::coro_ext` `select` + `RetryBudget::try_consume_retry()`) to avoid implicit module-to-module coupling.
+6. **Pure Control-Plane Hedging & Backoff (No Built-in Coroutine Racer)**:
+   - `BackoffPolicy` (per-instance SplitMix64 jitter) and `HedgeController` (lock-free `RetryBudget` + GCRA floor) provide pure control-plane pacing and amplification capping without implicit module coupling. Actual coroutine racing remains in higher-level composition (e.g., `Sluice::coro_ext` `when_any` / `with_timeout`).
+
+7. **`CodelShedder` Single-Writer State Machine & Fixed-Point `isqrt_u64`**:
+   - `CodelShedder` is a caller-synchronized (single-writer) state machine with zero atomics or mutexes; concurrent callers must serialize `on_dequeue()` externally (e.g., on the queue consumer thread).
+   - The `interval / sqrt(count)` control law uses Q16.16 pure-integer Newton-Raphson `isqrt_u64` (zero FPU/`std::sqrt` dependency, ~0.001% relative accuracy across all `uint32_t` counts).
+
+8. **`WeightedFairQuota<MaxTenants>` Inline Bounds & Caller Synchronization**:
+   - `MaxTenants` is bounded to `[1, 1024]` at compile time to guarantee bounded inline stack/object footprint with zero heap allocation.
+   - `WeightedFairQuota` is a caller-synchronized state machine; concurrent callers must serialize `try_acquire()` / `configure_tenant()` externally. In work-conserving mode, a tenant's own guaranteed + weighted fair share bucket is always checked before the shared pool so idle borrowing by peers cannot starve another tenant's reserved quota.

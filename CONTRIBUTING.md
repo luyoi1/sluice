@@ -51,9 +51,9 @@ Before opening a PR, run the checks relevant to your change:
 
 ```bash
 # ABI & symbol audit (Linux shared build)
-bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
-bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.0
-bash tests/scripts/check_abidiff.sh build/libsluice.so.0
+bash tests/scripts/audit_symbols.sh build/libsluice.so.1 cmake/exports_whitelist.txt
+bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
+bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 
 # Header DAG, doc metrics & repo hygiene
 python3 tests/scripts/check_cxx_includes.py

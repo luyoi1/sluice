@@ -4,13 +4,13 @@ export LC_ALL=C
 
 # Verifies SLUICE_1.0 -> SLUICE_1.3, SLUICE_1.1 -> SLUICE_1.3, and frozen SLUICE_1.2
 # drop-in binary compatibility WITHOUT relinking:
-# 1. Builds a link-time stub libsluice.so.0 exporting ONLY SLUICE_1.0 symbols.
+# 1. Builds a link-time stub libsluice.so.1 exporting ONLY SLUICE_1.0 symbols.
 # 2. Compiles a strict C99 consumer executable (-std=c99 -Werror) against the frozen SLUICE_1.0
 #    header snapshot (tests/abi/v1_0) and the 1.0 stub.
 # 3. Deletes the stub .so and verifies via readelf --dyn-syms -W / -V that the consumer references ONLY
 #    @SLUICE_1.0 symbols (zero SLUICE_1.1/1.2/1.3 references).
 # 4. Runs the un-relinked binary in an isolated symlink dir (env -u LD_PRELOAD, LD_LIBRARY_PATH=$RUN_LIB_DIR)
-#    loading the target SLUICE_1.3 libsluice.so.0, verifies loaded path via dladdr()+realpath(),
+#    loading the target SLUICE_1.3 libsluice.so.1, verifies loaded path via dladdr()+realpath(),
 #    and executes the full Engine/Gate/Lane/Committer/Group lifecycle.
 # 5. Repeats frozen-header stub-linked probes for SLUICE_1.1 (tests/abi/v1_1 + v0.1.0 consumer_c99.c),
 #    frozen SLUICE_1.2 (tests/abi/v1_2), and frozen d3ae3b2 v0.2 C++17 consumer (Part 4b, LD_BIND_NOW=1);
@@ -94,8 +94,8 @@ def parse_whitelist(wl_path: str) -> dict:
             wl[sym] = m.group(1)
     if not wl:
         raise ValueError("Empty whitelist")
-    if len(wl) != 93:
-        raise ValueError(f"Expected 93 frozen symbols, got {len(wl)}")
+    if len(wl) != 95:
+        raise ValueError(f"Expected 95 frozen symbols, got {len(wl)}")
     return wl
 
 
@@ -133,7 +133,7 @@ def check_elf_buckets(wl: dict, label: str, allowed_re: str, req_syms_s: str,
     for line in verinfo_out.splitlines():
         m_file = re.search(r"File:\s+(\S+)", line)
         if m_file:
-            in_sluice_provider = (m_file.group(1) == "libsluice.so.0")
+            in_sluice_provider = (m_file.group(1) == "libsluice.so.1")
             continue
         if in_sluice_provider:
             m_name = re.search(r"Name:\s+(\S+)", line)
@@ -141,11 +141,11 @@ def check_elf_buckets(wl: dict, label: str, allowed_re: str, req_syms_s: str,
                 sluice_needs.add(m_name.group(1))
 
     if not sluice_needs:
-        return False, f"[FAIL] {label}: no libsluice.so.0 Version needs entries found in --version-info"
+        return False, f"[FAIL] {label}: no libsluice.so.1 Version needs entries found in --version-info"
 
     for v in sorted(sluice_needs):
         if not allowed_pat.match(v):
-            return False, f"[FAIL] {label}: forbidden libsluice.so.0 version-need {v} (allowed: {allowed_re})"
+            return False, f"[FAIL] {label}: forbidden libsluice.so.1 version-need {v} (allowed: {allowed_re})"
 
     needed_by_syms = set(found_syms.values())
     if not needed_by_syms.issubset(sluice_needs):
@@ -166,7 +166,9 @@ def _require(cond: bool, msg: str) -> None:
 
 def run_self_test(wl_path: str) -> None:
     wl = parse_whitelist(wl_path)
-    _require(len(wl) == 93, f"Expected 93 frozen symbols, got {len(wl)}")
+    _require(len(wl) == 95, f"Expected 95 frozen symbols, got {len(wl)}")
+    _require(wl["slc_committer_watch_window"] == "SLUICE_1.8", f"unexpected: {wl['slc_committer_watch_window']}")
+    _require(wl["slc_committer_disarm_window_watch"] == "SLUICE_1.8", f"unexpected: {wl['slc_committer_disarm_window_watch']}")
     _require(wl["slc_timer_create"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_create']}")
     _require(wl["slc_timer_arm_op"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_arm_op']}")
     _require(wl["slc_cq_get_stats"] == "SLUICE_1.7", f"unexpected: {wl['slc_cq_get_stats']}")
@@ -181,7 +183,7 @@ def run_self_test(wl_path: str) -> None:
 
     verinfo_ok = (
         "Version needs section '.gnu.version_r' contains 1 entry:\n"
-        "  0x0000: Version: 1  File: libsluice.so.0  Cnt: 3\n"
+        "  0x0000: Version: 1  File: libsluice.so.1  Cnt: 3\n"
         "  0x0010:   Name: SLUICE_1.0  Flags: none  Version: 2\n"
         "  0x0020:   Name: SLUICE_1.3  Flags: none  Version: 3\n"
         "  0x0030:   Name: SLUICE_1.4  Flags: none  Version: 4\n"
@@ -207,12 +209,12 @@ def run_self_test(wl_path: str) -> None:
     _require((not ok_neg) and ("wrong bucket" in msg_neg),
              f"Expected wrong-bucket rejection, got: {ok_neg}, {msg_neg}")
 
-    # Negative control 2: unexpected Name: token in libsluice.so.0 version-needs
+    # Negative control 2: unexpected Name: token in libsluice.so.1 version-needs
     verinfo_bad_need = verinfo_ok + "  0x0040:   Name: SLUICE_9.9  Flags: none  Version: 5\n"
     ok_need, msg_need = check_elf_buckets(
         wl, "selftest_bad_need", "SLUICE_1.0|SLUICE_1.3|SLUICE_1.4",
         "slc_engine_create slc_cq_create slc_gate_try_acquire", dynsyms_pos, verinfo_bad_need)
-    _require((not ok_need) and ("forbidden libsluice.so.0 version-need" in msg_need),
+    _require((not ok_need) and ("forbidden libsluice.so.1 version-need" in msg_need),
              f"got: {ok_need}, {msg_need}")
 
 
@@ -234,12 +236,12 @@ if [[ "$SELF_TEST_ELF" == "ON" ]]; then
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
   emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
   python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
-  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (93-symbol whitelist, 3-symbol pos + 2 neg controls)"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (95-symbol whitelist, 3-symbol pos + 2 neg controls)"
   exit 0
 fi
 
 if [[ -z "$SO_PATH" || ! -f "$SO_PATH" ]]; then
-  echo "Usage: $0 <path/to/libsluice.so[.0[.x.y]]> [frozen_1_0_include_dir] [--asio-include <dir>]" >&2
+  echo "Usage: $0 <path/to/libsluice.so[.1[.x.y]]> [frozen_1_0_include_dir] [--asio-include <dir>]" >&2
   exit 2
 fi
 
@@ -312,7 +314,7 @@ trap 'cleanup_dir "$WORK_DIR"' EXIT
 STUB_DIR="$WORK_DIR/stub_1_0"
 RUN_LIB_DIR="$WORK_DIR/run_lib"
 mkdir -p "$STUB_DIR" "$RUN_LIB_DIR"
-ln -s "$TARGET_REAL" "$RUN_LIB_DIR/libsluice.so.0"
+ln -s "$TARGET_REAL" "$RUN_LIB_DIR/libsluice.so.1"
 
 # Generate SLUICE_1.0-only version script and stub library (no SLUICE_1.1 symbols exist at link time)
 cat > "$STUB_DIR/sluice_1_0.lds" <<'EOF'
@@ -402,10 +404,10 @@ void slc_slot_unborrow(void) {}
 void slc_slot_workspace_ops_init(void) {}
 EOF
 
-"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.1 \
   -Wl,--version-script="$STUB_DIR/sluice_1_0.lds" \
-  "$STUB_DIR/stub_1_0.c" -o "$STUB_DIR/libsluice.so.0"
-ln -sf "libsluice.so.0" "$STUB_DIR/libsluice.so"
+  "$STUB_DIR/stub_1_0.c" -o "$STUB_DIR/libsluice.so.1"
+ln -sf "libsluice.so.1" "$STUB_DIR/libsluice.so"
 
 cat > "$WORK_DIR/consumer_1_0.c" <<'EOF'
 #define _GNU_SOURCE
@@ -831,10 +833,10 @@ void slc_lane_get_stats(void) {}
 void slc_group_get_stats(void) {}
 void slc_committer_get_stats(void) {}
 EOF
-"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.1 \
   -Wl,--version-script="$STUB_1_1_DIR/sluice_1_1.lds" \
-  "$STUB_1_1_DIR/stub_1_1.c" -o "$STUB_1_1_DIR/libsluice.so.0"
-ln -sf "libsluice.so.0" "$STUB_1_1_DIR/libsluice.so"
+  "$STUB_1_1_DIR/stub_1_1.c" -o "$STUB_1_1_DIR/libsluice.so.1"
+ln -sf "libsluice.so.1" "$STUB_1_1_DIR/libsluice.so"
 
 cat > "$WORK_DIR/consumer_1_1.c" <<'EOF'
 #include <sluice/sluice_c.h>
@@ -1771,7 +1773,7 @@ echo "Part 3b (<sluice/cxx.hpp> 1.0-only zero symbol-version creep) verified acr
 # Part 4: Frozen v0.2.0 header probe (tests/abi/v1_2/sluice/sluice_c.h)
 #         Verifies all 3 SLUICE_1.2 exports (slc_gate_shrink_lease,
 #         slc_lane_run_sync_prio, slc_lane_run_async_prio) against stub-linked
-#         C99 consumer with LD_BIND_NOW=1 on target libsluice.so.0.
+#         C99 consumer with LD_BIND_NOW=1 on target libsluice.so.1.
 # ==============================================================================
 INCLUDE_1_2_DIR="$REPO_ROOT/tests/abi/v1_2"
 if [[ ! -f "$INCLUDE_1_2_DIR/sluice/sluice_c.h" ]]; then
@@ -1857,10 +1859,10 @@ awk '
   }
 ' "$STUB_1_2_DIR/sluice_1_2.lds" > "$STUB_1_2_DIR/stub_1_2.c"
 
-"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.1 \
   -Wl,--version-script="$STUB_1_2_DIR/sluice_1_2.lds" \
-  "$STUB_1_2_DIR/stub_1_2.c" -o "$STUB_1_2_DIR/libsluice.so.0"
-ln -sf "libsluice.so.0" "$STUB_1_2_DIR/libsluice.so"
+  "$STUB_1_2_DIR/stub_1_2.c" -o "$STUB_1_2_DIR/libsluice.so.1"
+ln -sf "libsluice.so.1" "$STUB_1_2_DIR/libsluice.so"
 
 cat > "$WORK_DIR/consumer_1_2.c" <<'EOF'
 #include <sluice/sluice_c.h>
@@ -1947,7 +1949,7 @@ EOF
 
 # Part 4b (N5): TRUE frozen v0.2 (d3ae3b2) C++17 consumer built against frozen v0.2 headers
 # and linked ONLY against the frozen v0.2 (SLUICE_1.0/1.1/1.2) stub DSO, then stub is deleted
-# and binary is run drop-in against target libsluice.so.0 with LD_BIND_NOW=1.
+# and binary is run drop-in against target libsluice.so.1 with LD_BIND_NOW=1.
 FROZEN_V02_COMMIT="d3ae3b2"
 FROZEN_V02_INC="$WORK_DIR/frozen_v02_inc"
 mkdir -p "$FROZEN_V02_INC/sluice"
@@ -2031,10 +2033,10 @@ awk '
   }
 ' "$STUB_1_3_DIR/sluice_1_3.lds" > "$STUB_1_3_DIR/stub_1_3.c"
 
-"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.0 \
+"$CC_BIN" -shared -fPIC -w -Wl,-soname,libsluice.so.1 \
   -Wl,--version-script="$STUB_1_3_DIR/sluice_1_3.lds" \
-  "$STUB_1_3_DIR/stub_1_3.c" -o "$STUB_1_3_DIR/libsluice.so.0"
-ln -sf "libsluice.so.0" "$STUB_1_3_DIR/libsluice.so"
+  "$STUB_1_3_DIR/stub_1_3.c" -o "$STUB_1_3_DIR/libsluice.so.1"
+ln -sf "libsluice.so.1" "$STUB_1_3_DIR/libsluice.so"
 
 cat > "$WORK_DIR/consumer_1_3.c" <<'EOF'
 #include <sluice/sluice_c.h>
@@ -2344,10 +2346,10 @@ with open(exp_names_path, "w", encoding="utf-8") as fn:
 PYEOF
 
 "$CC_BIN" -shared -fPIC "$STUB_1_4_DIR/stub_1_4.c" \
-  -Wl,--soname,libsluice.so.0 \
+  -Wl,--soname,libsluice.so.1 \
   -Wl,--version-script="$STUB_1_4_DIR/stub_1_4.lds" \
-  -o "$STUB_1_4_DIR/libsluice.so.0"
-ln -sf libsluice.so.0 "$STUB_1_4_DIR/libsluice.so"
+  -o "$STUB_1_4_DIR/libsluice.so.1"
+ln -sf libsluice.so.1 "$STUB_1_4_DIR/libsluice.so"
 
 cat > "$WORK_DIR/consumer_1_4.c" <<'CEOF'
 #define _POSIX_C_SOURCE 200809L

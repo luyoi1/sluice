@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 0.13.0 LANGUAGES C CXX)
+project(sluice VERSION 1.0.0 LANGUAGES C CXX)
 
 # CMake 3.20 predates PROJECT_IS_TOP_LEVEL (added in 3.21).
 set(_sluice_is_top_level OFF)
@@ -70,7 +70,7 @@ if(SLUICE_BUILD_SHARED)
     target_compile_definitions(sluice PRIVATE SLC_BUILDING_DLL=1 SLUICE_BUILDING_DLL=1)
     set_target_properties(sluice PROPERTIES
         VERSION ${PROJECT_VERSION}
-        SOVERSION 0
+        SOVERSION 1
     )
     if(UNIX AND NOT APPLE)
         target_link_options(sluice PRIVATE

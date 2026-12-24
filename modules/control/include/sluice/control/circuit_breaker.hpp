@@ -170,6 +170,10 @@ public:
         return sluice::cxx::Status::ok();
     }
 
+    /// Administrative reset returning the breaker to `Closed` on a fresh
+    /// generation. Intended for quiescent resets; concurrent `record_outcome()`
+    /// calls racing directly with `reset()` may have their immediate bucket
+    /// write cleared before `reset()` finishes zeroing the rolling window.
     void reset() noexcept {
         uint64_t cur = state_.load(std::memory_order_acquire);
         uint64_t next_gen = 0u;

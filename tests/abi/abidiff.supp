@@ -1,4 +1,4 @@
-# libabigail abidiff suppression file for libsluice.so.0 (SLUICE_1.0..1.8).
+# libabigail abidiff suppression file for libsluice.so.1 (SLUICE_1.0..1.8).
 # Suppresses only opaque forward-declared handle internals, hidden C++ runtime
 # implementation details, and non-ABI compiler debuginfo churn while still
 # failing on any public struct size/offset/enum/function-signature change.

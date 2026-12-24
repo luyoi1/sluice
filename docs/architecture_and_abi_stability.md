@@ -1,6 +1,6 @@
 # Architecture & ABI Stability Guide
 
-This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.8` shipped at `v0.13.0`, 95 exported symbols, plus the additive extension rules governing future `SLUICE_1.9+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
+This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.8` frozen at `v1.0.0` GA, 95 exported symbols, plus the additive extension rules governing future `SLUICE_1.9+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
 
 ---
 
@@ -41,7 +41,7 @@ flowchart TD
 
 ### 2.1 Versioned Symbol Chain
 
-Binaries linked against any older `SLUICE_1.x` baseline run unmodified (`LD_BIND_NOW=1`) against newer `libsluice.so.0` builds without relinking:
+Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodified (`LD_BIND_NOW=1`) against newer `libsluice.so.1` builds without relinking:
 
 | Symbol Version | Added | Cumulative | Scope |
 | :--- | ---: | ---: | :--- |
@@ -56,7 +56,7 @@ Binaries linked against any older `SLUICE_1.x` baseline run unmodified (`LD_BIND
 | `SLUICE_1.8` | +2 | **95** | `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLC_CQ_EVENT_COMMITTER_WINDOW`) |
 | *`SLUICE_1.9+` (future)* | *additive* | *95 + N* | *Reserved next version node chained after `SLUICE_1.8`; must leave `SLUICE_1.0..1.8` untouched.* |
 
-*(At `v0.13.0`, `SLUICE_1.0..1.8` are shipped: **95** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`. All future `SLUICE_1.9+` additions chain directly after `SLUICE_1.8` in `cmake/sluice.lds`.)*
+*(At `v1.0.0` GA, `SLUICE_1.0..1.8` are frozen: **95** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`. All future `SLUICE_1.9+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.8` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.9+` or Any New Version Node
 
@@ -73,7 +73,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v0.13.0` / `SLUICE_1.8`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.0.0` / `SLUICE_1.8`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -179,9 +179,9 @@ python3 tests/scripts/check_doc_metrics.py
 python3 tests/scripts/hygiene_scan.py
 
 # Binary export & ABI compatibility (Linux shared build)
-bash tests/scripts/audit_symbols.sh build/libsluice.so.0 cmake/exports_whitelist.txt
-bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.0
-bash tests/scripts/check_abidiff.sh
+bash tests/scripts/audit_symbols.sh build/libsluice.so.1 cmake/exports_whitelist.txt
+bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
+bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 bash tests/scripts/test_install_package.sh
 
 # Formal checkers — 9 core + 6 module (run changed subsystem(s) + --self-test)

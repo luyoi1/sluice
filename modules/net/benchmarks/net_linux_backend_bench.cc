@@ -18,6 +18,7 @@ struct BenchArgs {
     bool use_zc = false;
     bool use_pbuf_ring = false;
     bool force_legacy = false;
+    bool disable_multishot = false;
     int messages = 5000;
     std::size_t msg_bytes = 4096u;
 };
@@ -35,6 +36,8 @@ BenchArgs parse_args(int argc, char** argv) {
             args.use_pbuf_ring = true;
         } else if (std::strcmp(argv[i], "--legacy") == 0) {
             args.force_legacy = true;
+        } else if (std::strcmp(argv[i], "--no-multishot") == 0) {
+            args.disable_multishot = true;
         } else if (std::strcmp(argv[i], "--messages") == 0 && (i + 1) < argc) {
             args.messages = std::max(1, std::atoi(argv[++i]));
         } else if ((std::strcmp(argv[i], "--bytes") == 0 ||
@@ -136,6 +139,12 @@ int main(int argc, char** argv) {
         cfg.uring_tuning.enable_single_issuer_defer = false;
         cfg.uring_tuning.enable_msg_ring_wake = false;
         cfg.uring_tuning.enable_fixed_files = false;
+        cfg.uring_tuning.enable_accept_multishot = false;
+        cfg.uring_tuning.enable_recv_multishot = false;
+    }
+    if (args.disable_multishot) {
+        cfg.uring_tuning.enable_accept_multishot = false;
+        cfg.uring_tuning.enable_recv_multishot = false;
     }
 
     NetLoop loop;
@@ -247,27 +256,35 @@ int main(int argc, char** argv) {
     const double msg_s = (elapsed_s > 0.0) ? (static_cast<double>(args.messages) / elapsed_s) : 0.0;
     const double p50_us = static_cast<double>(lats[lats.size() / 2u]) / 1000.0;
     const double p99_us = static_cast<double>(lats[(lats.size() * 99u) / 100u]) / 1000.0;
+    const ZeroCopyStats zst = loop.reactor().zero_copy_stats();
 
     const bool is_modern = caps.has_single_issuer_defer || caps.has_msg_ring_wake || caps.has_fixed_files;
-    char mode_buf[64]{};
+    char mode_buf[80]{};
     if (!caps.is_io_uring) {
         std::snprintf(mode_buf, sizeof(mode_buf), "epoll");
     } else {
-        std::snprintf(mode_buf, sizeof(mode_buf), "io_uring(%s)%s%s",
+        std::snprintf(mode_buf, sizeof(mode_buf), "io_uring(%s)%s%s%s",
                       is_modern ? "modern" : "legacy",
                       zc_active ? "+zc" : "",
-                      pbuf_active ? "+pbuf" : "");
+                      pbuf_active ? "+pbuf" : "",
+                      (caps.has_accept_multishot || caps.has_recv_multishot) ? "+mshot" : "");
     }
     std::printf(
         "BENCH mode=%s msgs=%d bytes=%zu elapsed_ms=%.2f msg_per_s=%.0f mb_per_s=%.2f p50_us=%.2f p99_us=%.2f "
-        "caps(defer=%d msg_ring=%d fixed=%d/%u pbuf=%d send_zc=%d)\n",
+        "caps(defer=%d msg_ring=%d fixed=%d/%u pbuf=%d send_zc=%d acc_ms=%d rcv_ms=%d) "
+        "mshot(acc=%llu rcv=%llu enobufs=%llu)\n",
         mode_buf, args.messages, args.msg_bytes, elapsed_s * 1000.0, msg_s, mb_s, p50_us, p99_us,
         caps.has_single_issuer_defer ? 1 : 0,
         caps.has_msg_ring_wake ? 1 : 0,
         caps.has_fixed_files ? 1 : 0,
         caps.fixed_file_capacity,
         caps.has_pbuf_ring ? 1 : 0,
-        caps.has_send_zc ? 1 : 0);
+        caps.has_send_zc ? 1 : 0,
+        caps.has_accept_multishot ? 1 : 0,
+        caps.has_recv_multishot ? 1 : 0,
+        static_cast<unsigned long long>(zst.multishot_accepts),
+        static_cast<unsigned long long>(zst.multishot_recvs),
+        static_cast<unsigned long long>(zst.pbuf_enobufs_rearms));
 
     if (pbuf_ring.is_registered()) {
         pbuf_ring.unregister();

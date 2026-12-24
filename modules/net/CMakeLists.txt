@@ -278,6 +278,11 @@ if(SLUICE_BUILD_TESTS)
         add_test(NAME test_net_io_uring_modern COMMAND test_net_io_uring_modern)
         set_tests_properties(test_net_io_uring_modern PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
+        add_executable(test_net_io_uring_multishot tests/test_net_io_uring_multishot.cc)
+        _sluice_net_configure_exe(test_net_io_uring_multishot)
+        add_test(NAME test_net_io_uring_multishot COMMAND test_net_io_uring_multishot)
+        set_tests_properties(test_net_io_uring_multishot PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
         add_executable(test_net_uring_high_max_fds tests/test_net_uring_high_max_fds.cc)
         _sluice_net_configure_exe(test_net_uring_high_max_fds)
         add_test(NAME test_net_uring_high_max_fds COMMAND test_net_uring_high_max_fds)

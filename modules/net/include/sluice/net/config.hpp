@@ -296,6 +296,9 @@ struct UringTuningConfig {
     bool     enable_msg_ring_wake = true;       // Auto-probed; fallback to eventfd if unsupported
     bool     enable_fixed_files = true;         // Auto-probed; fallback to raw fd if full/unsupported
     uint32_t fixed_file_table_size = 0u;        // 0 = auto min(max_fds, 4096)
+    // Wave 4E additions (runtime-probed; fallback to single-shot if unsupported):
+    bool     enable_accept_multishot = true;    // IORING_ACCEPT_MULTISHOT for TcpListener
+    bool     enable_recv_multishot = true;      // IORING_RECV_MULTISHOT + PBUF_RING for StreamSocket
 };
 
 struct NetLoopConfig {
@@ -341,6 +344,9 @@ struct UringCapabilities {
     bool     has_msg_ring_wake = false;       // IORING_REGISTER_SEND_MSG_RING cross-thread wake active
     bool     has_fixed_files = false;         // IORING_REGISTER_FILES table active
     uint32_t fixed_file_capacity = 0u;
+    // Wave 4E additions (runtime-probed):
+    bool     has_accept_multishot = false;    // IORING_ACCEPT_MULTISHOT active
+    bool     has_recv_multishot = false;      // IORING_RECV_MULTISHOT + PBUF_RING active
 };
 
 struct ZeroCopyConfig {
@@ -358,6 +364,9 @@ struct ZeroCopyStats {
     uint64_t send_zc_ops = 0u;
     uint64_t send_zc_notifs = 0u;
     uint64_t send_zc_fallbacks = 0u;
+    uint64_t multishot_accepts = 0u;
+    uint64_t multishot_recvs = 0u;
+    uint64_t pbuf_enobufs_rearms = 0u;
 };
 
 } // namespace net

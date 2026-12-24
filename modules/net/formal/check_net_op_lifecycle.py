@@ -868,6 +868,117 @@ def run_uring_fixed_file_bfs(mutation: str = "none") -> tuple[bool, Optional[str
     return True, None, len(visited), transitions
 
 
+@dataclass(frozen=True)
+class UringMultishotState:
+    sqe_active: bool = True         # Multishot SQE in-flight (F_MORE active)
+    req_freed: bool = False         # InFlightReq freed back to pool
+    closing: bool = False           # FdSlot close_fd() started
+    cancel_sent: bool = False       # IORING_OP_ASYNC_CANCEL submitted
+    fd_closed: bool = False         # SocketApi::close_raw() executed
+    pbuf_available: bool = True     # PBUF_RING has free buffers
+    need_enobufs_rearm: bool = False
+    op_failed_on_enobufs: bool = False
+    cqe_count: int = 0              # Bounded normal CQE count (<= 2)
+    rearmed_once: bool = False
+
+
+def run_uring_multishot_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for io_uring IORING_ACCEPT_MULTISHOT / IORING_RECV_MULTISHOT:
+    F_MORE termination, -ENOBUFS auto-rearm on replenish_pbuf, and ASYNC_CANCEL close quiesce."""
+    init = UringMultishotState()
+    q: collections.deque[UringMultishotState] = collections.deque([init])
+    visited: set[UringMultishotState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.req_freed and s.sqe_active:
+            return False, "UringMultishotNoFreeWhileMore", len(visited), transitions
+        if s.fd_closed and s.sqe_active:
+            return False, "UringMultishotCloseQuiesce", len(visited), transitions
+        if s.op_failed_on_enobufs:
+            return False, "UringMultishotNoFailOnEnobufs", len(visited), transitions
+
+        next_states: list[UringMultishotState] = []
+
+        # Transition 1: Multishot CQE arrives WITH IORING_CQE_F_MORE (more CQEs coming)
+        if s.sqe_active and not s.req_freed and s.cqe_count < 2 and s.pbuf_available:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "cqe_count": s.cqe_count + 1,
+                "req_freed": True if mutation == "uring_mshot_free_req_while_more" else s.req_freed,
+            }))
+
+        # Transition 2: -ENOBUFS CQE arrives WITHOUT F_MORE (PBUF_RING exhausted)
+        if s.sqe_active and not s.closing and not s.rearmed_once:
+            if mutation == "uring_mshot_fail_op_on_enobufs":
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "sqe_active": False,
+                    "req_freed": True,
+                    "pbuf_available": False,
+                    "op_failed_on_enobufs": True,
+                }))
+            else:
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "sqe_active": False,
+                    "req_freed": True,
+                    "pbuf_available": False,
+                    "need_enobufs_rearm": True,
+                }))
+
+        # Transition 3: Upper layer calls replenish_pbuf() -> auto-rearms multishot SQE
+        if s.need_enobufs_rearm and not s.closing and not s.sqe_active:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "pbuf_available": True,
+                "need_enobufs_rearm": False,
+                "sqe_active": True,
+                "req_freed": False,
+                "rearmed_once": True,
+            }))
+
+        # Transition 4: close_fd() starts on T_reactor -> sets closing + submits ASYNC_CANCEL
+        if not s.closing and not s.fd_closed:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "closing": True,
+                "cancel_sent": s.sqe_active,
+            }))
+
+        # Transition 5: Terminal CQE arrives WITHOUT IORING_CQE_F_MORE (after cancel or EOF)
+        if s.sqe_active and (s.cancel_sent or s.cqe_count >= 1):
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "sqe_active": False,
+                "cancel_sent": False,
+                "req_freed": True,
+            }))
+
+        # Transition 6: close_fd() closes raw OS fd
+        if s.closing and not s.fd_closed:
+            if mutation == "uring_mshot_close_before_terminal_cqe":
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+            elif not s.sqe_active:
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -898,10 +1009,16 @@ URING_FIXED_FILE_MUTATIONS = [
     ("uring_skip_fixed_file_clear_on_close", "UringFixedFileNoCrossSlot"),
 ]
 
+URING_MULTISHOT_MUTATIONS = [
+    ("uring_mshot_free_req_while_more", "UringMultishotNoFreeWhileMore"),
+    ("uring_mshot_close_before_terminal_cqe", "UringMultishotCloseQuiesce"),
+    ("uring_mshot_fail_op_on_enobufs", "UringMultishotNoFailOnEnobufs"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 15 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 18 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -940,13 +1057,20 @@ def main() -> int:
     ufok, uftag, ufstates, uftrans = run_uring_fixed_file_bfs("none")
     total_states += ufstates
     total_trans += uftrans
-    dt = time.monotonic() - t0
     if not ufok:
         print(f"FAIL: uring_fixed_file baseline violated {uftag} (states={ufstates}, transitions={uftrans})", file=sys.stderr)
         return 1
 
+    umok, umtag, umstates, umtrans = run_uring_multishot_bfs("none")
+    total_states += umstates
+    total_trans += umtrans
+    dt = time.monotonic() - t0
+    if not umok:
+        print(f"FAIL: uring_multishot baseline violated {umtag} (states={umstates}, transitions={umtrans})", file=sys.stderr)
+        return 1
+
     print(
-        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file: "
+        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+uring_multishot: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -1006,6 +1130,19 @@ def main() -> int:
         for mut, expected_tag in URING_FIXED_FILE_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_uring_fixed_file_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_MULTISHOT_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_multishot_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

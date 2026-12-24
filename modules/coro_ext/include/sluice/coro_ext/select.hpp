@@ -132,6 +132,8 @@ struct SelectVisitNoexceptRValue<Visitor, std::tuple<Ts...>, std::index_sequence
                                        std::integral_constant<std::size_t, Is>,
                                        Ts&&> && ...)> {};
 
+struct SelectResultAccess;
+
 } // namespace detail
 
 template <typename... ResultTs>
@@ -149,6 +151,8 @@ class [[nodiscard]] SelectResult {
 
     template <typename Target, typename... Bs>
     friend class detail::SelectAwaiter;
+
+    friend struct detail::SelectResultAccess;
 
 public:
     static constexpr std::size_t kBranchCount = sizeof...(ResultTs);
@@ -332,6 +336,22 @@ private:
     std::size_t index_ = kErrorIndex;
     slc_err_t   error_ = SLC_OK;
 };
+
+namespace detail {
+
+struct SelectResultAccess {
+    template <std::size_t I, typename... ResultTs, typename... Args>
+    static void emplace_result(SelectResult<ResultTs...>& r, Args&&... args) noexcept {
+        r.template emplace_result<I>(std::forward<Args>(args)...);
+    }
+
+    template <typename... ResultTs>
+    static void set_error(SelectResult<ResultTs...>& r, slc_err_t ec) noexcept {
+        r.set_error(ec);
+    }
+};
+
+} // namespace detail
 
 // ============================================================================
 // Built-in Branch Descriptors

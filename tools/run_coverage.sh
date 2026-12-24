@@ -59,6 +59,10 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build-dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "ERROR: --build-dir requires a non-empty path" >&2
+                exit 2
+            fi
             BUILD_DIR="$2"
             shift 2
             ;;
@@ -94,8 +98,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -z "${BUILD_DIR}" ]]; then
+    echo "ERROR: --build-dir must be a non-empty out-of-tree path" >&2
+    exit 2
+fi
 CANON_REPO_ROOT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${REPO_ROOT}")"
 CANON_BUILD_DIR="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BUILD_DIR}")"
+if [[ "${CANON_BUILD_DIR}" == "/" ]]; then
+    echo "ERROR: --build-dir must not be the filesystem root '/'" >&2
+    exit 2
+fi
 case "${CANON_BUILD_DIR}" in
     "${CANON_REPO_ROOT}"|"${CANON_REPO_ROOT}"/*)
         echo "ERROR: --build-dir must be out-of-tree (outside ${CANON_REPO_ROOT})" >&2

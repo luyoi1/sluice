@@ -2,7 +2,7 @@
 
 > **Status: Non-Normative Pre-Research & Planning**
 >
-> All post-`v0.13.0` directions described in this document are **pre-research and non-normative planning** curated from internal architecture analysis (grounded in Sluice `v0.13.0` / `SLUICE_1.8` 95-symbol C99 ABI and 2025–2026 external specifications). Nothing in this document alters existing `SLUICE_1.0`..`1.8` binary contracts, header invariants, or committed deliverables. Proposed future additions remain strictly additive (or live in external packages/opt-in modules) so that `libsluice` stays zero-dependency, zero-hidden-thread, and forward-ABI-stable.
+> All post-`v1.0.0` directions described in this document are **pre-research and non-normative planning** curated from internal architecture analysis (grounded in Sluice `v1.0.0` GA / `SLUICE_1.8` 95-symbol C99 ABI and 2025–2026 external specifications). Nothing in this document alters existing `SLUICE_1.0`..`1.8` binary contracts, header invariants, or committed deliverables. Proposed future additions remain strictly additive (or live in external packages/opt-in modules) so that `libsluice` stays zero-dependency, zero-hidden-thread, and forward-ABI-stable.
 
 ---
 
@@ -18,15 +18,15 @@ Sluice's core differentiator is its **zero-dependency, deterministic concurrency
 
 ---
 
-## Baseline Alignment Note (`v0.8.0` → `v0.13.0`)
+## Baseline Alignment Note (`v0.8.0` → `v1.0.0` GA)
 
-Original pre-research was anchored at `v0.8.0`. At the `v0.13.0` transitional stabilization baseline, nearly all pre-GA foundations are landed in-tree (all opt-in modules and bindings default `OFF` with zero unintended core ABI drift):
+Original pre-research was anchored at `v0.8.0`. At the `v1.0.0` GA baseline (following `v0.13.0` stabilization and PR `#105` hardening), all pre-GA foundations are landed in-tree (all opt-in modules and bindings default `OFF` with zero unintended core ABI drift):
 
-- **Core C99 ABI (`SLUICE_1.8`)**: **95** exported symbols (`SLUICE_1.0`..`1.8`, `SOVERSION 0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`), including public nanosecond `Timer`, `slc_cq_get_stats`, `slc_engine_get_latency` (`SLUICE_1.7`), and `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLUICE_1.8`).
+- **Core C99 ABI (`SLUICE_1.8`)**: **95** exported symbols (`SLUICE_1.0`..`1.8`, `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`), including public nanosecond `Timer`, `slc_cq_get_stats`, `slc_engine_get_latency` (`SLUICE_1.7`), and `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLUICE_1.8`).
 - **Track 1 Phase B**: `include/sluice/execution.hpp` (`Sluice::execution`) ships queryable environments, `inplace_stop_token`, 3-clause-safe cancellation, `when_all`/`let_value`/`upon_stopped`/`starts_on`/`continues_on`, P3149 `counting_scope`, and `schedule_after`.
 - **Track 2 Python & Rust Bindings**: `bindings/python/` (`_sluice_ext`, `-DSLUICE_BUILD_PYTHON=ON`, 3.13t-safe + `TaskGroup` + `SLUICE_1.8` watch + PEP 561 stubs) and `bindings/rust/` (`sluice-sys` / `sluice` + Tokio CQ bridge + `vendored` build + `docs.rs` support).
 - **Track 3 & 4 Opt-In Modules**: `modules/telemetry` (with `micro`/`net`/`control` snapshots), `modules/micro`, `modules/net` (Linux `epoll`/`io_uring`, macOS `kqueue`, Windows `IOCP`/`WSAPoll`, Graceful Drain), `modules/coro_ext`, `modules/control`, and opt-in Linux USDT (`-DSLUICE_ENABLE_USDT=ON`).
-- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 7 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (22 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_8_x86_64.xml`), and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
+- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 7 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (22 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`), and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
 - **Formal Model Checkers**: **15** exhaustive BFS model checkers across the repository (**9** core `formal/check_*.py` + **6** module checkers in `modules/{control,coro_ext,micro,net}/formal/check_*.py`).
 
 ---

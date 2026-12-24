@@ -94,8 +94,8 @@ def parse_whitelist(wl_path: str) -> dict:
             wl[sym] = m.group(1)
     if not wl:
         raise ValueError("Empty whitelist")
-    if len(wl) != 93:
-        raise ValueError(f"Expected 93 frozen symbols, got {len(wl)}")
+    if len(wl) != 95:
+        raise ValueError(f"Expected 95 frozen symbols, got {len(wl)}")
     return wl
 
 
@@ -166,7 +166,9 @@ def _require(cond: bool, msg: str) -> None:
 
 def run_self_test(wl_path: str) -> None:
     wl = parse_whitelist(wl_path)
-    _require(len(wl) == 93, f"Expected 93 frozen symbols, got {len(wl)}")
+    _require(len(wl) == 95, f"Expected 95 frozen symbols, got {len(wl)}")
+    _require(wl["slc_committer_watch_window"] == "SLUICE_1.8", f"unexpected: {wl['slc_committer_watch_window']}")
+    _require(wl["slc_committer_disarm_window_watch"] == "SLUICE_1.8", f"unexpected: {wl['slc_committer_disarm_window_watch']}")
     _require(wl["slc_timer_create"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_create']}")
     _require(wl["slc_timer_arm_op"] == "SLUICE_1.7", f"unexpected: {wl['slc_timer_arm_op']}")
     _require(wl["slc_cq_get_stats"] == "SLUICE_1.7", f"unexpected: {wl['slc_cq_get_stats']}")
@@ -234,12 +236,12 @@ if [[ "$SELF_TEST_ELF" == "ON" ]]; then
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$ST_DIR"' EXIT
   emit_elf_verifier_py "$ST_DIR/verify_elf_buckets.py"
   python3 "$ST_DIR/verify_elf_buckets.py" --self-test "$REPO_ROOT/cmake/exports_whitelist.txt"
-  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (93-symbol whitelist, 3-symbol pos + 2 neg controls)"
+  echo "[PASS] test_abi_1_0_compat ELF bucket verifier offline self-test (95-symbol whitelist, 3-symbol pos + 2 neg controls)"
   exit 0
 fi
 
 if [[ -z "$SO_PATH" || ! -f "$SO_PATH" ]]; then
-  echo "Usage: $0 <path/to/libsluice.so[.0[.x.y]]> [frozen_1_0_include_dir] [--asio-include <dir>]" >&2
+  echo "Usage: $0 <path/to/libsluice.so[.1[.x.y]]> [frozen_1_0_include_dir] [--asio-include <dir>]" >&2
   exit 2
 fi
 

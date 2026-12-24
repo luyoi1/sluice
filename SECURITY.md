@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Sluice maintains security and memory-safety fixes for the current minor release branch and the upcoming `1.0.x` LTS line once released:
+Sluice maintains security and memory-safety fixes for the `1.0.x` GA release line (`SOVERSION 1`):
 
 | Version | Supported |
 | :--- | :--- |
-| `0.13.x` (current stabilization release) | Yes |
-| `<= 0.12.x` | No (upgrade to `0.13.x`) |
+| `1.0.x` (current GA release line) | Yes |
+| `<= 0.13.x` | No (upgrade to `1.0.x`) |
 
 ## Reporting a Vulnerability
 

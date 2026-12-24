@@ -1,0 +1,362 @@
+#ifndef SLUICE_IPC_SHM_RING_HPP
+#define SLUICE_IPC_SHM_RING_HPP
+
+#include <sluice/ipc/config.hpp>
+#include <sluice/ipc/shm_region.hpp>
+
+#include <sluice/cxx/error.hpp>
+#include <sluice/cxx/expected.hpp>
+#include <sluice/cxx/span.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace sluice {
+namespace ipc {
+
+/**
+ * 256-byte pointer-free shared-memory ring control header (4 x 64B cache lines).
+ * Strict layout invariants prevent false sharing between producer and consumer
+ * and ensure safe cross-process mapping with untrusted-peer validation.
+ */
+struct alignas(64) ShmRingHeader {
+    // Line 0 [0..64): immutable metadata
+    uint64_t magic;
+    uint32_t version;
+    uint32_t header_bytes;
+    uint64_t data_capacity;
+    uint64_t data_mask;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint8_t pad0[24];
+
+    // Line 1 [64..128): producer-owned write hot line
+    std::atomic<uint64_t> write_pos;
+    std::atomic<uint32_t> producer_closed;
+    std::atomic<uint32_t> producer_wake_seq;
+    std::atomic<uint64_t> frames_committed;
+    std::atomic<uint64_t> bytes_committed;
+    uint8_t pad1[32];
+
+    // Line 2 [128..192): consumer-owned write hot line
+    std::atomic<uint64_t> read_pos;
+    std::atomic<uint32_t> consumer_closed;
+    std::atomic<uint32_t> consumer_wake_seq;
+    std::atomic<uint64_t> frames_consumed;
+    std::atomic<uint64_t> bytes_consumed;
+    uint8_t pad2[32];
+
+    // Line 3 [192..256): extension / epoch line
+    std::atomic<uint64_t> epoch;
+    uint8_t pad3[56];
+};
+
+static_assert(sizeof(ShmRingHeader) == kIpcHeaderBytes,
+              "ShmRingHeader must be exactly 256 bytes");
+static_assert(alignof(ShmRingHeader) == 64u,
+              "ShmRingHeader must be 64-byte aligned");
+static_assert(offsetof(ShmRingHeader, write_pos) == 64u,
+              "ShmRingHeader::write_pos must start at cache line 1 (offset 64)");
+static_assert(offsetof(ShmRingHeader, read_pos) == 128u,
+              "ShmRingHeader::read_pos must start at cache line 2 (offset 128)");
+static_assert(offsetof(ShmRingHeader, epoch) == 192u,
+              "ShmRingHeader::epoch must start at cache line 3 (offset 192)");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "std::atomic<uint64_t> must be lock-free for cross-process IPC");
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "std::atomic<uint32_t> must be lock-free for cross-process IPC");
+
+struct FrameHeader {
+    uint32_t payload_len;
+    uint32_t frame_flags;
+};
+
+static_assert(sizeof(FrameHeader) == kFrameHeaderBytes,
+              "FrameHeader must be exactly 8 bytes");
+
+/**
+ * Zero-copy lock-free SPSC variable-length framed ring buffer over shared memory.
+ * - Zero heap allocation on try_reserve / commit / try_peek / consume.
+ * - Contiguous payload slices via deterministic end-of-ring kFrameFlagSkipWrap marker.
+ * - Untrusted-peer bounds & alignment verification on every read/write.
+ * - Optional cross-process non-private futex wait/wake on Linux (zero hidden threads).
+ */
+class ShmRing {
+public:
+    struct Reservation {
+        cxx::Span<std::byte> payload{};
+        uint64_t start_w = 0u;
+        uint64_t frame_offset = 0u;
+        uint64_t next_write_pos = 0u;
+        uint32_t payload_len = 0u;
+        uint32_t user_flags = 0u;
+        uint32_t skip_bytes = 0u;
+        bool has_skip = false;
+        bool active = false;
+
+        [[nodiscard]] bool valid() const noexcept { return active; }
+    };
+
+    struct FrameView {
+        cxx::Span<const std::byte> payload{};
+        uint64_t next_read_pos = 0u;
+        uint32_t payload_len = 0u;
+        uint32_t user_flags = 0u;
+        bool active = false;
+
+        [[nodiscard]] bool valid() const noexcept { return active; }
+    };
+
+    ShmRing() noexcept = default;
+
+    /// Compute total shared-memory bytes needed for a given power-of-two data capacity.
+    /// Returns 0 on invalid capacity.
+    [[nodiscard]] static constexpr uint64_t required_bytes(uint64_t data_capacity) noexcept {
+        if (!is_power_of_two_u64(data_capacity) ||
+            data_capacity < kIpcMinCapacity ||
+            data_capacity > kIpcMaxCapacity) {
+            return 0u;
+        }
+        return static_cast<uint64_t>(kIpcHeaderBytes) + data_capacity;
+    }
+
+    /// Initialize a fresh ShmRing inside a mapped region (must be >= 64B aligned and
+    /// region_bytes >= required_bytes(cfg.data_capacity)).
+    [[nodiscard]] SLUICE_IPC_API static cxx::Expected<ShmRing, cxx::Error>
+    init(std::byte* region_base, std::size_t region_bytes, const IpcConfig& cfg) noexcept;
+
+    [[nodiscard]] static cxx::Expected<ShmRing, cxx::Error>
+    init(ShmRegion& region, const IpcConfig& cfg) noexcept {
+        return init(region.data(), region.size(), cfg);
+    }
+
+    /// Attach to an already-initialized ShmRing in shared memory (validates magic,
+    /// version, header_bytes, capacity power-of-two, mask, initialized flag, and region size).
+    [[nodiscard]] SLUICE_IPC_API static cxx::Expected<ShmRing, cxx::Error>
+    attach(std::byte* region_base, std::size_t region_bytes) noexcept;
+
+    [[nodiscard]] static cxx::Expected<ShmRing, cxx::Error>
+    attach(ShmRegion& region) noexcept {
+        return attach(region.data(), region.size());
+    }
+
+    [[nodiscard]] bool valid() const noexcept {
+        return hdr_ != nullptr && data_ != nullptr && capacity_ >= kIpcMinCapacity;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] uint64_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] uint64_t max_payload_bytes() const noexcept {
+        return (capacity_ >= kIpcMinCapacity) ? ((capacity_ / 2u) - kFrameHeaderBytes) : 0u;
+    }
+    [[nodiscard]] bool shared_futex_enabled() const noexcept { return shared_futex_; }
+
+    /// Producer: reserve a contiguous zero-copy payload slice of `len` bytes.
+    /// Returns Error::engine_closing if consumer closed, Error::invalid_arg on invalid
+    /// flags/length (aligned_frame_total(len) must be <= capacity()/2 for deadlock-free
+    /// contiguous wraparound), Error::internal on corrupted peer state, Error::busy if full.
+    [[nodiscard]] cxx::Expected<Reservation, cxx::Error>
+    try_reserve(uint32_t len, uint32_t user_flags = 0u) noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid())) {
+            return cxx::Error::invalid_arg;
+        }
+        if (SLUICE_IPC_UNLIKELY(hdr_->consumer_closed.load(std::memory_order_acquire) != 0u)) {
+            return cxx::Error::engine_closing;
+        }
+        const uint64_t total = aligned_frame_total(len);
+        if (SLUICE_IPC_UNLIKELY((user_flags & kFrameFlagSkipWrap) != 0u ||
+                                total > (capacity_ / 2u))) {
+            return cxx::Error::invalid_arg;
+        }
+
+        const uint64_t w = hdr_->write_pos.load(std::memory_order_relaxed);
+        const uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
+        if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
+                                (w & 7ULL) != 0u || (r & 7ULL) != 0u)) {
+            return cxx::Error::internal;
+        }
+
+        const uint64_t offset = w & mask_;
+        const uint64_t tail = capacity_ - offset;
+        const uint64_t free_bytes = capacity_ - (w - r);
+
+        Reservation res{};
+        res.start_w = w;
+        res.payload_len = len;
+        res.user_flags = user_flags;
+
+        if (total <= tail) {
+            if (free_bytes < total) {
+                return cxx::Error::busy;
+            }
+            res.frame_offset = offset;
+            res.next_write_pos = w + total;
+            res.skip_bytes = 0u;
+            res.has_skip = false;
+            res.payload = cxx::Span<std::byte>(data_ + offset + kFrameHeaderBytes, len);
+        } else {
+            const uint64_t skip_bytes = tail;
+            if (free_bytes < skip_bytes + total) {
+                return cxx::Error::busy;
+            }
+            res.frame_offset = 0u;
+            res.next_write_pos = w + skip_bytes + total;
+            res.skip_bytes = static_cast<uint32_t>(skip_bytes);
+            res.has_skip = true;
+            res.payload = cxx::Span<std::byte>(data_ + kFrameHeaderBytes, len);
+        }
+        res.active = true;
+        return res;
+    }
+
+    /// Producer: atomically publish a previously reserved frame (and optional skip marker).
+    void commit(Reservation& res) noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid() || !res.active)) {
+            return;
+        }
+        if (res.has_skip) {
+            FrameHeader skip_hdr{};
+            skip_hdr.payload_len = res.skip_bytes - kFrameHeaderBytes;
+            skip_hdr.frame_flags = kFrameFlagSkipWrap;
+            std::memcpy(data_ + (res.start_w & mask_), &skip_hdr, sizeof(skip_hdr));
+        }
+        FrameHeader fh{};
+        fh.payload_len = res.payload_len;
+        fh.frame_flags = res.user_flags;
+        std::memcpy(data_ + res.frame_offset, &fh, sizeof(fh));
+
+        hdr_->frames_committed.fetch_add(1u, std::memory_order_relaxed);
+        hdr_->bytes_committed.fetch_add(res.payload_len, std::memory_order_relaxed);
+        hdr_->write_pos.store(res.next_write_pos, std::memory_order_release);
+        res.active = false;
+
+        if (shared_futex_) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if ((hdr_->producer_wake_seq.load(std::memory_order_relaxed) & 1u) != 0u) {
+                notify_producer_wake();
+            }
+        }
+    }
+
+    /// Consumer: peek the next contiguous frame without copying.
+    /// Automatically skips at most one valid kFrameFlagSkipWrap marker.
+    /// Returns Error::engine_closing on EOF (ring empty + producer closed),
+    /// Error::busy if ring currently empty, Error::internal on corrupted peer header/frame.
+    [[nodiscard]] cxx::Expected<FrameView, cxx::Error> try_peek() noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid())) {
+            return cxx::Error::invalid_arg;
+        }
+
+        uint64_t r = hdr_->read_pos.load(std::memory_order_relaxed);
+        const uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
+        if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
+                                (w & 7ULL) != 0u || (r & 7ULL) != 0u)) {
+            return cxx::Error::internal;
+        }
+
+        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+            if (r == w) {
+                if (attempt > 0u) {
+                    // Skip marker was committed without a trailing frame (protocol violation).
+                    return cxx::Error::internal;
+                }
+                if (hdr_->producer_closed.load(std::memory_order_acquire) != 0u) {
+                    return cxx::Error::engine_closing;
+                }
+                return cxx::Error::busy;
+            }
+            const uint64_t avail = w - r;
+            if (SLUICE_IPC_UNLIKELY(avail < kFrameHeaderBytes)) {
+                return cxx::Error::internal;
+            }
+
+            const uint64_t offset = r & mask_;
+            const uint64_t tail = capacity_ - offset;
+            FrameHeader fh{};
+            std::memcpy(&fh, data_ + offset, sizeof(fh));
+
+            if ((fh.frame_flags & kFrameFlagSkipWrap) != 0u) {
+                if (SLUICE_IPC_UNLIKELY(attempt > 0u)) {
+                    // Two consecutive skip markers are illegal.
+                    return cxx::Error::internal;
+                }
+                const uint64_t skip_total =
+                    static_cast<uint64_t>(kFrameHeaderBytes) + static_cast<uint64_t>(fh.payload_len);
+                if (SLUICE_IPC_UNLIKELY(skip_total != tail || skip_total > avail)) {
+                    return cxx::Error::internal;
+                }
+                r += skip_total;
+                continue;
+            }
+
+            const uint64_t total = aligned_frame_total(fh.payload_len);
+            if (SLUICE_IPC_UNLIKELY(total > tail || total > avail)) {
+                return cxx::Error::internal;
+            }
+
+            FrameView fv{};
+            fv.payload = cxx::Span<const std::byte>(data_ + offset + kFrameHeaderBytes, fh.payload_len);
+            fv.next_read_pos = r + total;
+            fv.payload_len = fh.payload_len;
+            fv.user_flags = fh.frame_flags;
+            fv.active = true;
+            return fv;
+        }
+        return cxx::Error::internal;
+    }
+
+    /// Consumer: release a peeked frame and advance read_pos atomically.
+    void consume(FrameView& fv) noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid() || !fv.active)) {
+            return;
+        }
+        hdr_->frames_consumed.fetch_add(1u, std::memory_order_relaxed);
+        hdr_->bytes_consumed.fetch_add(fv.payload_len, std::memory_order_relaxed);
+        hdr_->read_pos.store(fv.next_read_pos, std::memory_order_release);
+        fv.active = false;
+
+        if (shared_futex_) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if ((hdr_->consumer_wake_seq.load(std::memory_order_relaxed) & 1u) != 0u) {
+                notify_consumer_wake();
+            }
+        }
+    }
+
+    /// Producer: signal EOF to consumer and wake any blocked wait_readable().
+    SLUICE_IPC_API void close_producer() noexcept;
+
+    /// Consumer: signal disconnect to producer and wake any blocked wait_writable().
+    SLUICE_IPC_API void close_consumer() noexcept;
+
+    /// Consumer: block until ring is readable, producer closes, or timeout_ns elapses.
+    /// Returns Status::ok() when readable or producer closed; Error::timeout on timeout.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status wait_readable(uint64_t timeout_ns) noexcept;
+
+    /// Producer: block until ring has at least `min_free_bytes` available, consumer closes,
+    /// or timeout_ns elapses. Returns Status::ok() on space/close; Error::timeout on timeout.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns) noexcept;
+
+    /// Capture a point-in-time statistics snapshot.
+    [[nodiscard]] SLUICE_IPC_API cxx::Expected<IpcStats, cxx::Error> stats() const noexcept;
+
+private:
+    ShmRing(ShmRingHeader* hdr, std::byte* data, uint64_t cap, bool shared_futex) noexcept
+        : hdr_(hdr), data_(data), capacity_(cap), mask_(cap - 1u), shared_futex_(shared_futex) {}
+
+    SLUICE_IPC_API void notify_producer_wake() noexcept;
+    SLUICE_IPC_API void notify_consumer_wake() noexcept;
+
+    ShmRingHeader* hdr_ = nullptr;
+    std::byte* data_ = nullptr;
+    uint64_t capacity_ = 0u;
+    uint64_t mask_ = 0u;
+    bool shared_futex_ = false;
+};
+
+} // namespace ipc
+} // namespace sluice
+
+#endif // SLUICE_IPC_SHM_RING_HPP

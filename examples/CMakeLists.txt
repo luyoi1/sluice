@@ -214,3 +214,29 @@ if(TARGET Sluice::net AND TARGET Sluice::micro AND TARGET Sluice::coro_ext AND T
         endif()
     endif()
 endif()
+
+if(TARGET Sluice::ipc AND TARGET Sluice::control AND TARGET Sluice::telemetry)
+    add_executable(example_ai_streaming_gateway "${PROJECT_SOURCE_DIR}/examples/ai_streaming_gateway_demo.cc")
+    target_link_libraries(example_ai_streaming_gateway PRIVATE
+        Sluice::ipc Sluice::control Sluice::telemetry Threads::Threads)
+    set_target_properties(example_ai_streaming_gateway PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(example_ai_streaming_gateway PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS} $<$<BOOL:${MSVC}>:/WX>)
+    add_test(NAME example_ai_streaming_gateway COMMAND example_ai_streaming_gateway)
+    set_tests_properties(example_ai_streaming_gateway PROPERTIES LABELS "mod_ipc;mod_ai_gateway" TIMEOUT 30)
+    if(WIN32 AND SLUICE_BUILD_SHARED AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+        set(_ai_dll_mods "")
+        foreach(_ai_dep sluice sluice_ipc)
+            if(TARGET ${_ai_dep})
+                list(APPEND _ai_dll_mods "PATH=path_list_prepend:$<TARGET_FILE_DIR:${_ai_dep}>")
+            endif()
+        endforeach()
+        if(_ai_dll_mods)
+            set_tests_properties(example_ai_streaming_gateway PROPERTIES
+                ENVIRONMENT_MODIFICATION "${_ai_dll_mods}"
+            )
+        endif()
+    endif()
+endif()
+

@@ -839,7 +839,7 @@ void test_issue69_cq_release_concurrent_drain_guard() {
                 for (size_t j = 0u; j < n; ++j) {
                     const uint64_t tag = evs[j].user_tag;
                     T17_CHECK(tag >= 1u && tag <= kTotal);
-                    const int prev = seen[tag - 1u].fetch_add(1, std::memory_order_relaxed);
+                    const int prev = seen[static_cast<size_t>(tag - 1u)].fetch_add(1, std::memory_order_relaxed);
                     T17_CHECK(prev == 0);
                 }
                 total_drained.fetch_add(n, std::memory_order_acq_rel);

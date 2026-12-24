@@ -51,7 +51,11 @@ struct MicroPoolConfig {
     uint32_t deque_capacity = kDefaultDequeCapacity;
     uint32_t inbox_capacity = kDefaultInboxCapacity;
     uint32_t spin_iters = 32u;
+#if defined(__linux__)
+    uint32_t yield_iters = 1u;
+#else
     uint32_t yield_iters = 4u;
+#endif
     uint32_t lifo_streak_limit = kDefaultLifoStreakLimit;
     uint32_t max_searchers = 0u; // 0 = auto max(1, worker_count / 2)
     bool macos_user_initiated_qos = true;

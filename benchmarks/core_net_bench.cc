@@ -34,6 +34,9 @@ extern "C" int sysctlbyname(const char* name, void* oldp, size_t* oldlenp,
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
 #endif
 #if defined(__unix__) || defined(__APPLE__)
@@ -318,24 +321,35 @@ MachineInfo detect_machine_info() {
             if (::GetLogicalProcessorInformationEx(
                     RelationProcessorCore,
                     reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                    &len)) {
+                    &len) != 0) {
+                std::vector<BYTE> eff_classes;
+                uint32_t logical_sum = 0u;
+                constexpr int kMaskBits = static_cast<int>(sizeof(KAFFINITY) * 8u);
                 DWORD off = 0u;
                 while (off < len) {
                     auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (rec->Size == 0u || off + rec->Size > len) {
+                        break;
+                    }
                     if (rec->Relationship == RelationProcessorCore) {
                         info.physical_cores += 1u;
-                        if (can_verify_win_mask) {
-                            bool picked = false;
-                            for (WORD gi = 0u; gi < rec->Processor.GroupCount && !picked; ++gi) {
-                                const GROUP_AFFINITY& ga = rec->Processor.GroupMask[gi];
-                                if (ga.Group != allowed_group) {
-                                    continue;
-                                }
+                        eff_classes.push_back(rec->Processor.EfficiencyClass);
+                        bool picked = false;
+                        for (WORD gi = 0u; gi < rec->Processor.GroupCount; ++gi) {
+                            const GROUP_AFFINITY& ga = rec->Processor.GroupMask[gi];
+                            KAFFINITY bits = ga.Mask;
+                            while (bits != 0u) {
+                                bits &= (bits - KAFFINITY{1});
+                                logical_sum += 1u;
+                            }
+                            if (can_verify_win_mask && !picked && ga.Group == allowed_group) {
                                 const KAFFINITY eff_mask = ga.Mask & allowed_mask;
-                                for (int b = 0; b < 64; ++b) {
+                                for (int b = 0; b < kMaskBits; ++b) {
                                     const KAFFINITY bit = (KAFFINITY{1} << b);
                                     if ((eff_mask & bit) != 0u) {
-                                        info.affinity_target_cpus.push_back(static_cast<int32_t>(ga.Group * 64 + b));
+                                        info.affinity_target_cpus.push_back(
+                                            static_cast<int32_t>(static_cast<uint32_t>(ga.Group) * 64u +
+                                                                 static_cast<uint32_t>(b)));
                                         picked = true;
                                         break;
                                     }
@@ -344,6 +358,26 @@ MachineInfo detect_machine_info() {
                         }
                     }
                     off += rec->Size;
+                }
+                if (logical_sum > 0u) {
+                    info.logical_cores = logical_sum;
+                }
+                if (!eff_classes.empty()) {
+                    const auto mm = std::minmax_element(eff_classes.begin(), eff_classes.end());
+                    const BYTE min_eff = *mm.first;
+                    const BYTE max_eff = *mm.second;
+                    if (max_eff > min_eff) {
+                        for (BYTE ec : eff_classes) {
+                            if (ec == max_eff) {
+                                info.p_cores += 1u;
+                            } else {
+                                info.e_cores += 1u;
+                            }
+                        }
+                    } else {
+                        info.p_cores = info.physical_cores;
+                        info.e_cores = 0u;
+                    }
                 }
             }
         }
@@ -357,10 +391,13 @@ MachineInfo detect_machine_info() {
             if (::GetLogicalProcessorInformationEx(
                     RelationNumaNode,
                     reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                    &len)) {
+                    &len) != 0) {
                 DWORD off = 0u;
                 while (off < len) {
                     auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (rec->Size == 0u || off + rec->Size > len) {
+                        break;
+                    }
                     if (rec->Relationship == RelationNumaNode) {
                         numa_ids.insert(rec->NumaNode.NodeNumber);
                     }
@@ -391,6 +428,12 @@ MachineInfo detect_machine_info() {
     if (::uname(&uts) == 0) {
         info.arch = uts.machine;
     }
+#elif defined(_M_X64) || defined(__x86_64__)
+    info.arch = "x64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    info.arch = "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    info.arch = "x86";
 #endif
 #if defined(__APPLE__)
     if (sysctl_u32("sysctl.proc_translated") == 1u) {
@@ -411,6 +454,8 @@ MachineInfo detect_machine_info() {
     info.compiler = std::string("Clang ") + __clang_version__;
 #elif defined(__GNUC__)
     info.compiler = "GCC";
+#elif defined(_MSC_VER)
+    info.compiler = "MSVC " + std::to_string(_MSC_VER);
 #else
     info.compiler = "Unknown";
 #endif

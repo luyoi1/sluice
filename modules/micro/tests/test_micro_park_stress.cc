@@ -473,6 +473,97 @@ void test_try_post_batch_null_fn_rejected() {
     REQ(pool.close().has_value());
 }
 
+void test_idle_first_avoids_busy_worker_inbox() {
+    // 2-worker pool: block 1 worker on a slow/latch-held task while the other worker is parked.
+    // Subsequent external try_post() and post_node() calls MUST route immediately to the parked
+    // idle worker via parked_mask (Idle-First) and complete while the slow worker is still blocked.
+    MicroPoolConfig cfg{};
+    cfg.worker_count = 2u;
+    cfg.deque_capacity = 64u;
+    cfg.inbox_capacity = 64u;
+    cfg.spin_iters = 4u;
+    cfg.yield_iters = 1u;
+
+    auto res = MicroPool::create(cfg);
+    REQ(res.has_value());
+    MicroPool pool = std::move(*res);
+
+    struct BlockerCtx {
+        std::atomic<bool> entered{false};
+        MicroLatch release{1u};
+    } bctx{};
+
+    auto blocker_fn = [](void* raw) noexcept {
+        auto* b = static_cast<BlockerCtx*>(raw);
+        b->entered.store(true, std::memory_order_release);
+        b->release.wait();
+    };
+
+    REQ(pool.try_post(MicroTask{blocker_fn, &bctx}).has_value());
+    while (!bctx.entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    auto wait_for_parked = [&pool]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto st = pool.stats();
+            REQ(st.has_value());
+            if (st->parked_workers >= 1u) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return false;
+    };
+
+    auto wait_for_count = [](const std::atomic<uint32_t>& counter, uint32_t target) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (counter.load(std::memory_order_acquire) >= target) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    };
+
+    std::atomic<uint32_t> fast_done{0u};
+    auto fast_fn = [](void* raw) noexcept {
+        static_cast<std::atomic<uint32_t>*>(raw)->fetch_add(1u, std::memory_order_release);
+    };
+
+    // (1) Verify try_post() routes to the idle parked worker across 16 sequential waves.
+    // Without Idle-First, RR would alternate into the blocked worker's private inbox and stall.
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        REQ(wait_for_parked());
+        REQ(pool.try_post(MicroTask{fast_fn, &fast_done}).has_value());
+        if (!wait_for_count(fast_done, i + 1u)) {
+            bctx.release.count_down();
+            REQ(false && "try_post stalled behind busy worker inbox");
+        }
+    }
+
+    // (2) Verify post_node() also routes to the idle parked worker across 16 sequential waves.
+    std::unique_ptr<MicroTaskNode[]> nodes(new MicroTaskNode[16u]);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        REQ(wait_for_parked());
+        nodes[i].fn = fast_fn;
+        nodes[i].ctx = &fast_done;
+        REQ(pool.post_node(nodes[i]).has_value());
+        if (!wait_for_count(fast_done, 16u + i + 1u)) {
+            bctx.release.count_down();
+            REQ(false && "post_node stalled behind busy worker inbox");
+        }
+    }
+
+    // Release the slow blocker and cleanly drain/close.
+    bctx.release.count_down();
+    REQ(pool.drain().has_value());
+    REQ(fast_done.load(std::memory_order_acquire) == 32u);
+    REQ(pool.close().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -486,6 +577,7 @@ int main() {
     test_micro_latch_stack_dtor_race();
     test_wait_helping_single_worker_inbox();
     test_try_post_batch_null_fn_rejected();
+    test_idle_first_avoids_busy_worker_inbox();
     std::printf("PASS: test_micro_park_stress\n");
     return 0;
 }

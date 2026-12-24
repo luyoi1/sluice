@@ -50,6 +50,14 @@
 #if defined(__APPLE__)
 extern "C" int sysctlbyname(const char* name, void* oldp, size_t* oldlenp,
                             void* newp, size_t newlen);
+#elif defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
 #endif
 #if defined(__unix__) || defined(__APPLE__)
 #  include <sys/utsname.h>
@@ -169,8 +177,68 @@ MachineInfo detect_machine_info() {
 #elif defined(_WIN32)
     info.os = "Windows";
     info.logical_cores = std::thread::hardware_concurrency();
-    info.physical_cores = info.logical_cores;
     info.topology_note = "Windows SMP";
+    {
+        DWORD len = 0u;
+        (void)::GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0u) {
+            std::vector<unsigned char> buf(len);
+            if (::GetLogicalProcessorInformationEx(
+                    RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                    &len) != 0) {
+                std::vector<BYTE> eff_classes;
+                uint32_t logical_sum = 0u;
+                DWORD off = 0u;
+                while (off < len) {
+                    auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (rec->Size == 0u || off + rec->Size > len) {
+                        break;
+                    }
+                    if (rec->Relationship == RelationProcessorCore) {
+                        info.physical_cores += 1u;
+                        eff_classes.push_back(rec->Processor.EfficiencyClass);
+                        for (WORD gi = 0u; gi < rec->Processor.GroupCount; ++gi) {
+                            KAFFINITY bits = rec->Processor.GroupMask[gi].Mask;
+                            while (bits != 0u) {
+                                bits &= (bits - KAFFINITY{1});
+                                logical_sum += 1u;
+                            }
+                        }
+                    }
+                    off += rec->Size;
+                }
+                if (logical_sum > 0u) {
+                    info.logical_cores = logical_sum;
+                }
+                if (!eff_classes.empty()) {
+                    const auto mm = std::minmax_element(eff_classes.begin(), eff_classes.end());
+                    const BYTE min_eff = *mm.first;
+                    const BYTE max_eff = *mm.second;
+                    if (max_eff > min_eff) {
+                        for (BYTE ec : eff_classes) {
+                            if (ec == max_eff) {
+                                info.p_cores += 1u;
+                            } else {
+                                info.e_cores += 1u;
+                            }
+                        }
+                        std::ostringstream oss;
+                        oss << "Windows hybrid (" << info.p_cores << "P+" << info.e_cores << "E)";
+                        info.topology_note = oss.str();
+                    } else {
+                        info.p_cores = info.physical_cores;
+                        info.e_cores = 0u;
+                    }
+                }
+            }
+        }
+        if (info.physical_cores == 0u) {
+            info.physical_cores = info.logical_cores;
+            info.p_cores = info.physical_cores;
+            info.e_cores = 0u;
+        }
+    }
 #else
     info.os = "unknown";
     info.logical_cores = std::thread::hardware_concurrency();
@@ -183,10 +251,12 @@ MachineInfo detect_machine_info() {
     if (::uname(&uts) == 0) {
         info.arch = uts.machine;
     }
-#elif defined(_M_X64)
+#elif defined(_M_X64) || defined(__x86_64__)
     info.arch = "x64";
-#elif defined(_M_ARM64)
+#elif defined(_M_ARM64) || defined(__aarch64__)
     info.arch = "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    info.arch = "x86";
 #else
     info.arch = "unknown";
 #endif

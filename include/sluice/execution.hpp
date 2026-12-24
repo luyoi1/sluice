@@ -3036,7 +3036,7 @@ struct ThenReceiver {
     Rcvr rcvr;
     Fn   fn;
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
         return ::sluice::execution::get_env(rcvr);
     }
 
@@ -3143,7 +3143,7 @@ struct UponErrorReceiver {
     Rcvr rcvr;
     Fn   fn;
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
         return ::sluice::execution::get_env(rcvr);
     }
 
@@ -3247,7 +3247,7 @@ struct UponStoppedReceiver {
     Rcvr rcvr;
     Fn   fn;
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
         return ::sluice::execution::get_env(rcvr);
     }
 
@@ -3898,6 +3898,43 @@ template <scheduler Sch, sender S>
         });
 }
 
+namespace detail {
+
+template <typename Sch>
+struct StartsOnAdaptor {
+    Sch sch;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, StartsOnAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Sch>) {
+        return let_value(
+            schedule_cpo(std::move(ad.sch)),
+            [s = std::forward<S>(sndr)]() mutable noexcept {
+                return std::move(s);
+            });
+    }
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, const StartsOnAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Sch>) {
+        return let_value(
+            schedule_cpo(ad.sch),
+            [s = std::forward<S>(sndr)]() mutable noexcept {
+                return std::move(s);
+            });
+    }
+};
+
+} // namespace detail
+
+template <scheduler Sch>
+[[nodiscard]] inline detail::StartsOnAdaptor<std::decay_t<Sch>> starts_on(Sch&& sch) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch&&>) {
+    return detail::StartsOnAdaptor<std::decay_t<Sch>>{std::forward<Sch>(sch)};
+}
+
 template <sender S, scheduler Sch>
 [[nodiscard]] inline detail::ContinuesOnSender<std::remove_cvref_t<S>, std::decay_t<Sch>>
 continues_on(S&& sndr, Sch&& sch) noexcept(
@@ -3950,7 +3987,7 @@ struct AsExpectedReceiver {
 
     Rcvr rcvr;
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
         return ::sluice::execution::get_env(rcvr);
     }
 
@@ -4033,7 +4070,7 @@ public:
         std::is_nothrow_move_constructible_v<PrevSndr>)
         : prev_(std::move(prev)) {}
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<PrevSndr> get_env() const noexcept {
         return ::sluice::execution::get_env(prev_);
     }
 
@@ -4130,7 +4167,7 @@ struct AsErrorCodeReceiver {
 
     Rcvr rcvr;
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
         return ::sluice::execution::get_env(rcvr);
     }
 
@@ -4187,7 +4224,7 @@ public:
         std::is_nothrow_move_constructible_v<PrevSndr>)
         : prev_(std::move(prev)) {}
 
-    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+    [[nodiscard]] constexpr env_of_t<PrevSndr> get_env() const noexcept {
         return ::sluice::execution::get_env(prev_);
     }
 

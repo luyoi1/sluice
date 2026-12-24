@@ -143,3 +143,41 @@ if(SLUICE_STDEXEC_INCLUDE_DIR)
     set_tests_properties(test_v110_stdexec_interop_exc PROPERTIES TIMEOUT 90)
 endif()
 
+# v1.1.0 Wave 4D: Modern C++23/26 opt-in interop (<sluice/cxx/std_compat.hpp>)
+# + full declarative operator| execution pipelines + libstdc++ hardening gate
+add_executable(test_v110_cpp23_modern "${PROJECT_SOURCE_DIR}/tests/test_v110_cpp23_modern.cc")
+target_link_libraries(test_v110_cpp23_modern PRIVATE Sluice::execution Threads::Threads)
+set_target_properties(test_v110_cpp23_modern PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v110_cpp23_modern PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v110_cpp23_modern PRIVATE
+    SLUICE_CXX_FORBID_HEAP_ALLOC=1
+    $<$<NOT:$<BOOL:${MSVC}>>:_GLIBCXX_ASSERTIONS>
+)
+add_test(NAME test_v110_cpp23_modern COMMAND test_v110_cpp23_modern)
+set_tests_properties(test_v110_cpp23_modern PROPERTIES TIMEOUT 90)
+
+add_executable(test_v110_cpp23_modern_exc "${PROJECT_SOURCE_DIR}/tests/test_v110_cpp23_modern.cc")
+target_link_libraries(test_v110_cpp23_modern_exc PRIVATE Sluice::execution Threads::Threads)
+set_target_properties(test_v110_cpp23_modern_exc PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v110_cpp23_modern_exc PRIVATE
+    ${SLUICE_TEST_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v110_cpp23_modern_exc PRIVATE
+    $<$<NOT:$<BOOL:${MSVC}>>:_GLIBCXX_ASSERTIONS>
+)
+add_test(NAME test_v110_cpp23_modern_exc COMMAND test_v110_cpp23_modern_exc)
+set_tests_properties(test_v110_cpp23_modern_exc PROPERTIES TIMEOUT 90)
+
+

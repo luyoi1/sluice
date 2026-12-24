@@ -189,6 +189,21 @@ CORE_EXPECTED_HEADERS = {
             "utility",
         },
     },
+    "include/sluice/cxx/std_compat.hpp": {
+        "rank": 9,
+        "internal": {
+            "sluice/cxx/expected.hpp",
+            "sluice/cxx/span.hpp",
+        },
+        "std": {
+            "expected",
+            "ranges",
+            "span",
+            "type_traits",
+            "utility",
+            "version",
+        },
+    },
     "include/sluice/execution.hpp": {
         "rank": 9,
         "internal": {

@@ -406,10 +406,10 @@ int main(void) {
     slc_engine_t eng = NULL;
     EX_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
 
-    /* 64-byte SLUICE_1.4 Gate options with explicit prealloc_lease_slots */
+    /* 72-byte SLUICE_1.9 Gate options with explicit prealloc_lease_slots */
     slc_gate_options_t gopts;
     EX_CHECK(slc_gate_options_init(&gopts, sizeof(gopts)) == SLC_OK);
-    EX_CHECK(gopts.abi_version == SLC_ABI_VERSION_1_4);
+    EX_CHECK(gopts.abi_version == SLC_ABI_VERSION_1_9);
     gopts.total_bytes = 512;
     gopts.fast_reserve_bytes = 256;
     gopts.prealloc_lease_slots = 16u;

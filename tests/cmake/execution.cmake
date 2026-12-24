@@ -59,3 +59,87 @@ target_compile_options(test_v010_execution_phaseb_exc PRIVATE
 )
 add_test(NAME test_v010_execution_phaseb_exc COMMAND test_v010_execution_phaseb_exc)
 set_tests_properties(test_v010_execution_phaseb_exc PROPERTIES TIMEOUT 90)
+
+# v1.1.0 Wave 2A: Default-mode (SLUICE_EXEC_STD_INTEROP=0, zero external deps)
+# P3164 check_sender_contract() & zero-alloc as_expected() contract tests
+add_executable(test_v110_execution_contract "${PROJECT_SOURCE_DIR}/tests/test_v110_stdexec_interop.cc")
+target_link_libraries(test_v110_execution_contract PRIVATE Sluice::execution Threads::Threads)
+set_target_properties(test_v110_execution_contract PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v110_execution_contract PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v110_execution_contract PRIVATE
+    SLUICE_EXEC_STD_INTEROP=0
+    SLUICE_CXX_FORBID_HEAP_ALLOC=1
+)
+add_test(NAME test_v110_execution_contract COMMAND test_v110_execution_contract)
+set_tests_properties(test_v110_execution_contract PROPERTIES TIMEOUT 90)
+
+add_executable(test_v110_execution_contract_exc "${PROJECT_SOURCE_DIR}/tests/test_v110_stdexec_interop.cc")
+target_link_libraries(test_v110_execution_contract_exc PRIVATE Sluice::execution Threads::Threads)
+set_target_properties(test_v110_execution_contract_exc PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v110_execution_contract_exc PRIVATE
+    ${SLUICE_TEST_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v110_execution_contract_exc PRIVATE SLUICE_EXEC_STD_INTEROP=0)
+add_test(NAME test_v110_execution_contract_exc COMMAND test_v110_execution_contract_exc)
+set_tests_properties(test_v110_execution_contract_exc PROPERTIES TIMEOUT 90)
+
+# Opt-in real NVIDIA/stdexec interop tests (OFF by default; zero external deps when unset)
+set(SLUICE_STDEXEC_INCLUDE_DIR "" CACHE PATH
+    "Optional path to NVIDIA/stdexec include directory to build SLUICE_EXEC_STD_INTEROP=1 tests")
+if(SLUICE_STDEXEC_INCLUDE_DIR)
+    if(NOT EXISTS "${SLUICE_STDEXEC_INCLUDE_DIR}/stdexec/execution.hpp")
+        message(FATAL_ERROR
+            "SLUICE_STDEXEC_INCLUDE_DIR='${SLUICE_STDEXEC_INCLUDE_DIR}' does not contain stdexec/execution.hpp")
+    endif()
+
+    add_executable(test_v110_stdexec_interop "${PROJECT_SOURCE_DIR}/tests/test_v110_stdexec_interop.cc")
+    target_link_libraries(test_v110_stdexec_interop PRIVATE Sluice::execution Threads::Threads)
+    target_include_directories(test_v110_stdexec_interop SYSTEM PRIVATE "${SLUICE_STDEXEC_INCLUDE_DIR}")
+    set_target_properties(test_v110_stdexec_interop PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v110_stdexec_interop PRIVATE
+        ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v110_stdexec_interop PRIVATE
+        SLUICE_EXEC_STD_INTEROP=1
+        SLUICE_EXEC_INTEROP_BACKEND_STDEXEC=1
+    )
+    add_test(NAME test_v110_stdexec_interop COMMAND test_v110_stdexec_interop)
+    set_tests_properties(test_v110_stdexec_interop PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v110_stdexec_interop_exc "${PROJECT_SOURCE_DIR}/tests/test_v110_stdexec_interop.cc")
+    target_link_libraries(test_v110_stdexec_interop_exc PRIVATE Sluice::execution Threads::Threads)
+    target_include_directories(test_v110_stdexec_interop_exc SYSTEM PRIVATE "${SLUICE_STDEXEC_INCLUDE_DIR}")
+    set_target_properties(test_v110_stdexec_interop_exc PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_v110_stdexec_interop_exc PRIVATE
+        ${SLUICE_TEST_COMPILE_OPTIONS}
+        $<$<BOOL:${MSVC}>:/WX>
+    )
+    target_compile_definitions(test_v110_stdexec_interop_exc PRIVATE
+        SLUICE_EXEC_STD_INTEROP=1
+        SLUICE_EXEC_INTEROP_BACKEND_STDEXEC=1
+    )
+    add_test(NAME test_v110_stdexec_interop_exc COMMAND test_v110_stdexec_interop_exc)
+    set_tests_properties(test_v110_stdexec_interop_exc PROPERTIES TIMEOUT 90)
+endif()
+

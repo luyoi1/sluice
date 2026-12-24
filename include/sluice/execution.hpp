@@ -48,8 +48,8 @@
 #endif
 
 // Opt-in C++26 <execution> / stdexec interop detection macros.
-// Deliberately does NOT #include <execution> or <stdexec/execution.hpp> here to keep
-// check_cxx_includes.py clean and support toolchains without P2300 <execution> (e.g. AppleClang 17).
+// Default SLUICE_EXEC_STD_INTEROP=0 keeps zero external headers and clean
+// check_cxx_includes.py hygiene on toolchains without P2300 <execution>.
 #if defined(__cpp_lib_execution) && __cpp_lib_execution >= 202406L
 #  define SLUICE_EXEC_HAS_STD_EXECUTION 1
 #else
@@ -58,6 +58,31 @@
 
 #ifndef SLUICE_EXEC_STD_INTEROP
 #  define SLUICE_EXEC_STD_INTEROP 0
+#endif
+
+#if SLUICE_EXEC_STD_INTEROP
+#  if defined(SLUICE_EXEC_INTEROP_BACKEND_STD) && SLUICE_EXEC_INTEROP_BACKEND_STD
+#    include <execution>
+#    define SLUICE_EXEC_INTEROP_NS ::std::execution
+#    define SLUICE_EXEC_INTEROP_IS_STDEXEC 0
+#  elif defined(SLUICE_EXEC_INTEROP_BACKEND_STDEXEC) && SLUICE_EXEC_INTEROP_BACKEND_STDEXEC
+#    include <stdexec/execution.hpp>
+#    define SLUICE_EXEC_INTEROP_NS ::stdexec
+#    define SLUICE_EXEC_INTEROP_IS_STDEXEC 1
+#  elif defined(__has_include) && __has_include(<stdexec/execution.hpp>)
+#    include <stdexec/execution.hpp>
+#    define SLUICE_EXEC_INTEROP_NS ::stdexec
+#    define SLUICE_EXEC_INTEROP_IS_STDEXEC 1
+#  elif SLUICE_EXEC_HAS_STD_EXECUTION
+#    include <execution>
+#    define SLUICE_EXEC_INTEROP_NS ::std::execution
+#    define SLUICE_EXEC_INTEROP_IS_STDEXEC 0
+#  else
+#    error "SLUICE_EXEC_STD_INTEROP=1 requires <stdexec/execution.hpp> (NVIDIA/stdexec) or C++26 <execution>"
+#  endif
+#  include <system_error>
+#else
+#  define SLUICE_EXEC_INTEROP_IS_STDEXEC 0
 #endif
 
 #if defined(_MSC_VER)
@@ -71,6 +96,7 @@ namespace execution {
 
 inline constexpr bool has_std_execution = (SLUICE_EXEC_HAS_STD_EXECUTION != 0);
 inline constexpr bool std_interop_enabled = (SLUICE_EXEC_STD_INTEROP != 0);
+inline constexpr bool std_interop_is_stdexec = (SLUICE_EXEC_INTEROP_IS_STDEXEC != 0);
 
 using ::sluice::cxx::ByteGate;
 using ::sluice::cxx::CompletionQueue;
@@ -306,9 +332,15 @@ concept unstoppable_token =
         { std::bool_constant<T::stop_possible()>{} } -> detail::same_as<std::false_type>;
     };
 
+#if SLUICE_EXEC_STD_INTEROP && SLUICE_EXEC_INTEROP_IS_STDEXEC
+template <typename ST, typename Fn>
+using stop_callback_for_t =
+    SLUICE_EXEC_INTEROP_NS::stop_callback_for_t<std::remove_cvref_t<ST>, std::decay_t<Fn>>;
+#else
 template <typename ST, typename Fn>
 using stop_callback_for_t =
     typename std::remove_cvref_t<ST>::template callback_type<std::decay_t<Fn>>;
+#endif
 
 static_assert(stoppable_token<never_stop_token>);
 static_assert(unstoppable_token<never_stop_token>);
@@ -672,6 +704,54 @@ inplace_stop_callback(inplace_stop_token, C) -> inplace_stop_callback<std::decay
 // 3. P2300-Aligned Tags, Queryable Environments, Completion Signatures & CPOs
 // ============================================================================
 
+#if SLUICE_EXEC_STD_INTEROP
+
+using SLUICE_EXEC_INTEROP_NS::sender_t;
+using SLUICE_EXEC_INTEROP_NS::receiver_t;
+using SLUICE_EXEC_INTEROP_NS::operation_state_t;
+using SLUICE_EXEC_INTEROP_NS::scheduler_t;
+
+#if SLUICE_EXEC_INTEROP_IS_STDEXEC
+using empty_env = SLUICE_EXEC_INTEROP_NS::env<>;
+#else
+using SLUICE_EXEC_INTEROP_NS::empty_env;
+#endif
+
+using SLUICE_EXEC_INTEROP_NS::forward_progress_guarantee;
+using SLUICE_EXEC_INTEROP_NS::completion_signatures;
+using SLUICE_EXEC_INTEROP_NS::prop;
+using SLUICE_EXEC_INTEROP_NS::env;
+
+using SLUICE_EXEC_INTEROP_NS::forwarding_query_t;
+using SLUICE_EXEC_INTEROP_NS::forwarding_query;
+using SLUICE_EXEC_INTEROP_NS::get_stop_token_t;
+using SLUICE_EXEC_INTEROP_NS::get_stop_token;
+using SLUICE_EXEC_INTEROP_NS::get_scheduler_t;
+using SLUICE_EXEC_INTEROP_NS::get_scheduler;
+using SLUICE_EXEC_INTEROP_NS::get_completion_scheduler_t;
+using SLUICE_EXEC_INTEROP_NS::get_completion_scheduler;
+using SLUICE_EXEC_INTEROP_NS::get_forward_progress_guarantee_t;
+using SLUICE_EXEC_INTEROP_NS::get_forward_progress_guarantee;
+using SLUICE_EXEC_INTEROP_NS::get_env_t;
+using SLUICE_EXEC_INTEROP_NS::get_env;
+using SLUICE_EXEC_INTEROP_NS::get_completion_signatures_t;
+using SLUICE_EXEC_INTEROP_NS::get_completion_signatures;
+
+using SLUICE_EXEC_INTEROP_NS::set_value_t;
+using SLUICE_EXEC_INTEROP_NS::set_value;
+using SLUICE_EXEC_INTEROP_NS::set_error_t;
+using SLUICE_EXEC_INTEROP_NS::set_error;
+using SLUICE_EXEC_INTEROP_NS::set_stopped_t;
+using SLUICE_EXEC_INTEROP_NS::set_stopped;
+using SLUICE_EXEC_INTEROP_NS::start_t;
+using SLUICE_EXEC_INTEROP_NS::start;
+using SLUICE_EXEC_INTEROP_NS::connect_t;
+using SLUICE_EXEC_INTEROP_NS::connect;
+using SLUICE_EXEC_INTEROP_NS::schedule_t;
+inline constexpr const schedule_t& schedule_cpo = SLUICE_EXEC_INTEROP_NS::schedule;
+
+#else // !SLUICE_EXEC_STD_INTEROP
+
 struct sender_t {};
 struct receiver_t {};
 struct operation_state_t {};
@@ -892,15 +972,42 @@ struct env<E0, Rest...> {
 template <typename... Envs>
 env(Envs...) -> env<std::decay_t<Envs>...>;
 
+template <typename... Sigs>
+struct completion_signatures {};
+
+struct get_completion_signatures_t {
+    template <typename S, typename Env = empty_env>
+        requires requires(const std::remove_cvref_t<S>& s, const Env& e) {
+            s.get_completion_signatures(e);
+        }
+    [[nodiscard]] constexpr auto operator()(S&&, const Env& e = {}) const noexcept
+        -> decltype(std::declval<const std::remove_cvref_t<S>&>().get_completion_signatures(e)) {
+        return {};
+    }
+
+    template <typename S, typename Env = empty_env>
+        requires (!requires(const std::remove_cvref_t<S>& s, const Env& e) {
+                      s.get_completion_signatures(e);
+                  } &&
+                  requires(const std::remove_cvref_t<S>& s) {
+                      s.get_completion_signatures();
+                  })
+    [[nodiscard]] constexpr auto operator()(S&&, const Env& = {}) const noexcept
+        -> decltype(std::declval<const std::remove_cvref_t<S>&>().get_completion_signatures()) {
+        return {};
+    }
+};
+
+inline constexpr get_completion_signatures_t get_completion_signatures{};
+
+#endif // SLUICE_EXEC_STD_INTEROP
+
 template <typename T>
 using env_of_t = decltype(get_env(std::declval<const std::remove_cvref_t<T>&>()));
 
 template <typename Env>
 using stop_token_of_t =
     std::remove_cvref_t<decltype(get_stop_token(std::declval<const std::remove_cvref_t<Env>&>()))>;
-
-template <typename... Sigs>
-struct completion_signatures {};
 
 namespace detail {
 
@@ -913,12 +1020,14 @@ struct OverrideStopTokenEnv {
         return stop_tok;
     }
 
-    template <typename Q>
+    template <typename Q, typename... Args>
         requires (!std::is_same_v<std::remove_cvref_t<Q>, get_stop_token_t> &&
                   forwarding_query(Q{}) &&
-                  requires(const ParentEnv& e, const Q& q) { e.query(q); })
-    [[nodiscard]] constexpr decltype(auto) query(const Q& q) const noexcept {
-        return parent.query(q);
+                  requires(const ParentEnv& e, const Q& q, Args&&... args) {
+                      e.query(q, std::forward<Args>(args)...);
+                  })
+    [[nodiscard]] constexpr decltype(auto) query(const Q& q, Args&&... args) const noexcept {
+        return parent.query(q, std::forward<Args>(args)...);
     }
 };
 
@@ -964,9 +1073,27 @@ struct TupleToValueSig<std::tuple<Ts...>> {
     using type = completion_signatures<set_value_t(Ts...), set_error_t(Error), set_stopped_t()>;
 };
 
+#if SLUICE_EXEC_STD_INTEROP
+template <typename S, typename Env, bool HasEnv = SLUICE_EXEC_INTEROP_NS::sender_in<S, Env>>
+struct CompletionSigsHelper {
+    using type = std::remove_cvref_t<decltype(SLUICE_EXEC_INTEROP_NS::get_completion_signatures(
+        std::declval<S>(), std::declval<const Env&>()))>;
+};
+
+template <typename S, typename Env>
+struct CompletionSigsHelper<S, Env, false> {
+    using type = std::remove_cvref_t<decltype(SLUICE_EXEC_INTEROP_NS::get_completion_signatures(
+        std::declval<S>()))>;
+};
+
+template <typename S, typename Env = empty_env>
+using CompletionSigsOf = typename CompletionSigsHelper<S, Env>::type;
+#else
 template <typename S, typename Env = empty_env>
 using CompletionSigsOf =
-    decltype(std::declval<const S&>().get_completion_signatures(std::declval<Env>()));
+    std::remove_cvref_t<decltype(get_completion_signatures(
+        std::declval<const S&>(), std::declval<const Env&>()))>;
+#endif
 
 template <typename S, typename Env = empty_env>
 using ValueTupleOf = typename SenderSigTraits<CompletionSigsOf<S, Env>>::tuple_type;
@@ -1164,7 +1291,18 @@ private:
 
 } // namespace detail
 
-// Language-level C++20 concepts (zero <concepts> header!)
+// Language-level C++20 concepts (zero <concepts> header in default mode)
+#if SLUICE_EXEC_STD_INTEROP
+
+using SLUICE_EXEC_INTEROP_NS::receiver;
+using SLUICE_EXEC_INTEROP_NS::operation_state;
+using SLUICE_EXEC_INTEROP_NS::sender;
+using SLUICE_EXEC_INTEROP_NS::sender_in;
+using SLUICE_EXEC_INTEROP_NS::sender_to;
+using SLUICE_EXEC_INTEROP_NS::scheduler;
+
+#else // !SLUICE_EXEC_STD_INTEROP
+
 template <typename R>
 concept receiver =
     std::is_move_constructible_v<std::remove_cvref_t<R>> &&
@@ -1185,9 +1323,22 @@ concept operation_state =
 template <typename S>
 concept sender =
     std::is_same_v<typename std::remove_cvref_t<S>::sender_concept, sender_t> &&
-    requires(const std::remove_cvref_t<S>& s) {
-        s.get_completion_signatures(empty_env{});
-    };
+    (requires(const std::remove_cvref_t<S>& s) {
+         s.get_completion_signatures(empty_env{});
+     } ||
+     requires(const std::remove_cvref_t<S>& s) {
+         s.get_completion_signatures();
+     });
+
+template <typename S, typename Env = empty_env>
+concept sender_in =
+    sender<S> &&
+    (requires(const std::remove_cvref_t<S>& s, const Env& e) {
+         s.get_completion_signatures(e);
+     } ||
+     requires(const std::remove_cvref_t<S>& s) {
+         s.get_completion_signatures();
+     });
 
 template <typename S, typename R>
 concept sender_to =
@@ -1203,6 +1354,71 @@ concept scheduler =
     requires(Sch&& sch) {
         { schedule_cpo(std::forward<Sch>(sch)) } noexcept -> sender;
     };
+
+#endif // SLUICE_EXEC_STD_INTEROP
+
+// P3164 early diagnostic compile-time sender contract validator.
+namespace detail {
+
+template <typename Sig>
+struct IsValidCompletionSig : std::false_type {};
+
+template <typename... Args>
+struct IsValidCompletionSig<set_value_t(Args...)> : std::true_type {};
+
+template <typename E>
+struct IsValidCompletionSig<set_error_t(E)> : std::true_type {};
+
+template <>
+struct IsValidCompletionSig<set_stopped_t()> : std::true_type {};
+
+template <typename T>
+struct AreValidCompletionSigs : std::false_type {};
+
+template <typename... Sigs>
+struct AreValidCompletionSigs<completion_signatures<Sigs...>>
+    : std::bool_constant<(IsValidCompletionSig<Sigs>::value && ...)> {};
+
+} // namespace detail
+
+template <typename S, typename Env = empty_env>
+[[nodiscard]] consteval bool check_sender_contract() noexcept {
+    if constexpr (!sender<S>) {
+        return false;
+    } else {
+#if SLUICE_EXEC_STD_INTEROP
+        if constexpr (sender_in<S, Env>) {
+            using Sigs = std::remove_cvref_t<
+                decltype(SLUICE_EXEC_INTEROP_NS::get_completion_signatures(
+                    std::declval<S>(), std::declval<const Env&>()))>;
+            return detail::AreValidCompletionSigs<Sigs>::value;
+        } else if constexpr (sender_in<S>) {
+            using Sigs = std::remove_cvref_t<
+                decltype(SLUICE_EXEC_INTEROP_NS::get_completion_signatures(std::declval<S>()))>;
+            return detail::AreValidCompletionSigs<Sigs>::value;
+        } else {
+            return false;
+        }
+#else
+        if constexpr (requires(const std::remove_cvref_t<S>& s, const Env& e) {
+                          s.get_completion_signatures(e);
+                      }) {
+            using Sigs = std::remove_cvref_t<
+                decltype(std::declval<const std::remove_cvref_t<S>&>().get_completion_signatures(
+                    std::declval<const Env&>()))>;
+            return detail::AreValidCompletionSigs<Sigs>::value;
+        } else if constexpr (requires(const std::remove_cvref_t<S>& s) {
+                                 s.get_completion_signatures();
+                             }) {
+            using Sigs = std::remove_cvref_t<
+                decltype(std::declval<const std::remove_cvref_t<S>&>().get_completion_signatures())>;
+            return detail::AreValidCompletionSigs<Sigs>::value;
+        } else {
+            return false;
+        }
+#endif
+    }
+}
 
 // ============================================================================
 // 4. Standalone Zero-Alloc ExecutionCqDispatcher (Zero <coroutine>)
@@ -1803,6 +2019,11 @@ public:
         return prop{get_completion_scheduler<set_value_t>, EngineScheduler{eng_, opts_}};
     }
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
+        return {};
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
         -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
@@ -2020,6 +2241,11 @@ public:
         return prop{
             get_completion_scheduler<set_value_t>,
             EngineScheduler{opts_.resume_on_engine ? eng_ : nullptr, sch_opts}};
+    }
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
+        return {};
     }
 
     template <typename Env>
@@ -2374,6 +2600,11 @@ public:
         return prop{get_completion_scheduler<set_value_t>, EngineScheduler{eng, sch_opts}};
     }
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_value_t(Lease), set_error_t(Error), set_stopped_t()> {
+        return {};
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
         -> completion_signatures<set_value_t(Lease), set_error_t(Error), set_stopped_t()> {
@@ -2616,6 +2847,11 @@ public:
                         ExecutionCqDispatcher* cq_disp,
                         PermitAcquireOpts opts) noexcept
         : lane_(lane), cq_disp_(cq_disp), opts_(opts) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_value_t(GuardT), set_error_t(Error), set_stopped_t()> {
+        return {};
+    }
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
@@ -2860,9 +3096,13 @@ public:
         std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        using ValTuple = ValueTupleOf<PrevSndr, Env>;
+        using ValTuple = ValueTupleOf<PrevSndr, std::remove_cvref_t<Env>>;
         using Ret = typename InvokeResultFromTuple<Fn, ValTuple>::type;
         return typename ThenSig<Fn, ValTuple, std::is_void_v<Ret>>::type{};
     }
@@ -2962,9 +3202,13 @@ public:
         std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        using PrevSigs = CompletionSigsOf<PrevSndr, Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>;
         return typename UponErrorSigs<PrevSigs, Fn>::type{};
     }
 
@@ -3062,9 +3306,13 @@ public:
         std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        using PrevSigs = CompletionSigsOf<PrevSndr, Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>;
         return typename UponStoppedSigs<PrevSigs, Fn>::type{};
     }
 
@@ -3208,11 +3456,16 @@ public:
         std::is_nothrow_move_constructible_v<Fn>)
         : prev_(std::move(prev)), fn_(std::move(fn)) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        using PrevValTuple = ValueTupleOf<PrevSndr, Env>;
+        using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevValTuple = ValueTupleOf<PrevSndr, CleanEnv>;
         using NextSndr = typename LetValueInvokeTraits<Fn, PrevValTuple>::next_sender_t;
-        return CompletionSigsOf<NextSndr, Env>{};
+        return CompletionSigsOf<NextSndr, CleanEnv>{};
     }
 
     template <receiver R>
@@ -3371,6 +3624,10 @@ public:
         (std::is_nothrow_move_constructible_v<Sndrs> && ...))
         : sndrs_(std::move(sndrs)...) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
         using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
@@ -3518,9 +3775,13 @@ public:
         return prop{get_completion_scheduler<set_value_t>, sch_};
     }
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        return CompletionSigsOf<PrevSndr, Env>{};
+        return CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>{};
     }
 
     template <receiver R>
@@ -3651,6 +3912,326 @@ template <scheduler Sch>
     std::is_nothrow_constructible_v<std::decay_t<Sch>, Sch&&>) {
     return detail::ContinuesOnAdaptor<std::decay_t<Sch>>{std::forward<Sch>(sch)};
 }
+
+// --- as_expected (zero-alloc Error -> Expected<T_or_void, Error> value folding) ---
+
+namespace detail {
+
+template <typename Sig>
+struct IsValueOrSluiceErrorSig : std::false_type {};
+
+template <typename... Args>
+struct IsValueOrSluiceErrorSig<set_value_t(Args...)> : std::true_type {};
+
+template <>
+struct IsValueOrSluiceErrorSig<set_error_t(Error)> : std::true_type {};
+
+template <typename Sig, typename List>
+struct SigListPrependUnique;
+
+template <typename Sig, typename... Sigs>
+struct SigListPrependUnique<Sig, completion_signatures<Sigs...>> {
+    using type = std::conditional_t<
+        SigListContains<Sig, completion_signatures<Sigs...>>::value,
+        completion_signatures<Sigs...>,
+        completion_signatures<Sig, Sigs...>>;
+};
+
+template <typename PrevSigs>
+struct AsExpectedSigs {
+    using ResultT = typename SenderSigTraits<PrevSigs>::sync_wait_type;
+    using Filtered = typename SigListFilterOut<IsValueOrSluiceErrorSig, PrevSigs>::type;
+    using type = typename SigListPrependUnique<set_value_t(ResultT), Filtered>::type;
+};
+
+template <typename Rcvr, typename ResultT>
+struct AsExpectedReceiver {
+    using receiver_concept = receiver_t;
+
+    Rcvr rcvr;
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
+
+    void set_value() && noexcept {
+        if constexpr (std::is_same_v<ResultT, Status>) {
+            ::sluice::execution::set_value(std::move(rcvr), Status::ok());
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr), ResultT{});
+        }
+    }
+
+    template <typename T>
+    void set_value(T&& v) && noexcept {
+        ::sluice::execution::set_value(std::move(rcvr), ResultT(in_place, std::forward<T>(v)));
+    }
+
+    template <typename T0, typename T1, typename... Rest>
+    void set_value(T0&& v0, T1&& v1, Rest&&... rest) && noexcept {
+        ::sluice::execution::set_value(
+            std::move(rcvr),
+            ResultT(
+                in_place,
+                std::make_tuple(
+                    std::forward<T0>(v0),
+                    std::forward<T1>(v1),
+                    std::forward<Rest>(rest)...)));
+    }
+
+    void set_error(Error e) && noexcept {
+        if constexpr (std::is_same_v<ResultT, Status>) {
+            ::sluice::execution::set_value(std::move(rcvr), Status(e));
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr), ResultT(unexpect, e));
+        }
+    }
+
+    template <typename E>
+        requires (!std::is_same_v<std::remove_cvref_t<E>, Error>)
+    void set_error(E&& e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), std::forward<E>(e));
+    }
+
+    void set_stopped() && noexcept {
+        ::sluice::execution::set_stopped(std::move(rcvr));
+    }
+};
+
+template <typename PrevSndr, typename Rcvr>
+class AsExpectedOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ResultT   = SyncWaitResultOf<PrevSndr, ParentEnv>;
+    using InnerRcvr = AsExpectedReceiver<Rcvr, ResultT>;
+    using InnerOp   = decltype(connect(std::declval<PrevSndr>(), std::declval<InnerRcvr>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    AsExpectedOp(PrevSndr&& prev, Rcvr&& rcvr) noexcept
+        : inner_(connect(std::move(prev), InnerRcvr{std::move(rcvr)})) {}
+
+    AsExpectedOp(const AsExpectedOp&) = delete;
+    AsExpectedOp& operator=(const AsExpectedOp&) = delete;
+    AsExpectedOp(AsExpectedOp&&) = delete;
+    AsExpectedOp& operator=(AsExpectedOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    InnerOp inner_;
+};
+
+template <typename PrevSndr>
+class AsExpectedSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit AsExpectedSender(PrevSndr prev) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr>)
+        : prev_(std::move(prev)) {}
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(prev_);
+    }
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using PrevSigs = CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>;
+        return typename AsExpectedSigs<PrevSigs>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] AsExpectedOp<PrevSndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return AsExpectedOp<PrevSndr, std::remove_cvref_t<R>>(
+            std::move(prev_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+};
+
+struct AsExpectedAdaptor {
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, AsExpectedAdaptor) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+        return AsExpectedSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+    }
+};
+
+} // namespace detail
+
+template <sender S>
+[[nodiscard]] inline detail::AsExpectedSender<std::remove_cvref_t<S>> as_expected(
+    S&& sndr) noexcept(std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+    return detail::AsExpectedSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+}
+
+[[nodiscard]] inline constexpr detail::AsExpectedAdaptor as_expected() noexcept {
+    return detail::AsExpectedAdaptor{};
+}
+
+#if SLUICE_EXEC_STD_INTEROP
+
+// --- as_error_code (SLUICE_EXEC_STD_INTEROP=1: Error -> std::error_code channel) ---
+
+namespace detail {
+
+class SluiceErrorCategory final : public std::error_category {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "sluice";
+    }
+
+    [[nodiscard]] std::string message(int ev) const override {
+        return std::string(slc_err_str(static_cast<slc_err_t>(ev)));
+    }
+};
+
+template <typename Sig>
+struct IsSluiceErrorSig : std::false_type {};
+
+template <>
+struct IsSluiceErrorSig<set_error_t(Error)> : std::true_type {};
+
+template <typename PrevSigs, bool HasSluiceErr = SigListHasMatch<IsSluiceErrorSig, PrevSigs>::value>
+struct AsErrorCodeSigs {
+    using type = PrevSigs;
+};
+
+template <typename PrevSigs>
+struct AsErrorCodeSigs<PrevSigs, true> {
+    using WithoutSluiceErr = typename SigListFilterOut<IsSluiceErrorSig, PrevSigs>::type;
+    using type = typename SigListAppendUnique<WithoutSluiceErr, set_error_t(std::error_code)>::type;
+};
+
+} // namespace detail
+
+[[nodiscard]] inline const std::error_category& sluice_error_category() noexcept {
+    static const detail::SluiceErrorCategory cat{};
+    return cat;
+}
+
+[[nodiscard]] inline std::error_code make_error_code(Error e) noexcept {
+    return std::error_code(static_cast<int>(to_raw(e)), sluice_error_category());
+}
+
+namespace detail {
+
+template <typename Rcvr>
+struct AsErrorCodeReceiver {
+    using receiver_concept = receiver_t;
+
+    Rcvr rcvr;
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
+
+    template <typename... Args>
+    void set_value(Args&&... args) && noexcept {
+        ::sluice::execution::set_value(std::move(rcvr), std::forward<Args>(args)...);
+    }
+
+    void set_error(Error e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), make_error_code(e));
+    }
+
+    template <typename E>
+        requires (!std::is_same_v<std::remove_cvref_t<E>, Error>)
+    void set_error(E&& e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), std::forward<E>(e));
+    }
+
+    void set_stopped() && noexcept {
+        ::sluice::execution::set_stopped(std::move(rcvr));
+    }
+};
+
+template <typename PrevSndr, typename Rcvr>
+class AsErrorCodeOp {
+    using InnerRcvr = AsErrorCodeReceiver<Rcvr>;
+    using InnerOp   = decltype(connect(std::declval<PrevSndr>(), std::declval<InnerRcvr>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    AsErrorCodeOp(PrevSndr&& prev, Rcvr&& rcvr) noexcept
+        : inner_(connect(std::move(prev), InnerRcvr{std::move(rcvr)})) {}
+
+    AsErrorCodeOp(const AsErrorCodeOp&) = delete;
+    AsErrorCodeOp& operator=(const AsErrorCodeOp&) = delete;
+    AsErrorCodeOp(AsErrorCodeOp&&) = delete;
+    AsErrorCodeOp& operator=(AsErrorCodeOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    InnerOp inner_;
+};
+
+template <typename PrevSndr>
+class AsErrorCodeSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit AsErrorCodeSender(PrevSndr prev) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr>)
+        : prev_(std::move(prev)) {}
+
+    [[nodiscard]] constexpr decltype(auto) get_env() const noexcept {
+        return ::sluice::execution::get_env(prev_);
+    }
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using PrevSigs = CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>;
+        return typename AsErrorCodeSigs<PrevSigs>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] AsErrorCodeOp<PrevSndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return AsErrorCodeOp<PrevSndr, std::remove_cvref_t<R>>(
+            std::move(prev_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+};
+
+struct AsErrorCodeAdaptor {
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, AsErrorCodeAdaptor) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+        return AsErrorCodeSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+    }
+};
+
+} // namespace detail
+
+template <sender S>
+[[nodiscard]] inline detail::AsErrorCodeSender<std::remove_cvref_t<S>> as_error_code(
+    S&& sndr) noexcept(std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+    return detail::AsErrorCodeSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+}
+
+[[nodiscard]] inline constexpr detail::AsErrorCodeAdaptor as_error_code() noexcept {
+    return detail::AsErrorCodeAdaptor{};
+}
+
+#endif // SLUICE_EXEC_STD_INTEROP
 
 // ============================================================================
 // 7. P3149 counting_scope (Zero-Alloc nest / spawn_in / spawn(slab) / join)
@@ -3814,6 +4395,11 @@ public:
 
         constexpr explicit JoinSender(counting_scope* scope) noexcept : scope_(scope) {}
 
+        [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+            -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
+            return {};
+        }
+
         template <typename Env>
         [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
             -> completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()> {
@@ -3967,10 +4553,11 @@ class NestOp {
             ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
         }
 
-        void set_error(Error e) && noexcept {
+        template <typename E>
+        void set_error(E&& e) && noexcept {
             counting_scope* const sc = op->scope_;
             sc->disassociate();
-            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
         }
 
         void set_stopped() && noexcept {
@@ -4018,6 +4605,10 @@ public:
         std::is_nothrow_move_constructible_v<Sndr>)
         : sndr_(std::move(sndr)), scope_(scope) {}
 
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
         using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
@@ -4059,7 +4650,8 @@ class SlabSpawnOp {
             op->destroy_and_disassociate();
         }
 
-        void set_error(Error) && noexcept {
+        template <typename E>
+        void set_error(E&&) && noexcept {
             op->destroy_and_disassociate();
         }
 
@@ -4117,7 +4709,8 @@ class HeapSpawnOp {
             op->destroy_and_disassociate();
         }
 
-        void set_error(Error) && noexcept {
+        template <typename E>
+        void set_error(E&&) && noexcept {
             op->destroy_and_disassociate();
         }
 
@@ -4185,7 +4778,8 @@ class SpawnSlot {
             slot->finish();
         }
 
-        void set_error(Error) && noexcept {
+        template <typename E>
+        void set_error(E&&) && noexcept {
             slot->finish();
         }
 

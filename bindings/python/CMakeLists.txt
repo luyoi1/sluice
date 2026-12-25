@@ -50,6 +50,13 @@ endif()
 
 option(SLUICE_BUNDLE_LIB "Bundle libsluice runtime library inside installed sluice Python package" ${_slc_py_top_level})
 option(SLUICE_BUILD_PYTHON_IPC "Build optional pure-C11 sluice._ipc_ext (requires Sluice::ipc)" OFF)
+option(SLUICE_PYTHON_ABI3T "Enable PEP 803/793 cp315-abi3.abi3t unified wheel ABI (Python >= 3.15)" OFF)
+if(SLUICE_PYTHON_ABI3T AND Python3_VERSION VERSION_LESS "3.15")
+    message(FATAL_ERROR
+        "SLUICE_PYTHON_ABI3T=ON requires Python >= 3.15 (PEP 803/793); "
+        "found Python ${Python3_VERSION}. Python 3.10-3.14 / 3.13t-3.14t must keep SLUICE_PYTHON_ABI3T=OFF."
+    )
+endif()
 
 # Multi-mode Sluice::c resolution:
 #   1. In-tree build (add_subdirectory from root CMakeLists.txt with SLUICE_BUILD_PYTHON=ON)
@@ -135,8 +142,8 @@ endif()
 set(_py_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/python")
 set(_py_pkg_dir "${_py_stage_dir}/sluice")
 
-# NEVER define Py_LIMITED_API: incompatible with Py_GIL_DISABLED (free-threaded 3.13t/3.14t)
-# and hides Py_BEGIN_CRITICAL_SECTION / Py_MOD_GIL_NOT_USED.
+# Python 3.10-3.14 & 3.13t/3.14t MUST NOT define Py_LIMITED_API (incompatible with Py_GIL_DISABLED).
+# Opt-in SLUICE_PYTHON_ABI3T=ON (Python >= 3.15) enables PEP 803/793 abi3t.
 Python3_add_library(_sluice_ext MODULE WITH_SOABI
     src/_sluice_ext.c
     src/_sluice_gate_lane.c
@@ -146,6 +153,9 @@ Python3_add_library(_sluice_ext MODULE WITH_SOABI
 )
 
 target_link_libraries(_sluice_ext PRIVATE "${_slc_link_target}")
+if(SLUICE_PYTHON_ABI3T)
+    target_compile_definitions(_sluice_ext PRIVATE SLUICE_PYTHON_ABI3T=1 Py_LIMITED_API=0x030F0000)
+endif()
 if(WIN32)
     target_link_libraries(_sluice_ext PRIVATE ws2_32)
     if(_slc_py_gil_disabled STREQUAL "1")
@@ -227,7 +237,7 @@ if(WIN32)
 endif()
 
 # Stage pure-Python package files and PEP 561 typing stubs into build tree (zero in-source build pollution).
-foreach(_py_file IN ITEMS __init__.py asyncio.py ipc.py ipc.pyi py.typed _sluice_ext.pyi)
+foreach(_py_file IN ITEMS __init__.py anyio.py anyio.pyi asyncio.py ipc.py ipc.pyi py.typed _sluice_ext.pyi)
     add_custom_command(TARGET _sluice_ext POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -366,6 +376,9 @@ if(SLUICE_BUILD_PYTHON_IPC)
     else()
         message(FATAL_ERROR "SLUICE_BUILD_PYTHON_IPC=ON requires SLUICE_BUILD_MODULE_IPC=ON (Sluice::ipc) or -DSLUICE_IPC_LIB_DIR=...")
     endif()
+    if(SLUICE_PYTHON_ABI3T)
+        target_compile_definitions(_ipc_ext PRIVATE SLUICE_PYTHON_ABI3T=1 Py_LIMITED_API=0x030F0000)
+    endif()
     if(WIN32 AND _slc_py_gil_disabled STREQUAL "1")
         target_compile_definitions(_ipc_ext PRIVATE Py_GIL_DISABLED=1)
     endif()
@@ -447,6 +460,8 @@ install(TARGETS _sluice_ext
 )
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/__init__.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/anyio.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/anyio.pyi"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.pyi"
@@ -535,6 +550,8 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_ipc:test_ipc.TestSluiceIpc"
         "test_python_v130_sluice110:test_v130_sluice_1_10.TestV130Sluice110"
         "test_python_v130_control_telemetry:test_v130_control_telemetry.TestV130ControlTelemetry"
+        "test_python_v140_slab:test_v140_slab_and_anyio.TestV140SlabPool"
+        "test_python_v140_anyio:test_v140_slab_and_anyio.TestV140AnyioAndTyping"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

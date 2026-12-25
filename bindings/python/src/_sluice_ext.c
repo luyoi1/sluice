@@ -1181,3 +1181,28 @@ static struct PyModuleDef sluice_module_def = {
 PyMODINIT_FUNC PyInit__sluice_ext(void) {
     return PyModuleDef_Init(&sluice_module_def);
 }
+
+#if defined(SLUICE_PYTHON_ABI3T) && defined(PyMODEXPORT_FUNC) && defined(Py_mod_name)
+/* PEP 793 + PEP 803 unified abi3t export entry point (Python >= 3.15). */
+static PyModuleDef_Slot sluice_mod_export_slots[] = {
+    {Py_mod_name, (void *)"sluice._sluice_ext"},
+    {Py_mod_doc, (void *)"Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.10)."},
+    {Py_mod_state_size, (void *)(uintptr_t)sizeof(sluice_mod_state_t)},
+    {Py_mod_methods, (void *)module_methods},
+    {Py_mod_state_traverse, (void *)(uintptr_t)sluice_mod_traverse},
+    {Py_mod_state_clear, (void *)(uintptr_t)sluice_mod_clear},
+    {Py_mod_state_free, (void *)(uintptr_t)sluice_mod_free},
+    {Py_mod_exec, (void *)(uintptr_t)sluice_mod_exec},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
+PyMODEXPORT_FUNC PyModExport__sluice_ext(void) {
+    return sluice_mod_export_slots;
+}
+#endif

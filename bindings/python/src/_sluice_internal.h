@@ -1,7 +1,14 @@
 #ifndef SLUICE_PY_INTERNAL_H
 #define SLUICE_PY_INTERNAL_H
 
-/* NEVER define Py_LIMITED_API: incompatible with Py_GIL_DISABLED (3.13t/3.14t). */
+/*
+ * Python 3.10-3.14 & 3.13t/3.14t MUST NOT define Py_LIMITED_API (incompatible
+ * with Py_GIL_DISABLED prior to PEP 803). Only opt-in SLUICE_PYTHON_ABI3T on
+ * Python >= 3.15 enables the PEP 803 abi3t limited API (0x030F0000).
+ */
+#if defined(SLUICE_PYTHON_ABI3T) && !defined(Py_LIMITED_API)
+#  define Py_LIMITED_API 0x030F0000
+#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 

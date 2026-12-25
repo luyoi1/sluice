@@ -48,12 +48,12 @@ jobs:
           python3 bindings/rust/scripts/stage_vendor.py
           trap 'python3 bindings/rust/scripts/stage_vendor.py --clean' EXIT
           cargo test --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked
-          cargo package --manifest-path bindings/rust/sluice-sys/Cargo.toml --locked --allow-dirty
+          cargo package --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked --allow-dirty
 
           # 3. Safe Rust wrapper crate (dry-run publish verification)
           cargo test --manifest-path bindings/rust/Cargo.toml --workspace --all-features --locked
           cargo publish --dry-run --manifest-path bindings/rust/sluice-ipc/Cargo.toml --locked
-          cargo publish --dry-run --manifest-path bindings/rust/sluice-sys/Cargo.toml --locked --allow-dirty
+          cargo publish --dry-run --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked --allow-dirty
 
   publish-crates:
     name: Publish to crates.io (OIDC Trusted Publishing)
@@ -117,8 +117,8 @@ jobs:
           # Step 2: sluice-sys (stage vendored C++ sources, then publish C99 ABI crate)
           python3 bindings/rust/scripts/stage_vendor.py
           trap 'python3 bindings/rust/scripts/stage_vendor.py --clean' EXIT
-          cargo publish --manifest-path bindings/rust/sluice-sys/Cargo.toml --locked --allow-dirty
+          cargo publish --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked --allow-dirty
           wait_for_crate "sluice-sys" "${VERSION}"
 
           # Step 3: sluice (safe Rust wrapper depending on sluice-sys)
-          cargo publish --manifest-path bindings/rust/sluice/Cargo.toml --locked
+          cargo publish --manifest-path bindings/rust/sluice/Cargo.toml --features vendored --locked

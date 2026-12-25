@@ -20,11 +20,13 @@ use core::ptr;
 #[cfg(unix)]
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 
+#[cfg(unix)]
 use crate::header::{
     ShmHandshakeMsg, HANDSHAKE_FLAG_LIVENESS, HANDSHAKE_FLAG_REQ_SHM, HANDSHAKE_FLAG_REQ_WAKE_FD,
     HANDSHAKE_FLAG_RESP_SHM, HANDSHAKE_FLAG_RESP_WAKE_FD, HANDSHAKE_MAGIC, HANDSHAKE_MSG_BYTES,
     HANDSHAKE_VERSION, MAX_HANDSHAKE_FDS,
 };
+#[cfg(unix)]
 use crate::shm_ring::{IpcError, Result};
 
 /// Outgoing handshake descriptor set (non-owning raw fds).

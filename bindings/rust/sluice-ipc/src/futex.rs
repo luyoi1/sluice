@@ -3,7 +3,9 @@
 //!
 //! Mirrors `modules/ipc/src/shm_ring.cc` without external crate dependencies.
 
+#[cfg(unix)]
 use core::sync::atomic::{fence, AtomicU32, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -111,6 +113,7 @@ pub fn monotonic_now_ns() -> u64 {
 }
 
 /// Issues a cross-process non-private `FUTEX_WAKE` on Linux.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn futex_wake_shared(word: &AtomicU32, count: i32) {
     #[cfg(all(
@@ -157,6 +160,7 @@ pub(crate) fn futex_wake_shared(word: &AtomicU32, count: i32) {
 }
 
 /// Issues a cross-process non-private `FUTEX_WAIT` on Linux with a relative timeout.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn futex_wait_shared(word: &AtomicU32, expected: u32, rel_timeout_ns: u64) -> bool {
     #[cfg(all(
@@ -218,6 +222,7 @@ pub(crate) fn futex_wait_shared(word: &AtomicU32, expected: u32, rel_timeout_ns:
 }
 
 /// Clears the odd waiter-armed bit on `word` and wakes one cross-process waiter.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn wake_seq_word(word: &AtomicU32) {
     let mut seq = word.load(Ordering::Relaxed);
@@ -239,6 +244,7 @@ pub(crate) fn wake_seq_word(word: &AtomicU32) {
 
 /// Dekker producer/consumer side notification: issues a `SeqCst` fence and
 /// wakes the peer only if the odd waiter-armed bit is currently set.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn notify_if_waiting(word: &AtomicU32) {
     fence(Ordering::SeqCst);
@@ -249,6 +255,7 @@ pub(crate) fn notify_if_waiting(word: &AtomicU32) {
 
 /// Dekker waiter-side arming: ensures the odd bit is set with a `SeqCst`
 /// fence-to-fence barrier before re-checking ring state and entering `FUTEX_WAIT`.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn arm_waiter_bit(word: &AtomicU32) -> u32 {
     let mut seq = word.load(Ordering::Acquire);
@@ -270,6 +277,7 @@ pub(crate) fn arm_waiter_bit(word: &AtomicU32) -> u32 {
 }
 
 /// Short sleep used on non-Linux targets or when `shared_futex` is disabled.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn sleep_short_ns(ns: u64) {
     std::thread::sleep(Duration::from_nanos(ns.max(1)));

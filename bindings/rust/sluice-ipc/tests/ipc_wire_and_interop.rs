@@ -448,6 +448,28 @@ async fn test_tokio_async_shm_ring_with_eventfd() {
     assert_eq!(count, 64);
 }
 
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+#[tokio::test]
+async fn test_tokio_async_shm_ring_into_inner_detaches_owned_wake_fd() {
+    let cfg = IpcConfig {
+        data_capacity: 4096,
+        enable_shared_futex: true,
+        enable_peer_liveness: true,
+        enable_eventfd_wake: true,
+    };
+    let ring = ShmRing::create_anonymous(cfg).expect("create");
+    let efd = sluice_ipc::create_wake_eventfd().expect("eventfd");
+    let async_ring = sluice_ipc::AsyncShmRing::with_wake_fds(ring, efd, Some(efd), true)
+        .expect("with_wake_fds");
+    assert_eq!(async_ring.inner().wake_fds(), (Some(efd), Some(efd)));
+
+    // Dropping AsyncShmRing via into_inner() closes owned `efd` and MUST detach
+    // both matching wake_write_fd and wake_read_fd on the returned ShmRing.
+    let detached = async_ring.into_inner();
+    assert_eq!(detached.wake_fds(), (None, None));
+    detached.close_producer();
+}
+
 /// Cross-language C++/Python/Rust IPC interop echo harness.
 ///
 /// Activated by the integration runner when `SLUICE_IPC_INTEROP_UDS` is set:

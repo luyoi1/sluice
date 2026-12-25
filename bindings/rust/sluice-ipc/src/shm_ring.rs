@@ -4,19 +4,27 @@
 //! Binary-compatible byte-for-byte with C++ `sluice::ipc::ShmRing` (`v1` wire
 //! protocol + v1.2 Line 3 liveness extension).
 
-use core::ffi::c_void;
 use core::fmt;
+#[cfg(unix)]
+use core::ffi::c_void;
+#[cfg(unix)]
 use core::ptr;
+#[cfg(unix)]
 use core::slice;
+#[cfg(unix)]
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, RawFd};
-
 use crate::futex;
+#[cfg(unix)]
 use crate::header::{
     aligned_frame_total, is_power_of_two_u64, required_bytes, FrameHeader, ShmRingHeader,
     FRAME_FLAG_SKIP_WRAP, FRAME_HEADER_BYTES, IPC_FLAG_EVENTFD_WAKE, IPC_FLAG_INITIALIZED,
@@ -598,6 +606,7 @@ impl Drop for ShmRegion {
 ///
 /// Must be finalized via [`Reservation::commit`] (or [`ShmRing::commit`]).
 /// Dropping without committing safely aborts the reservation without advancing `write_pos`.
+#[cfg(unix)]
 #[must_use = "Reservation must be committed via .commit() to publish the frame"]
 pub struct Reservation<'a> {
     ring: &'a ShmRing,
@@ -611,6 +620,7 @@ pub struct Reservation<'a> {
     has_skip: bool,
 }
 
+#[cfg(unix)]
 impl<'a> Reservation<'a> {
     /// Mutable zero-copy slice into the shared-memory ring payload slot.
     #[inline]
@@ -648,8 +658,10 @@ impl<'a> Reservation<'a> {
 
 // SAFETY: `ShmRing: Sync`, `reserve_active` guarantees exclusive access to the
 // reserved slice, and `payload_ptr` points into the mmap kept alive for `'a`.
+#[cfg(unix)]
 unsafe impl Send for Reservation<'_> {}
 
+#[cfg(unix)]
 impl Drop for Reservation<'_> {
     #[inline]
     fn drop(&mut self) {
@@ -661,6 +673,7 @@ impl Drop for Reservation<'_> {
 ///
 /// Must be released via [`FrameView::consume`] (or [`ShmRing::consume`]).
 /// Dropping without consuming leaves `read_pos` unchanged.
+#[cfg(unix)]
 #[must_use = "FrameView must be consumed via .consume() to advance read_pos"]
 pub struct FrameView<'a> {
     ring: &'a ShmRing,
@@ -672,8 +685,10 @@ pub struct FrameView<'a> {
 
 // SAFETY: `ShmRing: Sync`, `peek_active` guarantees exclusive view ownership
 // until consume/drop, and `payload_ptr` points into the mmap kept alive for `'a`.
+#[cfg(unix)]
 unsafe impl Send for FrameView<'_> {}
 
+#[cfg(unix)]
 impl<'a> FrameView<'a> {
     /// Immutable zero-copy slice of the received frame payload.
     #[inline]
@@ -703,6 +718,7 @@ impl<'a> FrameView<'a> {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FrameView<'_> {
     #[inline]
     fn drop(&mut self) {
@@ -921,6 +937,14 @@ impl ShmRing {
             .store(wake_write_fd.unwrap_or(-1), Ordering::Release);
         self.wake_read_fd
             .store(wake_read_fd.unwrap_or(-1), Ordering::Release);
+    }
+
+    /// Returns the currently configured `(wake_write_fd, wake_read_fd)` pair.
+    #[inline]
+    pub fn wake_fds(&self) -> (Option<RawFd>, Option<RawFd>) {
+        let w = self.wake_write_fd.load(Ordering::Acquire);
+        let r = self.wake_read_fd.load(Ordering::Acquire);
+        (if w >= 0 { Some(w) } else { None }, if r >= 0 { Some(r) } else { None })
     }
 
     #[inline]
@@ -1572,8 +1596,32 @@ mod tokio_async {
             &self.ring
         }
 
+        /// Consumes this async wrapper and returns the underlying [`ShmRing`].
+        ///
+        /// If this wrapper owns its wake fd (`take_read_fd_ownership = true`),
+        /// any matching `wake_read_fd` / `wake_write_fd` on the returned ring is
+        /// atomically detached (`-1`) before the fd is closed, preventing writes
+        /// to a closed or OS-reused file descriptor.
         #[inline]
-        pub fn into_inner(self) -> ShmRing {
+        pub fn into_inner(mut self) -> ShmRing {
+            if let Some(afd) = self.async_wake_fd.take() {
+                if afd.get_ref().owns {
+                    let fd = afd.get_ref().fd;
+                    let _ = self.ring.wake_read_fd.compare_exchange(
+                        fd,
+                        -1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    let _ = self.ring.wake_write_fd.compare_exchange(
+                        fd,
+                        -1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                drop(afd);
+            }
             self.ring
         }
 

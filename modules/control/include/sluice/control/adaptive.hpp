@@ -35,6 +35,31 @@ enum class LatencySignal : uint8_t {
     return delta.p99_us();
 }
 
+enum class CombineMode : uint8_t {
+    pooled_mix      = 0u, ///< Legacy bucket-pooled merge (mixture distribution).
+    independent_sum = 1u, ///< Conservative upper bound: signal(wait) + signal(exec).
+};
+
+[[nodiscard]] inline double extract_combined_latency_signal(
+    const HistogramDelta& wait_delta,
+    const HistogramDelta& exec_delta,
+    LatencySignal signal,
+    CombineMode mode,
+    uint64_t& out_effective_samples) noexcept {
+    if (mode == CombineMode::independent_sum) {
+        const double w = (wait_delta.count > 0u) ? extract_latency_signal(wait_delta, signal) : 0.0;
+        const double e = (exec_delta.count > 0u) ? extract_latency_signal(exec_delta, signal) : 0.0;
+        out_effective_samples =
+            (wait_delta.count > 0u && exec_delta.count > 0u)
+                ? (wait_delta.count < exec_delta.count ? wait_delta.count : exec_delta.count)
+                : (wait_delta.count + exec_delta.count);
+        return w + e;
+    }
+    const HistogramDelta merged = HistogramDelta::combine(wait_delta, exec_delta);
+    out_effective_samples = merged.count;
+    return extract_latency_signal(merged, signal);
+}
+
 struct PolicySample {
     double observed_latency_us = 0.0;
     uint64_t sample_count = 0u;
@@ -286,6 +311,151 @@ private:
     bool initialized_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// PidPolicy: Discrete PID with anti-windup clamp & derivative-on-measurement
+// ---------------------------------------------------------------------------
+
+struct PidConfig {
+    uint64_t initial_limit = 16u;         ///< Initial limit for standalone on_sample() mode (>= min_limit).
+    uint64_t min_limit = 1u;              ///< Hard lower bound (>= 1).
+    uint64_t max_limit = 1024u;           ///< Hard upper bound (>= min_limit).
+    double   target_latency_us = 5000.0;  ///< Target SLA latency in microseconds (> 0).
+    double   kp = 0.5;                    ///< Proportional gain (>= 0).
+    double   ki = 0.05;                   ///< Integral gain (>= 0).
+    double   kd = 0.1;                    ///< Derivative-on-measurement gain (>= 0).
+    double   integral_clamp = 128.0;      ///< Anti-windup integral clamp (> 0).
+    uint64_t min_samples = 1u;            ///< Minimum delta samples before stepping in PolicySample mode.
+    double   min_utilization = 0.0;       ///< Idle-runaway guard in [0.0, 1.0].
+    bool     backoff_on_deadline_expired = true;
+};
+
+class PidPolicy {
+public:
+    PidPolicy() noexcept = default;
+    explicit PidPolicy(const PidConfig& cfg) noexcept : cfg_(cfg) {
+        current_limit_ = detail::clamp_u64(cfg.initial_limit, cfg.min_limit, cfg.max_limit);
+    }
+
+    [[nodiscard]] static bool validate(const PidConfig& cfg) noexcept {
+        return cfg.min_limit >= 1u &&
+               cfg.max_limit >= cfg.min_limit &&
+               std::isfinite(cfg.target_latency_us) && cfg.target_latency_us > 0.0 &&
+               std::isfinite(cfg.kp) && cfg.kp >= 0.0 &&
+               std::isfinite(cfg.ki) && cfg.ki >= 0.0 &&
+               std::isfinite(cfg.kd) && cfg.kd >= 0.0 &&
+               std::isfinite(cfg.integral_clamp) && cfg.integral_clamp > 0.0 &&
+               std::isfinite(cfg.min_utilization) &&
+               cfg.min_utilization >= 0.0 && cfg.min_utilization <= 1.0;
+    }
+
+    [[nodiscard]] sluice::cxx::Status init(const PidConfig& cfg) noexcept {
+        if (!validate(cfg)) {
+            return sluice::cxx::Error::invalid_arg;
+        }
+        cfg_ = cfg;
+        reset(cfg.initial_limit);
+        return sluice::cxx::Status::ok();
+    }
+
+    void reset() noexcept {
+        reset(cfg_.initial_limit);
+    }
+
+    void reset(uint64_t limit_override) noexcept {
+        const uint64_t eff_max = (cfg_.max_limit >= cfg_.min_limit) ? cfg_.max_limit : cfg_.min_limit;
+        current_limit_ = detail::clamp_u64(limit_override, cfg_.min_limit, eff_max);
+        integral_ = 0.0;
+        prev_measurement_ = 0.0;
+        has_prev_measurement_ = false;
+    }
+
+    [[nodiscard]] const PidConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] uint64_t limit() const noexcept { return current_limit_; }
+    [[nodiscard]] double integral() const noexcept { return integral_; }
+
+    [[nodiscard]] uint64_t compute(const PolicySample& s) noexcept {
+        const uint64_t eff_max = (s.max_limit >= s.min_limit) ? s.max_limit : s.min_limit;
+        const uint64_t cur = detail::clamp_u64(s.current_limit, s.min_limit, eff_max);
+
+        const bool invalid_latency =
+            !std::isfinite(s.observed_latency_us) || (s.observed_latency_us < 0.0);
+        const bool overloaded =
+            (s.delta_overloaded > 0u) ||
+            (cfg_.backoff_on_deadline_expired && s.delta_deadline_expired > 0u);
+
+        if (overloaded) {
+            integral_ *= 0.5;
+            const uint64_t cut =
+                (cur > s.min_limit) ? (cur - ((cur - s.min_limit + 3u) / 4u)) : s.min_limit;
+            current_limit_ = detail::clamp_u64(cut, s.min_limit, eff_max);
+            return current_limit_;
+        }
+
+        if (s.sample_count < cfg_.min_samples || invalid_latency) {
+            current_limit_ = cur;
+            return cur;
+        }
+
+        const double norm_meas = s.observed_latency_us / cfg_.target_latency_us;
+        const double err = 1.0 - norm_meas;
+
+        // Derivative-on-measurement avoids setpoint kick.
+        double deriv = 0.0;
+        if (has_prev_measurement_) {
+            deriv = -(norm_meas - prev_measurement_);
+        }
+        prev_measurement_ = norm_meas;
+        has_prev_measurement_ = true;
+
+        const bool at_hi = (cur >= eff_max && err > 0.0);
+        const bool at_lo = (cur <= s.min_limit && err < 0.0);
+        if (!at_hi && !at_lo) {
+            integral_ = detail::clamp_double(
+                integral_ + err, -cfg_.integral_clamp, cfg_.integral_clamp);
+        }
+
+        const double delta = (cfg_.kp * err) + (cfg_.ki * integral_) + (cfg_.kd * deriv);
+        if (delta > 0.0 && s.utilization < cfg_.min_utilization) {
+            current_limit_ = cur;
+            return cur;
+        }
+
+        const double next_d = static_cast<double>(cur) + delta;
+        if (!std::isfinite(next_d) || next_d <= static_cast<double>(s.min_limit)) {
+            current_limit_ = s.min_limit;
+        } else if (next_d >= static_cast<double>(eff_max)) {
+            current_limit_ = eff_max;
+        } else {
+            current_limit_ = detail::clamp_u64(
+                static_cast<uint64_t>(next_d + 0.5), s.min_limit, eff_max);
+        }
+        return current_limit_;
+    }
+
+    [[nodiscard]] uint64_t on_sample(
+        uint64_t rtt_ns, uint64_t inflight, bool dropped = false) noexcept {
+        PolicySample ps{};
+        ps.observed_latency_us = static_cast<double>(rtt_ns) * 1.0e-3;
+        ps.sample_count = 1u;
+        ps.utilization = (current_limit_ > 0u)
+                             ? (static_cast<double>(inflight) / static_cast<double>(current_limit_))
+                             : 0.0;
+        ps.delta_overloaded = dropped ? 1u : 0u;
+        ps.delta_deadline_expired = 0u;
+        ps.current_limit = current_limit_;
+        ps.min_limit = cfg_.min_limit;
+        ps.max_limit = cfg_.max_limit;
+        return compute(ps);
+    }
+
+private:
+    PidConfig cfg_{};
+    uint64_t  current_limit_ = 16u;
+    double    integral_ = 0.0;
+    double    prev_measurement_ = 0.0;
+    bool      has_prev_measurement_ = false;
+};
+
 struct AdaptiveControllerStats {
     uint64_t current_limit = 0u;
     uint64_t prev_limit = 0u;
@@ -315,6 +485,7 @@ struct AdaptiveLaneConfig {
     uint64_t min_interval_ns = 0u;        ///< Optional minimum interval between control steps.
     LatencySignal signal = LatencySignal::p99_us;
     bool use_wait_latency = false;        ///< Combine lane wait_latency + exec_latency.
+    CombineMode combine_mode = CombineMode::independent_sum;
     sluice::cxx::EngineRef engine{};      ///< Optional EngineRef source (requires enable_latency_hist).
     bool use_engine_latency = false;      ///< When true and engine valid, read engine.latency().
 };
@@ -493,10 +664,12 @@ public:
         }
 
         const HistogramDelta exec_delta = HistogramDelta::diff(prev_exec_hist_, cur_exec);
-        HistogramDelta sig_delta = exec_delta;
+        uint64_t effective_samples = exec_delta.count;
+        double obs_us = extract_latency_signal(exec_delta, cfg_.signal);
         if (cfg_.use_wait_latency) {
             const HistogramDelta wait_delta = HistogramDelta::diff(prev_wait_hist_, cur_wait);
-            sig_delta = HistogramDelta::combine(wait_delta, exec_delta);
+            obs_us = extract_combined_latency_signal(
+                wait_delta, exec_delta, cfg_.signal, cfg_.combine_mode, effective_samples);
         }
 
         const uint64_t d_overload = detail::sat_sub_u64(ls.total_overloaded, prev_overloaded_);
@@ -518,11 +691,10 @@ public:
                                 static_cast<double>(ls.queued_fast) +
                                 static_cast<double>(ls.queued_slow);
         const double util = (cur_limit > 0u) ? (inflight / static_cast<double>(cur_limit)) : 0.0;
-        const double obs_us = extract_latency_signal(sig_delta, cfg_.signal);
 
         PolicySample ps{};
         ps.observed_latency_us = obs_us;
-        ps.sample_count = sig_delta.count;
+        ps.sample_count = effective_samples;
         ps.utilization = util;
         ps.delta_overloaded = d_overload;
         ps.delta_deadline_expired = d_expired;
@@ -543,7 +715,7 @@ public:
         out.new_limit = new_limit;
         out.new_fast_reserve = new_reserve;
         out.observed_latency_us = obs_us;
-        out.delta_samples = sig_delta.count;
+        out.delta_samples = effective_samples;
         out.delta_overloaded = d_overload;
         out.delta_deadline_expired = d_expired;
 
@@ -567,7 +739,7 @@ public:
         stats_.max_limit = eff_max;
         stats_.fast_reserve = new_reserve;
         stats_.observed_latency_us = obs_us;
-        stats_.delta_samples = sig_delta.count;
+        stats_.delta_samples = effective_samples;
         stats_.delta_overloaded = d_overload;
         stats_.delta_deadline_expired = d_expired;
         return out;
@@ -603,9 +775,11 @@ struct AdaptiveGateConfig {
     int64_t max_budget_bytes = 0;         ///< Hard upper bound (>= min_budget_bytes).
     int64_t fast_reserve_num = 0;         ///< fast_reserve = min(budget, budget * num / den).
     int64_t fast_reserve_den = 1;         ///< Must be >= 1 and >= fast_reserve_num.
+    int64_t unit_quantum_bytes = 1;       ///< Byte-to-unit quantum normalization (> 0; e.g. 4096).
     uint64_t min_interval_ns = 0u;        ///< Optional minimum interval between steps.
     LatencySignal signal = LatencySignal::p99_us;
     bool include_wait_latency = true;     ///< Read ByteGate::wait_latency().
+    CombineMode combine_mode = CombineMode::independent_sum;
     sluice::cxx::EngineRef engine{};      ///< Optional SLUICE_1.7 Engine::latency() source.
     bool use_engine_exec_latency = true;  ///< When engine valid, combine engine.exec_latency().
 };
@@ -648,7 +822,8 @@ public:
             cfg.max_budget_bytes < cfg.min_budget_bytes ||
             cfg.fast_reserve_den <= 0 ||
             cfg.fast_reserve_num < 0 ||
-            cfg.fast_reserve_num > cfg.fast_reserve_den) {
+            cfg.fast_reserve_num > cfg.fast_reserve_den ||
+            cfg.unit_quantum_bytes <= 0) {
             return sluice::cxx::Error::invalid_arg;
         }
         if (!cfg.include_wait_latency &&
@@ -752,39 +927,51 @@ public:
         }
         const sluice::cxx::GateStats& gs = *st_res;
 
-        HistogramDelta sig_delta{};
+        HistogramDelta wait_delta{};
+        HistogramDelta exec_delta{};
         sluice::cxx::LatencyHist cur_wait{};
         sluice::cxx::LatencyHist cur_exec{};
+        const bool has_wait = cfg_.include_wait_latency;
+        const bool has_exec = cfg_.engine.valid() && cfg_.use_engine_exec_latency;
 
-        if (cfg_.include_wait_latency) {
+        if (has_wait) {
             const auto wl = gate_.wait_latency();
             if (!wl) {
                 return wl.error();
             }
             cur_wait = *wl;
-            sig_delta = HistogramDelta::diff(prev_wait_hist_, cur_wait);
+            wait_delta = HistogramDelta::diff(prev_wait_hist_, cur_wait);
         }
-        if (cfg_.engine.valid() && cfg_.use_engine_exec_latency) {
+        if (has_exec) {
             const auto el = cfg_.engine.exec_latency();
             if (!el) {
                 return el.error();
             }
             cur_exec = *el;
-            const HistogramDelta exec_delta =
-                HistogramDelta::diff(prev_engine_exec_hist_, cur_exec);
-            sig_delta = cfg_.include_wait_latency
-                            ? HistogramDelta::combine(sig_delta, exec_delta)
-                            : exec_delta;
+            exec_delta = HistogramDelta::diff(prev_engine_exec_hist_, cur_exec);
+        }
+
+        uint64_t effective_samples = 0u;
+        double obs_us = 0.0;
+        if (has_wait && has_exec) {
+            obs_us = extract_combined_latency_signal(
+                wait_delta, exec_delta, cfg_.signal, cfg_.combine_mode, effective_samples);
+        } else if (has_wait) {
+            effective_samples = wait_delta.count;
+            obs_us = extract_latency_signal(wait_delta, cfg_.signal);
+        } else if (has_exec) {
+            effective_samples = exec_delta.count;
+            obs_us = extract_latency_signal(exec_delta, cfg_.signal);
         }
 
         const uint64_t d_overload = detail::sat_sub_u64(gs.total_overloaded, prev_overloaded_);
         const uint64_t d_expired =
             detail::sat_sub_u64(gs.total_deadline_expired, prev_deadline_expired_);
 
-        if (cfg_.include_wait_latency) {
+        if (has_wait) {
             prev_wait_hist_ = cur_wait;
         }
-        if (cfg_.engine.valid() && cfg_.use_engine_exec_latency) {
+        if (has_exec) {
             prev_engine_exec_hist_ = cur_exec;
         }
         prev_overloaded_ = gs.total_overloaded;
@@ -800,24 +987,38 @@ public:
             static_cast<double>(gs.queued_bytes > 0 ? gs.queued_bytes : 0);
         const double util =
             (gs.total_bytes > 0) ? (inflight_bytes / static_cast<double>(gs.total_bytes)) : 0.0;
-        const double obs_us = extract_latency_signal(sig_delta, cfg_.signal);
+
+        const uint64_t quantum = (cfg_.unit_quantum_bytes > 1)
+                                     ? static_cast<uint64_t>(cfg_.unit_quantum_bytes)
+                                     : 1u;
+        const uint64_t min_q = (static_cast<uint64_t>(cfg_.min_budget_bytes) / quantum > 0u)
+                                   ? (static_cast<uint64_t>(cfg_.min_budget_bytes) / quantum)
+                                   : 1u;
+        const uint64_t max_q_raw = static_cast<uint64_t>(cfg_.max_budget_bytes) / quantum;
+        const uint64_t max_q = (max_q_raw >= min_q) ? max_q_raw : min_q;
+        const uint64_t cur_q = detail::clamp_u64(cur_budget_u / quantum, min_q, max_q);
 
         PolicySample ps{};
         ps.observed_latency_us = obs_us;
-        ps.sample_count = sig_delta.count;
+        ps.sample_count = effective_samples;
         ps.utilization = util;
         ps.delta_overloaded = d_overload;
         ps.delta_deadline_expired = d_expired;
-        ps.current_limit = cur_budget_u;
-        ps.min_limit = static_cast<uint64_t>(cfg_.min_budget_bytes);
-        ps.max_limit = static_cast<uint64_t>(cfg_.max_budget_bytes);
+        ps.current_limit = cur_q;
+        ps.min_limit = min_q;
+        ps.max_limit = max_q;
 
-        const uint64_t raw_next = detail::clamp_u64(
-            policy_.compute(ps),
-            static_cast<uint64_t>(cfg_.min_budget_bytes),
-            static_cast<uint64_t>(cfg_.max_budget_bytes));
+        const uint64_t next_q = detail::clamp_u64(policy_.compute(ps), min_q, max_q);
+        constexpr uint64_t kMaxI64U = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+        const uint64_t raw_next =
+            (quantum > 1u && next_q > (kMaxI64U / quantum)) ? kMaxI64U : (next_q * quantum);
         const int64_t new_budget = detail::clamp_i64(
-            static_cast<int64_t>(raw_next), cfg_.min_budget_bytes, cfg_.max_budget_bytes);
+            static_cast<int64_t>(detail::clamp_u64(
+                raw_next,
+                static_cast<uint64_t>(cfg_.min_budget_bytes),
+                static_cast<uint64_t>(cfg_.max_budget_bytes))),
+            cfg_.min_budget_bytes,
+            cfg_.max_budget_bytes);
 
         const uint64_t raw_reserve = detail::mul_ratio_floor_sat(
             static_cast<uint64_t>(new_budget),
@@ -832,7 +1033,7 @@ public:
         out.new_budget_bytes = new_budget;
         out.new_fast_reserve_bytes = new_reserve;
         out.observed_latency_us = obs_us;
-        out.delta_samples = sig_delta.count;
+        out.delta_samples = effective_samples;
         out.delta_overloaded = d_overload;
         out.delta_deadline_expired = d_expired;
 
@@ -856,7 +1057,7 @@ public:
         stats_.max_limit = static_cast<uint64_t>(cfg_.max_budget_bytes);
         stats_.fast_reserve = static_cast<uint64_t>(new_reserve);
         stats_.observed_latency_us = obs_us;
-        stats_.delta_samples = sig_delta.count;
+        stats_.delta_samples = effective_samples;
         stats_.delta_overloaded = d_overload;
         stats_.delta_deadline_expired = d_expired;
         return out;

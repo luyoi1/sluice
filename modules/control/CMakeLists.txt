@@ -86,6 +86,7 @@ if(SLUICE_BUILD_TESTS)
     _sluice_control_add_test_pair(test_control_properties "tests/test_control_properties.cc")
     _sluice_control_add_test_pair(test_control_codel "tests/test_control_codel.cc")
     _sluice_control_add_test_pair(test_control_hedge_wfq "tests/test_control_hedge_wfq.cc")
+    _sluice_control_add_test_pair(test_control_v130 "tests/test_control_v130.cc")
 
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)

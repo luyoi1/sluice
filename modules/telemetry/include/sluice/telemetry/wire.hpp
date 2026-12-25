@@ -240,6 +240,136 @@ inline void write_varint_to(uint64_t val, SinkFn&& sink) {
     sink(tmp, n);
 }
 
+// Zero-heap Protobuf wire-format encoder writing directly into a caller-owned byte span.
+class FixedSpanWireWriter {
+public:
+    FixedSpanWireWriter() noexcept = default;
+    FixedSpanWireWriter(uint8_t* dst, std::size_t cap) noexcept
+        : dst_(dst), cap_(dst != nullptr ? cap : 0u) {}
+    FixedSpanWireWriter(char* dst, std::size_t cap) noexcept
+        : dst_(reinterpret_cast<uint8_t*>(dst)), cap_(dst != nullptr ? cap : 0u) {}
+
+    void reset() noexcept {
+        pos_ = 0u;
+        overflowed_ = false;
+    }
+
+    void reset(uint8_t* dst, std::size_t cap) noexcept {
+        dst_ = dst;
+        cap_ = (dst != nullptr) ? cap : 0u;
+        pos_ = 0u;
+        overflowed_ = false;
+    }
+
+    [[nodiscard]] const uint8_t* data() const noexcept { return dst_; }
+    [[nodiscard]] std::size_t size() const noexcept { return pos_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] std::size_t remaining() const noexcept { return (pos_ <= cap_) ? (cap_ - pos_) : 0u; }
+    [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+    [[nodiscard]] bool ok() const noexcept { return !overflowed_; }
+
+    void write_raw(const void* ptr, std::size_t len) noexcept {
+        if (len == 0u) {
+            return;
+        }
+        if (overflowed_ || dst_ == nullptr || ptr == nullptr || len > remaining()) {
+            overflowed_ = true;
+            return;
+        }
+        std::memcpy(dst_ + pos_, ptr, len);
+        pos_ += len;
+    }
+
+    void write_varint(uint64_t val) noexcept {
+        uint8_t tmp[10];
+        std::size_t n = 0u;
+        while (val >= 0x80u) {
+            tmp[n++] = static_cast<uint8_t>((val & 0x7Fu) | 0x80u);
+            val >>= 7u;
+        }
+        tmp[n++] = static_cast<uint8_t>(val);
+        write_raw(tmp, n);
+    }
+
+    void write_tag(uint32_t field_number, uint32_t wire_type) noexcept {
+        write_varint((static_cast<uint64_t>(field_number) << 3u) | (wire_type & 0x7u));
+    }
+
+    void write_uint64(uint32_t field_number, uint64_t val) noexcept {
+        write_tag(field_number, 0u);
+        write_varint(val);
+    }
+
+    void write_int64(uint32_t field_number, int64_t val) noexcept {
+        write_tag(field_number, 0u);
+        write_varint(static_cast<uint64_t>(val));
+    }
+
+    void write_uint32(uint32_t field_number, uint32_t val) noexcept {
+        write_tag(field_number, 0u);
+        write_varint(static_cast<uint64_t>(val));
+    }
+
+    void write_sint64(uint32_t field_number, int64_t val) noexcept {
+        write_tag(field_number, 0u);
+        const uint64_t mask = (val < 0) ? 0xFFFFFFFFFFFFFFFFULL : 0u;
+        write_varint((static_cast<uint64_t>(val) << 1u) ^ mask);
+    }
+
+    void write_bool(uint32_t field_number, bool val) noexcept {
+        write_tag(field_number, 0u);
+        write_varint(val ? 1u : 0u);
+    }
+
+    void write_fixed64_le(uint64_t val) noexcept {
+        uint8_t tmp[8];
+        for (int i = 0; i < 8; ++i) {
+            tmp[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xFFu);
+        }
+        write_raw(tmp, 8u);
+    }
+
+    void write_fixed64(uint32_t field_number, uint64_t val) noexcept {
+        write_tag(field_number, 1u);
+        write_fixed64_le(val);
+    }
+
+    void write_double(uint32_t field_number, double val) noexcept {
+        write_tag(field_number, 1u);
+        uint64_t bits = 0u;
+        std::memcpy(&bits, &val, sizeof(bits));
+        write_fixed64_le(bits);
+    }
+
+    void write_bytes(uint32_t field_number, const void* ptr, std::size_t len) noexcept {
+        write_tag(field_number, 2u);
+        write_varint(static_cast<uint64_t>(len));
+        write_raw(ptr, len);
+    }
+
+    void write_string(uint32_t field_number, std::string_view s) noexcept {
+        write_bytes(field_number, s.data(), s.size());
+    }
+
+    void write_message(uint32_t field_number, const FixedSpanWireWriter& sub) noexcept {
+        if (sub.overflowed()) {
+            overflowed_ = true;
+            return;
+        }
+        write_bytes(field_number, sub.data(), sub.size());
+    }
+
+    void write_trace_packet(const FixedSpanWireWriter& packet) noexcept {
+        write_message(1u, packet);
+    }
+
+private:
+    uint8_t*    dst_ = nullptr;
+    std::size_t cap_ = 0u;
+    std::size_t pos_ = 0u;
+    bool        overflowed_ = false;
+};
+
 } // namespace telemetry
 } // namespace sluice
 

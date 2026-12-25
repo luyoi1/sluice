@@ -1260,6 +1260,146 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
     return f.take();
 }
 
+// Zero-heap Prometheus text exposition formatter writing into a caller-owned char span.
+class SpanPrometheusWriter {
+public:
+    SpanPrometheusWriter() noexcept = default;
+    SpanPrometheusWriter(char* dst, std::size_t cap) noexcept
+        : dst_(dst), cap_(dst != nullptr ? cap : 0u) {}
+
+    void reset() noexcept {
+        pos_ = 0u;
+        overflowed_ = false;
+    }
+
+    [[nodiscard]] const char* data() const noexcept { return dst_; }
+    [[nodiscard]] std::size_t size() const noexcept { return pos_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return cap_; }
+    [[nodiscard]] std::size_t remaining() const noexcept { return (pos_ <= cap_) ? (cap_ - pos_) : 0u; }
+    [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+    [[nodiscard]] bool ok() const noexcept { return !overflowed_; }
+    [[nodiscard]] std::string_view view() const noexcept {
+        return (dst_ != nullptr) ? std::string_view(dst_, pos_) : std::string_view{};
+    }
+
+    void append(std::string_view s) noexcept {
+        if (s.empty()) {
+            return;
+        }
+        if (overflowed_ || dst_ == nullptr || s.size() > remaining()) {
+            overflowed_ = true;
+            return;
+        }
+        for (std::size_t i = 0u; i < s.size(); ++i) {
+            dst_[pos_ + i] = s[i];
+        }
+        pos_ += s.size();
+    }
+
+    void append_char(char c) noexcept {
+        if (overflowed_ || dst_ == nullptr || remaining() < 1u) {
+            overflowed_ = true;
+            return;
+        }
+        dst_[pos_++] = c;
+    }
+
+    void append_u64(uint64_t val) noexcept {
+        char buf[32];
+        const int n = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(val));
+        if (n > 0) {
+            append(std::string_view(buf, static_cast<std::size_t>(n)));
+        }
+    }
+
+    void append_double(double val) noexcept {
+        if (std::isnan(val)) {
+            append("NaN");
+            return;
+        }
+        if (std::isinf(val)) {
+            append(val < 0.0 ? "-Inf" : "+Inf");
+            return;
+        }
+        char buf[64];
+        const int n = std::snprintf(buf, sizeof(buf), "%.9g", val);
+        if (n <= 0) {
+            append_char('0');
+            return;
+        }
+        const std::size_t len = (static_cast<std::size_t>(n) < sizeof(buf))
+                                    ? static_cast<std::size_t>(n)
+                                    : (sizeof(buf) - 1u);
+        for (std::size_t i = 0u; i < len; ++i) {
+            append_char(buf[i] == ',' ? '.' : buf[i]);
+        }
+    }
+
+    void append_escaped_label(std::string_view val) noexcept {
+        for (char c : val) {
+            switch (c) {
+                case '\\': append("\\\\"); break;
+                case '"':  append("\\\""); break;
+                case '\n': append("\\n");  break;
+                default:   append_char(c); break;
+            }
+        }
+    }
+
+    void write_help_type(std::string_view name, std::string_view help, std::string_view type) noexcept {
+        append("# HELP ");
+        append(name);
+        append_char(' ');
+        append(help);
+        append_char('\n');
+        append("# TYPE ");
+        append(name);
+        append_char(' ');
+        append(type);
+        append_char('\n');
+    }
+
+    void write_sample_u64(std::string_view name,
+                          std::string_view label_key,
+                          std::string_view label_val,
+                          uint64_t val) noexcept {
+        append(name);
+        if (!label_key.empty()) {
+            append_char('{');
+            append(label_key);
+            append("=\"");
+            append_escaped_label(label_val);
+            append("\"}");
+        }
+        append_char(' ');
+        append_u64(val);
+        append_char('\n');
+    }
+
+    void write_sample_double(std::string_view name,
+                             std::string_view label_key,
+                             std::string_view label_val,
+                             double val) noexcept {
+        append(name);
+        if (!label_key.empty()) {
+            append_char('{');
+            append(label_key);
+            append("=\"");
+            append_escaped_label(label_val);
+            append("\"}");
+        }
+        append_char(' ');
+        append_double(val);
+        append_char('\n');
+    }
+
+private:
+    char*       dst_ = nullptr;
+    std::size_t cap_ = 0u;
+    std::size_t pos_ = 0u;
+    bool        overflowed_ = false;
+};
+
 } // namespace telemetry
 } // namespace sluice
 

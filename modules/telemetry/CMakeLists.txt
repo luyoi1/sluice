@@ -186,6 +186,14 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(telemetry_hdr_histogram PROPERTIES LABELS "mod_telemetry")
     _sluice_telemetry_set_win_dll_path(telemetry_hdr_histogram)
 
+    add_executable(test_telemetry_v130 tests/test_telemetry_v130.cc)
+    target_link_libraries(test_telemetry_v130 PRIVATE Sluice::telemetry Threads::Threads)
+    target_compile_definitions(test_telemetry_v130 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    _sluice_telemetry_no_exc_opts(test_telemetry_v130)
+    add_test(NAME telemetry_v130 COMMAND test_telemetry_v130)
+    set_tests_properties(telemetry_v130 PROPERTIES LABELS "mod_telemetry")
+    _sluice_telemetry_set_win_dll_path(telemetry_v130)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

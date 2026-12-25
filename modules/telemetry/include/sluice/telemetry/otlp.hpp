@@ -1389,6 +1389,89 @@ inline std::string encode_exponential_histogram(
                                         start_time_unix_ns, time_unix_ns);
 }
 
+// Zero-heap OTLP ExponentialHistogramDataPoint encoder targeting FixedSpanWireWriter.
+template <uint8_t S, uint8_t M>
+inline void encode_otlp_exponential_histogram_dp(
+    FixedSpanWireWriter& out,
+    const HdrHistogram<S, M>& hist,
+    uint64_t start_time_unix_nano,
+    uint64_t time_unix_nano) noexcept {
+    using HistT = HdrHistogram<S, M>;
+    constexpr unsigned kScale = (S > 0u) ? static_cast<unsigned>(S - 1u) : 0u;
+    constexpr std::size_t kMaxExpBuckets =
+        static_cast<std::size_t>(M) * (std::size_t{1u} << kScale) + 8u;
+    const double scale_factor = static_cast<double>(uint64_t{1u} << kScale);
+    const uint64_t zero_count = hist.bucket_count(0u);
+
+    auto map_bucket_k = [&](std::size_t idx) noexcept -> int32_t {
+        const double v = static_cast<double>(HistT::bucket_midpoint(idx));
+        const double x = std::log2(v) * scale_factor;
+        return static_cast<int32_t>(std::ceil(x)) - 1;
+    };
+
+    bool has_pos = false;
+    int32_t min_k = 0;
+    int32_t max_k = 0;
+    uint64_t total_count = zero_count;
+    for (std::size_t i = 1u; i < HistT::kBucketCount; ++i) {
+        const uint64_t c = hist.bucket_count(i);
+        if (c == 0u) {
+            continue;
+        }
+        total_count += c;
+        const int32_t k = map_bucket_k(i);
+        if (!has_pos) {
+            min_k = k;
+            max_k = k;
+            has_pos = true;
+        } else {
+            if (k < min_k) min_k = k;
+            if (k > max_k) max_k = k;
+        }
+    }
+
+    out.write_fixed64(2u, start_time_unix_nano);
+    out.write_fixed64(3u, time_unix_nano);
+    out.write_fixed64(4u, total_count);
+    out.write_double(5u, static_cast<double>(hist.sum()));
+    out.write_sint64(6u, static_cast<int64_t>(kScale));
+    out.write_fixed64(7u, zero_count);
+
+    if (has_pos) {
+        const std::size_t span = static_cast<std::size_t>(max_k - min_k) + 1u;
+        const std::size_t eff_span = (span <= kMaxExpBuckets) ? span : kMaxExpBuckets;
+        uint64_t pos_counts[kMaxExpBuckets]{};
+        for (std::size_t i = 1u; i < HistT::kBucketCount; ++i) {
+            const uint64_t c = hist.bucket_count(i);
+            if (c == 0u) {
+                continue;
+            }
+            const int32_t k = map_bucket_k(i);
+            const std::size_t rel = static_cast<std::size_t>(k - min_k);
+            if (rel < eff_span) {
+                pos_counts[rel] += c;
+            }
+        }
+
+        uint8_t packed_buf[kMaxExpBuckets * 10u]{};
+        FixedSpanWireWriter packed_w(packed_buf, sizeof(packed_buf));
+        for (std::size_t i = 0u; i < eff_span; ++i) {
+            packed_w.write_varint(pos_counts[i]);
+        }
+
+        uint8_t buckets_buf[kMaxExpBuckets * 10u + 32u]{};
+        FixedSpanWireWriter buckets_w(buckets_buf, sizeof(buckets_buf));
+        buckets_w.write_sint64(1u, static_cast<int64_t>(min_k));
+        buckets_w.write_bytes(2u, packed_w.data(), packed_w.size());
+        out.write_message(8u, buckets_w);
+    }
+
+    if (total_count > 0u) {
+        out.write_double(12u, static_cast<double>(hist.min_value()));
+        out.write_double(13u, static_cast<double>(hist.max_value()));
+    }
+}
+
 } // namespace telemetry
 } // namespace sluice
 

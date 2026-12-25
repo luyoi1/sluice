@@ -148,6 +148,25 @@ struct AdaptiveControllerSnapshot {
     uint64_t total_throttled = 0u;
 };
 
+struct WeightedFairQuotaSnapshot {
+    uint64_t total_units_per_sec = 0u;
+    uint64_t shared_burst_units = 0u;
+    uint32_t registered_tenants = 0u;
+    bool     work_conserving = true;
+    uint64_t total_acquired_units = 0u;
+    uint64_t total_borrowed_units = 0u;
+    uint64_t total_rejected_requests = 0u;
+};
+
+struct TaskGroupSnapshot {
+    uint32_t group_id = 0u;
+    uint32_t active_tasks = 0u;
+    uint64_t completed_tasks = 0u;
+    uint64_t cancelled_tasks = 0u;
+    bool     cancelled = false;
+    bool     has_error = false;
+};
+
 struct CodelShedderSnapshot {
     bool     dropping = false;
     uint32_t drop_count = 0u;

@@ -116,6 +116,10 @@ Compile-time selection on Linux: `-DSLUICE_NET_LINUX_BACKEND=EPOLL` (default) vs
 | **256 KiB Echo** (`5k msgs`, [`v110`](../benchmarks/v110_linux_benchmark.md) §1.1) | 9,139 msg/s (`4,569 MB/s`) | **9,176 msg/s** (`4,588 MB/s`) | — | 4,967 msg/s *(1-inflight loopback)* | Memory-bandwidth bound (~4.59 GB/s); either `epoll` or `io_uring` |
 | **High-FD `suspend`/`resume` Burst** (`65,536 FDs`, [`v100`](../benchmarks/v100_linux_benchmark.md) §4.2) | `0.42 µs` / `0.69 µs` per op | **`0.03 µs` / `0.06 µs` per op** (**11×–14× faster**) | — | — | **Use `io_uring`** for aggressive backpressure throttling |
 
+**`IORING_SETUP_DEFER_TASKRUN` tuning (`v1.1.1` / `v1.2.0` measured in [`v111_perf_diagnosis.md`](../benchmarks/v111_perf_diagnosis.md) & [`v120_linux_benchmark.md`](../benchmarks/v120_linux_benchmark.md) §1):**
+- **Small-message RPC (`<= 16 KiB`)**: Keep `UringTuningConfig::enable_single_issuer_defer = true` (default) — delivers **`+44.4%`** at `C=8` (`60,195` vs `41,688 msg/s`) and **`+27.5%`** at `C=1,000` (`35,290` vs `27,688 msg/s`) with `IORING_REGISTER_RING_FDS` and multishot scaling up to `65,535` concurrent slots.
+- **Large-payload bulk streaming (`>= 64 KiB`, multi-connection)**: Set `cfg.uring_tuning.enable_single_issuer_defer = false` (or `SLUICE_NET_URING_DISABLE_DEFER=1`) — delivers **`+27.1%`** at `C=32` and **`+41.6%`** at `C=256` (`7,039` vs `4,971 msg/s`, `-29.1%` P99) while keeping `FIXED_FILES`, `MSG_RING`, `MULTISHOT`, and `REGISTER_RING_FDS` active.
+
 **When to choose `SEND_ZC` (`IORING_OP_SEND_ZC`):**
 - **Do NOT use** for small frames (`4 KiB`) or single-connection ping-pong loopback: the mandatory second `IORING_CQE_F_NOTIF` page-unpin completion dominates round-trip cost.
 - **DO use** for large outbound transfers (`>= 64 KiB`) on real NICs with DMA and high-concurrency streaming where avoiding kernel-copy CPU outweighs the extra CQE notification.
@@ -125,24 +129,24 @@ Compile-time selection on Linux: `-DSLUICE_NET_LINUX_BACKEND=EPOLL` (default) vs
 
 ---
 
-## 6. Cross-Process IPC (`Sluice::ipc`) Applicability Boundaries
+## 6. Cross-Process Zero-Copy IPC (`Sluice::ipc` / Python `sluice.ipc` / Rust `sluice-ipc`)
 
-`Sluice::ipc` (`-DSLUICE_BUILD_MODULE_IPC=ON`) provides a zero-dependency, lock-free SPSC shared-memory ring (`ShmRing`, 256 B cache-line-isolated header) with optional Linux cross-process `FUTEX_WAIT`/`FUTEX_WAKE` and `ByteGate` / `OrderedCommitter` bridges (`IpcGateBridge`, `IpcCommitterPump`).
+`Sluice::ipc` (`-DSLUICE_BUILD_MODULE_IPC=ON`) provides a zero-dependency, lock-free SPSC shared-memory ring (`ShmRing`, 256 B cache-line-isolated header with Line 3 peer liveness metadata) plus an isolated 29-symbol C99 facade (`libsluice_ipc` / `<sluice/ipc/ipc_c.h>`), 48-byte `SCM_RIGHTS` UDS handshake (`ShmHandshakeMsg`), zero-thread OS crash detection (`PeerLivenessProbe`), `IpcWakeChannel`, `IpcGateBridge`, and `AntiHolCommitterPump` / `IpcCommitterPump`. The wire protocol interoperates zero-copy across **C++ (`Sluice::ipc`)**, **Python (`sluice.ipc` with Arrow PyCapsule `__arrow_c_array__` & DLPack `__dlpack__`)**, and **pure Rust (`sluice-ipc` crate, zero C++ deps)**.
 
-**Measured Linux performance ([`v110_linux_benchmark.md`](../benchmarks/v110_linux_benchmark.md) §4):**
-- **Streaming**: **6.689 Mops/s** (`64 B`), **6.677 Mops/s / 25.47 GiB/s** (`4 KiB`), **5.774 Mops/s / 352.42 GiB/s** (`64 KiB`, zero-copy ring view).
-- **Ping-pong RTT**: P50/P99 = **651 / 787 ns** (`64 B`) and **634 / 880 ns** (`4 KiB`).
+**Measured cross-process Linux performance ([`v120_linux_benchmark.md`](../benchmarks/v120_linux_benchmark.md) §3, two OS processes):**
+- **64 KiB Streaming**: C++ **`190.40 GiB/s`** (`3.12 Mops/s`), pure Rust **`82.95 GiB/s`** (`1.36 Mops/s`), Python **`26.64 GiB/s`** (`0.44 Mops/s`) — vs POSIX `pipe` (`0.66 GiB/s`) and `AF_UNIX` UDS (`0.25 GiB/s`).
+- **64 B Ping-Pong RTT (P50)**: C++ **`492 ns`**, Rust **`664 ns`**, Python **`1,462 ns`**.
 
 **Use `Sluice::ipc` when:**
-- Two co-located processes need sub-microsecond latency or multi-GiB/s zero-copy framing (e.g. sidecar/worker isolation, media/ML pipeline stages, sandboxed parsers).
-- You want `ByteGate` memory-budget enforcement (`IpcGateBridge`) or strict ordinal reordering (`IpcCommitterPump`) across process boundaries.
+- Two co-located processes (C++/C++, C++/Python, C++/Rust, or Python/Rust) need sub-microsecond latency or multi-GiB/s zero-copy framing (e.g. sidecar/worker isolation, AI/ML Arrow/DLPack tensor pipelines, sandboxed parsers).
+- You want `ByteGate` memory-budget enforcement (`IpcGateBridge`) or anti-HOL ordinal reordering (`AntiHolCommitterPump` / `IpcCommitterPump`) across process boundaries.
 
 **Do NOT use `Sluice::ipc` directly when (see [`modules/ipc/KNOWN_LIMITATIONS.md`](../../modules/ipc/KNOWN_LIMITATIONS.md)):**
 - **Multiple concurrent producers or consumers share one ring**: `ShmRing` is strictly **SPSC**; allocate one ring pair per worker or serialize externally.
 - **Frames exceed `data_capacity / 2 - 8` bytes**: Contiguous wraparound (`kFrameFlagSkipWrap`) caps single-frame payload at half the ring data capacity minus the 8 B header.
-- **Automatic peer-death detection is required without OS supervision**: `Sluice::ipc` spawns zero watchdog threads; pair bounded `wait_readable(timeout_ns)` / `wait_writable(min_free, timeout_ns)` with `waitpid` / `pidfd` / pipe EOF.
 - **Untrusted peers must not cause payload TOCTOU**: Header tampering is validated fail-closed (`Error::internal`, zero OOB/UB), but a peer can still mutate payload bytes after publishing; copy and validate untrusted payloads before use.
-- **Non-Linux blocking wakeups**: macOS and Windows fall back from `SYS_futex` to bounded yield + short sleep polling.
+- **Orphaned peer recovery without supervision**: `Sluice::ipc` spawns zero watchdog threads; pair `PeerLivenessProbe` (`pidfd_open`/`EVFILT_PROC`/`OpenProcess`, attachable to `NetLoop` via `native_fd()`) or bounded `wait_readable`/`wait_writable` with `reset_epoch()` after confirming quiescence.
+- **Non-Linux blocking wakeups**: macOS and Windows fall back from `SYS_futex` to bounded yield + short sleep polling (or use `IpcWakeChannel` / `AsyncShmRing` with `eventfd`/`pipe` for event-loop integration).
 
 ---
 

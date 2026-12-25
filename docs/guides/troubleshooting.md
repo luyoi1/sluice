@@ -144,11 +144,13 @@ ccfg.max_window_watches = 256;     // default 16 inline slots (0 extra alloc); r
 | Variable | Component | Effect |
 | :--- | :--- | :--- |
 | `SLUICE_NET_URING_FORCE_LEGACY=1` | `Sluice::net` (`io_uring`) | Forces legacy `IORING_SETUP_CLAMP` ring setup and disables all modern features (`DEFER_TASKRUN`, `MSG_RING`, `FIXED_FILES`, multishot). Sampled once in `Reactor::init()`. |
-| `SLUICE_NET_URING_DISABLE_DEFER=1` | `Sluice::net` (`io_uring`) | Disables `IORING_SETUP_SINGLE_ISSUER \| IORING_SETUP_DEFER_TASKRUN` while keeping other probed features. |
+| `SLUICE_NET_URING_DISABLE_DEFER=1` | `Sluice::net` (`io_uring`) | Disables `IORING_SETUP_SINGLE_ISSUER \| IORING_SETUP_DEFER_TASKRUN` while keeping `FIXED_FILES`, `MSG_RING`, `MULTISHOT`, and `REGISTER_RING_FDS` active (programmatic equivalent: `UringTuningConfig::enable_single_issuer_defer = false`). Recommended for `>= 64 KiB` multi-connection bulk streaming (`+27.1%–+41.6%` tput); keep default `true` for `<= 16 KiB` RPC (`+27.5%–+44.4%` tput). |
 | `SLUICE_NET_URING_DISABLE_MSG_RING=1` | `Sluice::net` (`io_uring`) | Forces `eventfd` `POLL_ADD` cross-thread wake instead of `IORING_REGISTER_SEND_MSG_RING`. |
 | `SLUICE_NET_URING_DISABLE_FIXED_FILES=1` | `Sluice::net` (`io_uring`) | Disables `IORING_REGISTER_FILES` fixed descriptor table (uses raw OS fds). |
 | `SLUICE_NET_URING_DISABLE_MULTISHOT=1` | `Sluice::net` (`io_uring`) | Disables `IORING_ACCEPT_MULTISHOT` and `IORING_RECV_MULTISHOT` (falls back to single-shot). |
 | `SLUICE_LIB_DIR` / `SLUICE_STATIC` | Rust `sluice-sys` (`build.rs`) | Points Cargo to a prebuilt `libsluice` directory (overrides `pkg-config` and `--features vendored`); set `SLUICE_STATIC=1` to link statically. |
+
+> **Cross-process IPC peer crash recovery (`Sluice::ipc` / `sluice.ipc` / `sluice-ipc`):** `ShmRing` spawns zero watchdog threads. Use `PeerLivenessProbe` (`pidfd_open`/`EVFILT_PROC`/`OpenProcess`) and `ShmRing::register_peer()` / `touch_heartbeat()` to detect dead peers; once quiescence is confirmed, call `ShmRing::reset_epoch()` to clear data pointers, close bits, and Line 3 peer metadata atomically before re-attaching a replacement worker. For Python `sluice.ipc`, ensure all exported `memoryview` / Arrow / DLPack views are released (`export_view_count == 0`) before `commit()` / `consume()` / `close()`.
 
 ### 3.2 Key Compile-Time Macros & CMake Flags
 

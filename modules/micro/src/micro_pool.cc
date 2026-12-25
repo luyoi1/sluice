@@ -4,6 +4,7 @@
 
 #include "micro_cgroup.h"
 #include "micro_fork_guard.h"
+#include "micro_numa.h"
 #include "micro_parker.h"
 
 #include <atomic>
@@ -210,6 +211,7 @@ struct alignas(kMicroCacheLineBytes) MicroWorker {
     // Thread handle metadata
     OsThreadHandle thread_handle{};
     bool thread_started = false;
+    int32_t pinned_cpu = -1;
     WorkerThreadStartArg start_arg{};
 };
 
@@ -223,8 +225,10 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     uint32_t lifo_streak_limit = 0u;
     uint32_t max_searchers = 1u;
     bool macos_qos = true;
+    bool numa_local_steal = true;
     uint64_t create_fork_gen = 0u;
     uint64_t create_pid = 0u;
+    MicroNumaWorkerGroups numa_groups{};
 
     MicroWorker* workers = nullptr;
     AtomicMicroSlot* deque_slots_buf = nullptr;
@@ -621,36 +625,70 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         return false;
     }
 
+    bool try_steal_from_victim(uint32_t self_w,
+                               uint32_t victim,
+                               MicroTask& out,
+                               bool push_extras_to_self) noexcept {
+        if (push_extras_to_self) {
+            MicroTask buf[16]{};
+            const std::size_t n = workers[victim].deque.steal_batch(buf, 16u);
+            if (n > 0u) {
+                out = buf[0];
+                if (n > 1u) {
+                    const std::size_t pushed = workers[self_w].deque.try_push_batch(&buf[1], n - 1u);
+                    if (pushed < (n - 1u)) {
+                        for (std::size_t k = 1u + pushed; k < n; ++k) {
+                            execute_task(self_w, buf[k]);
+                        }
+                    }
+                }
+                owner_inc(workers[self_w].stat_steals_succeeded, n);
+                return true;
+            }
+            return false;
+        }
+        return workers[victim].deque.steal(out) == StealStatus::success;
+    }
+
     bool try_steal_from_any(uint32_t self_w, uint64_t& rng, MicroTask& out, bool push_extras_to_self) noexcept {
         if (worker_count <= 1u) {
             return false;
         }
+        // Pass 1: NUMA-local-first stealing (0 extra overhead on single-NUMA hosts).
+        const bool use_numa_pass =
+            (self_w < worker_count && numa_local_steal && numa_groups.node_count > 1u);
+        uint32_t my_node = 0u;
+        if (SLUICE_MICRO_UNLIKELY(use_numa_pass)) {
+            my_node = numa_groups.worker_node[self_w];
+            const uint32_t base = numa_groups.node_offset[my_node];
+            const uint32_t len = numa_groups.node_offset[my_node + 1u] - base;
+            if (len > 1u) {
+                const uint32_t local_start = static_cast<uint32_t>(xorshift64star(rng) % len);
+                for (uint32_t off = 0u; off < len; ++off) {
+                    const uint32_t victim =
+                        numa_groups.node_workers[base + ((local_start + off) % len)];
+                    if (victim == self_w) {
+                        continue;
+                    }
+                    if (try_steal_from_victim(self_w, victim, out, push_extras_to_self)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Pass 2: Remote fallback (or full table when single-NUMA / external helper).
         const uint32_t start = static_cast<uint32_t>(xorshift64star(rng) % worker_count);
         for (uint32_t off = 0u; off < worker_count; ++off) {
             const uint32_t victim = (start + off) % worker_count;
             if (victim == self_w) {
                 continue;
             }
-            if (push_extras_to_self) {
-                MicroTask buf[16]{};
-                const std::size_t n = workers[victim].deque.steal_batch(buf, 16u);
-                if (n > 0u) {
-                    out = buf[0];
-                    if (n > 1u) {
-                        const std::size_t pushed = workers[self_w].deque.try_push_batch(&buf[1], n - 1u);
-                        if (pushed < (n - 1u)) {
-                            for (std::size_t k = 1u + pushed; k < n; ++k) {
-                                execute_task(self_w, buf[k]);
-                            }
-                        }
-                    }
-                    owner_inc(workers[self_w].stat_steals_succeeded, n);
-                    return true;
-                }
-            } else {
-                if (workers[victim].deque.steal(out) == StealStatus::success) {
-                    return true;
-                }
+            if (SLUICE_MICRO_UNLIKELY(use_numa_pass) &&
+                numa_groups.worker_node[victim] == my_node) {
+                continue;
+            }
+            if (try_steal_from_victim(self_w, victim, out, push_extras_to_self)) {
+                return true;
             }
         }
         return false;
@@ -717,6 +755,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             micro_set_thread_qos_user_initiated();
         }
         MicroWorker& me = workers[w];
+        if (me.pinned_cpu >= 0) {
+            (void)micro_pin_current_thread_cpu(static_cast<uint32_t>(me.pinned_cpu));
+        }
         const uint32_t wi = w >> 6;
         const uint64_t bit = uint64_t{1u} << (w & 63u);
 
@@ -1583,6 +1624,10 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
         cfg.inbox_capacity > kMaxQueueCapacity) {
         return cxx::Error::invalid_arg;
     }
+    if (cfg.pin_cpu_count > 0u &&
+        (cfg.pin_cpu_ids == nullptr || cfg.pin_cpu_count > detail::kMaxNumaCpuMap)) {
+        return cxx::Error::invalid_arg;
+    }
 
     if (!detail::micro_fork_ensure_registered()) {
         return cxx::Error::internal;
@@ -1613,6 +1658,7 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
     }
     impl->max_searchers = ms;
     impl->macos_qos = cfg.macos_user_initiated_qos;
+    impl->numa_local_steal = cfg.numa_local_steal;
     impl->create_fork_gen = fork_gen;
     impl->create_pid = pid;
 
@@ -1647,6 +1693,7 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
         ::new (&impl->inbox_slots_buf[i]) MpscSlot();
     }
 
+    uint32_t worker_cpus[kMaxMicroWorkers]{};
     impl->workers = static_cast<detail::MicroWorker*>(workers_mem);
     for (uint32_t i = 0u; i < wc; ++i) {
         ::new (&impl->workers[i]) detail::MicroWorker();
@@ -1660,7 +1707,30 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
         impl->workers[i].rng_state =
             (static_cast<uint64_t>(i) + 1u) * 0x9E3779B97F4A7C15ULL ^
             reinterpret_cast<std::uintptr_t>(impl);
+        if (cfg.pin_cpu_ids != nullptr && cfg.pin_cpu_count > 0u) {
+            const uint32_t cpu = cfg.pin_cpu_ids[i % cfg.pin_cpu_count];
+            impl->workers[i].pinned_cpu =
+                (cpu <= static_cast<uint32_t>(INT32_MAX)) ? static_cast<int32_t>(cpu) : -1;
+            worker_cpus[i] = cpu;
+        } else {
+            impl->workers[i].pinned_cpu = -1;
+            worker_cpus[i] = i;
+        }
         impl->workers[i].start_arg = WorkerThreadStartArg{impl, i};
+    }
+
+    if (cfg.numa_local_steal && wc > 1u) {
+        uint32_t cpu_to_node[detail::kMaxNumaCpuMap]{};
+        const uint32_t discovered_nodes =
+            detail::micro_detect_cpu_numa_map(cpu_to_node, detail::kMaxNumaCpuMap);
+        if (discovered_nodes > 1u) {
+            impl->numa_groups = detail::micro_build_numa_groups(
+                wc, worker_cpus, cpu_to_node, detail::kMaxNumaCpuMap);
+        } else {
+            impl->numa_groups.node_count = 1u;
+        }
+    } else {
+        impl->numa_groups.node_count = 1u;
     }
 
     bool spawn_ok = true;

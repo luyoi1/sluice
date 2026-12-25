@@ -28,6 +28,7 @@ ALLOWED_SLUICE_HEADERS = {
     "sluice/cxx/gate.hpp",
     "sluice/cxx/cq.hpp",
     "sluice/cxx/group.hpp",
+    "sluice/execution.hpp",
 }
 
 HEADER_RANK = {
@@ -40,6 +41,8 @@ HEADER_RANK = {
     "sluice/micro/sharded_byte_cache.hpp": 3,
     "sluice/micro/bridge.hpp": 4,
     "sluice/micro/coro_offload.hpp": 4,
+    "sluice/micro/execution_scheduler.hpp": 5,
+    "sluice/micro/telemetry_adapter.hpp": 5,
     "sluice/micro.hpp": 5,
 }
 

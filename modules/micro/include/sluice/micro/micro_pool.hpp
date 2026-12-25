@@ -41,8 +41,14 @@ public:
     constexpr MicroPoolRef() noexcept = default;
     constexpr MicroPoolRef(std::nullptr_t) noexcept {}
 
-    [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
-    [[nodiscard]] explicit operator bool() const noexcept { return impl_ != nullptr; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return impl_ != nullptr; }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return impl_ != nullptr; }
+    [[nodiscard]] constexpr bool operator==(const MicroPoolRef& other) const noexcept {
+        return impl_ == other.impl_;
+    }
+    [[nodiscard]] constexpr bool operator!=(const MicroPoolRef& other) const noexcept {
+        return impl_ != other.impl_;
+    }
 
     [[nodiscard]] cxx::Status try_post(MicroTask task) const noexcept;
     [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_post_batch(

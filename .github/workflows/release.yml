@@ -58,7 +58,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          STAGE_NAME="sluice-${TAG}-${PLATFORM}"
+          SAFE_TAG="${TAG//\//-}"
+          STAGE_NAME="sluice-${SAFE_TAG}-${PLATFORM}"
           STAGE_DIR="${RUNNER_TEMP}/${STAGE_NAME}"
           rm -rf "${STAGE_DIR}" dist
           mkdir -p dist
@@ -85,7 +86,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
-          $stageName = "sluice-$tag-$($env:PLATFORM)"
+          $safeTag = $tag -replace '/', '-'
+          $stageName = "sluice-$safeTag-$($env:PLATFORM)"
           $stageDir = Join-Path $env:RUNNER_TEMP $stageName
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir, dist
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -126,9 +128,10 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          SAFE_TAG="${TAG//\//-}"
           mkdir -p dist
           python3 tools/generate_sbom.py --self-test
-          python3 tools/generate_sbom.py --output "dist/sluice-${TAG}.cdx.json"
+          python3 tools/generate_sbom.py --output "dist/sluice-${SAFE_TAG}.cdx.json"
 
       - name: Upload CycloneDX SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -170,12 +173,14 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           # Zero static secrets: uses built-in GITHUB_TOKEN + OIDC attestations.
           # Optional OIDC Trusted Publishers (PyPI / crates.io) can be triggered once draft is reviewed.
           gh release create "${TAG}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --draft \
             --verify-tag \
             --generate-notes \

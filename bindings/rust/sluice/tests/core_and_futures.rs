@@ -818,3 +818,82 @@ fn test_sluice_1_9_options_watch_ex_batch_and_cq_quiesce() {
     eng.close(2_000).unwrap();
 }
 
+#[test]
+fn test_gate_acquire_future_duplicate_poll_returns_invalid_arg() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(
+        &eng,
+        GateOptions {
+            total_bytes: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let waker = Waker::from(Arc::new(NoopWaker));
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. Immediate grant fast-path (SLC_OK): second poll must return SLC_ERR_INVALID_ARG
+    //    and never fabricate a duplicate Lease.
+    {
+        let mut fut = pin!(gate.acquire_async(40, LaneClass::Fast, 1));
+        let first = fut.as_mut().poll(&mut cx);
+        let lease = match first {
+            Poll::Ready(Ok(l)) => l,
+            other => panic!("expected immediate Ready(Ok(Lease)), got {:?}", other.is_ready()),
+        };
+        assert_eq!(gate.stats().unwrap().active_leases, 1);
+
+        let second = fut.as_mut().poll(&mut cx);
+        match second {
+            Poll::Ready(Err(e)) => assert_eq!(e.code, sluice_sys::SLC_ERR_INVALID_ARG),
+            Poll::Ready(Ok(_)) => panic!("duplicate poll must not return a second Lease"),
+            Poll::Pending => panic!("duplicate poll must not return Pending"),
+        }
+        assert_eq!(gate.stats().unwrap().active_leases, 1);
+        drop(lease);
+        assert_eq!(gate.stats().unwrap().active_leases, 0);
+    }
+
+    // 2. Async pending path (SLC_PENDING -> STATE_DONE): second poll must return
+    //    SLC_ERR_INVALID_ARG and never duplicate the granted raw lease token.
+    {
+        let blocker = gate.try_acquire(100, LaneClass::Fast, 2).unwrap().unwrap();
+        let flag = Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let async_waker = Waker::from(Arc::clone(&flag));
+        let mut async_cx = Context::from_waker(&async_waker);
+
+        let mut fut = pin!(gate.acquire_async(60, LaneClass::Fast, 3));
+        assert!(fut.as_mut().poll(&mut async_cx).is_pending());
+
+        drop(blocker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !flag.0.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(flag.0.load(std::sync::atomic::Ordering::Acquire));
+
+        let lease = match fut.as_mut().poll(&mut async_cx) {
+            Poll::Ready(Ok(l)) => l,
+            other => panic!("expected async Ready(Ok(Lease)), got ready={}", other.is_ready()),
+        };
+        assert_eq!(gate.stats().unwrap().active_leases, 1);
+
+        match fut.as_mut().poll(&mut async_cx) {
+            Poll::Ready(Err(e)) => assert_eq!(e.code, sluice_sys::SLC_ERR_INVALID_ARG),
+            Poll::Ready(Ok(_)) => panic!("duplicate poll after STATE_DONE must not return a second Lease"),
+            Poll::Pending => panic!("duplicate poll after STATE_DONE must not return Pending"),
+        }
+        assert_eq!(gate.stats().unwrap().active_leases, 1);
+        drop(lease);
+        assert_eq!(gate.stats().unwrap().active_leases, 0);
+    }
+
+    drop(gate);
+    eng.close(2_000).unwrap();
+}
+

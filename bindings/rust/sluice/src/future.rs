@@ -242,7 +242,11 @@ impl<'g> GateAcquireFuture<'g> {
 
     #[inline]
     unsafe fn finish_ready(this: *mut Self) -> Poll<Result<Lease<'g>>> {
-        *(*ptr::addr_of!((*this).consumed)).get() = true;
+        let consumed = (*ptr::addr_of!((*this).consumed)).get();
+        if *consumed {
+            return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
+        }
+        *consumed = true;
         let ec = *(*ptr::addr_of!((*this).result_ec)).get();
         let tok = *(*ptr::addr_of!((*this).result_lease)).get();
         let gate = *ptr::addr_of!((*this).gate);

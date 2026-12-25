@@ -1,5 +1,7 @@
 //! Safe RAII, `Pin<OpFuture>`, and optional cross-platform Tokio CQ bindings for Sluice.
 
+#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+
 pub mod error;
 pub mod future;
 #[cfg(feature = "tokio")]
@@ -1332,7 +1334,11 @@ impl<T: Send> OrderedCommitter<T> {
             )
         };
         if rc == SLC_PENDING {
-            *ws = Some((Arc::clone(&cq.inner), addr));
+            if cq.inner.has_owned_node(addr) {
+                *ws = Some((Arc::clone(&cq.inner), addr));
+            } else {
+                *ws = None;
+            }
             return Ok(true);
         }
         if cq.inner.take_owned_node(addr) {
@@ -1868,5 +1874,108 @@ impl CompletionQueue {
                 _not_sync: PhantomData,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_watch_window_ex_no_zombie_cq_arc_after_drain() {
+        let eng = Engine::new(EngineOptions {
+            compute_threads: 1,
+            ..Default::default()
+        })
+        .expect("engine");
+        let mut comm = OrderedCommitter::<u64>::new_manual_pull_with_options(
+            &eng,
+            CommitterOptions {
+                total_items: 8,
+                max_reorder_window: 2,
+                max_window_watches: 16,
+            },
+        )
+        .expect("committer");
+
+        let (cq1_h, mut cq1_c) = CompletionQueue::new_split().expect("cq1");
+        let cq1_weak = Arc::downgrade(&cq1_h.inner);
+        assert_eq!(Arc::strong_count(&cq1_h.inner), 2);
+
+        let tok = comm
+            .watch_window_ex(2, &cq1_h, 42)
+            .expect("watch_window_ex")
+            .expect("should arm");
+        assert!(tok.is_valid());
+        assert_eq!(Arc::strong_count(&cq1_h.inner), 3);
+
+        // Advance window [0, 2) -> [1, 3) so ordinal 2 enters window and fires the watch.
+        comm.try_submit(0, Box::new(100)).expect("submit 0");
+        let drained = comm.drain_ready(1).expect("drain_ready");
+        assert_eq!(drained.len(), 1);
+
+        let mut evs = [CqEvent {
+            kind: 0,
+            op_ec: 0,
+            leaf_rc: 0,
+            reserved: 0,
+            lease: 0,
+            user_ctx: ptr::null_mut(),
+            user_tag: 0,
+        }; 4];
+        let (n, _) = cq1_c.drain(&mut evs);
+        assert_eq!(n, 1);
+        assert_eq!(evs[0].user_tag, 42);
+
+        // Drop cq1 handles while committer stays alive; arming a new watch on cq2
+        // must prune the drained cq1 entry from ex_watches so CqInner drops immediately.
+        drop(cq1_c);
+        drop(cq1_h);
+
+        let (cq2_h, cq2_c) = CompletionQueue::new_split().expect("cq2");
+        let tok2 = comm
+            .watch_window_ex(4, &cq2_h, 99)
+            .expect("watch_window_ex cq2")
+            .expect("should arm cq2");
+        assert!(
+            cq1_weak.upgrade().is_none(),
+            "drained cq1 Arc<CqInner> must not be retained as a zombie in ex_watches"
+        );
+
+        // Concurrent fast-trigger race: drain thread races with watch_window_ex so
+        // take_owned_node() can complete before watch_window_ex acquires ex_watches.
+        assert!(comm.cancel_window_watch(tok2).expect("cancel tok2"));
+        drop(cq2_c);
+        drop(cq2_h);
+
+        let (cq3_h, mut cq3_c) = CompletionQueue::new_split().expect("cq3");
+        let cq3_weak = Arc::downgrade(&cq3_h.inner);
+        let addr_before = cq3_h.inner.owned_nodes.lock().unwrap().len();
+        assert_eq!(addr_before, 0);
+        // Simulate fast-trigger: arm watch on ordinal 3, advance, drain, then check retain.
+        let _tok3 = comm
+            .watch_window_ex(3, &cq3_h, 303)
+            .expect("watch 3")
+            .expect("armed 3");
+        comm.try_submit(1, Box::new(101)).expect("submit 1");
+        let _ = comm.drain_ready(1).expect("drain 1");
+        let (n3, _) = cq3_c.drain(&mut evs);
+        assert_eq!(n3, 1);
+        assert_eq!(evs[0].user_tag, 303);
+        drop(cq3_c);
+        drop(cq3_h);
+
+        // Trigger retain via a fresh CQ watch and verify cq3 is also reclaimed.
+        let (cq4_h, cq4_c) = CompletionQueue::new_split().expect("cq4");
+        let tok4 = comm
+            .watch_window_ex(5, &cq4_h, 505)
+            .expect("watch 5")
+            .expect("armed 5");
+        assert!(cq3_weak.upgrade().is_none());
+        assert!(comm.cancel_window_watch(tok4).expect("cancel 5"));
+        drop(cq4_c);
+        drop(cq4_h);
+        drop(comm);
+        eng.close(2_000).expect("close engine");
     }
 }

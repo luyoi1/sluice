@@ -263,7 +263,7 @@ pub type slc_timer_fire_fn_t =
     Option<unsafe extern "C" fn(user_ctx: *mut c_void, ec: slc_err_t, user_tag: u64)>;
 
 /* --------------------------------------------------------------------------
- * 22 Public #[repr(C)] Structs
+ * 24 Public #[repr(C)] Structs
  * -------------------------------------------------------------------------- */
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -930,7 +930,7 @@ extern "C" {
     pub fn slc_abi_version() -> u32;
     pub fn slc_err_str(code: slc_err_t) -> *const c_char;
 
-    // Initializers (8)
+    // Initializers (11)
     pub fn slc_engine_options_init(opts: *mut slc_engine_options_t, opts_size: usize) -> slc_err_t;
     pub fn slc_slot_workspace_ops_init(
         ops: *mut slc_slot_workspace_ops_t,
@@ -949,7 +949,7 @@ extern "C" {
     ) -> slc_err_t;
     pub fn slc_timer_options_init(opts: *mut slc_timer_options_t, opts_size: usize) -> slc_err_t;
 
-    // Engine lifecycle, tracking & posting (10)
+    // Engine lifecycle, tracking & posting (11)
     pub fn slc_engine_create(
         opts: *const slc_engine_options_t,
         out_engine: *mut slc_engine_t,
@@ -1169,7 +1169,7 @@ extern "C" {
     // Universal op cancel (1)
     pub fn slc_op_cancel(op: slc_op_t) -> bool;
 
-    // OrderedCommitter (9)
+    // OrderedCommitter (14)
     pub fn slc_committer_create(
         eng: slc_engine_t,
         total_items: u32,
@@ -1330,7 +1330,7 @@ extern "C" {
         out_exec_hist: *mut slc_latency_hist_t,
     ) -> slc_err_t;
 
-    // CompletionQueue (5)
+    // CompletionQueue (6)
     pub fn slc_cq_create(opts: *const slc_cq_options_t, out_cq: *mut slc_cq_t) -> slc_err_t;
     pub fn slc_cq_post(
         cq: slc_cq_t,

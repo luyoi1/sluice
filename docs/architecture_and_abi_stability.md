@@ -57,7 +57,7 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.9` | +5 | **100** | Multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`) |
 | *`SLUICE_1.10+` (future)* | *additive* | *100 + N* | *Reserved next version node chained after `SLUICE_1.9`; must leave `SLUICE_1.0..1.9` untouched.* |
 
-*(At `v1.1.0-dev`, `SLUICE_1.0..1.9` export **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. All future `SLUICE_1.10+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
+*(At `v1.1.1`, `SLUICE_1.0..1.9` export **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. All future `SLUICE_1.10+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.10+` or Any New Version Node
 
@@ -74,7 +74,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.1.0-dev` / `SLUICE_1.9`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.1.1` / `SLUICE_1.9`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -145,9 +145,9 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_op_lifecycle.py` | End-to-end `ByteGate` / `ResourceLane` / Token Mode / `ACTIVE` deadline / CQ lifecycle (mirrors `op_lifecycle.tla`) | 24 | — | 12 |
 | `formal/check_byte_gate.py` | `ByteGateCore`: fast-reserve isolation, `try_resize_lease`, `GroupCancelSnapshotTable` + overflow chain, 2-pass group cancel | 4 | 7 | 10 |
 | `formal/check_task_group.py` | `GroupCore`: `Open → Sealed → Drained`, `cancel_seq_` seqlock microsteps, `MinOrdinalError`, fork/re-entry guards | 4 | 7 | 10 |
-| `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8`/`1.9` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, single/multi-slot generational window watch & ABA cancel, 3-lifetime retire | 7 | 17 | 17 |
+| `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8`/`1.9` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, single/multi-slot generational window watch & ABA cancel, active-list watch pruning, `complete_batch`, 3-lifetime retire | 8 | 20 | 20 |
 | `formal/check_resize_lifecycle.py` | `SLUICE_1.5` online `try_resize_lease`, `set_budget`, and Token-Mode `set_limit` | 6 | 9 | 10 |
-| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, batched wakeup (`post_batch`), off-lock notify fence, Phase 1 Quiesce, single-lock pop fusion | 6 | 5 | 13 |
+| `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, batched wakeup (`post_batch`), off-lock notify fence, Phase 1 Quiesce, lock-free tracked/timer quiesce, single-lock pop fusion | 7 | 5 | 18 |
 | `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, `close_and_quiesce`, fork poison | 5 | 7 | 9 |
 | `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |
@@ -157,20 +157,20 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | Script | Verified Module / Protocol |
 | :--- | :--- |
 | `modules/control/formal/check_control_fsm.py` | `CircuitBreaker` packed 64-bit atomic 3-state FSM (`CLOSED` / `OPEN` / `HALF_OPEN`) & `open_until_gen_` publication |
-| `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` structured concurrency join/cancel/exception propagation & zero-leak retirement |
+| `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` structured concurrency join/cancel/early-error & zero-leak retirement |
 | `modules/coro_ext/formal/check_coro_select_lifecycle.py` | `SelectAwaiter` Two-Phase Claim-Before-Pop, `seq_cst` Dekker arm-vs-cancel, timer/ambient cancel guards |
 | `modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py` | `BatchRecvAwaiter` partial-batch preservation & `Watch<T>` final-update-before-close drain |
-| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), futex Dekker wake, untrusted header validation |
+| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), Linux futex Dekker wake, fail-closed untrusted header validation (`13/13` mutations) |
 | `modules/micro/formal/check_micro_deque.py` | `BoundedChaseLevDeque` + owner LIFO slot + 64-bit index wraparound |
 | `modules/micro/formal/check_sharded_byte_cache.py` | `ShardedByteCache` `close()` vs `try_acquire()` CAS race & byte conservation |
-| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, fixed-file slot recycle, Lifetime C teardown |
+| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, Multishot `RECV` (`PBUF_RING`), `SEND_ZC` (`IORING_CQE_F_NOTIF` dual-CQE rendezvous), fixed-file slot recycle, Lifetime C teardown |
 
-### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (10 Harnesses)
+### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (11 Harnesses)
 
 `tests/fuzz/fuzz_harness.h` provides a dual-mode `FuzzCursor` that runs deterministically via `Xoshiro256ss` in standard CTest builds and consumes raw `(data, size)` bytes under `libFuzzer` / `.clusterfuzzlite/`:
 
 - `tests/fuzz/` (8 core targets): `fuzz_ordered_committer.cc`, `fuzz_gate_lane.cc`, `fuzz_trace_ring.cc`, `fuzz_cgroup_topology.cc`, `fuzz_abi_negotiation.cc`, `fuzz_timer_core.cc`, `fuzz_group_core.cc`, `fuzz_priority_pool.cc`.
-- `modules/*/fuzz/` (2 module parser targets): `modules/telemetry/fuzz/fuzz_pftrace_otlp.cc` (Perfetto/OTLP wire framing) and `modules/net/fuzz/fuzz_http_framed_parser.cc` (framed/HTTP parser).
+- `modules/*/fuzz/` (3 module parser / untrusted-input targets): `modules/telemetry/fuzz/fuzz_pftrace_otlp.cc` (Perfetto/OTLP wire framing), `modules/net/fuzz/fuzz_http_framed_parser.cc` (framed/HTTP parser), and `modules/ipc/fuzz/fuzz_shm_ring_untrusted.cc` (untrusted peer `ShmRing` header/frame validation).
 
 ### 4.4 Standard Verification Gates
 

@@ -1,6 +1,6 @@
 {
   "name": "sluice",
-  "version-semver": "1.1.0",
+  "version-semver": "1.1.1",
   "description": "Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime (C99 ABI + header-only C++17/20 API)",
   "homepage": "https://github.com/luyoi1/sluice",
   "license": "MIT",

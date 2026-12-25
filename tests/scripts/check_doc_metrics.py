@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import pathlib
 import re
 import sys
@@ -38,6 +39,7 @@ class RepoMetrics:
     core_bfs: int
     module_bfs: int
     total_bfs: int
+    release_version: str
 
 
 def _version_sort_key(ver: str) -> tuple[int, ...]:
@@ -157,6 +159,104 @@ def parse_cxx_header_counts(path: pathlib.Path, errors: list[str]) -> tuple[int,
     return counts["CORE_EXPECTED_HEADERS"], counts["OPT_IN_EXCEPTION_HEADERS"]
 
 
+def parse_release_versions(root: pathlib.Path, errors: list[str]) -> str:
+    """Extract and cross-check the release semver across all 9 canonical sources."""
+    found: dict[str, str] = {}
+
+    def _extract_regex(rel: str, pattern: str, *, flags: int = 0) -> None:
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Missing version file: {rel}")
+            return
+        m = re.search(pattern, p.read_text(encoding="utf-8"), flags=flags)
+        if not m:
+            errors.append(f"{rel}: failed to extract release version")
+            return
+        found[rel] = m.group(1)
+
+    _extract_regex("CMakeLists.txt", r"project\s*\(\s*sluice\s+VERSION\s+(\d+\.\d+\.\d+)\b")
+
+    hdr_rel = "include/sluice/sluice_c.h"
+    hdr_path = root / hdr_rel
+    if not hdr_path.is_file():
+        errors.append(f"Missing version file: {hdr_rel}")
+    else:
+        hdr_txt = hdr_path.read_text(encoding="utf-8")
+        m_str = re.search(r'#define\s+SLC_VERSION_STRING\s+"(\d+\.\d+\.\d+)"', hdr_txt)
+        m_maj = re.search(r"#define\s+SLC_VERSION_MAJOR\s+(\d+)u?\b", hdr_txt)
+        m_min = re.search(r"#define\s+SLC_VERSION_MINOR\s+(\d+)u?\b", hdr_txt)
+        m_pat = re.search(r"#define\s+SLC_VERSION_PATCH\s+(\d+)u?\b", hdr_txt)
+        if not (m_str and m_maj and m_min and m_pat):
+            errors.append(f"{hdr_rel}: failed to extract SLC_VERSION_{{MAJOR,MINOR,PATCH,STRING}}")
+        else:
+            found[hdr_rel] = m_str.group(1)
+            found[f"{hdr_rel} (MAJOR.MINOR.PATCH)"] = (
+                f"{m_maj.group(1)}.{m_min.group(1)}.{m_pat.group(1)}"
+            )
+
+    vcpkg_rel = "packaging/vcpkg/vcpkg.json"
+    vcpkg_path = root / vcpkg_rel
+    if not vcpkg_path.is_file():
+        errors.append(f"Missing version file: {vcpkg_rel}")
+    else:
+        try:
+            data = json.loads(vcpkg_path.read_text(encoding="utf-8"))
+            ver = data.get("version-semver")
+            if not isinstance(ver, str) or not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+                errors.append(f"{vcpkg_rel}: invalid version-semver {ver!r}")
+            else:
+                found[vcpkg_rel] = ver
+        except json.JSONDecodeError as exc:
+            errors.append(f"{vcpkg_rel}: invalid JSON: {exc}")
+
+    _extract_regex(
+        "packaging/conan/conanfile.py",
+        r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"',
+        flags=re.MULTILINE,
+    )
+    _extract_regex(
+        "bindings/python/pyproject.toml",
+        r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"',
+        flags=re.MULTILINE,
+    )
+    _extract_regex(
+        "bindings/python/CMakeLists.txt",
+        r"project\s*\(\s*sluice_python\s+VERSION\s+(\d+\.\d+\.\d+)\b",
+    )
+
+    rust_ws_rel = "bindings/rust/Cargo.toml"
+    rust_ws_path = root / rust_ws_rel
+    if not rust_ws_path.is_file():
+        errors.append(f"Missing version file: {rust_ws_rel}")
+    else:
+        ws_txt = rust_ws_path.read_text(encoding="utf-8")
+        m_ws = re.search(
+            r"\[workspace\.package\][^\[]*^\s*version\s*=\s*\"(\d+\.\d+\.\d+)\"",
+            ws_txt,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if not m_ws:
+            errors.append(f"{rust_ws_rel}: failed to extract [workspace.package] version")
+        else:
+            found[rust_ws_rel] = m_ws.group(1)
+
+    _extract_regex(
+        "bindings/rust/sluice/Cargo.toml",
+        r'^\s*sluice-sys\s*=\s*\{[^}]*version\s*=\s*"(\d+\.\d+\.\d+)"',
+        flags=re.MULTILINE,
+    )
+    _extract_regex(
+        "modules/telemetry/include/sluice/telemetry/otlp.hpp",
+        r'#define\s+SLUICE_TELEMETRY_SCOPE_VERSION\s+"(\d+\.\d+\.\d+)"',
+    )
+
+    unique = sorted(set(found.values()))
+    if len(unique) > 1:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(found.items()))
+        errors.append(f"Cross-repo release version mismatch: {detail}")
+    return unique[0] if unique else ""
+
+
 def extract_metrics(root: pathlib.Path, errors: list[str]) -> RepoMetrics | None:
     wl = parse_exports_whitelist(root / "cmake" / "exports_whitelist.txt", errors)
     lds = parse_linker_script(root / "cmake" / "sluice.lds", errors)
@@ -187,6 +287,7 @@ def extract_metrics(root: pathlib.Path, errors: list[str]) -> RepoMetrics | None
 
     core_bfs_files = sorted((root / "formal").glob("check_*.py"))
     module_bfs_files = sorted(root.glob("modules/*/formal/check_*.py"))
+    release_version = parse_release_versions(root, errors)
 
     if not wl:
         errors.append("No symbols extracted from cmake/exports_whitelist.txt")
@@ -205,6 +306,7 @@ def extract_metrics(root: pathlib.Path, errors: list[str]) -> RepoMetrics | None
         core_bfs=len(core_bfs_files),
         module_bfs=len(module_bfs_files),
         total_bfs=len(core_bfs_files) + len(module_bfs_files),
+        release_version=release_version,
     )
 
 
@@ -459,6 +561,7 @@ def check_repo(root: pathlib.Path, *, quiet: bool = False) -> tuple[int, list[st
     if not quiet:
         print(
             f"Doc metrics check passed: "
+            f"release v{metrics.release_version}, "
             f"{metrics.total_exports} exports ({metrics.latest_version}), "
             f"{metrics.total_headers} C++ headers ({metrics.core_headers} core + {metrics.opt_in_headers} opt-in exception), "
             f"{metrics.total_bfs} BFS checkers ({metrics.core_bfs} core + {metrics.module_bfs} module)."
@@ -472,6 +575,42 @@ def _write(path: pathlib.Path, content: str) -> None:
 
 
 def _build_synthetic_repo(root: pathlib.Path) -> None:
+    _write(root / "CMakeLists.txt", "project(sluice VERSION 1.1.1 LANGUAGES C CXX)\n")
+    _write(
+        root / "include" / "sluice" / "sluice_c.h",
+        "#define SLC_VERSION_MAJOR 1u\n"
+        "#define SLC_VERSION_MINOR 1u\n"
+        "#define SLC_VERSION_PATCH 1u\n"
+        '#define SLC_VERSION_STRING "1.1.1"\n',
+    )
+    _write(
+        root / "packaging" / "vcpkg" / "vcpkg.json",
+        '{"name": "sluice", "version-semver": "1.1.1"}\n',
+    )
+    _write(
+        root / "packaging" / "conan" / "conanfile.py",
+        'class SluiceConan:\n    version = "1.1.1"\n',
+    )
+    _write(
+        root / "bindings" / "python" / "pyproject.toml",
+        '[project]\nname = "sluice-runtime"\nversion = "1.1.1"\n',
+    )
+    _write(
+        root / "bindings" / "python" / "CMakeLists.txt",
+        "project(sluice_python VERSION 1.1.1 LANGUAGES C)\n",
+    )
+    _write(
+        root / "bindings" / "rust" / "Cargo.toml",
+        '[workspace]\nmembers = ["sluice"]\n\n[workspace.package]\nversion = "1.1.1"\n',
+    )
+    _write(
+        root / "bindings" / "rust" / "sluice" / "Cargo.toml",
+        '[dependencies]\nsluice-sys = { version = "1.1.1", path = "../sluice-sys" }\n',
+    )
+    _write(
+        root / "modules" / "telemetry" / "include" / "sluice" / "telemetry" / "otlp.hpp",
+        '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.1.1"\n',
+    )
     _write(
         root / "cmake" / "exports_whitelist.txt",
         "slc_a @@SLUICE_1.0\nslc_b @@SLUICE_1.7\n",
@@ -531,6 +670,33 @@ def run_self_tests() -> int:
         ("stale_planned_1_7", lambda r: _write(r / "docs" / "architecture_and_abi_stability.md", (r / "docs" / "architecture_and_abi_stability.md").read_text() + "`SLUICE_1.7` (planned)\n"), "still planned"),
         ("extra_bfs_checker", lambda r: _write(r / "formal" / "check_core_two.py", ""), "exhaustive BFS model checkers"),
         ("extra_cxx_header", lambda r: _write(r / "tests" / "scripts" / "check_cxx_includes.py", 'CORE_EXPECTED_HEADERS = {"a": {}, "b": {}, "c": {}}\nOPT_IN_EXCEPTION_HEADERS = {"e": {}}\n'), "4/4"),
+        (
+            "version_drift_otlp",
+            lambda r: _write(
+                r / "modules" / "telemetry" / "include" / "sluice" / "telemetry" / "otlp.hpp",
+                '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.1.0"\n',
+            ),
+            "Cross-repo release version mismatch",
+        ),
+        (
+            "version_drift_rust_dep",
+            lambda r: _write(
+                r / "bindings" / "rust" / "sluice" / "Cargo.toml",
+                '[dependencies]\nsluice-sys = { version = "1.1.0", path = "../sluice-sys" }\n',
+            ),
+            "Cross-repo release version mismatch",
+        ),
+        (
+            "version_drift_c_patch_macro",
+            lambda r: _write(
+                r / "include" / "sluice" / "sluice_c.h",
+                "#define SLC_VERSION_MAJOR 1u\n"
+                "#define SLC_VERSION_MINOR 1u\n"
+                "#define SLC_VERSION_PATCH 0u\n"
+                '#define SLC_VERSION_STRING "1.1.1"\n',
+            ),
+            "Cross-repo release version mismatch",
+        ),
     ]
     for name, mutate, needle in cases:
         with tempfile.TemporaryDirectory() as tmp:

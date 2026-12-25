@@ -124,6 +124,7 @@ if(SLUICE_BUILD_TESTS)
     _sluice_micro_add_test(test_micro_sharded_gate tests/test_micro_sharded_gate.cc)
     _sluice_micro_add_test(test_micro_bridge_safety tests/test_micro_bridge_safety.cc)
     _sluice_micro_add_test(test_micro_v120_scalability tests/test_micro_v120_scalability.cc)
+    _sluice_micro_add_test(test_micro_v130_batch_release tests/test_micro_v130_batch_release.cc)
 
     add_executable(test_micro_fork_guard_no_getpid tests/test_micro_fork_guard_no_getpid.cc)
     target_link_libraries(test_micro_fork_guard_no_getpid PRIVATE Sluice::micro Threads::Threads)

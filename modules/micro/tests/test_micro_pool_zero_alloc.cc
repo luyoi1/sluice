@@ -144,12 +144,14 @@ int main() {
         REQ(pool.try_post(MicroTask{&fork_join_task, &fctx[i]}).has_value());
     }
     REQ(pool.wait_helping(latch).has_value());
-    // 6. ShardedByteCache hot path
+    // 6. ShardedByteCache hot path + v1.3.0 zero-alloc reclaim_idle() batch release
     for (int i = 0; i < 128; ++i) {
         auto l = cache.try_acquire(cxx::LaneClass::fast, 256);
         REQ(l.has_value());
         REQ(l->reset().has_value());
     }
+    auto rres = cache.reclaim_idle();
+    REQ(rres.has_value() && *rres > 0);
     // 7. stats()
     REQ(pool.stats().has_value());
     REQ(cache.stats().has_value());

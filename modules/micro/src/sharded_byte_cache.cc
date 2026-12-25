@@ -239,18 +239,174 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
         return freed;
     }
 
-    int64_t reclaim_idle_excluding(uint32_t exclude_idx, int64_t goal_bytes) noexcept {
-        int64_t total_freed = 0;
+    static constexpr uint32_t kMaxShards = 256u;
+
+    struct DetachedBatch {
+        slc_lease_token_t tokens[kMaxShards]{};
+        uint32_t shard_ids[kMaxShards]{};
+        int64_t saved_bytes[kMaxShards]{};
+        uint32_t count = 0u;
+    };
+
+    slc_err_t release_tokens_batch(const slc_lease_token_t* tokens,
+                                   std::size_t count,
+                                   std::size_t& out_released) noexcept {
+        out_released = 0u;
+        if (count == 0u) {
+            return SLC_OK;
+        }
+#if defined(SLC_ABI_VERSION_1_10)
+        return slc_gate_release_batch(gate, tokens, count, &out_released);
+#else
+        for (std::size_t i = 0u; i < count; ++i) {
+            const slc_err_t rc = slc_gate_release(gate, tokens[i]);
+            if (rc != SLC_OK) {
+                return rc;
+            }
+            ++out_released;
+        }
+        return SLC_OK;
+#endif
+    }
+
+    // Caller MUST hold shard.refill_mu_.
+    // Full idle release (new_backing <= 0) detaches the token into `batch` for a single
+    // lock-free slc_gate_release_batch() call; partial shrink calls slc_gate_shrink_lease inline.
+    int64_t try_shrink_or_detach_locked(uint32_t shard_idx,
+                                        int64_t keep_target,
+                                        bool count_as_reclaim,
+                                        DetachedBatch& batch) noexcept {
+        ByteCacheShard& shard = shards[shard_idx];
+        if (shard.backing_token == 0u) {
+            return 0;
+        }
+        const int64_t harvested = shard.remote_returned.exchange(0, std::memory_order_acq_rel);
+        if (harvested > 0) {
+            shard.local_avail.fetch_add(harvested, std::memory_order_acq_rel);
+        }
+        int64_t cur = shard.local_avail.load(std::memory_order_acquire);
+        int64_t shrink = 0;
+        while (cur > keep_target) {
+            const int64_t candidate = cur - keep_target;
+            if (shard.local_avail.compare_exchange_weak(
+                    cur, keep_target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                shrink = candidate;
+                break;
+            }
+        }
+        if (shrink <= 0) {
+            return 0;
+        }
+        const int64_t cur_backing = shard.backing_bytes.load(std::memory_order_relaxed);
+        const int64_t new_backing = cur_backing - shrink;
+        if (new_backing <= 0) {
+            assert(batch.count < kMaxShards);
+            batch.tokens[batch.count] = shard.backing_token;
+            batch.shard_ids[batch.count] = shard_idx;
+            batch.saved_bytes[batch.count] = shrink;
+            ++batch.count;
+            shard.backing_token = 0u;
+            shard.backing_bytes.store(0, std::memory_order_release);
+            return 0;
+        }
+        const slc_err_t rc = slc_gate_shrink_lease(gate, shard.backing_token, new_backing);
+        if (rc != SLC_OK) {
+            shard.local_avail.fetch_add(shrink, std::memory_order_release);
+            return 0;
+        }
+        shard.backing_bytes.store(new_backing, std::memory_order_release);
+        shard.stat_shrinks.fetch_add(1u, std::memory_order_relaxed);
+        if (count_as_reclaim) {
+            shard.stat_reclaims.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return shrink;
+    }
+
+    int64_t reclaim_idle_range(uint32_t exclude_idx,
+                               int64_t goal_bytes,
+                               slc_err_t* out_fork_err = nullptr) noexcept {
+        if (out_fork_err != nullptr) {
+            *out_fork_err = SLC_OK;
+        }
+        // Pin `this` on caller's shard so concurrent close() observes active_releases > 0
+        // while detached tokens are in flight to slc_gate_release_batch().
+        const uint32_t my_shard = current_thread_shard(shard_mask);
+        struct ReleaseGuard {
+            std::atomic<uint64_t>& cnt;
+            explicit ReleaseGuard(std::atomic<uint64_t>& c) noexcept : cnt(c) {
+                cnt.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            ~ReleaseGuard() noexcept {
+                cnt.fetch_sub(1u, std::memory_order_release);
+            }
+        } guard(shards[my_shard].active_releases);
+
+        DetachedBatch batch{};
+        int64_t partial_freed = 0;
+        int64_t pending_detached = 0;
+
         for (uint32_t i = 0u; i < shard_count; ++i) {
             if (i == exclude_idx) {
                 continue;
             }
-            total_freed = sat_add_i64(total_freed, try_shrink_shard(i, 0, true));
-            if (goal_bytes > 0 && total_freed >= goal_bytes) {
+            ByteCacheShard& shard = shards[i];
+            if (!shard.refill_mu.try_lock()) {
+                continue;
+            }
+            const uint32_t prev_cnt = batch.count;
+            const int64_t shrunk = try_shrink_or_detach_locked(i, 0, true, batch);
+            shard.refill_mu.unlock();
+
+            partial_freed = sat_add_i64(partial_freed, shrunk);
+            if (batch.count > prev_cnt) {
+                pending_detached = sat_add_i64(pending_detached, batch.saved_bytes[prev_cnt]);
+            }
+            if (goal_bytes > 0 && sat_add_i64(partial_freed, pending_detached) >= goal_bytes) {
                 break;
             }
         }
+
+        int64_t total_freed = partial_freed;
+        if (batch.count == 0u) {
+            return total_freed;
+        }
+
+        std::size_t released = 0u;
+        const slc_err_t rc = release_tokens_batch(batch.tokens, batch.count, released);
+        for (std::size_t k = 0u; k < released; ++k) {
+            ByteCacheShard& s = shards[batch.shard_ids[k]];
+            s.stat_shrinks.fetch_add(1u, std::memory_order_relaxed);
+            s.stat_reclaims.fetch_add(1u, std::memory_order_relaxed);
+            total_freed = sat_add_i64(total_freed, batch.saved_bytes[k]);
+        }
+        if (rc == SLC_ERR_FORK_POISONED) {
+            if (out_fork_err != nullptr) {
+                *out_fork_err = SLC_ERR_FORK_POISONED;
+            }
+            return total_freed;
+        }
+        if (rc != SLC_OK) {
+            // Roll back unreleased suffix; on SLC_ERR_INVALID_ARG skip bad tokens[released]
+            // so an invalid/expired token is never written back to shard.backing_token.
+            const std::size_t rb_start =
+                (rc == SLC_ERR_INVALID_ARG) ? (released + 1u) : released;
+            for (std::size_t k = rb_start; k < static_cast<std::size_t>(batch.count); ++k) {
+                ByteCacheShard& s = shards[batch.shard_ids[k]];
+                std::lock_guard<std::mutex> lk(s.refill_mu);
+                if (s.backing_token == 0u) {
+                    s.backing_token = batch.tokens[k];
+                    s.backing_bytes.store(batch.saved_bytes[k], std::memory_order_release);
+                    s.local_avail.fetch_add(batch.saved_bytes[k], std::memory_order_release);
+                } else {
+                    (void)slc_gate_release(gate, batch.tokens[k]);
+                }
+            }
+        }
         return total_freed;
+    }
+
+    int64_t reclaim_idle_excluding(uint32_t exclude_idx, int64_t goal_bytes) noexcept {
+        return reclaim_idle_range(exclude_idx, goal_bytes, nullptr);
     }
 
     cxx::Expected<MicroLease, cxx::Error> refill_and_acquire(
@@ -625,9 +781,11 @@ cxx::Expected<int64_t, cxx::Error> ShardedByteCache::reclaim_idle() noexcept {
     if (is_in_wake_fn_ctx()) {
         return cxx::Error::would_deadlock;
     }
-    int64_t total_freed = 0;
-    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
-        total_freed = sat_add_i64(total_freed, impl_->try_shrink_shard(i, 0, true));
+    slc_err_t fork_err = SLC_OK;
+    const int64_t total_freed =
+        impl_->reclaim_idle_range(impl_->shard_count /* exclude none */, 0, &fork_err);
+    if (fork_err == SLC_ERR_FORK_POISONED) {
+        return cxx::Error::fork_poisoned;
     }
     return total_freed;
 }
@@ -680,6 +838,7 @@ cxx::Status ShardedByteCache::close() noexcept {
     impl_->closing.store(true, std::memory_order_seq_cst);
     bool any_in_use = (impl_->active_direct_leases.load(std::memory_order_seq_cst) != 0u);
 
+    detail::ShardedByteCacheImpl::DetachedBatch batch{};
     for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
         detail::ByteCacheShard& s = impl_->shards[i];
         std::lock_guard<std::mutex> lk(s.refill_mu);
@@ -694,23 +853,42 @@ cxx::Status ShardedByteCache::close() noexcept {
             continue;
         }
         if (s.backing_token != 0u) {
-            const slc_err_t rc = slc_gate_release(impl_->gate, s.backing_token);
-            if (rc == SLC_ERR_FORK_POISONED) {
-                impl_ = nullptr;
-                return cxx::Error::fork_poisoned;
-            }
-            if (rc != SLC_OK) {
-                s.local_avail.fetch_add(s.backing_bytes.load(std::memory_order_relaxed),
-                                        std::memory_order_release);
-                return cxx::from_raw_error(rc);
-            }
+            assert(batch.count < detail::ShardedByteCacheImpl::kMaxShards);
+            batch.tokens[batch.count] = s.backing_token;
+            batch.shard_ids[batch.count] = i;
+            batch.saved_bytes[batch.count] = expected;
+            ++batch.count;
             s.backing_token = 0u;
             s.backing_bytes.store(0, std::memory_order_release);
         }
     }
 
+    // Single lock acquisition + single drain_fifo_locked() on Core ByteGate for all idle shards.
+    if (batch.count > 0u) {
+        std::size_t released = 0u;
+        const slc_err_t rc = impl_->release_tokens_batch(batch.tokens, batch.count, released);
+        if (rc == SLC_ERR_FORK_POISONED) {
+            impl_ = nullptr;
+            return cxx::Error::fork_poisoned;
+        }
+        if (rc != SLC_OK) {
+            // Restore unreleased suffix; on SLC_ERR_INVALID_ARG skip bad tokens[released]
+            // so an invalid/expired token is never written back to shard.backing_token.
+            const std::size_t rb_start =
+                (rc == SLC_ERR_INVALID_ARG) ? (released + 1u) : released;
+            for (std::size_t k = rb_start; k < static_cast<std::size_t>(batch.count); ++k) {
+                detail::ByteCacheShard& s = impl_->shards[batch.shard_ids[k]];
+                std::lock_guard<std::mutex> lk(s.refill_mu);
+                s.backing_token = batch.tokens[k];
+                s.backing_bytes.store(batch.saved_bytes[k], std::memory_order_release);
+                s.local_avail.fetch_add(batch.saved_bytes[k], std::memory_order_release);
+            }
+            return cxx::from_raw_error(rc);
+        }
+    }
+
     // Must observe active_releases == 0 across all shards AFTER draining all shards so no
-    // in-flight release_lease() / shrink() can still access `impl_` post-publish when we free it.
+    // in-flight release_lease() / shrink() / reclaim_idle() can access `impl_` after free.
     for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
         if (impl_->shards[i].active_releases.load(std::memory_order_acquire) != 0u) {
             any_in_use = true;

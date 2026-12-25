@@ -1,3 +1,17 @@
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sluice/telemetry/module_usdt.hpp>)
+#    include <sluice/telemetry/module_usdt.hpp>
+#  endif
+#endif
+#ifndef SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED
+#  define SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(pool_id, slot_count, active_slots) \
+       do {                                                                       \
+           (void)(pool_id);                                                       \
+           (void)(slot_count);                                                    \
+           (void)(active_slots);                                                  \
+       } while (0)
+#endif
+
 #include <sluice/ipc/shm_slab.hpp>
 
 #include <cstdint>
@@ -140,6 +154,8 @@ ShmSlabPool::try_alloc(PeerRole owner,
             return desc;
         }
     }
+    SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(
+        pool_id_, slot_count_, hdr_->active_slots.load(std::memory_order_relaxed));
     return cxx::Error::busy;
 }
 

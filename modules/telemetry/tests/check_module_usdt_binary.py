@@ -116,10 +116,20 @@ def check_header(header_path: Path) -> List[str]:
     return errors
 
 
-def check_binary(binary_path: Path, expect_active: int) -> List[str]:
+def check_binary(
+    binary_path: Path, expect_active: int, providers: List[str] | None = None
+) -> List[str]:
     errors: List[str] = []
     if not binary_path.is_file():
         return [f"missing binary: {binary_path}"]
+
+    if providers:
+        unknown = [p for p in providers if p not in EXPECTED_MODULE_PROBES]
+        if unknown:
+            return [f"unknown --provider value(s): {unknown}"]
+        expected_map = {p: EXPECTED_MODULE_PROBES[p] for p in providers}
+    else:
+        expected_map = EXPECTED_MODULE_PROBES
 
     if platform.system() != "Linux":
         print(f"SKIP ELF symbol/note audit on non-Linux host ({platform.system()})")
@@ -175,11 +185,11 @@ def check_binary(binary_path: Path, expect_active: int) -> List[str]:
                     cur_provider = m_prov.group(1)
                     continue
                 m_name = re.search(r"Name:\s*(\S+)", line)
-                if m_name and cur_provider in EXPECTED_MODULE_PROBES:
+                if m_name and cur_provider in expected_map:
                     found_notes.setdefault(cur_provider, set()).add(m_name.group(1))
                     continue
                 m_sem = re.search(r"Semaphore:\s*(0x[0-9a-fA-F]+)", line)
-                if m_sem and cur_provider in EXPECTED_MODULE_PROBES:
+                if m_sem and cur_provider in expected_map:
                     if int(m_sem.group(1), 16) != 0:
                         errors.append(
                             f"{binary_path}: non-zero USDT semaphore {m_sem.group(1)} "
@@ -193,10 +203,10 @@ def check_binary(binary_path: Path, expect_active: int) -> List[str]:
                         f"SLUICE_ENABLE_USDT=OFF, found {found_notes}"
                     )
             else:
-                if found_notes != EXPECTED_MODULE_PROBES:
+                if found_notes != expected_map:
                     errors.append(
                         f"{binary_path}: .note.stapsdt mismatch when SLUICE_ENABLE_USDT=ON.\n"
-                        f"  expected: {EXPECTED_MODULE_PROBES}\n"
+                        f"  expected: {expected_map}\n"
                         f"  found:    {found_notes}"
                     )
 
@@ -215,7 +225,13 @@ def main(argv: List[str]) -> int:
         "--binary",
         type=Path,
         default=None,
-        help="Optional path to compiled test_telemetry_module_usdt binary",
+        help="Optional path to compiled binary or shared library (e.g. libsluice_net.so)",
+    )
+    parser.add_argument(
+        "--provider",
+        action="append",
+        default=None,
+        help="Optional provider filter for --binary (repeatable: sluice_net, sluice_ipc, sluice_control)",
     )
     parser.add_argument(
         "--expect-active",
@@ -229,7 +245,7 @@ def main(argv: List[str]) -> int:
     errors: List[str] = []
     errors.extend(check_header(args.header))
     if args.binary is not None:
-        errors.extend(check_binary(args.binary, args.expect_active))
+        errors.extend(check_binary(args.binary, args.expect_active, args.provider))
 
     if errors:
         for e in errors:
@@ -238,7 +254,8 @@ def main(argv: List[str]) -> int:
 
     print(
         f"PASS: module_usdt zero-writable-global / zero-semaphore check "
-        f"(header={args.header}, binary={args.binary}, expect_active={args.expect_active})"
+        f"(header={args.header}, binary={args.binary}, providers={args.provider or 'all'}, "
+        f"expect_active={args.expect_active})"
     )
     return 0
 

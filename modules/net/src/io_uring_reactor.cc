@@ -20,6 +20,36 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sluice/telemetry/module_usdt.hpp>)
+#    include <sluice/telemetry/module_usdt.hpp>
+#  endif
+#endif
+#ifndef SLUICE_NET_USDT_PBUF_ENOBUFS
+#  define SLUICE_NET_USDT_PBUF_ENOBUFS(ring_id, bgid, inflight_ops) \
+       do {                                                         \
+           (void)(ring_id);                                         \
+           (void)(bgid);                                            \
+           (void)(inflight_ops);                                    \
+       } while (0)
+#endif
+#ifndef SLUICE_NET_USDT_MULTISHOT_FALLBACK
+#  define SLUICE_NET_USDT_MULTISHOT_FALLBACK(fd, err_code, global_flag) \
+       do {                                                             \
+           (void)(fd);                                                  \
+           (void)(err_code);                                            \
+           (void)(global_flag);                                         \
+       } while (0)
+#endif
+#ifndef SLUICE_NET_USDT_SEND_ZC_NOTIF
+#  define SLUICE_NET_USDT_SEND_ZC_NOTIF(fd, bytes, notif_flags) \
+       do {                                                     \
+           (void)(fd);                                          \
+           (void)(bytes);                                       \
+           (void)(notif_flags);                                 \
+       } while (0)
+#endif
+
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
 #endif
@@ -1594,6 +1624,8 @@ void process_single_cqe(
                 st.replenish_orphan_pbuf(bgid, bid);
             }
             st.zc_stats.pbuf_enobufs_rearms += 1u;
+            SLUICE_NET_USDT_PBUF_ENOBUFS(
+                reactor.native_kq_fd(), bgid, active_ops.load(std::memory_order_relaxed));
             const PbufRingSlot* ps = st.find_pbuf(bgid);
             ms.enobufs_seen_tail = (ps != nullptr) ? ps->tail : 0u;
             st.push_enobufs_rearm(ms_idx);
@@ -1604,6 +1636,14 @@ void process_single_cqe(
         // NB-5b: Only -EOPNOTSUPP indicates lack of kernel support (disable global cap);
         // -EINVAL may be per-fd/state-specific so only downgrade this slot to single-shot.
         if ((res == -EINVAL || res == -EOPNOTSUPP) && !has_more) {
+            int32_t fallback_fd = -1;
+            if (slots != nullptr && slot_idx < slot_cap &&
+                (slots[slot_idx].flags & kSlotInUse) != 0u &&
+                slots[slot_idx].generation == slot_gen) {
+                fallback_fd = slots[slot_idx].fd;
+            }
+            SLUICE_NET_USDT_MULTISHOT_FALLBACK(
+                fallback_fd, -res, (res == -EOPNOTSUPP) ? 1u : 0u);
             if (res == -EOPNOTSUPP) {
                 if (is_accept) {
                     st.caps.has_accept_multishot = false;
@@ -1946,6 +1986,13 @@ void process_single_cqe(
     // ONLY NOW is it safe to release the caller's frame/buffer and retire the op!
     if ((cqe.flags & IORING_CQE_F_NOTIF) != 0u) {
         st.zc_stats.send_zc_notifs += 1u;
+        int32_t notif_fd = -1;
+        if (slots != nullptr && req.slot_idx < slot_cap &&
+            (slots[req.slot_idx].flags & kSlotInUse) != 0u &&
+            slots[req.slot_idx].generation == req.slot_gen) {
+            notif_fd = slots[req.slot_idx].fd;
+        }
+        SLUICE_NET_USDT_SEND_ZC_NOTIF(notif_fd, req.primary_bytes, cqe.flags);
         req.awaiting_notif = false;
         req.notif_done = true;
         if (req.primary_done) {
@@ -2036,6 +2083,11 @@ void process_single_cqe(
         }
     } else if (op->kind == IoOpKind::read) {
         if (res < 0) {
+            if (res == -ENOBUFS && req.used_pbuf_ring) {
+                SLUICE_NET_USDT_PBUF_ENOBUFS(
+                    reactor.native_kq_fd(), req.pbuf_bgid,
+                    active_ops.load(std::memory_order_relaxed));
+            }
             has_err = true;
             os_err = -res;
             local_err = detail::map_posix_errno(os_err);

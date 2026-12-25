@@ -249,6 +249,11 @@ public:
                 }
             }
         }
+#ifdef SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED
+        if (reclaimed > 0u) {
+            SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id_, target_owner, reclaimed);
+        }
+#endif
         return reclaimed;
     }
 

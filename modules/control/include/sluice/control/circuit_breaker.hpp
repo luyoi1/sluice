@@ -708,7 +708,8 @@ private:
         }
     }
 
-    void try_trip_closed_to_open(uint64_t gen, uint64_t now_ns, bool from_slow_call) noexcept {
+    void try_trip_closed_to_open(
+        uint64_t gen, uint64_t now_ns, bool from_slow_call, uint32_t observed_permille) noexcept {
         uint64_t cur = state_.load(std::memory_order_acquire);
         if (unpack_state(cur) == BreakerState::closed && unpack_gen(cur) == gen) {
             const uint64_t next_gen = (gen + 1u) & kGenMask;
@@ -720,6 +721,15 @@ private:
                 if (from_slow_call) {
                     slow_call_trips_.fetch_add(1u, std::memory_order_relaxed);
                 }
+                // Header-only opt-in USDT hook: USDT-enabled targets must include
+                // <sluice/telemetry/module_usdt.hpp> before this header consistently
+                // across all TUs to preserve ODR.
+#ifdef SLUICE_CONTROL_USDT_BREAKER_TRIPPED
+                SLUICE_CONTROL_USDT_BREAKER_TRIPPED(
+                    next_gen, from_slow_call ? 2u : 1u, observed_permille);
+#else
+                (void)observed_permille;
+#endif
             }
         }
     }
@@ -804,7 +814,9 @@ private:
             sum_bucket_window(buckets_, abs_bucket, g_tag, win_total, win_failures);
             if (win_total >= cfg_.min_requests &&
                 win_failures * 1000u >= win_total * static_cast<uint64_t>(cfg_.failure_rate_permille)) {
-                try_trip_closed_to_open(gen, now_ns, false);
+                const uint32_t observed_permille =
+                    static_cast<uint32_t>((win_failures * 1000u) / win_total);
+                try_trip_closed_to_open(gen, now_ns, false, observed_permille);
                 return;
             }
         }
@@ -815,7 +827,9 @@ private:
             sum_bucket_window(slow_buckets_, abs_bucket, g_tag, slow_total, slow_events);
             if (slow_total >= cfg_.min_requests &&
                 slow_events * 1000u >= slow_total * static_cast<uint64_t>(cfg_.slow_call_rate_permille)) {
-                try_trip_closed_to_open(gen, now_ns, true);
+                const uint32_t observed_permille =
+                    static_cast<uint32_t>((slow_events * 1000u) / slow_total);
+                try_trip_closed_to_open(gen, now_ns, true, observed_permille);
             }
         }
     }

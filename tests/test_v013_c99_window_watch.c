@@ -46,7 +46,7 @@ int main(void) {
     uint32_t flags = 0u;
     bool disarmed = false;
 
-    C99_W18_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_9);
+    C99_W18_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_10);
     C99_W18_CHECK(strcmp(SLC_VERSION_STRING, "1.2.0") == 0);
 
     C99_W18_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);

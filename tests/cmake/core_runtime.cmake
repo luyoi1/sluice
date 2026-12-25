@@ -330,3 +330,44 @@ set_target_properties(test_v120_core_scalability PROPERTIES
 target_compile_options(test_v120_core_scalability PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
 add_test(NAME test_v120_core_scalability COMMAND test_v120_core_scalability)
 set_tests_properties(test_v120_core_scalability PROPERTIES TIMEOUT 90)
+
+# SLUICE_1.10 (v1.3.0): slc_gate_release_batch, slc_lane_release_permit_batch, TraceRing overwrite-oldest
+add_executable(test_v130_sluice_1_10_c99
+    "${PROJECT_SOURCE_DIR}/tests/test_v130_sluice_1_10.c"
+)
+target_link_libraries(test_v130_sluice_1_10_c99 PRIVATE Sluice::c)
+set_target_properties(test_v130_sluice_1_10_c99 PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_compile_options(test_v130_sluice_1_10_c99 PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+add_test(NAME test_v130_sluice_1_10_c99 COMMAND test_v130_sluice_1_10_c99)
+set_tests_properties(test_v130_sluice_1_10_c99 PROPERTIES TIMEOUT 90)
+
+add_executable(test_v130_sluice_1_10
+    "${PROJECT_SOURCE_DIR}/tests/test_v130_sluice_1_10.cc"
+)
+target_link_libraries(test_v130_sluice_1_10 PRIVATE Sluice::c Threads::Threads)
+set_target_properties(test_v130_sluice_1_10 PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v130_sluice_1_10 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+add_test(NAME test_v130_sluice_1_10 COMMAND test_v130_sluice_1_10)
+set_tests_properties(test_v130_sluice_1_10 PROPERTIES TIMEOUT 120)
+
+add_executable(test_v130_abi_v19_compat
+    "${PROJECT_SOURCE_DIR}/tests/test_v130_abi_v19_compat.c"
+)
+target_include_directories(test_v130_abi_v19_compat BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/v1_9")
+target_link_libraries(test_v130_abi_v19_compat PRIVATE Sluice::c)
+set_target_properties(test_v130_abi_v19_compat PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_compile_options(test_v130_abi_v19_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
+add_test(NAME test_v130_abi_v19_compat COMMAND test_v130_abi_v19_compat)
+set_tests_properties(test_v130_abi_v19_compat PROPERTIES TIMEOUT 90)

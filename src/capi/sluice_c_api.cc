@@ -441,7 +441,7 @@ inline slc_err_t read_versioned_stats_tiered(const CoreT* core, void* out_raw,
 extern "C" {
 
 SLC_API uint32_t slc_abi_version(void) {
-    return SLC_ABI_VERSION_1_9;
+    return SLC_ABI_VERSION_1_10;
 }
 
 SLC_API const char* slc_err_str(slc_err_t code) {
@@ -545,10 +545,14 @@ SLC_API slc_err_t slc_engine_create(const slc_engine_options_t* opts, slc_engine
     if (local_opts.reserved_flags != 0) {
         return SLC_ERR_INVALID_ARG;
     }
+    constexpr uint32_t kAllowedEngineFlags =
+        SLC_FLAG_LATENCY_HIST | SLC_FLAG_TRACE_OVERWRITE_OLDEST;
     if ((local_opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
         !sluice::core::is_valid_trace_ring_capacity(local_opts.trace_ring_capacity) ||
-        (local_opts.trace_ring_capacity == 0u && local_opts.trace_init_mask != 0u) ||
-        (local_opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u ||
+        (local_opts.trace_ring_capacity == 0u &&
+         (local_opts.trace_init_mask != 0u ||
+          (local_opts.flags & SLC_FLAG_TRACE_OVERWRITE_OLDEST) != 0u)) ||
+        (local_opts.flags & ~kAllowedEngineFlags) != 0u ||
         local_opts.reserved0 != 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -1721,6 +1725,32 @@ SLC_API slc_err_t slc_committer_complete_batch(slc_committer_t committer,
         return SLC_ERR_INVALID_ARG;
     }
     return as_committer(committer)->complete_batch(items, count, out_submitted);
+}
+
+SLC_API slc_err_t slc_gate_release_batch(slc_gate_t gate,
+                                         const slc_lease_token_t* leases,
+                                         size_t count,
+                                         size_t* out_released) {
+    if (out_released != nullptr) {
+        *out_released = 0u;
+    }
+    if (gate == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_gate(gate)->release_batch(leases, count, out_released);
+}
+
+SLC_API slc_err_t slc_lane_release_permit_batch(slc_lane_t lane,
+                                                const slc_permit_token_t* tokens,
+                                                size_t count,
+                                                size_t* out_released) {
+    if (out_released != nullptr) {
+        *out_released = 0u;
+    }
+    if (lane == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return as_lane(lane)->release_permit_batch(tokens, count, out_released);
 }
 
 } // extern "C"

@@ -53,6 +53,7 @@ EXPORTS
     slc_gate_get_stats
     slc_gate_options_init
     slc_gate_release
+    slc_gate_release_batch
     slc_gate_set_budget
     slc_gate_shrink_lease
     slc_gate_try_acquire
@@ -77,6 +78,7 @@ EXPORTS
     slc_lane_ops_init
     slc_lane_options_init
     slc_lane_release_permit
+    slc_lane_release_permit_batch
     slc_lane_run_async
     slc_lane_run_async_ex
     slc_lane_run_async_prio

@@ -108,6 +108,8 @@ public:
                                slc_lease_token_t* out_lease_if_ok, slc_op_t* out_op) noexcept;
 
     slc_err_t release(slc_lease_token_t lease) noexcept;
+    slc_err_t release_batch(const slc_lease_token_t* leases, size_t count,
+                            size_t* out_released) noexcept;
     slc_err_t shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept;
     slc_err_t try_resize_lease(slc_lease_token_t lease, slc_lane_class_t new_cls,
                                int64_t new_bytes) noexcept;

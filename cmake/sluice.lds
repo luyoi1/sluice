@@ -139,3 +139,9 @@ SLUICE_1.9 {
     slc_cq_close_and_quiesce;
     slc_engine_post_batch;
 } SLUICE_1.8;
+
+SLUICE_1.10 {
+  global:
+    slc_gate_release_batch;
+    slc_lane_release_permit_batch;
+} SLUICE_1.9;

@@ -7,9 +7,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define SLUICE_EXPECTED_ABI_VERSION 0x00010900u
+#define SLUICE_EXPECTED_ABI_VERSION 0x00010A00u
 
-static const char* const kExpectedExports[100] = {
+static const char* const kExpectedExports[102] = {
     "slc_abi_version",
     "slc_committer_cancel_window_watch",
     "slc_committer_complete_batch",
@@ -64,6 +64,7 @@ static const char* const kExpectedExports[100] = {
     "slc_gate_get_stats",
     "slc_gate_options_init",
     "slc_gate_release",
+    "slc_gate_release_batch",
     "slc_gate_set_budget",
     "slc_gate_shrink_lease",
     "slc_gate_try_acquire",
@@ -88,6 +89,7 @@ static const char* const kExpectedExports[100] = {
     "slc_lane_ops_init",
     "slc_lane_options_init",
     "slc_lane_release_permit",
+    "slc_lane_release_permit_batch",
     "slc_lane_run_async",
     "slc_lane_run_async_ex",
     "slc_lane_run_async_prio",

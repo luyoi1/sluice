@@ -103,7 +103,7 @@ if(SLUICE_BUILD_SHARED)
         sluice_apply_macos_test_hooks(sluice)
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.9.0
+            MACHO_CURRENT_VERSION 1.10.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )

@@ -253,6 +253,12 @@ endif()
 # so SLUICE_ENABLED_MODULES is populated.
 add_subdirectory(modules)
 
+# Opt-in C++20 named modules (OFF by default); must precede install(EXPORT SluiceTargets).
+option(SLUICE_BUILD_CXX_MODULES "Build optional C++20 named modules (sluice, sluice.coro, ...)" OFF)
+if(SLUICE_BUILD_CXX_MODULES)
+    add_subdirectory(cxx_modules)
+endif()
+
 if(SLUICE_INSTALL)
     configure_package_config_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/SluiceConfig.cmake.in

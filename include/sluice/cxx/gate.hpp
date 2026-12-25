@@ -570,6 +570,29 @@ public:
             slc_gate_set_budget(handle_, new_total_bytes, new_fast_reserve_bytes));
     }
 
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched lease release under a single lock acquisition (preserves exact prefix count on partial error).
+    [[nodiscard]] Status release_batch(Span<const slc_lease_token_t> leases,
+                                       std::size_t& out_released) const noexcept {
+        out_released = 0u;
+        return status_from_raw(
+            slc_gate_release_batch(handle_, leases.data(), leases.size(), &out_released));
+    }
+
+    /// @SLUICE_1.10 convenience overload of `release_batch(leases, out_released)`.
+    /// @warning On partial failure, returns only the `Error` without the released prefix count;
+    ///          use the two-argument overload when reclaiming unsubmitted tail leases.
+    [[nodiscard]] Expected<std::size_t, Error> release_batch(
+        Span<const slc_lease_token_t> leases) const noexcept {
+        std::size_t released = 0u;
+        const Status st = release_batch(leases, released);
+        if (!st) {
+            return st.error();
+        }
+        return released;
+    }
+#endif
+
     [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {
         slc_gate_stats_t raw{};
         raw.struct_size = static_cast<uint32_t>(sizeof(raw));
@@ -883,6 +906,19 @@ public:
         int64_t new_total_bytes, int64_t new_fast_reserve_bytes) noexcept {
         return ref().set_budget(new_total_bytes, new_fast_reserve_bytes);
     }
+
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched lease release under a single lock acquisition.
+    [[nodiscard]] Status release_batch(Span<const slc_lease_token_t> leases,
+                                       std::size_t& out_released) noexcept {
+        return ref().release_batch(leases, out_released);
+    }
+
+    [[nodiscard]] Expected<std::size_t, Error> release_batch(
+        Span<const slc_lease_token_t> leases) noexcept {
+        return ref().release_batch(leases);
+    }
+#endif
 
     [[nodiscard]] Expected<GateStats, Error> stats() const noexcept {
         return ref().stats();

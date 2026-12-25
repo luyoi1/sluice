@@ -2579,6 +2579,27 @@ public:
             slc_lane_set_limit(handle_, new_active_limit, new_fast_reserve_k));
     }
 
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched Token-Mode permit release under a single lock acquisition.
+    [[nodiscard]] Status release_permit_batch(Span<const slc_permit_token_t> tokens,
+                                              std::size_t& out_released) const noexcept {
+        out_released = 0u;
+        return status_from_raw(
+            slc_lane_release_permit_batch(handle_, tokens.data(), tokens.size(), &out_released));
+    }
+
+    /// @SLUICE_1.10 convenience overload of `release_permit_batch(tokens, out_released)`.
+    [[nodiscard]] Expected<std::size_t, Error> release_permit_batch(
+        Span<const slc_permit_token_t> tokens) const noexcept {
+        std::size_t released = 0u;
+        const Status st = release_permit_batch(tokens, released);
+        if (!st) {
+            return st.error();
+        }
+        return released;
+    }
+#endif
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept {
         return LaneRef::from_native(handle_).stats();
     }
@@ -2707,6 +2728,19 @@ public:
         uint32_t new_active_limit, uint32_t new_fast_reserve_k) const noexcept {
         return untyped_.set_limit(new_active_limit, new_fast_reserve_k);
     }
+
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched Token-Mode permit release under a single lock acquisition.
+    [[nodiscard]] Status release_permit_batch(Span<const slc_permit_token_t> tokens,
+                                              std::size_t& out_released) const noexcept {
+        return untyped_.release_permit_batch(tokens, out_released);
+    }
+
+    [[nodiscard]] Expected<std::size_t, Error> release_permit_batch(
+        Span<const slc_permit_token_t> tokens) const noexcept {
+        return untyped_.release_permit_batch(tokens);
+    }
+#endif
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return untyped_.stats(); }
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return untyped_.latency(); }
@@ -2841,6 +2875,19 @@ public:
         return ref().set_limit(new_active_limit, new_fast_reserve_k);
     }
 
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched Token-Mode permit release under a single lock acquisition.
+    [[nodiscard]] Status release_permit_batch(Span<const slc_permit_token_t> tokens,
+                                              std::size_t& out_released) noexcept {
+        return ref().release_permit_batch(tokens, out_released);
+    }
+
+    [[nodiscard]] Expected<std::size_t, Error> release_permit_batch(
+        Span<const slc_permit_token_t> tokens) noexcept {
+        return ref().release_permit_batch(tokens);
+    }
+#endif
+
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return ref().latency(); }
     [[nodiscard]] Expected<LatencyHist, Error> wait_latency() const noexcept {
@@ -2955,6 +3002,19 @@ public:
         uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept {
         return ref().set_limit(new_active_limit, new_fast_reserve_k);
     }
+
+#if defined(SLC_ABI_VERSION_1_10)
+    /// @SLUICE_1.10 batched Token-Mode permit release under a single lock acquisition.
+    [[nodiscard]] Status release_permit_batch(Span<const slc_permit_token_t> tokens,
+                                              std::size_t& out_released) noexcept {
+        return ref().release_permit_batch(tokens, out_released);
+    }
+
+    [[nodiscard]] Expected<std::size_t, Error> release_permit_batch(
+        Span<const slc_permit_token_t> tokens) noexcept {
+        return ref().release_permit_batch(tokens);
+    }
+#endif
 
     [[nodiscard]] Expected<LaneStats, Error> stats() const noexcept { return ref().stats(); }
     [[nodiscard]] Expected<LaneLatency, Error> latency() const noexcept { return ref().latency(); }

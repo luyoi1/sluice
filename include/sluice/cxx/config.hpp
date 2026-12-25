@@ -29,6 +29,8 @@ struct EngineConfig {
     TraceMask trace_init_mask = TraceMask::none;
     /// @SLUICE_1.7 opt-in queue-wait and task-exec latency histograms (0 overhead when false).
     bool enable_latency_hist = false;
+    /// @SLUICE_1.10 flight-recorder overwrite-oldest mode for trace ring (requires trace_ring_capacity > 0).
+    bool trace_overwrite_oldest = false;
 
     [[nodiscard]] Status to_raw(slc_engine_options_t& out) const noexcept {
         if (pin_cpus.size() > static_cast<std::size_t>(UINT32_MAX)) {
@@ -49,6 +51,11 @@ struct EngineConfig {
         out.trace_init_mask = static_cast<uint32_t>(trace_init_mask);
 #if defined(SLC_ABI_VERSION_1_7)
         out.flags = enable_latency_hist ? SLC_FLAG_LATENCY_HIST : 0u;
+#  if defined(SLC_FLAG_TRACE_OVERWRITE_OLDEST)
+        if (trace_overwrite_oldest) {
+            out.flags |= SLC_FLAG_TRACE_OVERWRITE_OLDEST;
+        }
+#  endif
         out.reserved0 = 0u;
 #endif
         return Status::ok();

@@ -180,4 +180,51 @@ target_compile_definitions(test_v110_cpp23_modern_exc PRIVATE
 add_test(NAME test_v110_cpp23_modern_exc COMMAND test_v110_cpp23_modern_exc)
 set_tests_properties(test_v110_cpp23_modern_exc PROPERTIES TIMEOUT 90)
 
+# v1.3.0 V13-T5: Physical header split + execution.hpp expansion + execution_coro.hpp bridge
+add_executable(test_v130_cxx_split "${PROJECT_SOURCE_DIR}/tests/test_v130_cxx_split.cc")
+target_link_libraries(test_v130_cxx_split PRIVATE Sluice::cxx_coro Threads::Threads)
+set_target_properties(test_v130_cxx_split PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v130_cxx_split PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v130_cxx_split PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+add_test(NAME test_v130_cxx_split COMMAND test_v130_cxx_split)
+set_tests_properties(test_v130_cxx_split PROPERTIES TIMEOUT 90)
+
+add_executable(test_v130_execution_ext "${PROJECT_SOURCE_DIR}/tests/test_v130_execution_ext.cc")
+target_link_libraries(test_v130_execution_ext PRIVATE Sluice::execution Threads::Threads)
+set_target_properties(test_v130_execution_ext PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v130_execution_ext PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v130_execution_ext PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+add_test(NAME test_v130_execution_ext COMMAND test_v130_execution_ext)
+set_tests_properties(test_v130_execution_ext PROPERTIES TIMEOUT 90)
+
+add_executable(test_v130_execution_coro "${PROJECT_SOURCE_DIR}/tests/test_v130_execution_coro.cc")
+target_link_libraries(test_v130_execution_coro PRIVATE Sluice::execution Sluice::cxx_coro Threads::Threads)
+set_target_properties(test_v130_execution_coro PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v130_execution_coro PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v130_execution_coro PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+add_test(NAME test_v130_execution_coro COMMAND test_v130_execution_coro)
+set_tests_properties(test_v130_execution_coro PROPERTIES TIMEOUT 90)
+
+
 

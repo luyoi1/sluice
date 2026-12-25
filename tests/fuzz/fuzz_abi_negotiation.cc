@@ -229,7 +229,7 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
     const uint64_t iter_count = std::min<uint64_t>(steps, cursor.from_libfuzzer_bytes() ? 16u : 256u);
     for (uint64_t i = 0u; i < iter_count; ++i) {
         ctx.step = i;
-        const uint32_t op = cursor.range_u32(0u, 8u);
+        const uint32_t op = cursor.range_u32(0u, 9u);
 
         if (op == 0u) {
             check_options_init_fuzz(cursor, ctx);
@@ -305,7 +305,7 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 FUZZ_CHECK(ctx, rc < 0);
             }
         } else if (op == 3u) {
-            /* Gate create_ex ABI fuzz */
+            /* Gate create_ex ABI fuzz (including SLUICE_1.9 max_cancel_groups & reserved2) */
             alignas(8) uint8_t storage[512];
             std::memset(storage, 0, sizeof(storage));
             auto* o = reinterpret_cast<slc_gate_options_t*>(storage);
@@ -319,6 +319,10 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
             o->reserved0 = cursor.chance_pct(50u) ? 0u : cursor.next_u32();
             o->prealloc_lease_slots = cursor.chance_pct(70u) ? 0u : cursor.range_u32(0u, 32u);
             o->reserved1 = cursor.chance_pct(50u) ? 0u : cursor.next_u32();
+            o->max_cancel_groups = cursor.chance_pct(25u)
+                                       ? ((1u << 20) + cursor.range_u32(1u, 16u))
+                                       : cursor.range_u32(0u, 64u);
+            o->reserved2 = cursor.chance_pct(55u) ? 0u : cursor.next_u32();
             slc_gate_t out = reinterpret_cast<slc_gate_t>(uintptr_t{0xDEAD});
             const slc_err_t rc = slc_gate_create_ex(eng, o, &out);
             if (rc < 0) {
@@ -328,11 +332,12 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 FUZZ_CHECK(ctx, slc_gate_destroy(out) == SLC_OK);
             }
             if (sz >= sizeof(slc_gate_options_t) &&
-                ((o->flags & ~SLC_FLAG_LATENCY_HIST) != 0u || o->reserved0 != 0u || o->reserved1 != 0u)) {
+                ((o->flags & ~SLC_FLAG_LATENCY_HIST) != 0u || o->reserved0 != 0u ||
+                 o->reserved1 != 0u || o->reserved2 != 0u || o->max_cancel_groups > (1u << 20))) {
                 FUZZ_CHECK(ctx, rc < 0);
             }
         } else if (op == 4u) {
-            /* Lane create_ex ABI fuzz */
+            /* Lane create_ex ABI fuzz (including SLUICE_1.9 max_cancel_groups & reserved0) */
             alignas(8) uint8_t storage[512];
             std::memset(storage, 0, sizeof(storage));
             auto* o = reinterpret_cast<slc_lane_options_t*>(storage);
@@ -342,6 +347,10 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
             o->capacity_k = 2u;
             o->fast_reserve_k = 1u;
             o->flags = pick_flags(cursor);
+            o->max_cancel_groups = cursor.chance_pct(25u)
+                                       ? ((1u << 20) + cursor.range_u32(1u, 16u))
+                                       : cursor.range_u32(0u, 64u);
+            o->reserved0 = cursor.chance_pct(55u) ? 0u : cursor.next_u32();
             slc_lane_ops_t lops{};
             if (cursor.chance_pct(25u)) {
                 (void)slc_lane_ops_init(&lops, sizeof(lops));
@@ -359,8 +368,12 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 FUZZ_CHECK(ctx, out != nullptr);
                 FUZZ_CHECK(ctx, slc_lane_destroy(out) == SLC_OK);
             }
+            if (sz >= sizeof(slc_lane_options_t) &&
+                (o->reserved0 != 0u || o->max_cancel_groups > (1u << 20))) {
+                FUZZ_CHECK(ctx, rc < 0);
+            }
         } else if (op == 5u) {
-            /* Committer create_ex ABI fuzz */
+            /* Committer create_ex ABI fuzz (including SLUICE_1.9 max_window_watches & reserved1) */
             alignas(8) uint8_t storage[512];
             std::memset(storage, 0, sizeof(storage));
             auto* o = reinterpret_cast<slc_committer_options_t*>(storage);
@@ -373,6 +386,10 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
             o->sink_fn = dummy_sink64;
             o->flags = pick_flags(cursor);
             o->reserved0 = cursor.chance_pct(50u) ? 0u : cursor.next_u32();
+            o->max_window_watches = cursor.chance_pct(25u)
+                                        ? (4096u + cursor.range_u32(1u, 64u))
+                                        : cursor.range_u32(0u, 64u);
+            o->reserved1 = cursor.chance_pct(55u) ? 0u : cursor.next_u32();
             slc_committer_t out = reinterpret_cast<slc_committer_t>(uintptr_t{0xDEAD});
             const slc_err_t rc = slc_committer_create_ex(eng, o, &out);
             if (rc < 0) {
@@ -381,7 +398,9 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 FUZZ_CHECK(ctx, out != nullptr);
                 FUZZ_CHECK(ctx, slc_committer_destroy(out) == SLC_OK);
             }
-            if (sz >= sizeof(slc_committer_options_t) && (o->flags != 0u || o->reserved0 != 0u)) {
+            if (sz >= sizeof(slc_committer_options_t) &&
+                (o->flags != 0u || o->reserved0 != 0u || o->reserved1 != 0u ||
+                 o->max_window_watches > 4096u)) {
                 FUZZ_CHECK(ctx, rc < 0);
             }
         } else if (op == 6u) {
@@ -433,7 +452,7 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
 
             write_hdr(pick_struct_size(cursor, sizeof(slc_cq_stats_t)), ver);
             (void)slc_cq_get_stats(cq, reinterpret_cast<slc_cq_stats_t*>(buf));
-        } else {
+        } else if (op == 8u) {
             /* All 3 slc_*_get_latency() ABI fuzz */
             alignas(8) uint8_t buf1[512];
             alignas(8) uint8_t buf2[512];
@@ -459,6 +478,76 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 lane,
                 cursor.chance_pct(10u) ? nullptr : reinterpret_cast<slc_latency_hist_t*>(buf1),
                 cursor.chance_pct(10u) ? nullptr : reinterpret_cast<slc_latency_hist_t*>(buf2));
+        } else {
+            /* SLUICE_1.9 slc_engine_batch_item_t (non-zero reserved/invalid fields) & slc_committer_batch_item_t */
+            auto noop_work = +[](uint32_t, void*, void*) {};
+            size_t sub = 99u;
+            FUZZ_CHECK(ctx, slc_engine_post_batch(eng, nullptr, 0u, &sub) == SLC_OK && sub == 0u);
+            FUZZ_CHECK(ctx, slc_engine_post_batch(eng, nullptr, 1u, &sub) == SLC_ERR_INVALID_ARG && sub == 0u);
+
+            slc_engine_batch_item_t eitems[2]{};
+            eitems[0].fn = noop_work;
+            eitems[0].prio = SLC_PRIO_P1_COMPUTE;
+            eitems[0].lane_cls = SLC_LANE_FAST;
+            eitems[1] = eitems[0];
+            const uint32_t emut = cursor.range_u32(0u, 4u);
+            if (emut == 0u) {
+                /* Non-zero reserved byte MUST be rejected with SLC_ERR_INVALID_ARG and 0 submitted */
+                const size_t ridx = static_cast<size_t>(cursor.range_u32(0u, 5u));
+                eitems[1].reserved[ridx] = static_cast<uint8_t>(cursor.range_u32(1u, 255u));
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_engine_post_batch(eng, eitems, 2u, &sub) == SLC_ERR_INVALID_ARG);
+                FUZZ_CHECK(ctx, sub == 0u);
+            } else if (emut == 1u) {
+                /* NULL fn rejected */
+                eitems[1].fn = nullptr;
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_engine_post_batch(eng, eitems, 2u, &sub) == SLC_ERR_INVALID_ARG);
+                FUZZ_CHECK(ctx, sub == 0u);
+            } else if (emut == 2u) {
+                /* Invalid prio rejected */
+                eitems[1].prio = static_cast<slc_priority_t>(cursor.range_u32(3u, 15u));
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_engine_post_batch(eng, eitems, 2u, &sub) == SLC_ERR_INVALID_ARG);
+                FUZZ_CHECK(ctx, sub == 0u);
+            } else if (emut == 3u) {
+                /* Invalid lane_cls rejected */
+                eitems[1].lane_cls = static_cast<slc_lane_class_t>(cursor.range_u32(2u, 15u));
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_engine_post_batch(eng, eitems, 2u, &sub) == SLC_ERR_INVALID_ARG);
+                FUZZ_CHECK(ctx, sub == 0u);
+            } else {
+                /* Valid 1-item pooled batch */
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_engine_post_batch(eng, eitems, 1u, &sub) == SLC_OK && sub == 1u);
+            }
+
+            /* slc_committer_batch_item_t out-of-bounds / NULL / truncated mutations */
+            sub = 99u;
+            FUZZ_CHECK(ctx, slc_committer_complete_batch(comm, nullptr, 0u, &sub) == SLC_OK && sub == 0u);
+            FUZZ_CHECK(ctx, slc_committer_complete_batch(comm, nullptr, 1u, &sub) == SLC_ERR_INVALID_ARG && sub == 0u);
+
+            slc_committer_batch_item_t citems[2]{};
+            const uint32_t cmut = cursor.range_u32(0u, 2u);
+            if (cmut == 0u) {
+                citems[0].ordinal = UINT64_MAX;
+                citems[1].ordinal = 0u;
+                sub = 99u;
+                FUZZ_CHECK(ctx, slc_committer_complete_batch(comm, citems, 2u, &sub) == SLC_ERR_INVALID_ARG);
+                FUZZ_CHECK(ctx, sub == 0u);
+            } else if (cmut == 1u) {
+                /* Exceeds base_copts.total_items (4) -> rejected with 0 submitted */
+                citems[0].ordinal = 4u + static_cast<uint64_t>(cursor.range_u32(0u, 16u));
+                sub = 99u;
+                const slc_err_t crc = slc_committer_complete_batch(comm, citems, 1u, &sub);
+                FUZZ_CHECK(ctx, crc < 0 && sub == 0u);
+            } else {
+                /* Exceeds base_copts.max_reorder_window (2) -> SLC_ERR_BUSY with 0 submitted */
+                citems[0].ordinal = 2u;
+                sub = 99u;
+                const slc_err_t crc = slc_committer_complete_batch(comm, citems, 1u, &sub);
+                FUZZ_CHECK(ctx, crc == SLC_ERR_BUSY && sub == 0u);
+            }
         }
     }
 

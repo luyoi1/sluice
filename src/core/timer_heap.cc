@@ -488,10 +488,17 @@ void TimerHeap::run_loop() noexcept {
         if (now < next_deadline) {
 #if defined(_WIN32)
             if (win_hi_timer_ != nullptr && win_wake_event_ != nullptr) {
-                if (win_wake_pending_) {
-                    win_wake_pending_ = false;
-                    continue;
-                }
+                /*
+                 * All SetEvent() calls happen under mu_ inside
+                 * notify_timer_thread_locked(). Since stop_, size_, and
+                 * heap_[0].deadline_ns were already inspected under mu_,
+                 * clearing win_wake_pending_ and resetting win_wake_event_
+                 * here while still holding mu_ cannot lose a wakeup and
+                 * avoids a redundant SetWaitableTimer + WaitForMultipleObjects
+                 * round-trip after every prior wake.
+                 */
+                win_wake_pending_ = false;
+                (void)::ResetEvent(static_cast<HANDLE>(win_wake_event_));
                 constexpr uint64_t kMaxWaitSliceNs = UINT64_C(3600) * UINT64_C(1000000000);
                 const uint64_t diff_ns = next_deadline - now;
                 const uint64_t clamped_ns = (diff_ns > kMaxWaitSliceNs) ? kMaxWaitSliceNs : diff_ns;

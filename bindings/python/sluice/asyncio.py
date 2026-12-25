@@ -105,6 +105,7 @@ class _Win32ProactorRelayShard:
     _FD_READ = 0x01
     _FD_CLOSE = 0x20
     _WAIT_OBJECT_0 = 0x00000000
+    _WAIT_FAILED = 0xFFFFFFFF
     _INFINITE = 0xFFFFFFFF
 
     def __init__(self, ctypes_mod: Any, wintypes_mod: Any, ws2: Any, k32: Any) -> None:
@@ -212,6 +213,7 @@ class _Win32ProactorRelayShard:
         wait_fn = self._k32.WaitForMultipleObjects
         reset_wsa = self._ws2.WSAResetEvent
         wait_ctrl = self._WAIT_OBJECT_0
+        wait_failed = self._WAIT_FAILED
         infinite = self._INFINITE
         ctrl_ev_to_close: Any = None
 
@@ -256,7 +258,30 @@ class _Win32ProactorRelayShard:
                     except RuntimeError:
                         continue
                 else:
-                    # WAIT_FAILED or unexpected return: unwind cleanly to avoid spin.
+                    if int(res) == wait_failed:
+                        # Probe ctrl_ev and each entry handle individually so one
+                        # invalid handle is isolated without tearing down the
+                        # remaining healthy CQs in this shard (up to 62 other CQs).
+                        ctrl_ok = (
+                            int(wait_fn(1, (handle_t * 1)(ctrl_ev), False, 0))
+                            != wait_failed
+                        )
+                        bad_entries: list[_Win32RelayEntry] = []
+                        if ctrl_ok:
+                            for entry in snapshot:
+                                probe_res = wait_fn(
+                                    1, (handle_t * 1)(entry.read_ev), False, 0
+                                )
+                                if int(probe_res) == wait_failed:
+                                    bad_entries.append(entry)
+                        if ctrl_ok and bad_entries:
+                            with self._lock:
+                                for bad in bad_entries:
+                                    if self._entries.get(bad.entry_id) is bad:
+                                        del self._entries[bad.entry_id]
+                            continue
+                    # ctrl_ev failed, no bad slot could be isolated, or unexpected
+                    # return: unwind cleanly to avoid an infinite spin.
                     with self._lock:
                         acks = self._pending_acks
                         self._pending_acks = []
@@ -292,6 +317,8 @@ class _Win32ProactorRelay:
 
     @classmethod
     def _get_win_apis(cls) -> tuple[Any, Any, Any, Any]:
+        if sys.platform != "win32":
+            raise RuntimeError("_Win32ProactorRelay is only supported on Windows")
         if cls._win_apis is not None:
             return cls._win_apis
         import ctypes

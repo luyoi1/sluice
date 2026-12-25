@@ -1,0 +1,112 @@
+name: Module - IPC (Linux & macOS)
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/ipc/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/fuzz/fuzz_harness.h'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-ipc.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/ipc/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/fuzz/fuzz_harness.h'
+      - '.github/workflows/_reusable-module-ci.yml'
+      - '.github/workflows/mod-ipc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ipc:
+    uses: ./.github/workflows/_reusable-module-ci.yml
+    with:
+      module_name: ipc
+      cmake_option: SLUICE_BUILD_MODULE_IPC
+      ctest_label: mod_ipc
+      include_check_script: modules/ipc/tests/check_ipc_includes.py
+      formal_check_script: modules/ipc/formal/check_ipc_ring.py
+      run_macos: true
+      run_asan: true
+      # test_install_package.sh KNOWN_MODULES does not include ipc yet; FetchContent covers ipc smoke.
+      run_install_check: false
+
+  linux-tsan:
+    name: Linux Clang TSan (ipc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake ninja-build python3
+
+      - name: Configure, Build & Run CTest under TSan
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          set -euo pipefail
+          mkdir -p build-tsan/.cmake/api/v1/query
+          : > build-tsan/.cmake/api/v1/query/codemodel-v2
+          TSAN_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1 -g"
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="$TSAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$TSAN_FLAGS" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="$TSAN_FLAGS" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$TSAN_FLAGS" \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            -DSLUICE_BUILD_MODULE_IPC=ON
+          targets_out="$(python3 - build-tsan ipc <<'PY'
+          import glob, json, os, sys
+          reply = os.path.join(sys.argv[1], '.cmake', 'api', 'v1', 'reply')
+          cm_files = sorted(glob.glob(os.path.join(reply, 'codemodel-v2-*.json')))
+          if not cm_files:
+              sys.exit('missing codemodel-v2 reply')
+          with open(cm_files[-1], encoding='utf-8') as f:
+              cm = json.load(f)
+          prefix = 'modules/' + sys.argv[2]
+          out = {'sluice'}
+          for cfg in cm['configurations']:
+              dirs = cfg['directories']
+              for t in cfg['targets']:
+                  src = dirs[t['directoryIndex']]['source'].replace('\\', '/')
+                  if src == prefix or src.startswith(prefix + '/'):
+                      with open(os.path.join(reply, t['jsonFile']), encoding='utf-8') as tf:
+                          tj = json.load(tf)
+                      if tj.get('type') in ('EXECUTABLE', 'SHARED_LIBRARY', 'STATIC_LIBRARY', 'MODULE_LIBRARY'):
+                          out.add(tj['name'])
+          print(' '.join(sorted(out)))
+          PY
+          )"
+          read -r -a mod_targets <<< "$targets_out"
+          cmake --build build-tsan -j "$(nproc)" --target "${mod_targets[@]}"
+          setarch "$(uname -m)" -R ctest --test-dir build-tsan -L mod_ipc --no-tests=error --timeout 180 --output-on-failure

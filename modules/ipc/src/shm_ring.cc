@@ -24,9 +24,31 @@
 #  include <time.h>
 #endif
 
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#endif
+
 namespace sluice {
 namespace ipc {
 namespace {
+
+inline void ipc_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  if defined(_MSC_VER)
+    _mm_pause();
+#  else
+    __asm__ __volatile__("pause" ::: "memory");
+#  endif
+#elif defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+#  if defined(_MSC_VER)
+    __yield();
+#  else
+    __asm__ __volatile__("yield" ::: "memory");
+#  endif
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
 
 inline void sleep_short_ns(uint64_t ns) noexcept {
 #if defined(_WIN32)
@@ -246,8 +268,15 @@ cxx::Status ShmRing::wait_readable(uint64_t timeout_ns) noexcept {
     const uint64_t deadline_ns =
         (timeout_ns > UINT64_MAX - start_ns) ? UINT64_MAX : (start_ns + timeout_ns);
 
-    // Short spin phase to avoid syscall latency on tight IPC bursts.
-    for (uint32_t spin = 0u; spin < 32u; ++spin) {
+    // Short spin phase to avoid syscall latency on tight IPC bursts:
+    // 64 CPU relax spins followed by 4 OS thread yields before entering futex/sleep.
+    for (uint32_t spin = 0u; spin < 64u; ++spin) {
+        if (is_ready()) {
+            return cxx::Status::ok();
+        }
+        ipc_cpu_relax();
+    }
+    for (uint32_t y = 0u; y < 4u; ++y) {
         if (is_ready()) {
             return cxx::Status::ok();
         }
@@ -292,7 +321,8 @@ cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns)
         }
         const uint64_t w = hdr_->write_pos.load(std::memory_order_relaxed);
         const uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
-        if (w < r || (w - r) > capacity_ || (w & 7ULL) != 0u || (r & 7ULL) != 0u) {
+        if (w < r || (w - r) > capacity_ || (w & 7ULL) != 0u || (r & 7ULL) != 0u ||
+            w > (UINT64_MAX - capacity_)) {
             return true; // Let try_reserve surface Error::internal immediately.
         }
         const uint64_t free_bytes = capacity_ - (w - r);
@@ -312,7 +342,13 @@ cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns)
     const uint64_t deadline_ns =
         (timeout_ns > UINT64_MAX - start_ns) ? UINT64_MAX : (start_ns + timeout_ns);
 
-    for (uint32_t spin = 0u; spin < 32u; ++spin) {
+    for (uint32_t spin = 0u; spin < 64u; ++spin) {
+        if (is_ready()) {
+            return cxx::Status::ok();
+        }
+        ipc_cpu_relax();
+    }
+    for (uint32_t y = 0u; y < 4u; ++y) {
         if (is_ready()) {
             return cxx::Status::ok();
         }

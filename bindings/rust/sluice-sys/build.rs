@@ -38,11 +38,20 @@ fn emit_cpp_and_pthread_libs(emit_cpp: bool, emit_pthread: bool) {
     let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
     match target_os.as_str() {
         "linux" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "android" => {
+            let is_musl = target_os == "linux" && target_env == "musl";
             if emit_cpp {
-                println!("cargo:rustc-link-lib=dylib=stdc++");
+                if is_musl {
+                    println!("cargo:rustc-link-lib=stdc++");
+                } else {
+                    println!("cargo:rustc-link-lib=dylib=stdc++");
+                }
             }
             if emit_pthread {
-                println!("cargo:rustc-link-lib=dylib=pthread");
+                if is_musl {
+                    println!("cargo:rustc-link-lib=pthread");
+                } else {
+                    println!("cargo:rustc-link-lib=dylib=pthread");
+                }
             }
         }
         "macos" | "ios" => {
@@ -106,6 +115,68 @@ fn emit_rerun_if_changed_tree(path: &Path) {
     }
 }
 
+fn env_var_non_empty(key: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={key}");
+    env::var(key).ok().and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn target_prefixed_env(base: &str, target: &str, is_cross: bool) -> Option<String> {
+    if !target.is_empty() {
+        let target_under = target.replace('-', "_");
+        if let Some(val) = env_var_non_empty(&format!("{base}_{target_under}")) {
+            return Some(val);
+        }
+        if let Some(val) = env_var_non_empty(&format!("{base}_{target}")) {
+            return Some(val);
+        }
+    }
+    if is_cross {
+        if let Some(val) = env_var_non_empty(&format!("TARGET_{base}")) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn find_executable_on_path(bin: &str) -> Option<String> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.join(bin).is_file() {
+            return Some(bin.to_string());
+        }
+        #[cfg(windows)]
+        {
+            let exe = format!("{bin}.exe");
+            if dir.join(&exe).is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn default_linux_cross_compiler(target_arch: &str, target_env: &str, cxx: bool) -> Option<String> {
+    let tool = if cxx { "g++" } else { "gcc" };
+    let candidates: Vec<String> = match target_env {
+        "musl" => vec![
+            format!("{target_arch}-linux-musl-{tool}"),
+            format!("{target_arch}-alpine-linux-musl-{tool}"),
+        ],
+        "gnu" => vec![format!("{target_arch}-linux-gnu-{tool}")],
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .find_map(|cand| find_executable_on_path(&cand))
+}
+
 fn build_vendored(manifest_dir: &Path) -> PathBuf {
     let src_root = find_vendored_source_root(manifest_dir).unwrap_or_else(|| {
         panic!(
@@ -124,10 +195,13 @@ fn build_vendored(manifest_dir: &Path) -> PathBuf {
     let build_dir = out_dir.join("sluice-vendored-build");
     let profile = env::var("PROFILE").unwrap_or_else(|_| "release".to_string());
 
+    let host = env::var("HOST").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let is_cross = !host.is_empty() && !target.is_empty() && host != target;
     let is_win_msvc = target_os == "windows" && target_env == "msvc";
 
     // On *-pc-windows-msvc, rustc always links the non-debug CRT (/MD or /MT under +crt-static)
@@ -139,6 +213,7 @@ fn build_vendored(manifest_dir: &Path) -> PathBuf {
     };
 
     let mut cfg_cmd = Command::new("cmake");
+    println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
     if env::var_os("CMAKE_GENERATOR").is_none() {
         if target_os == "windows" && target_env == "gnu" {
             cfg_cmd.arg("-G").arg("Ninja");
@@ -163,6 +238,90 @@ fn build_vendored(manifest_dir: &Path) -> PathBuf {
         };
         cfg_cmd.arg(format!("-DCMAKE_MSVC_RUNTIME_LIBRARY={msvc_rt}"));
     }
+
+    let toolchain_file = target_prefixed_env("CMAKE_TOOLCHAIN_FILE", &target, is_cross)
+        .or_else(|| env_var_non_empty("CMAKE_TOOLCHAIN_FILE"));
+    let has_toolchain_file = toolchain_file.is_some();
+    if let Some(tc) = toolchain_file {
+        cfg_cmd.arg(format!("-DCMAKE_TOOLCHAIN_FILE={tc}"));
+    }
+
+    if let Some(sysroot) = target_prefixed_env("CMAKE_SYSROOT", &target, is_cross)
+        .or_else(|| env_var_non_empty("CMAKE_SYSROOT"))
+    {
+        cfg_cmd.arg(format!("-DCMAKE_SYSROOT={sysroot}"));
+    }
+
+    if let Some(osx_arch) = env_var_non_empty("CMAKE_OSX_ARCHITECTURES") {
+        cfg_cmd.arg(format!("-DCMAKE_OSX_ARCHITECTURES={osx_arch}"));
+    } else if is_cross && matches!(target_os.as_str(), "macos" | "ios") {
+        let osx_arch = match target_arch.as_str() {
+            "aarch64" => Some("arm64"),
+            "x86_64" => Some("x86_64"),
+            _ => None,
+        };
+        if let Some(arch) = osx_arch {
+            cfg_cmd.arg(format!("-DCMAKE_OSX_ARCHITECTURES={arch}"));
+        }
+    }
+
+    if let Some(sys_name) = env_var_non_empty("CMAKE_SYSTEM_NAME") {
+        cfg_cmd.arg(format!("-DCMAKE_SYSTEM_NAME={sys_name}"));
+    } else if is_cross && !has_toolchain_file {
+        let sys_name = match target_os.as_str() {
+            "linux" => Some("Linux"),
+            "macos" => Some("Darwin"),
+            "ios" => Some("iOS"),
+            "windows" => Some("Windows"),
+            "freebsd" => Some("FreeBSD"),
+            "netbsd" => Some("NetBSD"),
+            "openbsd" => Some("OpenBSD"),
+            "dragonfly" => Some("DragonFly"),
+            "android" => Some("Android"),
+            _ => None,
+        };
+        if let Some(name) = sys_name {
+            cfg_cmd.arg(format!("-DCMAKE_SYSTEM_NAME={name}"));
+        }
+    }
+
+    if let Some(sys_proc) = env_var_non_empty("CMAKE_SYSTEM_PROCESSOR") {
+        cfg_cmd.arg(format!("-DCMAKE_SYSTEM_PROCESSOR={sys_proc}"));
+    } else if is_cross && !has_toolchain_file && !target_arch.is_empty() {
+        let sys_proc = match (target_os.as_str(), target_arch.as_str()) {
+            ("macos" | "ios", "aarch64") => "arm64",
+            (_, "x86") => "i686",
+            (_, arch) => arch,
+        };
+        cfg_cmd.arg(format!("-DCMAKE_SYSTEM_PROCESSOR={sys_proc}"));
+    }
+
+    let c_compiler = env_var_non_empty("CMAKE_C_COMPILER")
+        .or_else(|| target_prefixed_env("CC", &target, is_cross))
+        .or_else(|| {
+            if is_cross && !has_toolchain_file && target_os == "linux" {
+                default_linux_cross_compiler(&target_arch, &target_env, false)
+            } else {
+                None
+            }
+        });
+    if let Some(cc) = c_compiler {
+        cfg_cmd.arg(format!("-DCMAKE_C_COMPILER={cc}"));
+    }
+
+    let cxx_compiler = env_var_non_empty("CMAKE_CXX_COMPILER")
+        .or_else(|| target_prefixed_env("CXX", &target, is_cross))
+        .or_else(|| {
+            if is_cross && !has_toolchain_file && target_os == "linux" {
+                default_linux_cross_compiler(&target_arch, &target_env, true)
+            } else {
+                None
+            }
+        });
+    if let Some(cxx) = cxx_compiler {
+        cfg_cmd.arg(format!("-DCMAKE_CXX_COMPILER={cxx}"));
+    }
+
     cfg_cmd
         .arg("-S")
         .arg(&src_root)

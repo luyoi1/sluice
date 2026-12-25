@@ -2,7 +2,7 @@
 
 > **Status: Non-Normative Pre-Research & Planning**
 >
-> All post-`v1.0.0` directions described in this document are **pre-research and non-normative planning** curated from internal architecture analysis (grounded in Sluice `v1.1.0-dev` / `SLUICE_1.9` 100-symbol baseline on `SOVERSION 1` and 2025–2026 external specifications). Nothing in this document alters existing `SLUICE_1.0`..`1.9` binary contracts, header invariants, or committed deliverables. Proposed future additions remain strictly additive (or live in external packages/opt-in modules) so that `libsluice` stays zero-dependency, zero-hidden-thread, and forward-ABI-stable.
+> All post-`v1.0.0` directions described in this document are **pre-research and non-normative planning** curated from internal architecture analysis (grounded in Sluice `v1.1.1` / `SLUICE_1.9` 100-symbol baseline on `SOVERSION 1` and 2025–2026 external specifications). Nothing in this document alters existing `SLUICE_1.0`..`1.9` binary contracts, header invariants, or committed deliverables. Proposed future additions remain strictly additive (or live in external packages/opt-in modules) so that `libsluice` stays zero-dependency, zero-hidden-thread, and forward-ABI-stable.
 
 ---
 
@@ -14,19 +14,19 @@ Sluice's core differentiator is its **zero-dependency, deterministic concurrency
 2. **Track 2 — Cross-Language Safe Bindings via Pure C99 ABI**: In-tree zero-dependency pure C11 Python binding (`bindings/python/`, `_sluice_ext` + opt-in `_control_ext`/`_telemetry_ext`, 3.13t/3.14t-safe + `TaskGroup` + `asyncio` CQ bridge + PEP 561 stubs) and in-tree zero-dependency Rust crates (`bindings/rust/`, `sluice-sys` / `sluice` + Tokio CQ bridge + opt-in `vendored` build), plus future Zig (`@cImport`) and Go (zero-callback `netpoll` CQ bridge) bindings.
 3. **Track 3 — Hybrid I/O + Deterministic Compute (`io_uring` / `kqueue` / IOCP)**: Optional Layer 4 reactor adapters built on `CompletionQueue`'s Dekker-fenced `wake_fn`, `ByteGate` ingress backpressure, and `MANUAL_PULL` zero-copy egress (`modules/net` ships macOS `kqueue`, Linux `epoll` & modern `io_uring` with `SINGLE_ISSUER`/`DEFER_TASKRUN`/`MSG_RING`/`FIXED_FILES`/multishot accept & recv, and Windows `IOCP` & `WSAPoll` with zero-alloc Graceful Drain).
 4. **Track 4 — Production Observability (`TraceRing` → Perfetto / OTLP / USDT)**: Out-of-band, zero-hot-path exporters mapping `SLUICE_1.6` `TraceRing` (`cause_id`) and `SLUICE_1.3`/`1.7` `slc_latency_hist_t` onto native `.pftrace`, OTLP metrics/traces (including zero-alloc `HdrHistogram` & OTLP `ExponentialHistogram`), and semaphore-guarded Linux USDT probes (`modules/telemetry` + `-DSLUICE_ENABLE_USDT=ON` Linux probes are landed).
-5. **Track 5 — `v1.0` Packaging, Fuzzing & Long-Term ABI Governance**: One-time `SOVERSION 0 → 1` cut while preserving the `SLUICE_1.0..1.x` version chain, `abidiff` CI gate (wired in `v0.13.0`), vcpkg/Conan 2 recipes, and ClusterFuzzLite (`cflite.yml`) → OSS-Fuzz onboarding (building on 10 dual-mode libFuzzer harnesses and `tests/test_abi_layout_golden.c`).
+5. **Track 5 — `v1.0` Packaging, Fuzzing & Long-Term ABI Governance**: One-time `SOVERSION 0 → 1` cut while preserving the `SLUICE_1.0..1.x` version chain, `abidiff` CI gate (wired in `v0.13.0`), vcpkg/Conan 2 recipes, and ClusterFuzzLite (`cflite.yml`) → OSS-Fuzz onboarding (building on 11 dual-mode libFuzzer harnesses and `tests/test_abi_layout_golden.c`).
 
 ---
 
-## Baseline Alignment Note (`v0.8.0` → `v1.1.0-dev` / `SLUICE_1.9`)
+## Baseline Alignment Note (`v0.8.0` → `v1.1.1` / `SLUICE_1.9`)
 
-Original pre-research was anchored at `v0.8.0`. At the `v1.1.0-dev` (`SLUICE_1.9`) baseline on `SOVERSION 1`, all pre-GA and Wave 1–4 foundations are landed in-tree (all opt-in modules and bindings default `OFF` with zero unintended core ABI drift):
+Original pre-research was anchored at `v0.8.0`. At the `v1.1.1` (`SLUICE_1.9`) baseline on `SOVERSION 1`, all pre-GA and Wave 1–4 foundations are landed in-tree (all opt-in modules and bindings default `OFF` with zero unintended core ABI drift):
 
 - **Core C99 ABI (`SLUICE_1.9` 100-symbol baseline)**: **100** exported symbols (`SLUICE_1.0`..`1.9`, `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`), adding multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`), `max_cancel_groups`/`max_window_watches` preallocation, and Win32 high-resolution `TimerHeap` waits.
 - **Track 1 Phase B + `stdexec` Interop**: `include/sluice/execution.hpp` (`Sluice::execution`) ships queryable environments, `inplace_stop_token`, 3-clause-safe cancellation, `when_all`/`let_value`/`upon_stopped`/`starts_on`/`continues_on`, P3149 `counting_scope`, `schedule_after`, pipe operators, `SLUICE_EXEC_STD_INTEROP` for NVIDIA `stdexec`, and C++23 `include/sluice/cxx/std_compat.hpp`.
 - **Track 2 Python & Rust Bindings**: `bindings/python/` (`_sluice_ext` + opt-in `_control_ext`/`_telemetry_ext`, `-DSLUICE_BUILD_PYTHON=ON`, 3.13t-safe + `SLUICE_1.9` + Win32 shared relay + PEP 561 stubs) and `bindings/rust/` (`sluice-sys` / `sluice` `SLUICE_1.9` + Tokio CQ driver + `vendored` build + FFI bench).
 - **Track 3 & 4 Opt-In Modules (6 modules)**: `modules/telemetry` (zero-alloc `HdrHistogram`, OTLP `ExponentialHistogram`, module snapshots), `modules/micro` (Idle-First posting), `modules/net` (modern `io_uring` + multishot accept/recv + `epoll`/`kqueue`/`IOCP`/`WSAPoll`), `modules/coro_ext` (`AsyncScope`, `with_timeout`/`when_any`, lazy `stream_ops`), `modules/control` (`CodelShedder`, `BackoffPolicy`/`HedgeController`, `WeightedFairQuota`), `modules/ipc` (zero-dep cross-process shared-memory `ShmRing` + `IpcGateBridge`), and opt-in Linux USDT (`-DSLUICE_ENABLE_USDT=ON`).
-- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 10 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (24 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`), isolated `benchmarks/cross_lib/` suite, and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
+- **Track 5 Packaging, ABI & Fuzzing Infra**: Modular CMake + `packaging/vcpkg/` + `packaging/conan/`, 11 dual-mode libFuzzer harnesses, `tests/test_abi_layout_golden.c` (24 C99 struct layouts), `.clusterfuzzlite/` + soft-gated `cflite.yml`, `abidiff` CI gate (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`), isolated `benchmarks/cross_lib/` suite, and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
 - **Formal Model Checkers**: **17** exhaustive BFS model checkers (**9** core + **8** module) across `formal/check_*.py` and `modules/{control,coro_ext,ipc,micro,net}/formal/check_*.py`.
 
 ---
@@ -211,17 +211,17 @@ Chrome Trace JSON (`examples/trace_chrome_json_export.cc`) expands ~10–20× on
 
 ### 5.3 `SOVERSION` Transition Policy (`0 → 1`, Preserving `SLUICE_1.x`)
 
-Current state (`CMakeLists.txt`, `v1.0.0` GA): **`SOVERSION 1`** (`libsluice.so.1` / `@rpath/libsluice.1.dylib`), `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.8.0`, ELF version chain `SLUICE_1.0`..`1.8` (95 exported symbols).
+Current state (`CMakeLists.txt`, `v1.1.1`): **`SOVERSION 1`** (`libsluice.so.1` / `@rpath/libsluice.1.dylib`), `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`, ELF version chain `SLUICE_1.0`..`1.9` (**100** exported symbols; cut from `SOVERSION 0 → 1` at `v1.0.0` GA with `SLUICE_1.8` / 95 symbols).
 
 - **GA Policy (executed at `v1.0.0`)**: Performed the **one-time `SOVERSION 0 → 1` cut at `v1.0.0`** while **preserving the `SLUICE_1.0..1.x` symbol version chain intact**:
-  - **Linux (ELF)**: `libsluice.so.1` (`SOVERSION 1`), continuing `cmake/sluice.lds` chain `SLUICE_1.0 -> SLUICE_1.1 -> ... -> SLUICE_1.8 -> SLUICE_1.9+` (never collapse/rename to `SLUICE_2.0`). All `1.x` releases stay permanently on `SOVERSION 1` with strictly additive version nodes.
-  - **macOS (Mach-O)**: `@rpath/libsluice.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.x.0`.
-  - **Windows (PE/DLL)**: `sluice.dll` with exact `cmake/sluice.def` export whitelist (95 symbols at `SLUICE_1.8`).
+  - **Linux (ELF)**: `libsluice.so.1` (`SOVERSION 1`), continuing `cmake/sluice.lds` chain `SLUICE_1.0 -> SLUICE_1.1 -> ... -> SLUICE_1.8 -> SLUICE_1.9 -> SLUICE_1.10+` (never collapse/rename to `SLUICE_2.0`). All `1.x` releases stay permanently on `SOVERSION 1` with strictly additive version nodes.
+  - **macOS (Mach-O)**: `@rpath/libsluice.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.x.0` (`1.9.0` at `v1.1.1`).
+  - **Windows (PE/DLL)**: `sluice.dll` with exact `cmake/sluice.def` export whitelist (**100** symbols at `SLUICE_1.9`).
   - **Automated ABI Diffing**: Structural `libabigail` (`abidiff`) CI gate frozen against `tests/abi/baseline/libsluice_1_0_ga_x86_64.xml` via `tests/scripts/check_abidiff.sh` (retaining historical `libsluice_1_{7,8}_x86_64.xml` pre-GA snapshots).
 
 ### 5.4 Continuous Fuzzing (Existing `tests/fuzz/` → ClusterFuzzLite → OSS-Fuzz)
 
-Building on the 10 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_committer,gate_lane,trace_ring,cgroup_topology,abi_negotiation,timer_core,group_core,priority_pool}`, `modules/telemetry/fuzz/fuzz_pftrace_otlp`, `modules/net/fuzz/fuzz_http_framed_parser`) and `.clusterfuzzlite/` + soft-gated `.github/workflows/cflite.yml`:
+Building on the 11 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_committer,gate_lane,trace_ring,cgroup_topology,abi_negotiation,timer_core,group_core,priority_pool}`, `modules/telemetry/fuzz/fuzz_pftrace_otlp`, `modules/net/fuzz/fuzz_http_framed_parser`, `modules/ipc/fuzz/fuzz_shm_ring_untrusted`) and `.clusterfuzzlite/` + soft-gated `.github/workflows/cflite.yml`:
 
 1. Enable `ENABLE_CFLITE = true` in repository Actions variables for continuous PR & scheduled ASan/UBSan fuzzing.
 2. Submit to **Google OSS-Fuzz** post-`v1.0.0` GA for continuous fuzzing and OpenSSF Scorecard coverage.
@@ -233,27 +233,28 @@ Building on the 10 dual-mode harnesses already in-tree (`tests/fuzz/{ordered_com
 | Initiative | Track | Impact | Effort | Core Cleanliness Risk | ABI Impact | Status / Target |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1. `SOVERSION 0→1` + `BUILD_SHARED_LIBS` + `abidiff` CI + vcpkg/Conan 2** | T5 | **Very High** | Low–Med | **Zero** (build/CI only) | `SOVERSION 1`, preserve `SLUICE_1.x` | **Landed (`v1.0.0` GA)** |
-| **2. ClusterFuzzLite (10 harnesses incl. `fuzz_abi_negotiation` under ASan/UBSan)** | T5 | **High** | Low–Med | **Zero** (opt-in target) | 0-ABI | **Landed (`v0.13.0`–`v1.0.0`, soft-gated `cflite.yml`)** |
+| **2. ClusterFuzzLite (11 harnesses incl. `fuzz_abi_negotiation` & `fuzz_shm_ring_untrusted` under ASan/UBSan)** | T5 | **High** | Low–Med | **Zero** (opt-in target) | 0-ABI | **Landed (`v0.13.0`–`v1.1.1`, soft-gated `cflite.yml`)** |
 | **3. Zero-Dep Perfetto `.pftrace` Wire Emitter (`cause_id` → `flow_ids`)** | T4 | **High** | Low | **Zero** (tool/module) | 0-ABI (`SLUICE_1.6`) | **Landed (`v0.10.0+`)** |
-| **4. `execution.hpp` Phase B (`get_env`/`stop_token`/`schedule_after`)** | T1 | **High** | Medium | **Low** (Layer 3 header) | 0-ABI (`SLUICE_1.7`) | **Landed (`v0.10.0+`)**; std bridge **`v1.1`** |
-| **5. Python 3.13t/3.14t Free-Threaded (`bindings/python/` + `TaskGroup` + PEP 561)** | T2 | **Very High** (AI/ML wedge) | Medium | **Zero** (opt-in binding) | 0-ABI (`SLUICE_1.0..1.8`) | **Landed (`v0.12.0`–`v1.0.0`)** |
-| **6. Rust `sluice-sys` + Safe `sluice` + Tokio CQ Bridge + `vendored`** | T2 | **High** | Medium | **Zero** (in-tree crate) | 0-ABI (`SLUICE_1.0..1.8`) | **Landed (`v0.13.0`–`v1.0.0`)**; crates.io publish |
-| **7. OTLP Metrics/Trace Collector (`slc_latency_hist_t` + `control` snapshots)** | T4 | **Medium–High** | Low–Med | **Zero** (opt-in module) | 0-ABI (`SLUICE_1.3/1.6/1.7`) | **Landed (`v0.10.0`–`v1.0.0`)** |
-| **8. `epoll` / `io_uring` / `kqueue` / `IOCP` / `WSAPoll` + Graceful Drain** | T3 | **High** (net/proxy) | Med–High | **Low** (opt-in module) | 0-ABI (`SLUICE_1.3..1.8`) | **Landed (`v0.11.0`–`v1.0.0`)** |
-| **9. Linux USDT Opt-In Control-Plane Probes (`<sys/sdt.h>`)** | T4 | **Medium** | Low | **Low** (compile-time `#ifdef`) | 0-ABI (`.note.stapsdt`) | **Landed (`v0.13.0`–`v1.0.0`, 10 probes)** |
-| **10. Zig `build.zig` Wrapper & Go (`netpoll` CQ, zero-callback) Binding** | T2 | **Medium** | Low–Med | **Zero** (external pkg) | 0-ABI (`SLUICE_1.0..1.8`) | **`v1.1.0`** |
-| **11. OSS-Fuzz Onboarding & P3149 `async_scope` / P3552 `task` Full Interop** | T1/T5 | **Medium–High** | Medium | **Zero–Low** | 0-ABI | **`v1.1.0`–`v1.2.0`** |
+| **4. `execution.hpp` Phase B (`get_env`/`stop_token`/`schedule_after`)** | T1 | **High** | Medium | **Low** (Layer 3 header) | 0-ABI (`SLUICE_1.7`) | **Landed (`v0.10.0`–`v1.1.1`, `SLUICE_EXEC_STD_INTEROP`)** |
+| **5. Python 3.13t/3.14t Free-Threaded (`bindings/python/` + `TaskGroup` + PEP 561)** | T2 | **Very High** (AI/ML wedge) | Medium | **Zero** (opt-in binding) | 0-ABI (`SLUICE_1.0..1.9`) | **Landed (`v0.12.0`–`v1.1.1`)** |
+| **6. Rust `sluice-sys` + Safe `sluice` + Tokio CQ Bridge + `vendored`** | T2 | **High** | Medium | **Zero** (in-tree crate) | 0-ABI (`SLUICE_1.0..1.9`) | **Landed (`v0.13.0`–`v1.1.1`)**; crates.io publish |
+| **7. OTLP Metrics/Trace Collector (`slc_latency_hist_t` + `control` snapshots)** | T4 | **Medium–High** | Low–Med | **Zero** (opt-in module) | 0-ABI (`SLUICE_1.3/1.6/1.7`) | **Landed (`v0.10.0`–`v1.1.1`)** |
+| **8. `epoll` / `io_uring` / `kqueue` / `IOCP` / `WSAPoll` + Graceful Drain** | T3 | **High** (net/proxy) | Med–High | **Low** (opt-in module) | 0-ABI (`SLUICE_1.3..1.9`) | **Landed (`v0.11.0`–`v1.1.1`)** |
+| **9. Linux USDT Opt-In Control-Plane Probes (`<sys/sdt.h>`)** | T4 | **Medium** | Low | **Low** (compile-time `#ifdef`) | 0-ABI (`.note.stapsdt`) | **Landed (`v0.13.0`–`v1.1.1`, 11 probes)** |
+| **10. Zig `build.zig` Wrapper & Go (`netpoll` CQ, zero-callback) Binding** | T2 | **Medium** | Low–Med | **Zero** (external pkg) | 0-ABI (`SLUICE_1.0..1.9`) | **`v1.2.0+`** |
+| **11. OSS-Fuzz Onboarding & P3149 `async_scope` / P3552 `task` Full Interop** | T1/T5 | **Medium–High** | Medium | **Zero–Low** | 0-ABI | **`v1.2.0+`** |
 
 ---
 
-## Recommended `v0.13 → v1.2` Sequencing
+## Recommended `v0.13 → v1.2+` Sequencing
 
 1. **Transitional Stabilization (`v0.13.0` — shipped)**:
    - Shipped `SLUICE_1.8` (95 symbols, adding `OrderedCommitter` one-shot window-entry CQ watch `#39`), cross-platform `modules/net` (`epoll`/`io_uring`/`kqueue`/`IOCP`/`WSAPoll` + zero-alloc Graceful Drain), `modules/control` × `modules/telemetry` snapshots, Python `TaskGroup` + PEP 561 stubs, Rust `sluice-sys`/`sluice` (`vendored` + `docs.rs`), Linux USDT opt-in probes, `abidiff` CI gate (`#43`), soft-gated ClusterFuzzLite (`#44`), modular Linux/macOS CI (`#50`), and OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
    - Kept `SOVERSION 0` and `MACHO_COMPATIBILITY_VERSION 1.0.0` (`MACHO_CURRENT_VERSION 1.8.0`) through 3-platform stabilization and `hardening/v1.0-foundation` (PR `#105`).
-2. **`v1.0.0` (GA & Long-Term ABI Freeze — current)**:
+2. **`v1.0.0` (GA & Long-Term ABI Freeze — shipped)**:
    - Executed the one-time **`SOVERSION 0 → 1`** cut while preserving the `SLUICE_1.0..1.8` ELF version chain and `MACHO_COMPATIBILITY_VERSION 1.0.0`.
    - Froze the permanent `v1.0.0` `abidw` baseline (`tests/abi/baseline/libsluice_1_0_ga_x86_64.xml`) and aligned CMake, C99, Rust, Python, Conan, and vcpkg versions to `1.0.0` for registry publishing (**vcpkg**, **ConanCenterIndex**, **PyPI**, **crates.io**).
-3. **`v1.1.0`–`v1.2.0` (Post-GA Ecosystem Expansion — Zero Core Bloat)**:
-   - Enable C++26 `std::execution` / `stdexec` dual-mode interop (`SLUICE_EXEC_STD_INTEROP`) and P3149 `async_scope` / P3552 `task` bridging as standard-library support matures.
-   - Add **Zig** (`build.zig.zon`) and **Go** (zero-callback `netpoll` CQ) reference bindings and complete **Google OSS-Fuzz** onboarding.
+3. **`v1.1.0`–`v1.1.1` (Additive `SLUICE_1.9` & Hardening — current)**:
+   - Landed `SLUICE_1.9` (`100` symbols, `MACHO_CURRENT_VERSION 1.9.0`), `Sluice::ipc` (`ShmRing` + `IpcGateBridge`), `SLUICE_EXEC_STD_INTEROP` (`NVIDIA/stdexec` + C++26 `__cpp_lib_senders`), C++23 `cxx/std_compat.hpp`, `io_uring` `PBUF_RING`/multishot/`SEND_ZC`, 11 fuzz harnesses, 11 USDT probes, and empirical performance diagnosis (`docs/benchmarks/v111_perf_diagnosis.md`).
+4. **`v1.2.0+` (Post-GA Ecosystem Expansion — Zero Core Bloat)**:
+   - Expand cross-process `Sluice::ipc` (`libsluice_ipc` C99 facade, `SCM_RIGHTS` UDS handshake, Python `_ipc_ext`, Rust `sluice-ipc`), C++20/26 P3149/P3552 interop, Bazel/Nix/Homebrew packaging, **Zig** / **Go** reference bindings, and **Google OSS-Fuzz** onboarding.

@@ -163,9 +163,11 @@ bool pin_current_thread_to_physical_slot(const MachineInfo& machine, uint32_t sl
         return false;
     }
     // Always bind via explicit (Group, Mask) so low-numbered targets never blindly inherit current thread group.
+    constexpr uint32_t kMaskBits = static_cast<uint32_t>(sizeof(KAFFINITY) * 8u);
+    const uint32_t ucpu = static_cast<uint32_t>(cpu);
     GROUP_AFFINITY ga{};
-    ga.Group = static_cast<WORD>(cpu / 64);
-    ga.Mask = static_cast<KAFFINITY>(KAFFINITY{1} << (cpu % 64));
+    ga.Group = static_cast<WORD>(ucpu / kMaskBits);
+    ga.Mask = static_cast<KAFFINITY>(KAFFINITY{1} << (ucpu % kMaskBits));
     return ::SetThreadGroupAffinity(::GetCurrentThread(), &ga, nullptr) != 0;
 #else
     (void)machine;
@@ -328,7 +330,7 @@ MachineInfo detect_machine_info() {
                 DWORD off = 0u;
                 while (off < len) {
                     auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                    if (rec->Size == 0u || off + rec->Size > len) {
+                    if (rec->Size == 0u || rec->Size > len - off) {
                         break;
                     }
                     if (rec->Relationship == RelationProcessorCore) {
@@ -347,9 +349,12 @@ MachineInfo detect_machine_info() {
                                 for (int b = 0; b < kMaskBits; ++b) {
                                     const KAFFINITY bit = (KAFFINITY{1} << b);
                                     if ((eff_mask & bit) != 0u) {
-                                        info.affinity_target_cpus.push_back(
-                                            static_cast<int32_t>(static_cast<uint32_t>(ga.Group) * 64u +
-                                                                 static_cast<uint32_t>(b)));
+                                        const uint32_t encoded_cpu =
+                                            static_cast<uint32_t>(ga.Group) * static_cast<uint32_t>(kMaskBits) +
+                                            static_cast<uint32_t>(b);
+                                        if (encoded_cpu <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+                                            info.affinity_target_cpus.push_back(static_cast<int32_t>(encoded_cpu));
+                                        }
                                         picked = true;
                                         break;
                                     }
@@ -395,7 +400,7 @@ MachineInfo detect_machine_info() {
                 DWORD off = 0u;
                 while (off < len) {
                     auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                    if (rec->Size == 0u || off + rec->Size > len) {
+                    if (rec->Size == 0u || rec->Size > len - off) {
                         break;
                     }
                     if (rec->Relationship == RelationNumaNode) {
@@ -2317,6 +2322,396 @@ void run_bench_1d(const BenchCli& cli, std::vector<GridPointResult>& out) {
     }
 }
 
+/* =========================================================================
+ * Bench-1E: Native SLUICE_1.9 Batch & Multi-Slot Watch Benchmarks
+ *   E1: slc_engine_post_batch vs slc_engine_post_node (B=64, T=4, intrusive)
+ *   E2: slc_committer_complete_batch vs slc_committer_try_submit (B=64)
+ *   E3: slc_committer_watch_window_ex (16 inline vs 4096 heap slots, high-slot O(1) check)
+ * ========================================================================= */
+struct Bench1eEngineDone {
+    std::atomic<uint32_t> remaining{0u};
+    bool done = false;
+    std::mutex mu;
+    std::condition_variable cv;
+};
+
+void bench1e_engine_work(uint32_t /*slot_id*/, void* /*ws*/, void* raw) noexcept {
+    auto* st = static_cast<Bench1eEngineDone*>(raw);
+    if (st->remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->done = true;
+        st->cv.notify_all();
+    }
+}
+
+slc_err_t bench1e_sink64(uint64_t /*ordinal*/, void* /*artifact*/, void* sink_ctx) noexcept {
+    auto* cnt = static_cast<uint64_t*>(sink_ctx);
+    *cnt += 1ULL;
+    return SLC_OK;
+}
+
+void run_bench_1e_engine_case(const BenchCli& cli, bool use_batch, std::vector<GridPointResult>& out) {
+    constexpr uint32_t kWorkers = 4u;
+    constexpr uint32_t kBatch = 64u;
+    const uint32_t total_ops = cli.smoke ? 4096u : 32768u;
+    const uint32_t chunks = total_ops / kBatch;
+
+    slc_engine_options_t eopts{};
+    SLC_REQ_OK(slc_engine_options_init(&eopts, sizeof(eopts)));
+    eopts.compute_threads = kWorkers;
+    slc_engine_t eng = nullptr;
+    SLC_REQ_OK(slc_engine_create(&eopts, &eng));
+
+    std::vector<slc_task_node_t> nodes(total_ops);
+    for (uint32_t i = 0u; i < total_ops; ++i) {
+        SLC_REQ_OK(slc_task_node_init(&nodes[i], sizeof(nodes[i])));
+    }
+    std::vector<slc_engine_batch_item_t> batch_items(kBatch);
+
+    const bool interpose_active = (sluice_test_alloc_interpose_active() != 0);
+    std::vector<double> tput_mops, sub_mops, sub_p50_ns, sub_p99_ns, dm_vals, df_vals;
+
+    const uint32_t total_iters = cli.warmup + cli.runs;
+    for (uint32_t iter = 0u; iter < total_iters; ++iter) {
+        Bench1eEngineDone done_st{};
+        done_st.remaining.store(total_ops, std::memory_order_relaxed);
+        std::vector<double> per_item_ns;
+        per_item_ns.reserve(chunks);
+
+        const uint64_t m0 = interpose_active ? sluice_test_malloc_calls() : 0ULL;
+        const uint64_t f0 = interpose_active ? sluice_test_free_calls() : 0ULL;
+
+        const uint64_t t0 = now_ns();
+        for (uint32_t c = 0u; c < chunks; ++c) {
+            const uint32_t base = c * kBatch;
+            const uint64_t tc0 = now_ns();
+            if (use_batch) {
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    slc_engine_batch_item_t item{};
+                    item.node_or_null = &nodes[base + j];
+                    item.fn = &bench1e_engine_work;
+                    item.task_ctx = &done_st;
+                    item.destroy_ctx = nullptr;
+                    item.prio = SLC_PRIO_P1_COMPUTE;
+                    item.lane_cls = SLC_LANE_FAST;
+                    batch_items[j] = item;
+                }
+                size_t submitted = 0u;
+                SLC_REQ_OK(slc_engine_post_batch(eng, batch_items.data(), kBatch, &submitted));
+                if (submitted != kBatch) {
+                    std::fprintf(stderr, "FATAL: Bench-1E post_batch submitted %zu != %u\n",
+                                 submitted, kBatch);
+                    std::abort();
+                }
+            } else {
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    SLC_REQ_OK(slc_engine_post_node(
+                        eng, &nodes[base + j], SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                        &bench1e_engine_work, &done_st, nullptr));
+                }
+            }
+            const uint64_t tc1 = now_ns();
+            per_item_ns.push_back(static_cast<double>(tc1 - tc0) / static_cast<double>(kBatch));
+        }
+        const uint64_t t_sub = now_ns();
+        {
+            std::unique_lock<std::mutex> lk(done_st.mu);
+            done_st.cv.wait(lk, [&]() {
+                return done_st.done;
+            });
+        }
+        const uint64_t t1 = now_ns();
+
+        const uint64_t m1 = interpose_active ? sluice_test_malloc_calls() : 0ULL;
+        const uint64_t f1 = interpose_active ? sluice_test_free_calls() : 0ULL;
+
+        if (iter >= cli.warmup) {
+            const double wall_s = std::max(1e-9, static_cast<double>(t1 - t0) / 1e9);
+            const double sub_s = std::max(1e-9, static_cast<double>(t_sub - t0) / 1e9);
+            std::sort(per_item_ns.begin(), per_item_ns.end());
+            tput_mops.push_back((static_cast<double>(total_ops) / wall_s) / 1e6);
+            sub_mops.push_back((static_cast<double>(total_ops) / sub_s) / 1e6);
+            sub_p50_ns.push_back(quantile_sorted(per_item_ns, 0.50));
+            sub_p99_ns.push_back(quantile_sorted(per_item_ns, 0.99));
+            if (interpose_active) {
+                dm_vals.push_back(static_cast<double>(m1 >= m0 ? (m1 - m0) : 0ULL));
+                df_vals.push_back(static_cast<double>(f1 >= f0 ? (f1 - f0) : 0ULL));
+            }
+        }
+    }
+
+    SLC_REQ_OK(slc_engine_destroy(eng, 5000u));
+
+    GridPointResult gpr;
+    gpr.suite = "Bench-1E";
+    gpr.case_id = use_batch ? "E1_engine_post_batch_b64" : "E1_engine_post_node_b64";
+    gpr.description = use_batch
+        ? "SLUICE_1.9 slc_engine_post_batch (intrusive, B=64, T=4)"
+        : "Baseline slc_engine_post_node (intrusive, B=64 chunks, T=4)";
+    gpr.has_interpose_meta = true;
+    gpr.delta_malloc_measured = interpose_active;
+    gpr.alloc_interpose_status = interpose_active ? "OK" : "SKIP";
+    gpr.params = {
+        {"api", use_batch ? "slc_engine_post_batch" : "slc_engine_post_node"},
+        {"workers", std::to_string(kWorkers)},
+        {"batch_B", std::to_string(kBatch)},
+        {"ops", std::to_string(total_ops)},
+    };
+    auto s_tput = summarize_metric("throughput_mops", "M ops/s", tput_mops);
+    auto s_sub = summarize_metric("submit_mops", "M ops/s", sub_mops);
+    auto s_p50 = summarize_metric("submit_p50_ns", "ns", sub_p50_ns);
+    auto s_p99 = summarize_metric("submit_p99_ns", "ns", sub_p99_ns);
+    gpr.metrics.push_back(s_tput);
+    gpr.metrics.push_back(s_sub);
+    gpr.metrics.push_back(s_p50);
+    gpr.metrics.push_back(s_p99);
+    if (interpose_active) {
+        gpr.metrics.push_back(summarize_metric("delta_malloc", "calls", dm_vals));
+        gpr.metrics.push_back(summarize_metric("delta_free", "calls", df_vals));
+    }
+    std::printf("  %-30s tput=%.3f Mops/s (sub=%.3f Mops/s, subP50=%.0f ns, subP99=%.0f ns)\n",
+                gpr.case_id.c_str(), s_tput.median, s_sub.median, s_p50.median, s_p99.median);
+    out.push_back(std::move(gpr));
+}
+
+void run_bench_1e_committer_case(const BenchCli& cli, bool use_batch, std::vector<GridPointResult>& out) {
+    constexpr uint32_t kBatch = 64u;
+    const uint32_t total_ops = cli.smoke ? 16384u : 131072u;
+    const uint32_t chunks = total_ops / kBatch;
+
+    slc_engine_options_t eopts{};
+    SLC_REQ_OK(slc_engine_options_init(&eopts, sizeof(eopts)));
+    eopts.compute_threads = 1u;
+    slc_engine_t eng = nullptr;
+    SLC_REQ_OK(slc_engine_create(&eopts, &eng));
+
+    std::vector<slc_committer_batch_item_t> batch_items(kBatch);
+    std::vector<double> tput_mops, sub_p50_ns, sub_p99_ns;
+
+    const uint32_t total_iters = cli.warmup + cli.runs;
+    for (uint32_t iter = 0u; iter < total_iters; ++iter) {
+        uint64_t sink_count = 0ULL;
+        slc_committer_options_t copts{};
+        SLC_REQ_OK(slc_committer_options_init(&copts, sizeof(copts)));
+        copts.total_items = 0ULL;
+        copts.max_reorder_window = 1024u;
+        copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+        copts.sink_fn = &bench1e_sink64;
+        copts.sink_ctx = &sink_count;
+
+        slc_committer_t cm = nullptr;
+        SLC_REQ_OK(slc_committer_create_ex(eng, &copts, &cm));
+
+        std::vector<double> per_item_ns;
+        per_item_ns.reserve(chunks);
+
+        const uint64_t t0 = now_ns();
+        for (uint32_t c = 0u; c < chunks; ++c) {
+            const uint64_t base = static_cast<uint64_t>(c) * kBatch;
+            const uint64_t tc0 = now_ns();
+            if (use_batch) {
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    batch_items[j].ordinal = base + j;
+                    batch_items[j].artifact = nullptr;
+                }
+                size_t submitted = 0u;
+                SLC_REQ_OK(slc_committer_complete_batch(cm, batch_items.data(), kBatch, &submitted));
+                if (submitted != kBatch) {
+                    std::fprintf(stderr, "FATAL: Bench-1E complete_batch submitted %zu != %u\n",
+                                 submitted, kBatch);
+                    std::abort();
+                }
+            } else {
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    SLC_REQ_OK(slc_committer_try_submit(cm, base + j, nullptr));
+                }
+            }
+            const uint64_t tc1 = now_ns();
+            per_item_ns.push_back(static_cast<double>(tc1 - tc0) / static_cast<double>(kBatch));
+
+            uint32_t drained = 0u;
+            SLC_REQ_OK(slc_committer_drain_ready(cm, kBatch, &drained));
+            if (drained != kBatch) {
+                std::fprintf(stderr, "FATAL: Bench-1E drain_ready %u != %u\n", drained, kBatch);
+                std::abort();
+            }
+        }
+        const uint64_t t1 = now_ns();
+        SLC_REQ_OK(slc_committer_finish(cm, total_ops));
+        SLC_REQ_OK(slc_committer_destroy(cm));
+
+        if (sink_count != total_ops) {
+            std::fprintf(stderr, "FATAL: Bench-1E sink_count %llu != %u\n",
+                         static_cast<unsigned long long>(sink_count), total_ops);
+            std::abort();
+        }
+
+        if (iter >= cli.warmup) {
+            const double wall_s = std::max(1e-9, static_cast<double>(t1 - t0) / 1e9);
+            std::sort(per_item_ns.begin(), per_item_ns.end());
+            tput_mops.push_back((static_cast<double>(total_ops) / wall_s) / 1e6);
+            sub_p50_ns.push_back(quantile_sorted(per_item_ns, 0.50));
+            sub_p99_ns.push_back(quantile_sorted(per_item_ns, 0.99));
+        }
+    }
+
+    SLC_REQ_OK(slc_engine_destroy(eng, 5000u));
+
+    GridPointResult gpr;
+    gpr.suite = "Bench-1E";
+    gpr.case_id = use_batch ? "E2_committer_complete_batch_b64" : "E2_committer_try_submit_b64";
+    gpr.description = use_batch
+        ? "SLUICE_1.9 slc_committer_complete_batch (MANUAL_PULL, B=64)"
+        : "Baseline slc_committer_try_submit (MANUAL_PULL, B=64 chunks)";
+    gpr.params = {
+        {"api", use_batch ? "slc_committer_complete_batch" : "slc_committer_try_submit"},
+        {"batch_B", std::to_string(kBatch)},
+        {"ops", std::to_string(total_ops)},
+    };
+    auto s_tput = summarize_metric("throughput_mops", "M ops/s", tput_mops);
+    auto s_p50 = summarize_metric("submit_p50_ns", "ns", sub_p50_ns);
+    auto s_p99 = summarize_metric("submit_p99_ns", "ns", sub_p99_ns);
+    gpr.metrics.push_back(s_tput);
+    gpr.metrics.push_back(s_p50);
+    gpr.metrics.push_back(s_p99);
+    std::printf("  %-30s tput=%.3f Mops/s (subP50=%.1f ns, subP99=%.1f ns)\n",
+                gpr.case_id.c_str(), s_tput.median, s_p50.median, s_p99.median);
+    out.push_back(std::move(gpr));
+}
+
+void run_bench_1e_watch_case(const BenchCli& cli, uint32_t watch_cap, std::vector<GridPointResult>& out) {
+    const uint32_t total_ops = cli.smoke ? 4096u : 32768u;
+
+    slc_engine_options_t eopts{};
+    SLC_REQ_OK(slc_engine_options_init(&eopts, sizeof(eopts)));
+    eopts.compute_threads = 1u;
+    slc_engine_t eng = nullptr;
+    SLC_REQ_OK(slc_engine_create(&eopts, &eng));
+
+    std::vector<slc_cq_node_t> watch_nodes(watch_cap);
+    std::vector<slc_window_watch_token_t> watch_tokens(watch_cap, 0ULL);
+    std::vector<double> tput_mops, adv_p50_ns, adv_p99_ns;
+
+    const uint32_t total_iters = cli.warmup + cli.runs;
+    for (uint32_t iter = 0u; iter < total_iters; ++iter) {
+        slc_cq_options_t cq_opts{};
+        SLC_REQ_OK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)));
+        slc_cq_t cq = nullptr;
+        SLC_REQ_OK(slc_cq_create(&cq_opts, &cq));
+
+        uint64_t sink_count = 0ULL;
+        slc_committer_options_t copts{};
+        SLC_REQ_OK(slc_committer_options_init(&copts, sizeof(copts)));
+        copts.total_items = 0ULL;
+        copts.max_reorder_window = 64u;
+        copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+        copts.sink_fn = &bench1e_sink64;
+        copts.sink_ctx = &sink_count;
+        copts.max_window_watches = watch_cap;
+
+        slc_committer_t cm = nullptr;
+        SLC_REQ_OK(slc_committer_create_ex(eng, &copts, &cm));
+
+        // Arm all watch_cap slots, then cancel 0..watch_cap-2 so a single active watch sits at the
+        // highest slot index (exposing O(watch_cap) scan vs O(1) active-list pruning on every advance).
+        for (uint32_t i = 0u; i < watch_cap; ++i) {
+            SLC_REQ_OK(slc_cq_node_init(&watch_nodes[i], sizeof(watch_nodes[i])));
+            const slc_err_t wrc = slc_committer_watch_window_ex(
+                cm, 1000000000ULL + static_cast<uint64_t>(i), cq, &watch_nodes[i],
+                nullptr, static_cast<uint64_t>(i), &watch_tokens[i]);
+            if (wrc != SLC_PENDING || watch_tokens[i] == 0ULL) {
+                std::fprintf(stderr, "FATAL: Bench-1E watch_window_ex slot %u returned %d (token=%llu)\n",
+                             i, static_cast<int>(wrc), static_cast<unsigned long long>(watch_tokens[i]));
+                std::abort();
+            }
+        }
+        for (uint32_t i = 0u; i + 1u < watch_cap; ++i) {
+            bool cancelled = false;
+            SLC_REQ_OK(slc_committer_cancel_window_watch(cm, watch_tokens[i], &cancelled));
+            if (!cancelled) {
+                std::fprintf(stderr, "FATAL: Bench-1E failed to cancel watch slot %u\n", i);
+                std::abort();
+            }
+        }
+
+        std::vector<double> per_adv_ns;
+        per_adv_ns.reserve(total_ops);
+
+        const uint64_t t0 = now_ns();
+        for (uint32_t ord = 0u; ord < total_ops; ++ord) {
+            const uint64_t ta0 = now_ns();
+            SLC_REQ_OK(slc_committer_try_submit(cm, static_cast<uint64_t>(ord), nullptr));
+            uint32_t drained = 0u;
+            SLC_REQ_OK(slc_committer_drain_ready(cm, 1u, &drained));
+            const uint64_t ta1 = now_ns();
+            if (drained != 1u) {
+                std::fprintf(stderr, "FATAL: Bench-1E watch drain_ready %u != 1\n", drained);
+                std::abort();
+            }
+            per_adv_ns.push_back(static_cast<double>(ta1 - ta0));
+        }
+        const uint64_t t1 = now_ns();
+
+        bool last_cancelled = false;
+        SLC_REQ_OK(slc_committer_cancel_window_watch(cm, watch_tokens[watch_cap - 1u], &last_cancelled));
+        if (!last_cancelled) {
+            std::fprintf(stderr, "FATAL: Bench-1E failed to cancel high-slot watch\n");
+            std::abort();
+        }
+        SLC_REQ_OK(slc_committer_finish(cm, total_ops));
+        SLC_REQ_OK(slc_committer_destroy(cm));
+
+        uint64_t active_bindings = 0ULL;
+        SLC_REQ_OK(slc_cq_close_and_quiesce(cq, &active_bindings));
+        if (active_bindings != 0ULL) {
+            std::fprintf(stderr, "FATAL: Bench-1E CQ active_bindings=%llu after cancel\n",
+                         static_cast<unsigned long long>(active_bindings));
+            std::abort();
+        }
+        SLC_REQ_OK(slc_cq_destroy(cq));
+
+        if (iter >= cli.warmup) {
+            const double wall_s = std::max(1e-9, static_cast<double>(t1 - t0) / 1e9);
+            std::sort(per_adv_ns.begin(), per_adv_ns.end());
+            tput_mops.push_back((static_cast<double>(total_ops) / wall_s) / 1e6);
+            adv_p50_ns.push_back(quantile_sorted(per_adv_ns, 0.50));
+            adv_p99_ns.push_back(quantile_sorted(per_adv_ns, 0.99));
+        }
+    }
+
+    SLC_REQ_OK(slc_engine_destroy(eng, 5000u));
+
+    GridPointResult gpr;
+    gpr.suite = "Bench-1E";
+    gpr.case_id = "E3_watch_window_ex_cap" + std::to_string(watch_cap);
+    gpr.description = "SLUICE_1.9 watch_window_ex commit advance with 1 active watch at highest slot";
+    gpr.params = {
+        {"api", "slc_committer_watch_window_ex"},
+        {"max_window_watches", std::to_string(watch_cap)},
+        {"active_slot", std::to_string(watch_cap - 1u)},
+        {"ops", std::to_string(total_ops)},
+    };
+    auto s_tput = summarize_metric("throughput_mops", "M ops/s", tput_mops);
+    auto s_p50 = summarize_metric("commit_advance_p50_ns", "ns", adv_p50_ns);
+    auto s_p99 = summarize_metric("commit_advance_p99_ns", "ns", adv_p99_ns);
+    gpr.metrics.push_back(s_tput);
+    gpr.metrics.push_back(s_p50);
+    gpr.metrics.push_back(s_p99);
+    std::printf("  %-30s tput=%.3f Mops/s (advP50=%.0f ns, advP99=%.0f ns)\n",
+                gpr.case_id.c_str(), s_tput.median, s_p50.median, s_p99.median);
+    out.push_back(std::move(gpr));
+}
+
+void run_bench_1e(const BenchCli& cli, std::vector<GridPointResult>& out) {
+    std::printf("\n=== Bench-1E: Native SLUICE_1.9 (post_batch, complete_batch, watch_window_ex 16 vs 4096) ===\n");
+    run_bench_1e_engine_case(cli, false, out);
+    run_bench_1e_engine_case(cli, true, out);
+    run_bench_1e_committer_case(cli, false, out);
+    run_bench_1e_committer_case(cli, true, out);
+    run_bench_1e_watch_case(cli, 16u, out);
+    run_bench_1e_watch_case(cli, 4096u, out);
+}
+
 uint32_t parse_u32_strict(const char* raw, const char* flag, uint32_t max_val) {
     if (raw == nullptr || raw[0] == '\0' || !std::isdigit(static_cast<unsigned char>(raw[0]))) {
         std::fprintf(stderr, "ERROR: invalid unsigned integer for %s: '%s'\n", flag, raw ? raw : "");
@@ -2352,7 +2747,8 @@ size_t expected_grid_points_for_suite(const std::string& suite) {
     if (suite == "1b") return 16u;
     if (suite == "1c") return 7u;
     if (suite == "1d") return 9u;
-    if (suite == "all") return 44u;
+    if (suite == "1e") return 6u;
+    if (suite == "all") return 50u;
     return 0u;
 }
 
@@ -2397,6 +2793,21 @@ std::vector<std::string> required_metrics_for_grid_point(const GridPointResult& 
             }
         }
         return req;
+    } else if (r.suite == "Bench-1E") {
+        if (r.case_id.rfind("E1_", 0) == 0) {
+            std::vector<std::string> req = {"throughput_mops", "submit_mops", "submit_p50_ns", "submit_p99_ns"};
+            if (r.delta_malloc_measured) {
+                req.push_back("delta_malloc");
+                req.push_back("delta_free");
+            }
+            return req;
+        }
+        if (r.case_id.rfind("E2_", 0) == 0) {
+            return {"throughput_mops", "submit_p50_ns", "submit_p99_ns"};
+        }
+        if (r.case_id.rfind("E3_", 0) == 0) {
+            return {"throughput_mops", "commit_advance_p50_ns", "commit_advance_p99_ns"};
+        }
     }
     return {};
 }
@@ -2427,7 +2838,7 @@ bool parse_args(int argc, char** argv, BenchCli& cli) {
             cli.smoke = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf(
-                "Usage: core_net_bench [--suite all|1a|1b|1c|1d] [--runs N] "
+                "Usage: core_net_bench [--suite all|1a|1b|1c|1d|1e] [--runs N] "
                 "[--warmup W] [--seed S] [--out-json PATH] [--out-csv PATH] [--smoke]\n");
             return false;
         } else {
@@ -2436,7 +2847,7 @@ bool parse_args(int argc, char** argv, BenchCli& cli) {
         }
     }
     if (expected_grid_points_for_suite(cli.suite) == 0u) {
-        std::fprintf(stderr, "ERROR: unknown --suite '%s' (expected one of: all, 1a, 1b, 1c, 1d)\n",
+        std::fprintf(stderr, "ERROR: unknown --suite '%s' (expected one of: all, 1a, 1b, 1c, 1d, 1e)\n",
                      cli.suite.c_str());
         std::exit(1);
     }
@@ -2492,6 +2903,9 @@ int main(int argc, char** argv) {
     }
     if (cli.suite == "all" || cli.suite == "1d") {
         run_bench_1d(cli, results);
+    }
+    if (cli.suite == "all" || cli.suite == "1e") {
+        run_bench_1e(cli, results);
     }
 
     // Finalize affinity_binding_ok & affinity_binding_status from actual worker thread binding attempts (R7-M12).

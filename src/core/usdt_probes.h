@@ -7,7 +7,7 @@
  * Activated only when SLUICE_ENABLE_USDT=ON on Linux with <sys/sdt.h> present.
  * Emits zero-overhead .note.stapsdt ELF notes with provider name `sluice` and
  * NO writable `_semaphore` globals (preserving audit_symbols.sh clean .data/.bss
- * and exact 93-symbol ABI whitelist).
+ * and exact 100-symbol ABI whitelist).
  *
  * Placement rule: ONLY on low-frequency control-plane / anomaly paths, never on
  * per-task hot paths.

@@ -267,6 +267,23 @@ static_assert(std::ranges::borrowed_range<Span<const int, 6>>);
 static_assert(std::ranges::view<Span<const int, 6>>);
 #endif // SLUICE_CXX_HAS_STD_RANGES
 
+// NB-2: Verify SLUICE_CXX_HAS_CPP_ASSUME strict C++23 guard across C++17 / C++20 / C++23.
+#if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202302L))
+static_assert(SLUICE_CXX_HAS_CPP_ASSUME == 0);
+static_assert(!has_cpp_assume);
+#elif defined(__has_cpp_attribute)
+#  if __has_cpp_attribute(assume) >= 202207L
+static_assert(SLUICE_CXX_HAS_CPP_ASSUME == 1);
+static_assert(has_cpp_assume);
+#  else
+static_assert(SLUICE_CXX_HAS_CPP_ASSUME == 0);
+static_assert(!has_cpp_assume);
+#  endif
+#else
+static_assert(SLUICE_CXX_HAS_CPP_ASSUME == 0);
+static_assert(!has_cpp_assume);
+#endif
+
 void test_std_expected_interop(Engine& eng) {
 #if SLUICE_CXX_HAS_STD_EXPECTED
     auto gate_exp = ByteGate::create(eng, 128, 0);

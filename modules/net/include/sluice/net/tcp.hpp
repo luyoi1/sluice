@@ -310,6 +310,10 @@ public:
             immediate_done_ = true;
             return true;
         }
+        if (slot->reserved[1] != 0u &&
+            loop->reactor().has_buffered_multishot(listener_->slot_index(), listener_->slot_generation())) {
+            return false;
+        }
         const SocketResult sr = SocketApi::accept_nonblock(
             listener_->native_fd(), &peer_ep_, listener_->tcp_nodelay());
         listener_->set_last_os_error(sr.os_err);

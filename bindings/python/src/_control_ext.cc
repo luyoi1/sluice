@@ -1398,7 +1398,7 @@ PyObject* grad_on_sample(PyGradientPolicy* self, PyObject* args, PyObject* kwds)
                             static_cast<double>(st->current_limit))
                          : 0.0;
     ps.delta_overloaded = dropped ? 1u : 0u;
-    ps.delta_deadline_expired = dropped ? 1u : 0u;
+    ps.delta_deadline_expired = 0u;
     ps.current_limit = st->current_limit;
     ps.min_limit = st->min_limit;
     ps.max_limit = st->max_limit;
@@ -1507,7 +1507,7 @@ struct AdaptiveState {
                              ? (static_cast<double>(cur_inflight) / static_cast<double>(cur_lim))
                              : 0.0;
         ps.delta_overloaded = dropped ? 1u : 0u;
-        ps.delta_deadline_expired = dropped ? 1u : 0u;
+        ps.delta_deadline_expired = 0u;
         ps.current_limit = cur_lim;
         ps.min_limit = min_limit;
         ps.max_limit = max_limit;

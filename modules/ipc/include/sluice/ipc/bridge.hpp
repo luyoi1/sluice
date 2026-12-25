@@ -45,22 +45,124 @@ struct IpcPumpResult {
  */
 class IpcGateBridge {
 public:
-    /// Acquire a ByteGate lease for (sizeof(IpcEnvelope) + payload.size()), reserve a
-    /// contiguous ShmRing frame, write envelope + payload zero-copy, and commit.
+    /**
+     * RAII zero-copy leased reservation holding both a ByteGate Lease and an
+     * uncommitted ShmRing::Reservation. Allows callers to write directly into
+     * `payload()` in place and then call `commit()` (which writes the 16-byte
+     * IpcEnvelope, commits the ring frame, and transfers ownership of the Lease).
+     * If destroyed or cancelled before commit(), the reservation is discarded
+     * without advancing write_pos and the ByteGate Lease is automatically released.
+     */
+    class LeasedReservation {
+    public:
+        LeasedReservation() noexcept = default;
+        LeasedReservation(const LeasedReservation&) = delete;
+        LeasedReservation& operator=(const LeasedReservation&) = delete;
+
+        LeasedReservation(LeasedReservation&& other) noexcept
+            : ring_(other.ring_),
+              lease_(std::move(other.lease_)),
+              res_(other.res_),
+              env_(other.env_) {
+            other.ring_ = nullptr;
+            other.res_.active = false;
+        }
+
+        LeasedReservation& operator=(LeasedReservation&& other) noexcept {
+            if (this != &other) {
+                cancel();
+                ring_ = other.ring_;
+                lease_ = std::move(other.lease_);
+                res_ = other.res_;
+                env_ = other.env_;
+                other.ring_ = nullptr;
+                other.res_.active = false;
+            }
+            return *this;
+        }
+
+        ~LeasedReservation() noexcept {
+            cancel();
+        }
+
+        [[nodiscard]] bool valid() const noexcept {
+            return ring_ != nullptr && res_.valid() && lease_.valid();
+        }
+        [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+
+        [[nodiscard]] cxx::Span<std::byte> payload() noexcept {
+            if (!valid() || res_.payload.size() < sizeof(IpcEnvelope)) {
+                return {};
+            }
+            return cxx::Span<std::byte>(
+                res_.payload.data() + sizeof(IpcEnvelope),
+                res_.payload.size() - sizeof(IpcEnvelope));
+        }
+
+        [[nodiscard]] cxx::Span<const std::byte> payload() const noexcept {
+            if (!valid() || res_.payload.size() < sizeof(IpcEnvelope)) {
+                return {};
+            }
+            return cxx::Span<const std::byte>(
+                res_.payload.data() + sizeof(IpcEnvelope),
+                res_.payload.size() - sizeof(IpcEnvelope));
+        }
+
+        [[nodiscard]] const IpcEnvelope& envelope() const noexcept { return env_; }
+        [[nodiscard]] cxx::Lease& lease() noexcept { return lease_; }
+        [[nodiscard]] const cxx::Lease& lease() const noexcept { return lease_; }
+
+        /// Write the IpcEnvelope header, commit the ring frame, and transfer the Lease to caller.
+        /// Returns an invalid Lease if this reservation was already committed or cancelled.
+        [[nodiscard]] cxx::Lease commit() noexcept {
+            if (!valid()) {
+                return {};
+            }
+            std::memcpy(res_.payload.data(), &env_, sizeof(env_));
+            ring_->commit(res_);
+            ring_ = nullptr;
+            return std::move(lease_);
+        }
+
+        /// Discard the uncommitted reservation and immediately release the ByteGate Lease.
+        void cancel() noexcept {
+            if (lease_.valid()) {
+                (void)lease_.reset();
+            }
+            res_.active = false;
+            ring_ = nullptr;
+        }
+
+    private:
+        friend class IpcGateBridge;
+
+        LeasedReservation(ShmRing* ring,
+                          cxx::Lease&& lease,
+                          ShmRing::Reservation res,
+                          const IpcEnvelope& env) noexcept
+            : ring_(ring), lease_(std::move(lease)), res_(res), env_(env) {}
+
+        ShmRing* ring_ = nullptr;
+        cxx::Lease lease_{};
+        ShmRing::Reservation res_{};
+        IpcEnvelope env_{};
+    };
+
+    /// Acquire a ByteGate lease for (sizeof(IpcEnvelope) + payload_bytes) and reserve a
+    /// contiguous ShmRing frame for zero-copy in-place payload construction.
     /// If the ring is full, the lease is immediately released and Error::busy is returned.
-    /// On success, returns the acquired Lease so caller can hold/shrink/release it on egress.
-    [[nodiscard]] static cxx::Expected<cxx::Lease, cxx::Error> send_leased(
+    [[nodiscard]] static cxx::Expected<LeasedReservation, cxx::Error> reserve_leased(
         ShmRing& ring,
         cxx::GateRef gate,
         cxx::LaneClass cls,
-        cxx::Span<const std::byte> payload,
+        uint32_t payload_bytes,
         uint64_t ordinal,
         uint32_t flags = 0u) noexcept {
         if (!ring.valid() || !gate.valid()) {
             return cxx::Error::invalid_arg;
         }
         const uint64_t total_payload =
-            static_cast<uint64_t>(sizeof(IpcEnvelope)) + static_cast<uint64_t>(payload.size());
+            static_cast<uint64_t>(sizeof(IpcEnvelope)) + static_cast<uint64_t>(payload_bytes);
         if (total_payload > static_cast<uint64_t>(UINT32_MAX)) {
             return cxx::Error::invalid_arg;
         }
@@ -77,19 +179,47 @@ public:
             (void)lease.reset();
             return res_exp.error();
         }
-        ShmRing::Reservation res = std::move(*res_exp);
 
         IpcEnvelope env{};
         env.ordinal = ordinal;
-        env.payload_bytes = static_cast<uint32_t>(payload.size());
+        env.payload_bytes = payload_bytes;
         env.flags = flags;
+        return LeasedReservation(&ring, std::move(lease), std::move(*res_exp), env);
+    }
 
-        std::memcpy(res.payload.data(), &env, sizeof(env));
-        if (!payload.empty()) {
-            std::memcpy(res.payload.data() + sizeof(env), payload.data(), payload.size());
+    [[nodiscard]] static cxx::Expected<LeasedReservation, cxx::Error> reserve_leased(
+        ShmRing& ring,
+        cxx::ByteGate& gate,
+        cxx::LaneClass cls,
+        uint32_t payload_bytes,
+        uint64_t ordinal,
+        uint32_t flags = 0u) noexcept {
+        return reserve_leased(ring, gate.ref(), cls, payload_bytes, ordinal, flags);
+    }
+
+    /// Acquire a ByteGate lease for (sizeof(IpcEnvelope) + payload.size()), reserve a
+    /// contiguous ShmRing frame, write envelope + payload zero-copy, and commit.
+    /// If the ring is full, the lease is immediately released and Error::busy is returned.
+    /// On success, returns the acquired Lease so caller can hold/shrink/release it on egress.
+    [[nodiscard]] static cxx::Expected<cxx::Lease, cxx::Error> send_leased(
+        ShmRing& ring,
+        cxx::GateRef gate,
+        cxx::LaneClass cls,
+        cxx::Span<const std::byte> payload,
+        uint64_t ordinal,
+        uint32_t flags = 0u) noexcept {
+        if (payload.size() > static_cast<std::size_t>(UINT32_MAX)) {
+            return cxx::Error::invalid_arg;
         }
-        ring.commit(res);
-        return lease;
+        auto lres_exp = reserve_leased(
+            ring, gate, cls, static_cast<uint32_t>(payload.size()), ordinal, flags);
+        if (!lres_exp.has_value()) {
+            return lres_exp.error();
+        }
+        if (!payload.empty()) {
+            std::memcpy(lres_exp->payload().data(), payload.data(), payload.size());
+        }
+        return lres_exp->commit();
     }
 
     [[nodiscard]] static cxx::Expected<cxx::Lease, cxx::Error> send_leased(
@@ -200,7 +330,7 @@ public:
                 return art_exp.error();
             }
 
-            slc_committer_batch_item_t item{};
+            PendingItem item{};
             item.ordinal = env_exp->ordinal;
             item.artifact = *art_exp;
             pending_[tail_++] = item;
@@ -260,6 +390,15 @@ public:
     }
 
 private:
+#if defined(SLC_ABI_VERSION_1_9)
+    using PendingItem = slc_committer_batch_item_t;
+#else
+    struct PendingItem {
+        uint64_t ordinal = 0u;
+        void* artifact = nullptr;
+    };
+#endif
+
     [[nodiscard]] cxx::Status flush_pending(
         cxx::OrderedCommitter& committer, IpcPumpResult& result) noexcept {
         std::size_t submitted = 0u;
@@ -287,7 +426,7 @@ private:
         return st;
     }
 
-    slc_committer_batch_item_t pending_[MaxBatch]{};
+    PendingItem pending_[MaxBatch]{};
     std::size_t head_ = 0u;
     std::size_t tail_ = 0u;
 };

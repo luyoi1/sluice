@@ -585,9 +585,122 @@ void test_stdexec_error_adapters() {
         CHECK(caught);
     }
 #endif
+
+    // 5. T4 NB-3: pipe as_error_code(...) directly into sluice::execution::then /
+    //    upon_stopped / let_value / when_all (arbitrary std::error_code channel)
+    {
+        struct EcReceiver {
+            using receiver_concept = stdex::receiver_t;
+            int* out_val;
+            std::error_code* out_ec;
+
+            void set_value(int v) && noexcept { *out_val = v; }
+            void set_error(std::error_code ec) && noexcept { *out_ec = ec; }
+            void set_stopped() && noexcept {}
+        };
+
+        // 5a. Error path through sluice::execution::then + upon_stopped
+        {
+            const auto mul2 = ex::then([](int v) noexcept { return v * 2; });
+            const auto stop_fallback = ex::upon_stopped([]() noexcept { return -1; });
+            int val = 0;
+            std::error_code captured{};
+            auto sndr = FailingSender{Error::busy, false}
+                | ex::as_error_code()
+                | mul2
+                | stop_fallback;
+            auto op = stdex::connect(std::move(sndr), EcReceiver{&val, &captured});
+            stdex::start(op);
+            CHECK(val == 0);
+            CHECK(captured.value() == static_cast<int>(SLC_ERR_BUSY));
+            CHECK(&captured.category() == &ex::sluice_error_category());
+        }
+
+        // 5b. Value path through as_error_code() | sluice::execution::then | let_value
+        {
+            const auto mul2 = ex::then([](int v) noexcept { return v * 2; });
+            const auto add1 = ex::let_value([](int v) noexcept {
+                return ZeroArgSender{v + 1} | ex::as_error_code();
+            });
+            int val = 0;
+            std::error_code captured{};
+            auto sndr = ZeroArgSender{20} | ex::as_error_code() | mul2 | add1;
+            auto op = stdex::connect(std::move(sndr), EcReceiver{&val, &captured});
+            stdex::start(op);
+            CHECK(val == 41);
+            CHECK(!captured);
+        }
+
+        // 5c. when_all carrying std::error_code from as_error_code()
+        {
+            struct PairEcReceiver {
+                using receiver_concept = stdex::receiver_t;
+                int* out_sum;
+                std::error_code* out_ec;
+
+                void set_value(int a, int b) && noexcept { *out_sum = a + b; }
+                void set_error(std::error_code ec) && noexcept { *out_ec = ec; }
+                void set_stopped() && noexcept {}
+            };
+            int sum = 0;
+            std::error_code captured{};
+            auto sndr = ex::when_all(
+                FailingSender{Error::timeout, false} | ex::as_error_code(),
+                ZeroArgSender{10} | ex::as_error_code());
+            auto op = stdex::connect(std::move(sndr), PairEcReceiver{&sum, &captured});
+            stdex::start(op);
+            CHECK(sum == 0);
+            CHECK(captured.value() == static_cast<int>(SLC_ERR_TIMEOUT));
+            CHECK(&captured.category() == &ex::sluice_error_category());
+        }
+    }
 }
 
 #endif // SLUICE_EXEC_STD_INTEROP
+
+void test_common_lvalue_adaptors_and_env(Engine& eng) {
+    // 1. Lvalue const& reuse across then / upon_error / upon_stopped / let_value / continues_on
+    const auto add10 = ex::then([](int v) noexcept { return v + 10; });
+    auto r1 = ex::sync_wait(ZeroArgSender{5} | add10);
+    auto r2 = ex::sync_wait(ZeroArgSender{32} | add10);
+    CHECK(r1.has_value() && *r1 == 15);
+    CHECK(r2.has_value() && *r2 == 42);
+
+    const auto recover = ex::upon_error([](Error) noexcept -> int { return 99; });
+    auto e1 = ex::sync_wait(FailingSender{Error::timeout, false} | recover);
+    auto e2 = ex::sync_wait(FailingSender{Error::busy, false} | recover);
+    CHECK(e1.has_value() && *e1 == 99);
+    CHECK(e2.has_value() && *e2 == 99);
+
+    const auto on_stop = ex::upon_stopped([]() noexcept -> int { return 77; });
+    auto s1 = ex::sync_wait(FailingSender{Error::timeout, true} | on_stop);
+    auto s2 = ex::sync_wait(FailingSender{Error::busy, true} | on_stop);
+    CHECK(s1.has_value() && *s1 == 77);
+    CHECK(s2.has_value() && *s2 == 77);
+
+    const auto dbl = ex::let_value([](int v) noexcept { return ZeroArgSender{v * 2}; });
+    auto l1 = ex::sync_wait(ZeroArgSender{7} | dbl);
+    auto l2 = ex::sync_wait(ZeroArgSender{21} | dbl);
+    CHECK(l1.has_value() && *l1 == 14);
+    CHECK(l2.has_value() && *l2 == 42);
+
+    const auto hop = ex::continues_on(ex::EngineScheduler{eng});
+    auto c1 = ex::sync_wait(ZeroArgSender{3} | hop | add10);
+    auto c2 = ex::sync_wait(ZeroArgSender{8} | hop | add10);
+    CHECK(c1.has_value() && *c1 == 13);
+    CHECK(c2.has_value() && *c2 == 18);
+
+    // 2. AsExpectedSender::get_env() must not falsely expose prev_'s set_value completion scheduler
+    auto exp_sched = ex::as_expected(ex::schedule(eng));
+    auto has_val_sch = []<typename S>(const S&) constexpr {
+        return requires(const S& s) {
+            ex::get_completion_scheduler<ex::set_value_t>(ex::get_env(s));
+        };
+    };
+    static_assert(!has_val_sch(exp_sched));
+    auto res = ex::sync_wait(std::move(exp_sched));
+    CHECK(res.has_value() && res->has_value());
+}
 
 } // namespace
 
@@ -599,6 +712,7 @@ int main() {
     Engine eng = std::move(*eng_exp);
 
     test_common_as_expected(eng);
+    test_common_lvalue_adaptors_and_env(eng);
 
 #if SLUICE_EXEC_STD_INTEROP
     test_stdexec_sync_wait_then_let_value(eng);

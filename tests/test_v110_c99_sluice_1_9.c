@@ -17,7 +17,7 @@
 
 typedef char pin_v110_major[(SLC_VERSION_MAJOR == 1u) ? 1 : -1];
 typedef char pin_v110_minor[(SLC_VERSION_MINOR == 1u) ? 1 : -1];
-typedef char pin_v110_patch[(SLC_VERSION_PATCH == 0u) ? 1 : -1];
+typedef char pin_v110_patch[(SLC_VERSION_PATCH == 1u) ? 1 : -1];
 
 #define C99_19_CHECK(cond)                                                     \
     do {                                                                       \
@@ -324,12 +324,117 @@ static void test_engine_post_batch(slc_engine_t eng) {
     C99_19_CHECK(slc_cq_destroy(cq) == SLC_OK);
 }
 
+static slc_cq_node_t g_c99_watch_nodes[4096];
+static slc_window_watch_token_t g_c99_watch_tokens[4096];
+
+static void test_committer_4096_high_slot_c99(slc_engine_t eng) {
+    slc_cq_options_t cq_opts;
+    slc_cq_t cq = NULL;
+    slc_committer_options_t copts;
+    slc_committer_t comm = NULL;
+    uint64_t committed = 0u;
+    uint32_t i;
+    uint64_t ord;
+    uint32_t drained = 0u;
+    slc_cq_event_t evs[4];
+    uint32_t flags = 0u;
+    uint64_t active = 99u;
+
+    C99_19_CHECK(slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+    C99_19_CHECK(slc_cq_create(&cq_opts, &cq) == SLC_OK);
+
+    C99_19_CHECK(slc_committer_options_init(&copts, sizeof(copts)) == SLC_OK);
+    copts.total_items = 0u;
+    copts.max_reorder_window = 4u;
+    copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+    copts.sink_fn = c99_sink64;
+    copts.sink_ctx = &committed;
+    copts.max_window_watches = 4096u;
+    C99_19_CHECK(slc_committer_create_ex(eng, &copts, &comm) == SLC_OK);
+
+    /* Arm all 4096 slots at target=9999, then cancel 0..4094 leaving only slot 4095 active */
+    for (i = 0u; i < 4096u; ++i) {
+        C99_19_CHECK(slc_cq_node_init(&g_c99_watch_nodes[i], sizeof(g_c99_watch_nodes[i])) == SLC_OK);
+        C99_19_CHECK(slc_committer_watch_window_ex(
+            comm, 9999u, cq, &g_c99_watch_nodes[i], NULL, (uint64_t)(i + 1u),
+            &g_c99_watch_tokens[i]) == SLC_PENDING);
+        C99_19_CHECK(g_c99_watch_tokens[i] != 0u);
+    }
+    for (i = 0u; i < 4095u; ++i) {
+        bool cancelled = false;
+        C99_19_CHECK(slc_committer_cancel_window_watch(comm, g_c99_watch_tokens[i], &cancelled) == SLC_OK);
+        C99_19_CHECK(cancelled == true);
+    }
+
+    /* Commit & drain 10,000 ordinals; slot 4095 must fire exactly when 9999 enters window */
+    for (ord = 0u; ord < 10000u; ++ord) {
+        C99_19_CHECK(slc_committer_try_submit(comm, ord, NULL) == SLC_OK);
+        C99_19_CHECK(slc_committer_drain_ready(comm, 1u, &drained) == SLC_OK);
+        C99_19_CHECK(drained == 1u);
+    }
+    C99_19_CHECK(committed == 10000u);
+
+    C99_19_CHECK(slc_cq_drain(cq, evs, 4u, &flags) == 1u);
+    C99_19_CHECK(evs[0].kind == SLC_CQ_EVENT_COMMITTER_WINDOW);
+    C99_19_CHECK(evs[0].op_ec == SLC_OK);
+    C99_19_CHECK(evs[0].user_tag == 4096u);
+
+    C99_19_CHECK(slc_committer_finish(comm, 10000u) == SLC_OK);
+    C99_19_CHECK(slc_committer_destroy(comm) == SLC_OK);
+    C99_19_CHECK(slc_cq_close_and_quiesce(cq, &active) == SLC_OK);
+    C99_19_CHECK(active == 0u);
+    C99_19_CHECK(slc_cq_destroy(cq) == SLC_OK);
+}
+
+static void c99_closing_timer_cb(void* ctx, slc_err_t ec, uint64_t tag) {
+    slc_err_t* out_ec = (slc_err_t*)ctx;
+    (void)tag;
+    *out_ec = ec;
+}
+
+static void test_lockfree_track_and_timer_quiesce_c99(void) {
+    slc_engine_options_t eopts;
+    slc_engine_t eng = NULL;
+    slc_op_storage_t tst;
+    slc_op_t top = NULL;
+    slc_err_t timer_ec = SLC_OK;
+
+    C99_19_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
+    eopts.compute_threads = 1u;
+    C99_19_CHECK(slc_engine_create(&eopts, &eng) == SLC_OK);
+
+    /* Lock-free track_op_begin/clone/end + timer_arm_op vs closing & destroy(0) */
+    C99_19_CHECK(slc_engine_track_op_clone(eng) == SLC_ERR_INVALID_ARG);
+    C99_19_CHECK(slc_engine_track_op_begin(eng) == SLC_OK);
+    C99_19_CHECK(slc_engine_track_op_clone(eng) == SLC_OK);
+    C99_19_CHECK(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, NULL,
+                                  &tst, c99_closing_timer_cb, &timer_ec, &top) == SLC_PENDING);
+
+    /* Zero-timeout destroy broadcasts closing (retiring pending timer_op with SLC_ERR_ENGINE_CLOSING),
+     * sets ClosingBit, and returns SLC_ERR_BUSY while tracked_ops > 0. */
+    C99_19_CHECK(slc_engine_destroy(eng, 0u) == SLC_ERR_BUSY);
+    C99_19_CHECK(timer_ec == SLC_ERR_ENGINE_CLOSING);
+    C99_19_CHECK(slc_engine_track_op_begin(eng) == SLC_ERR_ENGINE_CLOSING);
+    C99_19_CHECK(slc_timer_arm_op(eng, 60000u, SLC_TIMER_ARM_RELATIVE_MS, NULL,
+                                  &tst, c99_closing_timer_cb, &timer_ec, &top) == SLC_ERR_ENGINE_CLOSING);
+    /* Clone while count > 0 still succeeds during closing */
+    C99_19_CHECK(slc_engine_track_op_clone(eng) == SLC_OK);
+    C99_19_CHECK(slc_engine_track_op_end(eng) == SLC_OK);
+    C99_19_CHECK(slc_engine_track_op_end(eng) == SLC_OK);
+    C99_19_CHECK(slc_engine_track_op_end(eng) == SLC_OK);
+    /* After count drops to 0 while closing, clone returns SLC_ERR_ENGINE_CLOSING */
+    C99_19_CHECK(slc_engine_track_op_clone(eng) == SLC_ERR_ENGINE_CLOSING);
+
+    /* All Phase 1 counts are now 0 -> destroy succeeds cleanly */
+    C99_19_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+}
+
 int main(void) {
     slc_engine_options_t eopts;
     slc_engine_t eng = NULL;
 
     C99_19_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_9);
-    C99_19_CHECK(strcmp(SLC_VERSION_STRING, "1.1.0") == 0);
+    C99_19_CHECK(strcmp(SLC_VERSION_STRING, "1.1.1") == 0);
 
     C99_19_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
     eopts.compute_threads = 2u;
@@ -339,9 +444,13 @@ int main(void) {
     test_cq_close_and_quiesce();
     test_max_cancel_groups(eng);
     test_engine_post_batch(eng);
+    test_committer_4096_high_slot_c99(eng);
 
     C99_19_CHECK(slc_engine_request_close(eng) == SLC_OK);
     C99_19_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+
+    test_lockfree_track_and_timer_quiesce_c99();
+
     printf("test_v110_c99_sluice_1_9 PASSED\n");
     return 0;
 }

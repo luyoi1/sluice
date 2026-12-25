@@ -405,6 +405,69 @@ void test_otlp_bounds_version_committer_and_ids() {
     SLC_TEL_CHECK(spans_a[0].trace_id != spans_b[0].trace_id);
 }
 
+void test_otlp_wall_clock_offset_ns() {
+    slc_trace_event_t evs[2]{};
+    evs[0].event_seq = 1u;
+    evs[0].ts_ns = 1000u;
+    evs[0].primitive = SLC_TRACE_PRIM_GATE;
+    evs[0].obj_id = 1u;
+    evs[0].ticket_id = 10u;
+    evs[0].kind = SLC_TRACE_EV_WAITING;
+    evs[0].wait_reason = SLC_WAIT_REASON_GATE_BUDGET;
+
+    evs[1] = evs[0];
+    evs[1].event_seq = 2u;
+    evs[1].ts_ns = 2500u;
+    evs[1].kind = SLC_TRACE_EV_WOKEN;
+    evs[1].wait_reason = 0u;
+    evs[1].wake_reason = SLC_WAKE_REASON_GATE_RELEASE;
+
+    // 1) Positive offset shifts monotonic ts_ns to Unix epoch ns
+    constexpr int64_t kEpochOffset = 1700000000000000000LL;
+    const std::string j_pos = sluice::telemetry::format_otlp_traces_json(
+        evs, 2u, "sluice", 0u, kEpochOffset);
+    SLC_TEL_CHECK(j_pos.find("\"startTimeUnixNano\":\"1700000000000001000\"") != std::string::npos);
+    SLC_TEL_CHECK(j_pos.find("\"endTimeUnixNano\":\"1700000000000002500\"") != std::string::npos);
+
+    const std::string pb_pos = sluice::telemetry::encode_otlp_traces_protobuf(
+        evs, 2u, "sluice", 0u, kEpochOffset);
+    const auto f_req = decode_all(pb_pos);
+    SLC_TEL_CHECK(f_req.size() == 1u);
+    const auto f_rs = decode_all(f_req[0].bytes);
+    const auto f_ss = decode_all(f_rs[1].bytes);
+    const auto f_span = decode_all(f_ss[1].bytes);
+    uint64_t pb_start = 0u;
+    uint64_t pb_end = 0u;
+    for (const auto& f : f_span) {
+        if (f.field == 7u) pb_start = f.i64;
+        if (f.field == 8u) pb_end = f.i64;
+    }
+    SLC_TEL_CHECK(pb_start == 1700000000000001000ULL);
+    SLC_TEL_CHECK(pb_end == 1700000000000002500ULL);
+
+    // 2) Negative offset saturates non-negatively at 0 (including INT64_MIN)
+    const std::string j_neg = sluice::telemetry::format_otlp_traces_json(
+        evs, 2u, "sluice", 0u, -1500LL);
+    SLC_TEL_CHECK(j_neg.find("\"startTimeUnixNano\":\"0\"") != std::string::npos);
+    SLC_TEL_CHECK(j_neg.find("\"endTimeUnixNano\":\"1000\"") != std::string::npos);
+
+    const auto spans_min = sluice::telemetry::otlp_detail::build_trace_spans(
+        evs, 2u, "sluice", 0u, INT64_MIN);
+    SLC_TEL_CHECK(spans_min.size() == 1u);
+    SLC_TEL_CHECK(spans_min[0].start_time_unix_nano == 0u);
+    SLC_TEL_CHECK(spans_min[0].end_time_unix_nano == 0u);
+
+    // 3) Positive overflow saturates at UINT64_MAX
+    slc_trace_event_t hi[2]{evs[0], evs[1]};
+    hi[0].ts_ns = UINT64_MAX - 10u;
+    hi[1].ts_ns = UINT64_MAX - 5u;
+    const auto spans_max = sluice::telemetry::otlp_detail::build_trace_spans(
+        hi, 2u, "sluice", 0u, 100LL);
+    SLC_TEL_CHECK(spans_max.size() == 1u);
+    SLC_TEL_CHECK(spans_max[0].start_time_unix_nano == UINT64_MAX);
+    SLC_TEL_CHECK(spans_max[0].end_time_unix_nano == UINT64_MAX);
+}
+
 } // namespace
 
 int main() {
@@ -412,6 +475,7 @@ int main() {
     test_otlp_traces_cause_links();
     test_wire_writer_self_aliasing();
     test_otlp_bounds_version_committer_and_ids();
+    test_otlp_wall_clock_offset_ns();
     std::printf("test_telemetry_otlp: PASS\n");
     return 0;
 }

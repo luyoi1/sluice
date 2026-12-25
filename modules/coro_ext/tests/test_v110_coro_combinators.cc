@@ -426,6 +426,30 @@ void test_stream_ops_composed_zero_alloc() {
         auto r0 = co_await t0.next();
         CHECK(r0.is_end());
 
+        // NB-6: Verify noexcept propagation on TransformStream / TakeStream and
+        // non-throwing contract on FilterStream under both -fno-exceptions and _exc builds.
+        {
+            struct ThrowingMap {
+                int operator()(int x) const { return x + 1; }
+            };
+            struct NothrowMap {
+                int operator()(int x) const noexcept { return x + 1; }
+            };
+            auto g_chk = iota_gen(std::allocator_arg, *pool, 1, 3);
+            auto tr_nt = transform(g_chk, NothrowMap{});
+            auto tk_nt = take(tr_nt, 2u);
+            static_assert(noexcept(tr_nt.next().await_resume()));
+            static_assert(noexcept(tk_nt.next().await_resume()));
+
+            auto tr_th = transform(g_chk, ThrowingMap{});
+            auto tk_th = take(tr_th, 2u);
+            static_assert(!noexcept(tr_th.next().await_resume()));
+            static_assert(!noexcept(tk_th.next().await_resume()));
+            static_assert(noexcept(evens.next().await_resume()));
+            (void)tk_nt;
+            (void)tk_th;
+        }
+
         co_return Status::ok();
     };
 

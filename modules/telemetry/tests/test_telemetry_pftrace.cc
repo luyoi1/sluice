@@ -155,6 +155,31 @@ int main(int argc, char** argv) {
         cb.add_event(make_ev(4, 1300, SLC_TRACE_PRIM_GATE, 2, SLC_TRACE_EV_CANCELLED, 11, 2, c2, 0, 0, 0, SLC_ERR_CANCELLED));
         SLC_TEL_CHECK(check_trace_framing(cb.build()));
     }
+    // 5) Optional process_name parameter on PftraceBuilder, PftraceStreamWriter, and emit_process_descriptor.
+    {
+        SLC_TEL_CHECK(batch_bytes.find("sluice") != std::string::npos);
+        SLC_TEL_CHECK(stream_bytes.find("sluice") != std::string::npos);
+
+        sluice::telemetry::PftraceBuilder custom_pb("sluice-order-engine");
+        custom_pb.add_event(evs[0]);
+        custom_pb.add_event(evs[3]);
+        const std::string custom_batch = custom_pb.build();
+        SLC_TEL_CHECK(check_trace_framing(custom_batch));
+        SLC_TEL_CHECK(custom_batch.find("sluice-order-engine") != std::string::npos);
+
+        sluice::telemetry::PftraceStreamWriter custom_sw("sluice-edge-proxy");
+        custom_sw.record_trace_event(evs[0]);
+        const std::string custom_stream = custom_sw.data();
+        SLC_TEL_CHECK(check_trace_framing(custom_stream));
+        SLC_TEL_CHECK(custom_stream.find("sluice-edge-proxy") != std::string::npos);
+
+        // nullptr safely falls back to "sluice"
+        sluice::telemetry::PftraceBuilder null_pb(nullptr);
+        null_pb.add_event(evs[0]);
+        const std::string null_batch = null_pb.build();
+        SLC_TEL_CHECK(check_trace_framing(null_batch));
+        SLC_TEL_CHECK(null_batch.find("sluice") != std::string::npos);
+    }
 
     if (argc >= 2 && argv[1][0] != '\0') {
         std::ofstream ofs(argv[1], std::ios::binary | std::ios::trunc);

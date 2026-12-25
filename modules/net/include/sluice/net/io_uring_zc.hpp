@@ -149,18 +149,65 @@ struct PbufReadResult {
     bool        from_pbuf_ring = false;
 };
 
-class PbufReadAwaiter {
+class [[nodiscard]] PbufReadAwaiter : public cxx::coro::detail::EnvAwareTag {
 public:
+    using result_type = cxx::Expected<PbufReadResult, cxx::Error>;
+
     PbufReadAwaiter(StreamSocket& s,
                     uint16_t bgid,
                     std::size_t max_bytes,
                     cxx::coro::CancelToken cancel = {}) noexcept
-        : stream_(&s), bgid_(bgid), max_bytes_(max_bytes), cancel_(cancel) {}
+        : stream_(&s),
+          loop_(s.loop()),
+          bgid_(bgid),
+          max_bytes_(max_bytes),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::read;
+        op_.flags = kIoOpFlagUsePbufRing;
+        op_.pbuf_bgid = bgid_;
+        op_.buf_ptr = nullptr;
+        op_.buf_len = max_bytes_;
+    }
 
     PbufReadAwaiter(const PbufReadAwaiter&) = delete;
     PbufReadAwaiter& operator=(const PbufReadAwaiter&) = delete;
-    PbufReadAwaiter(PbufReadAwaiter&&) = delete;
+    PbufReadAwaiter(PbufReadAwaiter&& other) noexcept
+        : stream_(other.stream_),
+          loop_(other.loop_),
+          bgid_(other.bgid_),
+          max_bytes_(other.max_bytes_),
+          cancel_(other.cancel_),
+          op_(),
+          done_(other.done_),
+          has_err_(other.has_err_),
+          err_(other.err_),
+          bytes_(other.bytes_),
+          bid_(other.bid_),
+          from_ring_(other.from_ring_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        op_.kind = IoOpKind::read;
+        op_.flags = kIoOpFlagUsePbufRing;
+        op_.pbuf_bgid = bgid_;
+        op_.buf_ptr = nullptr;
+        op_.buf_len = max_bytes_;
+        other.stream_ = nullptr;
+        other.loop_ = nullptr;
+        other.done_ = false;
+        other.has_err_ = false;
+    }
     PbufReadAwaiter& operator=(PbufReadAwaiter&&) = delete;
+    ~PbufReadAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -169,7 +216,9 @@ public:
             err_ = cxx::Error::invalid_arg;
             return true;
         }
-        if (stream_->loop()->is_fork_poisoned()) {
+        NetLoop* const loop = stream_->loop();
+        loop_ = loop;
+        if (loop->is_fork_poisoned()) {
             done_ = true;
             has_err_ = true;
             err_ = cxx::Error::fork_poisoned;
@@ -184,10 +233,11 @@ public:
         return false;
     }
 
-    bool await_suspend(std::coroutine_handle<> h) noexcept {
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
         NetLoop* const loop = stream_->loop();
         const uint32_t slot_idx = stream_->slot_index();
         const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
         stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::read;
@@ -209,13 +259,14 @@ public:
         return false;
     }
 
-    [[nodiscard]] cxx::Expected<PbufReadResult, cxx::Error> await_resume() noexcept {
+    [[nodiscard]] result_type await_resume() noexcept {
         if (done_) {
             if (has_err_) {
                 return err_;
             }
             return PbufReadResult{bytes_, bid_, from_ring_};
         }
+        op_.cancel_reg.unregister();
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -228,6 +279,7 @@ public:
 
 private:
     StreamSocket*          stream_ = nullptr;
+    NetLoop*               loop_ = nullptr;
     uint16_t               bgid_ = 0u;
     std::size_t            max_bytes_ = 0u;
     cxx::coro::CancelToken cancel_{};
@@ -240,17 +292,58 @@ private:
     bool                   from_ring_ = false;
 };
 
-class WriteZcAwaiter {
+class [[nodiscard]] WriteZcAwaiter : public cxx::coro::detail::EnvAwareTag {
 public:
+    using result_type = cxx::Expected<std::size_t, cxx::Error>;
+
     WriteZcAwaiter(StreamSocket& s,
                    cxx::Span<const std::byte> buf,
                    cxx::coro::CancelToken cancel = {}) noexcept
-        : stream_(&s), buf_(buf), cancel_(cancel) {}
+        : stream_(&s),
+          loop_(s.loop()),
+          buf_(buf),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::write;
+        op_.flags = kIoOpFlagSendZc;
+        op_.buf_ptr = const_cast<std::byte*>(buf_.data());
+        op_.buf_len = buf_.size();
+    }
 
     WriteZcAwaiter(const WriteZcAwaiter&) = delete;
     WriteZcAwaiter& operator=(const WriteZcAwaiter&) = delete;
-    WriteZcAwaiter(WriteZcAwaiter&&) = delete;
+    WriteZcAwaiter(WriteZcAwaiter&& other) noexcept
+        : stream_(other.stream_),
+          loop_(other.loop_),
+          buf_(other.buf_),
+          cancel_(other.cancel_),
+          op_(),
+          done_(other.done_),
+          has_err_(other.has_err_),
+          err_(other.err_),
+          bytes_(other.bytes_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        op_.kind = IoOpKind::write;
+        op_.flags = kIoOpFlagSendZc;
+        op_.buf_ptr = const_cast<std::byte*>(buf_.data());
+        op_.buf_len = buf_.size();
+        other.stream_ = nullptr;
+        other.loop_ = nullptr;
+        other.done_ = false;
+        other.has_err_ = false;
+    }
     WriteZcAwaiter& operator=(WriteZcAwaiter&&) = delete;
+    ~WriteZcAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
 
     [[nodiscard]] bool await_ready() noexcept {
         if (stream_ == nullptr || !stream_->valid()) {
@@ -259,7 +352,9 @@ public:
             err_ = cxx::Error::invalid_arg;
             return true;
         }
-        if (stream_->loop()->is_fork_poisoned()) {
+        NetLoop* const loop = stream_->loop();
+        loop_ = loop;
+        if (loop->is_fork_poisoned()) {
             done_ = true;
             has_err_ = true;
             err_ = cxx::Error::fork_poisoned;
@@ -279,10 +374,11 @@ public:
         return false;
     }
 
-    bool await_suspend(std::coroutine_handle<> h) noexcept {
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
         NetLoop* const loop = stream_->loop();
         const uint32_t slot_idx = stream_->slot_index();
         const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
         stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::write;
@@ -301,13 +397,14 @@ public:
         return false;
     }
 
-    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> await_resume() noexcept {
+    [[nodiscard]] result_type await_resume() noexcept {
         if (done_) {
             if (has_err_) {
                 return err_;
             }
             return bytes_;
         }
+        op_.cancel_reg.unregister();
         if (op_.has_error) {
             return op_.result_err;
         }
@@ -316,6 +413,7 @@ public:
 
 private:
     StreamSocket*              stream_ = nullptr;
+    NetLoop*                   loop_ = nullptr;
     cxx::Span<const std::byte> buf_{};
     cxx::coro::CancelToken     cancel_{};
     IoOpNode                   op_{};

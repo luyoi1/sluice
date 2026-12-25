@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exhaustive BFS formal model checker for modules/net IoOpNode 5-state lifecycle,
 EVFILT_USER Dekker wakeup protocol, C slc_cq_t lost-wakeup prevention, kqueue
-changelist backward coalescing, with_timeout/cancel races, and Lifetime C teardown.
+changelist backward coalescing, with_timeout/cancel races, Lifetime C teardown,
+io_uring MultishotRecv + PBUF_RING interactive state machine (RB-1..RB-5), and
+IORING_OP_SEND_ZC dual-CQE (F_MORE + F_NOTIF) user-buffer safety barrier.
 
-Verifies 8 invariants:
+Verifies 8 core invariants plus io_uring MultishotRecv+PBUF_RING (7 invariants)
+and IORING_OP_SEND_ZC dual-CQE (5 invariants):
   1. SingleResume                  - Every armed op resumes its caller at most once.
   2. NoUafAfterRetire              - No cancel/timer callback touches op or reactor after retire/close.
   3. NoLostCancel                  - If cancel won CAS, op eventually drains and retires (no stuck op).
@@ -979,6 +982,538 @@ def run_uring_multishot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
     return True, None, len(visited), transitions
 
 
+# --- Model A: MultishotRecv + PBUF_RING full interactive state machine (RB-1..RB-5) ---
+MSHOT_OP_NONE = 0
+MSHOT_OP_MSHOT = 1       # slot.read_op with req_idx == kInvalidReq (multishot-owned)
+MSHOT_OP_SINGLESHOT = 2  # slot.read_op with req_idx != kInvalidReq (single-shot-owned)
+
+CQE_NONE = 0
+CQE_DATA_MORE = 1
+CQE_ENOBUFS = 2
+CQE_ECANCELED_NOMORE = 3
+
+MSHOT_Q_CAP = 2
+
+
+@dataclass(frozen=True)
+class UringMultishotPbufState:
+    sqe_active: bool = True
+    cancel_submitted: bool = False
+    read_suspended: bool = False
+    read_op: int = MSHOT_OP_NONE
+    q_count: int = 0
+    overflow_err: bool = False
+    need_enobufs_rearm: bool = False
+    pbuf_tail: int = 0
+    enobufs_seen_tail: int = 0
+    ring_registered: bool = True
+    non_pbuf_op_active: bool = True  # Unrelated single-shot op with used_pbuf_ring=False, bgid=0
+    pending_cqe: int = CQE_NONE
+    # Bounded one-shot action budgets to keep exhaustive BFS finite & fast
+    data_events: int = 0
+    did_suspend: bool = False
+    did_enobufs: bool = False
+    did_singleshot: bool = False
+    # Invariant violation latches
+    stole_singleshot_op: bool = False
+    silent_drop_gap: bool = False
+    control_cqe_stalled: bool = False
+    self_cancel_poisoned: bool = False
+    enobufs_spin_rearm: bool = False
+    unreg_orphaned_op: bool = False
+    unreg_clobbered_non_pbuf: bool = False
+
+
+def run_uring_multishot_pbuf_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for io_uring MultishotRecv + PBUF_RING interactions:
+    RB-1 (slot.read_op req_idx == kInvalidReq guard), RB-2 (bounded ms.queue +
+    should_defer_mshot_cqe + overflow_err fail-closed), RB-3 (was_self_cancelled
+    suspend/resume re-arm), RB-4 (-ENOBUFS enobufs_seen_tail anti-spin), and
+    RB-5 (unregister_pbuf_ring retiring armed ops & isolating bgid==0 non-pbuf ops)."""
+    init = UringMultishotPbufState()
+    q: collections.deque[UringMultishotPbufState] = collections.deque([init])
+    visited: set[UringMultishotPbufState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.stole_singleshot_op:
+            return False, "MshotNoStealSingleShotOp", len(visited), transitions
+        if s.silent_drop_gap:
+            return False, "MshotFailClosedNoSilentGap", len(visited), transitions
+        if s.control_cqe_stalled:
+            return False, "MshotControlCqeNotStalled", len(visited), transitions
+        if s.self_cancel_poisoned:
+            return False, "MshotSelfCancelSwallowedAndRearmed", len(visited), transitions
+        if s.enobufs_spin_rearm:
+            return False, "MshotNoEnobufsSpinLivelock", len(visited), transitions
+        if s.unreg_orphaned_op or (not s.ring_registered and (s.sqe_active or s.read_op == MSHOT_OP_MSHOT)):
+            return False, "MshotUnregisterRetiresArmedOp", len(visited), transitions
+        if s.unreg_clobbered_non_pbuf:
+            return False, "MshotUnregisterPreservesNonPbufBgid0", len(visited), transitions
+
+        next_states: list[UringMultishotPbufState] = []
+
+        # Transition 1: Caller arms multishot-owned read_op (req_idx == kInvalidReq)
+        if s.ring_registered and s.read_op == MSHOT_OP_NONE and not s.read_suspended:
+            if s.q_count > 0:
+                # Immediate drain from ms.queue
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "q_count": s.q_count - 1,
+                }))
+            elif s.overflow_err:
+                # Fail-closed Error::overloaded returned immediately
+                pass
+            else:
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "read_op": MSHOT_OP_MSHOT,
+                }))
+
+        # Transition 2: Caller arms single-shot-owned read_op (req_idx != kInvalidReq) while mshot active
+        if s.ring_registered and s.read_op == MSHOT_OP_NONE and not s.did_singleshot and not s.read_suspended:
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "read_op": MSHOT_OP_SINGLESHOT,
+                "did_singleshot": True,
+            }))
+
+        # Transition 3: Single-shot read_op completes on its own CQE
+        if s.read_op == MSHOT_OP_SINGLESHOT:
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "read_op": MSHOT_OP_NONE,
+            }))
+
+        # Transition 4: suspend_read() sets kSlotReadSuspended and submits ASYNC_CANCEL on active mshot SQE
+        if s.ring_registered and not s.read_suspended and not s.did_suspend and s.sqe_active:
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "read_suspended": True,
+                "cancel_submitted": True,
+                "did_suspend": True,
+            }))
+
+        # Transition 5: resume_read() clears kSlotReadSuspended; re-arms if SQE already inactive
+        if s.ring_registered and s.read_suspended:
+            new_sqe = s.sqe_active
+            new_q = s.q_count
+            new_op = s.read_op
+            if s.read_op == MSHOT_OP_MSHOT:
+                if s.q_count > 0:
+                    new_q = s.q_count - 1
+                    new_op = MSHOT_OP_NONE
+                elif not s.sqe_active and not s.need_enobufs_rearm and not s.overflow_err:
+                    new_sqe = True
+            elif not s.sqe_active and not s.need_enobufs_rearm and not s.overflow_err and s.q_count < (MSHOT_Q_CAP // 2):
+                new_sqe = True
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "read_suspended": False,
+                "sqe_active": new_sqe,
+                "q_count": new_q,
+                "read_op": new_op,
+            }))
+
+        # Transition 6: Kernel produces a CQE into CQ ring (when no pending CQE at head)
+        if s.ring_registered and s.sqe_active and s.pending_cqe == CQE_NONE:
+            # 6a: Normal data CQE with F_MORE (bounded to 3 data arrivals)
+            if s.data_events < 3:
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "pending_cqe": CQE_DATA_MORE,
+                    "data_events": s.data_events + 1,
+                }))
+            # 6b: -ENOBUFS CQE without F_MORE (bounded to once)
+            if not s.did_enobufs:
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "pending_cqe": CQE_ENOBUFS,
+                    "did_enobufs": True,
+                }))
+            # 6c: -ECANCELED CQE without F_MORE (when cancel_submitted is True)
+            if s.cancel_submitted:
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "pending_cqe": CQE_ECANCELED_NOMORE,
+                }))
+
+        # Transition 7: poll_once() inspects CQ head with should_defer_mshot_cqe() and processes CQE
+        if s.pending_cqe != CQE_NONE:
+            cqe = s.pending_cqe
+            is_control = cqe in (CQE_ENOBUFS, CQE_ECANCELED_NOMORE)
+            # Check should_defer_mshot_cqe()
+            if s.q_count >= MSHOT_Q_CAP and not s.overflow_err:
+                if mutation == "uring_mshot_rb2_defer_blocks_control_cqe":
+                    # Bug: omits control-CQE exemption, stalling -ENOBUFS / self-cancel -ECANCELED
+                    if is_control:
+                        next_states.append(UringMultishotPbufState(**{
+                            **s.__dict__,
+                            "control_cqe_stalled": True,
+                        }))
+                        for ns in next_states:
+                            transitions += 1
+                            if ns not in visited:
+                                visited.add(ns)
+                                q.append(ns)
+                        continue
+                elif not is_control and s.read_op == MSHOT_OP_NONE and not s.read_suspended:
+                    # First-pass deferral: allow coroutine to drain ms.queue before consuming CQE
+                    next_states.append(UringMultishotPbufState(**{
+                        **s.__dict__,
+                        "q_count": s.q_count - 1,
+                    }))
+
+            # Process CQE
+            if cqe == CQE_ENOBUFS:
+                # RB-4: -ENOBUFS (!has_more) snapshots pbuf_tail into enobufs_seen_tail
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "pending_cqe": CQE_NONE,
+                    "sqe_active": False,
+                    "cancel_submitted": False,
+                    "need_enobufs_rearm": True,
+                    "enobufs_seen_tail": s.pbuf_tail,
+                }))
+            elif cqe == CQE_ECANCELED_NOMORE:
+                # RB-3: capture was_self_cancelled BEFORE clearing cancel_submitted
+                was_self_cancelled = (
+                    False if mutation == "uring_mshot_rb3_lose_was_self_cancelled" else s.cancel_submitted
+                )
+                if was_self_cancelled:
+                    new_sqe = False
+                    new_q = s.q_count
+                    new_op = s.read_op
+                    if not s.read_suspended and s.read_op == MSHOT_OP_MSHOT:
+                        if s.q_count > 0:
+                            new_q = s.q_count - 1
+                            new_op = MSHOT_OP_NONE
+                        elif not s.need_enobufs_rearm and not s.overflow_err:
+                            new_sqe = True
+                    next_states.append(UringMultishotPbufState(**{
+                        **s.__dict__,
+                        "pending_cqe": CQE_NONE,
+                        "sqe_active": new_sqe,
+                        "cancel_submitted": False,
+                        "q_count": new_q,
+                        "read_op": new_op,
+                    }))
+                else:
+                    # Bug path when was_self_cancelled was lost: poisons healthy read_op / queue
+                    next_states.append(UringMultishotPbufState(**{
+                        **s.__dict__,
+                        "pending_cqe": CQE_NONE,
+                        "sqe_active": False,
+                        "cancel_submitted": False,
+                        "self_cancel_poisoned": True,
+                    }))
+            elif cqe == CQE_DATA_MORE:
+                if s.overflow_err:
+                    # Fail-closed: discard subsequent CQEs while overflow_err is latched
+                    next_states.append(UringMultishotPbufState(**{
+                        **s.__dict__,
+                        "pending_cqe": CQE_NONE,
+                    }))
+                else:
+                    # RB-1: fast delivery ONLY to multishot-owned read_op (req_idx == kInvalidReq)
+                    can_fast_deliver = (
+                        not s.read_suspended
+                        and s.q_count == 0
+                        and (
+                            s.read_op == MSHOT_OP_MSHOT
+                            or (mutation == "uring_mshot_rb1_steal_singleshot_op" and s.read_op == MSHOT_OP_SINGLESHOT)
+                        )
+                    )
+                    if can_fast_deliver:
+                        stole = (s.read_op == MSHOT_OP_SINGLESHOT)
+                        next_states.append(UringMultishotPbufState(**{
+                            **s.__dict__,
+                            "pending_cqe": CQE_NONE,
+                            "read_op": MSHOT_OP_NONE,
+                            "stole_singleshot_op": s.stole_singleshot_op or stole,
+                        }))
+                    elif s.q_count < MSHOT_Q_CAP:
+                        new_q = s.q_count + 1
+                        new_cancel = s.cancel_submitted or (new_q >= (MSHOT_Q_CAP // 2))
+                        next_states.append(UringMultishotPbufState(**{
+                            **s.__dict__,
+                            "pending_cqe": CQE_NONE,
+                            "q_count": new_q,
+                            "cancel_submitted": new_cancel,
+                        }))
+                    else:
+                        # Queue full: RB-2 fail-closed latches overflow_err
+                        if mutation == "uring_mshot_rb2_silent_drop_on_overflow":
+                            next_states.append(UringMultishotPbufState(**{
+                                **s.__dict__,
+                                "pending_cqe": CQE_NONE,
+                                "silent_drop_gap": True,
+                            }))
+                        else:
+                            next_states.append(UringMultishotPbufState(**{
+                                **s.__dict__,
+                                "pending_cqe": CQE_NONE,
+                                "overflow_err": True,
+                                "cancel_submitted": True,
+                            }))
+
+        # Transition 8: replenish_pbuf() advances pbuf_tail
+        if s.ring_registered and s.need_enobufs_rearm and s.pbuf_tail == s.enobufs_seen_tail:
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "pbuf_tail": s.pbuf_tail + 1,
+            }))
+
+        # Transition 9: rearm_enobufs() on poll_once()
+        if s.ring_registered and s.need_enobufs_rearm and not s.sqe_active and not s.overflow_err and not s.read_suspended:
+            if mutation == "uring_mshot_rb4_rearm_without_tail_advance":
+                # Bug: omits (ps->tail == ms.enobufs_seen_tail) guard -> 100% CPU spin livelock
+                spin = (s.pbuf_tail == s.enobufs_seen_tail)
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "need_enobufs_rearm": False,
+                    "sqe_active": True,
+                    "enobufs_spin_rearm": s.enobufs_spin_rearm or spin,
+                }))
+            elif s.pbuf_tail != s.enobufs_seen_tail:
+                next_states.append(UringMultishotPbufState(**{
+                    **s.__dict__,
+                    "need_enobufs_rearm": False,
+                    "sqe_active": True,
+                }))
+
+        # Transition 10: unregister_pbuf_ring(bgid == 0)
+        if s.ring_registered and s.pending_cqe == CQE_NONE:
+            retire_mshot_op = (mutation != "uring_mshot_rb5_orphan_op_on_unregister")
+            clobber_non_pbuf = (mutation == "uring_mshot_rb5_clobber_bgid0_non_pbuf_op")
+            new_op = MSHOT_OP_NONE if (retire_mshot_op and s.read_op == MSHOT_OP_MSHOT) else s.read_op
+            next_states.append(UringMultishotPbufState(**{
+                **s.__dict__,
+                "ring_registered": False,
+                "sqe_active": False,
+                "cancel_submitted": False,
+                "q_count": 0,
+                "read_op": new_op,
+                "non_pbuf_op_active": False if clobber_non_pbuf else s.non_pbuf_op_active,
+                "unreg_orphaned_op": (not retire_mshot_op) and (s.read_op == MSHOT_OP_MSHOT),
+                "unreg_clobbered_non_pbuf": clobber_non_pbuf and s.non_pbuf_op_active,
+            }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
+# --- Model B: IORING_OP_SEND_ZC dual-CQE (F_MORE + F_NOTIF) lifecycle state machine ---
+@dataclass(frozen=True)
+class UringSendZcState:
+    op_state: int = ARMED
+    expect_notif: bool = True       # True if kernel will emit secondary IORING_CQE_F_NOTIF
+    primary_done: bool = False      # Primary CQE delivered
+    notif_done: bool = False        # Secondary IORING_CQE_F_NOTIF delivered
+    cqe_done: bool = False          # Terminal kernel CQE reached (safe to release user buffer)
+    kernel_dma_active: bool = True  # NIC/kernel still holds zero-copy reference to user buffer
+    cancel_queued: bool = False     # Cross-thread cancel CAS(armed->cancelled) pushed to cancel_head_
+    cancel_unlinked: bool = False   # drain_cancel_queue() unlinked op from cancel_head_
+    close_started: bool = False     # close_fd() started on T_reactor
+    closed_by_fd: bool = False      # close_fd() won CAS(armed->completed)
+    fd_closed: bool = False         # SocketApi::close_raw() executed
+    req_freed: bool = False         # InFlightReq freed back to pool
+    user_buf_freed: bool = False    # Coroutine resumed & user TX buffer released
+    resumes: int = 0
+
+
+def run_uring_send_zc_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for IORING_OP_SEND_ZC dual-CQE lifecycle:
+    primary CQE (IORING_CQE_F_MORE) + secondary IORING_CQE_F_NOTIF (including out-of-order
+    early NOTIF), concurrent cancel dual-end rendezvous, close_fd synchronous reap, and
+    user-buffer DMA safety barrier."""
+    inits = [
+        UringSendZcState(expect_notif=True),
+        UringSendZcState(expect_notif=False),
+    ]
+    q: collections.deque[UringSendZcState] = collections.deque(inits)
+    visited: set[UringSendZcState] = set(inits)
+    transitions = 0
+
+    def retire_terminal(s: UringSendZcState) -> UringSendZcState:
+        """Models retire_terminal_req() in io_uring_reactor.cc."""
+        if s.closed_by_fd:
+            return UringSendZcState(**{
+                **s.__dict__,
+                "cqe_done": True,
+                "op_state": RETIRED,
+                "req_freed": True,
+                "user_buf_freed": True,
+                "resumes": s.resumes + 1,
+            })
+        if s.op_state == ARMED:
+            return UringSendZcState(**{
+                **s.__dict__,
+                "cqe_done": True,
+                "op_state": RETIRED,
+                "req_freed": True,
+                "user_buf_freed": True,
+                "resumes": s.resumes + 1,
+            })
+        if s.op_state == CANCELLED:
+            if s.cancel_unlinked or mutation == "uring_send_zc_retire_before_cancel_unlink":
+                return UringSendZcState(**{
+                    **s.__dict__,
+                    "cqe_done": True,
+                    "op_state": RETIRED,
+                    "req_freed": True,
+                    "user_buf_freed": True,
+                    "resumes": s.resumes + 1,
+                })
+            # Dual-end rendezvous: park with cqe_done=True until drain_cancel_queue() unlinks op
+            return UringSendZcState(**{
+                **s.__dict__,
+                "cqe_done": True,
+            })
+        # Already retired (only reachable under double-retire mutation)
+        return UringSendZcState(**{
+            **s.__dict__,
+            "cqe_done": True,
+            "req_freed": True,
+            "user_buf_freed": True,
+            "resumes": s.resumes + 1,
+        })
+
+    while q:
+        s = q.popleft()
+
+        # Invariant 1: SendZcSingleResumeAndNoDoubleFree
+        if s.resumes > 1 or (s.req_freed and not s.primary_done):
+            return False, "SendZcSingleResumeAndNoDoubleFree", len(visited), transitions
+
+        # Invariant 2: SendZcDualEndCancelRendezvous
+        if s.user_buf_freed and s.cancel_queued and not s.cancel_unlinked:
+            return False, "SendZcDualEndCancelRendezvous", len(visited), transitions
+
+        # Invariant 3: SendZcCancelWaitsForNotif
+        if s.user_buf_freed and s.cancel_unlinked and s.kernel_dma_active:
+            return False, "SendZcCancelWaitsForNotif", len(visited), transitions
+
+        # Invariant 4: SendZcCloseFdWaitsForNotif
+        if s.fd_closed and (s.kernel_dma_active or not s.cqe_done):
+            return False, "SendZcCloseFdWaitsForNotif", len(visited), transitions
+
+        # Invariant 5: SendZcNoUserBufUafBeforeNotif
+        if s.user_buf_freed and s.kernel_dma_active:
+            return False, "SendZcNoUserBufUafBeforeNotif", len(visited), transitions
+
+        next_states: list[UringSendZcState] = []
+
+        # Transition 1: Cross-thread cancel CAS(ARMED -> CANCELLED) + push onto cancel_head_
+        if s.op_state == ARMED and not s.closed_by_fd and not s.fd_closed:
+            next_states.append(UringSendZcState(**{
+                **s.__dict__,
+                "op_state": CANCELLED,
+                "cancel_queued": True,
+            }))
+
+        # Transition 2: drain_cancel_queue() unlinks op from cancel_head_
+        if s.cancel_queued and not s.cancel_unlinked:
+            if s.cqe_done:
+                # Terminal CQE (including NOTIF if expected) already arrived -> safe to retire now
+                next_states.append(UringSendZcState(**{
+                    **s.__dict__,
+                    "cancel_unlinked": True,
+                    "op_state": RETIRED,
+                    "req_freed": True,
+                    "user_buf_freed": True,
+                    "resumes": s.resumes + 1,
+                }))
+            elif mutation == "uring_send_zc_cancel_retire_before_notif" and s.primary_done and s.expect_notif and not s.notif_done:
+                # Bug: retires op on cancel after primary CQE while NOTIF/DMA is still active
+                next_states.append(UringSendZcState(**{
+                    **s.__dict__,
+                    "cancel_unlinked": True,
+                    "op_state": RETIRED,
+                    "req_freed": True,
+                    "user_buf_freed": True,
+                    "resumes": s.resumes + 1,
+                }))
+            else:
+                # Kernel SQE / NOTIF still in flight: unlink and wait for terminal CQE
+                next_states.append(UringSendZcState(**{
+                    **s.__dict__,
+                    "cancel_unlinked": True,
+                }))
+
+        # Transition 3: close_fd() starts on T_reactor (wins CAS if op still ARMED)
+        if not s.close_started and not s.fd_closed:
+            won_cas = (s.op_state == ARMED)
+            next_states.append(UringSendZcState(**{
+                **s.__dict__,
+                "close_started": True,
+                "closed_by_fd": won_cas,
+                "op_state": COMPLETED if won_cas else s.op_state,
+            }))
+
+        # Transition 4: close_fd() finishes reap and closes raw OS fd
+        if s.close_started and not s.fd_closed:
+            if mutation == "uring_send_zc_close_fd_before_notif" and s.primary_done and s.expect_notif and not s.notif_done:
+                # Bug: stops reaping after primary CQE without waiting for IORING_CQE_F_NOTIF
+                next_states.append(UringSendZcState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+            elif s.cqe_done:
+                next_states.append(UringSendZcState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+
+        # Transition 5: Primary SEND_ZC CQE arrives
+        if not s.primary_done:
+            dma_still_active = s.expect_notif and not s.notif_done
+            s1 = UringSendZcState(**{
+                **s.__dict__,
+                "primary_done": True,
+                "kernel_dma_active": dma_still_active,
+            })
+            if s.expect_notif and not s.notif_done:
+                # Kernel set IORING_CQE_F_MORE -> MUST defer retirement until IORING_CQE_F_NOTIF
+                if mutation == "uring_send_zc_retire_on_primary_with_more":
+                    next_states.append(retire_terminal(s1))
+                else:
+                    next_states.append(s1)
+            else:
+                # No F_MORE (or early NOTIF already arrived) -> terminal now
+                next_states.append(retire_terminal(s1))
+
+        # Transition 6: Secondary IORING_CQE_F_NOTIF CQE arrives (may arrive before OR after primary)
+        if s.expect_notif and not s.notif_done:
+            s2 = UringSendZcState(**{
+                **s.__dict__,
+                "notif_done": True,
+                "kernel_dma_active": False,
+            })
+            if s.primary_done:
+                next_states.append(retire_terminal(s2))
+            elif mutation == "uring_send_zc_double_retire_on_early_notif":
+                # Bug: omits `if (req.primary_done)` guard on early NOTIF CQE
+                next_states.append(retire_terminal(s2))
+            else:
+                next_states.append(s2)
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -1015,10 +1550,28 @@ URING_MULTISHOT_MUTATIONS = [
     ("uring_mshot_fail_op_on_enobufs", "UringMultishotNoFailOnEnobufs"),
 ]
 
+URING_MULTISHOT_PBUF_MUTATIONS = [
+    ("uring_mshot_rb1_steal_singleshot_op", "MshotNoStealSingleShotOp"),
+    ("uring_mshot_rb2_silent_drop_on_overflow", "MshotFailClosedNoSilentGap"),
+    ("uring_mshot_rb2_defer_blocks_control_cqe", "MshotControlCqeNotStalled"),
+    ("uring_mshot_rb3_lose_was_self_cancelled", "MshotSelfCancelSwallowedAndRearmed"),
+    ("uring_mshot_rb4_rearm_without_tail_advance", "MshotNoEnobufsSpinLivelock"),
+    ("uring_mshot_rb5_orphan_op_on_unregister", "MshotUnregisterRetiresArmedOp"),
+    ("uring_mshot_rb5_clobber_bgid0_non_pbuf_op", "MshotUnregisterPreservesNonPbufBgid0"),
+]
+
+URING_SEND_ZC_MUTATIONS = [
+    ("uring_send_zc_retire_on_primary_with_more", "SendZcNoUserBufUafBeforeNotif"),
+    ("uring_send_zc_close_fd_before_notif", "SendZcCloseFdWaitsForNotif"),
+    ("uring_send_zc_cancel_retire_before_notif", "SendZcCancelWaitsForNotif"),
+    ("uring_send_zc_retire_before_cancel_unlink", "SendZcDualEndCancelRendezvous"),
+    ("uring_send_zc_double_retire_on_early_notif", "SendZcSingleResumeAndNoDoubleFree"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 18 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 30 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -1064,13 +1617,28 @@ def main() -> int:
     umok, umtag, umstates, umtrans = run_uring_multishot_bfs("none")
     total_states += umstates
     total_trans += umtrans
-    dt = time.monotonic() - t0
     if not umok:
         print(f"FAIL: uring_multishot baseline violated {umtag} (states={umstates}, transitions={umtrans})", file=sys.stderr)
         return 1
 
+    mpok, mptag, mpstates, mptrans = run_uring_multishot_pbuf_bfs("none")
+    total_states += mpstates
+    total_trans += mptrans
+    if not mpok:
+        print(f"FAIL: uring_multishot_pbuf baseline violated {mptag} (states={mpstates}, transitions={mptrans})", file=sys.stderr)
+        return 1
+
+    zcok, zctag, zcstates, zctrans = run_uring_send_zc_bfs("none")
+    total_states += zcstates
+    total_trans += zctrans
+    dt = time.monotonic() - t0
+    if not zcok:
+        print(f"FAIL: uring_send_zc baseline violated {zctag} (states={zcstates}, transitions={zctrans})", file=sys.stderr)
+        return 1
+
     print(
-        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+uring_multishot: "
+        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+"
+        f"uring_multishot+uring_multishot_pbuf+uring_send_zc: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -1143,6 +1711,32 @@ def main() -> int:
         for mut, expected_tag in URING_MULTISHOT_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_uring_multishot_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_MULTISHOT_PBUF_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_multishot_pbuf_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_SEND_ZC_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_send_zc_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

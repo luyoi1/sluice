@@ -53,3 +53,21 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME micro_vs_core_bench_smoke COMMAND micro_vs_core_bench --smoke)
     set_tests_properties(micro_vs_core_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
 endif()
+
+if(SLUICE_BUILD_MODULE_NET AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(net_ablation_bench
+        "${PROJECT_SOURCE_DIR}/benchmarks/net_ablation_bench.cc"
+    )
+    target_link_libraries(net_ablation_bench PRIVATE Sluice::net Threads::Threads)
+    set_target_properties(net_ablation_bench PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(net_ablation_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_BUILD_TESTS)
+        add_test(NAME net_ablation_bench_smoke COMMAND net_ablation_bench --smoke --json)
+        set_tests_properties(net_ablation_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+    endif()
+endif()
+

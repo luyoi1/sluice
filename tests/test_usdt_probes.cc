@@ -21,6 +21,7 @@ static int run_readelf_check(const char* so_path) {
     const char* probes[] = {
         "gate_overloaded",
         "gate_budget_changed",
+        "lane_overloaded",
         "lane_limit_changed",
         "cancel_trigger",
         "deadline_exceeded",
@@ -149,17 +150,46 @@ int main(int argc, char** argv) {
     USDT_REQ(slc_gate_release(gate, tok) == SLC_OK);
     USDT_REQ(slc_gate_destroy(gate) == SLC_OK);
 
-    // 2. lane_limit_changed
+    // 2. lane_overloaded & lane_limit_changed
+    slc_cq_options_t lcq_opts{};
+    USDT_REQ(slc_cq_options_init(&lcq_opts, sizeof(lcq_opts)) == SLC_OK);
+    slc_cq_t lane_cq = nullptr;
+    USDT_REQ(slc_cq_create(&lcq_opts, &lane_cq) == SLC_OK);
+
     slc_lane_options_t lopts{};
-    lopts.struct_size = sizeof(lopts);
-    lopts.abi_version = SLC_ABI_VERSION_1_4;
+    USDT_REQ(slc_lane_options_init(&lopts, sizeof(lopts)) == SLC_OK);
     lopts.capacity_k = 4;
     lopts.fast_reserve_k = 1;
+    lopts.max_waiters_total = 1;
     lopts.flags = SLC_LANE_FLAG_PERMIT_TOKEN;
     slc_lane_t lane = nullptr;
     USDT_REQ(slc_lane_create_ex(eng, &lopts, &lane) == SLC_OK);
+    USDT_REQ(slc_lane_set_limit(lane, 1, 0) == SLC_OK);
+
+    slc_lane_permit_t p0{};
+    USDT_REQ(slc_lane_try_acquire_permit(lane, nullptr, 0, SLC_LANE_FAST, &p0) == SLC_OK);
+    slc_op_attrs_t lattrs{};
+    USDT_REQ(slc_op_attrs_init(&lattrs, sizeof(lattrs)) == SLC_OK);
+    lattrs.cq_or_null = lane_cq;
+    slc_op_storage_t lop1_st{}, lop2_st{};
+    slc_op_t lop1 = nullptr, lop2 = nullptr;
+    slc_lane_permit_t p_dummy{};
+    USDT_REQ(slc_lane_acquire_permit_async(lane, nullptr, 1, SLC_LANE_FAST, &lattrs,
+                                           &lop1_st, nullptr, &p_dummy, &lop1) == SLC_PENDING);
+    // Second waiter overflows max_waiters_total=1 -> lane_overloaded
+    USDT_REQ(slc_lane_acquire_permit_async(lane, nullptr, 2, SLC_LANE_FAST, &lattrs,
+                                           &lop2_st, nullptr, &p_dummy, &lop2) == SLC_ERR_OVERLOADED);
+    USDT_REQ(slc_op_cancel(lop1));
+    slc_cq_event_t lev{};
+    uint32_t lflags = 0;
+    while (slc_cq_drain(lane_cq, &lev, 1, &lflags) == 0) {
+        ::usleep(1000);
+    }
+    USDT_REQ(slc_lane_release_permit(lane, p0.token) == SLC_OK);
     USDT_REQ(slc_lane_set_limit(lane, 2, 1) == SLC_OK);
     USDT_REQ(slc_lane_destroy(lane) == SLC_OK);
+    USDT_REQ(slc_cq_close(lane_cq) == SLC_OK);
+    USDT_REQ(slc_cq_destroy(lane_cq) == SLC_OK);
 
     // 3. cancel_trigger
     slc_group_t grp = nullptr;
@@ -220,6 +250,6 @@ int main(int argc, char** argv) {
     USDT_REQ(slc_op_cancel(top_cancel));
 
     USDT_REQ(slc_engine_destroy(eng, 5000) == SLC_OK);
-    std::printf("PASS: all 10 USDT probes verified in %s and exercised at runtime\n", so_path);
+    std::printf("PASS: all 11 USDT probes verified in %s and exercised at runtime\n", so_path);
     return 0;
 }

@@ -20,6 +20,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <version>
 
 #include <sluice/cxx.hpp>
 
@@ -50,7 +51,7 @@
 // Opt-in C++26 <execution> / stdexec interop detection macros.
 // Default SLUICE_EXEC_STD_INTEROP=0 keeps zero external headers and clean
 // check_cxx_includes.py hygiene on toolchains without P2300 <execution>.
-#if defined(__cpp_lib_execution) && __cpp_lib_execution >= 202406L
+#if defined(__cpp_lib_senders) && __cpp_lib_senders >= 202406L
 #  define SLUICE_EXEC_HAS_STD_EXECUTION 1
 #else
 #  define SLUICE_EXEC_HAS_STD_EXECUTION 0
@@ -713,8 +714,16 @@ using SLUICE_EXEC_INTEROP_NS::scheduler_t;
 
 #if SLUICE_EXEC_INTEROP_IS_STDEXEC
 using empty_env = SLUICE_EXEC_INTEROP_NS::env<>;
+using SLUICE_EXEC_INTEROP_NS::forwarding_query_t;
+using SLUICE_EXEC_INTEROP_NS::forwarding_query;
+using SLUICE_EXEC_INTEROP_NS::get_stop_token_t;
+using SLUICE_EXEC_INTEROP_NS::get_stop_token;
 #else
 using SLUICE_EXEC_INTEROP_NS::empty_env;
+using ::std::forwarding_query_t;
+using ::std::forwarding_query;
+using ::std::get_stop_token_t;
+using ::std::get_stop_token;
 #endif
 
 using SLUICE_EXEC_INTEROP_NS::forward_progress_guarantee;
@@ -722,10 +731,6 @@ using SLUICE_EXEC_INTEROP_NS::completion_signatures;
 using SLUICE_EXEC_INTEROP_NS::prop;
 using SLUICE_EXEC_INTEROP_NS::env;
 
-using SLUICE_EXEC_INTEROP_NS::forwarding_query_t;
-using SLUICE_EXEC_INTEROP_NS::forwarding_query;
-using SLUICE_EXEC_INTEROP_NS::get_stop_token_t;
-using SLUICE_EXEC_INTEROP_NS::get_stop_token;
 using SLUICE_EXEC_INTEROP_NS::get_scheduler_t;
 using SLUICE_EXEC_INTEROP_NS::get_scheduler;
 using SLUICE_EXEC_INTEROP_NS::get_completion_scheduler_t;
@@ -832,10 +837,10 @@ struct set_value_t {
 };
 
 struct set_error_t {
-    template <typename R>
-    constexpr auto operator()(R&& r, Error err) const noexcept
-        -> decltype(std::forward<R>(r).set_error(err)) {
-        return std::forward<R>(r).set_error(err);
+    template <typename R, typename E>
+    constexpr auto operator()(R&& r, E&& err) const noexcept
+        -> decltype(std::forward<R>(r).set_error(std::forward<E>(err))) {
+        return std::forward<R>(r).set_error(std::forward<E>(err));
     }
 };
 
@@ -2914,22 +2919,6 @@ struct InvokeResultFromTuple<Fn, std::tuple<Args...>> {
     using type = std::invoke_result_t<Fn, Args...>;
 };
 
-template <typename Fn, typename Tuple, bool IsVoid>
-struct ThenSig;
-
-template <typename Fn, typename Tuple>
-struct ThenSig<Fn, Tuple, true> {
-    using type = completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()>;
-};
-
-template <typename Fn, typename Tuple>
-struct ThenSig<Fn, Tuple, false> {
-    using type = completion_signatures<
-        set_value_t(typename InvokeResultFromTuple<Fn, Tuple>::type),
-        set_error_t(Error),
-        set_stopped_t()>;
-};
-
 template <typename Sig, typename List>
 struct SigListContains : std::false_type {};
 
@@ -2949,6 +2938,54 @@ template <typename... Sigs, typename Sig>
 struct SigListAppendUnique<completion_signatures<Sigs...>, Sig, false> {
     using type = completion_signatures<Sigs..., Sig>;
 };
+
+template <typename Sig, typename List>
+struct SigListPrependUnique;
+
+template <typename Sig, typename... Sigs>
+struct SigListPrependUnique<Sig, completion_signatures<Sigs...>> {
+    using type = std::conditional_t<
+        SigListContains<Sig, completion_signatures<Sigs...>>::value,
+        completion_signatures<Sigs...>,
+        completion_signatures<Sig, Sigs...>>;
+};
+
+template <typename Acc, typename List>
+struct SigListMergeUnique;
+
+template <typename Acc>
+struct SigListMergeUnique<Acc, completion_signatures<>> {
+    using type = Acc;
+};
+
+template <typename Acc, typename Head, typename... Tail>
+struct SigListMergeUnique<Acc, completion_signatures<Head, Tail...>>
+    : SigListMergeUnique<
+          typename SigListAppendUnique<Acc, Head>::type,
+          completion_signatures<Tail...>> {};
+
+template <typename... Lists>
+struct SigListMergeAll;
+
+template <>
+struct SigListMergeAll<> {
+    using type = completion_signatures<>;
+};
+
+template <typename List>
+struct SigListMergeAll<List> {
+    using type = List;
+};
+
+template <typename A, typename B, typename... Rest>
+struct SigListMergeAll<A, B, Rest...>
+    : SigListMergeAll<typename SigListMergeUnique<A, B>::type, Rest...> {};
+
+template <typename Sig>
+struct IsValueSig : std::false_type {};
+
+template <typename... Args>
+struct IsValueSig<set_value_t(Args...)> : std::true_type {};
 
 template <typename Sig>
 struct IsErrorSig : std::false_type {};
@@ -2991,6 +3028,210 @@ template <template <typename> class Pred, typename... Sigs>
 struct SigListFilterOut<Pred, completion_signatures<Sigs...>>
     : SigListFilterOutImpl<Pred, completion_signatures<>, Sigs...> {};
 
+template <template <typename> class Pred, typename Acc, typename... Sigs>
+struct SigListFilterKeepImpl {
+    using type = Acc;
+};
+
+template <template <typename> class Pred, typename... Kept, typename Head, typename... Tail>
+struct SigListFilterKeepImpl<Pred, completion_signatures<Kept...>, Head, Tail...>
+    : SigListFilterKeepImpl<
+          Pred,
+          std::conditional_t<
+              Pred<Head>::value,
+              completion_signatures<Kept..., Head>,
+              completion_signatures<Kept...>>,
+          Tail...> {};
+
+template <template <typename> class Pred, typename List>
+struct SigListFilterKeep;
+
+template <template <typename> class Pred, typename... Sigs>
+struct SigListFilterKeep<Pred, completion_signatures<Sigs...>>
+    : SigListFilterKeepImpl<Pred, completion_signatures<>, Sigs...> {};
+
+template <typename Tuple>
+struct TupleToValueSigOnly;
+
+template <typename... Ts>
+struct TupleToValueSigOnly<std::tuple<Ts...>> {
+    using type = completion_signatures<set_value_t(Ts...)>;
+};
+
+template <typename... Ts>
+struct TypeList {};
+
+template <typename T, typename List>
+struct TypeListContains : std::false_type {};
+
+template <typename T, typename... Ts>
+struct TypeListContains<T, TypeList<Ts...>>
+    : std::bool_constant<(std::is_same_v<T, Ts> || ...)> {};
+
+template <typename List, typename T, bool Present = TypeListContains<T, List>::value>
+struct TypeListAppendUnique;
+
+template <typename... Ts, typename T>
+struct TypeListAppendUnique<TypeList<Ts...>, T, true> {
+    using type = TypeList<Ts...>;
+};
+
+template <typename... Ts, typename T>
+struct TypeListAppendUnique<TypeList<Ts...>, T, false> {
+    using type = TypeList<Ts..., T>;
+};
+
+template <typename Acc, typename... Sigs>
+struct ExtractErrorTypesImpl {
+    using type = Acc;
+};
+
+template <typename Acc, typename E, typename... Tail>
+struct ExtractErrorTypesImpl<Acc, set_error_t(E), Tail...>
+    : ExtractErrorTypesImpl<
+          typename TypeListAppendUnique<Acc, std::remove_cvref_t<E>>::type,
+          Tail...> {};
+
+template <typename Acc, typename Head, typename... Tail>
+struct ExtractErrorTypesImpl<Acc, Head, Tail...>
+    : ExtractErrorTypesImpl<Acc, Tail...> {};
+
+template <typename Sigs>
+struct ErrorTypesOfSigs;
+
+template <typename... Sigs>
+struct ErrorTypesOfSigs<completion_signatures<Sigs...>>
+    : ExtractErrorTypesImpl<TypeList<>, Sigs...> {};
+
+template <typename... Ts>
+struct MaxSizeOf;
+
+template <>
+struct MaxSizeOf<> {
+    static constexpr std::size_t value = 1u;
+};
+
+template <typename T>
+struct MaxSizeOf<T> {
+    static constexpr std::size_t value = sizeof(T);
+};
+
+template <typename T, typename... Rest>
+struct MaxSizeOf<T, Rest...> {
+    static constexpr std::size_t rest_v = MaxSizeOf<Rest...>::value;
+    static constexpr std::size_t value = (sizeof(T) > rest_v) ? sizeof(T) : rest_v;
+};
+
+template <typename... Ts>
+struct MaxAlignOf;
+
+template <>
+struct MaxAlignOf<> {
+    static constexpr std::size_t value = 1u;
+};
+
+template <typename T>
+struct MaxAlignOf<T> {
+    static constexpr std::size_t value = alignof(T);
+};
+
+template <typename T, typename... Rest>
+struct MaxAlignOf<T, Rest...> {
+    static constexpr std::size_t rest_v = MaxAlignOf<Rest...>::value;
+    static constexpr std::size_t value = (alignof(T) > rest_v) ? alignof(T) : rest_v;
+};
+
+template <typename T, typename... Ts>
+struct TypeIndexOf;
+
+template <typename T, typename... Rest>
+struct TypeIndexOf<T, T, Rest...> : std::integral_constant<std::size_t, 0u> {};
+
+template <typename T, typename Head, typename... Rest>
+struct TypeIndexOf<T, Head, Rest...>
+    : std::integral_constant<std::size_t, 1u + TypeIndexOf<T, Rest...>::value> {};
+
+// Zero-alloc, -fno-exceptions/-fno-rtti tagged storage for heterogeneous error types.
+template <typename List>
+class ErrorStorage;
+
+template <>
+class ErrorStorage<TypeList<>> {
+public:
+    ErrorStorage() noexcept = default;
+    ErrorStorage(const ErrorStorage&) = delete;
+    ErrorStorage& operator=(const ErrorStorage&) = delete;
+    ErrorStorage(ErrorStorage&&) = delete;
+    ErrorStorage& operator=(ErrorStorage&&) = delete;
+    ~ErrorStorage() noexcept = default;
+
+    void reset() noexcept {}
+
+    template <typename Fn>
+    void visit(Fn&&) noexcept {}
+};
+
+template <typename... Es>
+class ErrorStorage<TypeList<Es...>> {
+    static constexpr std::size_t kCount = sizeof...(Es);
+    static constexpr std::size_t kMaxSize = MaxSizeOf<Es...>::value;
+    static constexpr std::size_t kMaxAlign = MaxAlignOf<Es...>::value;
+
+    template <std::size_t I, typename T, typename... Rest>
+    void destroy_at(std::size_t idx) noexcept {
+        if (idx == I) {
+            std::launder(reinterpret_cast<T*>(raw_))->~T();
+        } else if constexpr (sizeof...(Rest) > 0u) {
+            destroy_at<I + 1u, Rest...>(idx);
+        }
+    }
+
+    template <std::size_t I, typename Fn, typename T, typename... Rest>
+    void visit_at(std::size_t idx, Fn&& fn) noexcept {
+        if (idx == I) {
+            fn(std::move(*std::launder(reinterpret_cast<T*>(raw_))));
+        } else if constexpr (sizeof...(Rest) > 0u) {
+            visit_at<I + 1u, Fn, Rest...>(idx, std::forward<Fn>(fn));
+        }
+    }
+
+public:
+    ErrorStorage() noexcept = default;
+    ErrorStorage(const ErrorStorage&) = delete;
+    ErrorStorage& operator=(const ErrorStorage&) = delete;
+    ErrorStorage(ErrorStorage&&) = delete;
+    ErrorStorage& operator=(ErrorStorage&&) = delete;
+    ~ErrorStorage() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (index_ < kCount) {
+            const std::size_t cur = index_;
+            index_ = kCount;
+            destroy_at<0u, Es...>(cur);
+        }
+    }
+
+    template <typename E>
+        requires TypeListContains<std::remove_cvref_t<E>, TypeList<Es...>>::value
+    void emplace(E&& e) noexcept(std::is_nothrow_constructible_v<std::remove_cvref_t<E>, E&&>) {
+        using DecayedE = std::remove_cvref_t<E>;
+        reset();
+        ::new (static_cast<void*>(raw_)) DecayedE(std::forward<E>(e));
+        index_ = TypeIndexOf<DecayedE, Es...>::value;
+    }
+
+    template <typename Fn>
+    void visit(Fn&& fn) noexcept {
+        if (index_ < kCount) {
+            visit_at<0u, Fn, Es...>(index_, std::forward<Fn>(fn));
+        }
+    }
+
+private:
+    alignas(kMaxAlign) unsigned char raw_[kMaxSize]{};
+    std::size_t index_ = kCount;
+};
+
 template <typename Ret>
 struct ValueSigFor {
     using type = set_value_t(Ret);
@@ -2999,6 +3240,14 @@ struct ValueSigFor {
 template <>
 struct ValueSigFor<void> {
     using type = set_value_t();
+};
+
+template <typename PrevSigs, typename Fn, typename ValTuple>
+struct ThenSigs {
+    using Ret = typename InvokeResultFromTuple<Fn, ValTuple>::type;
+    using AddedSig = typename ValueSigFor<Ret>::type;
+    using WithoutValue = typename SigListFilterOut<IsValueSig, PrevSigs>::type;
+    using type = typename SigListPrependUnique<AddedSig, WithoutValue>::type;
 };
 
 template <typename PrevSigs, typename Fn, bool HasError = SigListHasMatch<IsErrorSig, PrevSigs>::value>
@@ -3054,8 +3303,9 @@ struct ThenReceiver {
         }
     }
 
-    void set_error(Error e) && noexcept {
-        ::sluice::execution::set_error(std::move(rcvr), e);
+    template <typename E>
+    void set_error(E&& e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), std::forward<E>(e));
     }
 
     void set_stopped() && noexcept {
@@ -3102,9 +3352,10 @@ public:
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        using ValTuple = ValueTupleOf<PrevSndr, std::remove_cvref_t<Env>>;
-        using Ret = typename InvokeResultFromTuple<Fn, ValTuple>::type;
-        return typename ThenSig<Fn, ValTuple, std::is_void_v<Ret>>::type{};
+        using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, CleanEnv>;
+        using ValTuple = ValueTupleOf<PrevSndr, CleanEnv>;
+        return typename ThenSigs<PrevSigs, Fn, ValTuple>::type{};
     }
 
     template <receiver R>
@@ -3131,6 +3382,18 @@ struct ThenAdaptor {
             "sluice::execution::then callable must be noexcept for sender's value types");
         return ThenSender<std::remove_cvref_t<S>, Fn>(
             std::forward<S>(sndr), std::move(ad.fn));
+    }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const ThenAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        static_assert(
+            InvokeResultFromTuple<Fn, ValueTupleOf<std::remove_cvref_t<S>>>::is_nothrow,
+            "sluice::execution::then callable must be noexcept for sender's value types");
+        return ThenSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
     }
 };
 
@@ -3236,6 +3499,17 @@ struct UponErrorAdaptor {
         return UponErrorSender<std::remove_cvref_t<S>, Fn>(
             std::forward<S>(sndr), std::move(ad.fn));
     }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const UponErrorAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        static_assert(std::is_nothrow_invocable_v<Fn, Error>,
+                      "sluice::execution::upon_error callable must be noexcept(Error)");
+        return UponErrorSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
+    }
 };
 
 // --- upon_stopped ---
@@ -3256,8 +3530,9 @@ struct UponStoppedReceiver {
         ::sluice::execution::set_value(std::move(rcvr), std::forward<Args>(args)...);
     }
 
-    void set_error(Error e) && noexcept {
-        ::sluice::execution::set_error(std::move(rcvr), e);
+    template <typename E>
+    void set_error(E&& e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), std::forward<E>(e));
     }
 
     void set_stopped() && noexcept {
@@ -3340,6 +3615,17 @@ struct UponStoppedAdaptor {
         return UponStoppedSender<std::remove_cvref_t<S>, Fn>(
             std::forward<S>(sndr), std::move(ad.fn));
     }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const UponStoppedAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        static_assert(std::is_nothrow_invocable_v<Fn>,
+                      "sluice::execution::upon_stopped callable must be noexcept()");
+        return UponStoppedSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
+    }
 };
 
 // --- let_value (P2300 lvalue-ref lifetime rule + move-only Lease/PermitGuard fallback) ---
@@ -3410,8 +3696,9 @@ class LetValueOp {
             ::sluice::execution::start(self->next_op_.get());
         }
 
-        void set_error(Error e) && noexcept {
-            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
         }
 
         void set_stopped() && noexcept {
@@ -3463,9 +3750,12 @@ public:
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
         using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, CleanEnv>;
+        using PrevNonValueSigs = typename SigListFilterOut<IsValueSig, PrevSigs>::type;
         using PrevValTuple = ValueTupleOf<PrevSndr, CleanEnv>;
         using NextSndr = typename LetValueInvokeTraits<Fn, PrevValTuple>::next_sender_t;
-        return CompletionSigsOf<NextSndr, CleanEnv>{};
+        using NextSigs = CompletionSigsOf<NextSndr, CleanEnv>;
+        return typename SigListMergeUnique<NextSigs, PrevNonValueSigs>::type{};
     }
 
     template <receiver R>
@@ -3493,6 +3783,18 @@ struct LetValueAdaptor {
         return LetValueSender<std::remove_cvref_t<S>, Fn>(
             std::forward<S>(sndr), std::move(ad.fn));
     }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const LetValueAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        using ValTuple = ValueTupleOf<std::remove_cvref_t<S>>;
+        static_assert(LetValueInvokeTraits<Fn, ValTuple>::is_valid,
+                      "sluice::execution::let_value callable must be noexcept and return a sender");
+        return LetValueSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
+    }
 };
 
 // --- when_all (variadic N >= 1, 0-alloc, sibling stop propagation) ---
@@ -3502,9 +3804,11 @@ class WhenAllOp;
 
 template <typename Rcvr, std::size_t... Is, typename... Sndrs>
 class WhenAllOp<Rcvr, std::index_sequence<Is...>, Sndrs...> {
-    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
-    using ParentST  = stop_token_of_t<ParentEnv>;
-    using ChildEnv  = OverrideStopTokenEnv<ParentEnv>;
+    using ParentEnv    = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ParentST     = stop_token_of_t<ParentEnv>;
+    using ChildEnv     = OverrideStopTokenEnv<ParentEnv>;
+    using AllChildSigs = typename SigListMergeAll<CompletionSigsOf<Sndrs, ChildEnv>...>::type;
+    using ErrorList    = typename ErrorTypesOfSigs<AllChildSigs>::type;
 
     struct ForwardStop {
         inplace_stop_source* src;
@@ -3530,11 +3834,12 @@ class WhenAllOp<Rcvr, std::index_sequence<Is...>, Sndrs...> {
             op->complete_one();
         }
 
-        void set_error(Error e) && noexcept {
+        template <typename E>
+        void set_error(E&& e) && noexcept {
             uint8_t expected = 0u;
             if (op->error_claimed_.compare_exchange_strong(
                     expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                op->first_error_ = e;
+                op->first_error_.emplace(std::forward<E>(e));
             }
             (void)op->stop_src_.request_stop();
             op->complete_one();
@@ -3587,7 +3892,10 @@ private:
         // Detach (and wait for any concurrent ForwardStop) BEFORE delivering or destroying stop_src_.
         parent_stop_cb_.reset();
         if (error_claimed_.load(std::memory_order_acquire) != 0u) {
-            ::sluice::execution::set_error(std::move(rcvr_), first_error_);
+            first_error_.visit([this](auto&& err) noexcept {
+                ::sluice::execution::set_error(
+                    std::move(rcvr_), std::forward<decltype(err)>(err));
+            });
             return;
         }
         if (stopped_seen_.load(std::memory_order_acquire) != 0u) {
@@ -3611,7 +3919,7 @@ private:
         static_cast<uint32_t>(sizeof...(Sndrs) + 1u)};
     std::atomic<uint8_t>                                     error_claimed_{0u};
     std::atomic<uint8_t>                                     stopped_seen_{0u};
-    Error                                                    first_error_ = Error::internal;
+    ErrorStorage<ErrorList>                                  first_error_{};
     OpsPack                                                  ops_;
 };
 
@@ -3632,7 +3940,11 @@ public:
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
         using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
         using FlatTuple = decltype(std::tuple_cat(std::declval<ValueTupleOf<Sndrs, ChildEnv>>()...));
-        return typename TupleToValueSig<FlatTuple>::type{};
+        using ValueSig = typename TupleToValueSigOnly<FlatTuple>::type;
+        using AllChildSigs = typename SigListMergeAll<CompletionSigsOf<Sndrs, ChildEnv>...>::type;
+        using NonValueSigs = typename SigListFilterOut<IsValueSig, AllChildSigs>::type;
+        using WithStopped = typename SigListAppendUnique<NonValueSigs, set_stopped_t()>::type;
+        return typename SigListMergeUnique<ValueSig, WithStopped>::type{};
     }
 
     template <receiver R>
@@ -3652,6 +3964,8 @@ template <typename PrevSndr, typename Sch, typename Rcvr>
 class ContinuesOnOp {
     using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
     using ValTuple  = ValueTupleOf<PrevSndr, ParentEnv>;
+    using PrevSigs  = CompletionSigsOf<PrevSndr, ParentEnv>;
+    using ErrorList = typename ErrorTypesOfSigs<PrevSigs>::type;
 
     enum class Kind : uint8_t { none = 0u, value = 1u, error = 2u, stopped = 3u };
 
@@ -3678,7 +3992,10 @@ class ContinuesOnOp {
                     break;
                 }
                 case Kind::error:
-                    ::sluice::execution::set_error(std::move(self->rcvr_), self->err_);
+                    self->err_.visit([self](auto&& e) noexcept {
+                        ::sluice::execution::set_error(
+                            std::move(self->rcvr_), std::forward<decltype(e)>(e));
+                    });
                     break;
                 case Kind::stopped:
                 case Kind::none:
@@ -3687,8 +4004,9 @@ class ContinuesOnOp {
             }
         }
 
-        void set_error(Error e) && noexcept {
-            ::sluice::execution::set_error(std::move(op->rcvr_), e);
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
         }
 
         void set_stopped() && noexcept {
@@ -3711,8 +4029,9 @@ class ContinuesOnOp {
             op->start_scheduler_hop();
         }
 
-        void set_error(Error e) && noexcept {
-            op->err_ = e;
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            op->err_.emplace(std::forward<E>(e));
             op->kind_ = Kind::error;
             op->start_scheduler_hop();
         }
@@ -3752,13 +4071,13 @@ private:
         ::sluice::execution::start(sch_op_.get());
     }
 
-    Rcvr                  rcvr_;
-    Sch                   sch_;
-    Kind                  kind_ = Kind::none;
-    Error                 err_ = Error::internal;
-    SlotStorage<ValTuple> val_{};
-    SlotStorage<SchOp>    sch_op_{};
-    PrevOp                prev_op_;
+    Rcvr                    rcvr_;
+    Sch                     sch_;
+    Kind                    kind_ = Kind::none;
+    ErrorStorage<ErrorList> err_{};
+    SlotStorage<ValTuple>   val_{};
+    SlotStorage<SchOp>      sch_op_{};
+    PrevOp                  prev_op_;
 };
 
 template <typename PrevSndr, typename Sch>
@@ -3781,7 +4100,12 @@ public:
 
     template <typename Env>
     [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
-        return CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>{};
+        using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, CleanEnv>;
+        using SchSndr  = decltype(schedule_cpo(std::declval<const Sch&>()));
+        using SchSigs  = CompletionSigsOf<SchSndr, CleanEnv>;
+        using SchNonValueSigs = typename SigListFilterOut<IsValueSig, SchSigs>::type;
+        return typename SigListMergeUnique<PrevSigs, SchNonValueSigs>::type{};
     }
 
     template <receiver R>
@@ -3805,6 +4129,15 @@ struct ContinuesOnAdaptor {
         std::is_nothrow_move_constructible_v<Sch>) {
         return ContinuesOnSender<std::remove_cvref_t<S>, Sch>(
             std::forward<S>(sndr), std::move(ad.sch));
+    }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Sch>
+    [[nodiscard]] friend auto operator|(S&& sndr, const ContinuesOnAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Sch>) {
+        return ContinuesOnSender<std::remove_cvref_t<S>, Sch>(
+            std::forward<S>(sndr), ad.sch);
     }
 };
 
@@ -3960,25 +4293,35 @@ struct IsValueOrSluiceErrorSig : std::false_type {};
 template <typename... Args>
 struct IsValueOrSluiceErrorSig<set_value_t(Args...)> : std::true_type {};
 
-template <>
-struct IsValueOrSluiceErrorSig<set_error_t(Error)> : std::true_type {};
-
-template <typename Sig, typename List>
-struct SigListPrependUnique;
-
-template <typename Sig, typename... Sigs>
-struct SigListPrependUnique<Sig, completion_signatures<Sigs...>> {
-    using type = std::conditional_t<
-        SigListContains<Sig, completion_signatures<Sigs...>>::value,
-        completion_signatures<Sigs...>,
-        completion_signatures<Sig, Sigs...>>;
-};
+template <typename E>
+struct IsValueOrSluiceErrorSig<set_error_t(E)>
+    : std::is_same<std::remove_cvref_t<E>, Error> {};
 
 template <typename PrevSigs>
 struct AsExpectedSigs {
     using ResultT = typename SenderSigTraits<PrevSigs>::sync_wait_type;
     using Filtered = typename SigListFilterOut<IsValueOrSluiceErrorSig, PrevSigs>::type;
     using type = typename SigListPrependUnique<set_value_t(ResultT), Filtered>::type;
+};
+
+// Error-to-value folding means prev_'s set_value completion scheduler no longer
+// applies uniformly to AsExpectedSender's value completions (which now also carry
+// Error completions from prev_). Strip set_value_t / set_error_t completion
+// scheduler queries while forwarding other forwarding_query attributes.
+template <typename PrevEnv>
+struct AsExpectedEnv {
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS PrevEnv prev_env{};
+
+    template <typename Q, typename... Args>
+        requires (!std::is_same_v<std::remove_cvref_t<Q>, get_completion_scheduler_t<set_value_t>> &&
+                  !std::is_same_v<std::remove_cvref_t<Q>, get_completion_scheduler_t<set_error_t>> &&
+                  forwarding_query(Q{}) &&
+                  requires(const PrevEnv& e, const Q& q, Args&&... args) {
+                      e.query(q, std::forward<Args>(args)...);
+                  })
+    [[nodiscard]] constexpr decltype(auto) query(const Q& q, Args&&... args) const noexcept {
+        return prev_env.query(q, std::forward<Args>(args)...);
+    }
 };
 
 template <typename Rcvr, typename ResultT>
@@ -4070,8 +4413,8 @@ public:
         std::is_nothrow_move_constructible_v<PrevSndr>)
         : prev_(std::move(prev)) {}
 
-    [[nodiscard]] constexpr env_of_t<PrevSndr> get_env() const noexcept {
-        return ::sluice::execution::get_env(prev_);
+    [[nodiscard]] constexpr AsExpectedEnv<env_of_t<PrevSndr>> get_env() const noexcept {
+        return AsExpectedEnv<env_of_t<PrevSndr>>{::sluice::execution::get_env(prev_)};
     }
 
     [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
@@ -4134,8 +4477,9 @@ public:
 template <typename Sig>
 struct IsSluiceErrorSig : std::false_type {};
 
-template <>
-struct IsSluiceErrorSig<set_error_t(Error)> : std::true_type {};
+template <typename E>
+struct IsSluiceErrorSig<set_error_t(E)>
+    : std::is_same<std::remove_cvref_t<E>, Error> {};
 
 template <typename PrevSigs, bool HasSluiceErr = SigListHasMatch<IsSluiceErrorSig, PrevSigs>::value>
 struct AsErrorCodeSigs {

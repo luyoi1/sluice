@@ -16,6 +16,7 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         telemetry SLUICE_BUILD_MODULE_TELEMETRY
         coro-ext  SLUICE_BUILD_MODULE_CORO_EXT
         control   SLUICE_BUILD_MODULE_CONTROL
+        ipc       SLUICE_BUILD_MODULE_IPC
 )
 
 vcpkg_cmake_configure(

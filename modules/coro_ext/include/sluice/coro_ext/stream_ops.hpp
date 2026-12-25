@@ -157,7 +157,8 @@ public:
             return inner().await_suspend(caller);
         }
 
-        [[nodiscard]] PullResult<value_type> await_resume() noexcept {
+        [[nodiscard]] PullResult<value_type> await_resume() noexcept(
+            noexcept(std::declval<InnerAwaiter&>().await_resume())) {
             if (exhausted_) {
                 return PullResult<value_type>::from_end();
             }
@@ -238,6 +239,7 @@ public:
         }
 
         [[nodiscard]] PullResult<value_type> await_resume() noexcept(
+            noexcept(std::declval<InnerAwaiter&>().await_resume()) &&
             std::is_nothrow_invocable_v<Fn&, in_type&&>) {
             PullResult<in_type> r = inner_.await_resume();
             if (r.has_item()) {
@@ -270,6 +272,11 @@ template <typename Upstream, typename Pred>
 class [[nodiscard]] FilterStream {
 public:
     using value_type = typename Upstream::value_type;
+
+    static_assert(std::is_nothrow_invocable_r_v<bool, Pred&, const value_type&>,
+                  "FilterStream predicate must be noexcept-invocable with (const value_type&) returning bool");
+    static_assert(noexcept(std::declval<Upstream&>().next().await_resume()),
+                  "FilterStream upstream await_resume() must be noexcept (InlinePullDriver is non-throwing)");
 
     FilterStream(Upstream& src, Pred pred) noexcept(std::is_nothrow_move_constructible_v<Pred>)
         : src_(&src), pred_(std::move(pred)) {}
@@ -368,6 +375,8 @@ public:
 
     static_assert(std::is_nothrow_move_assignable_v<item_type>,
                   "batch(stream, Span<T>) requires nothrow move-assignable T");
+    static_assert(noexcept(std::declval<Upstream&>().next().await_resume()),
+                  "BatchStream upstream await_resume() must be noexcept (InlinePullDriver is non-throwing)");
 
     BatchStream(Upstream& src, ::sluice::cxx::Span<item_type> out_buf) noexcept
         : src_(&src), out_buf_(out_buf) {}

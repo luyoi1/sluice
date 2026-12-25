@@ -1527,8 +1527,288 @@ EX_MUTATIONS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+def verify_watch_pruning_and_complete_batch(
+    mut: Optional[str] = None,
+) -> Tuple[Optional[str], int, Dict[str, int]]:
+    """
+    Exhaustive BFS for SLUICE_1.9 active-list O(1) watch pruning (min/max conservative
+    bounds + next_advance list + finish exclusion) and complete_batch prefix-admit
+    ownership conservation.
+    Window=1, max_ord=4, unbounded stream with finish(), 3 watch slots.
+    """
+    INF_ORD = 1 << 63
+    WINDOW = 1
+    witnesses: Dict[str, int] = {
+        "prune_o1_skipped_scan": 0,
+        "prune_fired_on_advance": 0,
+        "prune_fired_on_finish_exclude": 0,
+        "prune_cancel_kept_conservative_bounds": 0,
+        "prune_cancel_reset_empty_bounds": 0,
+        "batch_partial_prefix_conserved": 0,
+    }
+
+    # State:
+    # (next_c, finished, total_items, buf_mask, slots, min_ord, max_ord,
+    #  submitted_ok, committed_ok, done)
+    # slots: tuple of 3 (active, next_adv, target_ord)
+    init = (
+        0,
+        False,
+        0,
+        0,
+        ((False, False, 0), (False, False, 0), (False, False, 0)),
+        INF_ORD,
+        0,
+        0,
+        0,
+        False,
+    )
+    visited: Set = {init}
+    q = deque([init])
+
+    def check_state_inv(st) -> Optional[str]:
+        next_c, finished, total_items, buf_mask, slots, min_ord, max_ord, sub_ok, com_ok, done = st
+        buffered = bin(buf_mask).count("1")
+        if sub_ok != buffered + com_ok:
+            return (
+                f"[ERR_COMMITTER_BATCH_OWNERSHIP_DRIFT] sub={sub_ok} "
+                f"buf={buffered} com={com_ok}"
+            )
+        ord_targets = [sl[2] for sl in slots if sl[0] and not sl[1]]
+        if not ord_targets:
+            if min_ord != INF_ORD or max_ord != 0:
+                return f"[ERR_COMMITTER_WATCH_BOUNDS_DRIFT] empty ord list bounds=({min_ord},{max_ord})"
+        else:
+            if min_ord > min(ord_targets) or max_ord < max(ord_targets):
+                return (
+                    f"[ERR_COMMITTER_WATCH_BOUNDS_DRIFT] bounds=({min_ord},{max_ord}) "
+                    f"violated for active={ord_targets}"
+                )
+        if done and any(sl[0] for sl in slots):
+            return "[ERR_COMMITTER_WATCH_PRUNE_MISSED_FIRE] active watch left after terminal"
+        return None
+
+    def oracle_triggered(next_c, finished, total_items, slots, terminal):
+        fired = set()
+        for i, (act, next_adv, t_ord) in enumerate(slots):
+            if not act:
+                continue
+            if terminal:
+                fired.add(i)
+            elif next_adv:
+                if next_c > t_ord:
+                    fired.add(i)
+            else:
+                if finished and t_ord >= total_items:
+                    fired.add(i)
+                elif t_ord < next_c or (t_ord - next_c) < WINDOW:
+                    fired.add(i)
+        return fired
+
+    def run_take_triggered(next_c, finished, total_items, slots, min_ord, max_ord, terminal):
+        expected = oracle_triggered(next_c, finished, total_items, slots, terminal)
+        active_cnt = sum(1 for sl in slots if sl[0])
+        if active_cnt == 0:
+            return None, slots, min_ord, max_ord
+
+        has_next_adv = any(sl[0] and sl[1] for sl in slots)
+        active_ord_cnt = sum(1 for sl in slots if sl[0] and not sl[1])
+        window_end = next_c + WINDOW
+
+        if mut == "mut_prune_ignores_finish_max_bound":
+            can_prune_ord = (not terminal) and (min_ord >= window_end)
+        else:
+            can_prune_ord = (
+                (not terminal)
+                and ((not finished) or (max_ord < total_items))
+                and (min_ord >= window_end)
+            )
+
+        if (not has_next_adv) and can_prune_ord:
+            witnesses["prune_o1_skipped_scan"] += 1
+            if expected:
+                return (
+                    f"[ERR_COMMITTER_WATCH_PRUNE_MISSED_FIRE] O(1) prune skipped {expected} "
+                    f"(next_c={next_c}, finished={finished}, total={total_items}, "
+                    f"bounds=({min_ord},{max_ord}))",
+                    slots,
+                    min_ord,
+                    max_ord,
+                )
+            return None, slots, min_ord, max_ord
+
+        new_slots = list(slots)
+        actual_fired = set()
+        for i, (act, next_adv, t_ord) in enumerate(new_slots):
+            if act and next_adv:
+                if terminal or next_c > t_ord:
+                    actual_fired.add(i)
+                    new_slots[i] = (False, False, 0)
+
+        new_min = min_ord
+        new_max = max_ord
+        if active_ord_cnt > 0 and not can_prune_ord:
+            ref_min = INF_ORD
+            ref_max = 0
+            for i, (act, next_adv, t_ord) in enumerate(new_slots):
+                if not act or next_adv:
+                    continue
+                fire = False
+                if terminal:
+                    fire = True
+                elif finished and t_ord >= total_items:
+                    fire = True
+                    witnesses["prune_fired_on_finish_exclude"] += 1
+                elif t_ord < next_c or (t_ord - next_c) < WINDOW:
+                    fire = True
+                    witnesses["prune_fired_on_advance"] += 1
+                if fire:
+                    actual_fired.add(i)
+                    new_slots[i] = (False, False, 0)
+                else:
+                    if t_ord < ref_min:
+                        ref_min = t_ord
+                    if t_ord > ref_max:
+                        ref_max = t_ord
+            new_min = ref_min
+            new_max = ref_max
+
+        if actual_fired != expected:
+            return (
+                f"[ERR_COMMITTER_WATCH_PRUNE_MISSED_FIRE] actual={actual_fired} != expected={expected}",
+                tuple(new_slots),
+                new_min,
+                new_max,
+            )
+        return None, tuple(new_slots), new_min, new_max
+
+    def push(ns) -> Optional[str]:
+        err = check_state_inv(ns)
+        if err is not None:
+            return err
+        if ns not in visited:
+            visited.add(ns)
+            q.append(ns)
+        return None
+
+    while q:
+        st = q.popleft()
+        next_c, finished, total_items, buf_mask, slots, min_ord, max_ord, sub_ok, com_ok, done = st
+        if done:
+            continue
+
+        # 1. WatchWindowEx: ord in {2, 3} or WATCH_NEXT_ADVANCE
+        free_i = next((i for i, sl in enumerate(slots) if not sl[0]), None)
+        if free_i is not None:
+            for is_next_adv, t_ord in ((False, 2), (False, 3), (True, next_c)):
+                if not is_next_adv:
+                    if finished and t_ord >= total_items:
+                        continue
+                    if t_ord < next_c or (t_ord - next_c) < WINDOW:
+                        continue
+                new_slots = list(slots)
+                new_slots[free_i] = (True, is_next_adv, t_ord)
+                nmin = min_ord if is_next_adv else min(min_ord, t_ord)
+                nmax = max_ord if is_next_adv else max(max_ord, t_ord)
+                err = push(
+                    (next_c, finished, total_items, buf_mask, tuple(new_slots), nmin, nmax, sub_ok, com_ok, done)
+                )
+                if err:
+                    return err, len(visited), witnesses
+
+        # 2. CancelWindowWatch on any active slot
+        for i, (act, next_adv, _t_ord) in enumerate(slots):
+            if not act:
+                continue
+            new_slots = list(slots)
+            new_slots[i] = (False, False, 0)
+            rem_ord = sum(1 for sl in new_slots if sl[0] and not sl[1])
+            nmin, nmax = min_ord, max_ord
+            if not next_adv:
+                if rem_ord == 0:
+                    nmin, nmax = INF_ORD, 0
+                    witnesses["prune_cancel_reset_empty_bounds"] += 1
+                elif mut == "mut_prune_wrong_cancel_reset":
+                    nmin, nmax = INF_ORD, 0
+                else:
+                    witnesses["prune_cancel_kept_conservative_bounds"] += 1
+            err = push(
+                (next_c, finished, total_items, buf_mask, tuple(new_slots), nmin, nmax, sub_ok, com_ok, done)
+            )
+            if err:
+                return err, len(visited), witnesses
+
+        # 3. complete_batch([next_c, next_c + 1]) -> with WINDOW=1, item 0 succeeds, item 1 returns BUSY
+        if next_c < 4 and (not finished or next_c < total_items) and (buf_mask & (1 << next_c)) == 0:
+            batch = (next_c, next_c + 1)
+            nbuf = buf_mask
+            nsub = sub_ok
+            admitted = 0
+            for cand in batch:
+                valid = (
+                    (not finished or cand < total_items)
+                    and cand >= next_c
+                    and (cand - next_c) < WINDOW
+                    and (nbuf & (1 << cand)) == 0
+                )
+                if not valid:
+                    if mut == "mut_complete_batch_skips_invalid_and_continues":
+                        # Buggy: leaks ownership by incrementing sub without admitting or admitting out-of-window
+                        nsub += 1
+                        continue
+                    break
+                nbuf |= (1 << cand)
+                nsub += 1
+                admitted += 1
+            if admitted == 1:
+                witnesses["batch_partial_prefix_conserved"] += 1
+            err = push((next_c, finished, total_items, nbuf, slots, min_ord, max_ord, nsub, com_ok, done))
+            if err:
+                return err, len(visited), witnesses
+
+        # 4. DrainReady 1 item if head is buffered
+        if (buf_mask & (1 << next_c)) != 0:
+            nbuf = buf_mask & ~(1 << next_c)
+            nc2 = next_c + 1
+            done2 = finished and nc2 >= total_items
+            err, nslots, nmin, nmax = run_take_triggered(
+                nc2, finished, total_items, slots, min_ord, max_ord, done2
+            )
+            if err:
+                return err, len(visited), witnesses
+            err = push((nc2, finished, total_items, nbuf, nslots, nmin, nmax, sub_ok, com_ok + 1, done2))
+            if err:
+                return err, len(visited), witnesses
+
+        # 5. Finish(total_items) for total_items in {max_accepted, max_accepted + 1} up to 3
+        if not finished:
+            max_acc = next_c
+            for b in range(4):
+                if (buf_mask & (1 << b)) != 0:
+                    max_acc = max(max_acc, b + 1)
+            for ft in sorted({max_acc, min(3, max_acc + 1)}):
+                done2 = (next_c >= ft)
+                err, nslots, nmin, nmax = run_take_triggered(
+                    next_c, True, ft, slots, min_ord, max_ord, done2
+                )
+                if err:
+                    return err, len(visited), witnesses
+                err = push((next_c, True, ft, buf_mask, nslots, nmin, nmax, sub_ok, com_ok, done2))
+                if err:
+                    return err, len(visited), witnesses
+
+    return None, len(visited), witnesses
+
+
+PRUNE_BATCH_MUTATIONS: Tuple[Tuple[str, str], ...] = (
+    ("mut_prune_ignores_finish_max_bound", "[ERR_COMMITTER_WATCH_PRUNE_MISSED_FIRE]"),
+    ("mut_prune_wrong_cancel_reset", "[ERR_COMMITTER_WATCH_BOUNDS_DRIFT]"),
+    ("mut_complete_batch_skips_invalid_and_continues", "[ERR_COMMITTER_BATCH_OWNERSHIP_DRIFT]"),
+)
+
+
 def run_self_test() -> int:
-    total_muts = len(MUTATIONS) + len(EX_MUTATIONS)
+    total_muts = len(MUTATIONS) + len(EX_MUTATIONS) + len(PRUNE_BATCH_MUTATIONS)
     print(f"=== check_committer_lifecycle.py --self-test ({total_muts} mutations) ===")
     all_ok = True
     for mut_name, expected_tag, scen_idx in MUTATIONS:
@@ -1588,6 +1868,16 @@ def run_self_test() -> int:
                 f"  [FAIL] {mut_name:36s} expected {expected_tag}, got: {err} (states={states})"
             )
             all_ok = False
+
+    for mut_name, expected_tag in PRUNE_BATCH_MUTATIONS:
+        err, states, _w = verify_watch_pruning_and_complete_batch(mut=mut_name)
+        if err is not None and expected_tag in err:
+            print(f"  [PASS] {mut_name:44s} -> {expected_tag} (states={states})")
+        else:
+            print(
+                f"  [FAIL] {mut_name:44s} expected {expected_tag}, got: {err} (states={states})"
+            )
+            all_ok = False
     return 0 if all_ok else 1
 
 
@@ -1602,7 +1892,7 @@ def main() -> int:
     t0 = time.monotonic()
     total_states = 0
     all_ok = True
-    print(f"=== check_committer_lifecycle.py ({len(SCENARIOS) + 1} scenarios, 17 invariants) ===")
+    print(f"=== check_committer_lifecycle.py ({len(SCENARIOS) + 2} scenarios, 20 invariants) ===")
     for cfg in SCENARIOS:
         ts = time.monotonic()
         err, states, witnesses = verify_scenario(cfg, mut=None)
@@ -1633,6 +1923,21 @@ def main() -> int:
     else:
         print(
             f"  [PASS] multislot_watch_window_ex_aba: states={states_ex}, witnesses={len(wits_ex)}/{len(wits_ex)}, {dt_ex:.2f}s"
+        )
+    ts = time.monotonic()
+    err_pb, states_pb, wits_pb = verify_watch_pruning_and_complete_batch(mut=None)
+    dt_pb = time.monotonic() - ts
+    total_states += states_pb
+    missing_pb = [w for w, c in wits_pb.items() if c == 0]
+    if err_pb is not None:
+        print(f"  [FAIL] watch_pruning_and_complete_batch: {err_pb} (states={states_pb}, {dt_pb:.2f}s)")
+        all_ok = False
+    elif missing_pb:
+        print(f"  [FAIL] watch_pruning_and_complete_batch: missing witnesses {missing_pb} (states={states_pb}, {dt_pb:.2f}s)")
+        all_ok = False
+    else:
+        print(
+            f"  [PASS] watch_pruning_and_complete_batch: states={states_pb}, witnesses={len(wits_pb)}/{len(wits_pb)}, {dt_pb:.2f}s"
         )
     dt_total = time.monotonic() - t0
     print(f"Total states: {total_states} (budget < 1,500,000), elapsed: {dt_total:.2f}s")

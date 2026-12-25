@@ -49,7 +49,7 @@
 #endif
 
 #if defined(__has_cpp_attribute) && \
-    ((defined(_MSVC_LANG) && _MSVC_LANG >= 202302L) || __cplusplus >= 202100L)
+    (__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202302L))
 #  if __has_cpp_attribute(assume) >= 202207L
 #    define SLUICE_CXX_HAS_CPP_ASSUME 1
 #  else

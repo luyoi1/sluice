@@ -274,10 +274,13 @@ inline std::string prim_label(uint8_t prim, uint32_t obj_id) {
     return out;
 }
 
-inline void emit_process_descriptor(WireWriter& trace, uint64_t ts_ns) {
+inline void emit_process_descriptor(WireWriter& trace, uint64_t ts_ns,
+                                    const char* process_name = "sluice") {
+    const std::string_view pname =
+        (process_name != nullptr) ? std::string_view(process_name) : std::string_view("sluice");
     WireWriter proc;
     proc.write_int32(1u, 1);
-    proc.write_string(6u, "sluice");
+    proc.write_string(6u, pname);
 
     WireWriter td;
     td.write_uint64(1u, kProcUuid);
@@ -365,7 +368,8 @@ inline void emit_counter_track_descriptor(WireWriter& trace, uint64_t ts_ns,
 // Host/observer-thread utility only; never invoke inside wake_fn or timer callbacks.
 class PftraceStreamWriter {
 public:
-    PftraceStreamWriter() = default;
+    explicit PftraceStreamWriter(const char* process_name = "sluice")
+        : process_name_(process_name != nullptr ? process_name : "sluice") {}
 
     void reset() {
         out_.clear();
@@ -546,7 +550,7 @@ private:
             pkt0.write_uint32(13u, pftrace_detail::kSeqIncrementalStateCleared);
             pkt0.write_uint32(58u, pftrace_detail::kClockMonotonic);
             out_.write_trace_packet(pkt0);
-            pftrace_detail::emit_process_descriptor(out_, mono_ts);
+            pftrace_detail::emit_process_descriptor(out_, mono_ts, process_name_.c_str());
         }
         const uint64_t puuid = pftrace_detail::prim_uuid(prim, obj_id);
         if (seen_prims_.insert(puuid)) {
@@ -600,6 +604,7 @@ private:
     }
 
     WireWriter out_;
+    std::string process_name_{"sluice"};
     pftrace_detail::FixedUuidCache<64u, 4u> seen_prims_;    // 256-slot O(1) cache
     pftrace_detail::FixedUuidCache<128u, 4u> seen_counters_; // 512-slot O(1) cache
     bool header_emitted_ = false;
@@ -614,7 +619,8 @@ private:
 // - Direct Gate/Lane utilization counter snapshots
 class PftraceBuilder {
 public:
-    PftraceBuilder() = default;
+    explicit PftraceBuilder(const char* process_name = "sluice")
+        : process_name_(process_name != nullptr ? process_name : "sluice") {}
 
     void clear() {
         events_.clear();
@@ -1030,7 +1036,7 @@ public:
         }
 
         WireWriter td_stream;
-        pftrace_detail::emit_process_descriptor(td_stream, base_ts_ns);
+        pftrace_detail::emit_process_descriptor(td_stream, base_ts_ns, process_name_.c_str());
 
         std::vector<ScheduledPkt> scheduled;
         uint64_t tie = 0u;
@@ -1356,6 +1362,7 @@ private:
         int64_t value;
     };
 
+    std::string process_name_{"sluice"};
     std::vector<slc_trace_event_t> events_;
     std::vector<CounterSample> counter_samples_;
 };

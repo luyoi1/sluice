@@ -176,6 +176,8 @@ void OrderedCommitterCore::init_watch_slots() noexcept {
         watch_slots_[i].watch_next_advance = false;
         watch_slots_[i].gen = initial_token_gen(watch_tag_, i);
         watch_slots_[i].next_free = (i + 1u < watch_cap_) ? (i + 1u) : kInvalidWatchSlot;
+        watch_slots_[i].prev_active = kInvalidWatchSlot;
+        watch_slots_[i].next_active = kInvalidWatchSlot;
         watch_slots_[i].target_ord = 0u;
         watch_slots_[i].cq = nullptr;
         watch_slots_[i].node = nullptr;
@@ -183,7 +185,39 @@ void OrderedCommitterCore::init_watch_slots() noexcept {
         watch_slots_[i].user_tag = 0u;
     }
     watch_free_head_ = 0u;
+    watch_next_adv_head_ = kInvalidWatchSlot;
+    watch_ord_head_ = kInvalidWatchSlot;
     active_watch_count_ = 0u;
+    active_ord_watch_count_ = 0u;
+    min_watch_ord_ = UINT64_MAX;
+    max_watch_ord_ = 0u;
+}
+
+void OrderedCommitterCore::link_active_watch_locked(uint32_t idx, bool next_adv) noexcept {
+    uint32_t& head = next_adv ? watch_next_adv_head_ : watch_ord_head_;
+    WatchSlot& s = watch_slots_[idx];
+    s.prev_active = kInvalidWatchSlot;
+    s.next_active = head;
+    if (head != kInvalidWatchSlot) {
+        watch_slots_[head].prev_active = idx;
+    }
+    head = idx;
+}
+
+void OrderedCommitterCore::unlink_active_watch_locked(uint32_t idx, bool next_adv) noexcept {
+    uint32_t& head = next_adv ? watch_next_adv_head_ : watch_ord_head_;
+    WatchSlot& s = watch_slots_[idx];
+    if (s.prev_active != kInvalidWatchSlot) {
+        watch_slots_[s.prev_active].next_active = s.next_active;
+    } else {
+        assert(head == idx);
+        head = s.next_active;
+    }
+    if (s.next_active != kInvalidWatchSlot) {
+        watch_slots_[s.next_active].prev_active = s.prev_active;
+    }
+    s.prev_active = kInvalidWatchSlot;
+    s.next_active = kInvalidWatchSlot;
 }
 
 OrderedCommitterCore::~OrderedCommitterCore() noexcept {
@@ -204,6 +238,9 @@ OrderedCommitterCore::~OrderedCommitterCore() noexcept {
                   "OrderedCommitterCore Zone 3 (drain_task_node_) must be isolated from Zone 2");
     assert(window_watch_node_ == nullptr && window_watch_cq_ == nullptr);
     assert(active_watch_count_ == 0u);
+    assert(active_ord_watch_count_ == 0u);
+    assert(watch_next_adv_head_ == kInvalidWatchSlot);
+    assert(watch_ord_head_ == kInvalidWatchSlot);
     if (watch_slots_ != nullptr && watch_slots_ != inline_watch_slots_) {
         delete[] watch_slots_;
     }
@@ -455,39 +492,19 @@ void OrderedCommitterCore::take_triggered_watches_locked(
     if (active_watch_count_ == 0u) {
         return;
     }
-    for (uint32_t i = 0u; i < watch_cap_ && active_watch_count_ > 0u; ++i) {
-        WatchSlot& s = watch_slots_[i];
-        if (!s.active) {
-            continue;
-        }
-        bool fire = false;
-        slc_err_t ec = SLC_OK;
-        if (terminal) {
-            fire = true;
-            if (!s.watch_next_advance && finished_ && s.target_ord >= total_items_ &&
-                !failed_ && !closing_) {
-                ec = SLC_ERR_INVALID_ARG;
-            } else {
-                ec = terminal_ec;
-            }
-        } else if (s.watch_next_advance) {
-            if (next_commit_ord_ > s.target_ord) {
-                fire = true;
-                ec = SLC_OK;
-            }
-        } else {
-            if (finished_ && s.target_ord >= total_items_) {
-                fire = true;
-                ec = SLC_ERR_INVALID_ARG;
-            } else if (s.target_ord < next_commit_ord_ ||
-                       (s.target_ord - next_commit_ord_) < static_cast<uint64_t>(window_size_)) {
-                fire = true;
-                ec = SLC_OK;
-            }
-        }
-        if (!fire) {
-            continue;
-        }
+
+    const uint64_t window_end =
+        saturating_add_u64(next_commit_ord_, static_cast<uint64_t>(window_size_));
+    const bool can_prune_ord =
+        !terminal &&
+        (!finished_ || max_watch_ord_ < total_items_) &&
+        min_watch_ord_ >= window_end;
+
+    if (watch_next_adv_head_ == kInvalidWatchSlot && can_prune_ord) {
+        return;
+    }
+
+    auto retire_watch_locked = [&](uint32_t idx, WatchSlot& s, slc_err_t ec) noexcept {
         CqNode* const n = s.node;
         n->link.kind = SLC_CQ_EVENT_COMMITTER_WINDOW;
         n->op_ec = static_cast<int32_t>(ec);
@@ -503,6 +520,8 @@ void OrderedCommitterCore::take_triggered_watches_locked(
         }
         batch_tail = n;
 
+        const bool was_next_adv = s.watch_next_advance;
+        unlink_active_watch_locked(idx, was_next_adv);
         s.active = false;
         s.watch_next_advance = false;
         s.target_ord = 0u;
@@ -512,8 +531,64 @@ void OrderedCommitterCore::take_triggered_watches_locked(
         s.user_tag = 0u;
         s.gen = next_nonzero_token_gen(s.gen);
         s.next_free = watch_free_head_;
-        watch_free_head_ = i;
+        watch_free_head_ = idx;
         --active_watch_count_;
+        if (!was_next_adv) {
+            assert(active_ord_watch_count_ > 0u);
+            --active_ord_watch_count_;
+        }
+    };
+
+    for (uint32_t idx = watch_next_adv_head_; idx != kInvalidWatchSlot; ) {
+        WatchSlot& s = watch_slots_[idx];
+        const uint32_t next = s.next_active;
+        assert(s.active && s.watch_next_advance);
+        if (terminal) {
+            retire_watch_locked(idx, s, terminal_ec);
+        } else if (next_commit_ord_ > s.target_ord) {
+            retire_watch_locked(idx, s, SLC_OK);
+        }
+        idx = next;
+    }
+
+    if (active_ord_watch_count_ > 0u && !can_prune_ord) {
+        uint64_t new_min = UINT64_MAX;
+        uint64_t new_max = 0u;
+        for (uint32_t idx = watch_ord_head_; idx != kInvalidWatchSlot; ) {
+            WatchSlot& s = watch_slots_[idx];
+            const uint32_t next = s.next_active;
+            assert(s.active && !s.watch_next_advance);
+            bool fire = false;
+            slc_err_t ec = SLC_OK;
+            if (terminal) {
+                fire = true;
+                if (finished_ && s.target_ord >= total_items_ && !failed_ && !closing_) {
+                    ec = SLC_ERR_INVALID_ARG;
+                } else {
+                    ec = terminal_ec;
+                }
+            } else if (finished_ && s.target_ord >= total_items_) {
+                fire = true;
+                ec = SLC_ERR_INVALID_ARG;
+            } else if (s.target_ord < next_commit_ord_ ||
+                       (s.target_ord - next_commit_ord_) < static_cast<uint64_t>(window_size_)) {
+                fire = true;
+                ec = SLC_OK;
+            }
+            if (fire) {
+                retire_watch_locked(idx, s, ec);
+            } else {
+                if (s.target_ord < new_min) {
+                    new_min = s.target_ord;
+                }
+                if (s.target_ord > new_max) {
+                    new_max = s.target_ord;
+                }
+            }
+            idx = next;
+        }
+        min_watch_ord_ = new_min;
+        max_watch_ord_ = new_max;
     }
 }
 
@@ -1666,7 +1741,17 @@ slc_err_t OrderedCommitterCore::watch_window_ex(uint64_t target_ordinal,
     s.node = n;
     s.user_ctx = user_ctx;
     s.user_tag = user_tag;
+    link_active_watch_locked(idx, next_adv);
     ++active_watch_count_;
+    if (!next_adv) {
+        ++active_ord_watch_count_;
+        if (target_ordinal < min_watch_ord_) {
+            min_watch_ord_ = target_ordinal;
+        }
+        if (target_ordinal > max_watch_ord_) {
+            max_watch_ord_ = target_ordinal;
+        }
+    }
     *out_token = pack_tagged_token(watch_tag_, idx, s.gen);
     return SLC_PENDING;
 }
@@ -1697,6 +1782,8 @@ slc_err_t OrderedCommitterCore::cancel_window_watch(slc_window_watch_token_t tok
         if (s.active && s.gen == u.gen) {
             CqNode* const n = s.node;
             cq = s.cq;
+            const bool was_next_adv = s.watch_next_advance;
+            unlink_active_watch_locked(u.idx, was_next_adv);
             s.active = false;
             s.watch_next_advance = false;
             s.target_ord = 0u;
@@ -1708,6 +1795,14 @@ slc_err_t OrderedCommitterCore::cancel_window_watch(slc_window_watch_token_t tok
             s.next_free = watch_free_head_;
             watch_free_head_ = u.idx;
             --active_watch_count_;
+            if (!was_next_adv) {
+                assert(active_ord_watch_count_ > 0u);
+                --active_ord_watch_count_;
+                if (active_ord_watch_count_ == 0u) {
+                    min_watch_ord_ = UINT64_MAX;
+                    max_watch_ord_ = 0u;
+                }
+            }
             n->link.state.store(CompletionQueueCore::kIdle, std::memory_order_release);
         }
     }

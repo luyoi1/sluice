@@ -17,8 +17,107 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
+
+
+def _verify_suite1_commit_hashes(suite1_results: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Fail-closed commit_hash parity check across all Suite 1 backends (NB-8).
+
+    Every reported Suite 1 entry must have ok=True, an integer commit_hash,
+    and identical commit_hash values across all reported backends (including
+    sluice, standalone_asio, and rust_tokio).
+    """
+    if not suite1_results:
+        return True, "Suite 1 empty (nothing to verify)"
+    hashes: dict[str, int] = {}
+    for idx, r in enumerate(suite1_results):
+        backend = str(r.get("backend") or f"unknown_{idx}")
+        if not r.get("ok"):
+            return False, f"Suite 1 backend '{backend}' reported ok=False"
+        h = r.get("commit_hash")
+        if h is None or isinstance(h, bool) or not isinstance(h, int):
+            return (
+                False,
+                f"Suite 1 backend '{backend}' missing valid integer commit_hash: {h!r}",
+            )
+        hashes[backend] = h
+    unique_hashes = set(hashes.values())
+    if len(unique_hashes) != 1:
+        return (
+            False,
+            f"Suite 1 commit_hash mismatch across {len(hashes)} backends: {hashes}",
+        )
+    common_hash = next(iter(unique_hashes))
+    return (
+        True,
+        f"Suite 1 commit_hash parity PASS ({len(hashes)} backends: "
+        f"{sorted(hashes.keys())}, hash={common_hash})",
+    )
+
+
+def _run_self_test() -> int:
+    """Self-test NB-8 fail-closed 3-way commit_hash parity verification."""
+    # 1. Positive control: 3 matching backends
+    ok_cases = [
+        {"backend": "sluice", "ok": True, "commit_hash": 123456789},
+        {"backend": "standalone_asio", "ok": True, "commit_hash": 123456789},
+        {"backend": "rust_tokio", "ok": True, "commit_hash": 123456789},
+    ]
+    passed, msg = _verify_suite1_commit_hashes(ok_cases)
+    if not passed:
+        print(f"SELF-TEST FAIL (positive control): {msg}", file=sys.stderr)
+        return 1
+
+    # 2. Negative control A: rust_tokio mismatch (the exact NB-8 bug)
+    bad_rust = [
+        {"backend": "sluice", "ok": True, "commit_hash": 123456789},
+        {"backend": "standalone_asio", "ok": True, "commit_hash": 123456789},
+        {"backend": "rust_tokio", "ok": True, "commit_hash": 987654321},
+    ]
+    passed, _ = _verify_suite1_commit_hashes(bad_rust)
+    if passed:
+        print("SELF-TEST FAIL: mismatched rust_tokio commit_hash was not rejected", file=sys.stderr)
+        return 1
+
+    # 3. Negative control B: missing commit_hash
+    missing_hash = [
+        {"backend": "sluice", "ok": True, "commit_hash": 123456789},
+        {"backend": "rust_tokio", "ok": True},
+    ]
+    passed, _ = _verify_suite1_commit_hashes(missing_hash)
+    if passed:
+        print("SELF-TEST FAIL: missing commit_hash was not rejected", file=sys.stderr)
+        return 1
+
+    # 4. Negative control C: ok=False backend
+    failed_backend = [
+        {"backend": "sluice", "ok": True, "commit_hash": 123456789},
+        {"backend": "rust_tokio", "ok": False, "commit_hash": 123456789},
+    ]
+    passed, _ = _verify_suite1_commit_hashes(failed_backend)
+    if passed:
+        print("SELF-TEST FAIL: ok=False backend was not rejected", file=sys.stderr)
+        return 1
+
+    # 5. Subprocess CLI negative control: --verify-suite1-json MUST return exit=1 on mismatch
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump({"suite1": bad_rust}, tf)
+        tmp_path = Path(tf.name)
+    try:
+        proc = _run_cmd([sys.executable, str(Path(__file__).resolve()), "--verify-suite1-json", str(tmp_path)])
+        if proc.returncode != 1:
+            print(
+                f"SELF-TEST FAIL: CLI --verify-suite1-json expected exit=1, got {proc.returncode}",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    print("run_cross_lib_benchmarks.py --self-test PASS (5/5 NB-8 checks)")
+    return 0
 
 
 def _run_cmd(
@@ -201,7 +300,25 @@ def main() -> int:
     ap.add_argument("--out-json", default="")
     ap.add_argument("--out-md", default="")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--self-test", action="store_true", help="Run NB-8 commit_hash parity self-test and exit")
+    ap.add_argument(
+        "--verify-suite1-json",
+        default="",
+        help="Verify Suite 1 commit_hash parity from an existing report JSON and exit (fail-closed)",
+    )
     args = ap.parse_args()
+
+    if args.self_test:
+        return _run_self_test()
+    if args.verify_suite1_json:
+        data = json.loads(Path(args.verify_suite1_json).read_text(encoding="utf-8"))
+        suite1_list = data.get("suite1", data.get("results", []))
+        ok_hash, msg = _verify_suite1_commit_hashes(suite1_list)
+        if not ok_hash:
+            print(f"ERROR: {msg}", file=sys.stderr)
+            return 1
+        print(msg)
+        return 0
 
     sluice_build = args.sluice_build or _find_first_existing(
         ["/tmp/sluice-w2-gcc-full", "/tmp/sluice-w1-gcc-rel", str(repo_root / "build")]
@@ -289,13 +406,6 @@ def main() -> int:
         res_list = json.loads(p1.stdout).get("results", [])
         report["suite1"].extend(res_list)
 
-    # Verify commit_hash parity between sluice and standalone_asio
-    if len(report["suite1"]) >= 2:
-        hashes = {r["backend"]: r["commit_hash"] for r in report["suite1"] if r.get("ok")}
-        if len(set(hashes.values())) > 1:
-            print(f"ERROR: Suite 1 commit_hash mismatch: {hashes}", file=sys.stderr)
-            return 1
-
     # 2b. Suite 1: Rust Tokio baseline
     rust_dir = script_dir / "rust_tokio_suite1"
     if shutil.which("cargo") and (rust_dir / "Cargo.toml").exists():
@@ -311,6 +421,13 @@ def main() -> int:
             report["suite1"].append(json.loads(pr.stdout.strip().splitlines()[-1]))
         else:
             print(f"WARNING: Rust Tokio Suite 1 skipped/failed: {pr.stderr.strip()}", file=sys.stderr)
+
+    # 2c. Verify 3-way commit_hash parity across ALL Suite 1 backends (sluice, standalone_asio, rust_tokio)
+    ok_hash, hash_msg = _verify_suite1_commit_hashes(report["suite1"])
+    if not ok_hash:
+        print(f"ERROR: {hash_msg}", file=sys.stderr)
+        return 1
+    report["meta"]["suite1_hash_check"] = hash_msg
 
     # 3. Suite 2: Sluice modules/net vs libuv
     s2_bin = build_dir / "suite2_net_echo_bench"

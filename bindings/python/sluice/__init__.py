@@ -133,6 +133,7 @@ class CqFlag(IntFlag):
 class TraceDrainFlag(IntFlag):
     MORE = 1 << 0
     TRANSIENT_GAP = 1 << 1
+    OVERWRITTEN = 1 << 2
 
 
 class TraceMask(IntFlag):

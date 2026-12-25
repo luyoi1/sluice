@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import struct
 import sys
 import threading
+import time
 import unittest
 import weakref
 
@@ -209,6 +211,67 @@ class TestWave2C_SLUICE19(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_watch_window_ex_multi_cq_drop_no_hang_or_leak(self) -> None:
+        """RB-3 regression: arming watch_window_ex on two CQs + disarming SLUICE_1.8 must not drop cq1 ref."""
+        with Engine(compute_threads=1) as eng:
+            comm = OrderedCommitter(eng, max_reorder_window=2, max_window_watches=8)
+            cq1 = CompletionQueue()
+            cq2 = CompletionQueue()
+            r1, tok1 = comm.watch_window_ex(4, cq1, user_tag=201)
+            r2, tok2 = comm.watch_window_ex(5, cq2, user_tag=202)
+            self.assertFalse(r1)
+            self.assertFalse(r2)
+            self.assertNotEqual(tok1, 0)
+            self.assertNotEqual(tok2, 0)
+
+            # SLUICE_1.8 disarm must not release SLUICE_1.9 per-watch CQ refs.
+            comm.disarm_window_watch()
+
+            # Drop Python refs to both CQs while watches are still armed; must NOT spin 5s.
+            t0 = time.monotonic()
+            del cq1, cq2
+            gc.collect()
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            # Closing committer detaches and releases both CQs cleanly without hang or leak.
+            t1 = time.monotonic()
+            comm.close()
+            self.assertLess(time.monotonic() - t1, 1.0)
+
+    def test_asyncio_watch_cancel_on_closing_committer(self) -> None:
+        """RB-6 regression: SluiceEngineClosingError in _WindowWatchExCancelHandle.cancel() must not abort ac.close()."""
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                comm = OrderedCommitter(eng, max_reorder_window=2, max_window_watches=8)
+                ac = AsyncCompletionQueue()
+                task = asyncio.create_task(ac.watch_committer_window(comm, 10))
+                await asyncio.sleep(0.01)
+
+                # Simulate closing-race: wrap cancel_window_watch or close committer before ac.close().
+                # First verify direct handle behavior if committer raises SluiceEngineClosingError:
+                class _ClosingProxy:
+                    closed = False
+
+                    def cancel_window_watch(self, _tok: int) -> bool:
+                        raise SluiceEngineClosingError("closing")
+
+                for box, _fut, _target, kind in list(ac._inflight.values()):
+                    if kind == "committer_window" and box is not None:
+                        orig = box._committer
+                        box._committer = _ClosingProxy()
+                        self.assertFalse(box.cancel())
+                        box._committer = orig
+
+                # Now close committer first, then close AsyncCompletionQueue; teardown must complete cleanly.
+                comm.close()
+                ac.close()
+                self.assertTrue(ac.closed)
+                self.assertTrue(ac.cq.closed)
+                with self.assertRaises((asyncio.CancelledError, SluiceEngineClosingError)):
+                    await task
+
+        asyncio.run(_run())
+
 
 class TestWave2C_ControlExt(unittest.TestCase):
     def setUp(self) -> None:
@@ -355,6 +418,46 @@ class TestWave2C_ControlExt(unittest.TestCase):
             th.join()
         self.assertEqual(errors, [])
 
+    def test_control_overflow_bounds_and_double_init_guard(self) -> None:
+        """RB-4 regression: safe double->uint64 bounds (no llround UB) & double-__init__ rejection."""
+        # Out-of-range rate/burst above uint64 must raise OverflowError
+        with self.assertRaises(OverflowError):
+            self.ctrl.GcraRateLimiter(rate_per_sec=1e20, burst=1.0)
+        with self.assertRaises(OverflowError):
+            self.ctrl.GcraRateLimiter(rate_per_sec=100.0, burst=1e20)
+
+        # Value in (LLONG_MAX, UINT64_MAX) must work or raise cleanly without signed UB
+        lim_hi = self.ctrl.GcraRateLimiter(rate_per_sec=1.2e19, burst=1.2e19)
+        ok, retry = lim_hi.try_acquire(cost=1e20)
+        self.assertFalse(ok)
+        self.assertEqual(retry, (1 << 64) - 1)
+
+        # RetryBudget overflow guards
+        with self.assertRaises(OverflowError):
+            self.ctrl.RetryBudget(retry_ratio=1e-20)
+        with self.assertRaises(OverflowError):
+            self.ctrl.RetryBudget(min_retries_per_sec=1e20)
+
+        # Double __init__ must raise RuntimeError without leaking
+        lim = self.ctrl.GcraRateLimiter(rate_per_sec=10.0, burst=2.0)
+        with self.assertRaises(RuntimeError):
+            lim.__init__(rate_per_sec=20.0, burst=4.0)
+        cb = self.ctrl.CircuitBreaker()
+        with self.assertRaises(RuntimeError):
+            cb.__init__()
+        rb = self.ctrl.RetryBudget()
+        with self.assertRaises(RuntimeError):
+            rb.__init__()
+        aimd = self.ctrl.AimdPolicy()
+        with self.assertRaises(RuntimeError):
+            aimd.__init__()
+        grad = self.ctrl.GradientPolicy()
+        with self.assertRaises(RuntimeError):
+            grad.__init__()
+        ac = self.ctrl.AdaptiveConcurrency()
+        with self.assertRaises(RuntimeError):
+            ac.__init__()
+
 
 class TestWave2C_TelemetryExt(unittest.TestCase):
     def setUp(self) -> None:
@@ -417,9 +520,12 @@ class TestWave2C_TelemetryExt(unittest.TestCase):
             pf = self.tel.encode_pftrace(raw, process_name="sluice_py_test")
             self.assertIsInstance(pf, bytes)
             self.assertGreater(len(pf), 0)
+            self.assertIn(b"sluice_py_test", pf)
 
             # Streaming writer with incremental flush and finish
             sw = self.tel.PftraceStreamWriter(max_bytes=0)
+            with self.assertRaises(RuntimeError):
+                sw.__init__(max_bytes=0)
             written = sw.write_raw(raw)
             self.assertEqual(written, len(raw) // 64)
             self.assertGreater(sw.size(), 0)
@@ -448,12 +554,28 @@ class TestWave2C_TelemetryExt(unittest.TestCase):
                 lease = gate.try_acquire(128)
                 assert lease is not None
                 lease.release()
+                before_ns = time.time_ns() - 5_000_000_000
                 otlp_m = self.tel.encode_otlp_metrics(
                     eng, gates=[("g0", gate)], service_name="sluice-py-svc"
                 )
+                after_ns = time.time_ns() + 5_000_000_000
                 self.assertIsInstance(otlp_m, bytes)
                 self.assertGreater(len(otlp_m), 0)
                 self.assertIn(b"sluice-py-svc", otlp_m)
+
+                # RB-5 regression: verify OTLP DataPoint.time_unix_nano (field 3, wire type 1 -> tag 0x19)
+                # carries a real Unix-epoch timestamp rather than monotonic uptime near 1970.
+                found_unix_ts = False
+                for idx in range(len(otlp_m) - 8):
+                    if otlp_m[idx] == 0x19:
+                        ts_val = struct.unpack_from("<Q", otlp_m, idx + 1)[0]
+                        if before_ns <= ts_val <= after_ns:
+                            found_unix_ts = True
+                            break
+                self.assertTrue(
+                    found_unix_ts,
+                    "encode_otlp_metrics did not emit a Unix-epoch time_unix_nano timestamp",
+                )
 
             raw, _, _ = eng.drain_trace(max_events=64, raw=True)
             otlp_t = self.tel.encode_otlp_traces(raw, service_name="sluice-py-trace")

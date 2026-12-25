@@ -173,7 +173,8 @@ public:
         const uint64_t w = hdr_->write_pos.load(std::memory_order_relaxed);
         const uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
         if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
-                                (w & 7ULL) != 0u || (r & 7ULL) != 0u)) {
+                                (w & 7ULL) != 0u || (r & 7ULL) != 0u ||
+                                w > (UINT64_MAX - capacity_))) {
             return cxx::Error::internal;
         }
 
@@ -249,7 +250,7 @@ public:
         }
 
         uint64_t r = hdr_->read_pos.load(std::memory_order_relaxed);
-        const uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
+        uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
         if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
                                 (w & 7ULL) != 0u || (r & 7ULL) != 0u)) {
             return cxx::Error::internal;
@@ -262,9 +263,19 @@ public:
                     return cxx::Error::internal;
                 }
                 if (hdr_->producer_closed.load(std::memory_order_acquire) != 0u) {
-                    return cxx::Error::engine_closing;
+                    // Re-load write_pos after observing producer_closed (synchronized-with
+                    // close_producer()'s release, which happens-after the final commit()).
+                    w = hdr_->write_pos.load(std::memory_order_acquire);
+                    if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
+                                            (w & 7ULL) != 0u)) {
+                        return cxx::Error::internal;
+                    }
+                    if (r == w) {
+                        return cxx::Error::engine_closing;
+                    }
+                } else {
+                    return cxx::Error::busy;
                 }
-                return cxx::Error::busy;
             }
             const uint64_t avail = w - r;
             if (SLUICE_IPC_UNLIKELY(avail < kFrameHeaderBytes)) {

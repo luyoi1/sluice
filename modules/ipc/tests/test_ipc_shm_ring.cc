@@ -245,6 +245,131 @@ void test_wait_timeout_and_close_wakeup() noexcept {
           "try_reserve after close_consumer -> engine_closing");
 }
 
+// RB-1 regression: tight commit() -> close_producer() shutdown race must never drop final frame
+void test_commit_close_eof_race() noexcept {
+    constexpr uint64_t kCap = 256u;
+    constexpr uint32_t kIters = 20000u;
+    alignas(64) std::byte raw[kIpcHeaderBytes + kCap]{};
+
+    IpcConfig cfg{};
+    cfg.data_capacity = kCap;
+    cfg.enable_shared_futex = false; // Spin-tight to maximize preemption window between loads
+
+    for (uint32_t iter = 0u; iter < kIters; ++iter) {
+        auto prod_exp = ShmRing::init(raw, sizeof(raw), cfg);
+        check(prod_exp.has_value(), "eof race init");
+        ShmRing prod = std::move(*prod_exp);
+        auto cons_exp = ShmRing::attach(raw, sizeof(raw));
+        check(cons_exp.has_value(), "eof race attach");
+        ShmRing cons = std::move(*cons_exp);
+
+        std::atomic<bool> go{false};
+        std::atomic<uint32_t> got_frames{0u};
+        std::atomic<uint64_t> got_val{0u};
+
+        std::thread consumer([&]() noexcept {
+            go.store(true, std::memory_order_release);
+            uint32_t count = 0u;
+            for (;;) {
+                auto fv = cons.try_peek();
+                if (fv.has_value()) {
+                    check(fv->payload.size() == sizeof(uint64_t), "eof race payload size");
+                    uint64_t v = 0u;
+                    std::memcpy(&v, fv->payload.data(), sizeof(v));
+                    got_val.store(v, std::memory_order_relaxed);
+                    cons.consume(*fv);
+                    ++count;
+                    continue;
+                }
+                if (fv.error() == Error::engine_closing) {
+                    break;
+                }
+                check(fv.error() == Error::busy, "eof race unexpected error");
+            }
+            got_frames.store(count, std::memory_order_release);
+        });
+
+        while (!go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const uint64_t magic_val = 0xABCD000000000000ULL | static_cast<uint64_t>(iter);
+        auto r = prod.try_reserve(sizeof(uint64_t), 0u);
+        check(r.has_value(), "eof race try_reserve");
+        std::memcpy(r->payload.data(), &magic_val, sizeof(magic_val));
+        prod.commit(*r);
+        prod.close_producer();
+
+        consumer.join();
+        check(got_frames.load(std::memory_order_acquire) == 1u,
+              "RB-1 regression: final committed frame must NEVER be dropped on commit+close race");
+        check(got_val.load(std::memory_order_relaxed) == magic_val,
+              "RB-1 regression: final frame payload mismatch");
+    }
+}
+
+// RB-2 + NB-2 + NB-3 regression: futex Dekker wake handoff, wraparound wait_writable, UINT64_MAX wrap guard
+void test_futex_dekker_and_wrap_guards() noexcept {
+    constexpr uint64_t kCap = 256u;
+    alignas(64) std::byte raw[kIpcHeaderBytes + kCap]{};
+
+    IpcConfig cfg{};
+    cfg.data_capacity = kCap;
+    cfg.enable_shared_futex = true;
+    auto prod = std::move(*ShmRing::init(raw, sizeof(raw), cfg));
+    auto cons = std::move(*ShmRing::attach(raw, sizeof(raw)));
+
+    // NB-2: wait_writable must account for skip_bytes when min_free_bytes > tail
+    // Advance ring so offset = 200 (tail = 56), with 120B unread in [80, 200) => free_bytes = 136.
+    // Requesting min_free_bytes = 96 (> tail=56) requires tail + 96 = 152 > 136 -> must timeout!
+    {
+        auto* hdr = reinterpret_cast<ShmRingHeader*>(raw);
+        hdr->read_pos.store(80u, std::memory_order_release);
+        hdr->write_pos.store(200u, std::memory_order_release);
+        const Status ww_st = prod.wait_writable(96u, 1000000ULL); // 1ms
+        check(!ww_st && ww_st.error() == Error::timeout,
+              "NB-2: wait_writable must require tail + min_free_bytes when wrapping");
+        // NB-3: UINT64_MAX near-wrap corrupted peer defense
+        hdr->read_pos.store(UINT64_MAX - 7u, std::memory_order_release);
+        hdr->write_pos.store(UINT64_MAX - 7u, std::memory_order_release);
+        check(prod.try_reserve(16u).error() == Error::internal,
+              "NB-3: try_reserve must reject corrupted w near UINT64_MAX");
+    }
+
+    // Re-init for clean RB-2 Dekker futex handoff test (1000 ping-pong wakes)
+    prod = std::move(*ShmRing::init(raw, sizeof(raw), cfg));
+    cons = std::move(*ShmRing::attach(raw, sizeof(raw)));
+    constexpr uint32_t kHandoffs = 1000u;
+
+    std::atomic<uint32_t> wake_timeouts{0u};
+    std::thread consumer([&]() noexcept {
+        for (uint32_t i = 0u; i < kHandoffs; ++i) {
+            const Status ws = cons.wait_readable(500000000ULL); // 500ms generous bound
+            if (!ws) {
+                wake_timeouts.fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+            auto fv = cons.try_peek();
+            check(fv.has_value(), "RB-2 consumer peek after wait_readable");
+            uint32_t v = 0u;
+            std::memcpy(&v, fv->payload.data(), sizeof(v));
+            check(v == i, "RB-2 handoff seq mismatch");
+            cons.consume(*fv);
+        }
+    });
+
+    for (uint32_t i = 0u; i < kHandoffs; ++i) {
+        const Status ws = prod.wait_writable(aligned_frame_total(sizeof(uint32_t)), 500000000ULL);
+        check(ws.has_value(), "RB-2 producer wait_writable");
+        auto r = prod.try_reserve(sizeof(uint32_t), 0u);
+        check(r.has_value(), "RB-2 producer try_reserve");
+        std::memcpy(r->payload.data(), &i, sizeof(i));
+        prod.commit(*r);
+    }
+    consumer.join();
+    check(wake_timeouts.load(std::memory_order_acquire) == 0u,
+          "RB-2 regression: 0 lost futex wakeups across 1000 handoffs");
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +377,8 @@ int main() {
     test_corrupted_peer_defense();
     test_multithreaded_spsc_stress();
     test_wait_timeout_and_close_wakeup();
-    std::printf("PASS: test_ipc_shm_ring (wraparound, zero-alloc, untrusted-peer, 40k SPSC stress, futex)\n");
+    test_commit_close_eof_race();
+    test_futex_dekker_and_wrap_guards();
+    std::printf("PASS: test_ipc_shm_ring (wraparound, zero-alloc, untrusted-peer, 40k SPSC, 20k EOF race, futex Dekker)\n");
     return 0;
 }

@@ -1416,7 +1416,9 @@ impl<T: Send> OrderedCommitter<T> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             ew.retain(|(_, cq_i, a)| cq_i.has_owned_node(*a));
-            ew.push((token, Arc::clone(&cq.inner), addr));
+            if cq.inner.has_owned_node(addr) {
+                ew.push((token, Arc::clone(&cq.inner), addr));
+            }
             return Ok(Some(WindowWatchToken(token)));
         }
         if cq.inner.take_owned_node(addr) {

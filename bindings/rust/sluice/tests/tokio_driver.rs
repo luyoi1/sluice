@@ -741,3 +741,132 @@ async fn test_tokio_group_drained_and_drop_safety() {
     drop(grp);
     driver.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_driver_close_wakes_all_active_awaiting_futures() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+    let comm = OrderedCommitter::<u64>::new_manual_pull(&eng, 16, 2).unwrap();
+    let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+
+    // Saturate gate and lane so gate/lane futures suspend on CQ.
+    let blocker_l = gate.acquire_sync(64, LaneClass::Fast, 0).unwrap();
+    let blocker_p = lane.try_acquire_permit(LaneClass::Fast, 0).unwrap().unwrap();
+
+    let driver = TokioCqDriver::new(64).unwrap();
+    // Hold an unpolled future so CqSlabInner::drop runs strictly after grp.seal()+wait_sync().
+    let keep_cq_alive = driver.sleep_ms(&eng, 1);
+    let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, 1);
+    let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, 2);
+    let s_fut = driver.sleep_ms(&eng, 60_000);
+    let w_fut = driver.watch_window(&comm, 10);
+    let d_fut = driver.group_drained(&grp);
+
+    let close_task = async move {
+        // Wait until all 5 futures have polled and armed their slab slots.
+        while driver.free_slots() > 59 {
+            tokio::task::yield_now().await;
+        }
+        driver.close().await.unwrap();
+    };
+
+    let (g_res, l_res, s_res, w_res, d_res, ()) = tokio::time::timeout(
+        Duration::from_secs(5),
+        async { tokio::join!(g_fut, l_fut, s_fut, w_fut, d_fut, close_task) },
+    )
+    .await
+    .expect("active awaiting futures deadlocked on TokioCqDriver::close()");
+
+    let g_err = g_res.err().expect("gate future must fail on close");
+    let l_err = l_res.err().expect("lane future must fail on close");
+    let s_err = s_res.expect_err("sleep future must fail on close");
+    let w_err = w_res.expect_err("watch_window future must fail on close");
+    let d_err = d_res.expect_err("group_drained future must fail on close");
+
+    for (name, err) in [
+        ("gate", g_err),
+        ("lane", l_err),
+        ("sleep", s_err),
+        ("watch_window", w_err),
+        ("group_drained", d_err),
+    ] {
+        assert!(
+            err.is_engine_closing() || err.is_cancelled(),
+            "unexpected error for {name} after close: {err}"
+        );
+    }
+
+    // Seal & drain group before releasing the last CqSlabInner ref so slc_cq_destroy succeeds immediately.
+    grp.seal().unwrap();
+    grp.wait_sync().unwrap();
+    drop(keep_cq_alive);
+    drop(blocker_p);
+    drop(blocker_l);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tokio_driver_concurrent_poll_vs_close_stress() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+    let comm = OrderedCommitter::<u64>::new_manual_pull(&eng, 16, 2).unwrap();
+
+    let blocker_l = gate.acquire_sync(64, LaneClass::Fast, 0).unwrap();
+    let blocker_p = lane.try_acquire_permit(LaneClass::Fast, 0).unwrap().unwrap();
+
+    // Race initial poll() against concurrent close() and drop() across all 5 future types.
+    for iter in 0..40u32 {
+        let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+        let driver = TokioCqDriver::new(16).unwrap();
+        let keep_cq_alive = driver.sleep_ms(&eng, 1);
+
+        let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, iter);
+        let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, iter);
+        let s_fut = driver.sleep_ms(&eng, 30_000);
+        let w_fut = driver.watch_window(&comm, 10);
+        let d_fut = driver.group_drained(&grp);
+
+        let closer = tokio::spawn(async move {
+            if iter % 2 == 0 {
+                driver.close().await.unwrap();
+            } else {
+                drop(driver);
+            }
+        });
+
+        let (g_res, l_res, s_res, w_res, d_res) = tokio::time::timeout(
+            Duration::from_secs(5),
+            async { tokio::join!(g_fut, l_fut, s_fut, w_fut, d_fut) },
+        )
+        .await
+        .expect("poll-vs-close race deadlocked");
+
+        closer.await.unwrap();
+        assert!(g_res.is_err());
+        assert!(l_res.is_err());
+        assert!(s_res.is_err());
+        assert!(w_res.is_err());
+        assert!(d_res.is_err());
+        grp.seal().unwrap();
+        grp.wait_sync().unwrap();
+        drop(keep_cq_alive);
+    }
+
+    drop(blocker_p);
+    drop(blocker_l);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}

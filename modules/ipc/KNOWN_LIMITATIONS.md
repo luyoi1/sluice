@@ -21,3 +21,7 @@ This document records the intentional engineering boundaries of the opt-in `Slui
    - On Linux, `wait_readable()` and `wait_writable()` use cross-process non-private `SYS_futex(FUTEX_WAIT / FUTEX_WAKE)` when `IpcConfig::enable_shared_futex` is enabled.
    - On macOS and Windows, `wait_readable()` and `wait_writable()` fall back to bounded yield + short sleep polling (`nanosleep` / `Sleep`) to maintain zero hidden threads and zero external dependencies.
    - `ShmRegion::from_fd()` is a POSIX-only API and returns `Error::invalid_arg` on Windows.
+
+5. **`IpcCommitterPump` Reorder-Skew Precondition**:
+   - `IpcCommitterPump::pump()` flushes buffered `pending_` items before peeking new frames from `resp_ring`. Callers must bound in-flight ordinal reorder distance strictly below `OrderedCommitter`'s `max_reorder_window` (e.g. via `ResourceLane` concurrency limits) so an earlier missing ordinal cannot sit behind a future ordinal stalled at `pending_[head_]`.
+

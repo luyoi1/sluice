@@ -120,13 +120,18 @@ constexpr std::size_t kMaxShmNameLen = 250u;
     if (name == nullptr || name[0] == '\0') {
         return false;
     }
-    const std::size_t len = std::strlen(name);
+    const char* trimmed = (name[0] == '/') ? (name + 1) : name;
+    if (trimmed[0] == '\0') {
+        return false;
+    }
+    const std::size_t len = std::strlen(trimmed);
     if (len == 0u || len > kMaxShmNameLen) {
         return false;
     }
     for (std::size_t i = 0u; i < len; ++i) {
-        const char c = name[i];
-        if (c == '\\' || (c == '.' && i + 1u < len && name[i + 1u] == '.')) {
+        const unsigned char ch = static_cast<unsigned char>(trimmed[i]);
+        if (ch >= 0x80u || ch == '\\' || ch == '/' ||
+            (ch == '.' && i + 1u < len && trimmed[i + 1u] == '.')) {
             return false;
         }
     }

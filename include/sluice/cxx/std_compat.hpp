@@ -48,7 +48,8 @@
 #  define SLUICE_CXX_HAS_STD_UNREACHABLE 0
 #endif
 
-#if defined(__has_cpp_attribute)
+#if defined(__has_cpp_attribute) && \
+    ((defined(_MSVC_LANG) && _MSVC_LANG >= 202302L) || __cplusplus >= 202100L)
 #  if __has_cpp_attribute(assume) >= 202207L
 #    define SLUICE_CXX_HAS_CPP_ASSUME 1
 #  else
@@ -156,7 +157,7 @@ template <typename E>
 [[nodiscard]] constexpr Expected<void, E> from_std_expected(std::expected<void, E>&& exp) noexcept(
     std::is_nothrow_move_constructible_v<E>) {
     if (exp.has_value()) {
-        return Expected<void, E>::ok();
+        return Expected<void, E>();
     }
     return Expected<void, E>(unexpect, std::move(exp.error()));
 }
@@ -165,7 +166,7 @@ template <typename E, std::enable_if_t<std::is_copy_constructible_v<E>, int> = 0
 [[nodiscard]] constexpr Expected<void, E> from_std_expected(const std::expected<void, E>& exp) noexcept(
     std::is_nothrow_copy_constructible_v<E>) {
     if (exp.has_value()) {
-        return Expected<void, E>::ok();
+        return Expected<void, E>();
     }
     return Expected<void, E>(unexpect, exp.error());
 }

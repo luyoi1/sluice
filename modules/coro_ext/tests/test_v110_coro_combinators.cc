@@ -550,6 +550,89 @@ void test_stream_ops_async_channel_suspension() {
     std::printf("  [PASS] test_stream_ops_async_channel_suspension\n");
 }
 
+// Regression for RB-4: direct `co_await batch(stream, span)` MUST propagate CoroEnv
+// (both EnvResumeTarget and ambient env.cancel) into the upstream AsyncGenerator.
+AsyncGenerator<int> env_channel_gen(std::allocator_arg_t,
+                                    TestPool&,
+                                    AsyncChannel<int, 4u>& ch) noexcept {
+    for (;;) {
+        auto r = co_await ch.recv(); // relies strictly on CoroEnv (EnvResumeTarget + env.cancel)
+        if (!r) {
+            if (r.error() == Error::engine_closing) {
+                co_return;
+            }
+            co_await fail(r.error());
+        }
+        co_yield std::move(*r);
+    }
+}
+
+void test_stream_ops_batch_direct_co_await_env_cancel() {
+    auto pool = std::make_unique<TestPool>();
+    auto eng = make_engine(2u);
+    warmup_engine_timer(eng, *pool);
+    EngineScheduler sched{eng.native_handle()};
+
+    // 1. Direct `co_await batch(gen, buf)` uses CoroEnv::engine_sched (EnvResumeTarget)
+    {
+        AsyncChannel<int, 4u> ch;
+        CHECK(ch.try_send(10));
+        CHECK(ch.try_send(20));
+
+        std::atomic<bool> ok{false};
+        auto child = [&](std::allocator_arg_t, TestPool&) -> Task<void> {
+            auto gen = env_channel_gen(std::allocator_arg, *pool, ch);
+            int buf[2]{};
+            auto res = co_await batch(gen, Span<int>(buf, 2u));
+            CHECK(res.has_item() && res.value().size() == 2u);
+            CHECK(res.value()[0] == 10 && res.value()[1] == 20);
+            ok.store(true, std::memory_order_release);
+            co_return;
+        };
+
+        auto driver = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+            AsyncScope scope(sched);
+            CHECK(scope.spawn(child(std::allocator_arg, *pool)));
+            co_return co_await scope.join();
+        };
+
+        CHECK(sync_wait(driver(std::allocator_arg, *pool)));
+        CHECK(ok.load(std::memory_order_acquire));
+        CHECK(pool->in_use() == 0u);
+    }
+
+    // 2. Direct `co_await batch(gen, buf)` observes CoroEnv::cancel when suspended on empty channel
+    {
+        AsyncChannel<int, 4u> ch;
+        std::atomic<bool> saw_cancelled{false};
+
+        auto child = [&](std::allocator_arg_t, TestPool&) -> Task<void> {
+            auto gen = env_channel_gen(std::allocator_arg, *pool, ch);
+            int buf[2]{};
+            auto res = co_await batch(gen, Span<int>(buf, 2u));
+            CHECK(res.is_error() && res.error() == Error::cancelled);
+            saw_cancelled.store(true, std::memory_order_release);
+            co_return;
+        };
+
+        auto driver = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+            AsyncScope scope(sched);
+            CHECK(scope.spawn(child(std::allocator_arg, *pool)));
+            // Child is now suspended in ch.recv() via EnvResumeTarget inside `co_await batch(...)`.
+            CHECK(scope.request_stop(Error::cancelled));
+            co_return co_await scope.join();
+        };
+
+        AllocScope alloc;
+        CHECK(sync_wait(driver(std::allocator_arg, *pool)));
+        CHECK(alloc.count() == 0u);
+        CHECK(saw_cancelled.load(std::memory_order_acquire));
+        CHECK(pool->in_use() == 0u);
+    }
+
+    std::printf("  [PASS] test_stream_ops_batch_direct_co_await_env_cancel\n");
+}
+
 } // namespace
 
 int main() {
@@ -560,6 +643,7 @@ int main() {
     test_stream_ops_composed_zero_alloc();
     test_stream_ops_batch_and_error();
     test_stream_ops_async_channel_suspension();
+    test_stream_ops_batch_direct_co_await_env_cancel();
     std::printf("ALL test_v110_coro_combinators PASSED\n");
     return 0;
 }

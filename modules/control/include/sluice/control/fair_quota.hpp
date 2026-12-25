@@ -137,6 +137,54 @@ struct LazyTokenBucket {
         }
     }
 
+    void refill_with_debt(
+        uint64_t now_ns, uint64_t rate_per_sec, uint64_t max_burst, uint64_t& debt) noexcept {
+        if (!initialized) {
+            last_ns = now_ns;
+            initialized = true;
+            return;
+        }
+        if (now_ns <= last_ns) {
+            return;
+        }
+        const uint64_t elapsed = now_ns - last_ns;
+        last_ns = now_ns;
+        if (debt == 0u && tokens >= max_burst) {
+            tokens = max_burst;
+            frac_num = 0u;
+            return;
+        }
+        if (rate_per_sec == 0u) {
+            return;
+        }
+        uint64_t added = 0u;
+        uint64_t rem = 0u;
+        const bool ok = mul_add_divmod_u64(elapsed, rate_per_sec, frac_num, kNsPerSec, added, rem);
+        if (!ok) {
+            debt = 0u;
+            tokens = max_burst;
+            frac_num = 0u;
+            return;
+        }
+        if (debt > 0u) {
+            if (added <= debt) {
+                debt -= added;
+                frac_num = rem;
+                return;
+            }
+            added -= debt;
+            debt = 0u;
+        }
+        const uint64_t headroom = (tokens < max_burst) ? (max_burst - tokens) : 0u;
+        if (added >= headroom) {
+            tokens = max_burst;
+            frac_num = 0u;
+        } else {
+            tokens += added;
+            frac_num = rem;
+        }
+    }
+
     [[nodiscard]] uint64_t projected_tokens(
         uint64_t now_ns, uint64_t rate_per_sec, uint64_t max_burst) const noexcept {
         LazyTokenBucket copy = *this;
@@ -196,6 +244,7 @@ public:
             return;
         }
         shared_bucket_ = detail::LazyTokenBucket{cfg_.shared_burst_units, 0u, 0u, false};
+        shared_debt_ = 0u;
         for (std::size_t i = 0u; i < MaxTenants; ++i) {
             if (slots_[i].registered) {
                 slots_[i].bucket = detail::LazyTokenBucket{slots_[i].max_burst_units, 0u, 0u, false};
@@ -212,6 +261,7 @@ public:
     [[nodiscard]] std::size_t active_tenants() const noexcept { return active_tenants_; }
     [[nodiscard]] uint64_t total_weight() const noexcept { return total_weight_; }
     [[nodiscard]] uint64_t total_guaranteed_units_per_sec() const noexcept { return total_guaranteed_; }
+    [[nodiscard]] uint64_t shared_debt() const noexcept { return shared_debt_; }
 
     /// Registers or reconfigures `tenant_id` in `[0, MaxTenants)`.
     [[nodiscard]] sluice::cxx::Status configure_tenant(
@@ -279,18 +329,28 @@ public:
         TenantSlot& slot = slots_[tenant_id];
         const uint64_t eff_rate = effective_rate_for(slot);
         slot.bucket.refill(now_ns, eff_rate, slot.max_burst_units);
-        shared_bucket_.refill(now_ns, cfg_.total_units_per_sec, cfg_.shared_burst_units);
+        shared_bucket_.refill_with_debt(
+            now_ns, cfg_.total_units_per_sec, cfg_.shared_burst_units, shared_debt_);
 
         // 1. Spend from the tenant's own guaranteed + weighted fair share bucket first.
+        //    If peers previously borrowed from the shared pool, track the exact deficit
+        //    in shared_debt_ so future refills pay it off before permitting new borrowing.
         if (slot.bucket.tokens >= cost) {
             slot.bucket.tokens -= cost;
-            shared_bucket_.tokens = detail::sat_sub_u64(shared_bucket_.tokens, cost);
+            if (shared_bucket_.tokens >= cost) {
+                shared_bucket_.tokens -= cost;
+            } else {
+                const uint64_t deficit = cost - shared_bucket_.tokens;
+                shared_bucket_.tokens = 0u;
+                shared_debt_ = detail::sat_add_u64(shared_debt_, deficit);
+            }
             slot.acquired_units = detail::sat_add_u64(slot.acquired_units, cost);
             return true;
         }
 
-        // 2. Work-conserving mode: borrow deficit from idle shared pool if aggregate allows.
-        if (cfg_.work_conserving && shared_bucket_.tokens >= cost) {
+        // 2. Work-conserving mode: borrow deficit from idle shared pool only when
+        //    no prior overdraft debt remains and aggregate pool covers cost.
+        if (cfg_.work_conserving && shared_debt_ == 0u && shared_bucket_.tokens >= cost) {
             const uint64_t borrowed = cost - slot.bucket.tokens;
             slot.bucket.tokens = 0u;
             shared_bucket_.tokens -= cost;
@@ -351,6 +411,7 @@ private:
 
     void reset_all() noexcept {
         shared_bucket_ = detail::LazyTokenBucket{cfg_.shared_burst_units, 0u, 0u, false};
+        shared_debt_ = 0u;
         total_weight_ = 0u;
         total_guaranteed_ = 0u;
         active_tenants_ = 0u;
@@ -370,6 +431,7 @@ private:
 
     FairQuotaConfig cfg_{};
     detail::LazyTokenBucket shared_bucket_{};
+    uint64_t shared_debt_ = 0u;
     std::array<TenantSlot, MaxTenants> slots_{};
     uint64_t total_weight_ = 0u;
     uint64_t total_guaranteed_ = 0u;

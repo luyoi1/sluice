@@ -76,12 +76,24 @@ int parse_optional_now_ns(PyObject* obj, uint64_t* out_ns) noexcept {
     return 0;
 }
 
+bool safe_round_to_u64(double x, uint64_t* out) noexcept {
+    if (!std::isfinite(x) || x < 0.0 || x >= 18446744073709551616.0) {
+        return false;
+    }
+    const double r = std::round(x);
+    if (!std::isfinite(r) || r < 0.0 || r >= 18446744073709551616.0) {
+        return false;
+    }
+    *out = static_cast<uint64_t>(r);
+    return true;
+}
+
 /* ==========================================================================
  * 1. GcraRateLimiter (aliased as TokenBucket)
  * ========================================================================== */
 struct PyGcraRateLimiter {
     PyObject_HEAD
-    sluice::control::GcraRateLimiter* impl;
+    std::atomic<sluice::control::GcraRateLimiter*> impl;
     uint64_t scale;
     uint64_t rate_units;
     uint64_t period_ns;
@@ -98,8 +110,8 @@ int gcra_clear(PyGcraRateLimiter* self) {
 
 void gcra_dealloc(PyGcraRateLimiter* self) {
     PyObject_GC_UnTrack(self);
-    delete self->impl;
-    self->impl = nullptr;
+    auto* lim = self->impl.exchange(nullptr, std::memory_order_acq_rel);
+    delete lim;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -108,7 +120,7 @@ void gcra_dealloc(PyGcraRateLimiter* self) {
 PyObject* gcra_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyGcraRateLimiter*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->impl = nullptr;
+        new (&self->impl) std::atomic<sluice::control::GcraRateLimiter*>(nullptr);
         self->scale = 1u;
         self->rate_units = 0u;
         self->period_ns = 1000000000ULL;
@@ -125,7 +137,7 @@ int gcra_init(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
     double rate_per_sec = 0.0;
     double burst = 1.0;
 
-    if (self->impl != nullptr) {
+    if (self->impl.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GcraRateLimiter is already initialized");
         return -1;
     }
@@ -146,14 +158,13 @@ int gcra_init(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
     if (rate_per_sec > 1.0e12 || burst > 1.0e12) {
         scale = 1ULL;
     }
-    const double scaled_rate = rate_per_sec * static_cast<double>(scale);
-    const double scaled_burst = burst * static_cast<double>(scale);
-    if (scaled_rate >= 1.8e19 || scaled_burst >= 1.8e19) {
+    uint64_t rate_units = 0u;
+    uint64_t burst_units = 0u;
+    if (!safe_round_to_u64(rate_per_sec * static_cast<double>(scale), &rate_units) ||
+        !safe_round_to_u64(burst * static_cast<double>(scale), &burst_units)) {
         PyErr_SetString(PyExc_OverflowError, "rate_per_sec or burst exceeds uint64 range");
         return -1;
     }
-    const uint64_t rate_units = static_cast<uint64_t>(std::llround(scaled_rate));
-    const uint64_t burst_units = static_cast<uint64_t>(std::llround(scaled_burst));
     if (rate_units == 0u || burst_units == 0u) {
         PyErr_SetString(PyExc_ValueError, "rate_per_sec or burst rounds to zero");
         return -1;
@@ -176,10 +187,24 @@ int gcra_init(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
         return -1;
     }
 
-    self->impl = lim;
-    self->scale = scale;
-    self->rate_units = rate_units;
-    self->period_ns = cfg.period_ns;
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->impl.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        /* Publish metadata BEFORE release-storing impl so concurrent 3.13t readers never see rate_units == 0. */
+        self->scale = scale;
+        self->rate_units = rate_units;
+        self->period_ns = cfg.period_ns;
+        self->impl.store(lim, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete lim;
+        PyErr_SetString(PyExc_RuntimeError, "GcraRateLimiter is already initialized");
+        return -1;
+    }
     return 0;
 }
 
@@ -192,7 +217,8 @@ PyObject* gcra_try_acquire(PyGcraRateLimiter* self, PyObject* args, PyObject* kw
     double cost = 1.0;
     PyObject* now_obj = Py_None;
 
-    if (self->impl == nullptr) {
+    auto* lim = self->impl.load(std::memory_order_acquire);
+    if (lim == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GcraRateLimiter is not initialized");
         return nullptr;
     }
@@ -211,11 +237,9 @@ PyObject* gcra_try_acquire(PyGcraRateLimiter* self, PyObject* args, PyObject* kw
 
     uint64_t cost_units = 0u;
     if (cost > 0.0) {
-        const double sc = cost * static_cast<double>(self->scale);
-        if (sc >= 1.8e19) {
+        if (!safe_round_to_u64(cost * static_cast<double>(self->scale), &cost_units)) {
             return Py_BuildValue("(OK)", Py_False, static_cast<unsigned long long>(UINT64_MAX));
         }
-        cost_units = static_cast<uint64_t>(std::llround(sc));
         if (cost_units == 0u) {
             cost_units = 1u;
         }
@@ -223,7 +247,7 @@ PyObject* gcra_try_acquire(PyGcraRateLimiter* self, PyObject* args, PyObject* kw
 
     sluice::control::GcraDecision dec{};
     Py_BEGIN_ALLOW_THREADS
-    dec = self->impl->try_acquire(now_ns, cost_units);
+    dec = lim->try_acquire(now_ns, cost_units);
     Py_END_ALLOW_THREADS
 
     return Py_BuildValue("(OK)", dec.allowed ? Py_True : Py_False,
@@ -233,7 +257,8 @@ PyObject* gcra_try_acquire(PyGcraRateLimiter* self, PyObject* args, PyObject* kw
 PyObject* gcra_reset(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("tat_ns"), nullptr};
     unsigned long long tat_ns = 0ULL;
-    if (self->impl == nullptr) {
+    auto* lim = self->impl.load(std::memory_order_acquire);
+    if (lim == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GcraRateLimiter is not initialized");
         return nullptr;
     }
@@ -241,7 +266,7 @@ PyObject* gcra_reset(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    self->impl->reset(static_cast<uint64_t>(tat_ns));
+    lim->reset(static_cast<uint64_t>(tat_ns));
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -249,7 +274,8 @@ PyObject* gcra_reset(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
 PyObject* gcra_stats(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
     PyObject* now_obj = Py_None;
-    if (self->impl == nullptr) {
+    auto* lim = self->impl.load(std::memory_order_acquire);
+    if (lim == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GcraRateLimiter is not initialized");
         return nullptr;
     }
@@ -263,7 +289,7 @@ PyObject* gcra_stats(PyGcraRateLimiter* self, PyObject* args, PyObject* kwds) {
 
     sluice::control::GcraStats s{};
     Py_BEGIN_ALLOW_THREADS
-    s = self->impl->stats(now_ns);
+    s = lim->stats(now_ns);
     Py_END_ALLOW_THREADS
 
     const auto unit_ei = sluice::control::detail::mul_div_ceil_u128(
@@ -320,7 +346,7 @@ PyType_Spec gcra_spec = {
  * ========================================================================== */
 struct PyCircuitBreaker {
     PyObject_HEAD
-    sluice::control::CircuitBreaker* impl;
+    std::atomic<sluice::control::CircuitBreaker*> impl;
 };
 
 struct PyBreakerPermit {
@@ -494,8 +520,8 @@ int breaker_clear(PyCircuitBreaker* self) {
 
 void breaker_dealloc(PyCircuitBreaker* self) {
     PyObject_GC_UnTrack(self);
-    delete self->impl;
-    self->impl = nullptr;
+    auto* cb = self->impl.exchange(nullptr, std::memory_order_acq_rel);
+    delete cb;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -504,7 +530,7 @@ void breaker_dealloc(PyCircuitBreaker* self) {
 PyObject* breaker_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyCircuitBreaker*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->impl = nullptr;
+        new (&self->impl) std::atomic<sluice::control::CircuitBreaker*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -528,7 +554,7 @@ int breaker_init(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
     unsigned int failure_rate_permille = 500u;
     unsigned int half_open_success_threshold = 1u;
 
-    if (self->impl != nullptr) {
+    if (self->impl.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is already initialized");
         return -1;
     }
@@ -569,14 +595,29 @@ int breaker_init(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
         PyErr_SetString(PyExc_ValueError, "invalid CircuitBreaker configuration");
         return -1;
     }
-    self->impl = cb;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->impl.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->impl.store(cb, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete cb;
+        PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is already initialized");
+        return -1;
+    }
     return 0;
 }
 
 PyObject* breaker_try_acquire(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
     PyObject* now_obj = Py_None;
-    if (self->impl == nullptr) {
+    auto* cb = self->impl.load(std::memory_order_acquire);
+    if (cb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is not initialized");
         return nullptr;
     }
@@ -590,7 +631,7 @@ PyObject* breaker_try_acquire(PyCircuitBreaker* self, PyObject* args, PyObject* 
 
     sluice::control::BreakerPermit raw_permit;
     Py_BEGIN_ALLOW_THREADS
-    raw_permit = self->impl->try_enter(now_ns);
+    raw_permit = cb->try_enter(now_ns);
     Py_END_ALLOW_THREADS
 
     if (!raw_permit.allowed()) {
@@ -626,17 +667,19 @@ const char* breaker_state_str(sluice::control::BreakerState s) noexcept {
 }
 
 PyObject* breaker_state(PyCircuitBreaker* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->impl == nullptr) {
+    auto* cb = self->impl.load(std::memory_order_acquire);
+    if (cb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is not initialized");
         return nullptr;
     }
-    return PyUnicode_FromString(breaker_state_str(self->impl->state()));
+    return PyUnicode_FromString(breaker_state_str(cb->state()));
 }
 
 PyObject* breaker_force_open(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
     PyObject* now_obj = Py_None;
-    if (self->impl == nullptr) {
+    auto* cb = self->impl.load(std::memory_order_acquire);
+    if (cb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is not initialized");
         return nullptr;
     }
@@ -648,30 +691,32 @@ PyObject* breaker_force_open(PyCircuitBreaker* self, PyObject* args, PyObject* k
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    self->impl->force_open(now_ns);
+    cb->force_open(now_ns);
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 PyObject* breaker_reset(PyCircuitBreaker* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->impl == nullptr) {
+    auto* cb = self->impl.load(std::memory_order_acquire);
+    if (cb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is not initialized");
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    self->impl->reset();
+    cb->reset();
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 PyObject* breaker_stats(PyCircuitBreaker* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->impl == nullptr) {
+    auto* cb = self->impl.load(std::memory_order_acquire);
+    if (cb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is not initialized");
         return nullptr;
     }
     sluice::control::CircuitBreakerStats s{};
     Py_BEGIN_ALLOW_THREADS
-    s = self->impl->stats();
+    s = cb->stats();
     Py_END_ALLOW_THREADS
 
     PyObject* d = PyDict_New();
@@ -732,7 +777,7 @@ PyType_Spec breaker_spec = {
  * ========================================================================== */
 struct PyRetryBudget {
     PyObject_HEAD
-    sluice::control::RetryBudget* impl;
+    std::atomic<sluice::control::RetryBudget*> impl;
 };
 
 int retry_traverse(PyRetryBudget* self, visitproc visit, void* arg) {
@@ -746,8 +791,8 @@ int retry_clear(PyRetryBudget* self) {
 
 void retry_dealloc(PyRetryBudget* self) {
     PyObject_GC_UnTrack(self);
-    delete self->impl;
-    self->impl = nullptr;
+    auto* rb = self->impl.exchange(nullptr, std::memory_order_acq_rel);
+    delete rb;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -756,7 +801,7 @@ void retry_dealloc(PyRetryBudget* self) {
 PyObject* retry_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyRetryBudget*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->impl = nullptr;
+        new (&self->impl) std::atomic<sluice::control::RetryBudget*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -776,7 +821,7 @@ int retry_init(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
     PyObject* max_tokens_obj = Py_None;
     unsigned long long initial_tokens = 0ULL;
 
-    if (self->impl != nullptr) {
+    if (self->impl.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "RetryBudget is already initialized");
         return -1;
     }
@@ -795,7 +840,11 @@ int retry_init(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
     }
 
     const uint64_t deposit = 1000ULL;
-    uint64_t cost = static_cast<uint64_t>(std::llround(1000.0 / retry_ratio));
+    uint64_t cost = 0u;
+    if (!safe_round_to_u64(1000.0 / retry_ratio, &cost) || cost > (UINT64_MAX / 100ULL)) {
+        PyErr_SetString(PyExc_OverflowError, "retry_ratio is too small (cost_per_retry overflows uint64)");
+        return -1;
+    }
     if (cost == 0u) {
         cost = 1u;
     }
@@ -817,7 +866,11 @@ int retry_init(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
     cfg.max_tokens = max_tokens;
     cfg.initial_tokens = static_cast<uint64_t>(initial_tokens);
     if (min_retries_per_sec > 0.0) {
-        const uint64_t floor_rate = static_cast<uint64_t>(std::llround(min_retries_per_sec));
+        uint64_t floor_rate = 0u;
+        if (!safe_round_to_u64(min_retries_per_sec, &floor_rate)) {
+            PyErr_SetString(PyExc_OverflowError, "min_retries_per_sec exceeds uint64 range");
+            return -1;
+        }
         cfg.min_retries_per_period = (floor_rate > 0u) ? floor_rate : 1u;
         cfg.min_retries_period_ns = 1000000000ULL;
         cfg.min_retries_burst = (cfg.min_retries_per_period >= 5u)
@@ -837,14 +890,29 @@ int retry_init(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
         PyErr_SetString(PyExc_ValueError, "invalid RetryBudget configuration");
         return -1;
     }
-    self->impl = rb;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->impl.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->impl.store(rb, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete rb;
+        PyErr_SetString(PyExc_RuntimeError, "RetryBudget is already initialized");
+        return -1;
+    }
     return 0;
 }
 
 PyObject* retry_record_request(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
     PyObject* now_obj = Py_None;
-    if (self->impl == nullptr) {
+    auto* rb = self->impl.load(std::memory_order_acquire);
+    if (rb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "RetryBudget is not initialized");
         return nullptr;
     }
@@ -852,7 +920,7 @@ PyObject* retry_record_request(PyRetryBudget* self, PyObject* args, PyObject* kw
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    self->impl->deposit_request();
+    rb->deposit_request();
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -860,7 +928,8 @@ PyObject* retry_record_request(PyRetryBudget* self, PyObject* args, PyObject* kw
 PyObject* retry_try_acquire_retry(PyRetryBudget* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
     PyObject* now_obj = Py_None;
-    if (self->impl == nullptr) {
+    auto* rb = self->impl.load(std::memory_order_acquire);
+    if (rb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "RetryBudget is not initialized");
         return nullptr;
     }
@@ -873,30 +942,32 @@ PyObject* retry_try_acquire_retry(PyRetryBudget* self, PyObject* args, PyObject*
     }
     bool ok = false;
     Py_BEGIN_ALLOW_THREADS
-    ok = self->impl->try_consume_retry(now_ns);
+    ok = rb->try_consume_retry(now_ns);
     Py_END_ALLOW_THREADS
     return PyBool_FromLong(ok ? 1 : 0);
 }
 
 PyObject* retry_reset(PyRetryBudget* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->impl == nullptr) {
+    auto* rb = self->impl.load(std::memory_order_acquire);
+    if (rb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "RetryBudget is not initialized");
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    self->impl->reset();
+    rb->reset();
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 PyObject* retry_stats(PyRetryBudget* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->impl == nullptr) {
+    auto* rb = self->impl.load(std::memory_order_acquire);
+    if (rb == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "RetryBudget is not initialized");
         return nullptr;
     }
     sluice::control::RetryBudgetStats s{};
     Py_BEGIN_ALLOW_THREADS
-    s = self->impl->stats();
+    s = rb->stats();
     Py_END_ALLOW_THREADS
 
     PyObject* d = PyDict_New();
@@ -957,7 +1028,7 @@ struct AimdState {
 
 struct PyAimdPolicy {
     PyObject_HEAD
-    AimdState* state;
+    std::atomic<AimdState*> state;
 };
 
 int aimd_traverse(PyAimdPolicy* self, visitproc visit, void* arg) {
@@ -971,8 +1042,8 @@ int aimd_clear(PyAimdPolicy* self) {
 
 void aimd_dealloc(PyAimdPolicy* self) {
     PyObject_GC_UnTrack(self);
-    delete self->state;
-    self->state = nullptr;
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -981,7 +1052,7 @@ void aimd_dealloc(PyAimdPolicy* self) {
 PyObject* aimd_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyAimdPolicy*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->state = nullptr;
+        new (&self->state) std::atomic<AimdState*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -1005,7 +1076,7 @@ int aimd_init(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
     double backoff_ratio = 0.9;
     double min_utilization = 0.0;
 
-    if (self->state != nullptr) {
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AimdPolicy is already initialized");
         return -1;
     }
@@ -1027,7 +1098,9 @@ int aimd_init(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
     cfg.min_samples = 1u;
     cfg.step_up = static_cast<uint64_t>(step_up);
     cfg.backoff_den = 1000u;
-    cfg.backoff_num = static_cast<uint64_t>(std::llround(backoff_ratio * 1000.0));
+    uint64_t bnum = 0u;
+    (void)safe_round_to_u64(backoff_ratio * 1000.0, &bnum);
+    cfg.backoff_num = bnum;
     if (cfg.backoff_num == 0u) cfg.backoff_num = 1u;
     if (cfg.backoff_num >= cfg.backoff_den) cfg.backoff_num = cfg.backoff_den - 1u;
 
@@ -1046,7 +1119,21 @@ int aimd_init(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
     st->initial_limit = sluice::control::detail::clamp_u64(
         static_cast<uint64_t>(initial_limit), st->min_limit, st->max_limit);
     st->current_limit = st->initial_limit;
-    self->state = st;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "AimdPolicy is already initialized");
+        return -1;
+    }
     return 0;
 }
 
@@ -1061,7 +1148,8 @@ PyObject* aimd_on_sample(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
     unsigned long long inflight = 0ULL;
     int dropped = 0;
 
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AimdPolicy is not initialized");
         return nullptr;
     }
@@ -1072,35 +1160,36 @@ PyObject* aimd_on_sample(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
 
     uint64_t updated = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
+    std::lock_guard<std::mutex> lk(st->mu);
     sluice::control::PolicySample ps{};
     ps.observed_latency_us = static_cast<double>(rtt_ns) / 1000.0;
     ps.sample_count = 1u;
-    ps.utilization = (self->state->current_limit > 0u)
+    ps.utilization = (st->current_limit > 0u)
                          ? (static_cast<double>(inflight) /
-                            static_cast<double>(self->state->current_limit))
+                            static_cast<double>(st->current_limit))
                          : 0.0;
     ps.delta_overloaded = dropped ? 1u : 0u;
     ps.delta_deadline_expired = 0u;
-    ps.current_limit = self->state->current_limit;
-    ps.min_limit = self->state->min_limit;
-    ps.max_limit = self->state->max_limit;
-    updated = self->state->policy.compute(ps);
-    self->state->current_limit = updated;
+    ps.current_limit = st->current_limit;
+    ps.min_limit = st->min_limit;
+    ps.max_limit = st->max_limit;
+    updated = st->policy.compute(ps);
+    st->current_limit = updated;
     Py_END_ALLOW_THREADS
 
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(updated));
 }
 
 PyObject* aimd_limit(PyAimdPolicy* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AimdPolicy is not initialized");
         return nullptr;
     }
     uint64_t lim = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    lim = self->state->current_limit;
+    std::lock_guard<std::mutex> lk(st->mu);
+    lim = st->current_limit;
     Py_END_ALLOW_THREADS
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(lim));
 }
@@ -1108,7 +1197,8 @@ PyObject* aimd_limit(PyAimdPolicy* self, PyObject* Py_UNUSED(ignored)) {
 PyObject* aimd_reset(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("limit"), nullptr};
     PyObject* lim_obj = Py_None;
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AimdPolicy is not initialized");
         return nullptr;
     }
@@ -1126,11 +1216,11 @@ PyObject* aimd_reset(PyAimdPolicy* self, PyObject* args, PyObject* kwds) {
         new_lim = static_cast<uint64_t>(v);
     }
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    self->state->policy.reset();
-    self->state->current_limit = has_lim
-        ? sluice::control::detail::clamp_u64(new_lim, self->state->min_limit, self->state->max_limit)
-        : self->state->initial_limit;
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->policy.reset();
+    st->current_limit = has_lim
+        ? sluice::control::detail::clamp_u64(new_lim, st->min_limit, st->max_limit)
+        : st->initial_limit;
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -1173,7 +1263,7 @@ struct GradientState {
 
 struct PyGradientPolicy {
     PyObject_HEAD
-    GradientState* state;
+    std::atomic<GradientState*> state;
 };
 
 int grad_traverse(PyGradientPolicy* self, visitproc visit, void* arg) {
@@ -1187,8 +1277,8 @@ int grad_clear(PyGradientPolicy* self) {
 
 void grad_dealloc(PyGradientPolicy* self) {
     PyObject_GC_UnTrack(self);
-    delete self->state;
-    self->state = nullptr;
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -1197,7 +1287,7 @@ void grad_dealloc(PyGradientPolicy* self) {
 PyObject* grad_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyGradientPolicy*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->state = nullptr;
+        new (&self->state) std::atomic<GradientState*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -1221,7 +1311,7 @@ int grad_init(PyGradientPolicy* self, PyObject* args, PyObject* kwds) {
     double min_gradient = 0.5;
     double queue_headroom_scale = 1.0;
 
-    if (self->state != nullptr) {
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GradientPolicy is already initialized");
         return -1;
     }
@@ -1258,7 +1348,21 @@ int grad_init(PyGradientPolicy* self, PyObject* args, PyObject* kwds) {
     st->initial_limit = sluice::control::detail::clamp_u64(
         static_cast<uint64_t>(initial_limit), st->min_limit, st->max_limit);
     st->current_limit = st->initial_limit;
-    self->state = st;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "GradientPolicy is already initialized");
+        return -1;
+    }
     return 0;
 }
 
@@ -1273,7 +1377,8 @@ PyObject* grad_on_sample(PyGradientPolicy* self, PyObject* args, PyObject* kwds)
     unsigned long long inflight = 0ULL;
     int dropped = 0;
 
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GradientPolicy is not initialized");
         return nullptr;
     }
@@ -1284,35 +1389,36 @@ PyObject* grad_on_sample(PyGradientPolicy* self, PyObject* args, PyObject* kwds)
 
     uint64_t updated = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
+    std::lock_guard<std::mutex> lk(st->mu);
     sluice::control::PolicySample ps{};
     ps.observed_latency_us = static_cast<double>(rtt_ns) / 1000.0;
     ps.sample_count = 1u;
-    ps.utilization = (self->state->current_limit > 0u)
+    ps.utilization = (st->current_limit > 0u)
                          ? (static_cast<double>(inflight) /
-                            static_cast<double>(self->state->current_limit))
+                            static_cast<double>(st->current_limit))
                          : 0.0;
     ps.delta_overloaded = dropped ? 1u : 0u;
     ps.delta_deadline_expired = dropped ? 1u : 0u;
-    ps.current_limit = self->state->current_limit;
-    ps.min_limit = self->state->min_limit;
-    ps.max_limit = self->state->max_limit;
-    updated = self->state->policy.compute(ps);
-    self->state->current_limit = updated;
+    ps.current_limit = st->current_limit;
+    ps.min_limit = st->min_limit;
+    ps.max_limit = st->max_limit;
+    updated = st->policy.compute(ps);
+    st->current_limit = updated;
     Py_END_ALLOW_THREADS
 
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(updated));
 }
 
 PyObject* grad_limit(PyGradientPolicy* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GradientPolicy is not initialized");
         return nullptr;
     }
     uint64_t lim = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    lim = self->state->current_limit;
+    std::lock_guard<std::mutex> lk(st->mu);
+    lim = st->current_limit;
     Py_END_ALLOW_THREADS
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(lim));
 }
@@ -1320,7 +1426,8 @@ PyObject* grad_limit(PyGradientPolicy* self, PyObject* Py_UNUSED(ignored)) {
 PyObject* grad_reset(PyGradientPolicy* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("limit"), nullptr};
     PyObject* lim_obj = Py_None;
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "GradientPolicy is not initialized");
         return nullptr;
     }
@@ -1338,11 +1445,11 @@ PyObject* grad_reset(PyGradientPolicy* self, PyObject* args, PyObject* kwds) {
         new_lim = static_cast<uint64_t>(v);
     }
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    self->state->policy.reset();
-    self->state->current_limit = has_lim
-        ? sluice::control::detail::clamp_u64(new_lim, self->state->min_limit, self->state->max_limit)
-        : self->state->initial_limit;
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->policy.reset();
+    st->current_limit = has_lim
+        ? sluice::control::detail::clamp_u64(new_lim, st->min_limit, st->max_limit)
+        : st->initial_limit;
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -1413,7 +1520,7 @@ struct AdaptiveState {
 
 struct PyAdaptiveConcurrency {
     PyObject_HEAD
-    AdaptiveState* state;
+    std::atomic<AdaptiveState*> state;
 };
 
 int adapt_traverse(PyAdaptiveConcurrency* self, visitproc visit, void* arg) {
@@ -1427,8 +1534,8 @@ int adapt_clear(PyAdaptiveConcurrency* self) {
 
 void adapt_dealloc(PyAdaptiveConcurrency* self) {
     PyObject_GC_UnTrack(self);
-    delete self->state;
-    self->state = nullptr;
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -1437,7 +1544,7 @@ void adapt_dealloc(PyAdaptiveConcurrency* self) {
 PyObject* adapt_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyAdaptiveConcurrency*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->state = nullptr;
+        new (&self->state) std::atomic<AdaptiveState*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -1457,7 +1564,7 @@ int adapt_init(PyAdaptiveConcurrency* self, PyObject* args, PyObject* kwds) {
     unsigned long long max_limit = 1024ULL;
     double target_latency_us = 5000.0;
 
-    if (self->state != nullptr) {
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is already initialized");
         return -1;
     }
@@ -1511,28 +1618,43 @@ int adapt_init(PyAdaptiveConcurrency* self, PyObject* args, PyObject* kwds) {
     const uint64_t init_clamped = sluice::control::detail::clamp_u64(
         static_cast<uint64_t>(initial_limit), st->min_limit, st->max_limit);
     st->limit.store(init_clamped, std::memory_order_release);
-    self->state = st;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is already initialized");
+        return -1;
+    }
     return 0;
 }
 
 PyObject* adapt_try_acquire(PyAdaptiveConcurrency* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
     bool acquired = false;
     Py_BEGIN_ALLOW_THREADS
-    uint64_t cur = self->state->inflight.load(std::memory_order_relaxed);
+    uint64_t cur = st->inflight.load(std::memory_order_relaxed);
     for (;;) {
-        const uint64_t lim = self->state->limit.load(std::memory_order_acquire);
+        const uint64_t lim = st->limit.load(std::memory_order_acquire);
         if (cur >= lim) {
-            self->state->rejected.fetch_add(1u, std::memory_order_relaxed);
+            st->rejected.fetch_add(1u, std::memory_order_relaxed);
             acquired = false;
             break;
         }
-        if (self->state->inflight.compare_exchange_weak(
+        if (st->inflight.compare_exchange_weak(
                 cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            self->state->accepted.fetch_add(1u, std::memory_order_relaxed);
+            st->accepted.fetch_add(1u, std::memory_order_relaxed);
             acquired = true;
             break;
         }
@@ -1550,7 +1672,8 @@ PyObject* adapt_release(PyAdaptiveConcurrency* self, PyObject* args, PyObject* k
     PyObject* rtt_obj = Py_None;
     int dropped = 0;
 
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
@@ -1570,15 +1693,15 @@ PyObject* adapt_release(PyAdaptiveConcurrency* self, PyObject* args, PyObject* k
 
     uint64_t cur_lim = 0u;
     Py_BEGIN_ALLOW_THREADS
-    uint64_t prev_inf = self->state->inflight.load(std::memory_order_relaxed);
-    while (prev_inf > 0u && !self->state->inflight.compare_exchange_weak(
+    uint64_t prev_inf = st->inflight.load(std::memory_order_relaxed);
+    while (prev_inf > 0u && !st->inflight.compare_exchange_weak(
                                 prev_inf, prev_inf - 1u,
                                 std::memory_order_acq_rel, std::memory_order_relaxed)) {
     }
     if (has_rtt || dropped) {
-        cur_lim = self->state->update_policy(rtt_ns, prev_inf, dropped != 0);
+        cur_lim = st->update_policy(rtt_ns, prev_inf, dropped != 0);
     } else {
-        cur_lim = self->state->limit.load(std::memory_order_acquire);
+        cur_lim = st->limit.load(std::memory_order_acquire);
     }
     Py_END_ALLOW_THREADS
 
@@ -1596,7 +1719,8 @@ PyObject* adapt_on_sample(PyAdaptiveConcurrency* self, PyObject* args, PyObject*
     PyObject* inf_obj = Py_None;
     int dropped = 0;
 
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
@@ -1606,7 +1730,7 @@ PyObject* adapt_on_sample(PyAdaptiveConcurrency* self, PyObject* args, PyObject*
     }
     uint64_t inf = 0u;
     if (inf_obj == Py_None) {
-        inf = self->state->inflight.load(std::memory_order_acquire);
+        inf = st->inflight.load(std::memory_order_acquire);
     } else {
         const unsigned long long v = PyLong_AsUnsignedLongLong(inf_obj);
         if (v == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
@@ -1617,31 +1741,34 @@ PyObject* adapt_on_sample(PyAdaptiveConcurrency* self, PyObject* args, PyObject*
 
     uint64_t next_lim = 0u;
     Py_BEGIN_ALLOW_THREADS
-    next_lim = self->state->update_policy(static_cast<uint64_t>(rtt_ns), inf, dropped != 0);
+    next_lim = st->update_policy(static_cast<uint64_t>(rtt_ns), inf, dropped != 0);
     Py_END_ALLOW_THREADS
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(next_lim));
 }
 
 PyObject* adapt_limit(PyAdaptiveConcurrency* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
     return PyLong_FromUnsignedLongLong(
-        static_cast<unsigned long long>(self->state->limit.load(std::memory_order_acquire)));
+        static_cast<unsigned long long>(st->limit.load(std::memory_order_acquire)));
 }
 
 PyObject* adapt_inflight(PyAdaptiveConcurrency* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
     return PyLong_FromUnsignedLongLong(
-        static_cast<unsigned long long>(self->state->inflight.load(std::memory_order_acquire)));
+        static_cast<unsigned long long>(st->inflight.load(std::memory_order_acquire)));
 }
 
 PyObject* adapt_stats(PyAdaptiveConcurrency* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "AdaptiveConcurrency is not initialized");
         return nullptr;
     }
@@ -1649,13 +1776,13 @@ PyObject* adapt_stats(PyAdaptiveConcurrency* self, PyObject* Py_UNUSED(ignored))
     if (d == nullptr) {
         return nullptr;
     }
-    if (dict_set_u64(d, "limit", self->state->limit.load(std::memory_order_acquire)) < 0 ||
-        dict_set_u64(d, "inflight", self->state->inflight.load(std::memory_order_acquire)) < 0 ||
-        dict_set_u64(d, "min_limit", self->state->min_limit) < 0 ||
-        dict_set_u64(d, "max_limit", self->state->max_limit) < 0 ||
-        dict_set_u64(d, "accepted", self->state->accepted.load(std::memory_order_relaxed)) < 0 ||
-        dict_set_u64(d, "rejected", self->state->rejected.load(std::memory_order_relaxed)) < 0 ||
-        dict_set_u64(d, "samples", self->state->samples.load(std::memory_order_relaxed)) < 0) {
+    if (dict_set_u64(d, "limit", st->limit.load(std::memory_order_acquire)) < 0 ||
+        dict_set_u64(d, "inflight", st->inflight.load(std::memory_order_acquire)) < 0 ||
+        dict_set_u64(d, "min_limit", st->min_limit) < 0 ||
+        dict_set_u64(d, "max_limit", st->max_limit) < 0 ||
+        dict_set_u64(d, "accepted", st->accepted.load(std::memory_order_relaxed)) < 0 ||
+        dict_set_u64(d, "rejected", st->rejected.load(std::memory_order_relaxed)) < 0 ||
+        dict_set_u64(d, "samples", st->samples.load(std::memory_order_relaxed)) < 0) {
         Py_DECREF(d);
         return nullptr;
     }

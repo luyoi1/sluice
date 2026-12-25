@@ -103,18 +103,85 @@ static void py_watch_registry_unlink_locked(py_watch_registry_t *reg, py_cq_node
     box->next = NULL;
 }
 
+static void py_watch_registry_detach_all_cqs(py_watch_registry_t *reg) {
+    if (reg == NULL) {
+        return;
+    }
+    py_cq_ctrl_t *stack_cqs[32];
+    py_cq_ctrl_t **cqs = stack_cqs;
+    size_t count = 0u;
+    size_t cap = 32u;
+    int heap_cqs = 0;
+
+    py_watch_registry_lock(reg);
+    size_t n = 0u;
+    for (py_cq_node_box_t *cur = reg->head; cur != NULL; cur = cur->next) {
+        if (cur->cq_ctrl != NULL) {
+            ++n;
+        }
+    }
+    if (n > cap) {
+        py_cq_ctrl_t **alloc_cqs = (py_cq_ctrl_t **)PyMem_RawMalloc(n * sizeof(py_cq_ctrl_t *));
+        if (alloc_cqs != NULL) {
+            cqs = alloc_cqs;
+            cap = n;
+            heap_cqs = 1;
+        }
+    }
+    if (n <= cap) {
+        for (py_cq_node_box_t *cur = reg->head; cur != NULL; cur = cur->next) {
+            if (cur->cq_ctrl != NULL) {
+                cqs[count++] = cur->cq_ctrl;
+                cur->cq_ctrl = NULL;
+            }
+        }
+        py_watch_registry_unlock(reg);
+        for (size_t i = 0u; i < count; ++i) {
+            py_cq_ctrl_release(cqs[i]);
+        }
+        if (heap_cqs) {
+            PyMem_RawFree(cqs);
+        }
+        return;
+    }
+    /* OOM fallback: detach and release one-by-one outside reg->mu. */
+    py_watch_registry_unlock(reg);
+    for (;;) {
+        py_cq_ctrl_t *one = NULL;
+        py_watch_registry_lock(reg);
+        for (py_cq_node_box_t *cur = reg->head; cur != NULL; cur = cur->next) {
+            if (cur->cq_ctrl != NULL) {
+                one = cur->cq_ctrl;
+                cur->cq_ctrl = NULL;
+                break;
+            }
+        }
+        py_watch_registry_unlock(reg);
+        if (one == NULL) {
+            break;
+        }
+        py_cq_ctrl_release(one);
+    }
+}
+
 void slc_py_cq_node_box_free(py_cq_node_box_t *box) {
     if (box == NULL) {
         return;
     }
     py_watch_registry_t *reg = box->reg;
     if (reg != NULL) {
+        py_cq_ctrl_t *cqc = NULL;
         py_watch_registry_lock(reg);
         py_watch_registry_unlink_locked(reg, box);
+        cqc = box->cq_ctrl;
+        box->cq_ctrl = NULL;
         py_watch_registry_unlock(reg);
         box->reg = NULL;
         PyMem_RawFree(box);
         py_watch_registry_release(reg);
+        if (cqc != NULL) {
+            py_cq_ctrl_release(cqc);
+        }
     } else {
         PyMem_RawFree(box);
     }
@@ -147,7 +214,10 @@ void py_committer_ctrl_release(py_committer_ctrl_t *c) {
     }
     py_watch_registry_t *wreg = c->watch_reg;
     c->watch_reg = NULL;
-    py_watch_registry_release(wreg);
+    if (wreg != NULL) {
+        py_watch_registry_detach_all_cqs(wreg);
+        py_watch_registry_release(wreg);
+    }
     py_cq_ctrl_t *wcqc = c->watch_cq_ctrl;
     c->watch_cq_ctrl = NULL;
     py_cq_ctrl_release(wcqc);
@@ -892,11 +962,14 @@ static PyObject *committer_watch_window_ex(PySluiceCommitter *self, PyObject *ar
 
     slc_err_t rc = slc_cq_node_init(&box->node, sizeof(box->node));
     slc_window_watch_token_t token = UINT64_C(0);
+    py_cq_ctrl_t *unused_cq_ref = NULL;
     if (rc == SLC_OK) {
         Py_BEGIN_ALLOW_THREADS
         py_watch_registry_lock(reg);
         py_watch_registry_retain(reg);
+        py_cq_ctrl_retain(cq_ctrl);
         box->reg = reg;
+        box->cq_ctrl = cq_ctrl;
         rc = slc_committer_watch_window_ex(
             ctrl->comm, (uint64_t)target_ordinal, cq_ctrl->cq,
             &box->node, (void *)box, (uint64_t)user_tag, &token);
@@ -906,6 +979,8 @@ static PyObject *committer_watch_window_ex(PySluiceCommitter *self, PyObject *ar
             py_watch_registry_unlock(reg);
         } else {
             box->reg = NULL;
+            unused_cq_ref = box->cq_ctrl;
+            box->cq_ctrl = NULL;
             py_watch_registry_unlock(reg);
             PyMem_RawFree(box);
             box = NULL;
@@ -917,22 +992,11 @@ static PyObject *committer_watch_window_ex(PySluiceCommitter *self, PyObject *ar
         box = NULL;
     }
 
-    py_cq_ctrl_t *old_watch_cq = NULL;
-    if (rc == SLC_PENDING) {
-        Py_BEGIN_CRITICAL_SECTION(self);
-        if (ctrl->watch_cq_ctrl != cq_ctrl) {
-            py_cq_ctrl_retain(cq_ctrl);
-            old_watch_cq = ctrl->watch_cq_ctrl;
-            ctrl->watch_cq_ctrl = cq_ctrl;
-        }
-        Py_END_CRITICAL_SECTION();
-    }
-
     slc_py_guard_leave(&cq_ctrl->guard);
     slc_py_guard_leave(&ctrl->guard);
 
-    if (old_watch_cq != NULL) {
-        py_cq_ctrl_release(old_watch_cq);
+    if (unused_cq_ref != NULL) {
+        py_cq_ctrl_release(unused_cq_ref);
     }
 
     if (rc == SLC_PENDING) {
@@ -962,6 +1026,7 @@ static PyObject *committer_cancel_window_watch(PySluiceCommitter *self, PyObject
     py_watch_registry_t *reg = ctrl->watch_reg;
     bool cancelled = false;
     py_cq_node_box_t *to_free = NULL;
+    py_cq_ctrl_t *to_release_cq = NULL;
     slc_err_t rc = SLC_OK;
 
     Py_BEGIN_ALLOW_THREADS
@@ -973,6 +1038,8 @@ static PyObject *committer_cancel_window_watch(PySluiceCommitter *self, PyObject
             if (cur->token == (slc_window_watch_token_t)token) {
                 py_watch_registry_unlink_locked(reg, cur);
                 cur->reg = NULL;
+                to_release_cq = cur->cq_ctrl;
+                cur->cq_ctrl = NULL;
                 to_free = cur;
                 break;
             }
@@ -986,6 +1053,10 @@ static PyObject *committer_cancel_window_watch(PySluiceCommitter *self, PyObject
     Py_END_ALLOW_THREADS
 
     slc_py_guard_leave(&ctrl->guard);
+
+    if (to_release_cq != NULL) {
+        py_cq_ctrl_release(to_release_cq);
+    }
 
     if (rc != SLC_OK) {
         return slc_py_set_err(st, rc, "slc_committer_cancel_window_watch");
@@ -1206,7 +1277,10 @@ static PyObject *committer_close(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
         /* All Py_DECREF run strictly on the calling Python thread. */
         committer_release_slot_table(self);
         slc_py_guard_finish_closed(&ctrl->guard);
-        py_watch_registry_release(wreg);
+        if (wreg != NULL) {
+            py_watch_registry_detach_all_cqs(wreg);
+            py_watch_registry_release(wreg);
+        }
         py_cq_ctrl_release(wcqc);
         py_cq_ctrl_release(cqc);
         py_engine_ctrl_release(ec);

@@ -128,6 +128,11 @@ public:
  * When OrderedCommitter returns Error::busy (reorder window full), unsubmitted tail items
  * remain safely buffered in `pending_` without losing frames, and arm_window_watch()
  * registers a non-polling SLUICE_1.9 watch_window_ex() notification on the blocked ordinal.
+ *
+ * Precondition: because `pump()` flushes `pending_` before reading additional frames from
+ * `resp_ring`, callers MUST bound in-flight ordinal reorder skew strictly below
+ * `committer.max_reorder_window` (e.g., via `ResourceLane` / `ByteGate` ingress bounding)
+ * so an older missing ordinal is not queued behind a future ordinal blocking `pending_[head_]`.
  */
 template <std::size_t MaxBatch = 32u>
 class IpcCommitterPump {

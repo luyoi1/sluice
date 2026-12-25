@@ -435,7 +435,10 @@ class _WindowWatchExCancelHandle:
     def cancel(self) -> bool:
         if self._committer.closed:
             return False
-        cancelled = self._committer.cancel_window_watch(self._token)
+        try:
+            cancelled = self._committer.cancel_window_watch(self._token)
+        except SluiceEngineClosingError:
+            return False
         if cancelled:
             # Cancelled before firing: no CQ event will arrive for this op_id.
             self._ac._inflight.pop(self._op_id, None)
@@ -724,7 +727,10 @@ class AsyncCompletionQueue:
             # 1. Cancel all remaining in-flight ops.
             for box, fut, _target, _kind in list(self._inflight.values()):
                 if box is not None:
-                    box.cancel()
+                    try:
+                        box.cancel()
+                    except SluiceEngineClosingError:
+                        pass
                 if not fut.done():
                     fut.cancel()
             # 2. Remove reader / stop Proactor wake bridge before closing wake fds.

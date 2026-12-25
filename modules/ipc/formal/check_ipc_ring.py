@@ -121,6 +121,13 @@ def check_invariants(s: RingState, sc: Scenario) -> None:
             "ERR_ORDER_OR_DATA",
             f"consumed={s.consumed_ids} is not prefix of committed={s.committed_ids}",
         )
+    # Consumer must never report EOF (DONE) while committed frames remain unconsumed.
+    if s.cons_pc == "DONE" and (s.write_pos > s.read_pos or len(s.consumed_ids) < len(s.committed_ids)):
+        raise InvariantViolation(
+            "ERR_LOST_FINAL_FRAME",
+            f"consumer exited on EOF with unread data: r={s.read_pos}, w={s.write_pos}, "
+            f"consumed={len(s.consumed_ids)}, committed={len(s.committed_ids)}",
+        )
 
 
 def is_terminal(s: RingState, sc: Scenario) -> bool:
@@ -357,29 +364,30 @@ def step_state(
         r = s.read_pos
         w = s.write_pos
         if r == w:
-            if s.producer_closed:
-                nxt.append(
-                    RingState(
-                        write_pos=s.write_pos,
-                        read_pos=s.read_pos,
-                        producer_closed=s.producer_closed,
-                        consumer_closed=True,
-                        buf=s.buf,
-                        prod_pc=s.prod_pc,
-                        prod_next_id=s.prod_next_id,
-                        res_start_w=s.res_start_w,
-                        res_frame_off=s.res_frame_off,
-                        res_next_w=s.res_next_w,
-                        res_total=s.res_total,
-                        res_skip_units=s.res_skip_units,
-                        res_has_skip=s.res_has_skip,
-                        cons_pc="DONE",
-                        cons_next_r=r,
-                        cons_frame_id=-1,
-                        committed_ids=s.committed_ids,
-                        consumed_ids=s.consumed_ids,
-                    )
+            # Microstep 1: try_peek() observed r == w; before checking producer_closed,
+            # producer may commit() final frame(s) and call close_producer().
+            nxt.append(
+                RingState(
+                    write_pos=s.write_pos,
+                    read_pos=s.read_pos,
+                    producer_closed=s.producer_closed,
+                    consumer_closed=s.consumer_closed,
+                    buf=s.buf,
+                    prod_pc=s.prod_pc,
+                    prod_next_id=s.prod_next_id,
+                    res_start_w=s.res_start_w,
+                    res_frame_off=s.res_frame_off,
+                    res_next_w=s.res_next_w,
+                    res_total=s.res_total,
+                    res_skip_units=s.res_skip_units,
+                    res_has_skip=s.res_has_skip,
+                    cons_pc="PEEK_CHECK_EOF",
+                    cons_next_r=r,
+                    cons_frame_id=-1,
+                    committed_ids=s.committed_ids,
+                    consumed_ids=s.consumed_ids,
                 )
+            )
         else:
             # try_peek() with up to 1 skip marker
             cur_r = r
@@ -450,6 +458,106 @@ def step_state(
                     cons_pc="PEEKED",
                     cons_next_r=peeked_next_r,
                     cons_frame_id=peeked_id,
+                    committed_ids=s.committed_ids,
+                    consumed_ids=s.consumed_ids,
+                )
+            )
+
+    elif s.cons_pc == "PEEK_CHECK_EOF":
+        # Microstep 2: load producer_closed; if closed, re-load write_pos before reporting EOF!
+        if s.producer_closed:
+            if mutation == "peek_stale_w_on_eof":
+                # Mutation 5: omit write_pos re-load after producer_closed != 0 -> drops final frame!
+                nxt.append(
+                    RingState(
+                        write_pos=s.write_pos,
+                        read_pos=s.read_pos,
+                        producer_closed=s.producer_closed,
+                        consumer_closed=True,
+                        buf=s.buf,
+                        prod_pc=s.prod_pc,
+                        prod_next_id=s.prod_next_id,
+                        res_start_w=s.res_start_w,
+                        res_frame_off=s.res_frame_off,
+                        res_next_w=s.res_next_w,
+                        res_total=s.res_total,
+                        res_skip_units=s.res_skip_units,
+                        res_has_skip=s.res_has_skip,
+                        cons_pc="DONE",
+                        cons_next_r=s.read_pos,
+                        cons_frame_id=-1,
+                        committed_ids=s.committed_ids,
+                        consumed_ids=s.consumed_ids,
+                    )
+                )
+            elif s.read_pos == s.write_pos:
+                # Re-loaded write_pos is still equal to read_pos -> true EOF.
+                nxt.append(
+                    RingState(
+                        write_pos=s.write_pos,
+                        read_pos=s.read_pos,
+                        producer_closed=s.producer_closed,
+                        consumer_closed=True,
+                        buf=s.buf,
+                        prod_pc=s.prod_pc,
+                        prod_next_id=s.prod_next_id,
+                        res_start_w=s.res_start_w,
+                        res_frame_off=s.res_frame_off,
+                        res_next_w=s.res_next_w,
+                        res_total=s.res_total,
+                        res_skip_units=s.res_skip_units,
+                        res_has_skip=s.res_has_skip,
+                        cons_pc="DONE",
+                        cons_next_r=s.read_pos,
+                        cons_frame_id=-1,
+                        committed_ids=s.committed_ids,
+                        consumed_ids=s.consumed_ids,
+                    )
+                )
+            else:
+                # Re-loaded write_pos > read_pos -> proceed to read final committed frame(s).
+                nxt.append(
+                    RingState(
+                        write_pos=s.write_pos,
+                        read_pos=s.read_pos,
+                        producer_closed=s.producer_closed,
+                        consumer_closed=s.consumer_closed,
+                        buf=s.buf,
+                        prod_pc=s.prod_pc,
+                        prod_next_id=s.prod_next_id,
+                        res_start_w=s.res_start_w,
+                        res_frame_off=s.res_frame_off,
+                        res_next_w=s.res_next_w,
+                        res_total=s.res_total,
+                        res_skip_units=s.res_skip_units,
+                        res_has_skip=s.res_has_skip,
+                        cons_pc="IDLE",
+                        cons_next_r=0,
+                        cons_frame_id=-1,
+                        committed_ids=s.committed_ids,
+                        consumed_ids=s.consumed_ids,
+                    )
+                )
+        else:
+            # producer_closed == 0 -> try_peek() returns Error::busy and returns to IDLE.
+            nxt.append(
+                RingState(
+                    write_pos=s.write_pos,
+                    read_pos=s.read_pos,
+                    producer_closed=s.producer_closed,
+                    consumer_closed=s.consumer_closed,
+                    buf=s.buf,
+                    prod_pc=s.prod_pc,
+                    prod_next_id=s.prod_next_id,
+                    res_start_w=s.res_start_w,
+                    res_frame_off=s.res_frame_off,
+                    res_next_w=s.res_next_w,
+                    res_total=s.res_total,
+                    res_skip_units=s.res_skip_units,
+                    res_has_skip=s.res_has_skip,
+                    cons_pc="IDLE",
+                    cons_next_r=0,
+                    cons_frame_id=-1,
                     committed_ids=s.committed_ids,
                     consumed_ids=s.consumed_ids,
                 )
@@ -528,6 +636,7 @@ MUTATIONS = [
     ("publish_before_skip_marker", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_OOB_READ"}),
     ("consume_short_advance", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_DEADLOCK"}),
     ("peek_no_skip_check", {"ERR_SKIP_AS_USER_FRAME"}),
+    ("peek_stale_w_on_eof", {"ERR_LOST_FINAL_FRAME"}),
 ]
 
 

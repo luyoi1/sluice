@@ -209,6 +209,26 @@ constexpr bool check_expected_constexpr_roundtrip() noexcept {
         return false;
     }
 
+    // Generic E != Error (RB-1 regression: Expected<void, int> has no ::ok())
+    std::expected<void, int> std_void_int_ok{};
+    Expected<void, int> back_void_int_ok_lval = from_std_expected(std_void_int_ok);
+    if (!back_void_int_ok_lval.has_value()) {
+        return false;
+    }
+    Expected<void, int> back_void_int_ok_rval = from_std_expected(std::move(std_void_int_ok));
+    if (!back_void_int_ok_rval.has_value()) {
+        return false;
+    }
+    std::expected<void, int> std_void_int_err(std::unexpect, 77);
+    Expected<void, int> back_void_int_err = from_std_expected(std_void_int_err);
+    if (back_void_int_err.has_value() || back_void_int_err.error() != 77) {
+        return false;
+    }
+    std::expected<void, int> roundtrip_void_int = to_std_expected(std::move(back_void_int_err));
+    if (roundtrip_void_int.has_value() || roundtrip_void_int.error() != 77) {
+        return false;
+    }
+
     Expected<MoveOnlyToken, Error> mo(in_place, 99);
     auto std_mo = to_std_expected(std::move(mo));
     auto back_mo = from_std_expected(std::move(std_mo));

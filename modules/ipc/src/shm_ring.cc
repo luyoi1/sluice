@@ -50,9 +50,16 @@ inline void futex_wake_shared(std::atomic<uint32_t>* addr, int count) noexcept {
 inline void futex_wait_shared(std::atomic<uint32_t>* addr,
                               uint32_t expected,
                               uint64_t rel_timeout_ns) noexcept {
+    constexpr uint64_t kMaxSafeSec = 0x7FFFFFFFULL; // Safe for both 32-bit and 64-bit time_t
+    const uint64_t sec = rel_timeout_ns / 1000000000ULL;
     struct timespec ts{};
-    ts.tv_sec = static_cast<time_t>(rel_timeout_ns / 1000000000ULL);
-    ts.tv_nsec = static_cast<long>(rel_timeout_ns % 1000000000ULL);
+    if (sec >= kMaxSafeSec) {
+        ts.tv_sec = static_cast<time_t>(kMaxSafeSec);
+        ts.tv_nsec = 0;
+    } else {
+        ts.tv_sec = static_cast<time_t>(sec);
+        ts.tv_nsec = static_cast<long>(rel_timeout_ns % 1000000000ULL);
+    }
     // Deliberately use FUTEX_WAIT (NOT FUTEX_WAIT_PRIVATE) for cross-process shared memory.
     (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT, expected,
                     &ts, nullptr, 0);
@@ -84,6 +91,9 @@ inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
         if (word.compare_exchange_weak(seq, armed,
                                        std::memory_order_seq_cst,
                                        std::memory_order_acquire)) {
+            // Portable fence-to-fence Dekker barrier (C++20 [atomics.order] p4.4):
+            // prevents following acquire loads (e.g., ARMv8.3 LDAPR) from reordering before CAS.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             return armed;
         }
     }
@@ -273,7 +283,7 @@ cxx::Status ShmRing::wait_readable(uint64_t timeout_ns) noexcept {
 }
 
 cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns) noexcept {
-    if (!valid() || min_free_bytes > capacity_) {
+    if (!valid() || min_free_bytes > (capacity_ / 2u)) {
         return cxx::Error::invalid_arg;
     }
     auto is_ready = [this, min_free_bytes]() noexcept -> bool {
@@ -282,10 +292,13 @@ cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns)
         }
         const uint64_t w = hdr_->write_pos.load(std::memory_order_relaxed);
         const uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
-        if (w < r || (w - r) > capacity_) {
+        if (w < r || (w - r) > capacity_ || (w & 7ULL) != 0u || (r & 7ULL) != 0u) {
             return true; // Let try_reserve surface Error::internal immediately.
         }
-        return (capacity_ - (w - r)) >= min_free_bytes;
+        const uint64_t free_bytes = capacity_ - (w - r);
+        const uint64_t tail = capacity_ - (w & mask_);
+        const uint64_t needed = (min_free_bytes <= tail) ? min_free_bytes : (tail + min_free_bytes);
+        return free_bytes >= needed;
     };
 
     if (is_ready()) {

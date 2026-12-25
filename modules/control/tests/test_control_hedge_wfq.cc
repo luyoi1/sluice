@@ -456,6 +456,72 @@ void test_weighted_fair_quota() noexcept {
         CHECK(st.acquired_units == 50u);
     }
 
+    // 3d) RB-3 regression: work-conserving mode must strictly conserve aggregate rate
+    //     at <= total_units_per_sec in steady state (no (2 - 1/N) over-admission).
+    {
+        auto res = Quota16::create(FairQuotaConfig{1000u, 1000u, true});
+        CHECK(res.has_value());
+        Quota16 wfq = std::move(*res);
+
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            CHECK(wfq.configure_tenant(i, TenantQuotaConfig{1u, 0u, 100u}).has_value());
+        }
+
+        uint64_t t = 1'000'000'000ULL;
+        // Initial burst at t0: T0 borrows 1000 (100 own + 900 borrowed), then T1..T9
+        // claim their own protected 100 each -> shared_debt_ records exact 900 deficit.
+        CHECK(wfq.try_acquire(0u, 1000u, t));
+        CHECK(wfq.shared_debt() == 0u);
+        for (uint32_t i = 1u; i < 10u; ++i) {
+            CHECK(wfq.try_acquire(i, 100u, t));
+        }
+        CHECK(wfq.shared_debt() == 900u);
+
+        // Over 20 steady-state seconds with all 10 tenants active:
+        // T0 must NOT be able to borrow again; aggregate admission per second == exact 1000.
+        uint64_t steady_total = 0u;
+        for (uint64_t sec = 1u; sec <= 20u; ++sec) {
+            t += 1'000'000'000ULL;
+            CHECK(!wfq.try_acquire(0u, 1000u, t));
+            CHECK(!wfq.try_acquire(0u, 200u, t));
+            uint64_t sec_admitted = 0u;
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                CHECK(wfq.try_acquire(i, 100u, t));
+                sec_admitted += 100u;
+            }
+            // No further borrowing allowed in this second.
+            CHECK(!wfq.try_acquire(0u, 1u, t));
+            CHECK(sec_admitted == 1000u);
+            CHECK(wfq.shared_debt() == 900u);
+            steady_total += sec_admitted;
+        }
+        CHECK(steady_total == 20u * 1000u);
+
+        // Peers T1..T9 go idle across 1000 x 1ms sub-second steps:
+        // accrued 1000 units pays off the 900 debt exactly and leaves 100 in shared pool.
+        for (int ms = 1; ms <= 1000; ++ms) {
+            t += 1'000'000ULL;
+            if (ms == 1000) {
+                CHECK(wfq.try_acquire(0u, 100u, t));
+            } else {
+                // Probe without borrowing (cost=0 is a no-op; check debt shrinks monotonically).
+                CHECK(!wfq.try_acquire(0u, 500u, t));
+            }
+        }
+        CHECK(wfq.shared_debt() == 0u);
+
+        // Next second with peers still idle: debt is 0, so T0 can borrow full 1000 again!
+        t += 1'000'000'000ULL;
+        CHECK(wfq.try_acquire(0u, 1000u, t));
+        CHECK(wfq.shared_debt() == 0u);
+
+        // reset() clears shared_debt_.
+        CHECK(wfq.try_acquire(1u, 100u, t));
+        CHECK(wfq.shared_debt() == 100u);
+        wfq.reset();
+        CHECK(wfq.shared_debt() == 0u);
+    }
+
     CHECK(alloc.count() == 0u);
 }
 

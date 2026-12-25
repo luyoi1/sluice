@@ -19,6 +19,7 @@
 #include <sluice/telemetry/prometheus.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,6 +28,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef Py_BEGIN_CRITICAL_SECTION
+#  define Py_BEGIN_CRITICAL_SECTION(op) {
+#  define Py_END_CRITICAL_SECTION()     }
+#endif
 
 #ifndef Py_TPFLAGS_IMMUTABLETYPE
 #  define Py_TPFLAGS_IMMUTABLETYPE 0
@@ -38,6 +44,12 @@
 #define SLC_TEL_CFUNC(fn) ((PyCFunction)(void (*)(void))(fn))
 
 namespace {
+
+uint64_t unix_now_ns() noexcept {
+    const auto dur = std::chrono::system_clock::now().time_since_epoch();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dur).count();
+    return (ns > 0) ? static_cast<uint64_t>(ns) : 0u;
+}
 
 struct TelemetryModState {
     std::atomic<const slc_py_c_api_t*> c_api;
@@ -272,7 +284,7 @@ PyObject* mod_render_prometheus(PyObject* mod, PyObject* args, PyObject* kwds) {
     }
 
     sluice::telemetry::TelemetrySnapshot snap{};
-    snap.time_unix_ns = slc_monotonic_now_ns();
+    snap.time_unix_ns = unix_now_ns();
     if (populate_snapshot(api, eng_obj, gates_obj, lanes_obj, committers_obj, cqs_obj, snap) < 0) {
         return nullptr;
     }
@@ -300,12 +312,12 @@ PyObject* mod_encode_pftrace(PyObject* mod, PyObject* args, PyObject* kwds) {
     };
     Py_buffer view{};
     const char* proc_name = "sluice";
+    Py_ssize_t proc_len = 6;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "y*|$s:encode_pftrace", kwlist,
-            &view, &proc_name)) {
+            args, kwds, "y*|$s#:encode_pftrace", kwlist,
+            &view, &proc_name, &proc_len)) {
         return nullptr;
     }
-    (void)proc_name;
     if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
         PyBuffer_Release(&view);
         PyErr_SetString(PyExc_ValueError,
@@ -314,15 +326,43 @@ PyObject* mod_encode_pftrace(PyObject* mod, PyObject* args, PyObject* kwds) {
     }
 
     const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
+    const std::string_view proc_sv(proc_name, static_cast<std::size_t>(proc_len));
     std::string encoded;
     Py_BEGIN_ALLOW_THREADS
     sluice::telemetry::PftraceBuilder builder;
+    uint64_t base_ts = 0u;
     if (count > 0u) {
         std::vector<slc_trace_event_t> events(count);
         std::memcpy(events.data(), view.buf, count * sizeof(slc_trace_event_t));
+        base_ts = events[0].ts_ns;
+        for (const auto& ev : events) {
+            if (ev.ts_ns < base_ts) {
+                base_ts = ev.ts_ns;
+            }
+        }
         builder.add_events(events.data(), count);
     }
     encoded = builder.build();
+    if (!proc_sv.empty() && proc_sv != "sluice" && !encoded.empty()) {
+        sluice::telemetry::WireWriter proc;
+        proc.write_int32(1u, 1);
+        proc.write_string(6u, proc_sv);
+
+        sluice::telemetry::WireWriter td;
+        td.write_uint64(1u, sluice::telemetry::pftrace_detail::kProcUuid);
+        td.write_string(2u, proc_sv);
+        td.write_message(3u, proc);
+
+        sluice::telemetry::WireWriter pkt;
+        pkt.write_uint64(8u, base_ts);
+        pkt.write_uint32(10u, sluice::telemetry::pftrace_detail::kTrustedSeqId);
+        pkt.write_uint32(58u, sluice::telemetry::pftrace_detail::kClockMonotonic);
+        pkt.write_message(60u, td);
+
+        sluice::telemetry::WireWriter extra;
+        extra.write_trace_packet(pkt);
+        encoded.append(extra.data());
+    }
     Py_END_ALLOW_THREADS
 
     PyBuffer_Release(&view);
@@ -337,7 +377,7 @@ struct PftraceWriterState {
 
 struct PyPftraceStreamWriter {
     PyObject_HEAD
-    PftraceWriterState* state;
+    std::atomic<PftraceWriterState*> state;
 };
 
 int pfwriter_traverse(PyPftraceStreamWriter* self, visitproc visit, void* arg) {
@@ -351,8 +391,8 @@ int pfwriter_clear(PyPftraceStreamWriter* self) {
 
 void pfwriter_dealloc(PyPftraceStreamWriter* self) {
     PyObject_GC_UnTrack(self);
-    delete self->state;
-    self->state = nullptr;
+    PftraceWriterState* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
     PyTypeObject* tp = Py_TYPE(self);
     tp->tp_free(reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
@@ -361,7 +401,7 @@ void pfwriter_dealloc(PyPftraceStreamWriter* self) {
 PyObject* pfwriter_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     auto* self = reinterpret_cast<PyPftraceStreamWriter*>(type->tp_alloc(type, 0));
     if (self != nullptr) {
-        self->state = nullptr;
+        new (&self->state) std::atomic<PftraceWriterState*>(nullptr);
     }
     return reinterpret_cast<PyObject*>(self);
 }
@@ -370,7 +410,7 @@ int pfwriter_init(PyPftraceStreamWriter* self, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {const_cast<char*>("max_bytes"), nullptr};
     Py_ssize_t max_bytes = 0;
 
-    if (self->state != nullptr) {
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is already initialized");
         return -1;
     }
@@ -388,13 +428,28 @@ int pfwriter_init(PyPftraceStreamWriter* self, PyObject* args, PyObject* kwds) {
         return -1;
     }
     st->max_bytes = static_cast<std::size_t>(max_bytes);
-    self->state = st;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is already initialized");
+        return -1;
+    }
     return 0;
 }
 
 PyObject* pfwriter_write_raw(PyPftraceStreamWriter* self, PyObject* args) {
     Py_buffer view{};
-    if (self->state == nullptr) {
+    PftraceWriterState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
         return nullptr;
     }
@@ -411,16 +466,16 @@ PyObject* pfwriter_write_raw(PyPftraceStreamWriter* self, PyObject* args) {
     const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
     std::size_t written = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
+    std::lock_guard<std::mutex> lk(st->mu);
     const auto* raw_ptr = static_cast<const uint8_t*>(view.buf);
     for (std::size_t i = 0u; i < count; ++i) {
-        if (self->state->max_bytes > 0u &&
-            self->state->writer.data().size() >= self->state->max_bytes) {
+        if (st->max_bytes > 0u &&
+            st->writer.data().size() >= st->max_bytes) {
             break;
         }
         slc_trace_event_t ev{};
         std::memcpy(&ev, raw_ptr + i * sizeof(slc_trace_event_t), sizeof(slc_trace_event_t));
-        self->state->writer.record_trace_event(ev);
+        st->writer.record_trace_event(ev);
         ++written;
     }
     Py_END_ALLOW_THREADS
@@ -430,53 +485,57 @@ PyObject* pfwriter_write_raw(PyPftraceStreamWriter* self, PyObject* args) {
 }
 
 PyObject* pfwriter_flush(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    PftraceWriterState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
         return nullptr;
     }
     std::string chunk;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    chunk = self->state->writer.take();
+    std::lock_guard<std::mutex> lk(st->mu);
+    chunk = st->writer.take();
     Py_END_ALLOW_THREADS
     return PyBytes_FromStringAndSize(chunk.data(), static_cast<Py_ssize_t>(chunk.size()));
 }
 
 PyObject* pfwriter_finish(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    PftraceWriterState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
         return nullptr;
     }
     std::string chunk;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    chunk = self->state->writer.take();
-    self->state->writer.reset();
+    std::lock_guard<std::mutex> lk(st->mu);
+    chunk = st->writer.take();
+    st->writer.reset();
     Py_END_ALLOW_THREADS
     return PyBytes_FromStringAndSize(chunk.data(), static_cast<Py_ssize_t>(chunk.size()));
 }
 
 PyObject* pfwriter_reset(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    PftraceWriterState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
         return nullptr;
     }
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    self->state->writer.reset();
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->writer.reset();
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 PyObject* pfwriter_size(PyPftraceStreamWriter* self, PyObject* Py_UNUSED(ignored)) {
-    if (self->state == nullptr) {
+    PftraceWriterState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is not initialized");
         return nullptr;
     }
     std::size_t sz = 0u;
     Py_BEGIN_ALLOW_THREADS
-    std::lock_guard<std::mutex> lk(self->state->mu);
-    sz = self->state->writer.data().size();
+    std::lock_guard<std::mutex> lk(st->mu);
+    sz = st->writer.data().size();
     Py_END_ALLOW_THREADS
     return PyLong_FromSize_t(sz);
 }
@@ -549,7 +608,7 @@ PyObject* mod_encode_otlp_metrics(PyObject* mod, PyObject* args, PyObject* kwds)
 
     sluice::telemetry::TelemetrySnapshot snap{};
     snap.service_name.assign(svc_name, static_cast<std::size_t>(svc_len));
-    snap.time_unix_ns = slc_monotonic_now_ns();
+    snap.time_unix_ns = unix_now_ns();
     if (populate_snapshot(api, eng_obj, gates_obj, lanes_obj, committers_obj, cqs_obj, snap) < 0) {
         return nullptr;
     }

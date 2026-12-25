@@ -64,12 +64,13 @@ cxx::coro::StatusTask server_echo(
         std::size_t got = 0u;
         if (ring != nullptr && ring->is_registered()) {
             while (got < msg_bytes) {
-                auto pr = co_await PbufReadAwaiter(s, ring->bgid(), msg_bytes - got);
+                auto pr = co_await PbufReadAwaiter(s, ring->bgid(), BenchPbufRing::slab_bytes());
                 if (!pr || pr->bytes == 0u) {
                     co_return pr ? cxx::Error::cancelled : pr.error();
                 }
-                std::memcpy(buf + got, ring->buffer_ptr(pr->bid), pr->bytes);
-                got += pr->bytes;
+                const std::size_t to_copy = std::min(pr->bytes, msg_bytes - got);
+                std::memcpy(buf + got, ring->buffer_ptr(pr->bid), to_copy);
+                got += to_copy;
                 ring->release_raw(pr->bid);
             }
         } else {

@@ -361,7 +361,7 @@ private:
 // ============================================================================
 
 template <typename Upstream>
-class [[nodiscard]] BatchStream {
+class [[nodiscard]] BatchStream : public ::sluice::cxx::coro::detail::EnvAwareTag {
 public:
     using item_type  = typename Upstream::value_type;
     using value_type = ::sluice::cxx::Span<item_type>;
@@ -377,9 +377,15 @@ public:
     BatchStream(BatchStream&&) = delete;
     BatchStream& operator=(BatchStream&&) = delete;
 
+    void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
+        parent_env_ = env;
+    }
+
     class [[nodiscard]] NextAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
     public:
-        explicit NextAwaiter(BatchStream* owner) noexcept : owner_(owner) {}
+        explicit NextAwaiter(BatchStream* owner,
+                             const ::sluice::cxx::coro::CoroEnv* initial_env = nullptr) noexcept
+            : owner_(owner), parent_env_(initial_env) {}
 
         NextAwaiter(const NextAwaiter&) = delete;
         NextAwaiter& operator=(const NextAwaiter&) = delete;
@@ -482,17 +488,20 @@ public:
         PullResult<value_type>                                   out_{};
     };
 
-    [[nodiscard]] NextAwaiter next() noexcept { return NextAwaiter(this); }
-    [[nodiscard]] NextAwaiter operator co_await() noexcept { return next(); }
+    [[nodiscard]] NextAwaiter next() noexcept { return NextAwaiter(this, nullptr); }
+    [[nodiscard]] NextAwaiter operator co_await() noexcept {
+        return NextAwaiter(this, std::exchange(parent_env_, nullptr));
+    }
 
 private:
     alignas(::sluice::cxx::coro::kMaxFrameAlignment)
         unsigned char frame_buf_[detail::kStreamDriverFrameBytes]{};
-    Upstream*                      src_ = nullptr;
-    ::sluice::cxx::Span<item_type> out_buf_{};
-    ::sluice::cxx::Error           pending_err_ = ::sluice::cxx::Error::internal;
-    bool                           has_pending_err_ = false;
-    bool                           eof_ = false;
+    Upstream*                            src_ = nullptr;
+    ::sluice::cxx::Span<item_type>       out_buf_{};
+    const ::sluice::cxx::coro::CoroEnv*  parent_env_ = nullptr;
+    ::sluice::cxx::Error                 pending_err_ = ::sluice::cxx::Error::internal;
+    bool                                 has_pending_err_ = false;
+    bool                                 eof_ = false;
 };
 
 // ============================================================================

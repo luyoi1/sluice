@@ -174,6 +174,7 @@ typedef struct py_ready_node_box_s {
 } py_ready_node_box_t;
 
 /* Refcounted registry for SLUICE_1.9 multi-slot watch_window_ex boxes (zero cycles). */
+typedef struct py_cq_ctrl_s py_cq_ctrl_t;
 typedef struct py_cq_node_box_s py_cq_node_box_t;
 
 typedef struct py_watch_registry_s {
@@ -189,8 +190,9 @@ typedef struct py_watch_registry_s {
 /* Heap-boxed one-shot CQ node for TaskGroup::notify_on_drained & Committer::watch_window(_ex). */
 struct py_cq_node_box_s {
     slc_cq_node_t             node;
-    slc_window_watch_token_t  token; /* 0 for SLUICE_1.8 / group_drained; non-zero for watch_window_ex */
-    py_watch_registry_t      *reg;   /* retained registry for watch_window_ex boxes; NULL otherwise */
+    slc_window_watch_token_t  token;   /* 0 for SLUICE_1.8 / group_drained; non-zero for watch_window_ex */
+    py_watch_registry_t      *reg;     /* retained registry for watch_window_ex boxes; NULL otherwise */
+    py_cq_ctrl_t             *cq_ctrl; /* retained per-watch CQ ctrl for watch_window_ex; NULL otherwise */
     py_cq_node_box_t         *prev;
     py_cq_node_box_t         *next;
 };

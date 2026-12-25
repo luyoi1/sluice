@@ -239,6 +239,32 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_ipc_v120 PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
     _sluice_ipc_set_win_dll_path(test_ipc_v120)
 
+    # Seam 3 C++ cross-language ShmRing + ShmHandshake driver (invoked by run_trilang_interop.py)
+    add_executable(test_ipc_trilang_driver tests/test_ipc_trilang_driver.cc)
+    target_link_libraries(test_ipc_trilang_driver PRIVATE Sluice::ipc Threads::Threads)
+    set_target_properties(test_ipc_trilang_driver PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_ipc_trilang_driver PRIVATE ${_slc_ipc_test_opts})
+
+    # Seam 2 Net x IPC integration test (conditionally enabled only when sluice_net is built;
+    # Sluice::ipc itself maintains ZERO link dependency on Sluice::net).
+    if(TARGET sluice_net)
+        add_executable(test_ipc_net_seam2 tests/test_ipc_net_seam2.cc)
+        target_link_libraries(test_ipc_net_seam2 PRIVATE Sluice::ipc Sluice::net Threads::Threads)
+        set_target_properties(test_ipc_net_seam2 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_ipc_net_seam2 PRIVATE ${_slc_ipc_test_opts})
+        add_test(NAME test_ipc_net_seam2 COMMAND test_ipc_net_seam2)
+        set_tests_properties(test_ipc_net_seam2 PROPERTIES LABELS "mod_ipc;mod_net" TIMEOUT 60)
+        _sluice_ipc_set_win_dll_path(test_ipc_net_seam2)
+    endif()
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

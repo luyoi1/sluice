@@ -60,6 +60,7 @@ ALLOWED_HEADERS = {
     "sluice/cxx/types.hpp",
     "atomic",
     "cassert",
+    "concepts",
     "coroutine",
     "cstddef",
     "cstdint",

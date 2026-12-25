@@ -378,7 +378,9 @@ int main(int argc, char** argv) {
                 ord = slow_q.front();
                 slow_q.erase(slow_q.begin());
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            // Simulate long-context decode latency well above Windows 15.6ms default timer tick
+            // so Fast short-chat vs Slow long-context latency isolation holds deterministically on all OSes.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             emit_resp(ord, true);
         }
     });
@@ -408,7 +410,12 @@ int main(int argc, char** argv) {
                 }
                 slow_q_cv.notify_one();
             } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                // Spin-wait 100us via monotonic clock rather than sleep_for(100us), which Windows
+                // quantizes up to a full 15.6ms timer tick.
+                const uint64_t t_fast_start = slc_monotonic_now_ns();
+                while ((slc_monotonic_now_ns() - t_fast_start) < 100000ULL) {
+                    std::this_thread::yield();
+                }
                 emit_resp(ord, false);
             }
         }
@@ -659,6 +666,51 @@ int main(int argc, char** argv) {
     auto ipc_resp_st = resp_cons.stats();
     check(ipc_req_st.has_value() && ipc_resp_st.has_value(), "ShmRing final stats");
 
+    // 6b. Sluice::ipc v1.4.0 ShmSlabPool + ShmCreditLedger 24B ShmBufDesc zero-copy tensor pass
+    uint64_t slab_allocs = 0u;
+    uint64_t slab_releases = 0u;
+    {
+        constexpr uint32_t kSlabSlotBytes = 256u * 1024u; // 256 KiB KV-Cache tensor block
+        constexpr uint32_t kSlabSlots = 4u;
+        const uint64_t slab_bytes = ShmSlabPool::required_bytes(kSlabSlotBytes, kSlabSlots);
+        auto slab_reg = ShmRegion::create_anonymous(static_cast<std::size_t>(slab_bytes), "gw_slab");
+        check(slab_reg.has_value(), "ShmRegion slab");
+        ShmSlabConfig slab_cfg{};
+        slab_cfg.pool_id = 1u;
+        slab_cfg.slot_bytes = kSlabSlotBytes;
+        slab_cfg.slot_count = kSlabSlots;
+        auto slab_prod = ShmSlabPool::init(*slab_reg, slab_cfg);
+        auto slab_cons = ShmSlabPool::attach(*slab_reg);
+        check(slab_prod.has_value() && slab_cons.has_value(), "ShmSlabPool init/attach");
+
+        ShmCreditLedger<kSlabSlots> ledger;
+        Span<std::byte> tensor_slice{};
+        auto desc_exp = ledger.alloc_leased(
+            *slab_prod,
+            gate.ref(),
+            LaneClass::fast,
+            PeerRole::producer,
+            kSlabSlotBytes,
+            kBufDescFlagDlpackTensor,
+            tensor_slice);
+        check(desc_exp.has_value(), "ShmCreditLedger::alloc_leased");
+        tensor_slice[0] = std::byte{0x42};
+        tensor_slice[kSlabSlotBytes - 1u] = std::byte{0x99};
+
+        auto resolved = slab_cons->resolve(*desc_exp);
+        check(resolved.has_value() && resolved->size() == kSlabSlotBytes &&
+                  (*resolved)[0] == std::byte{0x42} &&
+                  (*resolved)[kSlabSlotBytes - 1u] == std::byte{0x99},
+              "ShmSlabPool::resolve 24B ShmBufDesc");
+        check(ledger.release_leased(*slab_prod, *desc_exp).has_value(),
+              "ShmCreditLedger::release_leased");
+
+        auto slab_st = slab_prod->stats();
+        check(slab_st.has_value() && slab_st->active_slots == 0u, "ShmSlabPool final stats");
+        slab_allocs = slab_st->alloc_count;
+        slab_releases = slab_st->release_count;
+    }
+
     // 7. Ordered zero-leak teardown
     check(committer.close().has_value(), "committer.close");
     check(cq.close().has_value(), "cq.close");
@@ -670,7 +722,7 @@ int main(int argc, char** argv) {
     const double wall_ms = static_cast<double>(slc_monotonic_now_ns() - t_wall_start) / 1e6;
     std::printf(
         "====================================================================\n"
-        " Sluice v1.1 AI/LLM Streaming Backpressure & Ordered-Commit Gateway\n"
+        " Sluice AI/LLM Streaming Backpressure & Ordered-Commit Gateway Demo\n"
         "====================================================================\n"
         " Streaming Ordinals        : %u / %u strict 0..N-1 (window_watch=%u)\n"
         " Admission & AdaptiveLane  : GCRA=%u, limit %u -> %u (applied=%s)\n"
@@ -679,6 +731,7 @@ int main(int argc, char** argv) {
         " Two-Phase Lease::shrink   : %u shrunk, final leases=%llu, permits=%u\n"
         " Disconnect Cancel Release : %.2f ms (tasks=%u)\n"
         " Sluice::ipc ShmRing       : req=%llu frames (%llu B), resp=%llu frames\n"
+        " Sluice::ipc ShmSlabPool   : 24B ShmBufDesc alloc=%llu, release=%llu (0 leak)\n"
         " Sluice::telemetry         : Prometheus=%zu B, Perfetto=%zu B\n"
         " Total Wall Time           : %.2f ms\n"
         "====================================================================\n",
@@ -694,6 +747,8 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(ipc_req_st->frames_committed),
         static_cast<unsigned long long>(ipc_req_st->bytes_committed),
         static_cast<unsigned long long>(ipc_resp_st->frames_consumed),
+        static_cast<unsigned long long>(slab_allocs),
+        static_cast<unsigned long long>(slab_releases),
         prom_text.size(), pf_bytes.size(),
         wall_ms);
     std::fflush(stdout);

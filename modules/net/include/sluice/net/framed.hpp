@@ -5,6 +5,7 @@
 #include <sluice/cxx/expected.hpp>
 #include <sluice/cxx/gate.hpp>
 #include <sluice/cxx/span.hpp>
+#include <sluice/net/bio_transport.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/leased_io.hpp>
 #include <sluice/net/net_loop.hpp>
@@ -163,12 +164,14 @@ namespace framed_detail {
 } // namespace framed_detail
 
 /**
- * Zero-allocation framed stream wrapper over StreamSocket (TcpStream or UdsStream).
- * Stores only a caller-owned carry span so sizeof(FramedStream) <= 48 bytes.
+ * Zero-allocation framed stream wrapper over any AsyncByteStream (default StreamSocket:
+ * TcpStream / UdsStream, or BioTransportAdapter<Codec, ...>).
+ * Stores only a caller-owned carry span so sizeof(FramedStream<StreamSocket>) <= 48 bytes.
  */
+template <AsyncByteStream Stream = StreamSocket>
 class FramedStream {
 public:
-    FramedStream(StreamSocket& stream, cxx::Span<std::byte> carry_storage) noexcept
+    FramedStream(Stream& stream, cxx::Span<std::byte> carry_storage) noexcept
         : stream_(&stream), carry_(carry_storage), carry_pos_(0u), carry_len_(0u) {}
 
     FramedStream(const FramedStream&) = delete;
@@ -177,8 +180,8 @@ public:
     FramedStream& operator=(FramedStream&&) noexcept = default;
     ~FramedStream() noexcept = default;
 
-    [[nodiscard]] StreamSocket& stream() noexcept { return *stream_; }
-    [[nodiscard]] const StreamSocket& stream() const noexcept { return *stream_; }
+    [[nodiscard]] Stream& stream() noexcept { return *stream_; }
+    [[nodiscard]] const Stream& stream() const noexcept { return *stream_; }
     [[nodiscard]] std::size_t carry_buffered() const noexcept { return carry_len_ - carry_pos_; }
     [[nodiscard]] std::size_t carry_capacity() const noexcept { return carry_.size(); }
     [[nodiscard]] bool is_desynchronized() const noexcept {
@@ -880,7 +883,7 @@ private:
         state_flags_ |= kFlagDesynced;
     }
 
-    StreamSocket*        stream_ = nullptr;
+    Stream*              stream_ = nullptr;
     cxx::Span<std::byte> carry_{};
     std::size_t          carry_pos_ = 0u;
     std::size_t          carry_len_ = 0u;
@@ -888,7 +891,10 @@ private:
     uint8_t              state_flags_ = 0u;
 };
 
-static_assert(sizeof(FramedStream) <= 48u, "FramedStream must stay compact for coroutine frames");
+template <AsyncByteStream S>
+FramedStream(S&, cxx::Span<std::byte>) -> FramedStream<S>;
+
+static_assert(sizeof(FramedStream<StreamSocket>) <= 48u, "FramedStream must stay compact for coroutine frames");
 
 } // namespace net
 } // namespace sluice

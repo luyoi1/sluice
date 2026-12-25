@@ -172,6 +172,31 @@ public:
         return (capacity_ >= kIpcMinCapacity) ? ((capacity_ / 2u) - kFrameHeaderBytes) : 0u;
     }
     [[nodiscard]] bool shared_futex_enabled() const noexcept { return shared_futex_; }
+    [[nodiscard]] bool uring_futex_enabled() const noexcept {
+        return valid() && ((hdr_->flags & kIpcFlagUringFutex) != 0u);
+    }
+
+    /// Expose shared-memory futex words for Linux 6.7+ IORING_OP_FUTEX_WAIT (Contract A).
+    [[nodiscard]] std::atomic<uint32_t>* producer_wake_seq_ptr() noexcept {
+        return valid() ? &hdr_->producer_wake_seq : nullptr;
+    }
+    [[nodiscard]] std::atomic<uint32_t>* consumer_wake_seq_ptr() noexcept {
+        return valid() ? &hdr_->consumer_wake_seq : nullptr;
+    }
+
+    /// Lock-free Dekker readiness predicate: returns true iff unread bytes exist,
+    /// producer has closed, or header pointers are invalid/corrupted (caller should wake & inspect).
+    [[nodiscard]] bool is_readable_or_closed() const noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid())) {
+            return true;
+        }
+        const uint64_t r = hdr_->read_pos.load(std::memory_order_relaxed);
+        const uint64_t w = hdr_->write_pos.load(std::memory_order_acquire);
+        if (w != r) {
+            return true;
+        }
+        return hdr_->producer_closed.load(std::memory_order_acquire) != 0u;
+    }
 
     /// Producer: reserve a contiguous zero-copy payload slice of `len` bytes.
     /// Returns Error::engine_closing if consumer closed, Error::invalid_arg on invalid

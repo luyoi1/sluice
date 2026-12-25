@@ -33,9 +33,9 @@ static void cq_wake_counter(void* ctx) noexcept {
 }
 
 static void test_cq_z1_split_multiproducer_burst() noexcept {
-    constexpr uint32_t kProducers = 8u;
-    constexpr uint32_t kEventsPerProducer = 1000u;
-    constexpr uint64_t kTotalEvents = static_cast<uint64_t>(kProducers) * kEventsPerProducer;
+    static constexpr uint32_t kProducers = 8u;
+    static constexpr uint32_t kEventsPerProducer = 1000u;
+    static constexpr uint64_t kTotalEvents = static_cast<uint64_t>(kProducers) * kEventsPerProducer;
 
     std::atomic<uint64_t> wake_calls{0u};
     slc_cq_options_t cq_opts{};

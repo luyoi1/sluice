@@ -20,6 +20,36 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sluice/telemetry/module_usdt.hpp>)
+#    include <sluice/telemetry/module_usdt.hpp>
+#  endif
+#endif
+#ifndef SLUICE_NET_USDT_PBUF_ENOBUFS
+#  define SLUICE_NET_USDT_PBUF_ENOBUFS(ring_id, bgid, inflight_ops) \
+       do {                                                         \
+           (void)(ring_id);                                         \
+           (void)(bgid);                                            \
+           (void)(inflight_ops);                                    \
+       } while (0)
+#endif
+#ifndef SLUICE_NET_USDT_MULTISHOT_FALLBACK
+#  define SLUICE_NET_USDT_MULTISHOT_FALLBACK(fd, err_code, global_flag) \
+       do {                                                             \
+           (void)(fd);                                                  \
+           (void)(err_code);                                            \
+           (void)(global_flag);                                         \
+       } while (0)
+#endif
+#ifndef SLUICE_NET_USDT_SEND_ZC_NOTIF
+#  define SLUICE_NET_USDT_SEND_ZC_NOTIF(fd, bytes, notif_flags) \
+       do {                                                     \
+           (void)(fd);                                          \
+           (void)(bytes);                                       \
+           (void)(notif_flags);                                 \
+       } while (0)
+#endif
+
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
 #endif
@@ -96,6 +126,27 @@
 #endif
 #ifndef IORING_ENTER_REGISTERED_RING
 #define IORING_ENTER_REGISTERED_RING (1U << 4)
+#endif
+#ifndef IORING_REGISTER_BUFFERS
+#define IORING_REGISTER_BUFFERS 0U
+#endif
+#ifndef IORING_UNREGISTER_BUFFERS
+#define IORING_UNREGISTER_BUFFERS 1U
+#endif
+#ifndef IORING_RECVSEND_FIXED_BUF
+#define IORING_RECVSEND_FIXED_BUF (1U << 2)
+#endif
+#ifndef IORING_OP_FUTEX_WAIT
+#define IORING_OP_FUTEX_WAIT 51U
+#endif
+#ifndef FUTEX2_SIZE_U32
+#define FUTEX2_SIZE_U32 0x02U
+#endif
+#ifndef FUTEX2_PRIVATE
+#define FUTEX2_PRIVATE 0x80U
+#endif
+#ifndef FUTEX_BITSET_MATCH_ANY
+#define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 #endif
 
 namespace sluice {
@@ -299,6 +350,7 @@ struct InFlightReq {
     bool                    rearm_after_suspend_cancel = false;
     bool                    suspended_cqe_held = false;
     bool                    used_send_zc = false;
+    bool                    used_fixed_buf = false;
     bool                    used_pbuf_ring = false;
     bool                    awaiting_notif = false;
     bool                    notif_done = false;
@@ -677,6 +729,7 @@ struct UringState {
         r.rearm_after_suspend_cancel = false;
         r.suspended_cqe_held = false;
         r.used_send_zc = false;
+        r.used_fixed_buf = false;
         r.used_pbuf_ring = false;
         r.awaiting_notif = false;
         r.notif_done = false;
@@ -1127,6 +1180,7 @@ struct UringState {
         caps.has_poll_multi = false;
         caps.has_accept_multishot = false;
         caps.has_recv_multishot = false;
+        caps.has_futex_wait = false;
 
         bool has_accept_op = false;
         bool has_recv_op = false;
@@ -1143,6 +1197,7 @@ struct UringState {
             };
             caps.has_send_zc = has_op(IORING_OP_SEND_ZC);
             caps.has_poll_multi = has_op(IORING_OP_POLL_ADD);
+            caps.has_futex_wait = has_op(static_cast<uint8_t>(IORING_OP_FUTEX_WAIT));
             has_accept_op = has_op(IORING_OP_ACCEPT);
             has_recv_op = has_op(IORING_OP_RECV);
         }
@@ -1299,6 +1354,13 @@ inline bool prepare_sqe_for_op(
                     ? static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())
                     : op.buf_len);
             sqe->msg_flags = MSG_NOSIGNAL;
+            if ((op.flags & kIoOpFlagFixedBuf) != 0u &&
+                st.caps.has_fixed_buffers &&
+                static_cast<uint32_t>(op.pbuf_bgid) < st.caps.fixed_buffer_capacity) {
+                sqe->ioprio = static_cast<uint16_t>(sqe->ioprio | IORING_RECVSEND_FIXED_BUF);
+                sqe->buf_index = op.pbuf_bgid;
+                req.used_fixed_buf = true;
+            }
             req.used_send_zc = true;
             st.zc_stats.send_zc_ops += 1u;
         } else {
@@ -1562,6 +1624,8 @@ void process_single_cqe(
                 st.replenish_orphan_pbuf(bgid, bid);
             }
             st.zc_stats.pbuf_enobufs_rearms += 1u;
+            SLUICE_NET_USDT_PBUF_ENOBUFS(
+                reactor.native_kq_fd(), bgid, active_ops.load(std::memory_order_relaxed));
             const PbufRingSlot* ps = st.find_pbuf(bgid);
             ms.enobufs_seen_tail = (ps != nullptr) ? ps->tail : 0u;
             st.push_enobufs_rearm(ms_idx);
@@ -1572,6 +1636,14 @@ void process_single_cqe(
         // NB-5b: Only -EOPNOTSUPP indicates lack of kernel support (disable global cap);
         // -EINVAL may be per-fd/state-specific so only downgrade this slot to single-shot.
         if ((res == -EINVAL || res == -EOPNOTSUPP) && !has_more) {
+            int32_t fallback_fd = -1;
+            if (slots != nullptr && slot_idx < slot_cap &&
+                (slots[slot_idx].flags & kSlotInUse) != 0u &&
+                slots[slot_idx].generation == slot_gen) {
+                fallback_fd = slots[slot_idx].fd;
+            }
+            SLUICE_NET_USDT_MULTISHOT_FALLBACK(
+                fallback_fd, -res, (res == -EOPNOTSUPP) ? 1u : 0u);
             if (res == -EOPNOTSUPP) {
                 if (is_accept) {
                     st.caps.has_accept_multishot = false;
@@ -1914,6 +1986,13 @@ void process_single_cqe(
     // ONLY NOW is it safe to release the caller's frame/buffer and retire the op!
     if ((cqe.flags & IORING_CQE_F_NOTIF) != 0u) {
         st.zc_stats.send_zc_notifs += 1u;
+        int32_t notif_fd = -1;
+        if (slots != nullptr && req.slot_idx < slot_cap &&
+            (slots[req.slot_idx].flags & kSlotInUse) != 0u &&
+            slots[req.slot_idx].generation == req.slot_gen) {
+            notif_fd = slots[req.slot_idx].fd;
+        }
+        SLUICE_NET_USDT_SEND_ZC_NOTIF(notif_fd, req.primary_bytes, cqe.flags);
         req.awaiting_notif = false;
         req.notif_done = true;
         if (req.primary_done) {
@@ -2004,6 +2083,11 @@ void process_single_cqe(
         }
     } else if (op->kind == IoOpKind::read) {
         if (res < 0) {
+            if (res == -ENOBUFS && req.used_pbuf_ring) {
+                SLUICE_NET_USDT_PBUF_ENOBUFS(
+                    reactor.native_kq_fd(), req.pbuf_bgid,
+                    active_ops.load(std::memory_order_relaxed));
+            }
             has_err = true;
             os_err = -res;
             local_err = detail::map_posix_errno(os_err);
@@ -2059,6 +2143,12 @@ void process_single_cqe(
             if (bytes > 0u) {
                 reactor.record_bytes_written(bytes);
             }
+        }
+    } else if (op->kind == IoOpKind::futex_wait) {
+        if (res < 0) {
+            has_err = true;
+            os_err = -res;
+            local_err = detail::map_posix_errno(os_err);
         }
     }
 
@@ -2739,6 +2829,92 @@ void Reactor::replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint3
             slots_,
             slot_cap_.load(std::memory_order_relaxed),
             bgid);
+    }
+}
+
+cxx::Status Reactor::register_fixed_buffers(cxx::Span<const IoVec> bufs) noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+    if (is_fork_poisoned()) {
+        return cxx::Error::fork_poisoned;
+    }
+    auto* st = static_cast<UringState*>(backend_state_);
+    if (st == nullptr || bufs.empty() || bufs.size() > 1024u) {
+        return cxx::Error::invalid_arg;
+    }
+    if (st->caps.has_fixed_buffers) {
+        return cxx::Error::busy;
+    }
+    constexpr std::size_t kStackIovCap = 64u;
+    struct iovec stack_iovs[kStackIovCap]{};
+    struct iovec* heap_iovs = nullptr;
+    struct iovec* iovs = stack_iovs;
+    if (bufs.size() > kStackIovCap) {
+        heap_iovs = new (std::nothrow) struct iovec[bufs.size()]{};
+        if (heap_iovs == nullptr) {
+            return cxx::Error::no_mem;
+        }
+        iovs = heap_iovs;
+    }
+    for (std::size_t i = 0u; i < bufs.size(); ++i) {
+        if (bufs[i].base == nullptr || bufs[i].len == 0u) {
+            delete[] heap_iovs;
+            return cxx::Error::invalid_arg;
+        }
+        iovs[i].iov_base = const_cast<void*>(bufs[i].base);
+        iovs[i].iov_len = bufs[i].len;
+    }
+    const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+    const int rc = sys_io_uring_register(
+        ring_fd, IORING_REGISTER_BUFFERS, iovs, static_cast<uint32_t>(bufs.size()));
+    const int err = (rc < 0) ? errno : 0;
+    delete[] heap_iovs;
+    if (rc < 0) {
+        return detail::map_posix_errno(err);
+    }
+    st->caps.has_fixed_buffers = true;
+    st->caps.fixed_buffer_capacity = static_cast<uint32_t>(bufs.size());
+    return cxx::Status::ok();
+}
+
+void Reactor::unregister_fixed_buffers() noexcept {
+    auto* st = static_cast<UringState*>(backend_state_);
+    if (st == nullptr || !st->caps.has_fixed_buffers) {
+        return;
+    }
+    // Disable new FIXED_BUF submissions immediately before quiescing in-flight ops.
+    st->caps.has_fixed_buffers = false;
+    st->caps.fixed_buffer_capacity = 0u;
+
+    const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+    if (ring_fd >= 0 && !is_fork_poisoned()) {
+        // Quiesce any in-flight FIXED_BUF requests before unregistering from kernel.
+        auto has_inflight_fixed = [&]() noexcept -> bool {
+            if (st->reqs == nullptr) {
+                return false;
+            }
+            for (uint32_t i = 0u; i < st->req_cap; ++i) {
+                if (st->reqs[i].in_use && st->reqs[i].used_fixed_buf) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (has_inflight_fixed()) {
+            (void)drain_cancel_queue();
+            (void)st->flush_sq(ring_fd);
+            while (has_inflight_fixed()) {
+                (void)drain_cancel_queue();
+                auto wd = wait_and_dispatch(5);
+                (void)drain_local_ready_queue();
+                (void)drain_cancel_queue();
+                if (!wd.has_value()) {
+                    break;
+                }
+            }
+        }
+        (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
     }
 }
 
@@ -3597,6 +3773,98 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
     return true;
 }
 
+bool Reactor::arm_futex_wait(IoOpNode* op) noexcept {
+    if (op == nullptr) {
+        return false;
+    }
+    if (!valid()) {
+        op->has_error = true;
+        op->result_err = cxx::Error::invalid_arg;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+    if (is_fork_poisoned()) {
+        op->has_error = true;
+        op->result_err = cxx::Error::fork_poisoned;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+    auto* st = static_cast<UringState*>(backend_state_);
+    // CRITICAL: NEVER allow FUTEX2_PRIVATE (0x80) for cross-process shared-memory futexes!
+    if (st == nullptr ||
+        !st->caps.has_futex_wait ||
+        op->kind != IoOpKind::futex_wait ||
+        op->buf_ptr == nullptr ||
+        (op->flags & FUTEX2_PRIVATE) != 0u) {
+        op->has_error = true;
+        op->result_err = cxx::Error::invalid_arg;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+
+    const uint32_t req_idx = st->alloc_req();
+    if (req_idx == kInvalidReq) {
+        op->has_error = true;
+        op->result_err = cxx::Error::no_mem;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
+
+    InFlightReq& req = st->reqs[req_idx];
+    req.slot_idx = kInvalidSlot;
+    req.slot_gen = 0u;
+    req.op = op;
+    req.is_read = false;
+    op->req_idx = req_idx;
+
+    const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+    struct io_uring_sqe* sqe = st->get_sqe();
+    if (sqe == nullptr) {
+        (void)st->flush_sq(ring_fd);
+        sqe = st->get_sqe();
+        if (sqe == nullptr) {
+            st->free_req(req_idx);
+            op->req_idx = kInvalidSlot;
+            op->has_error = true;
+            op->result_err = cxx::Error::busy;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            return false;
+        }
+    }
+
+    sqe->opcode = static_cast<uint8_t>(IORING_OP_FUTEX_WAIT);
+    sqe->flags = 0u; // Strictly no IOSQE_FIXED_FILE
+    sqe->fd = static_cast<int32_t>(FUTEX2_SIZE_U32); // 0x02, strictly non-private!
+    sqe->addr = reinterpret_cast<uint64_t>(op->buf_ptr);
+    sqe->addr2 = static_cast<uint64_t>(static_cast<uint32_t>(op->buf_len));
+    sqe->addr3 = static_cast<uint64_t>(FUTEX_BITSET_MATCH_ANY);
+    sqe->user_data = req.user_data;
+
+    op->reactor = this;
+    op->slot_idx = kInvalidSlot;
+    op->slot_gen = 0u;
+    op->state.store(static_cast<uint8_t>(IoOpState::armed), std::memory_order_release);
+    reactor_add(active_ops_, uint32_t{1u});
+
+    if (op->cancel_token.valid()) {
+        if (!op->cancel_reg.try_register(
+                op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
+            --st->sq_pending_tail;
+            --st->sq_unsubmitted;
+            st->free_req(req_idx);
+            op->req_idx = kInvalidSlot;
+            reactor_sub(active_ops_, uint32_t{1u});
+            op->has_error = true;
+            op->result_err = op->cancel_token.reason();
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            return false;
+        }
+    }
+
+    st->publish_sq_tail();
+    return true;
+}
+
 void Reactor::enqueue_local_ready(IoOpNode* op) noexcept {
     op->next_local = nullptr;
     if (local_ready_tail_ != nullptr) {
@@ -3954,6 +4222,11 @@ void Reactor::finalize_close_kq() noexcept {
         st->unregister_ring_fd(ring_fd);
         if (st->caps.has_fixed_files && ring_fd >= 0) {
             (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0u);
+        }
+        if (st->caps.has_fixed_buffers && ring_fd >= 0) {
+            (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+            st->caps.has_fixed_buffers = false;
+            st->caps.fixed_buffer_capacity = 0u;
         }
         st->free_pbuf_rings(ring_fd, /*unregister_kernel=*/true);
         delete[] st->mshots;

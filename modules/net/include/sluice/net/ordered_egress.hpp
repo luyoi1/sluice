@@ -4,13 +4,17 @@
 #include <sluice/cxx/committer.hpp>
 #include <sluice/cxx/coro.hpp>
 #include <sluice/cxx/span.hpp>
+#include <sluice/net/bio_transport.hpp>
+#include <sluice/net/io_uring_zc.hpp>
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/stream_socket.hpp>
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 namespace sluice {
@@ -22,10 +26,13 @@ namespace net {
  * FrameT must provide:
  *   cxx::Span<const std::byte> wire_bytes() const noexcept;
  *
+ * Optional for io_uring FIXED_BUF + SEND_ZC large-frame pipeline:
+ *   uint16_t fixed_buf_index() const noexcept;
+ *
  * Deleter must be stateless (empty), nothrow default-constructible, and nothrow destructible
  * (Erratum N4; store any pool pointer inside FrameT itself or use std::default_delete<FrameT>).
  */
-template <typename FrameT, typename Deleter = std::default_delete<FrameT>>
+template <typename FrameT, typename Deleter = std::default_delete<FrameT>, AsyncByteStream Stream = StreamSocket>
 class OrderedFrameWriter {
 public:
     using pointer_type = std::unique_ptr<FrameT, Deleter>;
@@ -45,6 +52,13 @@ public:
         active_offset_ = 0u;
     }
 
+    // Opt-in threshold for large-frame io_uring SEND_ZC (+ FIXED_BUF when FrameT exposes fixed_buf_index()).
+    // 0 disables SEND_ZC override (default, preserves legacy try_write/async_write path).
+    void set_send_zc_threshold(std::size_t threshold_bytes) noexcept {
+        send_zc_threshold_ = threshold_bytes;
+    }
+    [[nodiscard]] std::size_t send_zc_threshold() const noexcept { return send_zc_threshold_; }
+
     // Erratum N4: passes both ready_disp and done_disp to CoroManualPullBridge::start.
     [[nodiscard]] cxx::Status start(
         cxx::Engine& eng,
@@ -60,6 +74,7 @@ public:
         active_frame_.reset();
         active_offset_ = 0u;
         stream_ = nullptr;
+        loop_ = &loop;
         const cxx::Status st = bridge_.template start<&OrderedFrameWriter::on_pull_sink_trampoline>(
             eng, loop.cq_dispatcher(), loop.cq_dispatcher(), cfg, this, ready_tag, done_tag);
         if (st.has_value()) {
@@ -98,6 +113,7 @@ public:
         drain_batch = 16u;                                                                   \
     }                                                                                        \
     stream_ = &stream;                                                                       \
+    loop_ = &loop;                                                                           \
     for (;;) {                                                                               \
         if (retiring_.load(std::memory_order_acquire)) {                                     \
             co_return cxx::Error::cancelled;                                                 \
@@ -107,16 +123,41 @@ public:
         }                                                                                    \
         const cxx::CommitterDrainResult res = bridge_.drain_ready(drain_batch);              \
         /* Move handed-off frame into coroutine local so its lifetime strictly covers */     \
-        /* async_write until completion or cancellation even if close_and_begin_retire() */  \
-        /* is called concurrently. */                                                        \
+        /* async_write/WriteZcAwaiter until completion (incl. SEND_ZC NOTIF) or cancel. */   \
         if (active_frame_ != nullptr) {                                                      \
             pointer_type in_flight = std::move(active_frame_);                               \
             std::size_t off = active_offset_;                                                \
             active_offset_ = 0u;                                                             \
             const cxx::Span<const std::byte> full = in_flight->wire_bytes();                 \
             cxx::Status flush_st = cxx::Status::ok();                                        \
+            const bool use_zc_path = should_use_send_zc(full.size());                        \
             while (off < full.size()) {                                                      \
-                auto wr = co_await stream.async_write(full.subspan(off), cancel);            \
+                cxx::Expected<std::size_t, cxx::Error> wr = cxx::Error::internal;            \
+                if constexpr (std::is_base_of_v<StreamSocket, Stream>) {                     \
+                    if (use_zc_path) {                                                       \
+                        if constexpr (requires(const FrameT& f) {                            \
+                                          { f.fixed_buf_index() } noexcept                   \
+                                              -> std::convertible_to<uint16_t>;              \
+                                      }) {                                                   \
+                            if (loop.reactor().uring_capabilities().has_fixed_buffers) {     \
+                                wr = co_await WriteZcAwaiter(                                \
+                                    stream, full.subspan(off),                               \
+                                    static_cast<uint16_t>(in_flight->fixed_buf_index()),     \
+                                    cancel);                                                 \
+                            } else {                                                         \
+                                wr = co_await WriteZcAwaiter(                                \
+                                    stream, full.subspan(off), cancel);                      \
+                            }                                                                \
+                        } else {                                                             \
+                            wr = co_await WriteZcAwaiter(                                    \
+                                stream, full.subspan(off), cancel);                          \
+                        }                                                                    \
+                    } else {                                                                 \
+                        wr = co_await stream.async_write(full.subspan(off), cancel);         \
+                    }                                                                        \
+                } else {                                                                     \
+                    wr = co_await stream.async_write(full.subspan(off), cancel);             \
+                }                                                                            \
                 if (!wr) {                                                                   \
                     flush_st = wr.error();                                                   \
                     break;                                                                   \
@@ -126,6 +167,9 @@ public:
                     break;                                                                   \
                 }                                                                            \
                 off += *wr;                                                                  \
+            }                                                                                \
+            if (flush_st.has_value() && use_zc_path) {                                       \
+                ++send_zc_flush_count_;                                                      \
             }                                                                                \
             in_flight.reset();                                                               \
             if (!flush_st) {                                                                 \
@@ -160,7 +204,7 @@ public:
     template <typename Arena>
     [[nodiscard]] cxx::coro::StatusTask run_egress_loop(
         std::allocator_arg_t, Arena& /*arena*/,
-        StreamSocket& stream,
+        Stream& stream,
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
@@ -169,7 +213,7 @@ public:
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
     [[nodiscard]] cxx::coro::StatusTask run_egress_loop(
-        StreamSocket& stream,
+        Stream& stream,
         NetLoop& loop,
         cxx::coro::CancelToken cancel = {},
         uint32_t drain_batch = 16u) noexcept {
@@ -200,9 +244,22 @@ public:
     [[nodiscard]] uint64_t fast_flush_count() const noexcept { return fast_flush_count_; }
     [[nodiscard]] uint64_t ownership_handoff_count() const noexcept { return ownership_handoff_count_; }
     [[nodiscard]] uint64_t busy_retain_count() const noexcept { return busy_retain_count_; }
+    [[nodiscard]] uint64_t send_zc_flush_count() const noexcept { return send_zc_flush_count_; }
     [[nodiscard]] cxx::coro::CoroManualPullBridge<FrameT, Deleter>& bridge() noexcept { return bridge_; }
 
 private:
+    [[nodiscard]] bool should_use_send_zc(std::size_t frame_bytes) const noexcept {
+        if constexpr (std::is_base_of_v<StreamSocket, Stream>) {
+            return send_zc_threshold_ > 0u &&
+                   frame_bytes >= send_zc_threshold_ &&
+                   loop_ != nullptr &&
+                   loop_->reactor().uring_capabilities().has_send_zc;
+        } else {
+            (void)frame_bytes;
+            return false;
+        }
+    }
+
     static cxx::Status on_pull_sink_trampoline(
         uint64_t ordinal, handoff_type& handoff, OrderedFrameWriter* self) noexcept {
         return self->on_pull_sink(ordinal, handoff);
@@ -220,6 +277,16 @@ private:
         }
 
         const cxx::Span<const std::byte> bytes = handoff.value().wire_bytes();
+
+        // Large-frame io_uring SEND_ZC pipeline: hand off frame to coroutine loop so
+        // WriteZcAwaiter keeps FrameT alive across primary + NOTIF CQE barrier.
+        if (should_use_send_zc(bytes.size())) {
+            active_frame_ = handoff.take();
+            active_offset_ = 0u;
+            ++ownership_handoff_count_;
+            return cxx::Status::ok();
+        }
+
         auto wr = stream_->try_write(bytes);
 
         // 2. Fast-path synchronous flush (includes 0-byte frame per N-5).
@@ -242,12 +309,15 @@ private:
     }
 
     cxx::coro::CoroManualPullBridge<FrameT, Deleter> bridge_{};
-    StreamSocket*                                    stream_ = nullptr;
+    Stream*                                          stream_ = nullptr;
+    NetLoop*                                         loop_ = nullptr;
     pointer_type                                     active_frame_{};
     std::size_t                                      active_offset_ = 0u;
+    std::size_t                                      send_zc_threshold_ = 0u;
     uint64_t                                         fast_flush_count_ = 0u;
     uint64_t                                         ownership_handoff_count_ = 0u;
     uint64_t                                         busy_retain_count_ = 0u;
+    uint64_t                                         send_zc_flush_count_ = 0u;
     std::atomic<bool>                                egress_active_{false};
     std::atomic<bool>                                retiring_{false};
     bool                                             started_ = false;

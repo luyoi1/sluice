@@ -14,12 +14,10 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use sluice_sys::*;
-#[cfg(unix)]
-use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 use crate::error::{Result, SluiceError};
+use crate::reactor::{CqReactor, ReactorTaskHandle, TokioReactor};
 use crate::{
     ByteGate, CommitterInner, Engine, EngineInner, GateInner, GroupInner, LaneClass, LaneInner,
     Lease, OrderedCommitter, Permit, TaskGroup, TokenLane,
@@ -1131,18 +1129,26 @@ impl CqSlabInner {
     }
 }
 
-/// Cross-platform Tokio driver wrapping a Sluice `CompletionQueue` and a fixed
-/// pre-allocated `OpSlot` slab (`AsyncFd` on Unix, loopback `UdpSocket` / `Notify`
-/// on Windows).
+/// Cross-platform CQ driver wrapping a Sluice `CompletionQueue` and a fixed
+/// pre-allocated `OpSlot` slab, driven by a pluggable [`CqReactor`] (defaults
+/// to [`TokioReactor`]: persistent `AsyncFd` on Unix, loopback `UdpSocket` /
+/// `Notify` on Windows).
 pub struct TokioCqDriver {
     inner: Arc<CqSlabInner>,
-    drain_task: Option<JoinHandle<()>>,
+    drain_task: Mutex<Option<Box<dyn ReactorTaskHandle>>>,
 }
 
 impl TokioCqDriver {
-    /// Creates a new driver with a fixed `slot_capacity` slab (default e.g. 256).
-    /// Must be called from inside a Tokio runtime.
+    /// Creates a new driver with a fixed `slot_capacity` slab (default e.g. 256)
+    /// using the built-in [`TokioReactor`]. Must be called from inside a Tokio runtime.
     pub fn new(slot_capacity: usize) -> Result<Self> {
+        Self::with_reactor(slot_capacity, &TokioReactor)
+    }
+
+    /// Creates a new driver with a fixed `slot_capacity` slab backed by a custom
+    /// runtime-agnostic [`CqReactor`] (e.g. `TokioReactor`, `async-io`, or `compio`
+    /// bridge).
+    pub fn with_reactor(slot_capacity: usize, reactor: &dyn CqReactor) -> Result<Self> {
         let cap = slot_capacity.max(1);
         #[cfg(unix)]
         let wake = Arc::new(
@@ -1186,10 +1192,22 @@ impl TokioCqDriver {
 
         #[cfg(unix)]
         let drain_task = {
-            #[allow(deprecated)]
-            let fd = AsyncFd::new(wake).map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
+            struct WakeFdGuard {
+                wake_fd: Box<dyn crate::reactor::ReactorWakeFd>,
+                _wake: Arc<WakeTransport>,
+            }
+            let wake_fd = reactor
+                .register_fd(wake.as_raw_fd())
+                .map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
+            // Struct fields always drop in declaration order (`wake_fd` before `_wake`),
+            // guaranteeing epoll/kqueue deregistration precedes `close(fd)` even if the
+            // spawned future is aborted/dropped before its first poll (Unresumed state).
+            let guard = WakeFdGuard {
+                wake_fd,
+                _wake: wake,
+            };
             let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
-            tokio::spawn(async move {
+            reactor.spawn_drain(Box::pin(async move {
                 loop {
                     tokio::select! {
                         biased;
@@ -1200,12 +1218,12 @@ impl TokioCqDriver {
                             }
                             break;
                         }
-                        ready = fd.readable() => {
+                        ready = guard.wake_fd.wait_readable() => {
                             match ready {
-                                Ok(mut guard) => {
-                                    // Clear readiness FIRST so any edge arriving during
+                                Ok(()) => {
+                                    // ReactorWakeFd::wait_readable clears readiness
+                                    // BEFORE returning so any edge arriving during
                                     // drain_fd()/drain_events() triggers a fresh wakeup.
-                                    guard.clear_ready();
                                     let Some(inner) = weak_inner.upgrade() else {
                                         break;
                                     };
@@ -1217,7 +1235,7 @@ impl TokioCqDriver {
                         }
                     }
                 }
-            })
+            }))
         };
 
         #[cfg(not(unix))]
@@ -1225,7 +1243,7 @@ impl TokioCqDriver {
             let weak_inner: Weak<CqSlabInner> = Arc::downgrade(&inner);
             #[cfg(windows)]
             if let Some(udp_rx) = non_unix_rx {
-                tokio::spawn(async move {
+                reactor.spawn_drain(Box::pin(async move {
                     let mut buf = [0u8; 64];
                     loop {
                         tokio::select! {
@@ -1255,9 +1273,9 @@ impl TokioCqDriver {
                             }
                         }
                     }
-                })
+                }))
             } else {
-                tokio::spawn(async move {
+                reactor.spawn_drain(Box::pin(async move {
                     loop {
                         tokio::select! {
                             biased;
@@ -1277,12 +1295,12 @@ impl TokioCqDriver {
                             }
                         }
                     }
-                })
+                }))
             }
             #[cfg(not(windows))]
             {
                 let _ = non_unix_rx;
-                tokio::spawn(async move {
+                reactor.spawn_drain(Box::pin(async move {
                     loop {
                         tokio::select! {
                             biased;
@@ -1304,13 +1322,13 @@ impl TokioCqDriver {
                             }
                         }
                     }
-                })
+                }))
             }
         };
 
         Ok(Self {
             inner,
-            drain_task: Some(drain_task),
+            drain_task: Mutex::new(Some(drain_task)),
         })
     }
 
@@ -1502,8 +1520,13 @@ impl TokioCqDriver {
             }
             self.inner.shutdown.notify_one();
         }
-        if let Some(handle) = self.drain_task.take() {
-            let _ = handle.await;
+        if let Some(handle) = self
+            .drain_task
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.join().await;
         }
         self.inner.drain_events_inner(true);
         Ok(())
@@ -1526,8 +1549,13 @@ impl Drop for TokioCqDriver {
             w.wake();
         }
         self.inner.shutdown.notify_one();
-        if let Some(handle) = self.drain_task.take() {
-            handle.abort();
+        if let Some(mut handle) = self
+            .drain_task
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort_now();
         }
         // `slc_cq_close`, final `drain_events`, and `slc_cq_destroy` run in
         // `CqSlabInner::drop` once all futures and upgraded drain refs exit.

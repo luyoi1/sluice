@@ -870,3 +870,88 @@ async fn test_tokio_driver_concurrent_poll_vs_close_stress() {
     assert_eq!(gate.stats().unwrap().active_leases, 0);
     assert_eq!(lane.stats().unwrap().active_permits, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_custom_cq_reactor_bridge() {
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingReactor {
+        inner: TokioReactor,
+        #[cfg(unix)]
+        register_calls: Arc<AtomicUsize>,
+        spawn_calls: Arc<AtomicUsize>,
+    }
+
+    impl CqReactor for CountingReactor {
+        #[cfg(unix)]
+        fn register_fd(
+            &self,
+            fd: std::os::unix::io::RawFd,
+        ) -> std::io::Result<Box<dyn ReactorWakeFd>> {
+            self.register_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.register_fd(fd)
+        }
+
+        fn spawn_drain(
+            &self,
+            fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+        ) -> Box<dyn ReactorTaskHandle> {
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.spawn_drain(fut)
+        }
+    }
+
+    #[cfg(unix)]
+    let register_calls = Arc::new(AtomicUsize::new(0));
+    let spawn_calls = Arc::new(AtomicUsize::new(0));
+    let reactor = CountingReactor {
+        inner: TokioReactor,
+        #[cfg(unix)]
+        register_calls: Arc::clone(&register_calls),
+        spawn_calls: Arc::clone(&spawn_calls),
+    };
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+
+    let driver = TokioCqDriver::with_reactor(32, &reactor).unwrap();
+    assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
+    #[cfg(unix)]
+    assert_eq!(
+        register_calls.load(Ordering::SeqCst),
+        1,
+        "wake fd must be registered persistently exactly once"
+    );
+
+    // Exercise multiple async wakeups over the single persistent ReactorWakeFd.
+    for i in 0..8u32 {
+        let lease = driver
+            .acquire_lease(&gate, 32, LaneClass::Fast, i)
+            .await
+            .unwrap();
+        let permit = driver
+            .acquire_permit(&lane, LaneClass::Fast, i)
+            .await
+            .unwrap();
+        driver.sleep_ms(&eng, 2).await.unwrap();
+        drop(permit);
+        drop(lease);
+    }
+
+    #[cfg(unix)]
+    assert_eq!(
+        register_calls.load(Ordering::SeqCst),
+        1,
+        "zero per-wake fd re-registration"
+    );
+    driver.close().await.unwrap();
+}
+

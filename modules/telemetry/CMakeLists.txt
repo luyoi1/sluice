@@ -13,6 +13,9 @@ target_include_directories(sluice_telemetry
 )
 target_compile_features(sluice_telemetry INTERFACE cxx_std_17)
 target_link_libraries(sluice_telemetry INTERFACE Sluice::cxx)
+if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(sluice_telemetry INTERFACE SLUICE_ENABLE_USDT=1)
+endif()
 
 # Install/export strictly when SLUICE_INSTALL is ON (or undefined in standalone builds)
 if(NOT DEFINED SLUICE_INSTALL OR SLUICE_INSTALL)
@@ -194,6 +197,18 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(telemetry_v130 PROPERTIES LABELS "mod_telemetry")
     _sluice_telemetry_set_win_dll_path(telemetry_v130)
 
+    add_executable(test_telemetry_module_usdt tests/test_telemetry_module_usdt.cc)
+    target_link_libraries(test_telemetry_module_usdt PRIVATE Sluice::telemetry)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../control/include/sluice/control/circuit_breaker.hpp")
+        target_include_directories(test_telemetry_module_usdt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../control/include")
+        target_compile_definitions(test_telemetry_module_usdt PRIVATE SLUICE_TELEMETRY_TEST_HAS_CONTROL=1)
+    endif()
+    target_compile_definitions(test_telemetry_module_usdt PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    _sluice_telemetry_no_exc_opts(test_telemetry_module_usdt)
+    add_test(NAME telemetry_module_usdt COMMAND test_telemetry_module_usdt)
+    set_tests_properties(telemetry_module_usdt PROPERTIES LABELS "mod_telemetry")
+    _sluice_telemetry_set_win_dll_path(telemetry_module_usdt)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(
@@ -203,5 +218,29 @@ if(SLUICE_BUILD_TESTS)
                     --analyzer "${CMAKE_SOURCE_DIR}/tools/sluice_trace_analyze.py"
         )
         set_tests_properties(telemetry_pftrace_cli PROPERTIES LABELS "mod_telemetry")
+
+        set(_slc_usdt_expect_active 0)
+        if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            set(_slc_usdt_expect_active 1)
+        endif()
+        add_test(
+            NAME telemetry_module_usdt_symbols
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_module_usdt_binary.py"
+                    --header "${CMAKE_CURRENT_SOURCE_DIR}/include/sluice/telemetry/module_usdt.hpp"
+                    --binary "$<TARGET_FILE:test_telemetry_module_usdt>"
+                    --expect-active "${_slc_usdt_expect_active}"
+        )
+        set_tests_properties(telemetry_module_usdt_symbols PROPERTIES LABELS "mod_telemetry")
+
+        if(EXISTS "${CMAKE_SOURCE_DIR}/tools/ebpf/check_ebpf_probes.py")
+            add_test(
+                NAME telemetry_ebpf_probes
+                COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_SOURCE_DIR}/tools/ebpf/check_ebpf_probes.py"
+                        --repo-root "${CMAKE_SOURCE_DIR}"
+            )
+            set_tests_properties(telemetry_ebpf_probes PROPERTIES LABELS "mod_telemetry")
+        endif()
     endif()
 endif()

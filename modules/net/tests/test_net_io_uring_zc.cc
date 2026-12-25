@@ -1,6 +1,7 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -154,17 +155,48 @@ void test_write_zc_timeout_and_env_cancel(
         TcpStream c;
         setup_pair(loop, listener, s, c);
 
-        static std::byte fill[65536]{};
-        bool filled = false;
-        for (int i = 0; i < 512; ++i) {
-            auto r = c.try_write(cxx::Span<const std::byte>(fill, sizeof(fill)));
-            if (!r && r.error() == cxx::Error::busy) {
-                filled = true;
-                break;
+        // Shrink both socket buffers and pump until zero bytes can be written across two
+        // consecutive 25 ms intervals (on macOS XNU loopback, the peer's initial SYN-ACK
+        // receive window must be completely filled before steady-state zero-window EAGAIN).
+        (void)c.set_sndbuf(8192);
+        (void)s.set_rcvbuf(8192);
+
+        static std::byte fill[16384]{};
+        bool saturated = false;
+        int quiet_intervals = 0;
+        for (int round = 0; round < 64; ++round) {
+            std::size_t wrote_this_round = 0u;
+            for (int i = 0; i < 4096; ++i) {
+                auto r = c.try_write(cxx::Span<const std::byte>(fill, sizeof(fill)));
+                if (r.has_value()) {
+                    wrote_this_round += *r;
+                    continue;
+                }
+                if (r.error() != cxx::Error::busy) {
+                    NET_TEST_CHECK(false);
+                }
+                auto r_small = c.try_write(cxx::Span<const std::byte>(fill, 256u));
+                if (r_small.has_value()) {
+                    wrote_this_round += *r_small;
+                    continue;
+                }
+                if (r_small.error() == cxx::Error::busy) {
+                    break;
+                }
+                NET_TEST_CHECK(false);
             }
-            NET_TEST_CHECK(r.has_value());
+            if (wrote_this_round == 0u) {
+                if (++quiet_intervals >= 2) {
+                    saturated = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            } else {
+                quiet_intervals = 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
-        NET_TEST_CHECK(filled);
+        NET_TEST_CHECK(saturated);
 
         // Path 2: Timeout fires while WriteZcAwaiter is suspended on full send buffer.
         {

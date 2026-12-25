@@ -26,9 +26,9 @@ extern "C" {
 #endif
 
 #define SLC_VERSION_MAJOR               1u
-#define SLC_VERSION_MINOR               3u
+#define SLC_VERSION_MINOR               4u
 #define SLC_VERSION_PATCH               0u
-#define SLC_VERSION_STRING              "1.3.0"
+#define SLC_VERSION_STRING              "1.4.0"
 
 #define SLC_ABI_VERSION_1               0x00010000u
 #define SLC_ABI_VERSION_1_1             0x00010100u
@@ -165,7 +165,11 @@ typedef void (*slc_cq_wake_fn_t)(void* wake_ctx);
 
 /* Caller-provided inline storage for zero-malloc async op (alignment 8, 256B) */
 typedef struct slc_op_storage_s {
+#if defined(_MSC_VER) && defined(_M_IX86)
+    __declspec(align(8)) uint64_t opaque[32];
+#else
     uint64_t opaque[32];
+#endif
 } slc_op_storage_t;
 
 typedef struct slc_cq_options_s {

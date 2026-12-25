@@ -232,6 +232,27 @@ python3 tools/sluice_trace_analyze.py /tmp/sluice_trace.json \
    - **Batch / offline**: Feed `slc_trace_event_t` arrays into `sluice::telemetry::PftraceBuilder` (`add_events()`, `record_gate_stats()`, `record_lane_stats()`) and write `builder.build()` to disk.
    - **Continuous `O(1)`-memory streaming**: Use `sluice::telemetry::PftraceStreamWriter` (`record_trace_event()`, `record_gate_stats()`, `record_net_loop_stats()`, etc.) on your observer thread (never inside `IN_WAKE_FN` / callbacks).
 
-### Step 5: Optional Linux USDT Control-Plane Probes
+### Step 5: Optional Linux USDT Probes & Offline `bpftrace` Runbook (`tools/ebpf/`)
 
-When built with `-DSLUICE_ENABLE_USDT=ON`, attach `bpftrace` or `perf probe` to low-frequency anomaly probes on `libsluice.so.1` under provider `sluice` (e.g., `sluice:gate_overloaded`, `sluice:deadline_exceeded`, `sluice:cancel_trigger`, `sluice:committer_sink_error`, `sluice:trace_ring_drop`, `sluice:gate_budget_changed`, `sluice:lane_limit_changed`) to alert on backpressure anomalies in production without enabling full `TraceRing` capture.
+When built with `-DSLUICE_ENABLE_USDT=ON` (default `OFF`, zero writable globals, zero semaphores), Sluice emits `.note.stapsdt` ELF notes on low-frequency anomaly paths:
+- **Core (`libsluice.so.1`, provider `sluice`, 11 probes)**: `gate_overloaded`, `deadline_exceeded`, `cancel_trigger`, `committer_sink_error`, `trace_ring_drop`, `gate_budget_changed`, `lane_limit_changed`, `lane_overloaded`, `timer_armed`, `timer_cancelled`, `timer_fired`.
+- **Opt-In Modules (`modules/telemetry/include/sluice/telemetry/module_usdt.hpp`, 7 probes)**: `sluice_net:{pbuf_enobufs,multishot_fallback,send_zc_notif}`, `sluice_ipc:{slab_alloc_exhausted,slab_orphan_reclaimed}`, and `sluice_control:{breaker_tripped,codel_shed}`. *(Note: for header-only `Sluice::control`, compile all TUs sharing `CircuitBreaker`/`PriorityLoadShedder` with consistent `-DSLUICE_ENABLE_USDT` flags.)*
+
+Run the bundled offline `bpftrace` scripts under `tools/ebpf/` against a running process or shared library:
+
+```bash
+# 1. ByteGate overload & budget-change heatmap
+sudo bpftrace tools/ebpf/bytegate_heatmap.bt /path/to/libsluice.so.1
+
+# 2. OrderedCommitter sink-error / cancellation HOL triage
+sudo bpftrace tools/ebpf/committer_hol.bt /path/to/libsluice.so.1
+
+# 3. io_uring PBUF_RING ENOBUFS & multishot fallback monitor
+sudo bpftrace tools/ebpf/uring_enobufs.bt <target_pid>  # or 0 for all processes
+```
+
+### Step 6: `v1.4.0` Module Diagnostics (`ShmSlabPool`, `BioTransportAdapter`, `BroadcastChannel`)
+
+- **`ShmSlabPool` orphan slots after peer `SIGKILL`**: If `try_alloc()` returns `Error::busy` (`slab_alloc_exhausted`) after a worker crashes, detect death via `PeerLivenessProbe` and invoke `ShmSlabPool::reclaim_dead_peer_slots(dead_role)` (or `ShmCreditLedger::reclaim_dead_peer(dead_role)`), which bumps slot generations and returns leaked `ByteGate` credit atomically.
+- **`BioTransportAdapter` stalled TLS handshake / missing `close_notify`**: Always drain `try_flush_pending()` / `async_flush_pending()` before closing the underlying `StreamSocket`; partial ciphertext writes are staged in `tx_stage_` and flushed prior to pulling new ciphertext from the external Memory-BIO.
+- **`BroadcastChannel<T, Cap>` subscriber lag**: Slow subscribers that fall more than `Cap` messages behind receive a bounded lag error instead of stalling the publisher or allocating unbounded memory; increase `Cap` or shed/re-sync lagged subscribers.

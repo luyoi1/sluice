@@ -2,6 +2,7 @@
 #include <sluice/ipc/peer_liveness.hpp>
 #include <sluice/ipc/shm_region.hpp>
 #include <sluice/ipc/shm_ring.hpp>
+#include <sluice/ipc/shm_slab.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,12 +18,20 @@ struct slc_ipc_ring_s {
     sluice::ipc::ShmRing ring;
 };
 
+struct slc_ipc_slab_s {
+    sluice::ipc::ShmSlabPool pool;
+};
+
+static_assert(sizeof(slc_ipc_buf_desc_t) == sizeof(sluice::ipc::ShmBufDesc),
+              "slc_ipc_buf_desc_t must match ShmBufDesc (24B)");
+
 namespace {
 
 constexpr uint32_t kKnownConfigFlags =
     SLC_IPC_FLAG_SHARED_FUTEX |
     SLC_IPC_FLAG_PEER_LIVENESS |
-    SLC_IPC_FLAG_EVENTFD_WAKE;
+    SLC_IPC_FLAG_EVENTFD_WAKE |
+    SLC_IPC_FLAG_URING_FUTEX;
 
 [[nodiscard]] inline bool decode_role(uint32_t role, sluice::ipc::PeerRole& out) noexcept {
     if (role == SLC_IPC_ROLE_PRODUCER) {
@@ -34,6 +43,17 @@ constexpr uint32_t kKnownConfigFlags =
         return true;
     }
     return false;
+}
+
+[[nodiscard]] inline sluice::ipc::ShmBufDesc from_c_desc(const slc_ipc_buf_desc_t& c) noexcept {
+    sluice::ipc::ShmBufDesc d{};
+    d.pool_id = c.pool_id;
+    d.slot_idx = c.slot_idx;
+    d.generation = c.generation;
+    d.flags = c.flags;
+    d.offset = c.offset;
+    d.length = c.length;
+    return d;
 }
 
 [[nodiscard]] inline bool decode_shm_mode(uint32_t mode, sluice::ipc::ShmMode& out) noexcept {
@@ -61,7 +81,7 @@ constexpr uint32_t kKnownConfigFlags =
 extern "C" {
 
 uint32_t slc_ipc_abi_version(void) {
-    return SLC_IPC_ABI_VERSION_1_0;
+    return SLC_IPC_ABI_VERSION_1_1;
 }
 
 uint64_t slc_ipc_required_bytes(uint64_t data_capacity) {
@@ -176,6 +196,7 @@ slc_err_t slc_ipc_ring_init(
     cpp_cfg.enable_shared_futex = (cfg->flags & SLC_IPC_FLAG_SHARED_FUTEX) != 0u;
     cpp_cfg.enable_peer_liveness = (cfg->flags & SLC_IPC_FLAG_PEER_LIVENESS) != 0u;
     cpp_cfg.enable_eventfd_wake = (cfg->flags & SLC_IPC_FLAG_EVENTFD_WAKE) != 0u;
+    cpp_cfg.enable_uring_futex = (cfg->flags & SLC_IPC_FLAG_URING_FUTEX) != 0u;
 
     auto exp = sluice::ipc::ShmRing::init(static_cast<std::byte*>(base), bytes, cpp_cfg);
     if (!exp.has_value()) {
@@ -429,6 +450,174 @@ slc_err_t slc_ipc_ring_reset_epoch(slc_ipc_ring_t ring) {
         return SLC_ERR_INVALID_ARG;
     }
     return map_status(ring->ring.reset_epoch());
+}
+
+/* ---- SLUICE_IPC_1.1 Shared-Memory Slab Pool (10 symbols) ---- */
+
+uint64_t slc_ipc_slab_required_bytes(uint32_t slot_bytes, uint32_t slot_count) {
+    return sluice::ipc::ShmSlabPool::required_bytes(slot_bytes, slot_count);
+}
+
+slc_err_t slc_ipc_slab_init(
+    void* base, size_t bytes, const slc_ipc_slab_config_t* cfg, slc_ipc_slab_t* out) {
+    if (out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+    if (base == nullptr || cfg == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (cfg->struct_size != sizeof(slc_ipc_slab_config_t)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    if (cfg->reserved != 0u) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::ipc::ShmSlabConfig cpp_cfg{};
+    cpp_cfg.pool_id = cfg->pool_id;
+    cpp_cfg.slot_bytes = cfg->slot_bytes;
+    cpp_cfg.slot_count = cfg->slot_count;
+    cpp_cfg.flags = cfg->flags;
+    auto exp = sluice::ipc::ShmSlabPool::init(static_cast<std::byte*>(base), bytes, cpp_cfg);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    auto* handle = new (std::nothrow) slc_ipc_slab_s{std::move(*exp)};
+    if (handle == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    *out = handle;
+    return SLC_OK;
+}
+
+slc_err_t slc_ipc_slab_attach(void* base, size_t bytes, slc_ipc_slab_t* out) {
+    if (out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out = nullptr;
+    if (base == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    auto exp = sluice::ipc::ShmSlabPool::attach(static_cast<std::byte*>(base), bytes);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    auto* handle = new (std::nothrow) slc_ipc_slab_s{std::move(*exp)};
+    if (handle == nullptr) {
+        return SLC_ERR_NO_MEM;
+    }
+    *out = handle;
+    return SLC_OK;
+}
+
+void slc_ipc_slab_destroy(slc_ipc_slab_t slab) {
+    delete slab;
+}
+
+slc_err_t slc_ipc_slab_try_alloc(
+    slc_ipc_slab_t slab,
+    uint32_t owner_role,
+    uint32_t length,
+    uint32_t flags,
+    slc_ipc_buf_desc_t* out_desc,
+    void** out_ptr) {
+    if (slab == nullptr || out_desc == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::ipc::PeerRole role = sluice::ipc::PeerRole::producer;
+    if (!decode_role(owner_role, role)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    std::memset(out_desc, 0, sizeof(*out_desc));
+    if (out_ptr != nullptr) {
+        *out_ptr = nullptr;
+    }
+    sluice::cxx::Span<std::byte> slice{};
+    auto exp = slab->pool.try_alloc(role, length, flags, slice, 0u);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    out_desc->pool_id = exp->pool_id;
+    out_desc->slot_idx = exp->slot_idx;
+    out_desc->generation = exp->generation;
+    out_desc->flags = exp->flags;
+    out_desc->offset = exp->offset;
+    out_desc->length = exp->length;
+    if (out_ptr != nullptr) {
+        *out_ptr = static_cast<void*>(slice.data());
+    }
+    return SLC_OK;
+}
+
+slc_err_t slc_ipc_slab_resolve(
+    slc_ipc_slab_t slab, const slc_ipc_buf_desc_t* desc, void** out_ptr) {
+    if (slab == nullptr || desc == nullptr || out_ptr == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    *out_ptr = nullptr;
+    auto exp = slab->pool.resolve(from_c_desc(*desc));
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    *out_ptr = static_cast<void*>(exp->data());
+    return SLC_OK;
+}
+
+slc_err_t slc_ipc_slab_retain(slc_ipc_slab_t slab, const slc_ipc_buf_desc_t* desc) {
+    if (slab == nullptr || desc == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return map_status(slab->pool.retain(from_c_desc(*desc)));
+}
+
+slc_err_t slc_ipc_slab_release(slc_ipc_slab_t slab, const slc_ipc_buf_desc_t* desc) {
+    if (slab == nullptr || desc == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    return map_status(slab->pool.release(from_c_desc(*desc)));
+}
+
+slc_err_t slc_ipc_slab_reclaim_dead_peer(
+    slc_ipc_slab_t slab, uint32_t dead_role, uint32_t* out_reclaimed) {
+    if (slab == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::ipc::PeerRole role = sluice::ipc::PeerRole::producer;
+    if (!decode_role(dead_role, role)) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    auto exp = slab->pool.reclaim_dead_peer_slots(role);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    if (out_reclaimed != nullptr) {
+        *out_reclaimed = *exp;
+    }
+    return SLC_OK;
+}
+
+slc_err_t slc_ipc_slab_stats(slc_ipc_slab_t slab, slc_ipc_slab_stats_t* out) {
+    if (slab == nullptr || out == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    if (out->struct_size != sizeof(slc_ipc_slab_stats_t)) {
+        return SLC_ERR_ABI_MISMATCH;
+    }
+    auto exp = slab->pool.stats();
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    std::memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(slc_ipc_slab_stats_t);
+    out->pool_id = exp->pool_id;
+    out->slot_bytes = exp->slot_bytes;
+    out->slot_count = exp->slot_count;
+    out->active_slots = exp->active_slots;
+    out->epoch = exp->epoch;
+    out->alloc_count = exp->alloc_count;
+    out->release_count = exp->release_count;
+    out->reclaim_count = exp->reclaim_count;
+    return SLC_OK;
 }
 
 } /* extern "C" */

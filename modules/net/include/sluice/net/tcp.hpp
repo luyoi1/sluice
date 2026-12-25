@@ -163,6 +163,13 @@ public:
             (void)SocketApi::close_raw(sr.fd, close_err);
             return reg.error();
         }
+        if (opts.iocp_accept_depth > 1u) {
+            const cxx::Status dst = loop.reactor().configure_accept_depth(*reg, gen, opts.iocp_accept_depth);
+            if (!dst) {
+                (void)loop.reactor().close_fd(*reg, gen);
+                return dst.error();
+            }
+        }
         TcpListener l{};
         l.loop_ = &loop;
         l.fd_ = sr.fd;

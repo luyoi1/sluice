@@ -29,3 +29,14 @@ EXPORTS
     slc_ipc_ring_touch_heartbeat
     slc_ipc_ring_mark_peer_dead
     slc_ipc_ring_reset_epoch
+    slc_ipc_slab_required_bytes
+    slc_ipc_slab_init
+    slc_ipc_slab_attach
+    slc_ipc_slab_destroy
+    slc_ipc_slab_try_alloc
+    slc_ipc_slab_resolve
+    slc_ipc_slab_retain
+    slc_ipc_slab_release
+    slc_ipc_slab_reclaim_dead_peer
+    slc_ipc_slab_stats
+

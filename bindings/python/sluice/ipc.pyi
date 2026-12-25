@@ -10,14 +10,18 @@ from typing import Optional
 
 from ._ipc_ext import (
     FrameView as FrameView,
+    IpcSlabStatsDict as IpcSlabStatsDict,
     IpcStatsDict as IpcStatsDict,
     Reservation as Reservation,
     ShmRegion as ShmRegion,
     ShmRing as ShmRing,
+    ShmSlabPool as ShmSlabPool,
+    SlabBuffer as SlabBuffer,
 )
 
 HAS_IPC_EXT: bool
 
+BUF_DESC_BYTES: int
 SHM_HANDSHAKE_MAGIC: int
 SHM_HANDSHAKE_VERSION: int
 SHM_HANDSHAKE_BYTES: int
@@ -36,6 +40,12 @@ class IpcFlag(IntFlag):
     SHARED_FUTEX = 2
     PEER_LIVENESS = 4
     EVENTFD_WAKE = 8
+    URING_FUTEX = 16
+
+class SlabBufFlag(IntFlag):
+    READONLY = 1
+    DLPACK_TENSOR = 2
+    ARROW_IPC = 4
 
 class LivenessFlag(IntFlag):
     PRODUCER_REGISTERED = 1
@@ -52,6 +62,7 @@ class HandshakeFlag(IntFlag):
 
 def ipc_abi_version() -> int: ...
 def ipc_required_bytes(data_capacity: int) -> int: ...
+def ipc_slab_required_bytes(slot_bytes: int, slot_count: int) -> int: ...
 
 @dataclass(frozen=True)
 class ShmHandshakeMsg:

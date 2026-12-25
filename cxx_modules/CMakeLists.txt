@@ -89,6 +89,10 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
         CXX_SCAN_FOR_MODULES ON
     )
 
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /utf-8)
+    endif()
+
     if(SLUICE_CXX_MODULES_NO_EXCEPTIONS)
         if(MSVC)
             target_compile_options(${target_name} PUBLIC /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
@@ -107,7 +111,7 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
         )
         if(NOT export_set STREQUAL "SluiceTargets")
             install(EXPORT ${export_set}
-                FILE "SluiceTargets-${export_name}.cmake"
+                FILE "SluiceModuleTargets-${export_name}.cmake"
                 NAMESPACE Sluice::
                 DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Sluice"
             )
@@ -124,7 +128,7 @@ _sluice_configure_cxx_module_target(sluice_module_coro Sluice::module_coro modul
 target_link_libraries(sluice_module_coro PUBLIC Sluice::module Sluice::cxx_coro)
 
 # 3. Optional layered modules (activated strictly when SLUICE_BUILD_MODULE_*=ON;
-#    each exported into its own SluiceTargets-module_<mod>.cmake to avoid polluting SluiceTargets)
+#    each exported into its own SluiceModuleTargets-module_<mod>.cmake to avoid polluting SluiceTargets)
 if(SLUICE_BUILD_MODULE_CONTROL AND TARGET Sluice::control)
     _sluice_configure_cxx_module_target(sluice_module_control Sluice::module_control module_control SluiceTargetsModuleControl "sluice_control.cppm")
     target_link_libraries(sluice_module_control PUBLIC Sluice::module Sluice::control)

@@ -555,7 +555,7 @@ jobs:
             python3 "$checker" --self-test
           done
 
-      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (10)
+      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (11)
         run: |
           for checker in \
             modules/micro/formal/check_micro_deque.py \
@@ -566,6 +566,7 @@ jobs:
             modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py \
             modules/coro_ext/formal/check_coro_scope_lifecycle.py \
             modules/coro_ext/formal/check_coro_combinators.py \
+            modules/coro_ext/formal/check_coro_broadcast.py \
             modules/control/formal/check_control_fsm.py \
             modules/ipc/formal/check_ipc_ring.py; do
             echo "=== Running $checker ==="
@@ -576,12 +577,15 @@ jobs:
       - name: Sensitive Term Hygiene Scan
         run: python3 tests/scripts/hygiene_scan.py
 
-      - name: C++ & Opt-In Module Header Direct-Include & DAG Hygiene Checks
+      - name: C++ & Opt-In Module Header Direct-Include, eBPF & USDT Hygiene Checks
         run: |
           python3 tests/scripts/check_cxx_includes.py
           python3 modules/micro/tests/check_micro_includes.py
           python3 modules/net/tests/check_net_includes.py
           python3 modules/control/tests/check_control_includes.py
+          python3 modules/ipc/tests/check_ipc_includes.py
+          python3 tools/ebpf/check_ebpf_probes.py
+          python3 modules/telemetry/tests/check_module_usdt_binary.py --header modules/telemetry/include/sluice/telemetry/module_usdt.hpp
 
       - name: Documentation Metric Consistency Gate
         run: |

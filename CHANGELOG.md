@@ -5,9 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (v1.1.0-dev)
+## [Unreleased]
 
-Strictly additive `v1.1.0` development wave on **`SOVERSION 1`** (`SLUICE_1.9`, **100** exported C99 symbols, `MACHO_CURRENT_VERSION 1.9.0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`; zero breaking changes against the frozen `v1.0.0` GA `libabigail` baseline).
+## [1.4.0] - 2026-12-25
+
+Strictly additive `v1.4.0` release on **`SOVERSION 1`** (`SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; `libsluice_ipc` **1.1** with **39** C99 exports, +10 additive symbols).
+
+### Added
+- **Networking (`modules/net`)**: Added `IORING_OP_FUTEX_WAIT` wakeup bridge, zero-dep Memory-BIO `BioTransportAdapter` (`<sluice/net/bio_transport.hpp>`), `BasicHttpEndpointServer<Stream>` (`HttpEndpointServer` alias for `StreamSocket`), `IORING_REGISTER_BUFFERS` (`FIXED_BUF`) + `SEND_ZC`, persistent `EPOLLET` fast path, and UDP batching (`recvmmsg`/`sendmmsg`).
+- **IPC (`modules/ipc`, `libsluice_ipc 1.1`, 39 C99 symbols)**: Added zero-copy `ShmSlabPool`, `ShmCreditLedger`, `ShmShardedChannel`, `NativeWakeEvent`, and `ShmRingNetBridge` (`IORING_OP_FUTEX_WAIT`), plus 10 additive C99 symbols (`SLC_IPC_ABI_VERSION_1_1`).
+- **Micro & Coro Extensions (`modules/micro`, `modules/coro_ext`, `modules/control`)**: Added NUMA-local work-stealing, P2300 `MicroScheduler`, telemetry histogram adapter, `BroadcastChannel`, `Oneshot`, `AsyncErrScope`, `BoundedAsyncScope` (with BFS checker; **20** formal BFS checkers total), and `CircuitBreaker` slow-call threshold + HalfOpen warmup ramp.
+- **Telemetry & eBPF (`modules/telemetry`, `tools/ebpf/`)**: Added 7 opt-in zero-global module USDT probes (`11` Core + `7` module probes) and eBPF diagnostic scripts (`check_ebpf_probes.py`).
+- **Python & Rust Bindings (`bindings/python/`, `bindings/rust/`)**: Added Python `ShmSlabPool` DLPack/Arrow bindings, `anyio` adapter, PEP 734 subinterpreter example, and Python 3.15 `abi3t` conditional guard; added Rust runtime-agnostic `CqReactor` trait and `ShmSlabPool`/`ShmShardedChannel` in `sluice-ipc`.
+- **Cross-Platform Stabilization**: Fixed macOS `arm64` `shm_open` variadic FFI ABI in `sluice-ipc`, `SluiceModuleTargets-*.cmake` export isolation for C++20 named modules, Win32 x86 `slc_op_storage_t` 8-byte stack alignment, and Bazel/Homebrew `v1.4.0` manifests.
+
+## [1.3.0] - 2026-12-25
+
+Strictly additive `v1.3.0` release on **`SOVERSION 1`** introducing **`SLUICE_1.10`** (+2 symbols, **102** total Core exports, `MACHO_CURRENT_VERSION 1.10.0`; `libsluice_ipc 1.0`, **29** symbols).
+
+### Added
+- **Core `SLUICE_1.10` ABI (+2 symbols, 102 total)**: Added `slc_gate_release_batch` and `slc_lane_release_permit_batch` for amortized batch resource release, lock-free Seqlock overwrite-oldest flight-recorder `TraceRing`, and `SLUICE_1.9 -> 1.10` compatibility gate.
+- **C++ Header Split & Opt-In C++20 Named Modules (`cxx_modules/`)**: Split `coro` and `asio` headers into modular sub-headers (**28** checked C++ headers), added `execution_coro.hpp` bridge, `SLUICE_1.10` C++ wrappers, and opt-in C++20 Named Modules (`-DSLUICE_BUILD_CXX_MODULES=ON`).
+- **Module & Binding Expansions**:
+  - `modules/micro`: Batch-release `ShardedByteCache` leases via `slc_gate_release_batch`.
+  - `modules/control`: Added `PidPolicy`, `CommitterIngressController`, `PriorityLoadShedder`, `TenantConcurrencyQuota`, and `try_acquire_ex`.
+  - `modules/coro_ext`: Added resilience combinators, concurrent stream buffers, `select` bridges, and BFS checker (**19** BFS checkers).
+  - `modules/telemetry`: Added zero-alloc `LiveTraceAnalyzer` and flight-recorder OTLP/Perfetto exponential histograms.
+  - `bindings/rust/` & `bindings/python/`: Bound `SLUICE_1.10` batch release & flight recorder; added `sluice-tower` middleware crate and Python `LiveTraceAnalyzer`/v1.3 control bindings.
+
+## [1.2.0] - 2026-12-25
+
+Zero-Core-ABI-change (`SLUICE_1.9`, 100 Core exports) release introducing `libsluice_ipc 1.0` (29 C99 symbols), pure-Rust `sluice-ipc`, pure-C11 Python `_ipc_ext`, and package-manager manifests.
+
+### Added
+- **`libsluice_ipc 1.0` & 3-Language Interop (`modules/ipc`, `bindings/{python,rust}/`)**: Added 29-symbol C99 facade (`ipc_c.h`), `pad3` OS peer liveness (`PeerLivenessProbe`), 48B `ShmHandshake`, `IpcWakeChannel`, Anti-HOL pump, pure-Rust `sluice-ipc` crate, pure-C11 Python `_ipc_ext` with zero-dep Arrow/DLPack support, Net×IPC Seam 2 integration test, and C++/Python/Rust 3-language zero-copy interop suite.
+- **Core, Micro & Net Performance**: Split CQ Zone 1 cache lines, lock-free open `GroupCore` finish, `>1024` CPU affinity, slot `TaskNode` cache; `MicroPool` Park/Wake BFS, sharded `api_state`, cgroup quota, `BoundedSpscQueue`; `UdsStream` `SCM_RIGHTS` fd passing, 65535 multishot slots, `REGISTER_RING_FDS`, and native `io_uring` `writev`.
+- **Rust & Packaging**: Added `'static` `OwnedLease`/`OwnedPermit`/`OpAttrs` in `sluice`; added Bazel (`BUILD.bazel`/`MODULE.bazel`), Nix flake, Homebrew formula, and PyPI/crates.io OIDC workflows.
+
+## [1.1.1] - 2026-12-25
+
+Zero-ABI hardening release (`SLUICE_1.9`, 100 exports) focused on performance, formal verification, fuzzing, and operational readiness.
+
+### Fixed & Hardened
+- **Core, IPC & Net**: O(1) committer active watch lists, lock-free track/timer quiesce, Win32 `ResetEvent`, `SLUICE_1.9` fuzz/OOM tests; dropped redundant SPSC RMWs in `ShmRing`, added `reserve_leased`, Dekker BFS, and `fuzz_shm_ring_untrusted`; completed `WriteZcAwaiter` timeout/env contract and Multishot/`SEND_ZC` BFS.
+- **C++, Python, Rust & Ops**: Hardened P2300R10 execution interop, Win32 relay `WAIT_FAILED`/drain handling, Rust `GateAcquireFuture` re-poll and vendored cross-compile forwarding; added CycloneDX SBOM generator (`tools/generate_sbom.py`), `mod-ipc`/release/scorecard workflows, and component selection/troubleshooting guides.
+
+## [1.1.0] - 2026-12-25
+
+Strictly additive `v1.1.0` release on **`SOVERSION 1`** (`SLUICE_1.9`, **100** exported C99 symbols, `MACHO_CURRENT_VERSION 1.9.0`, `MACHO_COMPATIBILITY_VERSION 1.0.0`; zero breaking changes against the frozen `v1.0.0` GA `libabigail` baseline).
 
 ### Added
 - **Wave 1 — Core `SLUICE_1.9` ABI (+5 symbols, 100 total), Modern `io_uring`, MicroPool Idle-First & Win32 High-Res Timer**:

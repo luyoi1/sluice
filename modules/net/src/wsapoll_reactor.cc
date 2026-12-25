@@ -589,6 +589,12 @@ cxx::Status backend_on_register_fd(Reactor& /*r*/, ReactorBackend* b,
     return cxx::Status::ok();
 }
 
+cxx::Status backend_configure_accept_depth(Reactor& /*r*/, ReactorBackend* /*b*/,
+                                           uint32_t /*slot_idx*/, uint32_t /*gen*/,
+                                           FdSlot& /*slot*/, uint16_t /*depth*/) noexcept {
+    return cxx::Status::ok();
+}
+
 cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen) noexcept {
     FdSlot* const slot = r.get_slot(slot_idx, gen);
     if (slot == nullptr || b == nullptr) {

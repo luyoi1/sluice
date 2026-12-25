@@ -713,40 +713,66 @@ atexit.register(_on_exit)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop bridge GC check")
     def test_proactor_bridge_no_strong_cycle_after_wakeup(self) -> None:
+        from sluice.asyncio import _Win32ProactorRelay
+
         async def _run() -> None:
             with Engine(compute_threads=1) as eng:
                 ac = AsyncCompletionQueue()
                 self.assertIsNotNone(ac._proactor_bridge)
                 bridge = ac._proactor_bridge
-                bridge_thread = bridge._thread
+                assert bridge is not None
+                shard = bridge._shard
+                self.assertIsNotNone(shard)
+                assert shard is not None
+                relay_thread = shard._thread
+                self.assertIsNotNone(relay_thread)
+                entry_id = bridge._entry_id
                 r_ac = weakref.ref(ac)
                 r_bridge = weakref.ref(bridge)
 
-                # Trigger at least one wakeup so _wait_loop runs past owner = owner_ref().
+                # Trigger at least one wakeup so _relay_loop runs past owner = entry.owner_ref().
                 await ac.sleep_ms(eng, 1)
                 await asyncio.sleep(0)
 
-                # Drop ac WITHOUT close(): bridge thread must not retain strong ref to ac.
+                # Drop ac WITHOUT close(): relay thread & queued callbacks must not retain strong ref to ac.
                 del ac
                 gc.collect()
                 self.assertIsNone(r_ac())
 
-                # Drop bridge WITHOUT stop(): __del__ must be reachable and stop thread cleanly.
+                # Drop bridge WITHOUT stop(): __del__ must be reachable and unregister from shared shard.
                 del bridge
                 gc.collect()
                 self.assertIsNone(r_bridge())
-                self.assertFalse(bridge_thread.is_alive())
+                self.assertNotIn(entry_id, shard._entries)
+                if relay_thread is not None and not shard._entries:
+                    relay_thread.join(timeout=5.0)
+                    self.assertFalse(relay_thread.is_alive())
+                    self.assertTrue(shard._stopped)
+                del shard, relay_thread
+                for s in list(_Win32ProactorRelay._shards):
+                    t = s._thread
+                    if t is not None and not s._entries:
+                        t.join(timeout=5.0)
 
         asyncio.run(_run())
 
     @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop concurrency checks")
     def test_proactor_bridge_concurrent_close_and_stop(self) -> None:
+        from sluice.asyncio import _Win32ProactorRelay
+
+        def _drain_idle_relay_threads() -> None:
+            for s in list(_Win32ProactorRelay._shards):
+                t = s._thread
+                if t is not None and not s._entries:
+                    t.join(timeout=5.0)
+
         async def _run() -> None:
             with Engine(compute_threads=2) as eng:
                 # Warm up WinSock / Win32 process handles before strict handle-count check.
                 async with AsyncCompletionQueue() as _warmup:
                     await _warmup.sleep_ms(eng, 1)
                 del _warmup
+                _drain_idle_relay_threads()
                 _t = threading.Thread(target=lambda: None)
                 _t.start()
                 _t.join()
@@ -759,7 +785,12 @@ atexit.register(_on_exit)
                     ac = AsyncCompletionQueue()
                     bridge = ac._proactor_bridge
                     self.assertIsNotNone(bridge)
-                    bridge_thread = bridge._thread
+                    assert bridge is not None
+                    shard = bridge._shard
+                    self.assertIsNotNone(shard)
+                    assert shard is not None
+                    entry_id = bridge._entry_id
+                    relay_thread = shard._thread
                     pending = asyncio.create_task(ac.sleep_ms(eng, 5000))
                     await asyncio.sleep(0)
 
@@ -785,17 +816,26 @@ atexit.register(_on_exit)
 
                     self.assertEqual(errors, [])
                     self.assertTrue(ac.closed)
-                    self.assertFalse(bridge_thread.is_alive())
+                    self.assertTrue(bridge._stopped)
+                    self.assertNotIn(entry_id, shard._entries)
+                    if relay_thread is not None and not shard._entries:
+                        relay_thread.join(timeout=5.0)
+                        self.assertFalse(relay_thread.is_alive())
                     with self.assertRaises((asyncio.CancelledError, SluiceError)):
                         await pending
-                    del pending, bridge, bridge_thread, ac, _closer, barrier, errors, err_lock
+                    del pending, bridge, shard, relay_thread, ac, _closer, barrier, errors, err_lock
 
                 # 2. Direct concurrent bridge.stop() across 8 threads.
                 for _cycle in range(15):
                     ac = AsyncCompletionQueue()
                     bridge = ac._proactor_bridge
                     self.assertIsNotNone(bridge)
-                    bridge_thread = bridge._thread
+                    assert bridge is not None
+                    shard = bridge._shard
+                    self.assertIsNotNone(shard)
+                    assert shard is not None
+                    entry_id = bridge._entry_id
+                    relay_thread = shard._thread
 
                     barrier = threading.Barrier(8)
                     errors = []
@@ -818,28 +858,44 @@ atexit.register(_on_exit)
                     del threads, t
 
                     self.assertEqual(errors, [])
-                    self.assertFalse(bridge_thread.is_alive())
+                    self.assertTrue(bridge._stopped)
+                    self.assertNotIn(entry_id, shard._entries)
+                    if relay_thread is not None and not shard._entries:
+                        relay_thread.join(timeout=5.0)
+                        self.assertFalse(relay_thread.is_alive())
                     ac.close()
-                    del bridge, bridge_thread, ac, _stopper, barrier, errors, err_lock
+                    del bridge, shard, relay_thread, ac, _stopper, barrier, errors, err_lock
 
                 # 3. bridge.stop() must skip WSAEventSelect when cq is already closed.
                 ac = AsyncCompletionQueue()
                 bridge = ac._proactor_bridge
                 self.assertIsNotNone(bridge)
+                assert bridge is not None
+                shard = bridge._shard
+                self.assertIsNotNone(shard)
+                assert shard is not None
+                relay_thread = shard._thread
                 wsa_calls: list[tuple[object, ...]] = []
-                orig_wsa_select = bridge._ws2.WSAEventSelect
+                orig_wsa_select = shard._ws2.WSAEventSelect
 
                 def _spy_wsa_select(*args: object) -> int:
                     wsa_calls.append(args)
                     return int(orig_wsa_select(*args))
 
-                bridge._ws2.WSAEventSelect = _spy_wsa_select
-                ac._cq.begin_close()
-                ac._cq.close()
-                bridge.stop()
+                shard._ws2.WSAEventSelect = _spy_wsa_select
+                try:
+                    ac._cq.begin_close()
+                    ac._cq.close()
+                    bridge.stop()
+                finally:
+                    shard._ws2.WSAEventSelect = orig_wsa_select
                 self.assertEqual(wsa_calls, [])
-                del bridge, ac, _spy_wsa_select, orig_wsa_select
+                if relay_thread is not None and not shard._entries:
+                    relay_thread.join(timeout=5.0)
+                    self.assertFalse(relay_thread.is_alive())
+                del bridge, shard, relay_thread, ac, _spy_wsa_select, orig_wsa_select
 
+                _drain_idle_relay_threads()
                 gc.collect()
                 if fd_before >= 0:
                     self.assertEqual(_count_open_fds(), fd_before)
@@ -849,19 +905,24 @@ atexit.register(_on_exit)
     @unittest.skipUnless(sys.platform == "win32", "Windows ProactorEventLoop start-failure cleanup")
     def test_proactor_bridge_thread_start_failure_cleanup(self) -> None:
         from unittest import mock
+        from sluice.asyncio import _Win32ProactorRelay
 
         async def _run() -> None:
             with Engine(compute_threads=1) as eng:
                 async with AsyncCompletionQueue() as _warmup:
                     await _warmup.sleep_ms(eng, 1)
                 del _warmup
+                for s in list(_Win32ProactorRelay._shards):
+                    t = s._thread
+                    if t is not None and not s._entries:
+                        t.join(timeout=5.0)
                 gc.collect()
                 fd_before = _count_open_fds()
 
                 orig_start = threading.Thread.start
 
                 def _failing_start(thread_self: threading.Thread) -> None:
-                    if thread_self.name == "sluice-cq-proactor-bridge":
+                    if thread_self.name == "sluice-cq-proactor-relay":
                         raise RuntimeError("simulated thread start failure")
                     orig_start(thread_self)
 

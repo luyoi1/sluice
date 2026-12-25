@@ -148,6 +148,7 @@ void        backend_trigger_wake(ReactorBackend* backend, NativeReactorHandle ha
 
 // Slot & Op operations (T_reactor only)
 cxx::Status backend_on_register_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, FdSlot& slot) noexcept;
+cxx::Status backend_configure_accept_depth(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen, FdSlot& slot, uint16_t depth) noexcept;
 cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen) noexcept;
 cxx::Status backend_suspend_read(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen, FdSlot& slot) noexcept;
 cxx::Status backend_resume_read(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen, FdSlot& slot) noexcept;

@@ -20,8 +20,9 @@ struct MicroTask {
     [[nodiscard]] constexpr bool valid() const noexcept { return fn != nullptr; }
 };
 
-static_assert(sizeof(MicroTask) == 16u && alignof(MicroTask) == 8u,
-              "MicroTask must be 16 bytes and 8-byte aligned");
+static_assert((sizeof(void*) == 8u && sizeof(MicroTask) == 16u && alignof(MicroTask) == 8u) ||
+              (sizeof(void*) == 4u && sizeof(MicroTask) == 8u && alignof(MicroTask) == 4u),
+              "MicroTask must be 16B/8B-aligned on 64-bit or 8B/4B-aligned on 32-bit");
 static_assert(std::is_trivially_copyable_v<MicroTask>,
               "MicroTask must be trivially copyable");
 
@@ -36,8 +37,9 @@ struct MicroTaskNode {
     void* ctx{nullptr};
 };
 
-static_assert(sizeof(MicroTaskNode) == 32u && alignof(MicroTaskNode) == 8u,
-              "MicroTaskNode must be 32 bytes and 8-byte aligned");
+static_assert((sizeof(void*) == 8u && sizeof(MicroTaskNode) == 32u && alignof(MicroTaskNode) == 8u) ||
+              (sizeof(void*) == 4u && sizeof(MicroTaskNode) == 20u && alignof(MicroTaskNode) == 4u),
+              "MicroTaskNode must be 32B/8B-aligned on 64-bit or 20B/4B-aligned on 32-bit");
 static_assert(std::is_standard_layout_v<MicroTaskNode>,
               "MicroTaskNode must be standard layout");
 static_assert(std::atomic<MicroTaskNode*>::is_always_lock_free,

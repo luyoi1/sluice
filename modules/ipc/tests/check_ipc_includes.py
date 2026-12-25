@@ -33,9 +33,12 @@ HEADER_RANK = {
     "sluice/ipc/peer_liveness.hpp": 1,
     "sluice/ipc/handshake.hpp": 1,
     "sluice/ipc/shm_ring.hpp": 2,
+    "sluice/ipc/shm_slab.hpp": 2,
+    "sluice/ipc/sharded_channel.hpp": 3,
     "sluice/ipc/bridge.hpp": 3,
     "sluice/ipc/committer_pump.hpp": 4,
-    "sluice/ipc.hpp": 5,
+    "sluice/ipc/ring_net_bridge.hpp": 5,
+    "sluice/ipc.hpp": 6,
 }
 
 FORBIDDEN_KEYWORDS = re.compile(

@@ -141,6 +141,71 @@ public:
         return res;
     }
 
+    [[nodiscard]] cxx::Status connect(SocketAddr peer) noexcept {
+        if (!valid() || !peer.valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        const cxx::Status st = SocketApi::connect_udp(fd_, peer, os_err);
+        last_os_err_ = os_err;
+        return st;
+    }
+
+    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_recv_batch(
+        cxx::Span<UdpBatchPacket> pkts) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (pkts.empty()) {
+            return std::size_t{0u};
+        }
+        int32_t os_err = 0;
+        auto res = SocketApi::recvmmsg_nonblock(fd_, pkts.data(), pkts.size(), os_err);
+        last_os_err_ = os_err;
+        if (res.has_value()) {
+            std::size_t total_bytes = 0u;
+            for (std::size_t i = 0u; i < *res; ++i) {
+                total_bytes += pkts[i].len;
+            }
+            if (total_bytes > 0u) {
+                loop_->reactor().record_bytes_read(total_bytes);
+            }
+        }
+        return res;
+    }
+
+    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_send_batch(
+        cxx::Span<const UdpBatchPacket> pkts) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (pkts.empty()) {
+            return std::size_t{0u};
+        }
+        int32_t os_err = 0;
+        auto res = SocketApi::sendmmsg_nonblock(fd_, pkts.data(), pkts.size(), os_err);
+        last_os_err_ = os_err;
+        if (res.has_value()) {
+            std::size_t total_bytes = 0u;
+            for (std::size_t i = 0u; i < *res; ++i) {
+                total_bytes += pkts[i].len;
+            }
+            if (total_bytes > 0u) {
+                loop_->reactor().record_bytes_written(total_bytes);
+            }
+        }
+        return res;
+    }
+
     [[nodiscard]] UdpRecvFromAwaiter async_recv_from(
         cxx::Span<std::byte> buf, cxx::coro::CancelToken cancel = {}) noexcept;
 

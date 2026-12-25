@@ -185,6 +185,26 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_micro_coro_offload PROPERTIES LABELS "mod_micro" TIMEOUT 60)
     _sluice_micro_set_win_dll_path(test_micro_coro_offload)
 
+    # C++20 v1.4.0 NUMA-local-first stealing, P2300 MicroScheduler, and Telemetry adapter test
+    add_executable(test_micro_v140_numa_and_p2300 tests/test_micro_v140_numa_and_p2300.cc)
+    target_include_directories(test_micro_v140_numa_and_p2300 PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(test_micro_v140_numa_and_p2300 PRIVATE Sluice::micro Threads::Threads)
+    set_target_properties(test_micro_v140_numa_and_p2300 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
+        target_compile_options(test_micro_v140_numa_and_p2300 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    else()
+        target_compile_options(test_micro_v140_numa_and_p2300 PRIVATE ${_slc_micro_test_opts})
+    endif()
+    add_test(NAME test_micro_v140_numa_and_p2300 COMMAND test_micro_v140_numa_and_p2300)
+    set_tests_properties(test_micro_v140_numa_and_p2300 PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+    _sluice_micro_set_win_dll_path(test_micro_v140_numa_and_p2300)
+
     # Negative-compile guard: WorkFn alignment > cxx::coro::kMaxFrameAlignment (64B)
     add_library(sluice_micro_coro_offload_align_neg OBJECT EXCLUDE_FROM_ALL
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_micro_coro_offload_align_neg.cc"

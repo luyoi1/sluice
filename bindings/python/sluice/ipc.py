@@ -34,13 +34,18 @@ if _ipc_ext is not None:
     Reservation = _ipc_ext.Reservation
     ShmRegion = _ipc_ext.ShmRegion
     ShmRing = _ipc_ext.ShmRing
+    ShmSlabPool = _ipc_ext.ShmSlabPool
+    SlabBuffer = _ipc_ext.SlabBuffer
     ipc_abi_version = _ipc_ext.abi_version
     ipc_required_bytes = _ipc_ext.required_bytes
+    ipc_slab_required_bytes = _ipc_ext.slab_required_bytes
 else:
     FrameView = None  # type: ignore[assignment,misc]
     Reservation = None  # type: ignore[assignment,misc]
     ShmRegion = None  # type: ignore[assignment,misc]
     ShmRing = None  # type: ignore[assignment,misc]
+    ShmSlabPool = None  # type: ignore[assignment,misc]
+    SlabBuffer = None  # type: ignore[assignment,misc]
 
     def ipc_abi_version() -> int:
         raise ImportError("sluice._ipc_ext is not built (enable SLUICE_BUILD_PYTHON_IPC=ON)")
@@ -48,10 +53,16 @@ else:
     def ipc_required_bytes(data_capacity: int) -> int:
         raise ImportError("sluice._ipc_ext is not built (enable SLUICE_BUILD_PYTHON_IPC=ON)")
 
+    def ipc_slab_required_bytes(slot_bytes: int, slot_count: int) -> int:
+        raise ImportError("sluice._ipc_ext is not built (enable SLUICE_BUILD_PYTHON_IPC=ON)")
+
 
 # ---------------------------------------------------------------------------
-# Enums & Protocol Constants (Contract 1, 2, 3)
+# Enums & Protocol Constants (Contract 1, 2, 3 & v1.4.0 Contract B)
 # ---------------------------------------------------------------------------
+
+BUF_DESC_BYTES: int = 24
+
 
 class IpcRole(IntEnum):
     PRODUCER = 0
@@ -69,6 +80,13 @@ class IpcFlag(IntFlag):
     SHARED_FUTEX = 1 << 1
     PEER_LIVENESS = 1 << 2
     EVENTFD_WAKE = 1 << 3
+    URING_FUTEX = 1 << 4
+
+
+class SlabBufFlag(IntFlag):
+    READONLY = 1 << 0
+    DLPACK_TENSOR = 1 << 1
+    ARROW_IPC = 1 << 2
 
 
 class LivenessFlag(IntFlag):
@@ -636,6 +654,7 @@ class AsyncShmRing:
 
 __all__ = [
     "AsyncShmRing",
+    "BUF_DESC_BYTES",
     "FrameView",
     "HAS_IPC_EXT",
     "HandshakeFlag",
@@ -651,8 +670,12 @@ __all__ = [
     "ShmOpenMode",
     "ShmRegion",
     "ShmRing",
+    "ShmSlabPool",
+    "SlabBufFlag",
+    "SlabBuffer",
     "ipc_abi_version",
     "ipc_required_bytes",
+    "ipc_slab_required_bytes",
     "recv_shm_handshake",
     "send_shm_handshake",
 ]

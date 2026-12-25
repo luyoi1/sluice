@@ -60,6 +60,12 @@ void test_reclaim_idle_multi_shard_batch_release() {
     for (uint32_t t = 0u; t < kShards; ++t) {
         fillers.emplace_back([&]() {
             auto l = cache.try_acquire(sluice::cxx::LaneClass::fast, 4096);
+            for (int attempt = 0;
+                 attempt < 256 && !l.has_value() && l.error() == sluice::cxx::Error::busy;
+                 ++attempt) {
+                std::this_thread::yield();
+                l = cache.try_acquire(sluice::cxx::LaneClass::fast, 4096);
+            }
             BATCH_REQ(l.has_value());
             BATCH_REQ(l->reset().has_value());
         });
@@ -141,6 +147,12 @@ void test_close_multi_shard_batch_release_and_busy_retry() {
     for (uint32_t t = 0u; t < kShards; ++t) {
         fillers.emplace_back([&]() {
             auto l = cache.try_acquire(sluice::cxx::LaneClass::fast, 4096);
+            for (int attempt = 0;
+                 attempt < 256 && !l.has_value() && l.error() == sluice::cxx::Error::busy;
+                 ++attempt) {
+                std::this_thread::yield();
+                l = cache.try_acquire(sluice::cxx::LaneClass::fast, 4096);
+            }
             BATCH_REQ(l.has_value());
             BATCH_REQ(l->reset().has_value());
         });

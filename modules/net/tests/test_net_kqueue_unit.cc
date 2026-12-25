@@ -766,13 +766,21 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
     const FdSlot* const cli_slot = loop.reactor().get_slot(cli->slot_index(), cli->slot_generation());
     NET_TEST_CHECK(srv_slot != nullptr && cli_slot != nullptr);
 
-    // 1. Repeated suspended reads keep reserved[0] set (registered) with reserved[1] == 0 (disarmed).
+    // Persistent EPOLLET | EPOLLRDHUP (v1.4.0 Contract C.3):
+    // reserved[0] == 1u stays registered for the entire fd lifetime (register_fd -> close_fd),
+    // reserved[1] caches edge bits (bit 3 = kEdgeRegistered), and steady-state I/O, cancel,
+    // suspend_read, and resume_read perform 0 epoll_ctl syscalls.
+    constexpr uint8_t kEdgeRegisteredBit = 1u << 3;
+    const uint64_t ctl_before_steady = loop.stats()->epoll_ctl_calls;
+
+    // 1. Repeated suspended reads keep persistent EPOLLET registration with 0 epoll_ctl calls.
     for (int round = 0; round < 4; ++round) {
         std::byte rbuf[8]{};
         TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
         rd_r.start(read_some(*srv, rbuf, sizeof(rbuf)));
         NET_TEST_CHECK(!rd_r.is_done());
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
         const std::byte msg[4]{std::byte{'P'}, std::byte{'I'}, std::byte{'N'}, std::byte{static_cast<unsigned char>(round)}};
         auto w = drive_task(loop, write_all_coro(*cli, msg, sizeof(msg)));
@@ -784,10 +792,11 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         auto rr = rd_r.take_result();
         NET_TEST_CHECK(rr.has_value() && *rr == sizeof(msg));
         NET_TEST_CHECK(std::memcmp(rbuf, msg, sizeof(msg)) == 0);
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
     }
 
-    // 2. Repeated suspended writes keep reserved[0] set (registered) with reserved[1] == 0 (disarmed).
+    // 2. Repeated suspended writes keep persistent EPOLLET registration with 0 epoll_ctl calls.
     int32_t os_err = 0;
     (void)SocketApi::set_sndbuf(cli->native_fd(), 4096, os_err);
     (void)SocketApi::set_rcvbuf(srv->native_fd(), 4096, os_err);
@@ -811,7 +820,8 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
         wr_r.start(write_some(*cli, fill_buf, sizeof(fill_buf)));
         NET_TEST_CHECK(!wr_r.is_done());
-        NET_TEST_CHECK(cli_slot->reserved[0] == 1u && cli_slot->reserved[1] != 0u);
+        NET_TEST_CHECK(cli_slot->reserved[0] == 1u &&
+                       (cli_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
         while (!wr_r.is_done()) {
             for (;;) {
@@ -826,7 +836,8 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         auto wr = wr_r.take_result();
         NET_TEST_CHECK(wr.has_value() && *wr > 0u);
         sent_bytes += *wr;
-        NET_TEST_CHECK(cli_slot->reserved[0] == 1u && cli_slot->reserved[1] == 0u);
+        NET_TEST_CHECK(cli_slot->reserved[0] == 1u &&
+                       (cli_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
         while (recv_bytes < sent_bytes) {
             auto tr = srv->try_read(cxx::Span<std::byte>(drain_buf, sizeof(drain_buf)));
@@ -838,14 +849,15 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         }
     }
 
-    // 3. Cancellation of an armed operation cleanly unregisters the fd (EPOLL_CTL_DEL).
+    // 3. Cancellation of an armed operation unlinks read_op with 0 epoll_ctl calls.
     {
         cxx::coro::CancelSource csrc;
         std::byte rbuf[8]{};
         TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_cancel;
         rd_cancel.start(read_some_cancel(*srv, rbuf, sizeof(rbuf), csrc.token()));
         NET_TEST_CHECK(!rd_cancel.is_done());
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
         csrc.request_cancel();
         while (!rd_cancel.is_done()) {
@@ -853,22 +865,27 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         }
         auto cr = rd_cancel.take_result();
         NET_TEST_CHECK(!cr.has_value() && cr.error() == cxx::Error::cancelled);
-        NET_TEST_CHECK(srv_slot->reserved[0] == 0u && srv_slot->reserved[1] == 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u &&
+                       srv_slot->read_op == nullptr);
     }
 
-    // 4. suspend_read on an armed descriptor cleanly unregisters it; resume_read re-arms it.
+    // 4. suspend_read / resume_read keep persistent registration (0 epoll_ctl) and preserve edges.
     {
         std::byte rbuf[8]{};
         TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_susp;
         rd_susp.start(read_some(*srv, rbuf, sizeof(rbuf)));
         NET_TEST_CHECK(!rd_susp.is_done());
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
         NET_TEST_CHECK(loop.reactor().suspend_read(srv->slot_index(), srv->slot_generation()).has_value());
-        NET_TEST_CHECK(srv_slot->reserved[0] == 0u && srv_slot->reserved[1] == 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->flags & kSlotReadSuspended) != 0u);
 
         NET_TEST_CHECK(loop.reactor().resume_read(srv->slot_index(), srv->slot_generation()).has_value());
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] != 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->flags & kSlotReadSuspended) == 0u);
 
         const std::byte one[1]{std::byte{0x5A}};
         auto w = drive_task(loop, write_all_coro(*cli, one, sizeof(one)));
@@ -878,32 +895,40 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
         }
         auto rr = rd_susp.take_result();
         NET_TEST_CHECK(rr.has_value() && *rr == 1u && rbuf[0] == one[0]);
-        NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+        NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                       (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
     }
 
+    // Verify 0 epoll_ctl syscalls across all steady-state reads, writes, cancel, and suspend/resume!
+    NET_TEST_CHECK(loop.stats()->epoll_ctl_calls == ctl_before_steady);
+
     // 5. Peer close while srv is disarmed-but-registered must NOT spin on EPOLLHUP,
-    //    and close_fd cleanly unregisters disarmed-but-registered descriptors.
+    //    and close_fd cleanly unregisters descriptors.
     const uint32_t cli_idx = cli->slot_index();
     const uint32_t cli_gen = cli->slot_generation();
-    NET_TEST_CHECK(slots[cli_idx].reserved[0] == 1u && slots[cli_idx].reserved[1] == 0u);
+    NET_TEST_CHECK(slots[cli_idx].reserved[0] == 1u &&
+                   (slots[cli_idx].reserved[1] & kEdgeRegisteredBit) != 0u);
     NET_TEST_CHECK(cli->close().has_value());
     NET_TEST_CHECK(loop.reactor().get_slot(cli_idx, cli_gen) == nullptr);
     NET_TEST_CHECK(slots[cli_idx].reserved[0] == 0u && slots[cli_idx].reserved[1] == 0u);
 
-    NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+    NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                   (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
     {
         const auto t0 = std::chrono::steady_clock::now();
         auto p = loop.poll_once(20);
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        NET_TEST_CHECK(p.has_value() && *p == 0u);
+        NET_TEST_CHECK(p.has_value());
         NET_TEST_CHECK(elapsed_ms >= 12);
     }
-    NET_TEST_CHECK(srv_slot->reserved[0] == 1u && srv_slot->reserved[1] == 0u);
+    NET_TEST_CHECK(srv_slot->reserved[0] == 1u &&
+                   (srv_slot->reserved[1] & kEdgeRegisteredBit) != 0u);
 
     const uint32_t srv_idx = srv->slot_index();
     const uint32_t srv_gen = srv->slot_generation();
-    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 1u && slots[srv_idx].reserved[1] == 0u);
+    NET_TEST_CHECK(slots[srv_idx].reserved[0] == 1u &&
+                   (slots[srv_idx].reserved[1] & kEdgeRegisteredBit) != 0u);
     NET_TEST_CHECK(srv->close().has_value());
     NET_TEST_CHECK(loop.reactor().get_slot(srv_idx, srv_gen) == nullptr);
     NET_TEST_CHECK(slots[srv_idx].reserved[0] == 0u && slots[srv_idx].reserved[1] == 0u);

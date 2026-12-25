@@ -59,6 +59,10 @@ struct MicroPoolConfig {
     uint32_t lifo_streak_limit = kDefaultLifoStreakLimit;
     uint32_t max_searchers = 0u; // 0 = auto max(1, worker_count / 2)
     bool macos_user_initiated_qos = true;
+    // v1.4.0 tail extensions (0-overhead when unset):
+    const uint32_t* pin_cpu_ids = nullptr; // optional caller array of length >= pin_cpu_count
+    uint32_t pin_cpu_count = 0u;           // worker w pins to pin_cpu_ids[w % pin_cpu_count]
+    bool numa_local_steal = true;          // prefer stealing from same-NUMA siblings first
 };
 
 struct ShardedByteCacheConfig {

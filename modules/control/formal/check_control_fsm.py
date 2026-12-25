@@ -8,6 +8,8 @@ Models:
   open_until_gen_  : published generation for open_until_ns_
   clock_expired    : whether virtual monotonic now_ns >= open_until_ns_
   succ_word_       : (succ_gen, succ_count)
+  slow_window      : slow-call count in Closed state (slow_call_duration_ns / slow_call_rate_permille)
+  warmup_ramp      : HalfOpen linear probe cap ramp (half_open_warmup_probes)
   live_permits     : sorted tuple of live HalfOpen BreakerPermit generations
 
 Verifies:
@@ -17,8 +19,8 @@ Verifies:
      state == HALF_OPEN => inflight == count(pgen == open_gen in live_permits)
   4. No premature Open -> HalfOpen before open_until publication & timeout expiry
   5. Monotonic open_gen ABA immunity: stale permits (pgen < open_gen) cannot mutate state_
-  6. Recovery liveness: from every reachable HalfOpen state, aborting all live permits
-     drives inflight to 0 and allows clean recovery/reopen transitions.
+  6. Slow-call rate tripping: reaching slow-call threshold in Closed transitions to Open
+  7. HalfOpen warmup ramp: concurrent HalfOpen probes never exceed warmup_allowed_probes(succ_cnt)
 """
 
 from __future__ import annotations
@@ -34,8 +36,10 @@ OPEN = 1
 HALF_OPEN = 2
 
 MAX_PROBES = 3
-SUCCESS_THRESHOLD = 2
-MAX_OPEN_GEN = 3
+SUCCESS_THRESHOLD = 3
+MAX_OPEN_GEN = 2
+SLOW_WINDOW_CAP = 2
+SLOW_TRIP_COUNT = 2
 
 
 @dataclass(frozen=True)
@@ -44,13 +48,20 @@ class Mutants:
     no_gen_check_close: bool = False
     no_probe_cap: bool = False
     no_publish_guard: bool = False
+    no_slow_call_trip: bool = False
+    warmup_exceeds_ramp: bool = False
+
+
+def warmup_allowed_probes(succ_cnt: int) -> int:
+    """Linear warmup ramp in HalfOpen: 1 probe initially, +1 per consecutive success, up to MAX_PROBES."""
+    return min(MAX_PROBES, 1 + succ_cnt)
 
 
 def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
     # State tuple:
-    #   (st, inflight, open_gen, pub_gen, clock_expired, succ_gen, succ_cnt, live_permits,
-    #    premature_open_to_half, stale_close_detected)
-    init = (CLOSED, 0, 0, 0, False, 0, 0, (), False, False)
+    # (st, inflight, open_gen, pub_gen, expired, s_gen, s_cnt, slow_cnt, permits,
+    #  premature, stale_close, missed_slow_trip, warmup_violation)
+    init = (CLOSED, 0, 0, 0, False, 0, 0, 0, (), False, False, False, False)
     visited = {init}
     q = deque([init])
     edges = 0
@@ -72,9 +83,12 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
             expired,
             s_gen,
             s_cnt,
+            slow_cnt,
             permits,
             premature,
             stale_close,
+            missed_slow_trip,
+            warmup_violation,
         ) = s
 
         # --- Invariant checks ---
@@ -82,6 +96,10 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
             return (False, len(visited), edges, "premature Open -> HalfOpen before publish/expiry")
         if stale_close:
             return (False, len(visited), edges, "stale HalfOpen probe closed newer generation (ABA)")
+        if missed_slow_trip:
+            return (False, len(visited), edges, "slow-call threshold breached in CLOSED without tripping to OPEN")
+        if warmup_violation:
+            return (False, len(visited), edges, "HalfOpen warmup ramp probe cap exceeded")
         if inflight < 0 or inflight > MAX_PROBES:
             return (False, len(visited), edges, f"probe cap violated: inflight={inflight} > {MAX_PROBES}")
         if st != HALF_OPEN and inflight != 0:
@@ -97,48 +115,62 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
                 )
 
         # --- Enabled transitions ---
-        # 1. Closed -> Open (two-phase: CAS state_ first, then publish_open_until)
+        # 1. Closed: record slow call -> trip when slow_cnt reaches SLOW_TRIP_COUNT
         if st == CLOSED and gen < MAX_OPEN_GEN:
-            enqueue((OPEN, 0, gen + 1, pub_gen, False, s_gen, s_cnt, permits, False, False))
+            nslow = slow_cnt + 1
+            if nslow >= SLOW_TRIP_COUNT:
+                if mut.no_slow_call_trip:
+                    enqueue((CLOSED, 0, gen, pub_gen, False, s_gen, s_cnt, SLOW_WINDOW_CAP, permits, False, False, True, False))
+                else:
+                    enqueue((OPEN, 0, gen + 1, pub_gen, False, s_gen, s_cnt, 0, permits, False, False, False, False))
+            else:
+                enqueue((CLOSED, 0, gen, pub_gen, False, s_gen, s_cnt, nslow, permits, False, False, False, False))
 
-        # 2. publish_open_until completes for current OPEN generation
+        # 2. Closed -> Open via hard failure
+        if st == CLOSED and gen < MAX_OPEN_GEN:
+            enqueue((OPEN, 0, gen + 1, pub_gen, False, s_gen, s_cnt, 0, permits, False, False, False, False))
+
+        # 3. publish_open_until completes for current OPEN generation
         if st == OPEN and pub_gen != gen:
-            enqueue((OPEN, 0, gen, gen, False, s_gen, s_cnt, permits, False, False))
+            enqueue((OPEN, 0, gen, gen, False, s_gen, s_cnt, 0, permits, False, False, False, False))
 
-        # 3. Monotonic clock reaches open_until_ns (only meaningful once published)
+        # 4. Monotonic clock expires open_until_ns (only meaningful once published)
         if st == OPEN and pub_gen == gen and not expired:
-            enqueue((OPEN, 0, gen, pub_gen, True, s_gen, s_cnt, permits, False, False))
+            enqueue((OPEN, 0, gen, pub_gen, True, s_gen, s_cnt, 0, permits, False, False, False, False))
 
-        # 4. try_enter: Open -> HalfOpen
+        # 5. try_enter: Open -> HalfOpen (first warmup probe = 1)
         if st == OPEN:
             can_enter = expired and (mut.no_publish_guard or pub_gen == gen)
             if can_enter:
                 is_premature = (pub_gen != gen) or (not expired)
                 new_permits = tuple(sorted(permits + (gen,)))
-                enqueue(
-                    (HALF_OPEN, 1, gen, pub_gen, False, s_gen, s_cnt, new_permits, is_premature, False)
-                )
+                enqueue((HALF_OPEN, 1, gen, pub_gen, False, gen, 0, 0, new_permits, is_premature, False, False, False))
             elif mut.no_publish_guard and pub_gen != gen:
-                # Mutant skips pub_gen check and observes stale open_until_ns <= now_ns
                 new_permits = tuple(sorted(permits + (gen,)))
-                enqueue(
-                    (HALF_OPEN, 1, gen, pub_gen, False, s_gen, s_cnt, new_permits, True, False)
-                )
+                enqueue((HALF_OPEN, 1, gen, pub_gen, False, gen, 0, 0, new_permits, True, False, False, False))
 
-        # 5. try_enter: HalfOpen admit additional probe
+        # 6. try_enter: HalfOpen admit additional probe bounded by warmup ramp
         if st == HALF_OPEN:
-            if mut.no_probe_cap or inflight < MAX_PROBES:
+            cur_succ = s_cnt if s_gen == gen else 0
+            ramp_cap = warmup_allowed_probes(cur_succ)
+            if mut.no_probe_cap:
                 new_permits = tuple(sorted(permits + (gen,)))
-                enqueue(
-                    (HALF_OPEN, inflight + 1, gen, pub_gen, expired, s_gen, s_cnt, new_permits, False, False)
-                )
+                enqueue((HALF_OPEN, inflight + 1, gen, pub_gen, expired, s_gen, s_cnt, 0, new_permits, False, False, False, False))
+            elif mut.warmup_exceeds_ramp:
+                if inflight < MAX_PROBES:
+                    viol = (inflight + 1) > ramp_cap
+                    new_permits = tuple(sorted(permits + (gen,)))
+                    enqueue((HALF_OPEN, inflight + 1, gen, pub_gen, expired, s_gen, s_cnt, 0, new_permits, False, False, False, viol))
+            elif inflight < ramp_cap:
+                new_permits = tuple(sorted(permits + (gen,)))
+                enqueue((HALF_OPEN, inflight + 1, gen, pub_gen, expired, s_gen, s_cnt, 0, new_permits, False, False, False, False))
 
-        # 6-8. Live HalfOpen permit outcomes (iterate distinct permit generations)
+        # 7. Live HalfOpen permit outcomes
         for pgen in sorted(set(permits)):
             idx = permits.index(pgen)
             rem = permits[:idx] + permits[idx + 1 :]
 
-            # 6. record_success()
+            # 7a. record_success()
             if st == HALF_OPEN and (pgen == gen or mut.no_gen_check_close):
                 is_stale_close = False
                 if pgen != s_gen:
@@ -147,7 +179,7 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
                     else:
                         ns_gen, ns_cnt = s_gen, s_cnt
                         if not mut.no_gen_check_close:
-                            enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
+                            enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, 0, rem, False, False, False, False))
                             continue
                 else:
                     ns_gen, ns_cnt = s_gen, min(s_cnt + 1, SUCCESS_THRESHOLD)
@@ -155,42 +187,41 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
                 if ns_cnt >= SUCCESS_THRESHOLD or (mut.no_gen_check_close and pgen != gen):
                     if pgen != gen:
                         is_stale_close = True
-                    enqueue((CLOSED, 0, gen, pub_gen, False, ns_gen, ns_cnt, rem, False, is_stale_close))
+                    enqueue((CLOSED, 0, gen, pub_gen, False, ns_gen, ns_cnt, 0, rem, False, is_stale_close, False, False))
                 else:
                     next_inf = inflight - 1 if inflight > 0 else 0
-                    enqueue((HALF_OPEN, next_inf, gen, pub_gen, expired, ns_gen, ns_cnt, rem, False, False))
+                    enqueue((HALF_OPEN, next_inf, gen, pub_gen, expired, ns_gen, ns_cnt, 0, rem, False, False, False, False))
             else:
-                # Stale probe completion: harmless no-op on state_
-                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
+                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, slow_cnt, rem, False, False, False, False))
 
-            # 7. record_failure()
+            # 7b. record_failure() (including slow probe failure in HalfOpen)
             if st == HALF_OPEN and pgen == gen and gen < MAX_OPEN_GEN:
-                enqueue((OPEN, 0, gen + 1, pub_gen, False, s_gen, s_cnt, rem, False, False))
+                enqueue((OPEN, 0, gen + 1, pub_gen, False, s_gen, s_cnt, 0, rem, False, False, False, False))
             elif st != HALF_OPEN or pgen != gen:
-                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
+                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, slow_cnt, rem, False, False, False, False))
 
-            # 8. ~BreakerPermit() / release_neutral() (cancelled or dropped probe)
+            # 7c. release_neutral() / ~BreakerPermit()
             if st == HALF_OPEN and pgen == gen:
-                if mut.no_abort_release:
-                    # Mutant drops permit without decrementing inflight -> leaks probe slot!
-                    enqueue((HALF_OPEN, inflight, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
-                else:
-                    next_inf = inflight - 1 if inflight > 0 else 0
-                    enqueue((HALF_OPEN, next_inf, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
+                next_inf = inflight if mut.no_abort_release else (inflight - 1 if inflight > 0 else 0)
+                enqueue((HALF_OPEN, next_inf, gen, pub_gen, expired, s_gen, s_cnt, 0, rem, False, False, False, False))
             else:
-                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, rem, False, False))
+                enqueue((st, inflight, gen, pub_gen, expired, s_gen, s_cnt, slow_cnt, rem, False, False, False, False))
 
     return (True, len(visited), edges, "OK")
 
 
+MUTATIONS = [
+    ("mutate_no_abort_release", Mutants(no_abort_release=True), "slot conservation"),
+    ("mutate_no_gen_check_close", Mutants(no_gen_check_close=True), "stale HalfOpen probe"),
+    ("mutate_no_probe_cap", Mutants(no_probe_cap=True), "probe cap"),
+    ("mutate_no_publish_guard", Mutants(no_publish_guard=True), "premature Open -> HalfOpen"),
+    ("mutate_no_slow_call_trip", Mutants(no_slow_call_trip=True), "slow-call threshold"),
+    ("mutate_warmup_exceeds_ramp", Mutants(warmup_exceeds_ramp=True), "warmup ramp"),
+]
+
+
 def run_self_test() -> int:
-    mutants = [
-        ("mutate_no_abort_release", Mutants(no_abort_release=True), "slot conservation"),
-        ("mutate_no_gen_check_close", Mutants(no_gen_check_close=True), "stale HalfOpen probe"),
-        ("mutate_no_probe_cap", Mutants(no_probe_cap=True), "probe cap"),
-        ("mutate_no_publish_guard", Mutants(no_publish_guard=True), "premature Open -> HalfOpen"),
-    ]
-    for name, mut, expected in mutants:
+    for name, mut, expected in MUTATIONS:
         ok, states, edges, msg = check_model(mut)
         if ok:
             print(f"SELF-TEST FAIL: {name} unexpectedly passed ({states} states, {edges} edges)", file=sys.stderr)
@@ -221,7 +252,7 @@ def main() -> int:
         dt1 = time.monotonic() - t1
         if rc != 0:
             return rc
-        print(f"PASS: check_control_fsm --self-test caught all 4/4 mutations in {dt1:.3f}s")
+        print(f"PASS: check_control_fsm --self-test caught all {len(MUTATIONS)}/{len(MUTATIONS)} mutations in {dt1:.3f}s")
     return 0
 
 

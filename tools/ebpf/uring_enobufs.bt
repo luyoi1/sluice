@@ -1,0 +1,70 @@
+#!/usr/bin/env bpftrace
+/*
+ * Sluice io_uring ENOBUFS / Provided-Buffer Exhaustion & CQE Monitor
+ *
+ * Offline, zero-runtime-dependency bpftrace script using standard Linux kernel
+ * io_uring tracepoints to diagnose provided-buffer ring exhaustion (-ENOBUFS = -105),
+ * short/retried ops (-EAGAIN = -11), cancellations (-ECANCELED = -125), and
+ * multishot fallback pressure on Sluice::net processes.
+ *
+ * Usage:
+ *   sudo bpftrace tools/ebpf/uring_enobufs.bt <target_pid>
+ *   sudo bpftrace tools/ebpf/uring_enobufs.bt 0          # trace all processes
+ *
+ * Opt-in module USDT probes (modules/telemetry/include/sluice/telemetry/module_usdt.hpp,
+ * provider `sluice_net`, built with -DSLUICE_ENABLE_USDT=ON, 0 writable globals;
+ * attach via `usdt:/path/to/libsluice_net.so:sluice_net:*`):
+ *   - sluice_net:pbuf_enobufs(ring_id, bgid, inflight_ops)
+ *   - sluice_net:multishot_fallback(fd, err_code, global_flag)
+ *   - sluice_net:send_zc_notif(fd, bytes, notif_flags)
+ */
+
+BEGIN
+{
+    printf("Tracing io_uring ENOBUFS/CQE completions (filter pid=%d, 0=all) ... Hit Ctrl-C to end.\n", $1);
+}
+
+tracepoint:io_uring:io_uring_submit_req
+/$1 == 0 || pid == $1/
+{
+    @sqe_submitted[pid, comm, args->opcode] = count();
+}
+
+tracepoint:io_uring:io_uring_complete
+/$1 == 0 || pid == $1/
+{
+    if (args->res == -105) {
+        /* -ENOBUFS: provided buffer ring exhausted */
+        @enobufs_count[pid, comm] = count();
+        time("[%H:%M:%S] ");
+        printf("pid=%d comm=%s io_uring -ENOBUFS (-105) cflags=0x%x\n",
+               pid, comm, args->cflags);
+    } else if (args->res == -125) {
+        /* -ECANCELED */
+        @ecanceled_count[pid, comm] = count();
+    } else if (args->res < 0) {
+        @other_neg_cqe[pid, comm, args->res] = count();
+    } else {
+        @ok_cqe_bytes[pid, comm] = hist(args->res);
+    }
+}
+
+interval:s:5
+{
+    printf("\n--- Sluice io_uring 5s Snapshot (");
+    time("%H:%M:%S");
+    printf(") ---\n");
+    print(@enobufs_count);
+    print(@ecanceled_count);
+    print(@other_neg_cqe);
+}
+
+END
+{
+    printf("\n=== Sluice io_uring ENOBUFS Final Summary ===\n");
+    print(@sqe_submitted);
+    print(@enobufs_count);
+    print(@ecanceled_count);
+    print(@other_neg_cqe);
+    print(@ok_cqe_bytes);
+}

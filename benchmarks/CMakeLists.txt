@@ -103,3 +103,40 @@ if(SLUICE_BUILD_MODULE_IPC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
+add_executable(gate_release_batch_bench
+    "${PROJECT_SOURCE_DIR}/benchmarks/gate_release_batch_bench.cc"
+    "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+)
+target_link_libraries(gate_release_batch_bench PRIVATE sluice Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(gate_release_batch_bench PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
+)
+target_compile_options(gate_release_batch_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+if(SLUICE_BUILD_TESTS)
+    add_test(NAME gate_release_batch_bench_smoke COMMAND gate_release_batch_bench --smoke --json)
+    set_tests_properties(gate_release_batch_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+endif()
+
+if(SLUICE_BUILD_MODULE_TELEMETRY)
+    add_executable(live_trace_analyzer_bench
+        "${PROJECT_SOURCE_DIR}/benchmarks/live_trace_analyzer_bench.cc"
+        "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+    )
+    target_link_libraries(live_trace_analyzer_bench PRIVATE Sluice::telemetry sluice Threads::Threads ${CMAKE_DL_LIBS})
+    set_target_properties(live_trace_analyzer_bench PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        ENABLE_EXPORTS ON
+    )
+    target_compile_options(live_trace_analyzer_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_BUILD_TESTS)
+        add_test(NAME live_trace_analyzer_bench_smoke COMMAND live_trace_analyzer_bench --smoke --json)
+        set_tests_properties(live_trace_analyzer_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+    endif()
+endif()
+
+

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import sys
 import threading
-from typing import Any, Callable, Mapping, Optional, cast
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, cast
 import weakref
 
 from . import (
@@ -653,6 +654,62 @@ class AsyncCompletionQueue:
             return permit
         fut = self._register_op(box, lane, "lane")
         return cast(Permit, await fut)
+
+    @asynccontextmanager
+    async def lease(
+        self,
+        gate: ByteGate,
+        est_bytes: int,
+        *,
+        cls: int = LaneClass.FAST,
+        ordinal: int = 0,
+        priority_key: int = SLC_LANE_PRIO_DEFAULT,
+        queue_deadline_ms: int = 0,
+        trace_id: int = 0,
+        group: Optional[TaskGroup] = None,
+    ) -> AsyncIterator[Lease]:
+        """Async context manager acquiring a ByteGate Lease and releasing it on exit."""
+        acquired = await self.acquire_lease(
+            gate,
+            est_bytes,
+            cls=cls,
+            ordinal=ordinal,
+            priority_key=priority_key,
+            queue_deadline_ms=queue_deadline_ms,
+            trace_id=trace_id,
+            group=group,
+        )
+        try:
+            yield acquired
+        finally:
+            acquired.release()
+
+    @asynccontextmanager
+    async def permit(
+        self,
+        lane: ResourceLane,
+        *,
+        cls: int = LaneClass.FAST,
+        ordinal: int = 0,
+        priority_key: int = SLC_LANE_PRIO_DEFAULT,
+        queue_deadline_ms: int = 0,
+        trace_id: int = 0,
+        group: Optional[TaskGroup] = None,
+    ) -> AsyncIterator[Permit]:
+        """Async context manager acquiring a ResourceLane Permit and releasing it on exit."""
+        acquired = await self.acquire_permit(
+            lane,
+            cls=cls,
+            ordinal=ordinal,
+            priority_key=priority_key,
+            queue_deadline_ms=queue_deadline_ms,
+            trace_id=trace_id,
+            group=group,
+        )
+        try:
+            yield acquired
+        finally:
+            acquired.release()
 
     async def sleep_ms(
         self, engine: Engine, delay_ms: int, *, trace_id: int = 0

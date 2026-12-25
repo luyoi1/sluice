@@ -49,11 +49,12 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 endif()
 
 option(SLUICE_BUNDLE_LIB "Bundle libsluice runtime library inside installed sluice Python package" ${_slc_py_top_level})
+option(SLUICE_BUILD_PYTHON_IPC "Build optional pure-C11 sluice._ipc_ext (requires Sluice::ipc)" OFF)
 
 # Multi-mode Sluice::c resolution:
 #   1. In-tree build (add_subdirectory from root CMakeLists.txt with SLUICE_BUILD_PYTHON=ON)
 #   2. Standalone build against prebuilt libsluice (-DSLUICE_ROOT=... -DSLUICE_LIB_DIR=...)
-#   3. Standalone / wheel build from Sluice source tree (builds shared libsluice via add_subdirectory)
+#   3. Standalone / wheel / sdist build from Sluice source tree (builds shared libsluice via add_subdirectory)
 #   4. Standalone build via find_package(Sluice CONFIG REQUIRED)
 set(_slc_bundle_target "")
 set(_slc_bundle_file "")
@@ -65,8 +66,14 @@ if(TARGET Sluice::c AND TARGET sluice)
     set(_slc_repo_root "${CMAKE_SOURCE_DIR}")
     set(_slc_bundle_target sluice)
 else()
-    set(SLUICE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Path to Sluice repository root")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_sluice_src/CMakeLists.txt")
+        set(_slc_default_root "${CMAKE_CURRENT_SOURCE_DIR}/_sluice_src")
+    else()
+        set(_slc_default_root "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+    endif()
+    set(SLUICE_ROOT "${_slc_default_root}" CACHE PATH "Path to Sluice repository root")
     set(SLUICE_LIB_DIR "" CACHE PATH "Directory containing built libsluice")
+    set(SLUICE_IPC_LIB_DIR "" CACHE PATH "Directory containing built libsluice_ipc")
     if(SLUICE_LIB_DIR)
         find_library(SLUICE_LIBRARY NAMES sluice PATHS "${SLUICE_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
         add_library(_sluice_prebuilt UNKNOWN IMPORTED)
@@ -105,6 +112,9 @@ else()
         set(SLUICE_BUILD_TESTS OFF CACHE BOOL "Build Sluice unit and ABI tests" FORCE)
         set(SLUICE_INSTALL OFF CACHE BOOL "Install Sluice libraries" FORCE)
         set(SLUICE_BUILD_PYTHON OFF CACHE BOOL "Build optional CPython C-API binding" FORCE)
+        if(SLUICE_BUILD_PYTHON_IPC)
+            set(SLUICE_BUILD_MODULE_IPC ON CACHE BOOL "Build optional shared-memory IPC module" FORCE)
+        endif()
         enable_language(CXX)
         add_subdirectory("${SLUICE_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/sluice_core" EXCLUDE_FROM_ALL)
         set(_slc_link_target Sluice::c)
@@ -217,7 +227,7 @@ if(WIN32)
 endif()
 
 # Stage pure-Python package files and PEP 561 typing stubs into build tree (zero in-source build pollution).
-foreach(_py_file IN ITEMS __init__.py asyncio.py py.typed _sluice_ext.pyi)
+foreach(_py_file IN ITEMS __init__.py asyncio.py ipc.py ipc.pyi py.typed _sluice_ext.pyi)
     add_custom_command(TARGET _sluice_ext POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -325,6 +335,111 @@ if(SLUICE_BUILD_PYTHON_TELEMETRY)
     _sluice_py_configure_cxx_ext(_telemetry_ext _telemetry_ext.pyi)
 endif()
 
+if(SLUICE_BUILD_PYTHON_IPC)
+    Python3_add_library(_ipc_ext MODULE WITH_SOABI src/_ipc_ext.c)
+    set(_slc_ipc_build_rpath "${_slc_build_rpath}")
+    set(_slc_ipc_bundle_target "")
+    if(TARGET Sluice::ipc)
+        target_link_libraries(_ipc_ext PRIVATE Sluice::ipc "${_slc_link_target}")
+        if(TARGET sluice_ipc)
+            set(_slc_ipc_bundle_target sluice_ipc)
+            if(_slc_ipc_build_rpath)
+                set(_slc_ipc_build_rpath "${_slc_ipc_build_rpath};$<TARGET_FILE_DIR:sluice_ipc>")
+            else()
+                set(_slc_ipc_build_rpath "$<TARGET_FILE_DIR:sluice_ipc>")
+            endif()
+        endif()
+    elseif(SLUICE_IPC_LIB_DIR)
+        find_library(SLUICE_IPC_LIBRARY NAMES sluice_ipc PATHS "${SLUICE_IPC_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        add_library(_sluice_ipc_prebuilt UNKNOWN IMPORTED)
+        set_target_properties(_sluice_ipc_prebuilt PROPERTIES
+            IMPORTED_LOCATION "${SLUICE_IPC_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_slc_repo_root}/modules/ipc/include"
+        )
+        target_link_libraries(_ipc_ext PRIVATE _sluice_ipc_prebuilt "${_slc_link_target}")
+        get_filename_component(_slc_ipc_dir "${SLUICE_IPC_LIBRARY}" DIRECTORY)
+        if(_slc_ipc_build_rpath)
+            set(_slc_ipc_build_rpath "${_slc_ipc_build_rpath};${_slc_ipc_dir}")
+        else()
+            set(_slc_ipc_build_rpath "${_slc_ipc_dir}")
+        endif()
+    else()
+        message(FATAL_ERROR "SLUICE_BUILD_PYTHON_IPC=ON requires SLUICE_BUILD_MODULE_IPC=ON (Sluice::ipc) or -DSLUICE_IPC_LIB_DIR=...")
+    endif()
+    if(WIN32 AND _slc_py_gil_disabled STREQUAL "1")
+        target_compile_definitions(_ipc_ext PRIVATE Py_GIL_DISABLED=1)
+    endif()
+    target_include_directories(_ipc_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    set_target_properties(_ipc_ext PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        C_VISIBILITY_PRESET hidden
+        LIBRARY_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+    )
+    if(APPLE)
+        set_target_properties(_ipc_ext PROPERTIES
+            BUILD_RPATH "${_slc_ipc_build_rpath}"
+            INSTALL_RPATH "@loader_path;@loader_path/.."
+        )
+    elseif(UNIX)
+        set_target_properties(_ipc_ext PROPERTIES
+            BUILD_RPATH "${_slc_ipc_build_rpath}"
+            INSTALL_RPATH "$ORIGIN:$ORIGIN/.."
+        )
+    endif()
+    if(MSVC)
+        target_compile_options(_ipc_ext PRIVATE /W4 /WX /wd4100 /utf-8)
+        if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(_ipc_ext PRIVATE /experimental:c11atomics)
+        endif()
+    else()
+        target_compile_options(_ipc_ext PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(_ipc_ext PRIVATE -Wno-cast-function-type)
+        endif()
+    endif()
+    add_custom_command(TARGET _ipc_ext POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/sluice/_ipc_ext.pyi"
+            "${_py_pkg_dir}/_ipc_ext.pyi"
+    )
+    if(WIN32 AND _slc_ipc_bundle_target)
+        get_target_property(_slc_ipc_type "${_slc_ipc_bundle_target}" TYPE)
+        if(_slc_ipc_type STREQUAL "SHARED_LIBRARY")
+            add_custom_command(TARGET _ipc_ext POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:${_slc_ipc_bundle_target}>"
+                    "${_py_pkg_dir}"
+            )
+        endif()
+    endif()
+    install(TARGETS _ipc_ext
+        LIBRARY DESTINATION sluice
+        RUNTIME DESTINATION sluice
+    )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/sluice/_ipc_ext.pyi"
+        DESTINATION sluice
+    )
+    if(SLUICE_BUNDLE_LIB AND _slc_ipc_bundle_target)
+        get_target_property(_slc_ipc_type "${_slc_ipc_bundle_target}" TYPE)
+        if(_slc_ipc_type STREQUAL "SHARED_LIBRARY")
+            if(WIN32)
+                install(FILES "$<TARGET_FILE:${_slc_ipc_bundle_target}>"
+                    DESTINATION sluice
+                )
+            else()
+                install(FILES "$<TARGET_FILE:${_slc_ipc_bundle_target}>"
+                    DESTINATION sluice
+                    RENAME "$<TARGET_SONAME_FILE_NAME:${_slc_ipc_bundle_target}>"
+                )
+            endif()
+        endif()
+    endif()
+endif()
+
 # Install rules for CMake install & scikit-build-core wheel builds.
 install(TARGETS _sluice_ext
     LIBRARY DESTINATION sluice
@@ -333,6 +448,8 @@ install(TARGETS _sluice_ext
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/__init__.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.pyi"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/py.typed"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/_sluice_ext.pyi"
     DESTINATION sluice
@@ -380,6 +497,9 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
     if(SLUICE_BUILD_PYTHON_TELEMETRY)
         list(APPEND _sluice_py_env "SLUICE_EXPECT_TELEMETRY_EXT=1")
     endif()
+    if(SLUICE_BUILD_PYTHON_IPC)
+        list(APPEND _sluice_py_env "SLUICE_EXPECT_IPC_EXT=1")
+    endif()
     set(_sluice_py_env_mod "")
     if(WIN32)
         set(_slc_dll_search_dirs "${_py_pkg_dir}")
@@ -412,6 +532,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_wave2c_sluice19:test_wave2c.TestWave2C_SLUICE19"
         "test_python_wave2c_control:test_wave2c.TestWave2C_ControlExt"
         "test_python_wave2c_telemetry:test_wave2c.TestWave2C_TelemetryExt"
+        "test_python_ipc:test_ipc.TestSluiceIpc"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

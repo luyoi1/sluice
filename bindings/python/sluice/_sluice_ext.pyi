@@ -34,6 +34,37 @@ class LatencyHistDict(TypedDict):
     max_us: int
     buckets: list[int]
 
+class EngineStatsDict(TypedDict):
+    worker_count: int
+    closing: int
+    active_tasks: int
+    tracked_ops: int
+    queued_p0: int
+    queued_p1_fast: int
+    queued_p1_slow: int
+    queued_p2_fast: int
+    queued_p2_slow: int
+    completed_tasks: int
+
+class TraceEventDict(TypedDict):
+    event_seq: int
+    ts_ns: int
+    ticket_id: int
+    cause_id: int
+    trace_id: int
+    obj_id: int
+    group_id: int
+    ordinal: int
+    status_code: int
+    kind: int
+    primitive: int
+    wait_reason: int
+    wake_reason: int
+    cancel_source: int
+    lane_cls: int
+    prio: int
+    flags: int
+
 class _OpBox:
     @property
     def op_id(self) -> int: ...
@@ -58,14 +89,14 @@ class Engine:
     @property
     def closed(self) -> bool: ...
     def request_close(self) -> None: ...
-    def stats(self) -> dict[str, int]: ...
+    def stats(self) -> EngineStatsDict: ...
     def latency(self) -> tuple[LatencyHistDict, LatencyHistDict]: ...
     def get_trace_mask(self) -> int: ...
     def set_trace_mask(self, mask: int, /) -> None: ...
     @overload
     def drain_trace(
         self, max_events: int = 4096, *, raw: Literal[False] = ...
-    ) -> tuple[list[dict[str, int]], int, int]: ...
+    ) -> tuple[list[TraceEventDict], int, int]: ...
     @overload
     def drain_trace(
         self, max_events: int = 4096, *, raw: Literal[True]
@@ -73,7 +104,7 @@ class Engine:
     @overload
     def drain_trace(
         self, max_events: int = 4096, *, raw: bool
-    ) -> tuple[list[dict[str, int]] | bytes, int, int]: ...
+    ) -> tuple[list[TraceEventDict] | bytes, int, int]: ...
     def close(self, timeout_ms: int = 5000) -> None: ...
     def __enter__(self) -> Engine: ...
     def __exit__(

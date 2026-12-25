@@ -54,6 +54,7 @@ class SluiceConan(ConanFile):
             "src/*",
             "modules/CMakeLists.txt",
             "modules/*/CMakeLists.txt",
+            "modules/*/cmake/*",
             "modules/*/include/*",
             "modules/*/src/*",
         ):

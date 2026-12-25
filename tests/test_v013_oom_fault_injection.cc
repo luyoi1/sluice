@@ -991,6 +991,225 @@ void test_timer_core_oom() {
                 k_create);
 }
 
+/* 10. SLUICE_1.9 std::nothrow sites: max_window_watches > 16, max_cancel_groups, post_batch Phase 3 OOM */
+void test_sluice_1_9_oom() {
+    /* 10a. OrderedCommitterCore::create_ex with max_window_watches = 64 (> 16 inline slots -> heap WatchSlot[]) */
+    uint64_t k_comm_w = 0u;
+    for (int persistent : {0, 1}) {
+        bool succeeded = false;
+        for (uint64_t fail_nth = 1u; fail_nth <= 16u; ++fail_nth) {
+            slc_engine_t eng = make_clean_engine(1u);
+            slc_committer_options_t copts{};
+            OOM_CHECK(slc_committer_options_init(&copts, sizeof(copts)) == SLC_OK);
+            copts.total_items = 0u;
+            copts.max_reorder_window = 8u;
+            copts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+            copts.sink_fn = &dummy_sink64;
+            copts.max_window_watches = 64u;
+            slc_committer_t comm = reinterpret_cast<slc_committer_t>(static_cast<uintptr_t>(0x1));
+
+            sluice_test_oom_track_begin();
+            sluice_test_oom_arm(fail_nth, persistent);
+            const slc_err_t rc = slc_committer_create_ex(eng, &copts, &comm);
+            sluice_test_oom_disarm();
+
+            if (rc != SLC_OK) {
+                OOM_CHECK(rc == SLC_ERR_NO_MEM);
+                OOM_CHECK(comm == nullptr);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::Committer_watch_slots_rollback", fail_nth, persistent, rep);
+            } else {
+                OOM_CHECK(comm != nullptr);
+                OOM_CHECK(slc_committer_destroy(comm) == SLC_OK);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::Committer_watch_slots_success", fail_nth, persistent, rep);
+                k_comm_w = fail_nth - 1u;
+                succeeded = true;
+                break;
+            }
+        }
+        OOM_CHECK(succeeded);
+        OOM_CHECK(k_comm_w >= 4u); /* Committer + Slot[] + WatchSlot[64] + RawPtrList */
+    }
+
+    /* 10b. ByteGateCore & ResourceLaneCore create_ex with explicit max_cancel_groups = 128 */
+    uint64_t k_gate_cg = 0u;
+    uint64_t k_lane_cg = 0u;
+    for (int persistent : {0, 1}) {
+        bool gate_ok = false;
+        for (uint64_t fail_nth = 1u; fail_nth <= 24u; ++fail_nth) {
+            slc_engine_t eng = make_clean_engine(1u);
+            slc_gate_options_t gopts{};
+            OOM_CHECK(slc_gate_options_init(&gopts, sizeof(gopts)) == SLC_OK);
+            gopts.total_bytes = 4096;
+            gopts.fast_reserve_bytes = 1024;
+            gopts.max_cancel_groups = 128u;
+            slc_gate_t gate = reinterpret_cast<slc_gate_t>(static_cast<uintptr_t>(0x1));
+
+            sluice_test_oom_track_begin();
+            sluice_test_oom_arm(fail_nth, persistent);
+            const slc_err_t rc = slc_gate_create_ex(eng, &gopts, &gate);
+            sluice_test_oom_disarm();
+
+            if (rc != SLC_OK) {
+                OOM_CHECK(rc == SLC_ERR_NO_MEM);
+                OOM_CHECK(gate == nullptr);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::ByteGate_max_cancel_groups_rollback", fail_nth, persistent, rep);
+            } else {
+                OOM_CHECK(gate != nullptr);
+                OOM_CHECK(slc_gate_destroy(gate) == SLC_OK);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::ByteGate_max_cancel_groups_success", fail_nth, persistent, rep);
+                k_gate_cg = fail_nth - 1u;
+                gate_ok = true;
+                break;
+            }
+        }
+        OOM_CHECK(gate_ok);
+        OOM_CHECK(k_gate_cg >= 4u);
+
+        bool lane_ok = false;
+        for (uint64_t fail_nth = 1u; fail_nth <= 24u; ++fail_nth) {
+            slc_engine_t eng = make_clean_engine(1u);
+            slc_lane_options_t lopts{};
+            OOM_CHECK(slc_lane_options_init(&lopts, sizeof(lopts)) == SLC_OK);
+            lopts.capacity_k = 2u;
+            lopts.fast_reserve_k = 1u;
+            lopts.max_cancel_groups = 128u;
+            slc_lane_t lane = reinterpret_cast<slc_lane_t>(static_cast<uintptr_t>(0x1));
+
+            sluice_test_oom_track_begin();
+            sluice_test_oom_arm(fail_nth, persistent);
+            const slc_err_t rc = slc_lane_create_ex(eng, &lopts, &lane);
+            sluice_test_oom_disarm();
+
+            if (rc != SLC_OK) {
+                OOM_CHECK(rc == SLC_ERR_NO_MEM);
+                OOM_CHECK(lane == nullptr);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::ResourceLane_max_cancel_groups_rollback", fail_nth, persistent, rep);
+            } else {
+                OOM_CHECK(lane != nullptr);
+                OOM_CHECK(slc_lane_destroy(lane) == SLC_OK);
+                OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+                sluice_test_oom_report_t rep{};
+                sluice_test_oom_track_end(&rep);
+                check_clean_report("SLUICE_1.9::ResourceLane_max_cancel_groups_success", fail_nth, persistent, rep);
+                k_lane_cg = fail_nth - 1u;
+                lane_ok = true;
+                break;
+            }
+        }
+        OOM_CHECK(lane_ok);
+        OOM_CHECK(k_lane_cg >= 4u);
+    }
+
+    /* 10c. slc_engine_post_batch Phase 3 partial allocation failure:
+     * exact prefix commit + suffix rollback (intrusive nodes returned to Idle, pooled destroy_ctx NOT called). */
+    {
+        slc_engine_t eng = make_clean_engine(1u);
+        BlockGate bg;
+        OOM_CHECK(slc_engine_post(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                                  &blocking_work_fn, &bg, nullptr) == SLC_OK);
+        {
+            std::unique_lock<std::mutex> lk(bg.mu);
+            bg.cv.wait(lk, [&bg]() { return bg.entered; });
+        }
+
+        /* Drain all 16 prewarmed free_nodes_ so every pooled item in post_batch allocates via nothrow */
+        std::atomic<int> done_cnt{0};
+        for (int i = 0; i < 16; ++i) {
+            OOM_CHECK(slc_engine_post(eng, SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                                      &counting_work_fn, &done_cnt, nullptr) == SLC_OK);
+        }
+
+        slc_task_node_t nodes[3];
+        for (int i = 0; i < 3; ++i) {
+            OOM_CHECK(slc_task_node_init(&nodes[i], sizeof(nodes[i])) == SLC_OK);
+        }
+
+        /* Mixed batch: [0]=intrusive, [1]=pooled(alloc #1 OK), [2]=intrusive,
+         *              [3]=pooled(alloc #2 OOM!), [4]=intrusive(must roll back to Idle) */
+        slc_engine_batch_item_t items[5]{};
+        items[0].node_or_null = &nodes[0];
+        items[0].fn = &counting_work_fn;
+        items[0].task_ctx = &done_cnt;
+        items[0].prio = SLC_PRIO_P1_COMPUTE;
+        items[0].lane_cls = SLC_LANE_FAST;
+
+        items[1].node_or_null = nullptr;
+        items[1].fn = &counting_work_fn;
+        items[1].task_ctx = &done_cnt;
+        items[1].destroy_ctx = &fail_if_called_destroy;
+        items[1].prio = SLC_PRIO_P1_COMPUTE;
+        items[1].lane_cls = SLC_LANE_FAST;
+
+        items[2].node_or_null = &nodes[1];
+        items[2].fn = &counting_work_fn;
+        items[2].task_ctx = &done_cnt;
+        items[2].prio = SLC_PRIO_P1_COMPUTE;
+        items[2].lane_cls = SLC_LANE_FAST;
+
+        items[3].node_or_null = nullptr;
+        items[3].fn = &counting_work_fn;
+        items[3].task_ctx = &done_cnt;
+        items[3].destroy_ctx = &fail_if_called_destroy;
+        items[3].prio = SLC_PRIO_P1_COMPUTE;
+        items[3].lane_cls = SLC_LANE_FAST;
+
+        items[4].node_or_null = &nodes[2];
+        items[4].fn = &counting_work_fn;
+        items[4].task_ctx = &done_cnt;
+        items[4].prio = SLC_PRIO_P1_COMPUTE;
+        items[4].lane_cls = SLC_LANE_FAST;
+
+        size_t submitted = 99u;
+        sluice_test_oom_track_begin();
+        sluice_test_oom_arm(2u, 0); /* Phase 3: 1st pooled alloc succeeds, 2nd fails -> frees 1st & rolls back [1..4] */
+        const slc_err_t rc = slc_engine_post_batch(eng, items, 5u, &submitted);
+        sluice_test_oom_disarm();
+        sluice_test_oom_report_t rep{};
+        sluice_test_oom_track_end(&rep);
+
+        OOM_CHECK(rc == SLC_ERR_NO_MEM);
+        /* Phase 2 committed [0] (intrusive); Phase 3 OOM rolled back [1..4] with 0 leaks */
+        OOM_CHECK_MSG(submitted == 1u, "post_batch Phase 3 OOM expected Phase 2 prefix submitted=1, got %zu", submitted);
+        OOM_CHECK(rep.alloc_fail_count == 1u);
+        check_clean_report("SLUICE_1.9::Engine_post_batch_phase3_oom", 2u, 0, rep);
+
+        /* Verify both suffix intrusive nodes (nodes[1], nodes[2]) were rolled back to Idle */
+        OOM_CHECK(slc_engine_post_node(eng, &nodes[1], SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                                       &counting_work_fn, &done_cnt, nullptr) == SLC_OK);
+        OOM_CHECK(slc_engine_post_node(eng, &nodes[2], SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                                       &counting_work_fn, &done_cnt, nullptr) == SLC_OK);
+
+        {
+            std::lock_guard<std::mutex> lk(bg.mu);
+            bg.release = true;
+        }
+        bg.cv.notify_all();
+        OOM_CHECK(slc_engine_destroy(eng, 5000u) == SLC_OK);
+        OOM_CHECK_MSG(done_cnt.load(std::memory_order_acquire) == 19,
+                      "expected 16 + 1 prefix + 2 reposted = 19 tasks, got %d",
+                      done_cnt.load(std::memory_order_acquire));
+    }
+
+    std::printf("[OOM_PASS] SLUICE_1.9 WatchSlot[64] (1..%" PRIu64 "), max_cancel_groups (gate 1..%" PRIu64
+                ", lane 1..%" PRIu64 ") & post_batch Phase 3 partial OOM (0 leaks)\n",
+                k_comm_w, k_gate_cg, k_lane_cg);
+}
+
 /* Pre-warm glibc NPTL stack_cache (2 worker threads + 1 timer thread) so glibc's
  * internal DTV/TCB cache is already populated and never false-positives as a Sluice leak. */
 void warm_glibc_pthread_stack_cache() {
@@ -1022,7 +1241,8 @@ int main() {
     test_group_oom();
     test_committer_oom();
     test_timer_core_oom();
+    test_sluice_1_9_oom();
 
-    std::printf("ALL OOM FAULT-INJECTION SWEEPS PASSED (26/26 src/ std::nothrow sites exercised, 0 crashes, 0 double-frees, 0 leaks).\n");
+    std::printf("ALL OOM FAULT-INJECTION SWEEPS PASSED (all src/ std::nothrow sites including SLUICE_1.9 exercised, 0 crashes, 0 double-frees, 0 leaks).\n");
     return 0;
 }

@@ -561,15 +561,19 @@ slc_err_t EngineCore::timer_arm_op(uint64_t delay_ms_or_abs_ns,
             }
             return SLC_ERR_ENGINE_CLOSING;
         }
-        {
-            LockGuard lk_mu(mu_);
-            if (closing_ || stop_workers_) {
+        uint64_t cur_timer = pending_timer_state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur_timer & kTimerClosingBit) != 0u) {
                 if (cq != nullptr) {
                     cq->release_binding();
                 }
                 return SLC_ERR_ENGINE_CLOSING;
             }
-            ++pending_timer_ops_;
+            if (pending_timer_state_.compare_exchange_weak(
+                    cur_timer, cur_timer + 1u,
+                    std::memory_order_seq_cst, std::memory_order_acquire)) {
+                break;
+            }
         }
 
         auto* op = ::new (static_cast<void*>(storage)) OpState();
@@ -684,14 +688,25 @@ void EngineCore::on_timer_op_deadline(OpState*& batch_head, OpState*& batch_tail
 }
 
 void EngineCore::on_timer_op_retired() noexcept {
-    LockGuard lk(mu_);
-    assert(pending_timer_ops_ > 0u);
-    if (pending_timer_ops_ > 0u) {
-        --pending_timer_ops_;
-    }
-    if (stat_active_tasks_.load(std::memory_order_acquire) == 0u &&
-        tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
-        quiesce_cv_.notify_all();
+    uint64_t cur = pending_timer_state_.load(std::memory_order_acquire);
+    for (;;) {
+        assert((cur & kTimerCountMask) > 0u);
+        if ((cur & kTimerClosingBit) != 0u && (cur & kTimerCountMask) == 1u) {
+            LockGuard lk(mu_);
+            const uint64_t prev = pending_timer_state_.fetch_sub(1u, std::memory_order_seq_cst);
+            assert((prev & kTimerCountMask) > 0u);
+            if ((prev & kTimerCountMask) == 1u &&
+                stat_active_tasks_.load(std::memory_order_seq_cst) == 0u &&
+                (tracked_state_.load(std::memory_order_seq_cst) & kTrackCountMask) == 0u &&
+                closing_) {
+                quiesce_cv_.notify_all();
+            }
+            return;
+        }
+        if (pending_timer_state_.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            return;
+        }
     }
 }
 
@@ -841,6 +856,8 @@ slc_err_t EngineCore::request_close() noexcept {
     {
         LockGuard lk(mu_);
         closing_ = true;
+        tracked_state_.fetch_or(kTrackClosingBit, std::memory_order_seq_cst);
+        pending_timer_state_.fetch_or(kTimerClosingBit, std::memory_order_seq_cst);
         quiesce_cv_.notify_all();
     }
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
@@ -877,16 +894,22 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
     {
         LockGuard lk(mu_);
         closing_ = true;
+        tracked_state_.fetch_or(kTrackClosingBit, std::memory_order_seq_cst);
+        pending_timer_state_.fetch_or(kTimerClosingBit, std::memory_order_seq_cst);
 
-        if (stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
-            tracked_ops_ > 0u || pending_timer_ops_ > 0u) {
+        auto has_phase1_inflight = [&]() noexcept -> bool {
+            return stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
+                   (tracked_state_.load(std::memory_order_seq_cst) & kTrackCountMask) > 0u ||
+                   (pending_timer_state_.load(std::memory_order_seq_cst) & kTimerCountMask) > 0u;
+        };
+
+        if (has_phase1_inflight()) {
             if (quiesce_timeout_ms == 0) {
                 return SLC_ERR_BUSY;
             }
             const uint64_t now0 = monotonic_now_ms();
             const uint64_t deadline = saturating_add_ms(now0, quiesce_timeout_ms);
-            while (stat_active_tasks_.load(std::memory_order_seq_cst) > 0u ||
-                   tracked_ops_ > 0u || pending_timer_ops_ > 0u) {
+            while (has_phase1_inflight()) {
                 const uint64_t now = monotonic_now_ms();
                 if (now >= deadline) {
                     return SLC_ERR_BUSY;
@@ -906,6 +929,7 @@ slc_err_t EngineCore::destroy(uint64_t quiesce_timeout_ms) noexcept {
         }
 
         stop_workers_ = true;
+        tracked_state_.fetch_or(kTrackStopBit, std::memory_order_seq_cst);
         work_cv_.notify_all();
 
         /* Phase 2 destruction fence: stop_workers_ == true guarantees no future post /
@@ -952,46 +976,80 @@ slc_err_t EngineCore::track_op_begin() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    LockGuard lk(mu_);
-    if (closing_ || stop_workers_) {
-        return SLC_ERR_ENGINE_CLOSING;
+    uint64_t cur = tracked_state_.load(std::memory_order_acquire);
+    for (;;) {
+        if ((cur & (kTrackClosingBit | kTrackStopBit)) != 0u) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        if (tracked_state_.compare_exchange_weak(
+                cur, cur + 1u, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            return SLC_OK;
+        }
     }
-    ++tracked_ops_;
-    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
-    return SLC_OK;
 }
 
 slc_err_t EngineCore::track_op_clone() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    LockGuard lk(mu_);
-    if (stop_workers_ || (closing_ && tracked_ops_ == 0)) {
-        return SLC_ERR_ENGINE_CLOSING;
+    uint64_t cur = tracked_state_.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t count = cur & kTrackCountMask;
+        if ((cur & kTrackStopBit) != 0u ||
+            ((cur & kTrackClosingBit) != 0u && count == 0u)) {
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        if (count == 0u) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        if (tracked_state_.compare_exchange_weak(
+                cur, cur + 1u, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            return SLC_OK;
+        }
     }
-    if (tracked_ops_ == 0) {
-        return SLC_ERR_INVALID_ARG;
-    }
-    ++tracked_ops_;
-    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
-    return SLC_OK;
 }
 
 slc_err_t EngineCore::track_op_end() noexcept {
     if (is_fork_poisoned()) {
         return SLC_ERR_FORK_POISONED;
     }
-    LockGuard lk(mu_);
-    if (tracked_ops_ == 0) {
-        return SLC_ERR_INVALID_ARG;
+    uint64_t cur = tracked_state_.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t count = cur & kTrackCountMask;
+        if (count == 0u) {
+            return SLC_ERR_INVALID_ARG;
+        }
+        if (count == 1u && (cur & kTrackClosingBit) != 0u) {
+            /*
+             * Closing + last tracked op: acquire mu_ BEFORE decrementing 1 -> 0 so
+             * EngineCore::destroy() cannot observe count == 0, exit Phase 1 Quiesce,
+             * and `delete this` before we lock mu_ (prevents Heap-UAF).
+             */
+            LockGuard lk(mu_);
+            uint64_t locked_cur = tracked_state_.load(std::memory_order_acquire);
+            for (;;) {
+                const uint64_t locked_count = locked_cur & kTrackCountMask;
+                if (locked_count == 0u) {
+                    return SLC_ERR_INVALID_ARG;
+                }
+                if (tracked_state_.compare_exchange_weak(
+                        locked_cur, locked_cur - 1u,
+                        std::memory_order_seq_cst, std::memory_order_acquire)) {
+                    if (locked_count == 1u &&
+                        stat_active_tasks_.load(std::memory_order_seq_cst) == 0u &&
+                        (pending_timer_state_.load(std::memory_order_seq_cst) & kTimerCountMask) == 0u &&
+                        closing_) {
+                        quiesce_cv_.notify_all();
+                    }
+                    return SLC_OK;
+                }
+            }
+        }
+        if (tracked_state_.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            return SLC_OK;
+        }
     }
-    --tracked_ops_;
-    stat_tracked_ops_.store(tracked_ops_, std::memory_order_relaxed);
-    if (stat_active_tasks_.load(std::memory_order_acquire) == 0u &&
-        tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
-        quiesce_cv_.notify_all();
-    }
-    return SLC_OK;
 }
 
 void EngineCore::enqueue_task_no_wake_locked(TaskNode* node,
@@ -1115,7 +1173,10 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
     bool need_notify = false;
     {
         LockGuard lk(mu_);
-        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+        if (stop_workers_ ||
+            (closing_ &&
+             (!allow_during_drain ||
+              (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
             return SLC_ERR_ENGINE_CLOSING;
         }
         node = free_nodes_.pop();
@@ -1135,7 +1196,8 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
             node->release_lease = release_lease;
             need_notify = enqueue_task_locked(node, prio, lane_cls);
         } else {
-            assert(!closing_ || !allow_during_drain || tracked_ops_ > 0u);
+            assert(!closing_ || !allow_during_drain ||
+                   (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) > 0u);
         }
     }
 
@@ -1169,7 +1231,10 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
     TaskNode* reject_to_delete = nullptr;
     {
         LockGuard lk(mu_);
-        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+        if (stop_workers_ ||
+            (closing_ &&
+             (!allow_during_drain ||
+              (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
             rejected = true;
             if (free_nodes_.count < kMaxCachedNodes) {
                 node->fn = nullptr;
@@ -1261,7 +1326,10 @@ slc_err_t EngineCore::post_armed_node(TaskNode* node, slc_priority_t prio, slc_l
     bool need_notify = false;
     {
         LockGuard lk(mu_);
-        if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0))) {
+        if (stop_workers_ ||
+            (closing_ &&
+             (!allow_during_drain ||
+              (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
             node->fn = nullptr;
             node->task_ctx = nullptr;
             node->destroy_ctx = nullptr;
@@ -1397,7 +1465,10 @@ slc_err_t EngineCore::post_batch(const slc_engine_batch_item_t* items, size_t co
         while (idx < count) {
             const slc_engine_batch_item_t& it = items[idx];
             const bool allow_during_drain = (it.prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0u;
-            if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0u))) {
+            if (stop_workers_ ||
+                (closing_ &&
+                 (!allow_during_drain ||
+                  (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
                 ret_rc = SLC_ERR_ENGINE_CLOSING;
                 break;
             }
@@ -1412,7 +1483,8 @@ slc_err_t EngineCore::post_batch(const slc_engine_batch_item_t* items, size_t co
             } else {
                 TaskNode* pn = free_nodes_.pop();
                 if (pn == nullptr) {
-                    assert(!closing_ || !allow_during_drain || tracked_ops_ > 0u);
+                    assert(!closing_ || !allow_during_drain ||
+                           (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) > 0u);
                     break;
                 }
                 const bool pass_raw = (it.prio & SLC_PRIO_FLAG_SCOPED_SLOT) == 0u;
@@ -1474,7 +1546,10 @@ slc_err_t EngineCore::post_batch(const slc_engine_batch_item_t* items, size_t co
         while (idx < count) {
             const slc_engine_batch_item_t& it = items[idx];
             const bool allow_during_drain = (it.prio & SLC_PRIO_FLAG_COMPLETION_DRAIN) != 0u;
-            if (stop_workers_ || (closing_ && (!allow_during_drain || tracked_ops_ == 0u))) {
+            if (stop_workers_ ||
+                (closing_ &&
+                 (!allow_during_drain ||
+                  (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
                 ret_rc = SLC_ERR_ENGINE_CLOSING;
                 break;
             }
@@ -1700,10 +1775,12 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             if (has_pending_completion) {
                 has_pending_completion = false;
                 const uint64_t prev_active =
-                    stat_active_tasks_.fetch_sub(1u, std::memory_order_acq_rel);
+                    stat_active_tasks_.fetch_sub(1u, std::memory_order_seq_cst);
                 stat_completed_tasks_.fetch_add(1u, std::memory_order_release);
-                if (prev_active == 1u && tracked_ops_ == 0u &&
-                    pending_timer_ops_ == 0u && closing_) {
+                if (prev_active == 1u &&
+                    (tracked_state_.load(std::memory_order_seq_cst) & kTrackCountMask) == 0u &&
+                    (pending_timer_state_.load(std::memory_order_seq_cst) & kTimerCountMask) == 0u &&
+                    closing_) {
                     quiesce_cv_.notify_all();
                 }
             }
@@ -1906,7 +1983,9 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
         if (prev_active == 1u && atomic_closing_.load(std::memory_order_seq_cst)) {
             LockGuard lk(mu_);
             if (stat_active_tasks_.load(std::memory_order_seq_cst) == 0u &&
-                tracked_ops_ == 0u && pending_timer_ops_ == 0u && closing_) {
+                (tracked_state_.load(std::memory_order_seq_cst) & kTrackCountMask) == 0u &&
+                (pending_timer_state_.load(std::memory_order_seq_cst) & kTimerCountMask) == 0u &&
+                closing_) {
                 quiesce_cv_.notify_all();
             }
         }
@@ -1939,7 +2018,7 @@ slc_err_t EngineCore::get_stats(slc_engine_stats_t& out) const noexcept {
     out.worker_count = num_threads_;
     out.closing = atomic_closing_.load(std::memory_order_relaxed) ? 1u : 0u;
     out.active_tasks = stat_active_tasks_.load(std::memory_order_relaxed);
-    out.tracked_ops = stat_tracked_ops_.load(std::memory_order_relaxed);
+    out.tracked_ops = tracked_state_.load(std::memory_order_relaxed) & kTrackCountMask;
     out.queued_p0 = stat_queued_p0_.load(std::memory_order_relaxed);
     out.queued_p1_fast = stat_queued_p1_fast_.load(std::memory_order_relaxed);
     out.queued_p1_slow = stat_queued_p1_slow_.load(std::memory_order_relaxed);

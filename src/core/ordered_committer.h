@@ -69,6 +69,8 @@ private:
         bool                 watch_next_advance = false;
         uint32_t             gen = 1u;
         uint32_t             next_free = kInvalidWatchSlot;
+        uint32_t             prev_active = kInvalidWatchSlot;
+        uint32_t             next_active = kInvalidWatchSlot;
         uint64_t             target_ord = 0u; /* target ordinal OR snapshotted next_commit_ord_ */
         CompletionQueueCore* cq = nullptr;
         CqNode*              node = nullptr;
@@ -87,6 +89,8 @@ private:
 
     static size_t compute_slot_cap(uint32_t window_size) noexcept;
     void init_watch_slots() noexcept;
+    void link_active_watch_locked(uint32_t idx, bool next_adv) noexcept;
+    void unlink_active_watch_locked(uint32_t idx, bool next_adv) noexcept;
 
     static slc_err_t publish_to_engine_and_out(EngineCore* engine, OrderedCommitterCore* comm,
                                                CompletionQueueCore* ready_cq,
@@ -166,7 +170,12 @@ private:
     OrderedCommitterCore* closing_next_ = nullptr;
     /* Multi-slot generational-token COMMITTER_WINDOW notifications (SLUICE_1.9) */
     uint32_t              watch_free_head_ = kInvalidWatchSlot;
+    uint32_t              watch_next_adv_head_ = kInvalidWatchSlot;
+    uint32_t              watch_ord_head_ = kInvalidWatchSlot;
     uint32_t              active_watch_count_ = 0u;
+    uint32_t              active_ord_watch_count_ = 0u;
+    uint64_t              min_watch_ord_ = UINT64_MAX;
+    uint64_t              max_watch_ord_ = 0u;
     WatchSlot             inline_watch_slots_[kInlineWatchSlots]{};
 
     /* Zone 2: Lock-free observation mirrors */

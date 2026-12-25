@@ -388,7 +388,6 @@ private:
     uint32_t           pending_wakeups_ = 0;
     uint64_t           enqueue_seq_ = 0;
     IntrusiveTaskQueue q_p1_fast_;
-    uint64_t           tracked_ops_ = 0;
 
     /* Zone 1b: Secondary queues and scheduling counters under mu_ */
     IntrusiveTaskQueue q_p0_;
@@ -399,7 +398,6 @@ private:
     uint32_t           p1_fast_burst_ = 0;
     uint32_t           p2_fast_burst_ = 0;
     uint32_t           p1_dispatch_streak_ = 0;
-    uint64_t           pending_timer_ops_ = 0u;
 
     /* Zone 2: Condition variables and off-lock wakeup destruction fence */
     static constexpr uint32_t kNotifierWait = uint32_t{1} << 31;
@@ -409,17 +407,24 @@ private:
     static_assert(std::atomic<uint32_t>::is_always_lock_free,
                   "EngineCore::active_notifiers_ must be lock-free");
 
-    /* Zone 3: Lock-free stats mirrors (8 x 8B = 64B) */
+    /* Zone 3: Lock-free stats mirrors & lock-free Phase-1 quiesce state words */
+    static constexpr uint64_t kTrackStopBit    = uint64_t{1} << 63;
+    static constexpr uint64_t kTrackClosingBit = uint64_t{1} << 62;
+    static constexpr uint64_t kTrackCountMask  = (uint64_t{1} << 62) - 1u;
+    static constexpr uint64_t kTimerClosingBit = uint64_t{1} << 63;
+    static constexpr uint64_t kTimerCountMask  = (uint64_t{1} << 63) - 1u;
+
     alignas(kCacheLineBytes) std::atomic<uint64_t> stat_active_tasks_{0};
     std::atomic<uint64_t> stat_completed_tasks_{0};
     std::atomic<uint64_t> stat_queued_p1_fast_{0};
     std::atomic<uint64_t> stat_queued_p1_slow_{0};
     std::atomic<uint64_t> stat_queued_p2_fast_{0};
     std::atomic<uint64_t> stat_queued_p2_slow_{0};
-    std::atomic<uint64_t> stat_tracked_ops_{0};
+    std::atomic<uint64_t> tracked_state_{0};
     std::atomic<uint64_t> stat_queued_p0_{0};
+    std::atomic<uint64_t> pending_timer_state_{0};
     static_assert(std::atomic<uint64_t>::is_always_lock_free,
-                  "EngineCore stats atomics must be lock-free");
+                  "EngineCore stats and quiesce state atomics must be lock-free");
 
     struct BroadcastOwner {
         PlatformThreadId tid{};

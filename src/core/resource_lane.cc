@@ -1043,6 +1043,7 @@ slc_err_t ResourceLaneCore::run_async_impl(GroupCore* grp, uint32_t ordinal, slc
          slow_q_.count() >= static_cast<size_t>(max_waiters_slow_));
     if (overloaded) {
         inc_stat_locked(stat_total_overloaded_);
+        SLUICE_USDT_PROBE2(lane_overloaded, obj_id_, cls);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();
@@ -1255,6 +1256,7 @@ slc_err_t ResourceLaneCore::acquire_permit_async(GroupCore* grp, uint32_t ordina
          slow_q_.count() >= static_cast<size_t>(max_waiters_slow_));
     if (overloaded) {
         inc_stat_locked(stat_total_overloaded_);
+        SLUICE_USDT_PROBE2(lane_overloaded, obj_id_, cls);
         mu_.unlock();
         if (grp != nullptr) {
             grp->unlock_mutex();

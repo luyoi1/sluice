@@ -197,7 +197,7 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
 
     for (uint64_t step = 0u; step < bounded_steps; ++step) {
         ctx.step = step;
-        const uint32_t action = cursor.range_u32(0u, 9u);
+        const uint32_t action = cursor.range_u32(0u, 11u);
 
         if (action <= 3u) {
             /* Submit heap-node task across P0/P1/P2 x Fast/Slow + optional SCOPED_SLOT / COMPLETION_DRAIN */
@@ -321,6 +321,135 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 ctx.trace("destroy_timeout0_busy tracked=%llu",
                           static_cast<unsigned long long>(tracked_ops));
             }
+        } else if (action == 10u) {
+            /* SLUICE_1.9 slc_engine_post_batch: all-intrusive / mixed / duplicate-node rollback */
+            const uint32_t sub = cursor.range_u32(0u, 2u);
+            if (sub == 2u) {
+                /* Duplicate intrusive node rollback probe (must roll back node[0] to Idle, submitted == 0) */
+                const size_t idx = cursor.range_u32(0u, static_cast<uint32_t>(kNumNodes - 1u));
+                IntrusiveNodeSlot& ns = nodes[idx];
+                if (ns.pending.load(std::memory_order_acquire) == 0) {
+                    slc_engine_batch_item_t items[2]{};
+                    for (int bi = 0; bi < 2; ++bi) {
+                        items[bi].node_or_null = &ns.node;
+                        items[bi].fn = &intrusive_node_fn;
+                        items[bi].task_ctx = &ns;
+                        items[bi].prio = static_cast<slc_priority_t>(cursor.range_u32(0u, 2u));
+                        items[bi].lane_cls = cursor.next_bool() ? SLC_LANE_FAST : SLC_LANE_SLOW;
+                    }
+                    size_t submitted = 99u;
+                    const slc_err_t rc = slc_engine_post_batch(eng, items, 2u, &submitted);
+                    ctx.trace("post_batch dup idx=%zu rc=%d sub=%zu", idx, static_cast<int>(rc), submitted);
+                    FUZZ_CHECK_MSG(ctx, rc == SLC_ERR_BUSY || (closing && rc == SLC_ERR_ENGINE_CLOSING),
+                                   "dup post_batch unexpected rc=%d", static_cast<int>(rc));
+                    FUZZ_CHECK_MSG(ctx, submitted == 0u,
+                                   "dup post_batch submitted=%zu != 0", submitted);
+                }
+            } else {
+                const bool allow_pooled = (sub == 1u);
+                const size_t want = static_cast<size_t>(cursor.range_u32(1u, 4u));
+                std::vector<slc_engine_batch_item_t> items;
+                std::vector<size_t> node_idxs;
+                std::vector<HeapTaskCtx*> heap_ctxs;
+                items.reserve(want);
+                node_idxs.reserve(want);
+                heap_ctxs.reserve(want);
+
+                bool used_node[kNumNodes]{};
+                for (size_t bi = 0u; bi < want; ++bi) {
+                    slc_engine_batch_item_t it{};
+                    it.prio = static_cast<slc_priority_t>(cursor.range_u32(0u, 2u));
+                    if (cursor.chance_pct(25u)) {
+                        it.prio = static_cast<slc_priority_t>(it.prio | SLC_PRIO_FLAG_COMPLETION_DRAIN);
+                    }
+                    it.lane_cls = cursor.next_bool() ? SLC_LANE_FAST : SLC_LANE_SLOW;
+
+                    bool use_intrusive = !allow_pooled || cursor.next_bool();
+                    size_t picked = kNumNodes;
+                    if (use_intrusive) {
+                        for (size_t ni = 0u; ni < kNumNodes; ++ni) {
+                            if (!used_node[ni] && nodes[ni].pending.load(std::memory_order_acquire) == 0) {
+                                picked = ni;
+                                break;
+                            }
+                        }
+                    }
+                    if (picked < kNumNodes) {
+                        used_node[picked] = true;
+                        nodes[picked].pending.fetch_add(1, std::memory_order_acq_rel);
+                        it.node_or_null = &nodes[picked].node;
+                        it.fn = &intrusive_node_fn;
+                        it.task_ctx = &nodes[picked];
+                        it.destroy_ctx = nullptr;
+                        items.push_back(it);
+                        node_idxs.push_back(picked);
+                        heap_ctxs.push_back(nullptr);
+                    } else if (allow_pooled) {
+                        auto* tctx = new HeapTaskCtx();
+                        tctx->oracle = &oracle;
+                        tctx->try_borrow = use_ws && cursor.chance_pct(30u);
+                        tctx->try_nested_post = false;
+                        it.node_or_null = nullptr;
+                        it.fn = &heap_task_fn;
+                        it.task_ctx = tctx;
+                        it.destroy_ctx = &heap_task_destroy;
+                        items.push_back(it);
+                        node_idxs.push_back(kNumNodes);
+                        heap_ctxs.push_back(tctx);
+                    }
+                }
+                if (!items.empty()) {
+                    size_t submitted = 999u;
+                    const slc_err_t rc = slc_engine_post_batch(eng, items.data(), items.size(), &submitted);
+                    ctx.trace("post_batch sub=%u n=%zu -> rc=%d submitted=%zu",
+                              sub, items.size(), static_cast<int>(rc), submitted);
+                    FUZZ_CHECK(ctx, submitted <= items.size());
+                    if (rc == SLC_OK) {
+                        FUZZ_CHECK(ctx, submitted == items.size());
+                    } else {
+                        FUZZ_CHECK(ctx, closing && rc == SLC_ERR_ENGINE_CLOSING);
+                    }
+                    for (size_t bi = 0u; bi < submitted; ++bi) {
+                        if (heap_ctxs[bi] != nullptr) {
+                            ++heap_accepted;
+                        } else {
+                            ++node_accepted;
+                        }
+                    }
+                    for (size_t bi = submitted; bi < items.size(); ++bi) {
+                        if (heap_ctxs[bi] != nullptr) {
+                            FUZZ_CHECK(ctx, heap_ctxs[bi]->destroy_cnt.load() == 0);
+                            delete heap_ctxs[bi];
+                        } else {
+                            nodes[node_idxs[bi]].pending.fetch_sub(1, std::memory_order_acq_rel);
+                        }
+                    }
+                }
+            }
+        } else if (action == 11u) {
+            /* SLUICE_1.9 slc_cq_close_and_quiesce contract verification */
+            slc_cq_options_t cq_opts{};
+            FUZZ_CHECK(ctx, slc_cq_options_init(&cq_opts, sizeof(cq_opts)) == SLC_OK);
+            slc_cq_t cq = nullptr;
+            FUZZ_CHECK(ctx, slc_cq_create(&cq_opts, &cq) == SLC_OK);
+            slc_cq_node_t cqn[2];
+            const size_t n_post = static_cast<size_t>(cursor.range_u32(1u, 2u));
+            for (size_t ci = 0u; ci < n_post; ++ci) {
+                FUZZ_CHECK(ctx, slc_cq_node_init(&cqn[ci], sizeof(cqn[ci])) == SLC_OK);
+                FUZZ_CHECK(ctx, slc_cq_post(cq, &cqn[ci], nullptr, static_cast<uint64_t>(ci + 1u), SLC_OK) == SLC_OK);
+            }
+            uint64_t active = 99u;
+            FUZZ_CHECK(ctx, slc_cq_close_and_quiesce(cq, &active) == SLC_ERR_BUSY);
+            FUZZ_CHECK(ctx, active == static_cast<uint64_t>(n_post));
+            slc_cq_node_t late_node{};
+            FUZZ_CHECK(ctx, slc_cq_node_init(&late_node, sizeof(late_node)) == SLC_OK);
+            FUZZ_CHECK(ctx, slc_cq_post(cq, &late_node, nullptr, 999u, SLC_OK) == SLC_ERR_ENGINE_CLOSING);
+            slc_cq_event_t evs[4];
+            uint32_t dflags = 0u;
+            FUZZ_CHECK(ctx, slc_cq_drain(cq, evs, 4u, &dflags) == n_post);
+            FUZZ_CHECK(ctx, slc_cq_close_and_quiesce(cq, &active) == SLC_OK);
+            FUZZ_CHECK(ctx, active == 0u);
+            FUZZ_CHECK(ctx, slc_cq_destroy(cq) == SLC_OK);
         } else {
             /* Request close late in sequence */
             if (!closing && step >= (bounded_steps * 3u) / 4u && cursor.chance_pct(40u)) {

@@ -1304,6 +1304,330 @@ MUTATIONS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+LOCKFREE_MUTATIONS: Tuple[str, ...] = (
+    "lf_miss_track_closing_bit",
+    "lf_miss_timer_closing_bit",
+    "lf_missing_seq_cst_dekker",
+    "lf_clone_allows_zero_after_close",
+    "lf_track_end_dec_before_lock_uaf",
+)
+
+
+def run_lockfree_quiesce_scenario(
+    mutation: Optional[str] = None,
+) -> Tuple[bool, int, Set[str], Optional[str]]:
+    """
+    Exhaustive BFS for lock-free tracked_state_ (kTrackClosingBit/kTrackStopBit/count)
+    and pending_timer_state_ (kTimerClosingBit/count) interleaved with active task
+    completion, request_close(), and destroy() Phase 1 Quiesce + Phase 2 P2_JOIN.
+    """
+    # Actors:
+    # - track_actor: "INIT" -> "HELD1" (via begin) -> "HELD2" (via clone) -> "HELD1" (via end)
+    #                -> "DONE" (atomic under mu_ when count==1 && closing_bit; or buggy
+    #                   "NEED_NOTIFY" when mutation == "lf_track_end_dec_before_lock_uaf")
+    # - timer_actor: "INIT" -> "ARMED" (via timer_arm_op CAS)
+    #                -> "DONE" (atomic under mu_ when count==1 && closing_bit)
+    # - worker_actor: "RUN" -> "NEED_NOTIFY" (if fetch_sub saw 1 && closing) -> "DONE"
+    # - destroyer: "INIT" -> optional "REQ_CLOSED" -> "P1_WAIT" / "P1_CHECK" -> "P2_JOIN" -> "FREED"
+    # State tuple:
+    # (track_act, timer_act, work_act, dest,
+    #  track_cnt, track_closing_bit, track_stop_bit,
+    #  timer_cnt, timer_closing_bit,
+    #  active_tasks, closing_mu, dekker_stale_budget)
+    init = ("INIT", "INIT", "RUN", "INIT", 0, False, False, 0, False, 1, False, 1)
+    visited: Set = {init}
+    q = deque([init])
+    witnesses: Set[str] = set()
+    req_witnesses = (
+        "lf_track_end_notified_quiesce",
+        "lf_timer_retire_notified_quiesce",
+        "lf_track_begin_rejected_on_closing",
+        "lf_timer_arm_rejected_on_closing",
+        "lf_clone_succeeded_during_closing",
+        "lf_destroy_quiesced_cleanly",
+    )
+
+    while q:
+        st = q.popleft()
+        (
+            t_act,
+            tm_act,
+            w_act,
+            dest,
+            t_cnt,
+            t_cbit,
+            t_sbit,
+            tm_cnt,
+            tm_cbit,
+            a_tasks,
+            c_mu,
+            stale_b,
+        ) = st
+
+        if dest == "FREED":
+            if t_cnt != 0 or tm_cnt != 0 or a_tasks != 0:
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"LF_PREMATURE_FREE: freed with t={t_cnt}, tm={tm_cnt}, a={a_tasks}",
+                )
+            if t_act not in ("INIT", "DONE") or tm_act not in ("INIT", "DONE") or w_act != "DONE":
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"LF_UAF: freed while actors active ({t_act}, {tm_act}, {w_act})",
+                )
+            continue
+
+        nxt_list: List[Tuple[tuple, Optional[str]]] = []
+
+        # 1. track_op_begin / track_op_clone / track_op_end
+        if t_act == "INIT":
+            if t_cbit or t_sbit:
+                # Rejected with SLC_ERR_ENGINE_CLOSING
+                nxt_list.append(
+                    (
+                        ("DONE", tm_act, w_act, dest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        "lf_track_begin_rejected_on_closing",
+                    )
+                )
+                if mutation == "lf_clone_allows_zero_after_close" and t_cnt == 0 and t_cbit:
+                    # Buggy clone revives count from 0 after closing (even after Phase 1 exited)
+                    nxt_list.append(
+                        (
+                            ("HELD1", tm_act, w_act, dest, 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                            None,
+                        )
+                    )
+            else:
+                nxt_list.append(
+                    (
+                        ("HELD1", tm_act, w_act, dest, t_cnt + 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif t_act == "HELD1":
+            # Optional clone while count > 0 and !stop_bit
+            if not t_sbit and t_cnt > 0:
+                wit = "lf_clone_succeeded_during_closing" if t_cbit else None
+                nxt_list.append(
+                    (
+                        ("HELD2", tm_act, w_act, dest, t_cnt + 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        wit,
+                    )
+                )
+            # track_op_end (1 -> 0)
+            if t_cbit:
+                if mutation == "lf_track_end_dec_before_lock_uaf":
+                    # Buggy pre-fix order: lock-free CAS 1->0 BEFORE acquiring mu_ -> Heap-UAF window!
+                    nxt_list.append(
+                        (
+                            ("NEED_NOTIFY", tm_act, w_act, dest, t_cnt - 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                            None,
+                        )
+                    )
+                else:
+                    # Fixed order: acquire mu_ BEFORE decrementing 1 -> 0 and notifying quiesce_cv_
+                    new_t_cnt = t_cnt - 1
+                    all_zero = (a_tasks == 0 and new_t_cnt == 0 and tm_cnt == 0 and c_mu)
+                    if mutation == "lf_missing_seq_cst_dekker" and stale_b > 0 and all_zero and dest == "P1_WAIT":
+                        nxt_list.append(
+                            (
+                                ("DONE", tm_act, w_act, dest, new_t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b - 1),
+                                None,
+                            )
+                        )
+                    else:
+                        ndest = "P1_CHECK" if (all_zero and dest == "P1_WAIT") else dest
+                        wit = "lf_track_end_notified_quiesce" if (all_zero and dest == "P1_WAIT") else None
+                        nxt_list.append(
+                            (
+                                ("DONE", tm_act, w_act, ndest, new_t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                                wit,
+                            )
+                        )
+            else:
+                nxt_list.append(
+                    (
+                        ("DONE", tm_act, w_act, dest, t_cnt - 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif t_act == "HELD2":
+            # First end (2 -> 1): count != 1, never locks mu_
+            nxt_list.append(
+                (
+                    ("HELD1", tm_act, w_act, dest, t_cnt - 1, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                    None,
+                )
+            )
+        elif t_act == "NEED_NOTIFY":
+            # Only reachable under mutation == "lf_track_end_dec_before_lock_uaf"
+            all_zero = (a_tasks == 0 and t_cnt == 0 and tm_cnt == 0 and c_mu)
+            ndest = "P1_CHECK" if (all_zero and dest == "P1_WAIT") else dest
+            wit = "lf_track_end_notified_quiesce" if (all_zero and dest == "P1_WAIT") else None
+            nxt_list.append(
+                (
+                    ("DONE", tm_act, w_act, ndest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                    wit,
+                )
+            )
+
+        # 2. timer_arm_op / on_timer_op_retired
+        if tm_act == "INIT":
+            if tm_cbit:
+                nxt_list.append(
+                    (
+                        (t_act, "DONE", w_act, dest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        "lf_timer_arm_rejected_on_closing",
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, "ARMED", w_act, dest, t_cnt, t_cbit, t_sbit, tm_cnt + 1, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif tm_act == "ARMED":
+            # on_timer_op_retired: if closing && count == 1, locks mu_ BEFORE fetch_sub(1, seq_cst) + notify
+            if tm_cbit and tm_cnt == 1:
+                new_tm_cnt = tm_cnt - 1
+                all_zero = (a_tasks == 0 and t_cnt == 0 and new_tm_cnt == 0 and c_mu)
+                ndest = "P1_CHECK" if (all_zero and dest == "P1_WAIT") else dest
+                wit = "lf_timer_retire_notified_quiesce" if (all_zero and dest == "P1_WAIT") else None
+                nxt_list.append(
+                    (
+                        (t_act, "DONE", w_act, ndest, t_cnt, t_cbit, t_sbit, new_tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        wit,
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, "DONE", w_act, dest, t_cnt, t_cbit, t_sbit, tm_cnt - 1, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+
+        # 3. Worker active task completion (1 -> 0)
+        if w_act == "RUN":
+            if c_mu:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, "NEED_NOTIFY", dest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks - 1, c_mu, stale_b),
+                        None,
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, "DONE", dest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks - 1, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif w_act == "NEED_NOTIFY":
+            all_zero = (a_tasks == 0 and t_cnt == 0 and tm_cnt == 0 and c_mu)
+            ndest = "P1_CHECK" if (all_zero and dest == "P1_WAIT") else dest
+            nxt_list.append(
+                (
+                    (t_act, tm_act, "DONE", ndest, t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                    None,
+                )
+            )
+
+        # 4. request_close() & Destroyer Phase 1 Quiesce -> Phase 2 P2_JOIN -> FREED
+        if dest == "INIT":
+            nt_cbit = False if mutation == "lf_miss_track_closing_bit" else True
+            ntm_cbit = False if mutation == "lf_miss_timer_closing_bit" else True
+            # Branch A: request_close() sets closing bits before destroy() enters
+            nxt_list.append(
+                (
+                    (t_act, tm_act, w_act, "REQ_CLOSED", t_cnt, nt_cbit, t_sbit, tm_cnt, ntm_cbit, a_tasks, True, stale_b),
+                    None,
+                )
+            )
+            # Branch B: direct destroy()
+            if a_tasks > 0 or t_cnt > 0 or tm_cnt > 0:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P1_WAIT", t_cnt, nt_cbit, t_sbit, tm_cnt, ntm_cbit, a_tasks, True, stale_b),
+                        None,
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P2_JOIN", t_cnt, nt_cbit, True, tm_cnt, ntm_cbit, a_tasks, True, stale_b),
+                        None,
+                    )
+                )
+        elif dest == "REQ_CLOSED":
+            if a_tasks > 0 or t_cnt > 0 or tm_cnt > 0:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P1_WAIT", t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P2_JOIN", t_cnt, t_cbit, True, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif dest == "P1_CHECK":
+            if a_tasks > 0 or t_cnt > 0 or tm_cnt > 0:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P1_WAIT", t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+            else:
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "P2_JOIN", t_cnt, t_cbit, True, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        None,
+                    )
+                )
+        elif dest == "P2_JOIN":
+            # Phase 2 threads_[i].join(): wait for worker actor to exit before delete this
+            if w_act == "DONE":
+                nxt_list.append(
+                    (
+                        (t_act, tm_act, w_act, "FREED", t_cnt, t_cbit, t_sbit, tm_cnt, tm_cbit, a_tasks, c_mu, stale_b),
+                        "lf_destroy_quiesced_cleanly",
+                    )
+                )
+
+        if not nxt_list:
+            return (
+                False,
+                len(visited),
+                witnesses,
+                f"LF_QUIESCE_DEADLOCK: terminal non-FREED state: "
+                f"actors=({t_act},{tm_act},{w_act}) dest={dest} "
+                f"counts=(t={t_cnt},tm={tm_cnt},a={a_tasks}) bits=(tc={t_cbit},tmc={tm_cbit})",
+            )
+
+        for ns, wit in nxt_list:
+            if wit is not None:
+                witnesses.add(wit)
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    if mutation is None:
+        missing = [w for w in req_witnesses if w not in witnesses]
+        if missing:
+            return False, len(visited), witnesses, f"MISSING_WITNESSES: {missing}"
+    return True, len(visited), witnesses, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="BFS model checker for EngineCore Opt-3 wakeup gating & quiesce fence"
@@ -1330,12 +1654,22 @@ def main() -> int:
                 f"PASS [{cfg.name}]: {n_states:,} states, "
                 f"{len(cfg.required_witnesses)}/{len(cfg.required_witnesses)} witnesses"
             )
+        ok_lf, n_lf, wits_lf, err_lf = run_lockfree_quiesce_scenario(mutation=None)
+        total_states += n_lf
+        if not ok_lf:
+            print(f"FAIL [lockfree_tracked_timer_quiesce]: {err_lf} (states={n_lf})", file=sys.stderr)
+            return 1
+        print(
+            f"PASS [lockfree_tracked_timer_quiesce]: {n_lf:,} states, "
+            f"{len(wits_lf)}/{len(wits_lf)} witnesses"
+        )
         dt = time.monotonic() - t0
-        print(f"ALL {len(SCENARIOS)} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
+        print(f"ALL {len(SCENARIOS) + 1} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
         return 0
 
     # Mutation self-test mode
     caught = 0
+    total_muts = len(MUTATIONS) + len(LOCKFREE_MUTATIONS)
     for mut_name, sc_name in MUTATIONS:
         cfg = scenario_map[sc_name]
         ok, n_states, _wits, err = run_scenario(cfg, mutation=mut_name)
@@ -1349,8 +1683,20 @@ def main() -> int:
         caught += 1
         print(f"CAUGHT [{mut_name}] on [{sc_name}] ({n_states:,} states): {err}")
 
+    for mut_name in LOCKFREE_MUTATIONS:
+        ok, n_states, _wits, err = run_lockfree_quiesce_scenario(mutation=mut_name)
+        if ok:
+            print(
+                f"SELF-TEST FAIL: mutation '{mut_name}' on 'lockfree_tracked_timer_quiesce' was NOT caught! "
+                f"(states={n_states})",
+                file=sys.stderr,
+            )
+            return 1
+        caught += 1
+        print(f"CAUGHT [{mut_name}] on [lockfree_tracked_timer_quiesce] ({n_states:,} states): {err}")
+
     dt = time.monotonic() - t0
-    print(f"ALL {caught}/{len(MUTATIONS)} MUTATIONS CAUGHT in {dt:.2f}s")
+    print(f"ALL {caught}/{total_muts} MUTATIONS CAUGHT in {dt:.2f}s")
     return 0
 
 

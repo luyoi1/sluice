@@ -192,6 +192,43 @@ void drain_all_cq_events(slc_cq_t cq, uint64_t& ready_seen, uint64_t& done_seen,
     }
 }
 
+struct WatchSlotTrack {
+    slc_cq_node_t node{};
+    bool armed = false;
+    slc_window_watch_token_t token = 0u;
+};
+
+void drain_watch_cq_events(slc_cq_t cq, std::vector<WatchSlotTrack>& slots,
+                           uint64_t& window_seen, FuzzContext& ctx) {
+    slc_cq_event_t evs[16];
+    for (int iter = 0; iter < 1024; ++iter) {
+        uint32_t flags = 0u;
+        const size_t n = slc_cq_drain(cq, evs, 16u, &flags);
+        for (size_t i = 0u; i < n; ++i) {
+            FUZZ_CHECK_MSG(ctx, evs[i].kind == SLC_CQ_EVENT_COMMITTER_WINDOW,
+                           "unexpected watch CQ event kind=%u", evs[i].kind);
+            const uint64_t idx = evs[i].user_tag;
+            FUZZ_CHECK_MSG(ctx, idx < slots.size(),
+                           "watch event tag out of range: %llu",
+                           static_cast<unsigned long long>(idx));
+            FUZZ_CHECK_MSG(ctx, slots[static_cast<size_t>(idx)].armed,
+                           "duplicate/unarmed watch event for slot %llu",
+                           static_cast<unsigned long long>(idx));
+            slots[static_cast<size_t>(idx)].armed = false;
+            slots[static_cast<size_t>(idx)].token = 0u;
+            ++window_seen;
+        }
+        if (n == 0u) {
+            if ((flags & (SLC_CQ_FLAG_MORE | SLC_CQ_FLAG_TRANSIENT_EMPTY)) == 0u) {
+                break;
+            }
+            if ((flags & SLC_CQ_FLAG_TRANSIENT_EMPTY) != 0u) {
+                std::this_thread::yield();
+            }
+        }
+    }
+}
+
 void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) {
     const uint32_t drain_mode = cursor.next_bool()
                                     ? SLC_COMMITTER_DRAIN_MANUAL_PULL
@@ -207,14 +244,18 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
     const bool use_ready_cq =
         (drain_mode == SLC_COMMITTER_DRAIN_MANUAL_PULL) && cursor.chance_pct(75u);
     const bool use_done_cq = cursor.chance_pct(75u);
+    const bool use_watch_cq = cursor.chance_pct(75u);
+    const uint32_t max_window_watches = cursor.chance_pct(35u)
+                                            ? cursor.range_u32(17u, 48u)
+                                            : cursor.range_u32(0u, 8u);
     const bool close_mid_flight = cursor.chance_pct(15u);
     const bool inject_fault = !close_mid_flight && cursor.chance_pct(25u);
 
-    ctx.trace("episode mode=%u bounded=%d total=%llu win=%u ready_cq=%d done_cq=%d close=%d fault=%d",
+    ctx.trace("episode mode=%u bounded=%d total=%llu win=%u ready_cq=%d done_cq=%d watch_cq=%d max_w=%u close=%d fault=%d",
               drain_mode, is_bounded ? 1 : 0,
               static_cast<unsigned long long>(total_items), window,
-              use_ready_cq ? 1 : 0, use_done_cq ? 1 : 0,
-              close_mid_flight ? 1 : 0, inject_fault ? 1 : 0);
+              use_ready_cq ? 1 : 0, use_done_cq ? 1 : 0, use_watch_cq ? 1 : 0,
+              max_window_watches, close_mid_flight ? 1 : 0, inject_fault ? 1 : 0);
 
     slc_engine_options_t eopts;
     FUZZ_CHECK(ctx, slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
@@ -226,6 +267,10 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
     slc_cq_node_t ready_node;
     slc_cq_t done_cq = nullptr;
     slc_cq_node_t done_node;
+    slc_cq_t watch_cq = nullptr;
+    std::vector<WatchSlotTrack> watch_slots;
+    std::vector<slc_window_watch_token_t> stale_watch_tokens;
+    uint64_t watch_events_seen = 0u;
 
     if (use_ready_cq) {
         slc_cq_options_t cqopts;
@@ -238,6 +283,15 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
         FUZZ_CHECK(ctx, slc_cq_options_init(&cqopts, sizeof(cqopts)) == SLC_OK);
         FUZZ_CHECK(ctx, slc_cq_create(&cqopts, &done_cq) == SLC_OK);
         FUZZ_CHECK(ctx, slc_cq_node_init(&done_node, sizeof(done_node)) == SLC_OK);
+    }
+    if (use_watch_cq) {
+        slc_cq_options_t cqopts;
+        FUZZ_CHECK(ctx, slc_cq_options_init(&cqopts, sizeof(cqopts)) == SLC_OK);
+        FUZZ_CHECK(ctx, slc_cq_create(&cqopts, &watch_cq) == SLC_OK);
+        watch_slots.resize(24u);
+        for (auto& ws : watch_slots) {
+            FUZZ_CHECK(ctx, slc_cq_node_init(&ws.node, sizeof(ws.node)) == SLC_OK);
+        }
     }
 
     OracleState oracle;
@@ -273,6 +327,7 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
     copts.sink_fn = fuzz_sink64;
     copts.destroy_artifact = fuzz_destroy_artifact;
     copts.sink_ctx = &oracle;
+    copts.max_window_watches = max_window_watches;
     if (use_ready_cq) {
         copts.ready_cq_or_null = ready_cq;
         copts.ready_node_or_null = &ready_node;
@@ -342,7 +397,7 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
             ctx.trace("request_close at op=%llu", static_cast<unsigned long long>(op));
         }
 
-        const uint32_t action = cursor.range_u32(0u, 9u);
+        const uint32_t action = cursor.range_u32(0u, 12u);
 
         if (action <= 4u) {
             /* Submit a valid next/out-of-order ordinal within [next, next + window) */
@@ -503,6 +558,151 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
                 /* Mismatched finish must fail */
                 const slc_err_t rc = slc_committer_finish(comm, max_accepted_ord_plus_one - 1u);
                 FUZZ_CHECK_MSG(ctx, rc < 0, "mismatched finish succeeded");
+            }
+        } else if (action == 10u) {
+            /* SLUICE_1.9 complete_batch with optional adversarial tail item for partial-failure ownership check */
+            const size_t batch_len = static_cast<size_t>(cursor.range_u32(1u, 5u));
+            std::vector<slc_committer_batch_item_t> batch;
+            std::vector<Artifact*> batch_arts;
+            batch.reserve(batch_len);
+            batch_arts.reserve(batch_len);
+            const uint64_t base = cst.next_commit_ord_64;
+            for (size_t bi = 0u; bi < batch_len; ++bi) {
+                uint64_t ord = base + static_cast<uint64_t>(bi % window);
+                const bool make_bad = (bi + 1u == batch_len) && cursor.chance_pct(45u);
+                if (make_bad) {
+                    const uint32_t bk = cursor.range_u32(0u, 2u);
+                    if (bk == 0u) {
+                        ord = UINT64_MAX;
+                    } else if (bk == 1u) {
+                        ord = base + static_cast<uint64_t>(window) + 4u;
+                    } else if (!accepted_map.empty()) {
+                        ord = accepted_map.begin()->first;
+                    }
+                } else {
+                    if (is_bounded && ord >= total_items) {
+                        continue;
+                    }
+                    if (!is_bounded && !finished_called && ord >= target_stream) {
+                        continue;
+                    }
+                    bool dup_in_batch = false;
+                    for (const auto& existing : batch) {
+                        if (existing.ordinal == ord) {
+                            dup_in_batch = true;
+                            break;
+                        }
+                    }
+                    if (dup_in_batch || accepted_map.count(ord) != 0u) {
+                        continue;
+                    }
+                }
+                pool.emplace_back(std::make_unique<Artifact>());
+                Artifact* art = pool.back().get();
+                art->ord = ord;
+                slc_committer_batch_item_t item{};
+                item.ordinal = ord;
+                item.artifact = art;
+                batch.push_back(item);
+                batch_arts.push_back(art);
+            }
+            if (!batch.empty()) {
+                size_t submitted = 999u;
+                const slc_err_t rc = slc_committer_complete_batch(comm, batch.data(), batch.size(), &submitted);
+                ctx.trace("complete_batch n=%zu -> rc=%d sub=%zu",
+                          batch.size(), static_cast<int>(rc), submitted);
+                FUZZ_CHECK_MSG(ctx, submitted <= batch.size(),
+                               "complete_batch submitted=%zu > count=%zu", submitted, batch.size());
+                if (submitted == batch.size()) {
+                    FUZZ_CHECK_MSG(ctx, rc == SLC_OK,
+                                   "complete_batch full submit returned rc=%d", static_cast<int>(rc));
+                } else {
+                    FUZZ_CHECK_MSG(ctx, rc < 0,
+                                   "complete_batch partial submit returned rc=%d", static_cast<int>(rc));
+                }
+                for (size_t bi = 0u; bi < submitted; ++bi) {
+                    const uint64_t ord = batch[bi].ordinal;
+                    FUZZ_CHECK_MSG(ctx, ord != UINT64_MAX, "complete_batch accepted UINT64_MAX!");
+                    FUZZ_CHECK_MSG(ctx, accepted_map.count(ord) == 0u,
+                                   "complete_batch accepted duplicate ord=%llu",
+                                   static_cast<unsigned long long>(ord));
+                    accepted_map[ord] = batch_arts[bi];
+                    if (ord + 1u > max_accepted_ord_plus_one) {
+                        max_accepted_ord_plus_one = ord + 1u;
+                    }
+                }
+                for (size_t bi = submitted; bi < batch.size(); ++bi) {
+                    FUZZ_CHECK_MSG(ctx, batch_arts[bi]->lib_destroyed.load(std::memory_order_acquire) == 0u,
+                                   "complete_batch destroyed rejected suffix artifact!");
+                    rejected_arts.push_back(batch_arts[bi]);
+                }
+            }
+        } else if (action == 11u && use_watch_cq) {
+            /* SLUICE_1.9 watch_window_ex (specific ordinal and SLC_COMMITTER_WATCH_NEXT_ADVANCE) */
+            drain_watch_cq_events(watch_cq, watch_slots, watch_events_seen, ctx);
+            size_t free_idx = watch_slots.size();
+            const size_t start = static_cast<size_t>(cursor.range_u32(0u, static_cast<uint32_t>(watch_slots.size() - 1u)));
+            for (size_t off = 0u; off < watch_slots.size(); ++off) {
+                const size_t idx = (start + off) % watch_slots.size();
+                if (!watch_slots[idx].armed) {
+                    free_idx = idx;
+                    break;
+                }
+            }
+            if (free_idx < watch_slots.size()) {
+                const bool next_adv = cursor.chance_pct(35u);
+                const uint64_t target = next_adv
+                    ? SLC_COMMITTER_WATCH_NEXT_ADVANCE
+                    : (cst.next_commit_ord_64 + static_cast<uint64_t>(window) +
+                       static_cast<uint64_t>(cursor.range_u32(0u, 8u)));
+                slc_window_watch_token_t tok = 999u;
+                const slc_err_t rc = slc_committer_watch_window_ex(
+                    comm, target, watch_cq, &watch_slots[free_idx].node, nullptr,
+                    static_cast<uint64_t>(free_idx), &tok);
+                ctx.trace("watch_window_ex slot=%zu target=%llu -> rc=%d tok=%llu",
+                          free_idx, static_cast<unsigned long long>(target),
+                          static_cast<int>(rc), static_cast<unsigned long long>(tok));
+                if (rc == SLC_PENDING) {
+                    FUZZ_CHECK_MSG(ctx, tok != 0u, "watch_window_ex PENDING with tok==0");
+                    watch_slots[free_idx].armed = true;
+                    watch_slots[free_idx].token = tok;
+                } else {
+                    FUZZ_CHECK_MSG(ctx, tok == 0u, "watch_window_ex non-PENDING with tok!=0");
+                }
+            }
+        } else if (action == 12u && use_watch_cq) {
+            /* SLUICE_1.9 cancel_window_watch (active cancel + ABA stale-token re-cancel) */
+            drain_watch_cq_events(watch_cq, watch_slots, watch_events_seen, ctx);
+            if (!stale_watch_tokens.empty() && cursor.chance_pct(45u)) {
+                const size_t si = static_cast<size_t>(cursor.range_u32(
+                    0u, static_cast<uint32_t>(stale_watch_tokens.size() - 1u)));
+                bool cancelled = true;
+                const slc_err_t rc = slc_committer_cancel_window_watch(
+                    comm, stale_watch_tokens[si], &cancelled);
+                FUZZ_CHECK_MSG(ctx, rc == SLC_OK && !cancelled,
+                               "ABA stale token cancel failed: rc=%d cancelled=%d",
+                               static_cast<int>(rc), cancelled ? 1 : 0);
+            } else {
+                const size_t start = static_cast<size_t>(cursor.range_u32(
+                    0u, static_cast<uint32_t>(watch_slots.size() - 1u)));
+                for (size_t off = 0u; off < watch_slots.size(); ++off) {
+                    const size_t idx = (start + off) % watch_slots.size();
+                    if (watch_slots[idx].armed && watch_slots[idx].token != 0u) {
+                        const slc_window_watch_token_t tok = watch_slots[idx].token;
+                        bool cancelled = false;
+                        const slc_err_t rc = slc_committer_cancel_window_watch(comm, tok, &cancelled);
+                        FUZZ_CHECK_MSG(ctx, rc == SLC_OK,
+                                       "cancel_window_watch returned rc=%d", static_cast<int>(rc));
+                        if (cancelled) {
+                            watch_slots[idx].armed = false;
+                            watch_slots[idx].token = 0u;
+                            if (stale_watch_tokens.size() < 64u) {
+                                stale_watch_tokens.push_back(tok);
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         } else {
             /* Submit missing head ordinal to guarantee steady forward progress */
@@ -697,6 +897,17 @@ void run_single_episode(FuzzCursor& cursor, FuzzContext& ctx, uint64_t max_ops) 
                        static_cast<unsigned long long>(done_events));
         FUZZ_CHECK(ctx, slc_cq_close(done_cq) == SLC_OK);
         FUZZ_CHECK(ctx, slc_cq_destroy(done_cq) == SLC_OK);
+    }
+    if (use_watch_cq) {
+        drain_watch_cq_events(watch_cq, watch_slots, watch_events_seen, ctx);
+        for (size_t wi = 0u; wi < watch_slots.size(); ++wi) {
+            FUZZ_CHECK_MSG(ctx, !watch_slots[wi].armed,
+                           "watch slot %zu remained armed after committer destroy!", wi);
+        }
+        uint64_t active_bindings = 99u;
+        FUZZ_CHECK(ctx, slc_cq_close_and_quiesce(watch_cq, &active_bindings) == SLC_OK);
+        FUZZ_CHECK(ctx, active_bindings == 0u);
+        FUZZ_CHECK(ctx, slc_cq_destroy(watch_cq) == SLC_OK);
     }
 
     FUZZ_CHECK(ctx, slc_engine_destroy(eng, 5000u) == SLC_OK);

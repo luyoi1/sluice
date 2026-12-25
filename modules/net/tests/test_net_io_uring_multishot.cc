@@ -659,9 +659,162 @@ void test_rb5_unregister_pbuf_ring_retires_armed_op(NetLoop& loop, const UringCa
     NET_TEST_CHECK(listener->close().has_value());
 }
 
+cxx::coro::ExpectedTask<PbufReadResult> pbuf_read_full_with_timeout(
+    NetLoop& loop, cxx::EngineRef eng, uint64_t ms,
+    TcpStream& s, uint16_t bgid, std::size_t slab_bytes) noexcept {
+    co_return co_await net::with_timeout(
+        loop, eng, ms, PbufReadAwaiter(s, bgid, slab_bytes));
+}
+
+// 9. T2: net::with_timeout & CoroEnv::cancel on multishot PbufReadAwaiter (including inline ms->queue fast path).
+void test_multishot_with_timeout_and_env_cancel(
+    NetLoop& loop, cxx::EngineRef eng, const UringCapabilities& caps) noexcept {
+    if (!caps.has_pbuf_ring) {
+        return;
+    }
+    static NormalMshotRing ring;
+    NET_TEST_CHECK(ring.register_with(loop.reactor(), 5u).has_value());
+
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    TcpStream srv;
+    TcpStream cli;
+    setup_pair(loop, *listener, srv, cli);
+
+    // Path 1a: Arm multishot PbufReadAwaiter wrapped in net::with_timeout (async completion).
+    const std::byte m1[32] = {std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40}};
+    const std::byte m2[32] = {std::byte{0xA1}, std::byte{0xB2}, std::byte{0xC3}, std::byte{0xD4}};
+    {
+        TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>> rd;
+        rd.start(pbuf_read_full_with_timeout(
+            loop, eng, 1000u, srv, ring.bgid(), NormalMshotRing::slab_bytes()));
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+        NET_TEST_CHECK(drive_task(loop, write_all_coro(cli, m1, sizeof(m1))).has_value());
+        while (!rd.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto r1 = rd.take_result();
+        NET_TEST_CHECK(r1.has_value() && r1->from_pbuf_ring && r1->bytes == sizeof(m1));
+        NET_TEST_CHECK(std::memcmp(ring.buffer_ptr(r1->bid), m1, sizeof(m1)) == 0);
+        ring.release_raw(r1->bid);
+    }
+
+    // Path 1b: Send m2 while multishot SQE is active so it buffers in ms->queue,
+    // then read via net::with_timeout (exercises synchronous await_suspend() == false in NetOpTimeoutAwaiter!).
+    {
+        NET_TEST_CHECK(drive_task(loop, write_all_coro(cli, m2, sizeof(m2))).has_value());
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+        auto r2 = drive_task(
+            loop,
+            pbuf_read_full_with_timeout(
+                loop, eng, 1000u, srv, ring.bgid(), NormalMshotRing::slab_bytes()));
+        NET_TEST_CHECK(r2.has_value() && r2->from_pbuf_ring && r2->bytes == sizeof(m2));
+        NET_TEST_CHECK(std::memcmp(ring.buffer_ptr(r2->bid), m2, sizeof(m2)) == 0);
+        ring.release_raw(r2->bid);
+    }
+
+    // Path 2: Timeout trigger while multishot PbufReadAwaiter is armed with no incoming data.
+    {
+        auto r_to = drive_task(
+            loop,
+            pbuf_read_full_with_timeout(
+                loop, eng, 20u, srv, ring.bgid(), NormalMshotRing::slab_bytes()));
+        NET_TEST_CHECK(!r_to.has_value() && r_to.error() == cxx::Error::timeout);
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+    }
+
+    // Path 3: Live cross-thread CoroEnv::cancel propagates into multishot PbufReadAwaiter.
+    {
+        cxx::coro::CancelSource cs;
+        cxx::coro::CoroEnv env{};
+        env.cancel = cs.token();
+        TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>> rd;
+        rd.start(pbuf_read_full(srv, ring.bgid(), NormalMshotRing::slab_bytes()), &env);
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+        std::thread canceller([&]() {
+            std::this_thread::yield();
+            (void)cs.request_cancel(cxx::Error::cancelled);
+        });
+        while (!rd.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        canceller.join();
+        auto r_c = rd.take_result();
+        NET_TEST_CHECK(!r_c.has_value() && r_c.error() == cxx::Error::cancelled);
+    }
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(listener->close().has_value());
+    ring.unregister();
+}
+
+// 10. NB-8 regression: AcceptAwaiter::await_ready() drains buffered ms->queue instead of bypassing via accept4().
+void test_nb8_accept_drains_mshot_queue_fifo(
+    NetLoop& loop, const UringCapabilities& caps) noexcept {
+    if (!caps.has_accept_multishot) {
+        return;
+    }
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    auto ep = listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    // Arm initial accept to establish IORING_ACCEPT_MULTISHOT on the listener.
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> first_acc;
+    first_acc.start(accept_one(*listener));
+    NET_TEST_CHECK(loop.poll_once(0).has_value());
+
+    constexpr int kConns = 6;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> clis[kConns];
+    for (int i = 0; i < kConns; ++i) {
+        clis[i].start(connect_one(loop, *ep));
+    }
+    while (!first_acc.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    // Give io_uring poll ticks so remaining connects harvest into ms->queue (generous bound for TSan).
+    for (int p = 0; p < 20 && !loop.reactor().has_buffered_multishot(
+                                  listener->slot_index(), listener->slot_generation()); ++p) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    NET_TEST_CHECK(loop.reactor().has_buffered_multishot(
+        listener->slot_index(), listener->slot_generation()));
+
+    TcpStream srvs[kConns];
+    auto first_sr = first_acc.take_result();
+    NET_TEST_CHECK(first_sr.has_value());
+    srvs[0] = std::move(*first_sr);
+
+    // Each subsequent async_accept MUST drain ms->queue cleanly rather than bypassing it with accept4().
+    for (int i = 1; i < kConns; ++i) {
+        auto ar = drive_task(loop, accept_one(*listener));
+        NET_TEST_CHECK(ar.has_value());
+        srvs[i] = std::move(*ar);
+    }
+    NET_TEST_CHECK(!loop.reactor().has_buffered_multishot(
+        listener->slot_index(), listener->slot_generation()));
+
+    for (int i = 0; i < kConns; ++i) {
+        while (!clis[i].is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto cr = clis[i].take_result();
+        NET_TEST_CHECK(cr.has_value());
+        NET_TEST_CHECK(cr->close().has_value());
+        NET_TEST_CHECK(srvs[i].close().has_value());
+    }
+    NET_TEST_CHECK(listener->close().has_value());
+}
+
 } // namespace
 
 int main() {
+    cxx::EngineConfig ecfg{};
+    ecfg.compute_threads = 2u;
+    auto eng = cxx::Engine::create(ecfg);
+    NET_TEST_CHECK(eng.has_value());
+
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
     NET_TEST_CHECK(loop.poll_once(0).has_value());
@@ -689,6 +842,8 @@ int main() {
     test_rb3_suspend_resume_self_cancel_race(loop, caps);
     test_rb4_enobufs_zero_replenish_no_spin(loop, caps);
     test_rb5_unregister_pbuf_ring_retires_armed_op(loop, caps);
+    test_multishot_with_timeout_and_env_cancel(loop, eng->ref(), caps);
+    test_nb8_accept_drains_mshot_queue_fifo(loop, caps);
 
     NET_TEST_CHECK(loop.active_fds() == 0u);
     NET_TEST_CHECK(loop.active_ops() == 0u);

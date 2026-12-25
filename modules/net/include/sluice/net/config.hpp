@@ -367,6 +367,7 @@ struct ZeroCopyStats {
     uint64_t multishot_accepts = 0u;
     uint64_t multishot_recvs = 0u;
     uint64_t pbuf_enobufs_rearms = 0u;
+    uint64_t msg_ring_wake_fallbacks = 0u;
 };
 
 } // namespace net

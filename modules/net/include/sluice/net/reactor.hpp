@@ -167,6 +167,7 @@ public:
         uint16_t bgid, uint16_t entries, std::byte* base_addr, uint32_t buf_bytes) noexcept;
     SLUICE_NET_API void unregister_pbuf_ring(uint16_t bgid) noexcept;
     SLUICE_NET_API void replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint32_t buf_bytes) noexcept;
+    [[nodiscard]] SLUICE_NET_API bool has_buffered_multishot(uint32_t slot_idx, uint32_t gen) const noexcept;
 
     // T_reactor-only relaxed counter hooks (TSan-clean against concurrent stats() scrapes).
     void record_bytes_read(std::size_t n) noexcept {

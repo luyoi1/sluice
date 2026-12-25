@@ -1236,5 +1236,9 @@ void Reactor::unregister_pbuf_ring(uint16_t /*bgid*/) noexcept {}
 void Reactor::replenish_pbuf(
     uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
 
+bool Reactor::has_buffered_multishot(uint32_t /*slot_idx*/, uint32_t /*gen*/) const noexcept {
+    return false;
+}
+
 } // namespace net
 } // namespace sluice

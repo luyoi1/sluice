@@ -16,6 +16,15 @@ using ZcPbufRing = ProvidedBufRing<4096u, 16u>;
 using SmallWrapPbufRing = ProvidedBufRing<256u, 8u>;
 using FallbackSlabPool = FixedSlabPool<4096u, 16u>;
 
+static_assert(IsNetIoAwaiter<PbufReadAwaiter>);
+static_assert(IsNetIoAwaiter<WriteZcAwaiter>);
+static_assert(std::is_base_of_v<cxx::coro::detail::EnvAwareTag, PbufReadAwaiter>);
+static_assert(std::is_base_of_v<cxx::coro::detail::EnvAwareTag, WriteZcAwaiter>);
+static_assert(std::is_nothrow_move_constructible_v<PbufReadAwaiter>);
+static_assert(std::is_nothrow_move_constructible_v<WriteZcAwaiter>);
+static_assert(std::is_same_v<PbufReadAwaiter::result_type, cxx::Expected<PbufReadResult, cxx::Error>>);
+static_assert(std::is_same_v<WriteZcAwaiter::result_type, cxx::Expected<std::size_t, cxx::Error>>);
+
 cxx::coro::ExpectedTask<LeasedBuf> small_pbuf_read_one(
     TcpStream& s, NetLoop& loop, cxx::GateRef gate, SmallWrapPbufRing& ring, int64_t est) noexcept {
     co_return co_await async_read_pbuf_leased(
@@ -25,6 +34,30 @@ cxx::coro::ExpectedTask<LeasedBuf> small_pbuf_read_one(
 cxx::coro::ExpectedTask<std::size_t> write_zc_cancel(
     TcpStream& s, const std::byte* data, std::size_t len, cxx::coro::CancelToken tok) noexcept {
     co_return co_await async_write_zc(s, cxx::Span<const std::byte>(data, len), tok);
+}
+
+cxx::coro::ExpectedTask<std::size_t> write_zc_env_only(
+    TcpStream& s, const std::byte* data, std::size_t len) noexcept {
+    co_return co_await async_write_zc(s, cxx::Span<const std::byte>(data, len));
+}
+
+cxx::coro::ExpectedTask<std::size_t> write_zc_with_timeout(
+    NetLoop& loop, cxx::EngineRef eng, uint64_t ms,
+    TcpStream& s, const std::byte* data, std::size_t len) noexcept {
+    co_return co_await net::with_timeout(
+        loop, eng, ms, async_write_zc(s, cxx::Span<const std::byte>(data, len)));
+}
+
+cxx::coro::ExpectedTask<PbufReadResult> pbuf_read_env_only(
+    TcpStream& s, uint16_t bgid, std::size_t max_bytes) noexcept {
+    co_return co_await PbufReadAwaiter(s, bgid, max_bytes);
+}
+
+cxx::coro::ExpectedTask<PbufReadResult> pbuf_read_with_timeout(
+    NetLoop& loop, cxx::EngineRef eng, uint64_t ms,
+    TcpStream& s, uint16_t bgid, std::size_t max_bytes) noexcept {
+    co_return co_await net::with_timeout(
+        loop, eng, ms, PbufReadAwaiter(s, bgid, max_bytes));
 }
 
 cxx::coro::ExpectedTask<TcpStream> accept_one(TcpListener& l) noexcept {
@@ -84,6 +117,97 @@ void setup_pair(NetLoop& loop, TcpListener& listener, TcpStream& srv, TcpStream&
     NET_TEST_CHECK(sr.has_value() && cr.has_value());
     srv = std::move(*sr);
     cli = std::move(*cr);
+}
+
+void test_write_zc_timeout_and_env_cancel(
+    NetLoop& loop, cxx::EngineRef eng, TcpListener& listener) noexcept {
+    // Path 1: Normal completion via net::with_timeout(..., async_write_zc(...)).
+    {
+        TcpStream s;
+        TcpStream c;
+        setup_pair(loop, listener, s, c);
+
+        std::byte tx[256]{};
+        std::byte rx[256]{};
+        for (std::size_t i = 0u; i < sizeof(tx); ++i) {
+            tx[i] = static_cast<std::byte>((i * 5u + 1u) & 0xFFu);
+        }
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wt;
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rt;
+        wt.start(write_zc_with_timeout(loop, eng, 1000u, c, tx, sizeof(tx)));
+        rt.start(read_exact_coro(s, rx, sizeof(rx)));
+        while (!wt.is_done() || !rt.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto wr = wt.take_result();
+        auto rr = rt.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr == sizeof(tx));
+        NET_TEST_CHECK(rr.has_value() && *rr == sizeof(rx));
+        NET_TEST_CHECK(std::memcmp(tx, rx, sizeof(tx)) == 0);
+        NET_TEST_CHECK(c.close().has_value());
+        NET_TEST_CHECK(s.close().has_value());
+    }
+
+    // Path 2 & 3: Backpressure send buffer -> test timeout trigger AND CoroEnv::cancel propagation.
+    {
+        TcpStream s;
+        TcpStream c;
+        setup_pair(loop, listener, s, c);
+
+        static std::byte fill[65536]{};
+        bool filled = false;
+        for (int i = 0; i < 512; ++i) {
+            auto r = c.try_write(cxx::Span<const std::byte>(fill, sizeof(fill)));
+            if (!r && r.error() == cxx::Error::busy) {
+                filled = true;
+                break;
+            }
+            NET_TEST_CHECK(r.has_value());
+        }
+        NET_TEST_CHECK(filled);
+
+        // Path 2: Timeout fires while WriteZcAwaiter is suspended on full send buffer.
+        {
+            auto to_res = drive_task(loop, write_zc_with_timeout(loop, eng, 20u, c, fill, 4096u));
+            NET_TEST_CHECK(!to_res.has_value() && to_res.error() == cxx::Error::timeout);
+        }
+
+        // Path 3a: Live cross-thread CoroEnv::cancel on WriteZcAwaiter (no explicit cancel token).
+        {
+            cxx::coro::CancelSource cs;
+            cxx::coro::CoroEnv env{};
+            env.cancel = cs.token();
+            TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wt;
+            wt.start(write_zc_env_only(c, fill, 4096u), &env);
+            NET_TEST_CHECK(loop.poll_once(0).has_value());
+            std::thread canceller([&]() {
+                std::this_thread::yield();
+                (void)cs.request_cancel(cxx::Error::cancelled);
+            });
+            while (!wt.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            canceller.join();
+            auto res = wt.take_result();
+            NET_TEST_CHECK(!res.has_value() && res.error() == cxx::Error::cancelled);
+        }
+
+        // Path 3b: Pre-cancelled CoroEnv::cancel propagates into WriteZcAwaiter::await_ready().
+        {
+            cxx::coro::CancelSource cs;
+            (void)cs.request_cancel(cxx::Error::cancelled);
+            cxx::coro::CoroEnv env{};
+            env.cancel = cs.token();
+            TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wt;
+            wt.start(write_zc_env_only(c, fill, 4096u), &env);
+            NET_TEST_CHECK(wt.is_done());
+            auto res = wt.take_result();
+            NET_TEST_CHECK(!res.has_value() && res.error() == cxx::Error::cancelled);
+        }
+
+        NET_TEST_CHECK(c.close().has_value());
+        NET_TEST_CHECK(s.close().has_value());
+    }
 }
 
 } // namespace
@@ -146,6 +270,8 @@ int main() {
         NET_TEST_CHECK(wr.has_value() && *wr == sizeof(tx));
         NET_TEST_CHECK(rr.has_value() && *rr == sizeof(rx));
         NET_TEST_CHECK(std::memcmp(tx, rx, sizeof(tx)) == 0);
+
+        test_write_zc_timeout_and_env_cancel(loop, eng->ref(), *listener);
 
         NET_TEST_CHECK(cli.close().has_value());
         NET_TEST_CHECK(srv.close().has_value());
@@ -392,6 +518,81 @@ int main() {
         }
         NET_TEST_CHECK(gate->stats().has_value() && gate->stats()->used_bytes == 0);
     }
+
+    // 6. net::with_timeout & CoroEnv::cancel 3-path coverage for WriteZcAwaiter & PbufReadAwaiter.
+    test_write_zc_timeout_and_env_cancel(loop, eng->ref(), *listener);
+    if (caps.has_pbuf_ring) {
+        static ZcPbufRing to_ring;
+        NET_TEST_CHECK(to_ring.register_with(loop.reactor(), 4u).has_value());
+
+        TcpStream tsrv;
+        TcpStream tcli;
+        setup_pair(loop, *listener, tsrv, tcli);
+
+        // Path 1: Normal completion via net::with_timeout(..., PbufReadAwaiter(...)).
+        {
+            const std::byte msg[32] = {std::byte{0x42}, std::byte{0x24}, std::byte{0x99}, std::byte{0x11}};
+            TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>> pr;
+            pr.start(pbuf_read_with_timeout(loop, eng->ref(), 1000u, tsrv, to_ring.bgid(), 1024u));
+            NET_TEST_CHECK(loop.poll_once(0).has_value());
+            auto w = drive_task(loop, write_zc_all(tcli, msg, sizeof(msg)));
+            NET_TEST_CHECK(w.has_value() && *w == sizeof(msg));
+            while (!pr.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            auto r = pr.take_result();
+            NET_TEST_CHECK(r.has_value() && r->from_pbuf_ring && r->bytes == sizeof(msg));
+            NET_TEST_CHECK(std::memcmp(to_ring.buffer_ptr(r->bid), msg, sizeof(msg)) == 0);
+            to_ring.release_raw(r->bid);
+        }
+
+        // Path 2: Timeout trigger via net::with_timeout(..., PbufReadAwaiter(...)).
+        {
+            auto r = drive_task(loop, pbuf_read_with_timeout(loop, eng->ref(), 20u, tsrv, to_ring.bgid(), 1024u));
+            NET_TEST_CHECK(!r.has_value() && r.error() == cxx::Error::timeout);
+        }
+
+        // Path 3a: Live cross-thread CoroEnv::cancel on PbufReadAwaiter (no explicit cancel token).
+        {
+            cxx::coro::CancelSource cs;
+            cxx::coro::CoroEnv env{};
+            env.cancel = cs.token();
+            TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>> pr;
+            pr.start(pbuf_read_env_only(tsrv, to_ring.bgid(), 1024u), &env);
+            NET_TEST_CHECK(loop.poll_once(0).has_value());
+            std::thread canceller([&]() {
+                std::this_thread::yield();
+                (void)cs.request_cancel(cxx::Error::cancelled);
+            });
+            while (!pr.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            canceller.join();
+            auto r = pr.take_result();
+            NET_TEST_CHECK(!r.has_value() && r.error() == cxx::Error::cancelled);
+        }
+
+        // Path 3b: Pre-cancelled CoroEnv::cancel propagates into PbufReadAwaiter::await_ready().
+        {
+            cxx::coro::CancelSource cs;
+            (void)cs.request_cancel(cxx::Error::cancelled);
+            cxx::coro::CoroEnv env{};
+            env.cancel = cs.token();
+            TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>> pr;
+            pr.start(pbuf_read_env_only(tsrv, to_ring.bgid(), 1024u), &env);
+            NET_TEST_CHECK(pr.is_done());
+            auto r = pr.take_result();
+            NET_TEST_CHECK(!r.has_value() && r.error() == cxx::Error::cancelled);
+        }
+
+        NET_TEST_CHECK(to_ring.in_use() == 0u);
+        NET_TEST_CHECK(tcli.close().has_value());
+        NET_TEST_CHECK(tsrv.close().has_value());
+        to_ring.unregister();
+    }
+
+    // NB-4: Observable msg_ring_wake_fallbacks stat is readable and zero in healthy runs.
+    NET_TEST_CHECK(loop.reactor().zero_copy_stats().msg_ring_wake_fallbacks == 0u);
 
     NET_TEST_CHECK(cli.close().has_value());
     NET_TEST_CHECK(srv.close().has_value());

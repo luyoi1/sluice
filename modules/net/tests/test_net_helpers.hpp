@@ -51,12 +51,15 @@ struct TaskRunner {
         }
     }
 
-    void start(cxx::coro::Task<T>&& task) noexcept {
+    void start(cxx::coro::Task<T>&& task, const cxx::coro::CoroEnv* env = nullptr) noexcept {
         NET_TEST_CHECK(task.valid());
         handle = cxx::coro::detail::TaskAccess::release_handle(task);
         sig.done.store(0u, std::memory_order_relaxed);
         sig.notifier_retired.store(0u, std::memory_order_relaxed);
         sig.wake_epoch = nullptr;
+        if (env != nullptr) {
+            handle.promise().set_env(env);
+        }
         handle.promise().bind_sync_wait(&sig);
         started = true;
         finished = false;

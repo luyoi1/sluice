@@ -366,6 +366,7 @@ struct UringState {
     std::atomic<bool>*      wake_pending_ptr = nullptr;
     std::atomic<bool>       atomic_msg_ring_wake{false};
     std::atomic<bool>       msg_ring_fallback_requested{false};
+    std::atomic<uint64_t>   msg_ring_wake_fallbacks{0u};
 
     InFlightReq*            reqs = nullptr;
     uint32_t                req_cap = 0u;
@@ -500,13 +501,12 @@ struct UringState {
                 return erc;
             }
         }
-        const uint32_t to_submit = sq_unsubmitted;
+        uint32_t to_submit = sq_unsubmitted;
         if (to_submit == 0u && min_complete == 0u && enter_flags == 0u) {
             return 0;
         }
         if (to_submit > 0u) {
             __atomic_store_n(sq_ktail, sq_pending_tail, __ATOMIC_RELEASE);
-            sq_unsubmitted = 0u;
         }
         uint32_t flags = enter_flags;
         if (min_complete > 0u) {
@@ -515,13 +515,18 @@ struct UringState {
         int rc = 0;
         for (;;) {
             rc = sys_io_uring_enter(ring_fd, to_submit, min_complete, flags, nullptr, 0u);
+            const int err = (rc < 0) ? errno : 0;
+            sq_unsubmitted = sq_pending_tail - __atomic_load_n(sq_khead, __ATOMIC_ACQUIRE);
             if (rc >= 0) {
                 return rc;
             }
-            const int err = errno;
             if (err == EINTR) {
                 if (min_complete > 0u) {
                     return -EINTR;
+                }
+                to_submit = sq_unsubmitted;
+                if (to_submit == 0u && enter_flags == 0u) {
+                    return 0;
                 }
                 continue;
             }
@@ -542,7 +547,6 @@ struct UringState {
         const uint32_t to_submit = sq_unsubmitted;
         if (to_submit > 0u) {
             __atomic_store_n(sq_ktail, sq_pending_tail, __ATOMIC_RELEASE);
-            sq_unsubmitted = 0u;
         }
         SluiceKernelTimespec ts{};
         ts.tv_sec = static_cast<int64_t>(timeout_ms / 1000u);
@@ -556,10 +560,12 @@ struct UringState {
             ring_fd, to_submit, 1u,
             IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
             &arg, sizeof(arg));
+        const int err = (rc < 0) ? errno : 0;
+        sq_unsubmitted = sq_pending_tail - __atomic_load_n(sq_khead, __ATOMIC_ACQUIRE);
         if (rc >= 0) {
             return rc;
         }
-        return -errno;
+        return -err;
     }
 
     uint32_t alloc_req() noexcept {
@@ -1412,11 +1418,15 @@ void process_single_cqe(
         }
 
         // Runtime kernel rejection (-EINVAL / -EOPNOTSUPP): auto-downgrade to single-shot seamlessly.
+        // NB-5b: Only -EOPNOTSUPP indicates lack of kernel support (disable global cap);
+        // -EINVAL may be per-fd/state-specific so only downgrade this slot to single-shot.
         if ((res == -EINVAL || res == -EOPNOTSUPP) && !has_more) {
-            if (is_accept) {
-                st.caps.has_accept_multishot = false;
-            } else {
-                st.caps.has_recv_multishot = false;
+            if (res == -EOPNOTSUPP) {
+                if (is_accept) {
+                    st.caps.has_accept_multishot = false;
+                } else {
+                    st.caps.has_recv_multishot = false;
+                }
             }
             if (slots != nullptr && slot_idx < slot_cap) {
                 FdSlot& slot = slots[slot_idx];
@@ -2278,7 +2288,9 @@ ZeroCopyStats Reactor::zero_copy_stats() const noexcept {
     if (st == nullptr) {
         return ZeroCopyStats{};
     }
-    return st->zc_stats;
+    ZeroCopyStats out = st->zc_stats;
+    out.msg_ring_wake_fallbacks = st->msg_ring_wake_fallbacks.load(std::memory_order_relaxed);
+    return out;
 }
 
 cxx::Status Reactor::register_pbuf_ring(
@@ -2567,6 +2579,28 @@ void Reactor::replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint3
     }
 }
 
+bool Reactor::has_buffered_multishot(uint32_t slot_idx, uint32_t gen) const noexcept {
+    const auto* st = static_cast<const UringState*>(backend_state_);
+    if (st == nullptr || slots_ == nullptr ||
+        slot_idx >= slot_cap_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const FdSlot& slot = slots_[slot_idx];
+    if ((slot.flags & kSlotInUse) == 0u || slot.generation != gen) {
+        return false;
+    }
+    const uint8_t tag = slot.reserved[1];
+    if (tag == 0u) {
+        return false;
+    }
+    const uint32_t idx = static_cast<uint32_t>(tag - 1u);
+    if (idx >= kMaxMultishotSlots) {
+        return false;
+    }
+    const MultishotSlot& ms = st->mshots[idx];
+    return ms.in_use && !ms.closing && (ms.q_count > 0u || ms.overflow_err);
+}
+
 cxx::Status Reactor::shutdown() noexcept {
     if (closed_.load(std::memory_order_acquire) ||
         kq_fd_.load(std::memory_order_acquire) < 0) {
@@ -2620,6 +2654,7 @@ void Reactor::notify_wake() noexcept {
         if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_acquire)) {
             const int32_t ring_fd = kq_fd_.load(std::memory_order_acquire);
             if (!send_msg_ring_wake(ring_fd)) {
+                st->msg_ring_wake_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                 st->msg_ring_fallback_requested.store(true, std::memory_order_release);
                 write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
             }
@@ -2629,7 +2664,9 @@ void Reactor::notify_wake() noexcept {
             // Dekker check: if T_reactor enabled msg_ring and drained wake_efd right before
             // our write_eventfd_raw(), also inject a msg_ring wake so it is never lost.
             if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_seq_cst)) {
-                (void)send_msg_ring_wake(kq_fd_.load(std::memory_order_acquire));
+                if (!send_msg_ring_wake(kq_fd_.load(std::memory_order_acquire))) {
+                    st->msg_ring_wake_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                }
             }
         }
     }

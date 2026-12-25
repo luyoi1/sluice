@@ -209,12 +209,18 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
     snap.cqs.push_back({cursor.consume_string(16u), cqs});
     snap.committers.push_back({cursor.consume_string(16u), cs});
 
+    const int64_t wall_offset = cursor.chance_pct(25u)
+        ? 0
+        : (cursor.chance_pct(25u)
+               ? INT64_MIN
+               : (cursor.chance_pct(25u) ? INT64_MAX : static_cast<int64_t>(cursor.next_u64())));
+
     const std::string otlp_m_pb = sluice::telemetry::encode_otlp_metrics_protobuf(snap);
     const std::string otlp_m_json = sluice::telemetry::format_otlp_metrics_json(snap);
     const std::string otlp_t_pb = sluice::telemetry::encode_otlp_traces_protobuf(
-        events.data(), events.size(), snap.service_name);
+        events.data(), events.size(), snap.service_name, 0u, wall_offset);
     const std::string otlp_t_json = sluice::telemetry::format_otlp_traces_json(
-        events.data(), events.size(), snap.service_name);
+        events.data(), events.size(), snap.service_name, 0u, wall_offset);
     const std::string prom = sluice::telemetry::format_prometheus(snap);
 
     FUZZ_CHECK(ctx, !otlp_m_pb.empty());
@@ -228,6 +234,52 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
     verify_truncated_copy(ctx, otlp_t_pb);
     verify_truncated_copy(ctx, otlp_t_json);
     verify_truncated_copy(ctx, prom);
+
+    // Fuzz HdrHistogram + OTLP ExponentialHistogram encoder
+    sluice::telemetry::HdrHistogram<> hdr;
+    sluice::telemetry::HdrHistogram<> hdr2;
+    const size_t sample_count = static_cast<size_t>(
+        cursor.range_u32(0u, cursor.from_libfuzzer_bytes() ? 64u : 128u));
+    for (size_t i = 0u; i < sample_count; ++i) {
+        const uint32_t mode = cursor.range_u32(0u, 4u);
+        uint64_t val = 0u;
+        if (mode == 0u) {
+            val = 0u;
+        } else if (mode == 1u) {
+            val = cursor.range_u64(1u, 1024u);
+        } else if (mode == 2u) {
+            val = cursor.range_u64(1025u, 1000000000ULL);
+        } else if (mode == 3u) {
+            val = UINT64_MAX - cursor.range_u32(0u, 16u);
+        } else {
+            val = cursor.next_u64();
+        }
+        if (cursor.chance_pct(20u)) {
+            const uint64_t n = cursor.range_u64(0u, 8u);
+            hdr.record_n(val, n);
+        } else if (cursor.chance_pct(30u)) {
+            hdr2.record(val);
+        } else {
+            hdr.record(val);
+        }
+    }
+    hdr.merge(hdr2);
+    const uint64_t p50 = hdr.p50();
+    const uint64_t p99 = hdr.p99();
+    const uint64_t p999 = hdr.percentile(0.999);
+    FUZZ_CHECK(ctx, p50 <= p99 && p99 <= p999);
+
+    const std::string exp_hist_pb = sluice::telemetry::encode_exponential_histogram(
+        "sluice.fuzz.latency",
+        "Fuzzed HdrHistogram exponential histogram",
+        hdr,
+        {{"service", snap.service_name}},
+        "ns",
+        snap.service_name,
+        snap.start_time_unix_ns,
+        snap.time_unix_ns);
+    FUZZ_CHECK(ctx, !exp_hist_pb.empty());
+    verify_truncated_copy(ctx, exp_hist_pb);
 }
 
 } // namespace

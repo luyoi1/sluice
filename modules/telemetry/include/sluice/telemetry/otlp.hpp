@@ -670,10 +670,21 @@ struct OtlpSpan {
     std::vector<OtlpSpanLink> links;
 };
 
+inline uint64_t apply_wall_clock_offset_ns(uint64_t ts_ns,
+                                           int64_t wall_clock_offset_ns) noexcept {
+    if (wall_clock_offset_ns >= 0) {
+        const uint64_t delta = static_cast<uint64_t>(wall_clock_offset_ns);
+        return (ts_ns > (UINT64_MAX - delta)) ? UINT64_MAX : (ts_ns + delta);
+    }
+    const uint64_t mag = static_cast<uint64_t>(-(wall_clock_offset_ns + 1)) + 1u;
+    return (ts_ns <= mag) ? 0u : (ts_ns - mag);
+}
+
 inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events,
                                                std::size_t count,
                                                std::string_view service_name = "sluice",
-                                               uint64_t instance_salt = 0u) {
+                                               uint64_t instance_salt = 0u,
+                                               int64_t wall_clock_offset_ns = 0) {
     std::vector<OtlpSpan> spans;
     if (events == nullptr || count == 0u) {
         return spans;
@@ -739,8 +750,9 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events,
             sp.trace_id = tid;
             sp.span_id = sid;
             sp.name = std::string(pftrace_detail::prim_name(ev.primitive)) + ":CANCEL_TRIGGER";
-            sp.start_time_unix_nano = ev.ts_ns;
-            sp.end_time_unix_nano = ev.ts_ns;
+            const uint64_t trig_ts = apply_wall_clock_offset_ns(ev.ts_ns, wall_clock_offset_ns);
+            sp.start_time_unix_nano = trig_ts;
+            sp.end_time_unix_nano = trig_ts;
             sp.status_code = 2u; // ERROR
             sp.attrs.push_back(ia("sluice.cause_id", static_cast<int64_t>(ev.cause_id)));
             sp.attrs.push_back(ia("sluice.obj_id", static_cast<int64_t>(ev.obj_id)));
@@ -808,8 +820,10 @@ inline std::vector<OtlpSpan> build_trace_spans(const slc_trace_event_t* events,
             mix64(st.ticket_id ^ ord64 ^ hash_string_view(name));
         sp.span_id = make_span_id(span_seed);
         sp.name = std::string(name);
-        sp.start_time_unix_nano = st.ts_ns;
-        sp.end_time_unix_nano = (en.ts_ns >= st.ts_ns) ? en.ts_ns : st.ts_ns;
+        const uint64_t st_ts = apply_wall_clock_offset_ns(st.ts_ns, wall_clock_offset_ns);
+        const uint64_t en_ts = apply_wall_clock_offset_ns(en.ts_ns, wall_clock_offset_ns);
+        sp.start_time_unix_nano = st_ts;
+        sp.end_time_unix_nano = (en_ts >= st_ts) ? en_ts : st_ts;
         const bool is_err = (en.kind == SLC_TRACE_EV_CANCELLED) || (en.status_code < 0);
         sp.status_code = is_err ? 2u : 1u;
         sp.attrs.push_back(ia("sluice.ticket_id", static_cast<int64_t>(st.ticket_id)));
@@ -1114,8 +1128,10 @@ inline std::string encode_otlp_metrics_protobuf(const TelemetrySnapshot& snap) {
 inline std::string format_otlp_traces_json(const slc_trace_event_t* events,
                                            std::size_t count,
                                            std::string_view service_name = "sluice",
-                                           uint64_t instance_salt = 0u) {
-    const auto spans = otlp_detail::build_trace_spans(events, count, service_name, instance_salt);
+                                           uint64_t instance_salt = 0u,
+                                           int64_t wall_clock_offset_ns = 0) {
+    const auto spans = otlp_detail::build_trace_spans(
+        events, count, service_name, instance_salt, wall_clock_offset_ns);
     std::string out;
     out.reserve(4096u);
 
@@ -1182,8 +1198,10 @@ inline std::string format_otlp_traces_json(const slc_trace_event_t* events,
 inline std::string encode_otlp_traces_protobuf(const slc_trace_event_t* events,
                                                std::size_t count,
                                                std::string_view service_name = "sluice",
-                                               uint64_t instance_salt = 0u) {
-    const auto spans = otlp_detail::build_trace_spans(events, count, service_name, instance_salt);
+                                               uint64_t instance_salt = 0u,
+                                               int64_t wall_clock_offset_ns = 0) {
+    const auto spans = otlp_detail::build_trace_spans(
+        events, count, service_name, instance_salt, wall_clock_offset_ns);
 
     WireWriter ss;
     {

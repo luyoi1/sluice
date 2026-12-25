@@ -379,6 +379,13 @@ public:
             slc_committer_complete_batch(handle_, items.data(), items.size(), &out_submitted));
     }
 
+    /// @SLUICE_1.9 convenience overload of `complete_batch(items, out_submitted)`.
+    /// @warning On partial failure (e.g. a later item in the batch fails after an earlier
+    ///          prefix was already accepted), this overload returns only the `Error` and
+    ///          does NOT report how many leading items were handed over to the committer.
+    ///          Callers whose batch payloads carry heap or resource ownership (and must
+    ///          reclaim only the unsubmitted tail `[out_submitted, items.size())`) MUST use
+    ///          the two-argument overload `complete_batch(items, out_submitted)` instead.
     [[nodiscard]] Expected<std::size_t, Error> complete_batch(
         Span<const slc_committer_batch_item_t> items) noexcept {
         std::size_t submitted = 0u;

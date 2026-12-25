@@ -219,6 +219,7 @@ CORE_EXPECTED_HEADERS = {
             "tuple",
             "type_traits",
             "utility",
+            "version",
         },
     },
 }

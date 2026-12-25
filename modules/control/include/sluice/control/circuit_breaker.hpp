@@ -26,6 +26,9 @@ struct CircuitBreakerConfig {
     uint64_t open_duration_ns = 5'000'000'000u; ///< Cooldown duration in Open state (> 0).
     uint32_t max_half_open_probes = 3u;         ///< Max concurrent HalfOpen probes in [1, 16383].
     uint32_t half_open_success_threshold = 2u;  ///< Consecutive probe successes to close ([1, 16383]).
+    uint64_t slow_call_duration_ns = 0u;        ///< Calls with duration >= this count as slow (0 = disabled).
+    uint32_t slow_call_rate_permille = 0u;      ///< Trip Closed->Open when slow rate >= permille in [1, 1000] (0 = disabled).
+    uint32_t half_open_warmup_probes = 0u;      ///< 0 = immediate max_half_open_probes; > 0 = ramp 1 -> max over warmup successes.
 };
 
 struct CircuitBreakerStats {
@@ -39,7 +42,32 @@ struct CircuitBreakerStats {
     uint64_t probes_succeeded = 0u;
     uint64_t probes_failed = 0u;
     uint64_t probes_aborted = 0u;
+    uint64_t slow_calls_recorded = 0u;
+    uint64_t slow_call_trips = 0u;
+    uint32_t current_warmup_cap = 0u;
 };
+
+namespace detail {
+
+/// Computes effective HalfOpen concurrency cap given `succ_cnt` consecutive probe successes.
+/// When `warmup_probes == 0`, returns `max_probes` immediately (v1.2/v1.3 behavior).
+/// When `warmup_probes > 0`, starts at 1 probe and ramps linearly to `max_probes` over `warmup_probes` successes.
+[[nodiscard]] inline constexpr uint32_t compute_half_open_warmup_cap(
+    uint32_t max_probes, uint32_t warmup_probes, uint32_t succ_cnt) noexcept {
+    if (warmup_probes == 0u || max_probes <= 1u) {
+        return max_probes;
+    }
+    if (succ_cnt >= warmup_probes) {
+        return max_probes;
+    }
+    const uint64_t extra =
+        (static_cast<uint64_t>(max_probes - 1u) * static_cast<uint64_t>(succ_cnt)) /
+        static_cast<uint64_t>(warmup_probes);
+    const uint64_t cap = 1u + extra;
+    return (cap > static_cast<uint64_t>(max_probes)) ? max_probes : static_cast<uint32_t>(cap);
+}
+
+} // namespace detail
 
 class CircuitBreaker;
 
@@ -93,8 +121,12 @@ public:
 
     void record_success(uint64_t now_ns) noexcept;
     void record_success() noexcept;
+    void record_success_with_duration(uint64_t duration_ns, uint64_t now_ns) noexcept;
+    void record_success_with_duration(uint64_t duration_ns) noexcept;
     void record_failure(uint64_t now_ns) noexcept;
     void record_failure() noexcept;
+    void record_failure_with_duration(uint64_t duration_ns, uint64_t now_ns) noexcept;
+    void record_failure_with_duration(uint64_t duration_ns) noexcept;
     void release_neutral() noexcept;
 
 private:
@@ -145,7 +177,10 @@ public:
                cfg.open_duration_ns > 0u &&
                cfg.max_half_open_probes >= 1u && cfg.max_half_open_probes <= kMaxHalfOpenProbes &&
                cfg.half_open_success_threshold >= 1u &&
-               cfg.half_open_success_threshold <= kMaxHalfOpenProbes;
+               cfg.half_open_success_threshold <= kMaxHalfOpenProbes &&
+               cfg.slow_call_rate_permille <= 1000u &&
+               (cfg.slow_call_rate_permille == 0u || cfg.slow_call_duration_ns > 0u) &&
+               cfg.half_open_warmup_probes <= kMaxHalfOpenProbes;
     }
 
     [[nodiscard]] sluice::cxx::Status init(const CircuitBreakerConfig& cfg = {}) noexcept {
@@ -163,6 +198,7 @@ public:
             max_abs_bucket_.store(0u, std::memory_order_release);
             for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
                 buckets_[i].store(0u, std::memory_order_release);
+                slow_buckets_[i].store(0u, std::memory_order_release);
             }
             reset_counters();
             valid_ = true;
@@ -242,8 +278,18 @@ public:
                 continue;
             }
 
-            // HalfOpen: enforce max_half_open_probes concurrency cap.
-            if (inflight >= cfg_.max_half_open_probes) {
+            // HalfOpen: enforce max_half_open_probes concurrency cap (bounded by optional warmup ramp).
+            uint32_t effective_cap = cfg_.max_half_open_probes;
+            if (cfg_.half_open_warmup_probes > 0u) {
+                const uint64_t sw = half_open_success_word_.load(std::memory_order_acquire);
+                const uint32_t cur_succ =
+                    ((sw >> kSuccessGenShift) == gen)
+                        ? static_cast<uint32_t>(sw & kSuccessCountMask)
+                        : 0u;
+                effective_cap = detail::compute_half_open_warmup_cap(
+                    cfg_.max_half_open_probes, cfg_.half_open_warmup_probes, cur_succ);
+            }
+            if (inflight >= effective_cap) {
                 rejected_half_open_full_.fetch_add(1u, std::memory_order_relaxed);
                 return BreakerPermit{};
             }
@@ -291,6 +337,17 @@ public:
         out.probes_succeeded = probes_succeeded_.load(std::memory_order_relaxed);
         out.probes_failed = probes_failed_.load(std::memory_order_relaxed);
         out.probes_aborted = probes_aborted_.load(std::memory_order_relaxed);
+        out.slow_calls_recorded = slow_calls_recorded_.load(std::memory_order_relaxed);
+        out.slow_call_trips = slow_call_trips_.load(std::memory_order_relaxed);
+        if (out.state == BreakerState::half_open) {
+            const uint64_t sw = half_open_success_word_.load(std::memory_order_acquire);
+            const uint32_t cur_succ =
+                ((sw >> kSuccessGenShift) == out.open_gen)
+                    ? static_cast<uint32_t>(sw & kSuccessCountMask)
+                    : 0u;
+            out.current_warmup_cap = detail::compute_half_open_warmup_cap(
+                cfg_.max_half_open_probes, cfg_.half_open_warmup_probes, cur_succ);
+        }
         return out;
     }
 
@@ -368,13 +425,17 @@ private:
         probes_succeeded_.store(0u, std::memory_order_relaxed);
         probes_failed_.store(0u, std::memory_order_relaxed);
         probes_aborted_.store(0u, std::memory_order_relaxed);
+        slow_calls_recorded_.store(0u, std::memory_order_relaxed);
+        slow_call_trips_.store(0u, std::memory_order_relaxed);
     }
 
-    void clear_buckets_for_state(BreakerState expected_state, uint64_t gen) noexcept {
-        const uint32_t g_tag = bucket_gen_tag(gen);
-        const uint64_t empty_for_gen = pack_bucket(g_tag, 0u, 0u, 0u);
+    void clear_bucket_array_for_state(
+        std::array<std::atomic<uint64_t>, kMaxBuckets>& arr,
+        BreakerState expected_state,
+        uint64_t gen,
+        uint64_t empty_for_gen) noexcept {
         for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
-            uint64_t b = buckets_[i].load(std::memory_order_acquire);
+            uint64_t b = arr[i].load(std::memory_order_acquire);
             for (;;) {
                 const uint64_t cur_st = state_.load(std::memory_order_acquire);
                 if (unpack_state(cur_st) != expected_state || unpack_gen(cur_st) != gen) {
@@ -383,12 +444,19 @@ private:
                 if (b == empty_for_gen) {
                     break;
                 }
-                if (buckets_[i].compare_exchange_weak(
+                if (arr[i].compare_exchange_weak(
                         b, empty_for_gen, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     break;
                 }
             }
         }
+    }
+
+    void clear_buckets_for_state(BreakerState expected_state, uint64_t gen) noexcept {
+        const uint32_t g_tag = bucket_gen_tag(gen);
+        const uint64_t empty_for_gen = pack_bucket(g_tag, 0u, 0u, 0u);
+        clear_bucket_array_for_state(buckets_, expected_state, gen, empty_for_gen);
+        clear_bucket_array_for_state(slow_buckets_, expected_state, gen, empty_for_gen);
     }
 
     void advance_half_open_success_gen(uint64_t gen) noexcept {
@@ -425,19 +493,35 @@ private:
         return diff != 0u && (diff & (uint64_t{1u} << 47u)) == 0u;
     }
 
-    void on_permit_success(uint64_t gen, bool half_open, uint64_t now_ns) noexcept {
+    void on_permit_success(
+        uint64_t gen, bool half_open, uint64_t duration_ns, bool has_duration, uint64_t now_ns) noexcept {
+        const bool is_slow =
+            has_duration && cfg_.slow_call_duration_ns > 0u && duration_ns >= cfg_.slow_call_duration_ns;
         if (half_open) {
+            if (is_slow) {
+                slow_calls_recorded_.fetch_add(1u, std::memory_order_relaxed);
+                if (cfg_.slow_call_rate_permille > 0u) {
+                    on_half_open_failure(gen, now_ns, true);
+                    return;
+                }
+            }
             on_half_open_success(gen);
         } else {
-            record_closed_outcome(gen, false, now_ns);
+            record_closed_outcome(gen, false, is_slow, now_ns);
         }
     }
 
-    void on_permit_failure(uint64_t gen, bool half_open, uint64_t now_ns) noexcept {
+    void on_permit_failure(
+        uint64_t gen, bool half_open, uint64_t duration_ns, bool has_duration, uint64_t now_ns) noexcept {
+        const bool is_slow =
+            has_duration && cfg_.slow_call_duration_ns > 0u && duration_ns >= cfg_.slow_call_duration_ns;
         if (half_open) {
-            on_half_open_failure(gen, now_ns);
+            if (is_slow) {
+                slow_calls_recorded_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            on_half_open_failure(gen, now_ns, false);
         } else {
-            record_closed_outcome(gen, true, now_ns);
+            record_closed_outcome(gen, true, is_slow, now_ns);
         }
     }
 
@@ -530,7 +614,7 @@ private:
         }
     }
 
-    void on_half_open_failure(uint64_t gen, uint64_t now_ns) noexcept {
+    void on_half_open_failure(uint64_t gen, uint64_t now_ns, bool from_slow_call) noexcept {
         uint64_t cur = state_.load(std::memory_order_acquire);
         for (;;) {
             if (unpack_state(cur) != BreakerState::half_open || unpack_gen(cur) != gen) {
@@ -543,12 +627,104 @@ private:
                 publish_open_until(now_ns, next_gen);
                 probes_failed_.fetch_add(1u, std::memory_order_relaxed);
                 transitions_to_open_.fetch_add(1u, std::memory_order_relaxed);
+                if (from_slow_call) {
+                    slow_call_trips_.fetch_add(1u, std::memory_order_relaxed);
+                }
                 return;
             }
         }
     }
 
-    void record_closed_outcome(uint64_t gen, bool is_failure, uint64_t now_ns) noexcept {
+    void update_bucket_slot(
+        std::array<std::atomic<uint64_t>, kMaxBuckets>& arr,
+        std::size_t idx,
+        uint64_t gen,
+        uint64_t abs_bucket,
+        uint64_t win_len,
+        uint32_t g_tag,
+        uint32_t t_tag,
+        bool increment_event) noexcept {
+        uint64_t b = arr[idx].load(std::memory_order_acquire);
+        for (;;) {
+            // Re-verify full 48-bit generation & 64-bit time window AFTER loading `b`:
+            // any newer generation/window writer published state_/max_abs_bucket_ with release
+            // before writing arr[idx], so stale writers always observe the newer epoch.
+            const uint64_t cur_st = state_.load(std::memory_order_acquire);
+            if (unpack_state(cur_st) != BreakerState::closed || unpack_gen(cur_st) != gen) {
+                return;
+            }
+            const uint64_t cur_latest = max_abs_bucket_.load(std::memory_order_acquire);
+            if (cur_latest >= win_len && abs_bucket <= (cur_latest - win_len)) {
+                return;
+            }
+
+            const uint32_t cur_g = unpack_bucket_gen(b);
+            const uint32_t cur_t = unpack_bucket_time(b);
+            const uint32_t cur_total = unpack_bucket_total(b);
+
+            uint32_t total = 0u;
+            uint32_t events = 0u;
+            if (cur_g == g_tag && cur_total > 0u && cur_t == t_tag) {
+                total = cur_total;
+                events = static_cast<uint32_t>(b & kBucketCountMask);
+            }
+            if (total < kBucketCountMask) {
+                ++total;
+            }
+            if (increment_event && events < kBucketCountMask) {
+                ++events;
+            }
+            const uint64_t desired = pack_bucket(g_tag, t_tag, total, events);
+            if (arr[idx].compare_exchange_weak(
+                    b, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    void sum_bucket_window(
+        const std::array<std::atomic<uint64_t>, kMaxBuckets>& arr,
+        uint64_t abs_bucket,
+        uint32_t g_tag,
+        uint64_t& out_total,
+        uint64_t& out_events) const noexcept {
+        out_total = 0u;
+        out_events = 0u;
+        for (uint32_t i = 0u; i < cfg_.bucket_count; ++i) {
+            if (static_cast<uint64_t>(i) > abs_bucket) {
+                break;
+            }
+            const uint64_t b_abs = abs_bucket - static_cast<uint64_t>(i);
+            const std::size_t b_idx = static_cast<std::size_t>(b_abs % cfg_.bucket_count);
+            const uint32_t expected_t = bucket_time_tag(b_abs);
+            const uint64_t val = arr[b_idx].load(std::memory_order_acquire);
+            const uint32_t v_total = unpack_bucket_total(val);
+            if (v_total > 0u &&
+                unpack_bucket_gen(val) == g_tag &&
+                unpack_bucket_time(val) == expected_t) {
+                out_total += v_total;
+                out_events += val & kBucketCountMask;
+            }
+        }
+    }
+
+    void try_trip_closed_to_open(uint64_t gen, uint64_t now_ns, bool from_slow_call) noexcept {
+        uint64_t cur = state_.load(std::memory_order_acquire);
+        if (unpack_state(cur) == BreakerState::closed && unpack_gen(cur) == gen) {
+            const uint64_t next_gen = (gen + 1u) & kGenMask;
+            const uint64_t desired = pack_state(BreakerState::open, 0u, next_gen);
+            if (state_.compare_exchange_strong(
+                    cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                publish_open_until(now_ns, next_gen);
+                transitions_to_open_.fetch_add(1u, std::memory_order_relaxed);
+                if (from_slow_call) {
+                    slow_call_trips_.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    void record_closed_outcome(uint64_t gen, bool is_failure, bool is_slow, uint64_t now_ns) noexcept {
         const uint64_t st_word = state_.load(std::memory_order_acquire);
         if (unpack_state(st_word) != BreakerState::closed || unpack_gen(st_word) != gen) {
             return;
@@ -568,24 +744,33 @@ private:
         uint64_t latest = max_abs_bucket_.load(std::memory_order_acquire);
         if (abs_bucket > latest && (abs_bucket - latest) >= kLargeJumpThreshold) {
             const uint64_t empty_for_gen = pack_bucket(g_tag, 0u, 0u, 0u);
-            for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
-                uint64_t b = buckets_[i].load(std::memory_order_acquire);
-                for (;;) {
-                    const uint64_t cur_st = state_.load(std::memory_order_acquire);
-                    if (unpack_state(cur_st) != BreakerState::closed || unpack_gen(cur_st) != gen) {
-                        return;
-                    }
-                    if (max_abs_bucket_.load(std::memory_order_acquire) != latest) {
-                        break;
-                    }
-                    if (unpack_bucket_gen(b) != g_tag || unpack_bucket_total(b) == 0u) {
-                        break;
-                    }
-                    if (buckets_[i].compare_exchange_weak(
-                            b, empty_for_gen, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        break;
+            auto clear_stale = [&](std::array<std::atomic<uint64_t>, kMaxBuckets>& arr) -> bool {
+                for (std::size_t i = 0u; i < kMaxBuckets; ++i) {
+                    uint64_t b = arr[i].load(std::memory_order_acquire);
+                    for (;;) {
+                        const uint64_t cur_st = state_.load(std::memory_order_acquire);
+                        if (unpack_state(cur_st) != BreakerState::closed || unpack_gen(cur_st) != gen) {
+                            return false;
+                        }
+                        if (max_abs_bucket_.load(std::memory_order_acquire) != latest) {
+                            break;
+                        }
+                        if (unpack_bucket_gen(b) != g_tag || unpack_bucket_total(b) == 0u) {
+                            break;
+                        }
+                        if (arr[i].compare_exchange_weak(
+                                b, empty_for_gen, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            break;
+                        }
                     }
                 }
+                return true;
+            };
+            if (!clear_stale(buckets_)) {
+                return;
+            }
+            if (cfg_.slow_call_duration_ns > 0u && !clear_stale(slow_buckets_)) {
+                return;
             }
             latest = max_abs_bucket_.load(std::memory_order_acquire);
         }
@@ -604,77 +789,33 @@ private:
             return; // Strictly older than every active bucket in the sliding window.
         }
 
-        uint64_t b = buckets_[idx].load(std::memory_order_acquire);
-        for (;;) {
-            // Re-verify full 48-bit generation & 64-bit time window AFTER loading `b`:
-            // any newer generation/window writer published state_/max_abs_bucket_ with release
-            // before writing buckets_[idx], so stale writers always observe the newer epoch.
-            const uint64_t cur_st = state_.load(std::memory_order_acquire);
-            if (unpack_state(cur_st) != BreakerState::closed || unpack_gen(cur_st) != gen) {
+        update_bucket_slot(buckets_, idx, gen, abs_bucket, win_len, g_tag, t_tag, is_failure);
+
+        if (cfg_.slow_call_duration_ns > 0u) {
+            update_bucket_slot(slow_buckets_, idx, gen, abs_bucket, win_len, g_tag, t_tag, is_slow);
+            if (is_slow) {
+                slow_calls_recorded_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+
+        if (is_failure) {
+            uint64_t win_total = 0u;
+            uint64_t win_failures = 0u;
+            sum_bucket_window(buckets_, abs_bucket, g_tag, win_total, win_failures);
+            if (win_total >= cfg_.min_requests &&
+                win_failures * 1000u >= win_total * static_cast<uint64_t>(cfg_.failure_rate_permille)) {
+                try_trip_closed_to_open(gen, now_ns, false);
                 return;
             }
-            const uint64_t cur_latest = max_abs_bucket_.load(std::memory_order_acquire);
-            if (cur_latest >= win_len && abs_bucket <= (cur_latest - win_len)) {
-                return;
-            }
-
-            const uint32_t cur_g = unpack_bucket_gen(b);
-            const uint32_t cur_t = unpack_bucket_time(b);
-            const uint32_t cur_total = unpack_bucket_total(b);
-
-            uint32_t total = 0u;
-            uint32_t failures = 0u;
-            if (cur_g == g_tag && cur_total > 0u && cur_t == t_tag) {
-                total = cur_total;
-                failures = static_cast<uint32_t>(b & kBucketCountMask);
-            }
-            if (total < kBucketCountMask) {
-                ++total;
-            }
-            if (is_failure && failures < kBucketCountMask) {
-                ++failures;
-            }
-            const uint64_t desired = pack_bucket(g_tag, t_tag, total, failures);
-            if (buckets_[idx].compare_exchange_weak(
-                    b, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                break;
-            }
         }
 
-        if (!is_failure) {
-            return;
-        }
-
-        uint64_t win_total = 0u;
-        uint64_t win_failures = 0u;
-        for (uint32_t i = 0u; i < cfg_.bucket_count; ++i) {
-            if (static_cast<uint64_t>(i) > abs_bucket) {
-                break;
-            }
-            const uint64_t b_abs = abs_bucket - static_cast<uint64_t>(i);
-            const std::size_t b_idx = static_cast<std::size_t>(b_abs % cfg_.bucket_count);
-            const uint32_t expected_t = bucket_time_tag(b_abs);
-            const uint64_t val = buckets_[b_idx].load(std::memory_order_acquire);
-            const uint32_t v_total = unpack_bucket_total(val);
-            if (v_total > 0u &&
-                unpack_bucket_gen(val) == g_tag &&
-                unpack_bucket_time(val) == expected_t) {
-                win_total += v_total;
-                win_failures += val & kBucketCountMask;
-            }
-        }
-
-        if (win_total >= cfg_.min_requests &&
-            win_failures * 1000u >= win_total * static_cast<uint64_t>(cfg_.failure_rate_permille)) {
-            uint64_t cur = state_.load(std::memory_order_acquire);
-            if (unpack_state(cur) == BreakerState::closed && unpack_gen(cur) == gen) {
-                const uint64_t next_gen = (gen + 1u) & kGenMask;
-                const uint64_t desired = pack_state(BreakerState::open, 0u, next_gen);
-                if (state_.compare_exchange_strong(
-                        cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    publish_open_until(now_ns, next_gen);
-                    transitions_to_open_.fetch_add(1u, std::memory_order_relaxed);
-                }
+        if (is_slow && cfg_.slow_call_rate_permille > 0u) {
+            uint64_t slow_total = 0u;
+            uint64_t slow_events = 0u;
+            sum_bucket_window(slow_buckets_, abs_bucket, g_tag, slow_total, slow_events);
+            if (slow_total >= cfg_.min_requests &&
+                slow_events * 1000u >= slow_total * static_cast<uint64_t>(cfg_.slow_call_rate_permille)) {
+                try_trip_closed_to_open(gen, now_ns, true);
             }
         }
     }
@@ -686,6 +827,7 @@ private:
     std::atomic<uint64_t> max_abs_bucket_{0u};
 
     alignas(detail::kCacheLineBytes) std::array<std::atomic<uint64_t>, kMaxBuckets> buckets_{};
+    alignas(detail::kCacheLineBytes) std::array<std::atomic<uint64_t>, kMaxBuckets> slow_buckets_{};
 
     std::atomic<uint64_t> transitions_to_open_{0u};
     std::atomic<uint64_t> transitions_to_closed_{0u};
@@ -694,6 +836,8 @@ private:
     std::atomic<uint64_t> probes_succeeded_{0u};
     std::atomic<uint64_t> probes_failed_{0u};
     std::atomic<uint64_t> probes_aborted_{0u};
+    std::atomic<uint64_t> slow_calls_recorded_{0u};
+    std::atomic<uint64_t> slow_call_trips_{0u};
 
     CircuitBreakerConfig cfg_{};
     bool valid_ = false;
@@ -708,11 +852,27 @@ inline void BreakerPermit::record_success(uint64_t now_ns) noexcept {
     const bool half_open = half_open_;
     owner_ = nullptr;
     armed_ = false;
-    owner->on_permit_success(gen, half_open, now_ns);
+    owner->on_permit_success(gen, half_open, 0u, false, now_ns);
 }
 
 inline void BreakerPermit::record_success() noexcept {
     record_success(detail::monotonic_now_ns());
+}
+
+inline void BreakerPermit::record_success_with_duration(uint64_t duration_ns, uint64_t now_ns) noexcept {
+    if (!armed_) {
+        return;
+    }
+    CircuitBreaker* const owner = owner_;
+    const uint64_t gen = gen_;
+    const bool half_open = half_open_;
+    owner_ = nullptr;
+    armed_ = false;
+    owner->on_permit_success(gen, half_open, duration_ns, true, now_ns);
+}
+
+inline void BreakerPermit::record_success_with_duration(uint64_t duration_ns) noexcept {
+    record_success_with_duration(duration_ns, detail::monotonic_now_ns());
 }
 
 inline void BreakerPermit::record_failure(uint64_t now_ns) noexcept {
@@ -724,11 +884,27 @@ inline void BreakerPermit::record_failure(uint64_t now_ns) noexcept {
     const bool half_open = half_open_;
     owner_ = nullptr;
     armed_ = false;
-    owner->on_permit_failure(gen, half_open, now_ns);
+    owner->on_permit_failure(gen, half_open, 0u, false, now_ns);
 }
 
 inline void BreakerPermit::record_failure() noexcept {
     record_failure(detail::monotonic_now_ns());
+}
+
+inline void BreakerPermit::record_failure_with_duration(uint64_t duration_ns, uint64_t now_ns) noexcept {
+    if (!armed_) {
+        return;
+    }
+    CircuitBreaker* const owner = owner_;
+    const uint64_t gen = gen_;
+    const bool half_open = half_open_;
+    owner_ = nullptr;
+    armed_ = false;
+    owner->on_permit_failure(gen, half_open, duration_ns, true, now_ns);
+}
+
+inline void BreakerPermit::record_failure_with_duration(uint64_t duration_ns) noexcept {
+    record_failure_with_duration(duration_ns, detail::monotonic_now_ns());
 }
 
 inline void BreakerPermit::release_neutral() noexcept {

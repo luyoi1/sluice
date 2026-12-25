@@ -62,7 +62,9 @@ foreach(_mod_spec IN ITEMS
     "telemetry:TELEMETRY"
     "micro:MICRO"
     "net:NET"
-    "coro_ext:CORO_EXT")
+    "coro_ext:CORO_EXT"
+    "control:CONTROL"
+    "ipc:IPC")
     string(REPLACE ":" ";" _parts "${_mod_spec}")
     list(GET _parts 0 _mod)
     list(GET _parts 1 _upper)

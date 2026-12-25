@@ -1,0 +1,182 @@
+name: Release Artifacts, SBOM & SLSA Provenance
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag name for dry-run packaging (e.g. v1.1.1)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-artifacts:
+    name: Build & Package (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            archive_ext: tar.gz
+          - os: macos-15
+            platform: macos-arm64
+            archive_ext: tar.gz
+          - os: windows-latest
+            platform: windows-x64-msvc
+            archive_ext: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build
+
+      - name: Install Ninja on macOS if needed
+        if: runner.os == 'macOS'
+        run: command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Build, Install & Archive (POSIX)
+        if: runner.os != 'Windows'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          STAGE_NAME="sluice-${TAG}-${PLATFORM}"
+          STAGE_DIR="${RUNNER_TEMP}/${STAGE_NAME}"
+          rm -rf "${STAGE_DIR}" dist
+          mkdir -p dist
+          cmake -S . -B build-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            -DSLUICE_INSTALL=ON
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          cmake --build build-rel -j "${JOBS}"
+          cmake --install build-rel --prefix "${STAGE_DIR}"
+          cp LICENSE "${STAGE_DIR}/"
+          tar -C "${RUNNER_TEMP}" -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+
+      - name: Build, Install & Archive (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $stageName = "sluice-$tag-$($env:PLATFORM)"
+          $stageDir = Join-Path $env:RUNNER_TEMP $stageName
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir, dist
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & cmake -S . -B build-rel -G "Visual Studio 17 2022" -A x64 `
+            -DSLUICE_BUILD_SHARED=ON `
+            -DSLUICE_BUILD_TESTS=OFF `
+            -DSLUICE_BUILD_EXAMPLES=OFF `
+            -DSLUICE_BUILD_BENCHMARKS=OFF `
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF `
+            -DSLUICE_INSTALL=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+          & cmake --build build-rel --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
+          & cmake --install build-rel --config Release --prefix $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed ($LASTEXITCODE)" }
+          Copy-Item LICENSE (Join-Path $stageDir "LICENSE")
+          Compress-Archive -Path $stageDir -DestinationPath "dist/$stageName.zip"
+
+      - name: Upload Platform Archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-archive-${{ matrix.platform }}
+          path: dist/sluice-*.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  sbom:
+    name: Generate CycloneDX 1.5 SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Self-Test & Generate SBOM
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          mkdir -p dist
+          python3 tools/generate_sbom.py --self-test
+          python3 tools/generate_sbom.py --output "dist/sluice-${TAG}.cdx.json"
+
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: dist/*.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Attest SLSA Provenance & Draft GitHub Release
+    needs: [build-artifacts, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Release Artifacts & SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum sluice-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance (SLSA L3 via OIDC)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'release-assets/sluice-*'
+
+      - name: Create Draft GitHub Release (Tag Push)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Zero static secrets: uses built-in GITHUB_TOKEN + OIDC attestations.
+          # Optional OIDC Trusted Publishers (PyPI / crates.io) can be triggered once draft is reviewed.
+          gh release create "${TAG}" release-assets/* \
+            --draft \
+            --verify-tag \
+            --generate-notes \
+            --title "Sluice ${TAG}"

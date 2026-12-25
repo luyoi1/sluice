@@ -30,6 +30,7 @@ class SluiceConan(ConanFile):
         "with_telemetry": [True, False],
         "with_coro_ext": [True, False],
         "with_control": [True, False],
+        "with_ipc": [True, False],
     }
     default_options = {
         "shared": False,
@@ -40,6 +41,7 @@ class SluiceConan(ConanFile):
         "with_telemetry": False,
         "with_coro_ext": False,
         "with_control": False,
+        "with_ipc": False,
     }
 
     def export_sources(self):
@@ -79,6 +81,10 @@ class SluiceConan(ConanFile):
             raise ConanInvalidConfiguration(
                 f"Sluice::net supports Linux, Macos, and Windows only (got os={self.settings.os})"
             )
+        if self.options.with_ipc and self.settings.os not in ("Linux", "Macos", "Windows"):
+            raise ConanInvalidConfiguration(
+                f"Sluice::ipc supports Linux, Macos, and Windows only (got os={self.settings.os})"
+            )
 
     def layout(self):
         cmake_layout(self)
@@ -101,6 +107,7 @@ class SluiceConan(ConanFile):
         tc.variables["SLUICE_BUILD_MODULE_TELEMETRY"] = bool(self.options.with_telemetry)
         tc.variables["SLUICE_BUILD_MODULE_CORO_EXT"] = bool(self.options.with_coro_ext)
         tc.variables["SLUICE_BUILD_MODULE_CONTROL"] = bool(self.options.with_control)
+        tc.variables["SLUICE_BUILD_MODULE_IPC"] = bool(self.options.with_ipc)
         tc.variables["SLUICE_BUILD_PYTHON"] = False
         tc.generate()
 
@@ -203,4 +210,15 @@ class SluiceConan(ConanFile):
             c.libs = []
             c.bindirs = []
             c.libdirs = []
+            c.requires = ["cxx"]
+
+        if self.options.with_ipc:
+            c = self.cpp_info.components["ipc"]
+            c.set_property("cmake_target_name", "Sluice::ipc")
+            c.set_property("pkg_config_name", "sluice-ipc")
+            c.libs = ["sluice_ipc"]
+            if not self.options.shared:
+                c.defines = ["SLUICE_IPC_STATIC=1"]
+            if self.settings.os in ("Linux", "FreeBSD"):
+                c.system_libs.extend(["pthread", "rt"])
             c.requires = ["cxx"]

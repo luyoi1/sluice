@@ -14,6 +14,8 @@
 #   --tool <mode>       Coverage backend: auto | gcovr | gcov | llvm-cov (default: auto)
 #   --regex <pattern>   Custom CTest -R regex (builds all test targets)
 #   --all               Build & run all CTest targets (excluding audit_symbols)
+#   --include-modules   Enable all 6 opt-in modules and include modules/ in coverage summary
+#   --include-headers   Include public C++ headers (include/sluice/cxx/) in coverage summary
 #   --clean             Remove build directory after printing summary
 #   -h, --help          Show this help text
 
@@ -27,6 +29,8 @@ JOBS="${JOBS:-2}"
 TOOL="auto"
 CUSTOM_REGEX=""
 RUN_ALL=0
+INCLUDE_MODULES=0
+INCLUDE_HEADERS=0
 CLEAN_AFTER=0
 
 CORE_TEST_TARGETS=(
@@ -50,10 +54,13 @@ CORE_TEST_TARGETS=(
     test_v09_c99_timer_stats
     test_v013_c99_window_watch
     test_v013_committer_window_watch
+    test_v013_oom_fault_injection
+    test_v110_c99_sluice_1_9
+    test_v110_cxx_sluice_1_9
 )
 
 usage() {
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -80,6 +87,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --all)
             RUN_ALL=1
+            shift
+            ;;
+        --include-modules)
+            INCLUDE_MODULES=1
+            shift
+            ;;
+        --include-headers)
+            INCLUDE_HEADERS=1
             shift
             ;;
         --clean)
@@ -153,7 +168,18 @@ else
     COV_FLAGS="-O0 -g --coverage"
 fi
 
-echo "==> Configuring out-of-tree coverage build in ${BUILD_DIR} (tool=${TOOL}, jobs=${JOBS})"
+if [[ "${INCLUDE_MODULES}" -eq 1 ]]; then
+    CMAKE_EXTRA_ARGS+=(
+        -DSLUICE_BUILD_MODULE_MICRO=ON
+        -DSLUICE_BUILD_MODULE_NET=ON
+        -DSLUICE_BUILD_MODULE_TELEMETRY=ON
+        -DSLUICE_BUILD_MODULE_CORO_EXT=ON
+        -DSLUICE_BUILD_MODULE_CONTROL=ON
+        -DSLUICE_BUILD_MODULE_IPC=ON
+    )
+fi
+
+echo "==> Configuring out-of-tree coverage build in ${BUILD_DIR} (tool=${TOOL}, jobs=${JOBS}, modules=${INCLUDE_MODULES}, headers=${INCLUDE_HEADERS})"
 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Debug \
     -DSLUICE_BUILD_SHARED=ON \
@@ -166,7 +192,7 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}" \
     -DCMAKE_SHARED_LINKER_FLAGS="${COV_FLAGS}" \
     "${CMAKE_EXTRA_ARGS[@]}"
 
-if [[ "${RUN_ALL}" -eq 1 || -n "${CUSTOM_REGEX}" ]]; then
+if [[ "${RUN_ALL}" -eq 1 || "${INCLUDE_MODULES}" -eq 1 || -n "${CUSTOM_REGEX}" ]]; then
     echo "==> Building all test targets (-j${JOBS})"
     cmake --build "${BUILD_DIR}" -j "${JOBS}"
 else
@@ -180,7 +206,7 @@ find "${BUILD_DIR}" -type f \( -name '*.gcda' -o -name '*.profraw' \) -delete
 CTEST_ARGS=(--test-dir "${BUILD_DIR}" --output-on-failure -j "${JOBS}")
 if [[ -n "${CUSTOM_REGEX}" ]]; then
     CTEST_ARGS+=(-R "${CUSTOM_REGEX}")
-elif [[ "${RUN_ALL}" -eq 1 ]]; then
+elif [[ "${RUN_ALL}" -eq 1 || "${INCLUDE_MODULES}" -eq 1 ]]; then
     # audit_symbols checks clean .bss/.data, which coverage counters intentionally populate.
     CTEST_ARGS+=(-E '^audit_symbols$')
 else
@@ -195,28 +221,61 @@ if [[ "${TOOL}" == "llvm-cov" ]]; then
 fi
 ctest "${CTEST_ARGS[@]}"
 
+SCOPE_LABEL="src/"
+if [[ "${INCLUDE_HEADERS}" -eq 1 && "${INCLUDE_MODULES}" -eq 1 ]]; then
+    SCOPE_LABEL="src/ + include/sluice/cxx/ + modules/"
+elif [[ "${INCLUDE_HEADERS}" -eq 1 ]]; then
+    SCOPE_LABEL="src/ + include/sluice/cxx/"
+elif [[ "${INCLUDE_MODULES}" -eq 1 ]]; then
+    SCOPE_LABEL="src/ + modules/"
+fi
+
 echo ""
-echo "==> Core Coverage Summary (${TOOL})"
+echo "==> Coverage Summary (${TOOL}; scope=${SCOPE_LABEL})"
 if [[ "${TOOL}" == "gcovr" ]]; then
-    gcovr \
-        --root "${REPO_ROOT}" \
-        --filter "${REPO_ROOT}/src/" \
-        --exclude-unreachable-branches \
-        --exclude-throw-branches \
-        "${BUILD_DIR}"
+    GCOVR_ARGS=(
+        --root "${REPO_ROOT}"
+        --filter "${REPO_ROOT}/src/"
+        --exclude-unreachable-branches
+        --exclude-throw-branches
+    )
+    if [[ "${INCLUDE_HEADERS}" -eq 1 ]]; then
+        GCOVR_ARGS+=(--filter "${REPO_ROOT}/include/sluice/cxx/")
+    fi
+    if [[ "${INCLUDE_MODULES}" -eq 1 ]]; then
+        GCOVR_ARGS+=(
+            --filter "${REPO_ROOT}/modules/"
+            --exclude "${REPO_ROOT}/modules/.*/(tests|benchmarks|fuzz)/"
+        )
+    fi
+    gcovr "${GCOVR_ARGS[@]}" "${BUILD_DIR}"
 elif [[ "${TOOL}" == "llvm-cov" ]]; then
     PROFDATA="${BUILD_DIR}/sluice.profdata"
     llvm-profdata merge -sparse "${BUILD_DIR}"/profraw/*.profraw -o "${PROFDATA}"
     LIB_BIN="$(find "${BUILD_DIR}" -maxdepth 1 -type f \( -name 'libsluice.so*' -o -name 'libsluice*.dylib' \) | head -n 1)"
-    llvm-cov report "${LIB_BIN}" \
+    LLVM_COV_OBJS=()
+    if [[ "${INCLUDE_MODULES}" -eq 1 ]]; then
+        while IFS= read -r mod_lib; do
+            [[ -n "${mod_lib}" ]] && LLVM_COV_OBJS+=(-object "${mod_lib}")
+        done < <(find "${BUILD_DIR}/modules" -type f \( -name 'libsluice_*.so*' -o -name 'libsluice_*.dylib' \) 2>/dev/null | sort)
+    fi
+    LLVM_COV_SRCS=("${REPO_ROOT}/src")
+    if [[ "${INCLUDE_HEADERS}" -eq 1 ]]; then
+        LLVM_COV_SRCS+=("${REPO_ROOT}/include/sluice/cxx")
+    fi
+    if [[ "${INCLUDE_MODULES}" -eq 1 ]]; then
+        LLVM_COV_SRCS+=("${REPO_ROOT}/modules")
+    fi
+    llvm-cov report "${LIB_BIN}" "${LLVM_COV_OBJS[@]}" \
         -instr-profile="${PROFDATA}" \
-        "${REPO_ROOT}/src"
+        -ignore-filename-regex='modules/.*/(tests|benchmarks|fuzz)/' \
+        "${LLVM_COV_SRCS[@]}"
 else
     GCOV_DIR="${BUILD_DIR}/gcov_out"
     rm -rf "${GCOV_DIR}"
     mkdir -p "${GCOV_DIR}"
 
-    python3 - "${REPO_ROOT}" "${BUILD_DIR}" "${GCOV_DIR}" <<'PY'
+    python3 - "${REPO_ROOT}" "${BUILD_DIR}" "${GCOV_DIR}" "${INCLUDE_MODULES}" "${INCLUDE_HEADERS}" "${SCOPE_LABEL}" <<'PY'
 import json
 import pathlib
 import subprocess
@@ -225,11 +284,17 @@ import sys
 repo_root = pathlib.Path(sys.argv[1]).resolve()
 build_dir = pathlib.Path(sys.argv[2]).resolve()
 gcov_dir = pathlib.Path(sys.argv[3]).resolve()
+include_modules = sys.argv[4] == "1"
+include_headers = sys.argv[5] == "1"
+scope_label = sys.argv[6]
 
-obj_root = build_dir / "CMakeFiles" / "sluice.dir" / "src"
-gcno_files = sorted(obj_root.rglob("*.gcno"))
+if include_modules or include_headers:
+    gcno_files = sorted(build_dir.rglob("*.gcno"))
+else:
+    obj_root = build_dir / "CMakeFiles" / "sluice.dir" / "src"
+    gcno_files = sorted(obj_root.rglob("*.gcno"))
 if not gcno_files:
-    print(f"ERROR: no .gcno files found under {obj_root}", file=sys.stderr)
+    print(f"ERROR: no .gcno files found under {build_dir}", file=sys.stderr)
     sys.exit(1)
 
 # Map repo-relative path -> {line_number: max_count_across_TUs}
@@ -242,7 +307,16 @@ def norm_src_rel(raw_path: str) -> str | None:
         rel = p.relative_to(repo_root).as_posix()
     except ValueError:
         return None
-    return rel if rel.startswith("src/") else None
+    if rel.startswith("src/"):
+        return rel
+    if include_headers and rel.startswith("include/sluice/cxx/"):
+        return rel
+    if include_modules and rel.startswith("modules/"):
+        parts = rel.split("/")
+        if len(parts) >= 3 and parts[2] in ("tests", "benchmarks", "fuzz", "formal"):
+            return None
+        return rel
+    return None
 
 use_json = True
 for gcno in gcno_files:
@@ -308,11 +382,11 @@ for gcno in gcno_files:
         gcov_file.unlink(missing_ok=True)
 
 if not file_lines:
-    print("ERROR: failed to parse any src/ coverage data from gcov", file=sys.stderr)
+    print(f"ERROR: failed to parse any coverage data for {scope_label} from gcov", file=sys.stderr)
     sys.exit(1)
 
-print(f"{'File':<42} {'Lines':>10} {'Exec':>10} {'Cover':>9}")
-print("-" * 74)
+print(f"{'File':<50} {'Lines':>10} {'Exec':>10} {'Cover':>9}")
+print("-" * 82)
 sum_exec = 0
 sum_tot = 0
 for rel in sorted(file_lines):
@@ -324,9 +398,9 @@ for rel in sorted(file_lines):
     sum_exec += ex
     sum_tot += tot
     pct = 100.0 * ex / tot
-    print(f"{rel:<42} {tot:>10d} {ex:>10d} {pct:>8.2f}%")
-print("-" * 74)
+    print(f"{rel:<50} {tot:>10d} {ex:>10d} {pct:>8.2f}%")
+print("-" * 82)
 tot_pct = (100.0 * sum_exec / sum_tot) if sum_tot else 0.0
-print(f"{'TOTAL (src/)':<42} {sum_tot:>10d} {sum_exec:>10d} {tot_pct:>8.2f}%")
+print(f"{f'TOTAL ({scope_label})':<50} {sum_tot:>10d} {sum_exec:>10d} {tot_pct:>8.2f}%")
 PY
 fi

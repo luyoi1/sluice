@@ -39,6 +39,10 @@
     },
     "control": {
       "description": "Build opt-in Sluice::control closed-loop adaptive admission & overload control module"
+    },
+    "ipc": {
+      "description": "Build opt-in Sluice::ipc shared-memory zero-copy SPSC ring and IPC bridge module",
+      "supports": "(linux | osx | windows) & !uwp"
     }
   }
 }

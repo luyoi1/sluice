@@ -1,0 +1,47 @@
+name: Windows Module - IPC
+
+on:
+  push:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/ipc/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/fuzz/fuzz_harness.h'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-ipc.yml'
+  pull_request:
+    branches: [main, 'release/v*']
+    paths:
+      - 'modules/ipc/**'
+      - 'modules/CMakeLists.txt'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/test_v02_alloc_interpose.cc'
+      - 'tests/fuzz/fuzz_harness.h'
+      - '.github/workflows/_reusable-win-module-ci.yml'
+      - '.github/workflows/win-mod-ipc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ipc:
+    uses: ./.github/workflows/_reusable-win-module-ci.yml
+    with:
+      module_name: ipc
+      cmake_option: SLUICE_BUILD_MODULE_IPC
+      ctest_label: mod_ipc
+      include_check_script: modules/ipc/tests/check_ipc_includes.py
+      formal_check_script: modules/ipc/formal/check_ipc_ring.py

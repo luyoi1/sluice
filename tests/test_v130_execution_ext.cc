@@ -129,6 +129,91 @@ void test_with_timeout_and_when_any(Engine& eng) {
             ex::schedule(eng) | ex::then([]() noexcept { return 2; })));
         CHECK(r.has_value() && *r == 2);
     }
+
+    // 4. RB-EXT-1 C: Same-thread external cancel of when_any(async_acquire, async_acquire)
+    //    and with_timeout(async_acquire) with inline Op destruction inside set_stopped().
+    {
+        auto g1_exp = ByteGate::create(eng, 64, 0);
+        auto g2_exp = ByteGate::create(eng, 64, 0);
+        CHECK(g1_exp.has_value() && g2_exp.has_value());
+        ByteGate g1 = std::move(*g1_exp);
+        ByteGate g2 = std::move(*g2_exp);
+        auto l1 = g1.try_acquire(LaneClass::fast, 64);
+        auto l2 = g2.try_acquire(LaneClass::fast, 64);
+        CHECK(l1.has_value() && l2.has_value());
+
+        struct DestroyingStopRcvr {
+            using receiver_concept [[maybe_unused]] = ex::receiver_t;
+            ex::inplace_stop_token tok;
+            bool* out_stopped;
+            void (*destroy_op)(void*) noexcept;
+            void* op_slot;
+
+            [[nodiscard]] ex::prop<ex::get_stop_token_t, ex::inplace_stop_token> get_env() const noexcept {
+                return {ex::get_stop_token, tok};
+            }
+            void set_value(Lease l) && noexcept {
+                (void)l.reset();
+                destroy_op(op_slot);
+            }
+            void set_error(Error) && noexcept {
+                destroy_op(op_slot);
+            }
+            void set_stopped() && noexcept {
+                *out_stopped = true;
+                destroy_op(op_slot);
+            }
+        };
+
+        // 4a. when_any(async_acquire(g1), async_acquire(g2))
+        {
+            ex::inplace_stop_source stop_src;
+            bool stopped = false;
+            using SndrT = decltype(ex::when_any(ex::async_acquire(g1, 64), ex::async_acquire(g2, 64)));
+            using OpT = decltype(ex::connect(std::declval<SndrT>(), std::declval<DestroyingStopRcvr>()));
+            ex::detail::SlotStorage<OpT> op_slot;
+            auto destroy_fn = [](void* p) noexcept {
+                static_cast<ex::detail::SlotStorage<OpT>*>(p)->reset();
+            };
+            op_slot.emplace_with([&]() noexcept {
+                return ex::connect(
+                    ex::when_any(ex::async_acquire(g1, 64), ex::async_acquire(g2, 64)),
+                    DestroyingStopRcvr{stop_src.get_token(), &stopped, destroy_fn, &op_slot});
+            });
+            ex::start(op_slot.get());
+            CHECK(!stopped);
+            CHECK(stop_src.request_stop());
+            CHECK(stopped);
+        }
+
+        // 4b. with_timeout(async_acquire(g1), eng, 60000ms) with resume_on_engine=false
+        {
+            ex::inplace_stop_source stop_src;
+            bool stopped = false;
+            ex::TimerScheduleOpts topts{};
+            topts.resume_on_engine = false;
+            using SndrT = decltype(ex::with_timeout(ex::async_acquire(g1, 64), eng, 60000u, topts));
+            using OpT = decltype(ex::connect(std::declval<SndrT>(), std::declval<DestroyingStopRcvr>()));
+            ex::detail::SlotStorage<OpT> op_slot;
+            auto destroy_fn = [](void* p) noexcept {
+                static_cast<ex::detail::SlotStorage<OpT>*>(p)->reset();
+            };
+            op_slot.emplace_with([&]() noexcept {
+                return ex::connect(
+                    ex::with_timeout(ex::async_acquire(g1, 64), eng, 60000u, topts),
+                    DestroyingStopRcvr{stop_src.get_token(), &stopped, destroy_fn, &op_slot});
+            });
+            ex::start(op_slot.get());
+            CHECK(!stopped);
+            CHECK(stop_src.request_stop());
+            CHECK(stopped);
+        }
+
+        CHECK(l1->reset().has_value());
+        CHECK(l2->reset().has_value());
+        CHECK(g1.close().has_value());
+        CHECK(g2.close().has_value());
+    }
 #else
     (void)eng;
 #endif

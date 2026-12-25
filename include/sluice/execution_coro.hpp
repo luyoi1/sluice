@@ -8,7 +8,7 @@
 // retains zero <coroutine> dependency.
 //
 // Strictly header-only, 0-ABI, zero exceptions, zero RTTI, zero heap allocations.
-// Bidirectional cancellation propagation:
+// Bidirectional cancellation propagation (same-thread reentrant cancel safe):
 //   - as_awaitable(sender): CoroEnv::cancel -> inplace_stop_token
 //   - from_task(Task<T>):   get_stop_token(get_env(rcvr)) -> CoroEnv::cancel
 
@@ -32,6 +32,11 @@ template <typename Sndr>
 class [[nodiscard]] SenderAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
     using EnvT    = prop<get_stop_token_t, inplace_stop_token>;
     using ResultT = SyncWaitResultOf<Sndr, EnvT>;
+
+    static constexpr uint8_t kSuspended      = 1u << 0;
+    static constexpr uint8_t kCompleted      = 1u << 1;
+    static constexpr uint8_t kCancelInFlight = 1u << 2;
+    static constexpr uint8_t kResumed        = 1u << 3;
 
     struct BridgeReceiver {
         using receiver_concept = receiver_t;
@@ -99,24 +104,49 @@ class [[nodiscard]] SenderAwaiter : public ::sluice::cxx::coro::detail::EnvAware
 
     using OpT = decltype(connect(std::declval<Sndr>(), std::declval<BridgeReceiver>()));
 
+    void try_resume_caller() noexcept {
+        uint8_t cur = state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur & (kSuspended | kCompleted)) != (kSuspended | kCompleted)) {
+                return;
+            }
+            if ((cur & (kCancelInFlight | kResumed)) != 0u) {
+                return;
+            }
+            if (state_.compare_exchange_weak(
+                    cur, static_cast<uint8_t>(cur | kResumed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                caller_.resume();
+                return;
+            }
+        }
+    }
+
     static void on_coro_cancel(void* ctx) noexcept {
         auto* self = static_cast<SenderAwaiter*>(ctx);
+        // Pin state_ across stop_src_.request_stop() so synchronous completion inside
+        // an inplace_stop_callback cannot resume caller_ and destroy stop_src_ while
+        // active_stops_ > 0.
+        self->state_.fetch_or(kCancelInFlight, std::memory_order_acq_rel);
         (void)self->stop_src_.request_stop();
+        self->state_.fetch_and(
+            static_cast<uint8_t>(~kCancelInFlight), std::memory_order_acq_rel);
+        self->try_resume_caller();
     }
 
     void on_complete() noexcept {
-        // state_: 0 = starting, 1 = suspended (caller waiting), 2 = completed synchronously
-        const uint8_t prev = state_.exchange(2u, std::memory_order_acq_rel);
-        if (prev == 1u) {
-            caller_.resume();
-        }
+        state_.fetch_or(kCompleted, std::memory_order_acq_rel);
+        try_resume_caller();
     }
 
 public:
     using result_type = ResultT;
 
-    explicit SenderAwaiter(Sndr&& sndr) noexcept(std::is_nothrow_move_constructible_v<Sndr>)
-        : op_(connect(std::move(sndr), BridgeReceiver{this})) {}
+    template <typename SArg>
+        requires std::is_same_v<std::remove_cvref_t<SArg>, Sndr>
+    explicit SenderAwaiter(SArg&& sndr) noexcept(
+        std::is_nothrow_constructible_v<Sndr, SArg&&>)
+        : op_(connect(std::forward<SArg>(sndr), BridgeReceiver{this})) {}
 
     SenderAwaiter(const SenderAwaiter&) = delete;
     SenderAwaiter& operator=(const SenderAwaiter&) = delete;
@@ -142,10 +172,22 @@ public:
             }
         }
         ::sluice::execution::start(op_);
-        uint8_t expected = 0u;
-        // If on_complete() already set state_ to 2, resume caller immediately without suspending.
-        return state_.compare_exchange_strong(
-            expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire);
+        uint8_t cur = state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur & kCompleted) != 0u && (cur & kCancelInFlight) == 0u) {
+                if (state_.compare_exchange_weak(
+                        cur, static_cast<uint8_t>(cur | kSuspended | kResumed),
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return false;
+                }
+            } else {
+                if (state_.compare_exchange_weak(
+                        cur, static_cast<uint8_t>(cur | kSuspended),
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return true;
+                }
+            }
+        }
     }
 
     [[nodiscard]] ResultT await_resume() noexcept {
@@ -154,13 +196,13 @@ public:
     }
 
 private:
-    const ::sluice::cxx::coro::CoroEnv*  parent_env_ = nullptr;
-    std::coroutine_handle<>              caller_{};
-    inplace_stop_source                  stop_src_{};
+    const ::sluice::cxx::coro::CoroEnv*     parent_env_ = nullptr;
+    std::coroutine_handle<>                 caller_{};
+    inplace_stop_source                     stop_src_{};
     ::sluice::cxx::coro::CancelCallbackNode cancel_node_{};
-    SlotStorage<ResultT>                 result_{};
-    std::atomic<uint8_t>                 state_{0u};
-    OpT                                  op_;
+    SlotStorage<ResultT>                    result_{};
+    std::atomic<uint8_t>                    state_{0u};
+    OpT                                     op_;
 };
 
 // --- from_task(coro::Task<T>) ---
@@ -175,6 +217,14 @@ struct TaskSenderSigs<void> {
     using type = completion_signatures<set_value_t(), set_error_t(Error), set_stopped_t()>;
 };
 
+template <typename T>
+struct TaskSenderValueSlot {
+    SlotStorage<T> val{};
+};
+
+template <>
+struct TaskSenderValueSlot<void> {};
+
 template <typename T, typename Rcvr>
 class TaskSenderOp {
     using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
@@ -182,31 +232,62 @@ class TaskSenderOp {
     using HandleT   = typename ::sluice::cxx::coro::Task<T>::handle_type;
 
     struct ForwardStop {
-        ::sluice::cxx::coro::CancelSource* src;
+        TaskSenderOp* op;
         void operator()() const noexcept {
-            (void)src->request_cancel(Error::cancelled);
+            // Pin refs_ across cancel_src_.request_cancel() so synchronous task completion
+            // inside a cancel callback cannot deliver to rcvr_ and destroy CancelSource
+            // while active_cancels_ > 0.
+            if (op->try_pin()) {
+                (void)op->cancel_src_.request_cancel(Error::cancelled);
+                op->release_ref();
+            }
         }
     };
+
+    bool try_pin() noexcept {
+        uint32_t cur = refs_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            if (refs_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release_ref() noexcept {
+        if (refs_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            deliver_final();
+        }
+    }
+
+    void deliver_final() noexcept {
+        stop_cb_.reset();
+        if constexpr (std::is_void_v<T>) {
+            if (completed_stopped_) {
+                ::sluice::execution::set_stopped(std::move(rcvr_));
+            } else {
+                ::sluice::execution::set_value(std::move(rcvr_));
+            }
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr_), result_slot_.val.take());
+        }
+    }
 
     static std::coroutine_handle<> on_task_finished(
         void* slot_ctx, std::coroutine_handle<> self_erased) noexcept {
         auto* op = static_cast<TaskSenderOp*>(slot_ctx);
         auto h = HandleT::from_address(self_erased.address());
-        op->stop_cb_.reset();
         if constexpr (std::is_void_v<T>) {
             h.destroy();
             op->handle_ = {};
-            if (op->cancel_src_.is_cancelled()) {
-                ::sluice::execution::set_stopped(std::move(op->rcvr_));
-            } else {
-                ::sluice::execution::set_value(std::move(op->rcvr_));
-            }
+            op->completed_stopped_ = op->cancel_src_.is_cancelled();
         } else {
-            T val = h.promise().take_result();
+            op->result_slot_.val.emplace(h.promise().take_result());
             h.destroy();
             op->handle_ = {};
-            ::sluice::execution::set_value(std::move(op->rcvr_), std::move(val));
         }
+        op->release_ref();
         return std::noop_coroutine();
     }
 
@@ -248,7 +329,8 @@ public:
             return;
         }
         env_.cancel = cancel_src_.token();
-        stop_cb_.emplace(parent_st, ForwardStop{&cancel_src_});
+        refs_.store(1u, std::memory_order_release);
+        stop_cb_.emplace(parent_st, ForwardStop{this});
         handle_.promise().set_env(&env_);
         handle_.promise().bind_group_child(
             ::sluice::cxx::coro::detail::GroupChildHook{&TaskSenderOp::on_task_finished, this});
@@ -257,9 +339,12 @@ public:
 
 private:
     bool                              alloc_failed_ = false;
+    bool                              completed_stopped_ = false;
     HandleT                           handle_{};
     ::sluice::cxx::coro::CancelSource cancel_src_{};
     ::sluice::cxx::coro::CoroEnv      env_{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS TaskSenderValueSlot<T> result_slot_{};
+    std::atomic<uint32_t>             refs_{0u};
     SLUICE_EXEC_NO_UNIQUE_ADDRESS StopCallbackSlot<ParentST, ForwardStop> stop_cb_{};
     Rcvr                              rcvr_;
 };

@@ -107,6 +107,117 @@ int main() {
     }
 #endif
 
+    // 5. RB-EXT-1 A: Same-thread reentrant cancel of default-callback as_awaitable(async_acquire)
+    //    (ByteGateCore::cancel_op_from_api completes synchronously inside stop_src_.request_stop())
+    {
+        auto gate_exp = ByteGate::create(eng, 64, 0);
+        CHECK(gate_exp.has_value());
+        ByteGate gate = std::move(*gate_exp);
+        auto held = gate.try_acquire(LaneClass::fast, 64);
+        CHECK(held.has_value());
+
+        auto wait_gate = [](std::allocator_arg_t, Pool&, ByteGate& g, Error* out_ec) -> coro::Task<void> {
+            auto r = co_await ex::as_awaitable(ex::async_acquire(g, 64));
+            *out_ec = r.has_value() ? Error::internal : r.error();
+            co_return;
+        };
+
+        Error captured = Error::internal;
+        coro::CancelSource csrc;
+        coro::CoroEnv env{};
+        env.cancel = csrc.token();
+        auto t = wait_gate(std::allocator_arg, pool, gate, &captured);
+        coro::detail::TaskAccess::set_env_if_valid(t, &env);
+        auto h = coro::detail::TaskAccess::release_handle(t);
+        h.resume(); // suspends on exhausted ByteGate
+        // Synchronous same-thread cancel: must NOT abort in ~inplace_stop_source()!
+        CHECK(csrc.request_cancel(Error::cancelled));
+        CHECK(h.done());
+        h.destroy();
+        CHECK(captured == Error::cancelled);
+
+        CHECK(held->reset().has_value());
+        CHECK(gate.close().has_value());
+    }
+
+    // 6. RB-EXT-1 B: Same-thread reentrant cancel of from_task() awaiting default-callback async_acquire,
+    //    with receiver destroying TaskSenderOp inline inside set_value/set_stopped.
+    {
+        auto gate_exp = ByteGate::create(eng, 64, 0);
+        CHECK(gate_exp.has_value());
+        ByteGate gate = std::move(*gate_exp);
+        auto held = gate.try_acquire(LaneClass::fast, 64);
+        CHECK(held.has_value());
+
+        auto wait_gate = [](std::allocator_arg_t, Pool&, ByteGate& g) -> coro::Task<Error> {
+            auto r = co_await ex::as_awaitable(ex::async_acquire(g, 64));
+            co_return r.has_value() ? Error::internal : r.error();
+        };
+
+        ex::inplace_stop_source stop_src;
+        Error delivered = Error::internal;
+        bool done = false;
+
+        using SndrT = decltype(ex::from_task(wait_gate(std::allocator_arg, pool, gate)));
+        struct DestroyingRcvr {
+            using receiver_concept [[maybe_unused]] = ex::receiver_t;
+            ex::inplace_stop_token tok;
+            Error* out_err;
+            bool* out_done;
+            void (*destroy_op)(void*) noexcept;
+            void* op_slot;
+
+            [[nodiscard]] ex::prop<ex::get_stop_token_t, ex::inplace_stop_token> get_env() const noexcept {
+                return {ex::get_stop_token, tok};
+            }
+            void set_value(Error e) && noexcept {
+                *out_err = e;
+                *out_done = true;
+                destroy_op(op_slot);
+            }
+            void set_error(Error e) && noexcept {
+                *out_err = e;
+                *out_done = true;
+                destroy_op(op_slot);
+            }
+            void set_stopped() && noexcept {
+                *out_err = Error::cancelled;
+                *out_done = true;
+                destroy_op(op_slot);
+            }
+        };
+
+        using OpT = decltype(ex::connect(std::declval<SndrT>(), std::declval<DestroyingRcvr>()));
+        ex::detail::SlotStorage<OpT> op_slot;
+        auto destroy_fn = [](void* p) noexcept {
+            static_cast<ex::detail::SlotStorage<OpT>*>(p)->reset();
+        };
+        op_slot.emplace_with([&]() noexcept {
+            return ex::connect(
+                ex::from_task(wait_gate(std::allocator_arg, pool, gate)),
+                DestroyingRcvr{stop_src.get_token(), &delivered, &done, destroy_fn, &op_slot});
+        });
+        ex::start(op_slot.get());
+        CHECK(!done);
+        // Synchronous same-thread stop: must NOT abort in ~CancelSource()!
+        CHECK(stop_src.request_stop());
+        CHECK(done);
+        CHECK(delivered == Error::cancelled);
+
+        CHECK(held->reset().has_value());
+        CHECK(gate.close().has_value());
+    }
+
+    // 7. Lvalue copyable sender passed to as_awaitable
+    {
+        auto run_lval = [](std::allocator_arg_t, Pool&) -> coro::Task<int> {
+            auto s = ex::just(42);
+            auto r = co_await ex::as_awaitable(s);
+            co_return r.has_value() ? *r : -1;
+        };
+        CHECK(coro::sync_wait(run_lval(std::allocator_arg, pool)) == 42);
+    }
+
     CHECK(pool.in_use() == 0u);
     CHECK(eng.close().has_value());
     std::printf("test_v130_execution_coro: ALL PASSED\n");

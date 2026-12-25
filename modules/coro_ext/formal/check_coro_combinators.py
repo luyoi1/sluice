@@ -282,10 +282,12 @@ class BufferedState:
     s0_seq: int = -1
     s1_state: int = SLOT_EMPTY
     s1_seq: int = -1
-    cancelled: bool = False
+    parent_cancelled: bool = False
+    pool_cancelled: bool = False
     pool_freed: bool = False
     out_of_order: bool = False
     double_complete: bool = False
+    cancel_livelock: bool = False
 
 
 def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
@@ -306,6 +308,8 @@ def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str]
             return "InOrderDelivery"
         if s.double_complete:
             return "NoDoubleCompletion"
+        if s.cancel_livelock:
+            return "NoCancelLivelock"
         if s.pool_freed and active_count(s) > 0:
             return "NoUafOnCancel"
         if is_terminal(s):
@@ -325,7 +329,7 @@ def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str]
         nxt: list[BufferedState] = []
 
         # Submit into empty slot (if not cancelled and items remain)
-        if not s.cancelled and s.next_submit < total_items:
+        if not s.pool_cancelled and s.next_submit < total_items:
             if s.s0_state == SLOT_EMPTY:
                 nxt.append(
                     BufferedState(
@@ -356,7 +360,7 @@ def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str]
             nxt.append(BufferedState(**{**s.__dict__, "s1_state": SLOT_READY}))
 
         # In-order delivery (only deliver slot whose seq == next_deliver)
-        if not s.cancelled:
+        if not s.pool_cancelled:
             if s.s0_state == SLOT_READY and (
                 s.s0_seq == s.next_deliver or mutation == "mut_buffered_deliver_out_of_order"
             ):
@@ -388,12 +392,33 @@ def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str]
                     )
                 )
 
-        # Consumer cancels early at any time
-        if not s.cancelled:
-            nxt.append(BufferedState(**{**s.__dict__, "cancelled": True}))
+        # External parent_env_->cancel arrives at any time and bridges to pool_cancel_
+        if not s.parent_cancelled:
+            if mutation == "mut_buffered_swallow_cancel_livelock":
+                # Bug: parent_cancel arrives without bridging to pool_cancel_ while slots inflight
+                livelock = active_count(s) > 0
+                nxt.append(
+                    BufferedState(
+                        **{
+                            **s.__dict__,
+                            "parent_cancelled": True,
+                            "cancel_livelock": s.cancel_livelock or livelock,
+                        }
+                    )
+                )
+            else:
+                nxt.append(
+                    BufferedState(
+                        **{
+                            **s.__dict__,
+                            "parent_cancelled": True,
+                            "pool_cancelled": True,
+                        }
+                    )
+                )
 
         # On cancel: discard READY slots; free pool only when all INFLIGHT drained
-        if s.cancelled:
+        if s.pool_cancelled:
             if s.s0_state == SLOT_READY:
                 nxt.append(BufferedState(**{**s.__dict__, "s0_state": SLOT_EMPTY, "s0_seq": -1}))
             if s.s1_state == SLOT_READY:
@@ -404,7 +429,7 @@ def run_s2_buffered_ordered(mutation: str = "none") -> tuple[bool, Optional[str]
                 nxt.append(BufferedState(**{**s.__dict__, "pool_freed": True}))
 
         # Normal completion: all items delivered and no slots active
-        if not s.cancelled and s.next_deliver == total_items and active_count(s) == 0:
+        if not s.pool_cancelled and s.next_deliver == total_items and active_count(s) == 0:
             nxt.append(BufferedState(**{**s.__dict__, "pool_freed": True}))
 
         for ns in nxt:
@@ -748,6 +773,7 @@ MUTATIONS: list[tuple[str, str, Callable[[str], tuple[bool, Optional[str], int, 
     ("mut_timeout_reentrant_timer_cancel", "S1", run_s1_quiesce, "NoReentrantTimerCancel"),
     ("mut_buffered_deliver_out_of_order", "S2", run_s2_buffered_ordered, "InOrderDelivery"),
     ("mut_buffered_destroy_before_drain", "S2", run_s2_buffered_ordered, "NoUafOnCancel"),
+    ("mut_buffered_swallow_cancel_livelock", "S2", run_s2_buffered_ordered, "NoCancelLivelock"),
     ("mut_batch_drop_partial_on_err", "S3", run_s3_batch_timeout, "NoLostItem"),
     ("mut_batch_forget_timer_cancel", "S3", run_s3_batch_timeout, "TimerQuiescedOnReturn"),
     ("mut_retry_leak_permit_on_cancel", "S4", run_s4_retry_backoff, "ZeroPermitLeak"),

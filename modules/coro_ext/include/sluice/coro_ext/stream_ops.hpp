@@ -876,20 +876,102 @@ public:
     BufferedPoolStream& operator=(BufferedPoolStream&&) = delete;
 
     ~BufferedPoolStream() noexcept {
-        // Quiesce barrier: cancel and wait for all in-flight slots before freeing storage.
+        // Quiesce barrier respecting the Non-Blocking Worker Law:
+        //  - If any slot is still kSlotInflight on a Sluice worker/callback/timer/wake_fn thread,
+        //    spinning could deadlock the Engine; callers that stop early inside a worker coroutine
+        //    must `co_await stream.close()` first (or let external cancellation drain in next()).
         (void)pool_cancel_.request_cancel(::sluice::cxx::Error::cancelled);
+        const uint32_t ctx = slc_thread_context_flags();
+        constexpr uint32_t kForbiddenWaitMask =
+            SLC_THREAD_CTX_IN_WORKER |
+            SLC_THREAD_CTX_IN_CALLBACK |
+            SLC_THREAD_CTX_IN_TIMER |
+            SLC_THREAD_CTX_IN_WAKE_FN;
+        if ((ctx & kForbiddenWaitMask) != 0u && has_inflight_slot()) {
+            ::sluice::cxx::detail::fatal_dtor_error(
+                "coro_ext::BufferedPoolStream", ::sluice::cxx::Error::would_deadlock);
+        }
         while (active_inflight_.load(std::memory_order_acquire) != 0u) {
-            // Drain ready_ch_ to keep completion path unblocked.
             (void)ready_ch_.try_recv();
             detail::cpu_relax();
         }
-        for (std::size_t i = 0u; i < MaxInflight; ++i) {
-            if (slots_[i].state.load(std::memory_order_acquire) == kSlotReady) {
-                destroy_slot_value(i);
-            }
-            slots_[i].state.store(kSlotEmpty, std::memory_order_relaxed);
-        }
+        destroy_all_ready_slots();
     }
+
+    class [[nodiscard]] CloseAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
+    public:
+        explicit CloseAwaiter(BufferedPoolStream* owner) noexcept : owner_(owner) {}
+        CloseAwaiter(const CloseAwaiter&) = delete;
+        CloseAwaiter& operator=(const CloseAwaiter&) = delete;
+        ~CloseAwaiter() noexcept {
+            if (driver_h_ != nullptr) {
+                std::exchange(driver_h_, {}).destroy();
+            }
+        }
+
+        void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
+            if (env != nullptr && !owner_->sched_.valid() &&
+                env->engine_sched != nullptr && env->engine_sched->valid()) {
+                owner_->sched_ = *env->engine_sched;
+            }
+        }
+
+        [[nodiscard]] bool await_ready() noexcept {
+            owner_->upstream_eof_ = true;
+            (void)owner_->pool_cancel_.request_cancel(::sluice::cxx::Error::cancelled);
+            if (!owner_->has_inflight_slot()) {
+                owner_->destroy_all_ready_slots();
+                return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] std::coroutine_handle<> await_suspend(
+            std::coroutine_handle<> consumer) noexcept {
+            driver_env_ = ::sluice::cxx::coro::CoroEnv{};
+            if (owner_->sched_.valid()) {
+                driver_env_.engine_sched = &owner_->sched_;
+            }
+            detail::InlinePullDriver drv = run_close(
+                owner_->frame_buf_, sizeof(owner_->frame_buf_), owner_);
+            if (drv.h == nullptr) {
+                return consumer;
+            }
+            driver_h_ = drv.h;
+            driver_h_.promise().consumer = consumer;
+            driver_h_.promise().env = &driver_env_;
+            return driver_h_;
+        }
+
+        void await_resume() noexcept {
+            if (driver_h_ != nullptr) {
+                std::exchange(driver_h_, {}).destroy();
+            }
+            owner_->destroy_all_ready_slots();
+        }
+
+    private:
+        static detail::InlinePullDriver run_close(
+            unsigned char* /*buf*/,
+            std::size_t /*cap*/,
+            BufferedPoolStream* owner) noexcept {
+            while (owner->has_inflight_slot()) {
+                if (!owner->sched_.valid()) {
+                    break;
+                }
+                auto rr = co_await owner->ready_ch_.recv(owner->sched_);
+                if (!rr) {
+                    break;
+                }
+            }
+            owner->destroy_all_ready_slots();
+            co_return;
+        }
+
+        BufferedPoolStream*                                           owner_ = nullptr;
+        ::sluice::cxx::coro::CoroEnv                                  driver_env_{};
+        std::coroutine_handle<detail::InlinePullDriver::promise_type> driver_h_{};
+    };
 
     class [[nodiscard]] NextAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
     public:
@@ -897,6 +979,7 @@ public:
         NextAwaiter(const NextAwaiter&) = delete;
         NextAwaiter& operator=(const NextAwaiter&) = delete;
         ~NextAwaiter() noexcept {
+            parent_cancel_link_.unregister();
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
             }
@@ -904,9 +987,14 @@ public:
 
         void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
             parent_env_ = env;
-            if (env != nullptr && !owner_->sched_.valid() &&
-                env->engine_sched != nullptr && env->engine_sched->valid()) {
-                owner_->sched_ = *env->engine_sched;
+            if (env != nullptr) {
+                if (env->cancel.valid()) {
+                    parent_cancel_ = env->cancel;
+                }
+                if (!owner_->sched_.valid() &&
+                    env->engine_sched != nullptr && env->engine_sched->valid()) {
+                    owner_->sched_ = *env->engine_sched;
+                }
             }
         }
 
@@ -914,19 +1002,38 @@ public:
 
         [[nodiscard]] std::coroutine_handle<> await_suspend(
             std::coroutine_handle<> consumer) noexcept {
+            // Bridge parent CoroEnv::cancel into pool_cancel_ so external cancellation
+            // (e.g. with_timeout / CancelScope) immediately cancels all in-flight slots.
+            if (parent_cancel_.valid()) {
+                if (!parent_cancel_link_.try_register(
+                        parent_cancel_, &on_parent_cancel, owner_)) {
+                    (void)owner_->pool_cancel_.request_cancel(parent_cancel_.reason());
+                }
+            }
+            // Bind driver_env_ with empty cancel token so internal ready_ch_.recv(sched_)
+            // suspends cleanly while draining cancelled in-flight slots instead of busy-spinning.
+            driver_env_ = ::sluice::cxx::coro::CoroEnv{};
+            if (owner_->sched_.valid()) {
+                driver_env_.engine_sched = &owner_->sched_;
+            } else if (parent_env_ != nullptr) {
+                driver_env_.engine_sched = parent_env_->engine_sched;
+                driver_env_.cq_disp = parent_env_->cq_disp;
+            }
             detail::InlinePullDriver drv = run_pull(
                 owner_->frame_buf_, sizeof(owner_->frame_buf_), owner_, &out_);
             if (drv.h == nullptr) {
+                parent_cancel_link_.unregister();
                 out_ = PullResult<value_type>::from_error(::sluice::cxx::Error::no_mem);
                 return consumer;
             }
             driver_h_ = drv.h;
             driver_h_.promise().consumer = consumer;
-            driver_h_.promise().env = parent_env_;
+            driver_h_.promise().env = &driver_env_;
             return driver_h_;
         }
 
         [[nodiscard]] PullResult<value_type> await_resume() noexcept {
+            parent_cancel_link_.unregister();
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
             }
@@ -934,14 +1041,40 @@ public:
         }
 
     private:
+        static void on_parent_cancel(void* raw) noexcept {
+            auto* owner = static_cast<BufferedPoolStream*>(raw);
+            (void)owner->pool_cancel_.request_cancel(::sluice::cxx::Error::cancelled);
+        }
+
         static detail::InlinePullDriver run_pull(
             unsigned char* /*buf*/,
             std::size_t /*cap*/,
             BufferedPoolStream* owner,
             PullResult<value_type>* out) noexcept {
             for (;;) {
+                // If cancelled (via bridged parent_env_->cancel or close()), cancel and
+                // asynchronously drain all in-flight slots before returning error (0 busy-spin).
+                if (owner->pool_cancel_.token().is_cancelled()) {
+                    owner->upstream_eof_ = true;
+                    while (owner->has_inflight_slot()) {
+                        if (!owner->sched_.valid()) {
+                            break;
+                        }
+                        auto rr = co_await owner->ready_ch_.recv(owner->sched_);
+                        if (!rr) {
+                            break;
+                        }
+                    }
+                    owner->destroy_all_ready_slots();
+                    *out = PullResult<value_type>::from_error(
+                        owner->pool_cancel_.token().reason());
+                    co_return;
+                }
+
                 // Phase 1: Fill all free slots concurrently up to MaxInflight.
-                while (!owner->upstream_eof_ && owner->occupied_count() < MaxInflight) {
+                while (!owner->upstream_eof_ &&
+                       !owner->pool_cancel_.token().is_cancelled() &&
+                       owner->occupied_count() < MaxInflight) {
                     const std::size_t free_idx = owner->find_empty_slot();
                     if (free_idx >= MaxInflight) {
                         break;
@@ -1014,6 +1147,10 @@ public:
                     break;
                 }
 
+                if (owner->pool_cancel_.token().is_cancelled()) {
+                    continue;
+                }
+
                 // Phase 2: Deliver next ready slot (in-order for PreserveOrder, any ready otherwise).
                 const std::size_t ready_idx = owner->find_deliverable_slot();
                 if (ready_idx < MaxInflight) {
@@ -1025,11 +1162,15 @@ public:
                     co_return;
                 }
 
-                // Phase 3: Wait for any in-flight slot to complete.
-                // Using has_inflight_slot() guarantees at least one slot has not yet published
-                // kSlotReady / try_send(), preventing lost-wakeup or stale-token deadlocks.
+                // Phase 3: Wait for any in-flight slot to complete using explicit owner->sched_
+                // so we truly suspend even when called from sync_wait without CoroEnv.
                 if (owner->has_inflight_slot()) {
-                    (void)co_await owner->ready_ch_.recv();
+                    auto rr = co_await owner->ready_ch_.recv(owner->sched_);
+                    if (!rr) {
+                        owner->pending_err_ = rr.error();
+                        owner->has_pending_err_ = true;
+                        break;
+                    }
                     continue;
                 }
 
@@ -1046,15 +1187,26 @@ public:
                 *out = PullResult<value_type>::from_end();
                 co_return;
             }
+            if (owner->has_pending_err_) {
+                owner->has_pending_err_ = false;
+                *out = PullResult<value_type>::from_error(owner->pending_err_);
+            } else {
+                *out = PullResult<value_type>::from_end();
+            }
+            co_return;
         }
 
         BufferedPoolStream*                                           owner_ = nullptr;
         const ::sluice::cxx::coro::CoroEnv*                           parent_env_ = nullptr;
+        ::sluice::cxx::coro::CoroEnv                                  driver_env_{};
+        ::sluice::cxx::coro::CancelToken                              parent_cancel_{};
+        ::sluice::cxx::coro::CancelCallbackNode                       parent_cancel_link_{};
         std::coroutine_handle<detail::InlinePullDriver::promise_type> driver_h_{};
         PullResult<value_type>                                        out_{};
     };
 
     [[nodiscard]] NextAwaiter next() noexcept { return NextAwaiter(this); }
+    [[nodiscard]] CloseAwaiter close() noexcept { return CloseAwaiter(this); }
     [[nodiscard]] std::size_t max_inflight() const noexcept { return MaxInflight; }
 
 private:
@@ -1146,6 +1298,15 @@ private:
 
     void destroy_slot_value(std::size_t idx) noexcept {
         std::launder(reinterpret_cast<value_type*>(slots_[idx].storage))->~value_type();
+    }
+
+    void destroy_all_ready_slots() noexcept {
+        for (std::size_t i = 0u; i < MaxInflight; ++i) {
+            if (slots_[i].state.load(std::memory_order_acquire) == kSlotReady) {
+                destroy_slot_value(i);
+                slots_[i].state.store(kSlotEmpty, std::memory_order_release);
+            }
+        }
     }
 
     alignas(::sluice::cxx::coro::kMaxFrameAlignment)

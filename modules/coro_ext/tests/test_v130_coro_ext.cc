@@ -175,11 +175,77 @@ void test_pipe_and_concurrent_buffered_and_merge() {
             CHECK(sum == 36);
         }
 
+        // 5) RB-EXT-2 regression: explicit sched + external with_timeout cancellation
+        //    must bridge parent_env_->cancel -> pool_cancel_, cancel in-flight tasks,
+        //    drain cleanly without busy-spin livelock or UAF.
+        {
+            std::atomic<int> cancelled_children{0};
+            auto slow_pull = [&](std::allocator_arg_t, TestPool&) -> Task<int> {
+                MockCounterStream src{0, 4};
+                auto bs = buffered_ordered<2u>(
+                    src,
+                    [&](int v) noexcept -> Task<int> {
+                        auto child = [](std::allocator_arg_t, TestPool&, EngineScheduler s,
+                                        int val, std::atomic<int>* cc) noexcept -> Task<int> {
+                            const auto& env = co_await current_env();
+                            const Status st = co_await sleep_for(s, 5000u, env.cancel);
+                            if (!st) {
+                                cc->fetch_add(1, std::memory_order_acq_rel);
+                                co_return -1;
+                            }
+                            co_return val;
+                        };
+                        return child(std::allocator_arg, *pool, sched, v, &cancelled_children);
+                    },
+                    sched);
+                auto r = co_await bs.next();
+                co_return r.has_item() ? r.value() : -2;
+            };
+            auto timed = co_await with_timeout(
+                slow_pull(std::allocator_arg, *pool), eng.ref(), 25u);
+            CHECK(!timed.has_value() && timed.error() == Error::timeout);
+            CHECK(cancelled_children.load(std::memory_order_acquire) >= 1);
+        }
+
         co_return Status::ok();
     };
 
     const Status st = sync_wait(driver(std::allocator_arg, *pool));
     CHECK(static_cast<bool>(st));
+
+    // 6) RB-EXT-2 regression: 1-worker Engine early break + co_await bs.close()
+    //    respects Non-Blocking Worker Law (zero deadlock on worker thread).
+    //    Engine lives on main thread outside any worker coroutine.
+    {
+        EngineConfig e1cfg{};
+        e1cfg.compute_threads = 1u;
+        auto eng1 = Engine::create(e1cfg);
+        CHECK(static_cast<bool>(eng1));
+        EngineScheduler sched1{eng1->native_handle()};
+
+        auto on_worker = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+            const Status sr = co_await schedule_on(sched1);
+            CHECK(static_cast<bool>(sr));
+            MockCounterStream src{0, 4};
+            std::atomic<int> cur{0};
+            std::atomic<int> peak{0};
+            auto bs = buffered_ordered<2u>(
+                src,
+                [&](int v) noexcept {
+                    const uint64_t ms = (v == 0) ? 1u : 5000u;
+                    return delayed_concurrent_task(
+                        std::allocator_arg, *pool, sched1, v, ms, &cur, &peak);
+                },
+                sched1);
+            // Pull item 0 while item 1 (5000ms) is in-flight, then abort early via non-blocking close()
+            auto r0 = co_await bs.next();
+            CHECK(r0.has_item() && r0.value() == 0);
+            co_await bs.close();
+            co_return Status::ok();
+        };
+        const Status st1 = sync_wait(on_worker(std::allocator_arg, *pool));
+        CHECK(static_cast<bool>(st1));
+    }
 }
 
 struct MockBreaker {

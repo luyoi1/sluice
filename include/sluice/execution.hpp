@@ -5522,9 +5522,12 @@ class WithTimeoutOp {
     };
 
     struct ForwardStop {
-        inplace_stop_source* src;
+        WithTimeoutOp* op;
         void operator()() const noexcept {
-            (void)src->request_stop();
+            if (op->try_pin()) {
+                (void)op->stop_src_.request_stop();
+                op->complete_one();
+            }
         }
     };
 
@@ -5622,13 +5625,24 @@ public:
 
     void start() noexcept {
         const auto parent_st = get_stop_token(get_env(rcvr_));
-        parent_stop_cb_.emplace(parent_st, ForwardStop{&stop_src_});
+        parent_stop_cb_.emplace(parent_st, ForwardStop{this});
         ::sluice::execution::start(timer_op_);
         ::sluice::execution::start(child_op_);
         complete_one();
     }
 
 private:
+    bool try_pin() noexcept {
+        uint32_t cur = remaining_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            if (remaining_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void complete_one() noexcept {
         if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             finish();
@@ -5754,9 +5768,12 @@ class WhenAnyOp<Rcvr, std::index_sequence<Is...>, Sndrs...> {
     enum class WinnerKind : uint8_t { none = 0u, value = 1u, error = 2u };
 
     struct ForwardStop {
-        inplace_stop_source* src;
+        WhenAnyOp* op;
         void operator()() const noexcept {
-            (void)src->request_stop();
+            if (op->try_pin()) {
+                (void)op->stop_src_.request_stop();
+                op->complete_one();
+            }
         }
     };
 
@@ -5822,12 +5839,23 @@ public:
 
     void start() noexcept {
         const auto parent_st = get_stop_token(get_env(rcvr_));
-        parent_stop_cb_.emplace(parent_st, ForwardStop{&stop_src_});
+        parent_stop_cb_.emplace(parent_st, ForwardStop{this});
         (::sluice::execution::start(ops_.template get<Is>()), ...);
         complete_one();
     }
 
 private:
+    bool try_pin() noexcept {
+        uint32_t cur = remaining_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            if (remaining_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void complete_one() noexcept {
         if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             finish();

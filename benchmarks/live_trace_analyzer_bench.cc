@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t pairs = total_events / 2u;
+    const uint64_t ts_step_ns = smoke ? 2000ULL : 200ULL;
     uint64_t ts = kBaseTs + 10'000ULL;
     for (uint32_t i = 0u; i < pairs; ++i) {
         const uint64_t tid = 1000ULL + static_cast<uint64_t>(i);
@@ -110,7 +111,7 @@ int main(int argc, char** argv) {
         const uint8_t prim = (reason == SLC_WAIT_REASON_LANE_PERMIT) ? SLC_TRACE_PRIM_LANE : SLC_TRACE_PRIM_GATE;
         const uint64_t wait_dur = 2000ULL + static_cast<uint64_t>((i % 64u) * 500ULL); // 2..33.5 us
         stream.push_back(make_ev(ts, SLC_TRACE_EV_WAITING, prim, reason, 1u, tid, i));
-        ts += 200ULL; // advances virtual clock by ~20ms over 100k pairs (> 10ms HOL threshold)
+        ts += ts_step_ns; // advances virtual clock by ~20ms (> 10ms HOL threshold in both full & smoke)
         stream.push_back(make_ev(ts + wait_dur, SLC_TRACE_EV_WOKEN, prim, reason, 1u, tid, i));
     }
 

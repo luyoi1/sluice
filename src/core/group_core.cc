@@ -493,8 +493,7 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
                 ? term_reason_
                 : SLC_ERR_CANCELLED;
         }
-        ++active_tickets_;
-        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+        ticket_state_.fetch_add(1u, std::memory_order_seq_cst);
     }
 
     slc_err_t post_rc = engine_->post(base_prio, lane_cls_, fn, task_ctx, destroy_ctx,
@@ -505,10 +504,10 @@ slc_err_t GroupCore::submit(uint32_t ordinal, slc_priority_t prio,
         CompletionQueueCore* fire_cq = nullptr;
         {
             LockGuard lk(mu_);
-            --active_tickets_;
-            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
-            if (state_ == State::Sealed && active_tickets_ == 0u) {
+            const uint64_t prev = ticket_state_.fetch_sub(1u, std::memory_order_seq_cst);
+            if (state_ == State::Sealed && (prev & kGroupTicketMask) == 1u) {
                 state_ = State::Drained;
+                ticket_state_.fetch_or(kGroupDrainedBit, std::memory_order_release);
                 stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
@@ -565,8 +564,7 @@ slc_err_t GroupCore::submit_node(slc_task_node_t* raw_node, uint32_t ordinal, sl
             tn->state.store(TaskNode::kStateIdle, std::memory_order_release);
             return cancel_rc;
         }
-        ++active_tickets_;
-        stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
+        ticket_state_.fetch_add(1u, std::memory_order_seq_cst);
     }
 
     const slc_err_t post_rc = engine_->post_armed_node(
@@ -577,10 +575,10 @@ slc_err_t GroupCore::submit_node(slc_task_node_t* raw_node, uint32_t ordinal, sl
         CompletionQueueCore* fire_cq = nullptr;
         {
             LockGuard lk(mu_);
-            --active_tickets_;
-            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
-            if (state_ == State::Sealed && active_tickets_ == 0u) {
+            const uint64_t prev = ticket_state_.fetch_sub(1u, std::memory_order_seq_cst);
+            if (state_ == State::Sealed && (prev & kGroupTicketMask) == 1u) {
                 state_ = State::Drained;
+                ticket_state_.fetch_or(kGroupDrainedBit, std::memory_order_release);
                 stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
@@ -609,8 +607,10 @@ slc_err_t GroupCore::seal() noexcept {
         if (state_ == State::Open) {
             state_ = State::Sealed;
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-            if (active_tickets_ == 0u) {
+            const uint64_t prev = ticket_state_.fetch_or(kGroupSealedBit, std::memory_order_seq_cst);
+            if ((prev & kGroupTicketMask) == 0u) {
                 state_ = State::Drained;
+                ticket_state_.fetch_or(kGroupDrainedBit, std::memory_order_release);
                 stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
@@ -643,33 +643,57 @@ bool GroupCore::try_begin_task(uint32_t ordinal) noexcept {
 }
 
 bool GroupCore::finish_task(bool was_executed) noexcept {
+    /* Increment completed FIRST, then release-increment skipped BEFORE releasing ticket_state_
+     * so both concurrent get_stats() and post-Drained observers see skipped <= completed. */
+    stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
+#if defined(SLUICE_ENABLE_TEST_HOOKS)
+    if (!was_executed) {
+        if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_finish_between_counters);
+            fn != nullptr) {
+            fn();
+        }
+    }
+#endif
+    if (!was_executed) {
+        stat_skipped_cancelled_tasks_.fetch_add(1u, std::memory_order_release);
+    }
+
     CqNode* fire_node = nullptr;
     CompletionQueueCore* fire_cq = nullptr;
-    {
-        LockGuard lk(mu_);
-        if (active_tickets_ > 0u) {
-            --active_tickets_;
-            stat_active_tickets_.store(active_tickets_, std::memory_order_relaxed);
-        }
-        /* Increment completed FIRST, then release-increment skipped so concurrent get_stats()
-         * always observes skipped_cancelled_tasks <= completed_tasks. */
-        stat_completed_tasks_.fetch_add(1u, std::memory_order_relaxed);
-#if defined(SLUICE_ENABLE_TEST_HOOKS)
-        if (!was_executed) {
-            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_group_finish_between_counters);
-                fn != nullptr) {
-                fn();
+    uint64_t cur = ticket_state_.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t count = cur & kGroupTicketMask;
+        assert(count > 0u);
+        if (count == 1u && (cur & kGroupSealedBit) != 0u) {
+            /*
+             * Sealed + last active ticket: acquire mu_ BEFORE decrementing 1 -> 0 so
+             * wait_sync()/destroy() cannot observe Drained and `delete this` while
+             * this thread is about to lock mu_ (prevents Heap-UAF).
+             */
+            LockGuard lk(mu_);
+            uint64_t locked_cur = ticket_state_.load(std::memory_order_acquire);
+            for (;;) {
+                const uint64_t locked_count = locked_cur & kGroupTicketMask;
+                assert(locked_count > 0u);
+                if (ticket_state_.compare_exchange_weak(
+                        locked_cur, locked_cur - 1u,
+                        std::memory_order_seq_cst, std::memory_order_acquire)) {
+                    if (locked_count == 1u && state_ == State::Sealed) {
+                        state_ = State::Drained;
+                        ticket_state_.fetch_or(kGroupDrainedBit, std::memory_order_release);
+                        stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
+                        drained_cv_.notify_all();
+                        fire_node = take_notify_if_ready_locked(&fire_cq);
+                    }
+                    break;
+                }
             }
+            break;
         }
-#endif
-        if (!was_executed) {
-            stat_skipped_cancelled_tasks_.fetch_add(1u, std::memory_order_release);
-        }
-        if (state_ == State::Sealed && active_tickets_ == 0u) {
-            state_ = State::Drained;
-            stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
-            drained_cv_.notify_all();
-            fire_node = take_notify_if_ready_locked(&fire_cq);
+        /* Hot path (Open state or count > 1): pure lock-free CAS, 0 mutex acquisitions. */
+        if (ticket_state_.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            return true;
         }
     }
     if (fire_node != nullptr) {
@@ -749,8 +773,10 @@ slc_err_t GroupCore::wait_sync(slc_caller_poll_fn_t poll_or_null, void* poll_ctx
         if (state_ == State::Open) {
             state_ = State::Sealed;
             stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_relaxed);
-            if (active_tickets_ == 0u) {
+            const uint64_t prev = ticket_state_.fetch_or(kGroupSealedBit, std::memory_order_seq_cst);
+            if ((prev & kGroupTicketMask) == 0u) {
                 state_ = State::Drained;
+                ticket_state_.fetch_or(kGroupDrainedBit, std::memory_order_release);
                 stat_state_.store(static_cast<uint32_t>(state_), std::memory_order_release);
                 drained_cv_.notify_all();
                 fire_node = take_notify_if_ready_locked(&fire_cq);
@@ -1016,7 +1042,7 @@ slc_err_t GroupCore::get_stats(slc_group_stats_t& out) const noexcept {
     out.cancel_active = stat_cancel_active_.load(std::memory_order_relaxed);
     out.cancel_from_ordinal = stat_cancel_from_ordinal_.load(std::memory_order_relaxed);
     out.has_task_err = stat_has_task_err_.load(std::memory_order_relaxed);
-    out.active_tickets = stat_active_tickets_.load(std::memory_order_relaxed);
+    out.active_tickets = ticket_state_.load(std::memory_order_relaxed) & kGroupTicketMask;
     out.pending_ops = stat_pending_ops_.load(std::memory_order_relaxed);
     out.submitted_tasks = stat_submitted_tasks_.load(std::memory_order_relaxed);
     out.completed_tasks = completed;

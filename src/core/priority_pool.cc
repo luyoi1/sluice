@@ -73,6 +73,19 @@ EngineCore::~EngineCore() noexcept {
     while (TaskNode* n = free_nodes_.pop()) {
         delete n;
     }
+    if (local_pools_ != nullptr) {
+        for (uint32_t i = 0u; i < num_threads_; ++i) {
+            TaskNode* cur = local_pools_[i].free_head;
+            while (cur != nullptr) {
+                TaskNode* nxt = cur->next;
+                delete cur;
+                cur = nxt;
+            }
+            local_pools_[i].~SlotLocalPool();
+        }
+        ::operator delete(local_pools_, std::align_val_t(kCacheLineBytes));
+        local_pools_ = nullptr;
+    }
     if (slots_ != nullptr) {
         for (uint32_t i = num_threads_; i > 0; --i) {
             slots_[i - 1].~WorkerSlot();
@@ -224,6 +237,17 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
     eng->slots_ = static_cast<WorkerSlot*>(raw_slots);
     for (uint32_t i = 0; i < n_threads; ++i) {
         new (&eng->slots_[i]) WorkerSlot();
+    }
+
+    void* raw_local_pools = ::operator new(sizeof(SlotLocalPool) * n_threads,
+                                           std::align_val_t(kCacheLineBytes), std::nothrow);
+    if (raw_local_pools == nullptr) {
+        delete eng;
+        return SLC_ERR_NO_MEM;
+    }
+    eng->local_pools_ = static_cast<SlotLocalPool*>(raw_local_pools);
+    for (uint32_t i = 0u; i < n_threads; ++i) {
+        new (&eng->local_pools_[i]) SlotLocalPool();
     }
 
     eng->threads_ = new (std::nothrow) PlatformThread[n_threads];
@@ -1171,6 +1195,62 @@ slc_err_t EngineCore::post(slc_priority_t prio, slc_lane_class_t lane_cls,
      *    active_notifiers_ against Phase 2 teardown. */
     TaskNode* node = nullptr;
     bool need_notify = false;
+    SlotLocalPool* caller_local_pool = nullptr;
+    if (const TlsSlotState* tls = try_current_tls_slot();
+        tls != nullptr && tls->engine == static_cast<const void*>(this) &&
+        tls->slot_id < num_threads_ && local_pools_ != nullptr) {
+        SlotLocalPool& lp = local_pools_[tls->slot_id];
+        if (lp.free_head != nullptr) {
+            node = lp.free_head;
+            lp.free_head = node->next;
+            --lp.free_count;
+            caller_local_pool = &lp;
+            node->next = nullptr;
+            node->prio = prio;
+            node->lane_cls = lane_cls;
+            node->pass_raw_slot_ws = pass_raw_slot_ws;
+            node->is_intrusive = false;
+            node->fn = fn;
+            node->task_ctx = task_ctx;
+            node->destroy_ctx = destroy_ctx;
+            node->group = group;
+            node->ordinal = ordinal;
+            node->release_gate = release_gate;
+            node->release_lease = release_lease;
+        }
+    }
+
+    if (node != nullptr) {
+        bool rejected = false;
+        {
+            LockGuard lk(mu_);
+            if (stop_workers_ ||
+                (closing_ &&
+                 (!allow_during_drain ||
+                  (tracked_state_.load(std::memory_order_acquire) & kTrackCountMask) == 0u))) {
+                rejected = true;
+            } else {
+                need_notify = enqueue_task_locked(node, prio, lane_cls);
+            }
+        }
+        if (rejected) {
+            node->fn = nullptr;
+            node->task_ctx = nullptr;
+            node->destroy_ctx = nullptr;
+            node->group = nullptr;
+            node->release_gate = nullptr;
+            node->release_lease = 0u;
+            node->next = caller_local_pool->free_head;
+            caller_local_pool->free_head = node;
+            ++caller_local_pool->free_count;
+            return SLC_ERR_ENGINE_CLOSING;
+        }
+        if (need_notify) {
+            finish_notify_offlock();
+        }
+        return SLC_OK;
+    }
+
     {
         LockGuard lk(mu_);
         if (stop_workers_ ||
@@ -1971,6 +2051,20 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
             }
         }
 
+        if (pooled_to_recycle != nullptr && local_pools_ != nullptr &&
+            local_pools_[slot_id].free_count < kSlotLocalFreeCap) {
+            pooled_to_recycle->fn = nullptr;
+            pooled_to_recycle->task_ctx = nullptr;
+            pooled_to_recycle->destroy_ctx = nullptr;
+            pooled_to_recycle->group = nullptr;
+            pooled_to_recycle->release_gate = nullptr;
+            pooled_to_recycle->release_lease = 0u;
+            pooled_to_recycle->next = local_pools_[slot_id].free_head;
+            local_pools_[slot_id].free_head = pooled_to_recycle;
+            ++local_pools_[slot_id].free_count;
+            pooled_to_recycle = nullptr;
+        }
+
         if (grp == nullptr) {
             has_pending_completion = true;
             prev_pooled = pooled_to_recycle;
@@ -1992,6 +2086,17 @@ void EngineCore::worker_loop(uint32_t slot_id) noexcept {
 
         if (!grp->finish_task(should_run)) {
             break;
+        }
+    }
+
+    if (local_pools_ != nullptr && !is_fork_poisoned()) {
+        TaskNode* cur = local_pools_[slot_id].free_head;
+        local_pools_[slot_id].free_head = nullptr;
+        local_pools_[slot_id].free_count = 0u;
+        while (cur != nullptr) {
+            TaskNode* nxt = cur->next;
+            delete cur;
+            cur = nxt;
         }
     }
 

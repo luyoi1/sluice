@@ -82,11 +82,15 @@ slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
                   "CompletionQueueCore must be aligned to kCacheLineBytes");
     static_assert(offsetof(CompletionQueueCore, head_) >= kCacheLineBytes &&
                   (offsetof(CompletionQueueCore, head_) % kCacheLineBytes) == 0u,
-                  "CompletionQueueCore Z1 (head_) must be isolated from Z0");
-    static_assert(offsetof(CompletionQueueCore, bs_) >=
+                  "CompletionQueueCore Z1a (head_) must be isolated from Z0");
+    static_assert(offsetof(CompletionQueueCore, ww_) >=
                   offsetof(CompletionQueueCore, head_) + kCacheLineBytes &&
+                  (offsetof(CompletionQueueCore, ww_) % kCacheLineBytes) == 0u,
+                  "CompletionQueueCore Z1b (ww_) must be isolated from Z1a (head_)");
+    static_assert(offsetof(CompletionQueueCore, bs_) >=
+                  offsetof(CompletionQueueCore, ww_) + kCacheLineBytes &&
                   (offsetof(CompletionQueueCore, bs_) % kCacheLineBytes) == 0u,
-                  "CompletionQueueCore Z2 (bs_/wp_/stub_) must be isolated from Z1");
+                  "CompletionQueueCore Z2 (bs_/wp_/stub_) must be isolated from Z1b");
     static_assert(offsetof(CompletionQueueCore, tail_) >=
                   offsetof(CompletionQueueCore, stub_) + sizeof(CqLink) &&
                   offsetof(CompletionQueueCore, tail_) >=
@@ -131,10 +135,16 @@ slc_err_t CompletionQueueCore::create(const slc_cq_options_t* opts,
 }
 
 bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
+    return enqueue_link_batch(n, n, 1u);
+}
+
+bool CompletionQueueCore::enqueue_link_batch(CqLink* batch_head, CqLink* batch_tail,
+                                             size_t count) noexcept {
+    assert(batch_head != nullptr && batch_tail != nullptr && count > 0u);
     const uint64_t saved_fork_gen = create_fork_gen_;
     ww_.fetch_add(1u, std::memory_order_acq_rel); /* P0 */
-    n->next.store(nullptr, std::memory_order_relaxed);
-    CqLink* prev = head_.exchange(n, std::memory_order_acq_rel); /* P1 */
+    batch_tail->next.store(nullptr, std::memory_order_relaxed);
+    CqLink* prev = head_.exchange(batch_tail, std::memory_order_acq_rel); /* P1 */
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
     if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_cq_push_mid); fn != nullptr) {
         fn();
@@ -142,10 +152,10 @@ bool CompletionQueueCore::enqueue_link(CqLink* n) noexcept {
 #endif
     /* Increment posted count BEFORE publishing prev->next so observer loading
      * popped(acquire) -> posted(relaxed) always sees posted >= popped (incl. ARM64). */
-    stat_posted_events_.fetch_add(1u, std::memory_order_relaxed);
-    prev->next.store(n, (wake_fn_ != nullptr)
-                            ? std::memory_order_seq_cst
-                            : std::memory_order_release); /* P2 */
+    stat_posted_events_.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
+    prev->next.store(batch_head, (wake_fn_ != nullptr)
+                                     ? std::memory_order_seq_cst
+                                     : std::memory_order_release); /* P2 */
 
     if (wake_fn_ != nullptr) {
         if (!wp_.exchange(true, std::memory_order_seq_cst)) { /* P3 */

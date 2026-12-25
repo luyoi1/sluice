@@ -367,9 +367,16 @@ private:
     void cancel_all_timer_ops_on_closing(OpState*& batch_head, OpState*& batch_tail,
                                          uint64_t close_cause_id = 0u) noexcept;
 
-    /* Zone 0: Read-only + write-once closing flag (64B, shared S-state across all cores) */
+    struct alignas(kCacheLineBytes) SlotLocalPool {
+        TaskNode* free_head = nullptr;
+        uint32_t  free_count = 0u;
+    };
+    static constexpr uint32_t kSlotLocalFreeCap = 16u;
+
+    /* Zone 0: Read-only + write-once closing flag (shared S-state across all cores) */
     uint64_t              create_fork_gen_ = 0;
     WorkerSlot*           slots_ = nullptr;
+    SlotLocalPool*        local_pools_ = nullptr;
     uint32_t              num_threads_ = 0;
     uint32_t              fast_slow_weight_ratio_ = 3;
     uint32_t              aging_threshold_seq_ = 64;

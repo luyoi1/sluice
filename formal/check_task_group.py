@@ -1020,9 +1020,173 @@ MUTATIONS: Tuple[Tuple[str, str, str], ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# S5 (v1.2.0): Lock-Free Open-State GroupCore::finish_task() + seal/destroy BFS
+# ---------------------------------------------------------------------------
+
+LOCKFREE_GROUP_MUTATIONS: Tuple[Tuple[str, str], ...] = (
+    ("M11_lf_finish_dec_before_lock_uaf", "LF_GROUP_UAF"),
+    ("M12_lf_seal_miss_sealed_bit", "LF_GROUP_DEADLOCK"),
+    ("M13_lf_finish_stats_after_ticket_dec", "LF_GROUP_STATS_STALE"),
+)
+
+
+def run_lockfree_finish_scenario(
+    mutation: Optional[str] = None,
+) -> Tuple[bool, int, Set[str], Optional[str]]:
+    """
+    Exhaustive BFS for GroupCore::ticket_state_ (kGroupDrainedBit / kGroupSealedBit / count)
+    interleaving 2 task finishers, seal()/wait_sync()/destroy(), and post-Drained stats check.
+    """
+    # State tuple:
+    # (t0_phase, t1_phase, ctrl_phase,
+    #  state_mu, ticket_cnt, sealed_bit, drained_bit,
+    #  completed_cnt, notify_fired)
+    # t*_phase: "ACTIVE" | "STATS_DONE" | "NEED_LOCK_BUG" | "POST_STATS_BUG" | "DONE"
+    # ctrl_phase: "OPEN" | "SEALED_WAIT" | "DRAINED" | "FREED"
+    init = ("ACTIVE", "ACTIVE", "OPEN", STATE_OPEN, 2, False, False, 0, False)
+    visited: Set = {init}
+    q: deque = deque([init])
+    witnesses: Set[str] = set()
+    req_witnesses = (
+        "lf_open_finish_lockfree",
+        "lf_sealed_multi_finish_lockfree",
+        "lf_sealed_last_finish_locked_drain",
+        "lf_seal_after_all_finished_drains",
+        "lf_destroy_clean_no_uaf",
+    )
+
+    while q:
+        st = q.popleft()
+        t0, t1, ctrl, state_mu, t_cnt, s_bit, d_bit, comp, n_fired = st
+
+        if ctrl == "FREED":
+            if t_cnt != 0 or state_mu != STATE_DRAINED:
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"[LF_GROUP_PREMATURE_FREE] freed with state={state_mu}, tickets={t_cnt}",
+                )
+            if t0 != "DONE" or t1 != "DONE":
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"[LF_GROUP_UAF] GroupCore freed while finisher active: t0={t0}, t1={t1}",
+                )
+            if comp != 2:
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"[LF_GROUP_STATS_STALE] Drained/freed with completed={comp} != 2",
+                )
+            continue
+
+        nxts: List[Tuple[tuple, Optional[str]]] = []
+
+        # 1. Task finishers (t0, t1)
+        for ti, tp in ((0, t0), (1, t1)):
+            def _set_t(new_tp: str) -> Tuple[str, str]:
+                return (new_tp, t1) if ti == 0 else (t0, new_tp)
+
+            if tp == "ACTIVE":
+                if mutation == "M13_lf_finish_stats_after_ticket_dec":
+                    # Buggy: decrement ticket_state_ BEFORE incrementing stat_completed_tasks_
+                    if t_cnt == 1 and s_bit:
+                        nt0, nt1 = _set_t("POST_STATS_BUG")
+                        nctrl = "DRAINED" if ctrl == "SEALED_WAIT" else ctrl
+                        nxts.append(((nt0, nt1, nctrl, STATE_DRAINED, 0, s_bit, True, comp, True), None))
+                    else:
+                        nt0, nt1 = _set_t("POST_STATS_BUG")
+                        nxts.append(((nt0, nt1, ctrl, state_mu, t_cnt - 1, s_bit, d_bit, comp, n_fired), None))
+                else:
+                    # Normal: increment stat_completed_tasks_ BEFORE ticket_state_ CAS
+                    nt0, nt1 = _set_t("STATS_DONE")
+                    nxts.append(((nt0, nt1, ctrl, state_mu, t_cnt, s_bit, d_bit, comp + 1, n_fired), None))
+            elif tp == "POST_STATS_BUG":
+                nt0, nt1 = _set_t("DONE")
+                nxts.append(((nt0, nt1, ctrl, state_mu, t_cnt, s_bit, d_bit, comp + 1, n_fired), None))
+            elif tp == "STATS_DONE":
+                if t_cnt == 1 and s_bit:
+                    if mutation == "M11_lf_finish_dec_before_lock_uaf":
+                        # Buggy: lock-free CAS 1->0 BEFORE acquiring mu_ -> UAF window!
+                        nt0, nt1 = _set_t("NEED_LOCK_BUG")
+                        nxts.append(((nt0, nt1, ctrl, state_mu, 0, s_bit, d_bit, comp, n_fired), None))
+                    else:
+                        # Fixed: acquire mu_ BEFORE decrementing 1->0 and transitioning to Drained
+                        nt0, nt1 = _set_t("DONE")
+                        nctrl = "DRAINED" if ctrl == "SEALED_WAIT" else ctrl
+                        nxts.append(
+                            (
+                                (nt0, nt1, nctrl, STATE_DRAINED, 0, s_bit, True, comp, True),
+                                "lf_sealed_last_finish_locked_drain",
+                            )
+                        )
+                else:
+                    # Pure lock-free CAS (Open state OR count > 1)
+                    nt0, nt1 = _set_t("DONE")
+                    wit = "lf_sealed_multi_finish_lockfree" if s_bit else "lf_open_finish_lockfree"
+                    nxts.append(((nt0, nt1, ctrl, state_mu, t_cnt - 1, s_bit, d_bit, comp, n_fired), wit))
+            elif tp == "NEED_LOCK_BUG":
+                nt0, nt1 = _set_t("DONE")
+                nctrl = "DRAINED" if ctrl == "SEALED_WAIT" else ctrl
+                nxts.append(((nt0, nt1, nctrl, STATE_DRAINED, t_cnt, s_bit, True, comp, True), None))
+
+        # 2. Controller: seal() -> wait_sync() -> destroy()
+        if ctrl == "OPEN":
+            ns_bit = False if mutation == "M12_lf_seal_miss_sealed_bit" else True
+            if t_cnt == 0:
+                nxts.append(
+                    (
+                        (t0, t1, "DRAINED", STATE_DRAINED, 0, ns_bit, True, comp, True),
+                        "lf_seal_after_all_finished_drains",
+                    )
+                )
+            else:
+                nxts.append(((t0, t1, "SEALED_WAIT", STATE_SEALED, t_cnt, ns_bit, False, comp, False), None))
+        elif ctrl == "SEALED_WAIT":
+            # Under M11 (dec-before-lock), a spurious wake or seal re-check can observe t_cnt == 0
+            # while the finisher is still in NEED_LOCK_BUG -> transitions to DRAINED -> FREED -> UAF!
+            if mutation == "M11_lf_finish_dec_before_lock_uaf" and t_cnt == 0:
+                nxts.append(((t0, t1, "DRAINED", STATE_DRAINED, 0, s_bit, True, comp, True), None))
+        elif ctrl == "DRAINED":
+            if comp != 2:
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"[LF_GROUP_STATS_STALE] observed DRAINED with completed={comp} != 2",
+                )
+            nxts.append(((t0, t1, "FREED", state_mu, t_cnt, s_bit, d_bit, comp, n_fired), "lf_destroy_clean_no_uaf"))
+
+        if not nxts:
+            return (
+                False,
+                len(visited),
+                witnesses,
+                f"[LF_GROUP_DEADLOCK] non-terminal deadlock: t0={t0}, t1={t1}, ctrl={ctrl}, "
+                f"state={state_mu}, tickets={t_cnt}, s_bit={s_bit}",
+            )
+
+        for nst, wit in nxts:
+            if wit is not None:
+                witnesses.add(wit)
+            if nst not in visited:
+                visited.add(nst)
+                q.append(nst)
+
+    if mutation is None:
+        missing = [w for w in req_witnesses if w not in witnesses]
+        if missing:
+            return False, len(visited), witnesses, f"[MISSING_WITNESSES] {missing}"
+    return True, len(visited), witnesses, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="BFS model checker for GroupCore lifecycle, cancel_seq seqlock, MinOrdinalError & fork safety"
+        description="BFS model checker for GroupCore lifecycle, cancel_seq seqlock, MinOrdinalError, lock-free finish_task & fork safety"
     )
     parser.add_argument(
         "--scenario",
@@ -1033,20 +1197,25 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run mutation self-tests (assert all 10 injected bugs are caught)",
+        help="Run mutation self-tests (assert all 13 injected bugs are caught)",
     )
     args = parser.parse_args()
 
     t0 = time.monotonic()
     scenario_map: Dict[str, ScenarioConfig] = {s.name: s for s in SCENARIOS}
 
-    if args.scenario is not None and args.scenario not in scenario_map:
+    if args.scenario is not None and args.scenario not in scenario_map and args.scenario != "S5_lockfree_finish_task_and_seal_quiesce":
         print(f"ERROR: unknown scenario '{args.scenario}'", file=sys.stderr)
         return 1
 
     if not args.self_test:
-        selected = [scenario_map[args.scenario]] if args.scenario else list(SCENARIOS)
+        selected = []
+        if args.scenario is None:
+            selected = list(SCENARIOS)
+        elif args.scenario in scenario_map:
+            selected = [scenario_map[args.scenario]]
         total_states = 0
+        passed_cnt = 0
         for cfg in selected:
             ts = time.monotonic()
             ok, n_states, _wits, err = run_scenario(cfg, mutation=None)
@@ -1054,19 +1223,37 @@ def main() -> int:
             if not ok:
                 print(f"FAIL [{cfg.name}]: {err} (states={n_states})", file=sys.stderr)
                 return 1
+            passed_cnt += 1
             print(
                 f"PASS [{cfg.name}]: {n_states:,} states, "
                 f"{len(cfg.required_witnesses)}/{len(cfg.required_witnesses)} witnesses "
                 f"({time.monotonic() - ts:.2f}s)"
             )
+        if args.scenario is None or args.scenario == "S5_lockfree_finish_task_and_seal_quiesce":
+            ts = time.monotonic()
+            ok_lf, n_lf, wits_lf, err_lf = run_lockfree_finish_scenario(mutation=None)
+            total_states += n_lf
+            if not ok_lf:
+                print(f"FAIL [S5_lockfree_finish_task_and_seal_quiesce]: {err_lf} (states={n_lf})", file=sys.stderr)
+                return 1
+            passed_cnt += 1
+            print(
+                f"PASS [S5_lockfree_finish_task_and_seal_quiesce]: {n_lf:,} states, "
+                f"{len(wits_lf)}/{len(wits_lf)} witnesses ({time.monotonic() - ts:.2f}s)"
+            )
         dt = time.monotonic() - t0
-        print(f"ALL {len(selected)} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
+        print(f"ALL {passed_cnt} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
         return 0
 
     selected_muts = [
         m for m in MUTATIONS if args.scenario is None or m[1] == args.scenario
     ]
+    selected_lf_muts = [
+        m for m in LOCKFREE_GROUP_MUTATIONS
+        if args.scenario is None or args.scenario == "S5_lockfree_finish_task_and_seal_quiesce"
+    ]
     caught = 0
+    total_muts = len(selected_muts) + len(selected_lf_muts)
     for mut_name, sc_name, expected_tag in selected_muts:
         cfg = scenario_map[sc_name]
         ok, n_states, _wits, err = run_scenario(cfg, mutation=mut_name)
@@ -1080,8 +1267,20 @@ def main() -> int:
         caught += 1
         print(f"CAUGHT [{mut_name}] on [{sc_name}] ({n_states:,} states): {err}")
 
+    for mut_name, expected_tag in selected_lf_muts:
+        ok, n_states, _wits, err = run_lockfree_finish_scenario(mutation=mut_name)
+        if ok or err is None or expected_tag not in err:
+            print(
+                f"SELF-TEST FAIL: mutation '{mut_name}' on 'S5_lockfree_finish_task_and_seal_quiesce' "
+                f"expected '{expected_tag}', got ok={ok}, err={err} (states={n_states})",
+                file=sys.stderr,
+            )
+            return 1
+        caught += 1
+        print(f"CAUGHT [{mut_name}] on [S5_lockfree_finish_task_and_seal_quiesce] ({n_states:,} states): {err}")
+
     dt = time.monotonic() - t0
-    print(f"ALL {caught}/{len(selected_muts)} MUTATIONS CAUGHT in {dt:.2f}s")
+    print(f"ALL {caught}/{total_muts} MUTATIONS CAUGHT in {dt:.2f}s")
     return 0
 
 

@@ -313,6 +313,111 @@ void test_async_err_scope_and_bounded_scope() {
     CHECK(static_cast<bool>(sync_wait(driver(std::allocator_arg, *pool))));
 }
 
+void test_wake_and_immediate_destroy_uaf_regression() {
+    auto pool = std::make_unique<TestPool>();
+    EngineConfig ecfg{};
+    ecfg.compute_threads = 2u;
+    auto eng_res = Engine::create(ecfg);
+    CHECK(static_cast<bool>(eng_res));
+    EngineScheduler sched{eng_res->native_handle()};
+
+    auto driver = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+        constexpr int kIters = 32;
+
+        // 1) BroadcastChannel: consumer suspends on Engine (sched.valid()), then producer
+        //    immediately destroys BroadcastChannel (~BroadcastChannel -> close + drain).
+        for (int i = 0; i < kIters; ++i) {
+            auto ch = std::make_unique<BroadcastChannel<int, 2u>>();
+            CancelSource csrc;
+            AsyncScope scope(sched);
+            std::atomic<int> done{0};
+
+            auto waiter = [](std::allocator_arg_t, TestPool&,
+                             BroadcastChannel<int, 2u>::Subscriber sub,
+                             CancelToken tok,
+                             std::atomic<int>* flag) noexcept -> Task<void> {
+                auto r = co_await sub.recv(tok);
+                if (r.is_closed() || r.is_cancelled()) {
+                    flag->store(1, std::memory_order_release);
+                }
+                co_return;
+            };
+
+            // AsyncScope::spawn runs eagerly up to the first co_await, so waiter is
+            // guaranteed parked on `ch` before spawn() returns.
+            CHECK(static_cast<bool>(scope.spawn(waiter(
+                std::allocator_arg, *pool, ch->subscribe(), csrc.token(), &done))));
+            if ((i & 1) != 0) {
+                (void)csrc.request_cancel(Error::cancelled);
+            }
+            ch.reset(); // Must block until await_resume() finishes unregister + try_recv.
+            CHECK(static_cast<bool>(co_await scope.join()));
+            CHECK(done.load(std::memory_order_acquire) == 1);
+        }
+
+        // 2) Oneshot: consumer suspends on Engine with CancelToken, then producer
+        //    immediately destroys Oneshot (and races with request_cancel).
+        for (int i = 0; i < kIters; ++i) {
+            auto os = std::make_unique<Oneshot<int>>();
+            CancelSource csrc;
+            AsyncScope scope(sched);
+            std::atomic<int> done{0};
+
+            auto waiter = [](std::allocator_arg_t, TestPool&,
+                             Oneshot<int>* ch,
+                             CancelToken tok,
+                             std::atomic<int>* flag) noexcept -> Task<void> {
+                auto r = co_await ch->recv(tok);
+                if (!r.has_value() &&
+                    (r.error() == Error::engine_closing || r.error() == Error::cancelled)) {
+                    flag->store(1, std::memory_order_release);
+                }
+                co_return;
+            };
+
+            CHECK(static_cast<bool>(scope.spawn(waiter(
+                std::allocator_arg, *pool, os.get(), csrc.token(), &done))));
+            if ((i & 1) != 0) {
+                (void)csrc.request_cancel(Error::cancelled);
+            }
+            os.reset(); // Must block until await_resume() finishes cancel_link_.unregister().
+            CHECK(static_cast<bool>(co_await scope.join()));
+            CHECK(done.load(std::memory_order_acquire) == 1);
+        }
+
+        // 3) select(oneshot_recv(os0), oneshot_recv(os1)): win on os1 and immediately
+        //    destroy both os0 (losing branch being cancelled) and os1.
+        for (int i = 0; i < kIters; ++i) {
+            auto os0 = std::make_unique<Oneshot<int>>();
+            auto os1 = std::make_unique<Oneshot<int>>();
+            AsyncScope scope(sched);
+            std::atomic<int> got_val{0};
+
+            auto waiter = [](std::allocator_arg_t, TestPool&, EngineScheduler s,
+                             Oneshot<int>* a, Oneshot<int>* b,
+                             std::atomic<int>* out) noexcept -> Task<void> {
+                auto sel = co_await select(s, oneshot_recv(*a), oneshot_recv(*b));
+                if (sel.has_winner() && sel.index() == 1u && sel.get<1>().has_value()) {
+                    out->store(*sel.get<1>(), std::memory_order_release);
+                }
+                co_return;
+            };
+
+            CHECK(static_cast<bool>(scope.spawn(waiter(
+                std::allocator_arg, *pool, sched, os0.get(), os1.get(), &got_val))));
+            CHECK(os1->try_send(1000 + i));
+            os0.reset(); // Must wait for SelectBranchTraits::retire() after try_cancel().
+            os1.reset();
+            CHECK(static_cast<bool>(co_await scope.join()));
+            CHECK(got_val.load(std::memory_order_acquire) == 1000 + i);
+        }
+
+        co_return Status::ok();
+    };
+
+    CHECK(static_cast<bool>(sync_wait(driver(std::allocator_arg, *pool))));
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +425,7 @@ int main() {
     test_broadcast_async_cancel_and_close();
     test_oneshot_and_select();
     test_async_err_scope_and_bounded_scope();
+    test_wake_and_immediate_destroy_uaf_regression();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: test_v140_coro_ext (%d failures)\n", g_failures);
         return 1;

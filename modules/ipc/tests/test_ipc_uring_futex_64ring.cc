@@ -23,8 +23,14 @@
 #include <thread>
 #include <utility>
 
+#if !defined(_WIN32)
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
+
 namespace {
 
+#if !defined(_WIN32)
 using namespace sluice::cxx;
 using namespace sluice::ipc;
 using namespace sluice::net;
@@ -92,7 +98,10 @@ void test_64_ring_multiplex() noexcept {
             CHECK(w_exp.has_value());
             wakes[i] = std::move(*w_exp);
             CHECK(prods[i].set_wake_fds(wakes[i].write_fd(), wakes[i].read_fd()).has_value());
-            auto fd_slot = loop.reactor().register_fd(wakes[i].read_fd(), false, wake_gens[i]);
+            const int dup_rfd = ::dup(wakes[i].read_fd());
+            CHECK(dup_rfd >= 0);
+            (void)::fcntl(dup_rfd, F_SETFD, FD_CLOEXEC);
+            auto fd_slot = loop.reactor().register_fd(dup_rfd, false, wake_gens[i]);
             CHECK(fd_slot.has_value());
             wake_slots[i] = *fd_slot;
         }
@@ -207,10 +216,15 @@ void test_64_ring_multiplex() noexcept {
         total_received,
         has_futex ? "IORING_OP_FUTEX_WAIT" : "eventfd/pipe_fallback");
 }
+#endif
 
 } // namespace
 
 int main() {
+#if !defined(_WIN32)
     test_64_ring_multiplex();
+#else
+    std::printf("PASS: test_ipc_uring_futex_64ring (skipped POSIX IpcWakeChannel/futex on Win32)\n");
+#endif
     return 0;
 }

@@ -1,6 +1,7 @@
 #include "test_net_helpers.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -193,7 +194,8 @@ void test_uring_futex_wait() {
     } else
 #endif
     {
-        // Transparent fallback on <6.7 or non-io_uring backend
+        // Transparent fallback on <6.7 or non-io_uring backend (also uses `caps` on non-Linux for RB-3)
+        NET_TEST_CHECK(!caps.has_futex_wait);
         auto fallback_fn = [&]() -> cxx::coro::StatusTask {
             co_return co_await async_futex_wait(loop, reinterpret_cast<uint32_t*>(&word), 1u);
         };
@@ -450,8 +452,177 @@ void test_listen_options_accept_depth() {
     NET_TEST_CHECK(cli_runner.take_result().has_value());
 
     NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.drain_until_idle(2000).has_value());
     NET_TEST_CHECK(loop.shutdown().has_value());
     std::printf("  [PASS] test_listen_options_accept_depth\n");
+}
+
+// Test 6 (RB-1 regression): Cancel in-flight FIXED_BUF SEND_ZC op, then immediately call
+// unregister_fixed_buffers() before poll_once() — must drain cancel_queue and never deadlock.
+void test_fixed_buf_cancel_unregister_no_deadlock() {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    const UringCapabilities caps0 = loop.reactor().uring_capabilities();
+    if (!caps0.is_io_uring) {
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        std::printf("  [PASS] test_fixed_buf_cancel_unregister_no_deadlock (non-io_uring skipped)\n");
+        return;
+    }
+
+    constexpr std::size_t kBufBytes = 16384u;
+    alignas(64) std::byte slab[kBufBytes]{};
+    std::memset(slab, 0x42, kBufBytes);
+    IoVec reg_vec[1] = {IoVec{slab, kBufBytes}};
+    const cxx::Status rst = loop.reactor().register_fixed_buffers(cxx::Span<const IoVec>(reg_vec, 1u));
+    if (!rst.has_value()) {
+        NET_TEST_CHECK(loop.shutdown().has_value());
+        std::printf("  [PASS] test_fixed_buf_cancel_unregister_no_deadlock (register_fixed_buffers unavailable)\n");
+        return;
+    }
+
+    auto listener_exp = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener_exp.has_value());
+    TcpListener listener = std::move(*listener_exp);
+    auto ep = listener.local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    TcpStream srv;
+    TcpStream cli;
+    auto acc_fn = [&]() -> cxx::coro::StatusTask {
+        auto acc = co_await listener.async_accept();
+        if (!acc) {
+            co_return acc.error();
+        }
+        srv = std::move(*acc);
+        co_return cxx::Status::ok();
+    };
+    auto con_fn = [&]() -> cxx::coro::StatusTask {
+        auto c = co_await TcpStream::async_connect(loop, *ep);
+        if (!c) {
+            co_return c.error();
+        }
+        cli = std::move(*c);
+        co_return cxx::Status::ok();
+    };
+    TaskRunner<cxx::Status> acc_r;
+    TaskRunner<cxx::Status> con_r;
+    acc_r.start(acc_fn());
+    con_r.start(con_fn());
+    while (!acc_r.is_done() || !con_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    NET_TEST_CHECK(acc_r.take_result().has_value() && con_r.take_result().has_value());
+
+    // Shrink buffers & saturate send buffer so async_write_zc_fixed stays in flight.
+    int32_t os_err = 0;
+    (void)SocketApi::set_sndbuf(cli.native_fd(), 4096, os_err);
+    (void)SocketApi::set_rcvbuf(srv.native_fd(), 4096, os_err);
+    for (int i = 0; i < 1024; ++i) {
+        auto tw = cli.try_write(cxx::Span<const std::byte>(slab, kBufBytes));
+        if (!tw.has_value() && tw.error() == cxx::Error::busy) {
+            break;
+        }
+    }
+
+    cxx::coro::CancelSource cs;
+    auto zc_fn = [&]() -> cxx::coro::ExpectedTask<std::size_t> {
+        co_return co_await async_write_zc_fixed(
+            cli, cxx::Span<const std::byte>(slab, kBufBytes), 0u, cs.token());
+    };
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> zc_r;
+    zc_r.start(zc_fn());
+
+    // Cancel BEFORE poll_once() consumes cancel_head_, then immediately unregister_fixed_buffers()!
+    (void)cs.request_cancel(cxx::Error::cancelled);
+    loop.reactor().unregister_fixed_buffers();
+    NET_TEST_CHECK(!loop.reactor().uring_capabilities().has_fixed_buffers);
+
+    while (!zc_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    (void)zc_r.take_result();
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.drain_until_idle(2000).has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_fixed_buf_cancel_unregister_no_deadlock\n");
+}
+
+// Test 7 (RB-5 regression): Connected UDP socket receiving transient ICMP ECONNREFUSED (EPOLLERR)
+// must NOT permanently latch kEdgeRdhup or cause 100% CPU livelock on subsequent async_wait_readable().
+void test_connected_udp_epollerr_no_livelock() {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    // Reserve an unused loopback port by binding and immediately closing a temporary UDP socket.
+    SocketAddr closed_peer{};
+    {
+        auto tmp_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+        NET_TEST_CHECK(tmp_exp.has_value());
+        auto addr_exp = tmp_exp->local_addr();
+        NET_TEST_CHECK(addr_exp.has_value());
+        closed_peer = *addr_exp;
+        NET_TEST_CHECK(tmp_exp->close().has_value());
+    }
+
+    auto cli_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    NET_TEST_CHECK(cli_exp.has_value());
+    UdpSocket cli = std::move(*cli_exp);
+    NET_TEST_CHECK(cli.connect(closed_peer).has_value());
+
+    // Trigger ICMP Port Unreachable -> EPOLLERR on connected UDP socket.
+    std::byte payload[8]{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4},
+                         std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+    UdpBatchPacket tx{};
+    tx.data = payload;
+    tx.len = sizeof(payload);
+    (void)cli.try_send_batch(cxx::Span<const UdpBatchPacket>(&tx, 1u));
+
+    // Poll briefly so kernel delivers EPOLLERR into the reactor, then consume the queued error.
+    NET_TEST_CHECK(loop.poll_once(10).has_value());
+    std::byte rx_buf[16]{};
+    UdpBatchPacket rx{};
+    rx.data = rx_buf;
+    rx.len = sizeof(rx_buf);
+    for (int i = 0; i < 4; ++i) {
+        auto r = cli.try_recv_batch(cxx::Span<UdpBatchPacket>(&rx, 1u));
+        if (!r.has_value() && r.error() == cxx::Error::busy) {
+            break;
+        }
+    }
+
+    // Now arm async_wait_readable() and verify poll_once(25) actually sleeps (>= 10ms) instead of spinning!
+    cxx::coro::CancelSource cs;
+    auto wait_fn = [&]() -> cxx::coro::StatusTask {
+        co_return co_await cli.async_wait_readable(cs.token());
+    };
+    TaskRunner<cxx::Status> wait_r;
+    wait_r.start(wait_fn());
+    NET_TEST_CHECK(!wait_r.is_done());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = loop.poll_once(25);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    NET_TEST_CHECK(p.has_value());
+    NET_TEST_CHECK(elapsed_ms >= 10);
+    NET_TEST_CHECK(!wait_r.is_done());
+
+    (void)cs.request_cancel(cxx::Error::cancelled);
+    while (!wait_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto wr = wait_r.take_result();
+    NET_TEST_CHECK(!wr.has_value() && wr.error() == cxx::Error::cancelled);
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(loop.drain_until_idle(2000).has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_connected_udp_epollerr_no_livelock (elapsed=%lldms)\n",
+                static_cast<long long>(elapsed_ms));
 }
 
 } // namespace
@@ -463,6 +634,8 @@ int main() {
     test_fixed_buf_send_zc_and_ordered_egress();
     test_udp_batch_and_connect();
     test_listen_options_accept_depth();
+    test_fixed_buf_cancel_unregister_no_deadlock();
+    test_connected_udp_epollerr_no_livelock();
     std::printf("PASS: test_net_v140_features\n");
     return 0;
 }

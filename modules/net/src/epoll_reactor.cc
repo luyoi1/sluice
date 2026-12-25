@@ -852,10 +852,16 @@ void Reactor::dispatch_ready_event(
     if ((events & EPOLLOUT) != 0u) {
         slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeWriteReady);
     }
-    if ((events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u) {
+    if ((events & (EPOLLRDHUP | EPOLLHUP)) != 0u) {
         slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeRdhup);
     }
-    if ((events & (EPOLLHUP | EPOLLERR)) != 0u) {
+    if ((events & EPOLLERR) != 0u) {
+        // Transient errors (e.g., connected UDP ICMP ECONNREFUSED) must NOT latch
+        // permanent kEdgeRdhup; mark read+write ready so the error is consumed and
+        // cleared cleanly on subsequent EAGAIN / ::poll()==0 (RB-5).
+        slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeReadReady | kEdgeWriteReady);
+    }
+    if ((events & EPOLLHUP) != 0u) {
         slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeWriteReady);
     }
 

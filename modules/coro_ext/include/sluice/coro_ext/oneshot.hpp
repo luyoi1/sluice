@@ -108,7 +108,10 @@ public:
 
         RecvAwaiter(const RecvAwaiter&) = delete;
         RecvAwaiter& operator=(const RecvAwaiter&) = delete;
-        ~RecvAwaiter() noexcept { cancel_link_.unregister(); }
+        ~RecvAwaiter() noexcept {
+            cancel_link_.unregister();
+            release_active_waiter();
+        }
 
         void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
             if (env != nullptr) {
@@ -138,12 +141,13 @@ public:
             waiter_state_.store(kWaiterIdle, std::memory_order_relaxed);
             Oneshot* const ch = ch_;
             ch->active_waiters_.fetch_add(1u, std::memory_order_acq_rel);
+            active_counted_ = true;
 
             // Register cancellation strictly BEFORE publishing waiter_ctx_ under lock_.
             if (cancel_.valid()) {
                 if (!cancel_link_.try_register(cancel_, &on_cancel, this)) {
                     ec_ = ::sluice::cxx::to_raw(cancel_.reason());
-                    ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+                    release_active_waiter();
                     return false;
                 }
             }
@@ -177,7 +181,7 @@ public:
 
             if (!suspend) {
                 cancel_link_.unregister();
-                ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+                release_active_waiter();
                 return false;
             }
             // Suspended: NEVER touch `this` after releasing `ch->lock_`.
@@ -186,6 +190,7 @@ public:
 
         [[nodiscard]] ::sluice::cxx::Expected<T, ::sluice::cxx::Error> await_resume() noexcept {
             cancel_link_.unregister();
+            release_active_waiter();
             if (ec_ == SLC_OK) {
                 return std::move(val_);
             }
@@ -198,11 +203,16 @@ public:
         static constexpr uint8_t kWaiterClaimed        = 2u;
         static constexpr uint8_t kWaiterCancelledEarly = 3u;
 
+        void release_active_waiter() noexcept {
+            if (active_counted_) {
+                active_counted_ = false;
+                ch_->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        }
+
         static void dispatch_resume(RecvAwaiter* self) noexcept {
-            Oneshot* const ch = self->ch_;
             auto h = self->coro_;
             auto sched = self->sched_;
-            ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
             if (sched.valid()) {
                 const slc_priority_t raw_prio = ::sluice::cxx::to_raw_priority(
                     sched.priority, sched.flags | ::sluice::cxx::PriorityFlags::scoped_slot);
@@ -259,6 +269,7 @@ public:
         }
 
         Oneshot*                                ch_ = nullptr;
+        bool                                    active_counted_ = false;
         ::sluice::cxx::coro::CancelToken        cancel_{};
         ::sluice::cxx::coro::CancelCallbackNode cancel_link_{};
         ::sluice::cxx::coro::EngineScheduler    sched_{};
@@ -300,6 +311,9 @@ template <typename T>
 template <typename T>
 struct OneshotSelectAccess {
     static std::atomic_flag& lock_of(Oneshot<T>& ch) noexcept { return ch.lock_; }
+    static std::atomic<uint32_t>& active_waiters_of(Oneshot<T>& ch) noexcept {
+        return ch.active_waiters_;
+    }
     static bool arm_locked(Oneshot<T>& ch, void (*cb)(void*) noexcept, void* ctx) noexcept {
         if (ch.has_value_ || ch.closed_ || ch.sent_) {
             return false;
@@ -330,6 +344,7 @@ struct SelectBranchTraits<OneshotRecvBranch<T>> {
         T                    val{};
         slc_err_t            ec = SLC_OK;
         std::atomic<uint8_t> claimed{0u};
+        bool                 active_counted = false;
     };
 
     static void on_ready(void* raw) noexcept {
@@ -364,9 +379,12 @@ struct SelectBranchTraits<OneshotRecvBranch<T>> {
         st.ch = b.ch;
         st.ctx = ctx;
         st.claimed.store(0u, std::memory_order_relaxed);
+        st.active_counted = false;
         if (ctx.is_already_claimed()) {
             return SelectArmStatus::aborted_lost;
         }
+        OneshotSelectAccess<T>::active_waiters_of(*b.ch).fetch_add(1u, std::memory_order_acq_rel);
+        st.active_counted = true;
         {
             detail::SpinLockGuard lk(OneshotSelectAccess<T>::lock_of(*b.ch));
             if (OneshotSelectAccess<T>::arm_locked(*b.ch, &on_ready, &st)) {
@@ -375,8 +393,13 @@ struct SelectBranchTraits<OneshotRecvBranch<T>> {
         }
         if (ctx.try_claim_win()) {
             (void)b.ch->try_take(st.val, st.ec);
+            st.active_counted = false;
+            OneshotSelectAccess<T>::active_waiters_of(*b.ch).fetch_sub(
+                1u, std::memory_order_acq_rel);
             return SelectArmStatus::completed_won;
         }
+        st.active_counted = false;
+        OneshotSelectAccess<T>::active_waiters_of(*b.ch).fetch_sub(1u, std::memory_order_acq_rel);
         return SelectArmStatus::aborted_lost;
     }
 
@@ -390,7 +413,13 @@ struct SelectBranchTraits<OneshotRecvBranch<T>> {
         return false;
     }
 
-    static void retire(Branch&, state_type&) noexcept {}
+    static void retire(Branch& b, state_type& st) noexcept {
+        if (st.active_counted) {
+            st.active_counted = false;
+            OneshotSelectAccess<T>::active_waiters_of(*b.ch).fetch_sub(
+                1u, std::memory_order_acq_rel);
+        }
+    }
 
     static result_type take_result(state_type& st) noexcept {
         if (st.ec == SLC_OK) {

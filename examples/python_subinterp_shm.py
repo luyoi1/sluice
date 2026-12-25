@@ -61,14 +61,12 @@ def main() -> int:
 
             interp = interpreters.create()
             try:
-                interp.exec(
-                    _CONSUMER_SCRIPT,
-                    shared={
-                        "ring_fd": reg.native_fd,
-                        "ring_bytes": ring_bytes,
-                        "frame_count": frame_count,
-                    },
+                interp.prepare_main(
+                    ring_fd=reg.native_fd,
+                    ring_bytes=ring_bytes,
+                    frame_count=frame_count,
                 )
+                interp.exec(_CONSUMER_SCRIPT)
             finally:
                 interp.close()
             st = ring.stats()

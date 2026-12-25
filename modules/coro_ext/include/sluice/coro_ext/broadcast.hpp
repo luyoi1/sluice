@@ -162,6 +162,7 @@ public:
 
             ~RecvAwaiter() noexcept {
                 cancel_link_.unregister();
+                release_active_waiter();
             }
 
             void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
@@ -194,14 +195,16 @@ public:
                 waiter_.resume_fn = &on_woken;
                 waiter_.state.store(kWaiterIdle, std::memory_order_relaxed);
                 BroadcastChannel* const ch = sub_->ch_;
+                ch_ = ch;
                 ch->active_waiters_.fetch_add(1u, std::memory_order_acq_rel);
+                active_counted_ = true;
 
                 // Register cancellation strictly BEFORE queuing under lock_ so `this`
                 // is never touched after another thread can observe and resume `coro_`.
                 if (cancel_.valid()) {
                     if (!cancel_link_.try_register(cancel_, &on_cancel, this)) {
                         out_.status = BroadcastStatus::cancelled;
-                        ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+                        release_active_waiter();
                         return false;
                     }
                 }
@@ -229,7 +232,7 @@ public:
 
                 if (!suspend) {
                     cancel_link_.unregister();
-                    ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+                    release_active_waiter();
                     return false;
                 }
                 // Suspended: NEVER touch `this` after releasing `ch->lock_`.
@@ -246,16 +249,22 @@ public:
                                           : BroadcastStatus::closed;
                     }
                 }
+                release_active_waiter();
                 return std::move(out_);
             }
 
         private:
+            void release_active_waiter() noexcept {
+                if (active_counted_) {
+                    active_counted_ = false;
+                    ch_->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            }
+
             static void on_woken(WaiterNode* w) noexcept {
                 auto* self = static_cast<RecvAwaiter*>(w->owner);
-                BroadcastChannel* const ch = self->sub_->ch_;
                 auto h = self->coro_;
                 auto sched = self->sched_;
-                ch->active_waiters_.fetch_sub(1u, std::memory_order_acq_rel);
                 if (sched.valid()) {
                     const slc_priority_t raw_prio = ::sluice::cxx::to_raw_priority(
                         sched.priority, sched.flags | ::sluice::cxx::PriorityFlags::scoped_slot);
@@ -275,7 +284,7 @@ public:
 
             static void on_cancel(void* raw) noexcept {
                 auto* self = static_cast<RecvAwaiter*>(raw);
-                BroadcastChannel* const ch = self->sub_->ch_;
+                BroadcastChannel* const ch = self->ch_;
                 bool won_queued = false;
                 {
                     detail::SpinLockGuard lk(ch->lock_);
@@ -302,6 +311,8 @@ public:
             }
 
             Subscriber*                             sub_ = nullptr;
+            BroadcastChannel*                       ch_ = nullptr;
+            bool                                    active_counted_ = false;
             ::sluice::cxx::coro::CancelToken        cancel_{};
             ::sluice::cxx::coro::CancelCallbackNode cancel_link_{};
             ::sluice::cxx::coro::EngineScheduler    sched_{};

@@ -2883,6 +2883,10 @@ void Reactor::unregister_fixed_buffers() noexcept {
     if (st == nullptr || !st->caps.has_fixed_buffers) {
         return;
     }
+    // Disable new FIXED_BUF submissions immediately before quiescing in-flight ops.
+    st->caps.has_fixed_buffers = false;
+    st->caps.fixed_buffer_capacity = 0u;
+
     const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
     if (ring_fd >= 0 && !is_fork_poisoned()) {
         // Quiesce any in-flight FIXED_BUF requests before unregistering from kernel.
@@ -2898,10 +2902,13 @@ void Reactor::unregister_fixed_buffers() noexcept {
             return false;
         };
         if (has_inflight_fixed()) {
+            (void)drain_cancel_queue();
             (void)st->flush_sq(ring_fd);
             while (has_inflight_fixed()) {
+                (void)drain_cancel_queue();
                 auto wd = wait_and_dispatch(5);
                 (void)drain_local_ready_queue();
+                (void)drain_cancel_queue();
                 if (!wd.has_value()) {
                     break;
                 }
@@ -2909,8 +2916,6 @@ void Reactor::unregister_fixed_buffers() noexcept {
         }
         (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
     }
-    st->caps.has_fixed_buffers = false;
-    st->caps.fixed_buffer_capacity = 0u;
 }
 
 bool Reactor::has_buffered_multishot(uint32_t slot_idx, uint32_t gen) const noexcept {

@@ -253,6 +253,6 @@ sudo bpftrace tools/ebpf/uring_enobufs.bt <target_pid>  # or 0 for all processes
 
 ### Step 6: `v1.4.0` Module Diagnostics (`ShmSlabPool`, `BioTransportAdapter`, `BroadcastChannel`)
 
-- **`ShmSlabPool` orphan slots after peer `SIGKILL`**: If `alloc()` returns `Error::busy` (`slab_alloc_exhausted`) after a worker crashes, detect death via `PeerLivenessProbe` and invoke `ShmSlabPool::reclaim_dead_peer_slots(dead_role)` (or `ShmCreditLedger::reclaim_dead_peer(dead_role)`), which bumps slot generations and returns leaked `ByteGate` credit atomically.
+- **`ShmSlabPool` orphan slots after peer `SIGKILL`**: If `try_alloc()` returns `Error::busy` (`slab_alloc_exhausted`) after a worker crashes, detect death via `PeerLivenessProbe` and invoke `ShmSlabPool::reclaim_dead_peer_slots(dead_role)` (or `ShmCreditLedger::reclaim_dead_peer(dead_role)`), which bumps slot generations and returns leaked `ByteGate` credit atomically.
 - **`BioTransportAdapter` stalled TLS handshake / missing `close_notify`**: Always drain `try_flush_pending()` / `async_flush_pending()` before closing the underlying `StreamSocket`; partial ciphertext writes are staged in `tx_stage_` and flushed prior to pulling new ciphertext from the external Memory-BIO.
 - **`BroadcastChannel<T, Cap>` subscriber lag**: Slow subscribers that fall more than `Cap` messages behind receive a bounded lag error instead of stalling the publisher or allocating unbounded memory; increase `Cap` or shed/re-sync lagged subscribers.

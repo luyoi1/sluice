@@ -1533,6 +1533,17 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
 
     if (op->kind == IoOpKind::accept && islot.accept_pool != nullptr) {
         IocpAcceptPool& pool = *islot.accept_pool;
+        // Validate/post fallback AcceptEx BEFORE registering cancel_reg so a synchronous
+        // failure can never race with cross-thread on_op_cancel_trampoline (RB-2).
+        if (pool.ready_count == 0u && pool.inflight_count == 0u &&
+            !submit_pre_accept_slot(*b, slot, pool, 0u, gen)) {
+            *slot_op = nullptr;
+            ReactorAccess::sub_active_ops(r, uint32_t{1u});
+            op->has_error = true;
+            op->result_err = cxx::Error::internal;
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            return false;
+        }
         if (op->cancel_token.valid()) {
             if (!op->cancel_reg.try_register(
                     op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
@@ -1560,20 +1571,7 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
             (void)submit_pre_accept_slot(*b, slot, pool, p_idx, gen);
             return true;
         }
-        if (pool.inflight_count > 0u) {
-            return true;
-        }
-        // Fallback if all pre-posted accepts failed transiently: re-post one.
-        if (submit_pre_accept_slot(*b, slot, pool, 0u, gen)) {
-            return true;
-        }
-        *slot_op = nullptr;
-        op->cancel_reg.unregister();
-        ReactorAccess::sub_active_ops(r, uint32_t{1u});
-        op->has_error = true;
-        op->result_err = cxx::Error::internal;
-        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-        return false;
+        return true;
     }
 
     if (op->kind == IoOpKind::wait_readable && (slot.flags & kSlotIsUdp) != 0u) {

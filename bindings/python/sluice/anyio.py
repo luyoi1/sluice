@@ -26,6 +26,7 @@ from . import (
     Permit,
     ResourceLane,
     SLC_LANE_PRIO_DEFAULT,
+    SluiceEngineClosingError,
     TaskGroup,
 )
 from .asyncio import AsyncCompletionQueue, _make_error
@@ -103,7 +104,7 @@ class AnyioCompletionQueue:
         self._next_tag += 1
         return tag
 
-    def _trio_drain_and_dispatch(self) -> None:
+    def _trio_drain_and_dispatch(self, *, drain_until_empty: bool = False) -> None:
         """Drain CQ and wake every matching in-flight Trio waiter (zero dropped events)."""
         assert self._trio_cq is not None
         while True:
@@ -135,7 +136,10 @@ class AnyioCompletionQueue:
                         target._wrap_lease(ev["lease"]).release()
                     elif kind == "lane":
                         target._wrap_permit(ev["lease"], ev["permit_id"]).release()
-            if not events and (flags & int(CqFlag.MORE)) == 0:
+            if drain_until_empty:
+                if not events and (flags & int(CqFlag.MORE | CqFlag.TRANSIENT_EMPTY)) == 0:
+                    break
+            elif not events and (flags & int(CqFlag.MORE)) == 0:
                 break
 
     async def _trio_await_op(self, box: Any, target: Any, kind: str) -> Any:
@@ -175,8 +179,12 @@ class AnyioCompletionQueue:
             elif still_inflight and err is None:
                 # Keep box pinned until CQ drain pops the cancellation/grant event.
                 self._trio_cancelled[op_id] = (box, target, kind)
-                box.cancel()
-            self._trio_drain_and_dispatch()
+                try:
+                    box.cancel()
+                except SluiceEngineClosingError:
+                    pass
+            if self._trio_cq is not None and not self._trio_cq.closed:
+                self._trio_drain_and_dispatch()
             raise
 
     async def acquire_lease(
@@ -322,8 +330,17 @@ class AnyioCompletionQueue:
             self._asyncio_cq.close()
             self._asyncio_cq = None
         if self._trio_cq is not None:
+            for tag, (box, target, kind, ev_obj) in list(self._trio_inflight.items()):
+                self._trio_inflight.pop(tag, None)
+                self._trio_cancelled[tag] = (box, target, kind)
+                if box is not None:
+                    try:
+                        box.cancel()
+                    except SluiceEngineClosingError:
+                        pass
+                ev_obj.set()
             self._trio_cq.begin_close()
-            self._trio_drain_and_dispatch()
+            self._trio_drain_and_dispatch(drain_until_empty=True)
             for res, _err in self._trio_results.values():
                 if res is not None:
                     res.release()

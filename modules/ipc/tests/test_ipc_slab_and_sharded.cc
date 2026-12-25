@@ -458,14 +458,20 @@ void test_ring_net_bridge_dekker_and_fallback() noexcept {
     CHECK(!out_full.has_value() && out_full.error() == Error::busy);
     CHECK(full_loop.rx.arm_calls == 8);
 
-    // 4. Fallback path (has_futex_wait = false) -> binds IpcWakeChannel
+    // 4. Fallback path (has_futex_wait = false) -> binds IpcWakeChannel (POSIX)
     MockNetLoop fb_loop{};
     fb_loop.rx.caps.has_futex_wait = false;
     auto wake_ch = IpcWakeChannel::create();
+#if !defined(_WIN32)
     CHECK(wake_ch.has_value());
     auto out3 = bridge.arm_readable_wait(fb_loop, *cons, op, &(*wake_ch));
     CHECK(out3.has_value() && *out3 == ShmRingNetBridge::ArmOutcome::armed);
     CHECK(bridge.mode() == ShmRingNetBridge::WakeMode::eventfd_pipe);
+#else
+    CHECK(!wake_ch.has_value() && wake_ch.error() == Error::invalid_arg);
+    auto out3 = bridge.arm_readable_wait(fb_loop, *cons, op, nullptr);
+    CHECK(!out3.has_value() && out3.error() == Error::invalid_arg);
+#endif
 }
 
 } // namespace

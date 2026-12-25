@@ -336,6 +336,16 @@ public:
         if (!fl) {
             co_return fl.error();
         }
+        if (er->bytes == 0u && er->want_write) {
+            er = codec_->encrypt_write(src);
+            if (!er) {
+                co_return er.error();
+            }
+            const cxx::Status fl2 = co_await async_flush_pending(std::allocator_arg, arena, cancel);
+            if (!fl2) {
+                co_return fl2.error();
+            }
+        }
         co_return er->bytes;
     }
 
@@ -537,6 +547,16 @@ public:
         const cxx::Status fl = co_await async_flush_pending(cancel);
         if (!fl) {
             co_return fl.error();
+        }
+        if (er->bytes == 0u && er->want_write) {
+            er = codec_->encrypt_write(src);
+            if (!er) {
+                co_return er.error();
+            }
+            const cxx::Status fl2 = co_await async_flush_pending(cancel);
+            if (!fl2) {
+                co_return fl2.error();
+            }
         }
         co_return er->bytes;
     }

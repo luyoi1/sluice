@@ -347,6 +347,16 @@ struct UringCapabilities {
     // Wave 4E additions (runtime-probed):
     bool     has_accept_multishot = false;    // IORING_ACCEPT_MULTISHOT active
     bool     has_recv_multishot = false;      // IORING_RECV_MULTISHOT + PBUF_RING active
+    // v1.2.0 additions (runtime-probed):
+    bool     has_registered_ring_fd = false;  // IORING_REGISTER_RING_FDS active
+};
+
+inline constexpr std::size_t kMaxScmRightsFds = 8u; // Stack CMSG_SPACE cap, 0 heap allocs
+
+struct UdsFdsRecvResult {
+    std::size_t bytes_read = 0u;
+    std::size_t fds_received = 0u;
+    bool        fds_truncated = false;
 };
 
 struct ZeroCopyConfig {

@@ -572,6 +572,181 @@ bool SocketApi::supports_uds_peer_creds() noexcept {
     return true;
 }
 
+bool SocketApi::supports_uds_fd_passing() noexcept {
+    return true;
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::send_uds_fds_nonblock(
+    NativeSocket fd,
+    const void* payload,
+    std::size_t payload_len,
+    const int* fds,
+    std::size_t fd_count,
+    int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    if (fd < 0 || payload == nullptr || payload_len == 0u || fd_count > kMaxScmRightsFds) {
+        return cxx::Error::invalid_arg;
+    }
+    if (fd_count > 0u) {
+        if (fds == nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+        for (std::size_t i = 0u; i < fd_count; ++i) {
+            if (fds[i] < 0) {
+                return cxx::Error::invalid_arg;
+            }
+        }
+    }
+
+    struct iovec iov{};
+    iov.iov_base = const_cast<void*>(payload);
+    iov.iov_len = payload_len;
+
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+
+    alignas(struct cmsghdr) unsigned char cmsg_buf[CMSG_SPACE(kMaxScmRightsFds * sizeof(int))]{};
+    if (fd_count > 0u) {
+        const std::size_t data_bytes = fd_count * sizeof(int);
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = static_cast<decltype(msg.msg_controllen)>(CMSG_SPACE(data_bytes));
+        struct cmsghdr* const cmsg = CMSG_FIRSTHDR(&msg);
+        if (cmsg == nullptr) {
+            return cxx::Error::internal;
+        }
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = static_cast<decltype(cmsg->cmsg_len)>(CMSG_LEN(data_bytes));
+        std::memcpy(CMSG_DATA(cmsg), fds, data_bytes);
+    }
+
+    int send_flags = 0;
+#if defined(MSG_NOSIGNAL)
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    for (;;) {
+        const ssize_t n = ::sendmsg(fd, &msg, send_flags);
+        if (n >= 0) {
+            return static_cast<std::size_t>(n);
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        out_os_err = err;
+        return detail::map_posix_errno(err);
+    }
+}
+
+cxx::Expected<UdsFdsRecvResult, cxx::Error> SocketApi::recv_uds_fds_nonblock(
+    NativeSocket fd,
+    void* payload,
+    std::size_t payload_cap,
+    int* out_fds,
+    std::size_t max_fds,
+    int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    if (fd < 0 || payload == nullptr || payload_cap == 0u || max_fds > kMaxScmRightsFds ||
+        (max_fds > 0u && out_fds == nullptr)) {
+        return cxx::Error::invalid_arg;
+    }
+
+    struct iovec iov{};
+    iov.iov_base = payload;
+    iov.iov_len = payload_cap;
+
+    alignas(struct cmsghdr) unsigned char cmsg_buf[CMSG_SPACE(kMaxScmRightsFds * sizeof(int))]{};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = sizeof(cmsg_buf);
+
+    int recv_flags = 0;
+#if defined(MSG_CMSG_CLOEXEC)
+    recv_flags |= MSG_CMSG_CLOEXEC;
+#endif
+
+    ssize_t n = -1;
+    for (;;) {
+        n = ::recvmsg(fd, &msg, recv_flags);
+        if (n >= 0) {
+            break;
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        out_os_err = err;
+        return detail::map_posix_errno(err);
+    }
+
+    int collected[kMaxScmRightsFds]{};
+    std::size_t total_fds = 0u;
+    bool overflowed = (msg.msg_flags & MSG_CTRUNC) != 0;
+
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            continue;
+        }
+        if (cmsg->cmsg_len < CMSG_LEN(0)) {
+            continue;
+        }
+        const std::size_t data_bytes = static_cast<std::size_t>(cmsg->cmsg_len) - CMSG_LEN(0);
+        const std::size_t count = data_bytes / sizeof(int);
+        const unsigned char* const data_ptr = CMSG_DATA(cmsg);
+        for (std::size_t i = 0u; i < count; ++i) {
+            int rfd = -1;
+            std::memcpy(&rfd, data_ptr + i * sizeof(int), sizeof(int));
+            if (total_fds < kMaxScmRightsFds) {
+                collected[total_fds++] = rfd;
+            } else {
+                overflowed = true;
+                if (rfd >= 0) {
+                    (void)::close(rfd);
+                }
+            }
+        }
+    }
+
+    auto close_all_collected = [&]() noexcept {
+        for (std::size_t i = 0u; i < total_fds; ++i) {
+            if (collected[i] >= 0) {
+                (void)::close(collected[i]);
+            }
+        }
+    };
+
+    if (overflowed || total_fds > max_fds) {
+        close_all_collected();
+        return cxx::Error::over_budget;
+    }
+
+#if !defined(MSG_CMSG_CLOEXEC)
+    for (std::size_t i = 0u; i < total_fds; ++i) {
+        if (collected[i] >= 0) {
+            const int fflags = ::fcntl(collected[i], F_GETFD, 0);
+            if (fflags < 0 || ::fcntl(collected[i], F_SETFD, fflags | FD_CLOEXEC) < 0) {
+                out_os_err = errno;
+                close_all_collected();
+                return detail::map_posix_errno(out_os_err);
+            }
+        }
+    }
+#endif
+
+    for (std::size_t i = 0u; i < total_fds; ++i) {
+        out_fds[i] = collected[i];
+    }
+
+    UdsFdsRecvResult res{};
+    res.bytes_read = static_cast<std::size_t>(n);
+    res.fds_received = total_fds;
+    res.fds_truncated = false;
+    return res;
+}
+
 SocketResult SocketApi::create_uds_stream() noexcept {
     SocketResult res{};
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)

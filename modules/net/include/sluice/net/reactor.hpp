@@ -58,6 +58,13 @@ struct SocketApi {
     SLUICE_NET_API static cxx::Expected<UnixAddress, cxx::Error>   local_uds_address(NativeSocket fd, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Expected<UnixAddress, cxx::Error>   peer_uds_address(NativeSocket fd, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Expected<UnixPeerCreds, cxx::Error> peer_uds_creds(NativeSocket fd, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static bool                                     supports_uds_fd_passing() noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error>   send_uds_fds_nonblock(
+        NativeSocket fd, const void* payload, std::size_t payload_len,
+        const int* fds, std::size_t fd_count, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<UdsFdsRecvResult, cxx::Error> recv_uds_fds_nonblock(
+        NativeSocket fd, void* payload, std::size_t payload_cap,
+        int* out_fds, std::size_t max_fds, int32_t& out_os_err) noexcept;
 
     // UDP (SOCK_DGRAM) API
     SLUICE_NET_API static SocketResult create_udp(uint8_t family) noexcept;

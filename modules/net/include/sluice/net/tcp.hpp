@@ -310,7 +310,7 @@ public:
             immediate_done_ = true;
             return true;
         }
-        if (slot->reserved[1] != 0u &&
+        if ((slot->reserved[1] != 0u || slot->reserved[2] != 0u) &&
             loop->reactor().has_buffered_multishot(listener_->slot_index(), listener_->slot_generation())) {
             return false;
         }

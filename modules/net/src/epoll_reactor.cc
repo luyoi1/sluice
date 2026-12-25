@@ -1119,9 +1119,11 @@ void Reactor::handle_write_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /
         return;
     }
 
-    if (op->kind == IoOpKind::write) {
+    if (op->kind == IoOpKind::write || op->kind == IoOpKind::writev) {
         int32_t os_err = 0;
-        auto wr = SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
+        auto wr = (op->kind == IoOpKind::writev)
+            ? SocketApi::writev_nonblock(slot.fd, static_cast<const IoVec*>(op->buf_ptr), op->buf_len, os_err)
+            : SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotWriteInKq);

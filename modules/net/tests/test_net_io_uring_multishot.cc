@@ -1,11 +1,16 @@
 #include "test_net_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <vector>
+#if !defined(_WIN32)
+#  include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -807,6 +812,215 @@ void test_nb8_accept_drains_mshot_queue_fifo(
     NET_TEST_CHECK(listener->close().has_value());
 }
 
+// 11. v1.2.0: Break 128 Multishot hard limit -> 512 simultaneous connections with 0 downgrade.
+void test_v120_multishot_512_conns_no_downgrade(const UringCapabilities& default_caps) noexcept {
+#if !defined(_WIN32)
+    static_assert(sizeof(FdSlot) == 32u && alignof(FdSlot) == 8u,
+                  "POSIX FdSlot must remain exact 32B / align 8B");
+#endif
+    if (!default_caps.is_io_uring) {
+        return;
+    }
+
+    uint32_t kConns = 512u;
+#if !defined(_WIN32)
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_cur < 4096u && rl.rlim_max > rl.rlim_cur) {
+            struct rlimit target = rl;
+            target.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 4096u)
+                ? static_cast<rlim_t>(4096u)
+                : rl.rlim_max;
+            if (::setrlimit(RLIMIT_NOFILE, &target) == 0) {
+                rl = target;
+            }
+        }
+        if (rl.rlim_cur != RLIM_INFINITY) {
+            const uint32_t max_pairs = (rl.rlim_cur > 64u)
+                ? static_cast<uint32_t>((rl.rlim_cur - 64u) / 2u)
+                : 128u;
+            kConns = std::min<uint32_t>(512u, max_pairs);
+        }
+    }
+#endif
+    NET_TEST_CHECK(kConns > 256u);
+
+    NetLoopConfig cfg{};
+    cfg.max_fds = std::max<uint32_t>(2048u, kConns * 2u + 128u);
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init(cfg).has_value());
+    NET_TEST_CHECK(loop.poll_once(0).has_value());
+
+    const UringCapabilities caps = loop.reactor().uring_capabilities();
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    auto ep = listener->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    using BigRing = ProvidedBufRing<1024u, 1024u>;
+    static BigRing ring;
+    if (caps.has_pbuf_ring) {
+        NET_TEST_CHECK(ring.register_with(loop.reactor(), 6u).has_value());
+    }
+
+    std::vector<TcpStream> srvs(kConns);
+    std::vector<TcpStream> clis(kConns);
+
+    // Connect kConns pairs in batches of 32 while keeping all established streams open simultaneously.
+    constexpr uint32_t kBatch = 32u;
+    for (uint32_t base = 0u; base < kConns; base += kBatch) {
+        const uint32_t batch = std::min<uint32_t>(kBatch, kConns - base);
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> accs[kBatch];
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> cons[kBatch];
+        for (uint32_t j = 0u; j < batch; ++j) {
+            cons[j].start(connect_one(loop, *ep));
+        }
+        for (uint32_t j = 0u; j < batch; ++j) {
+            accs[j].start(accept_one(*listener));
+            while (!accs[j].is_done()) {
+                NET_TEST_CHECK(loop.poll_once(10).has_value());
+            }
+            auto ar = accs[j].take_result();
+            NET_TEST_CHECK(ar.has_value());
+            srvs[base + j] = std::move(*ar);
+        }
+        for (uint32_t j = 0u; j < batch; ++j) {
+            while (!cons[j].is_done()) {
+                NET_TEST_CHECK(loop.poll_once(10).has_value());
+            }
+            auto cr = cons[j].take_result();
+            NET_TEST_CHECK(cr.has_value());
+            clis[base + j] = std::move(*cr);
+        }
+    }
+
+    if (caps.has_pbuf_ring) {
+        // Arm PbufReadAwaiter on ALL 512 server streams simultaneously (>128 old limit!).
+        std::vector<TaskRunner<cxx::Expected<PbufReadResult, cxx::Error>>> rds(kConns);
+        for (uint32_t i = 0u; i < kConns; ++i) {
+            rds[i].start(pbuf_read_full(srvs[i], ring.bgid(), BigRing::slab_bytes()));
+        }
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+
+        for (uint32_t i = 0u; i < kConns; ++i) {
+            std::byte msg[16]{};
+            msg[0] = static_cast<std::byte>(i & 0xFFu);
+            msg[1] = static_cast<std::byte>((i >> 8u) & 0xFFu);
+            auto wr = clis[i].try_write(cxx::Span<const std::byte>(msg, sizeof(msg)));
+            NET_TEST_CHECK(wr.has_value() && *wr == sizeof(msg));
+        }
+
+        uint32_t done_cnt = 0u;
+        while (done_cnt < kConns) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+            done_cnt = 0u;
+            for (uint32_t i = 0u; i < kConns; ++i) {
+                if (rds[i].is_done()) {
+                    ++done_cnt;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < kConns; ++i) {
+            auto r = rds[i].take_result();
+            NET_TEST_CHECK(r.has_value() && r->from_pbuf_ring && r->bytes == 16u);
+            const std::byte* p = ring.buffer_ptr(r->bid);
+            NET_TEST_CHECK(p[0] == static_cast<std::byte>(i & 0xFFu) &&
+                           p[1] == static_cast<std::byte>((i >> 8u) & 0xFFu));
+            ring.release_raw(r->bid);
+        }
+    }
+
+    const ZeroCopyStats zc = loop.reactor().zero_copy_stats();
+    if (caps.has_recv_multishot && caps.has_pbuf_ring) {
+        NET_TEST_CHECK(zc.multishot_recvs >= kConns);
+    }
+
+    for (uint32_t i = 0u; i < kConns; ++i) {
+        NET_TEST_CHECK(clis[i].close().has_value());
+        NET_TEST_CHECK(srvs[i].close().has_value());
+    }
+    NET_TEST_CHECK(listener->close().has_value());
+    if (caps.has_pbuf_ring) {
+        ring.unregister();
+    }
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
+cxx::coro::ExpectedTask<std::size_t> writev_all_coro(
+    TcpStream& s, cxx::Span<const IoVec> iovs) noexcept {
+    co_return co_await s.async_writev_all(iovs);
+}
+
+cxx::coro::ExpectedTask<std::size_t> read_exact_coro(
+    TcpStream& s, std::byte* dst, std::size_t n) noexcept {
+    co_return co_await s.async_read_exact(cxx::Span<std::byte>(dst, n));
+}
+
+// 12. v1.2.0: enable_single_issuer_defer=false keeps FIXED_FILES/MSG_RING/MULTISHOT/REGISTER_RING_FDS
+// active AND exercises native io_uring writev (IORING_OP_SENDMSG).
+void test_v120_defer_off_and_native_writev(const UringCapabilities& default_caps) noexcept {
+    if (!default_caps.is_io_uring) {
+        return;
+    }
+
+    NetLoopConfig cfg{};
+    cfg.uring_tuning.enable_single_issuer_defer = false;
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init(cfg).has_value());
+    NET_TEST_CHECK(loop.poll_once(0).has_value());
+
+    const UringCapabilities caps = loop.reactor().uring_capabilities();
+    NET_TEST_CHECK(caps.is_io_uring);
+    NET_TEST_CHECK(!caps.has_single_issuer_defer);
+    NET_TEST_CHECK(caps.has_fixed_files == default_caps.has_fixed_files);
+    NET_TEST_CHECK(caps.has_msg_ring_wake == default_caps.has_msg_ring_wake);
+    NET_TEST_CHECK(caps.has_accept_multishot == default_caps.has_accept_multishot);
+    NET_TEST_CHECK(caps.has_recv_multishot == default_caps.has_recv_multishot);
+    NET_TEST_CHECK(caps.has_registered_ring_fd == default_caps.has_registered_ring_fd);
+
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    TcpStream srv;
+    TcpStream cli;
+    setup_pair(loop, *listener, srv, cli);
+
+    // 8-chunk scatter-gather burst (256 KiB total) to exercise backpressured IORING_OP_SENDMSG writev.
+    constexpr std::size_t kChunk = 32768u;
+    constexpr std::size_t kTotal = kChunk * kMaxIoVecs;
+    std::vector<std::byte> tx(kTotal);
+    std::vector<std::byte> rx(kTotal);
+    for (std::size_t i = 0u; i < kTotal; ++i) {
+        tx[i] = static_cast<std::byte>((i * 13u + 5u) & 0xFFu);
+    }
+    IoVec iovs[kMaxIoVecs]{};
+    for (std::size_t i = 0u; i < kMaxIoVecs; ++i) {
+        iovs[i].base = tx.data() + i * kChunk;
+        iovs[i].len = kChunk;
+    }
+
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wt;
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rt;
+    wt.start(writev_all_coro(cli, cxx::Span<const IoVec>(iovs, kMaxIoVecs)));
+    rt.start(read_exact_coro(srv, rx.data(), rx.size()));
+    while (!wt.is_done() || !rt.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto wr = wt.take_result();
+    auto rr = rt.take_result();
+    NET_TEST_CHECK(wr.has_value() && *wr == kTotal);
+    NET_TEST_CHECK(rr.has_value() && *rr == kTotal);
+    NET_TEST_CHECK(std::memcmp(tx.data(), rx.data(), kTotal) == 0);
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(listener->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -820,15 +1034,18 @@ int main() {
     NET_TEST_CHECK(loop.poll_once(0).has_value());
 
     const UringCapabilities caps = loop.reactor().uring_capabilities();
-    std::printf("test_net_io_uring_multishot: is_io_uring=%d accept_mshot=%d recv_mshot=%d pbuf=%d\n",
-                caps.is_io_uring ? 1 : 0,
-                caps.has_accept_multishot ? 1 : 0,
-                caps.has_recv_multishot ? 1 : 0,
-                caps.has_pbuf_ring ? 1 : 0);
+    std::printf(
+        "test_net_io_uring_multishot: is_io_uring=%d accept_mshot=%d recv_mshot=%d pbuf=%d reg_ring_fd=%d\n",
+        caps.is_io_uring ? 1 : 0,
+        caps.has_accept_multishot ? 1 : 0,
+        caps.has_recv_multishot ? 1 : 0,
+        caps.has_pbuf_ring ? 1 : 0,
+        caps.has_registered_ring_fd ? 1 : 0);
 
     if (!caps.is_io_uring) {
         NET_TEST_CHECK(!caps.has_accept_multishot);
         NET_TEST_CHECK(!caps.has_recv_multishot);
+        NET_TEST_CHECK(!caps.has_registered_ring_fd);
         NET_TEST_CHECK(loop.shutdown().has_value());
         std::printf("test_net_io_uring_multishot PASS (non-io_uring backend)\n");
         return 0;
@@ -850,6 +1067,8 @@ int main() {
     NET_TEST_CHECK(loop.shutdown().has_value());
 
     test_multishot_disable_fallback();
+    test_v120_multishot_512_conns_no_downgrade(caps);
+    test_v120_defer_off_and_native_writev(caps);
 
     std::printf("test_net_io_uring_multishot PASS\n");
     return 0;

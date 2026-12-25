@@ -713,6 +713,32 @@ bool SocketApi::supports_uds_peer_creds() noexcept {
     return false;
 }
 
+bool SocketApi::supports_uds_fd_passing() noexcept {
+    return false;
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::send_uds_fds_nonblock(
+    NativeSocket /*fd*/,
+    const void* /*payload*/,
+    std::size_t /*payload_len*/,
+    const int* /*fds*/,
+    std::size_t /*fd_count*/,
+    int32_t& out_os_err) noexcept {
+    out_os_err = WSAEOPNOTSUPP;
+    return cxx::Error::invalid_arg;
+}
+
+cxx::Expected<UdsFdsRecvResult, cxx::Error> SocketApi::recv_uds_fds_nonblock(
+    NativeSocket /*fd*/,
+    void* /*payload*/,
+    std::size_t /*payload_cap*/,
+    int* /*out_fds*/,
+    std::size_t /*max_fds*/,
+    int32_t& out_os_err) noexcept {
+    out_os_err = WSAEOPNOTSUPP;
+    return cxx::Error::invalid_arg;
+}
+
 SocketResult SocketApi::create_uds_stream() noexcept {
     SocketResult res{};
 #if SLUICE_NET_WIN32_HAS_AFUNIX

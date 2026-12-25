@@ -69,5 +69,37 @@ if(SLUICE_BUILD_MODULE_NET AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME net_ablation_bench_smoke COMMAND net_ablation_bench --smoke --json)
         set_tests_properties(net_ablation_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
     endif()
+
+    add_executable(net_c10k_bench
+        "${PROJECT_SOURCE_DIR}/benchmarks/net_c10k_bench.cc"
+    )
+    target_link_libraries(net_c10k_bench PRIVATE Sluice::net Threads::Threads)
+    set_target_properties(net_c10k_bench PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(net_c10k_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_BUILD_TESTS)
+        add_test(NAME net_c10k_bench_smoke COMMAND net_c10k_bench --smoke --json)
+        set_tests_properties(net_c10k_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+    endif()
+endif()
+
+if(SLUICE_BUILD_MODULE_IPC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(ipc_cross_proc_bench
+        "${PROJECT_SOURCE_DIR}/benchmarks/ipc_cross_proc_bench.cc"
+    )
+    target_link_libraries(ipc_cross_proc_bench PRIVATE Sluice::ipc sluice Threads::Threads)
+    set_target_properties(ipc_cross_proc_bench PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(ipc_cross_proc_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+    if(SLUICE_BUILD_TESTS)
+        add_test(NAME ipc_cross_proc_bench_smoke COMMAND ipc_cross_proc_bench --smoke --json)
+        set_tests_properties(ipc_cross_proc_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+    endif()
 endif()
 

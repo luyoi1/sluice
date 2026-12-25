@@ -1,0 +1,8 @@
+[package]
+name = "rust_ipc_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sluice-ipc = { path = "../../../bindings/rust/sluice-ipc" }

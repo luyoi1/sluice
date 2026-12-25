@@ -12,10 +12,12 @@ try_peek / consume / close_producer / close_consumer:
   5. Clean EOF termination after close_producer + drain (no deadlock).
   6. Cross-process Linux futex Dekker wakeup handshake under ARMv8.3 LDAPR weak memory.
   7. Untrusted-peer SHM header/pointer corruption bounds (0 OOB, 0 u64 wrap, 0 hang).
+  8. Linux 6.7+ IORING_OP_FUTEX_WAIT cross-process wakeup (Model E: non-private futex, Dekker, -EAGAIN, cancel).
+  9. ShmSlabPool + ShmCreditLedger crash reclaim, ByteGate credit conservation & ABA guard (Model F).
 
 Supports:
-  - Default mode: exhaustive BFS across ring, futex Dekker, and untrusted-header models.
-  - --self-test: runs 13 mandatory mutation probes and asserts exact [ERR_*] tags.
+  - Default mode: exhaustive BFS across ring, futex Dekker, untrusted-header, epoch, uring_futex, and slab models.
+  - --self-test: runs 23 mandatory mutation probes (15 baseline + 8 v1.4.0) and asserts exact [ERR_*] tags.
   - --run-self-test: runs both exhaustive BFS and --self-test.
 """
 
@@ -1159,6 +1161,14 @@ MUTATIONS = [
     ("untrusted", "untrusted_omit_trailing_skip_check", {"ERR_CORRUPT_ACCEPTED"}),
     ("epoch", "epoch_reset_omit_clear_liveness", {"ERR_STALE_LIVENESS_AFTER_RESET"}),
     ("epoch", "epoch_reset_no_gen_bump", {"ERR_EPOCH_ABA"}),
+    ("uring_futex", "uring_futex_private_flag", {"ERR_FUTEX2_PRIVATE_FORBIDDEN"}),
+    ("uring_futex", "uring_futex_omit_eagain_recheck", {"ERR_EAGAIN_LOST_WAKEUP"}),
+    ("uring_futex", "uring_futex_omit_dekker_fence", {"ERR_LOST_WAKEUP"}),
+    ("uring_futex", "uring_futex_cancel_leak", {"ERR_CANCEL_INFLIGHT_LEAK"}),
+    ("slab", "slab_reclaim_no_gen_bump", {"ERR_SLAB_ABA_UAF"}),
+    ("slab", "slab_reclaim_leak_credit", {"ERR_CREDIT_LEAK"}),
+    ("slab", "slab_release_double_free", {"ERR_DOUBLE_FREE"}),
+    ("slab", "slab_resolve_ignore_gen", {"ERR_SLAB_ABA_UAF"}),
 ]
 
 
@@ -1305,6 +1315,444 @@ def run_epoch_liveness_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
     return len(seen), terminals
 
 
+# =============================================================================
+# Model E: Contract A — Linux 6.7+ IORING_OP_FUTEX_WAIT Cross-Process Wakeup
+# =============================================================================
+
+FUTEX2_SIZE_U32 = 0x02
+FUTEX2_PRIVATE = 0x80
+
+
+@dataclass(**_DC_KW)
+class UringFutexState:
+    # Shared ring & futex word
+    has_data: bool
+    prod_closed: bool
+    wake_seq: int            # even = idle, odd = waiter armed
+    # Waiter (NetLoop / io_uring SQE) state
+    # "IDLE", "ARMED", "RECHECKED", "SQE_SUBMITTED", "WOKEN", "CANCELLED"
+    waiter_pc: str
+    armed_val: int
+    sqe_flags: int
+    sqe_inflight: bool
+    # Producer state: "IDLE", "PUBLISHED", "DONE"
+    prod_pc: str
+    # Cancel requested by NetLoop teardown
+    cancel_req: bool
+
+
+def run_uring_futex_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
+    init = UringFutexState(
+        has_data=False,
+        prod_closed=False,
+        wake_seq=0,
+        waiter_pc="IDLE",
+        armed_val=0,
+        sqe_flags=0,
+        sqe_inflight=False,
+        prod_pc="IDLE",
+        cancel_req=False,
+    )
+    q: deque[UringFutexState] = deque([init])
+    seen: set[UringFutexState] = {init}
+    terminals = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant E1: Cross-process shared memory MUST NEVER use FUTEX2_PRIVATE
+        if s.sqe_inflight and (s.sqe_flags & FUTEX2_PRIVATE) != 0:
+            raise InvariantViolation(
+                "ERR_FUTEX2_PRIVATE_FORBIDDEN",
+                f"IORING_OP_FUTEX_WAIT submitted with FUTEX2_PRIVATE (flags=0x{s.sqe_flags:x})",
+            )
+
+        # Invariant E1b: Producer already finished publish + wake check while SQE sleeps
+        if s.prod_pc == "DONE" and s.waiter_pc == "SQE_SUBMITTED" and s.sqe_inflight:
+            raise InvariantViolation(
+                "ERR_LOST_WAKEUP",
+                f"SQE blocked after producer DONE (data={s.has_data}, closed={s.prod_closed}, "
+                f"seq={s.wake_seq}, armed={s.armed_val})",
+            )
+
+        # Invariant E2: Terminal / deadlock detection
+        is_term = (
+            s.waiter_pc in ("WOKEN", "CANCELLED")
+            and not s.sqe_inflight
+            and (s.prod_pc == "DONE" or s.waiter_pc == "CANCELLED")
+        )
+        if is_term:
+            terminals += 1
+            continue
+
+        nxt: list[UringFutexState] = []
+
+        # ---- Waiter transitions ----
+        if s.waiter_pc == "IDLE":
+            # Arm odd waiter bit on producer_wake_seq
+            new_seq = s.wake_seq if (s.wake_seq & 1) else (s.wake_seq + 1)
+            nxt.append(
+                UringFutexState(
+                    has_data=s.has_data,
+                    prod_closed=s.prod_closed,
+                    wake_seq=new_seq,
+                    waiter_pc="ARMED",
+                    armed_val=new_seq,
+                    sqe_flags=0,
+                    sqe_inflight=False,
+                    prod_pc=s.prod_pc,
+                    cancel_req=s.cancel_req,
+                )
+            )
+
+        elif s.waiter_pc == "ARMED":
+            # Dekker recheck after seq_cst fence
+            if mutation == "uring_futex_omit_dekker_fence":
+                # Weak memory: misses already-published data and submits SQE blindly
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc="RECHECKED",
+                        armed_val=s.armed_val,
+                        sqe_flags=0,
+                        sqe_inflight=False,
+                        prod_pc=s.prod_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                if s.has_data or s.prod_closed:
+                    nxt.append(
+                        UringFutexState(
+                            has_data=s.has_data,
+                            prod_closed=s.prod_closed,
+                            wake_seq=s.wake_seq,
+                            waiter_pc="WOKEN",
+                            armed_val=s.armed_val,
+                            sqe_flags=0,
+                            sqe_inflight=False,
+                            prod_pc=s.prod_pc,
+                            cancel_req=s.cancel_req,
+                        )
+                    )
+                else:
+                    nxt.append(
+                        UringFutexState(
+                            has_data=s.has_data,
+                            prod_closed=s.prod_closed,
+                            wake_seq=s.wake_seq,
+                            waiter_pc="RECHECKED",
+                            armed_val=s.armed_val,
+                            sqe_flags=0,
+                            sqe_inflight=False,
+                            prod_pc=s.prod_pc,
+                            cancel_req=s.cancel_req,
+                        )
+                    )
+
+        elif s.waiter_pc == "RECHECKED":
+            flags = (
+                (FUTEX2_SIZE_U32 | FUTEX2_PRIVATE)
+                if mutation == "uring_futex_private_flag"
+                else FUTEX2_SIZE_U32
+            )
+            # Kernel evaluates futex_word == armed_val atomically
+            if s.wake_seq != s.armed_val:
+                # Kernel returns -EAGAIN immediately!
+                if mutation == "uring_futex_omit_eagain_recheck":
+                    raise InvariantViolation(
+                        "ERR_EAGAIN_LOST_WAKEUP",
+                        "SQE returned -EAGAIN without re-checking ring readiness",
+                    )
+                # Proper handler re-checks ring and wakes immediately
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc="WOKEN",
+                        armed_val=s.armed_val,
+                        sqe_flags=flags,
+                        sqe_inflight=False,
+                        prod_pc=s.prod_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc="SQE_SUBMITTED",
+                        armed_val=s.armed_val,
+                        sqe_flags=flags,
+                        sqe_inflight=True,
+                        prod_pc=s.prod_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+
+        elif s.waiter_pc == "SQE_SUBMITTED":
+            # Optional NetLoop async cancel path
+            if not s.cancel_req:
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc="CANCELLED",
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=(mutation == "uring_futex_cancel_leak"),
+                        prod_pc=s.prod_pc,
+                        cancel_req=True,
+                    )
+                )
+
+        # ---- Producer transitions ----
+        if s.prod_pc == "IDLE":
+            # Producer commits a frame or closes
+            for do_close in (False, True):
+                nxt.append(
+                    UringFutexState(
+                        has_data=(not do_close) or s.has_data,
+                        prod_closed=do_close or s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc=s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=s.sqe_inflight,
+                        prod_pc="PUBLISHED",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+        elif s.prod_pc == "PUBLISHED":
+            # Producer checks wake_seq & 1 after seq_cst fence and issues FUTEX_WAKE
+            if (s.wake_seq & 1) != 0:
+                new_seq = s.wake_seq + 1
+                woke = s.waiter_pc == "SQE_SUBMITTED"
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=new_seq,
+                        waiter_pc="WOKEN" if woke else s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=False if woke else s.sqe_inflight,
+                        prod_pc="DONE",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                nxt.append(
+                    UringFutexState(
+                        has_data=s.has_data,
+                        prod_closed=s.prod_closed,
+                        wake_seq=s.wake_seq,
+                        waiter_pc=s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=s.sqe_inflight,
+                        prod_pc="DONE",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+
+        if not nxt:
+            if s.sqe_inflight:
+                if s.waiter_pc == "CANCELLED":
+                    raise InvariantViolation(
+                        "ERR_CANCEL_INFLIGHT_LEAK",
+                        "Cancelled IORING_OP_FUTEX_WAIT left sqe_inflight=True",
+                    )
+                raise InvariantViolation(
+                    "ERR_LOST_WAKEUP",
+                    f"Deadlock: producer DONE (data={s.has_data}, closed={s.prod_closed}) "
+                    f"while SQE remains blocked (seq={s.wake_seq}, armed={s.armed_val})",
+                )
+            raise InvariantViolation("ERR_STUCK", f"No transitions from {s}")
+
+        for ns in nxt:
+            if ns not in seen:
+                seen.add(ns)
+                q.append(ns)
+
+    return len(seen), terminals
+
+
+# =============================================================================
+# Model F: Contract B — ShmSlabPool + ShmCreditLedger Crash Reclaim & ABA Guard
+# =============================================================================
+
+
+@dataclass(**_DC_KW)
+class SlabState:
+    slot_gen: int
+    slot_state: int      # 0=free, 1=allocated
+    slot_owner: int      # 0=producer, 1=consumer
+    slot_refcnt: int
+    gate_leases: int     # Core ByteGate active leases bound via ShmCreditLedger
+    stale_desc_gen: int  # Old descriptor retained by a buggy/delayed peer
+    phase: int           # 0=init, 1=alloc, 2=in_use, 3=crashed_or_released, 4=reused, 5=done
+
+
+def run_slab_pool_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
+    init = SlabState(
+        slot_gen=1,
+        slot_state=0,
+        slot_owner=0,
+        slot_refcnt=0,
+        gate_leases=0,
+        stale_desc_gen=0,
+        phase=0,
+    )
+    q: deque[SlabState] = deque([init])
+    seen: set[SlabState] = {init}
+    terminals = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant F1: Credit conservation — free slot must have 0 ByteGate leases
+        if s.slot_state == 0 and s.gate_leases != 0:
+            raise InvariantViolation(
+                "ERR_CREDIT_LEAK",
+                f"Slot freed/reclaimed but gate_leases={s.gate_leases} != 0",
+            )
+        if s.slot_refcnt < 0:
+            raise InvariantViolation(
+                "ERR_DOUBLE_FREE",
+                f"Slot refcount underflowed to {s.slot_refcnt}",
+            )
+
+        if s.phase == 5:
+            terminals += 1
+            continue
+
+        nxt: list[SlabState] = []
+        if s.phase == 0:
+            # alloc_leased(): acquire ByteGate lease + bump gen + refcnt=1
+            nxt.append(
+                SlabState(
+                    slot_gen=s.slot_gen + 1,
+                    slot_state=1,
+                    slot_owner=0,
+                    slot_refcnt=1,
+                    gate_leases=1,
+                    stale_desc_gen=s.slot_gen + 1,
+                    phase=1,
+                )
+            )
+        elif s.phase == 1:
+            # Branch A: normal retain + release + final release
+            nxt.append(
+                SlabState(
+                    slot_gen=s.slot_gen,
+                    slot_state=1,
+                    slot_owner=0,
+                    slot_refcnt=2,
+                    gate_leases=1,
+                    stale_desc_gen=s.stale_desc_gen,
+                    phase=2,
+                )
+            )
+            # Branch B: owner SIGKILL -> reclaim_dead_peer_slots + ByteGate credit return
+            new_gen = s.slot_gen if mutation == "slab_reclaim_no_gen_bump" else (s.slot_gen + 1)
+            new_leases = s.gate_leases if mutation == "slab_reclaim_leak_credit" else 0
+            nxt.append(
+                SlabState(
+                    slot_gen=new_gen,
+                    slot_state=0,
+                    slot_owner=0,
+                    slot_refcnt=0,
+                    gate_leases=new_leases,
+                    stale_desc_gen=s.stale_desc_gen,
+                    phase=3,
+                )
+            )
+        elif s.phase == 2:
+            # Release refcount 2 -> 1 -> 0
+            if s.slot_refcnt > 1:
+                nxt.append(
+                    SlabState(
+                        slot_gen=s.slot_gen,
+                        slot_state=1,
+                        slot_owner=0,
+                        slot_refcnt=s.slot_refcnt - 1,
+                        gate_leases=s.gate_leases,
+                        stale_desc_gen=s.stale_desc_gen,
+                        phase=2,
+                    )
+                )
+            else:
+                # Final release -> free + gen bump + ByteGate lease release
+                nxt.append(
+                    SlabState(
+                        slot_gen=s.slot_gen + 1,
+                        slot_state=0,
+                        slot_owner=0,
+                        slot_refcnt=-1 if mutation == "slab_release_double_free" else 0,
+                        gate_leases=0,
+                        stale_desc_gen=s.stale_desc_gen,
+                        phase=3,
+                    )
+                )
+        elif s.phase == 3:
+            # Re-allocate slot for a new tensor
+            nxt.append(
+                SlabState(
+                    slot_gen=s.slot_gen + 1,
+                    slot_state=1,
+                    slot_owner=1,
+                    slot_refcnt=1,
+                    gate_leases=1,
+                    stale_desc_gen=s.stale_desc_gen,
+                    phase=4,
+                )
+            )
+        elif s.phase == 4:
+            # Delayed peer attempts resolve(stale_desc_gen) against reallocated slot!
+            if mutation == "slab_resolve_ignore_gen":
+                accepted = s.slot_state == 1
+            else:
+                accepted = (s.slot_state == 1) and (s.stale_desc_gen == s.slot_gen)
+            if accepted:
+                raise InvariantViolation(
+                    "ERR_SLAB_ABA_UAF",
+                    f"Stale descriptor gen={s.stale_desc_gen} accepted on live slot gen={s.slot_gen}",
+                )
+            # Release the new allocation cleanly
+            nxt.append(
+                SlabState(
+                    slot_gen=s.slot_gen + 1,
+                    slot_state=0,
+                    slot_owner=0,
+                    slot_refcnt=0,
+                    gate_leases=0,
+                    stale_desc_gen=s.stale_desc_gen,
+                    phase=5,
+                )
+            )
+
+        # Check stale descriptor immediately at phase 3 (when slot is free, gen must differ)
+        if s.phase == 3 and s.slot_gen == s.stale_desc_gen:
+            raise InvariantViolation(
+                "ERR_SLAB_ABA_UAF",
+                f"Reclaim/release did not bump generation (gen remained {s.slot_gen})",
+            )
+
+        for ns in nxt:
+            if ns not in seen:
+                seen.add(ns)
+                q.append(ns)
+
+    return len(seen), terminals
+
+
 def run_normal() -> bool:
     t0 = time.monotonic()
     total_states = 0
@@ -1326,10 +1774,18 @@ def run_normal() -> bool:
     total_states += ep_states
     print(f"  [PASS] epoch_liveness_reset: {ep_states} states explored, {ep_terms} terminal states, 0 violations")
 
+    uf_states, uf_terms = run_uring_futex_bfs(mutation=None)
+    total_states += uf_states
+    print(f"  [PASS] uring_futex_wait: {uf_states} states explored, {uf_terms} terminal states, 0 violations")
+
+    sl_states, sl_terms = run_slab_pool_bfs(mutation=None)
+    total_states += sl_states
+    print(f"  [PASS] shm_slab_credit_ledger: {sl_states} states explored, {sl_terms} terminal states, 0 violations")
+
     elapsed = time.monotonic() - t0
     print(
-        f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted + 1 epoch, "
-        f"{total_states} states/cases, {elapsed:.3f}s)"
+        f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted + "
+        f"1 epoch + 1 uring_futex + 1 slab, {total_states} states/cases, {elapsed:.3f}s)"
     )
     return True
 
@@ -1347,6 +1803,10 @@ def run_self_test() -> bool:
                 run_untrusted_model(mutation=mut_name)
             elif model_kind == "epoch":
                 run_epoch_liveness_bfs(mutation=mut_name)
+            elif model_kind == "uring_futex":
+                run_uring_futex_bfs(mutation=mut_name)
+            elif model_kind == "slab":
+                run_slab_pool_bfs(mutation=mut_name)
             else:
                 raise RuntimeError(f"unknown model_kind: {model_kind}")
         except InvariantViolation as exc:

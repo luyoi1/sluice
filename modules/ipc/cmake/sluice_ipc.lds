@@ -35,3 +35,17 @@ SLUICE_IPC_1.0 {
   local:
     *;
 };
+
+SLUICE_IPC_1.1 {
+  global:
+    slc_ipc_slab_required_bytes;
+    slc_ipc_slab_init;
+    slc_ipc_slab_attach;
+    slc_ipc_slab_destroy;
+    slc_ipc_slab_try_alloc;
+    slc_ipc_slab_resolve;
+    slc_ipc_slab_retain;
+    slc_ipc_slab_release;
+    slc_ipc_slab_reclaim_dead_peer;
+    slc_ipc_slab_stats;
+} SLUICE_IPC_1.0;

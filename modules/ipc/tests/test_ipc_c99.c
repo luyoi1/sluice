@@ -1,6 +1,7 @@
 /*
- * Pure C99 (-std=c99 -Wall -Wextra -Werror) ABI & contract test for libsluice_ipc.
- * Exercises all 29 exported slc_ipc_* symbols with zero heap allocation on the hot path.
+ * Pure C99 (-std=c99 -Wall -Wextra -Werror) ABI & contract test for libsluice_ipc 1.1.
+ * Exercises all 39 exported slc_ipc_* symbols (29 v1.0 + 10 v1.1 slab) with zero heap
+ * allocation on the hot path.
  */
 
 #include <sluice/ipc/ipc_c.h>
@@ -28,7 +29,8 @@ static void check_true(bool cond, const char* msg, int line) {
 
 int main(void) {
     /* 1. Metadata (2 symbols) */
-    CHECK(slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_0);
+    CHECK(slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_1);
+    CHECK(sizeof(slc_ipc_buf_desc_t) == 24u);
     CHECK(slc_ipc_required_bytes(0u) == 0u);
     CHECK(slc_ipc_required_bytes(63u) == 0u);
     CHECK(slc_ipc_required_bytes(4096u) == 4096u + 256u);
@@ -177,6 +179,99 @@ int main(void) {
     slc_ipc_ring_destroy(prod);
     slc_ipc_region_destroy(reg);
 
-    printf("PASS: test_ipc_c99 (all 29 slc_ipc_* symbols verified)\n");
+    /* 6. SLUICE_IPC_1.1 ShmSlabPool (10 new symbols -> 39 total) */
+    {
+        const uint32_t slot_bytes = 4096u;
+        const uint32_t slot_count = 4u;
+        CHECK(slc_ipc_slab_required_bytes(32u, slot_count) == 0u);
+        CHECK(slc_ipc_slab_required_bytes(slot_bytes, 0u) == 0u);
+        const uint64_t slab_req = slc_ipc_slab_required_bytes(slot_bytes, slot_count);
+        CHECK(slab_req >= 256u + (uint64_t)slot_bytes * (uint64_t)slot_count);
+
+        slc_ipc_region_t slab_reg = NULL;
+        CHECK(slc_ipc_region_create_anonymous((size_t)slab_req, "slc_c99_slab", &slab_reg) == SLC_OK);
+        CHECK(slab_reg != NULL);
+
+        slc_ipc_slab_config_t scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.struct_size = (uint32_t)(sizeof(scfg) - 4u);
+        scfg.pool_id = 7u;
+        scfg.slot_bytes = slot_bytes;
+        scfg.slot_count = slot_count;
+        slc_ipc_slab_t slab_p = NULL;
+        CHECK(slc_ipc_slab_init(
+                  slc_ipc_region_data(slab_reg), slc_ipc_region_size(slab_reg), &scfg, &slab_p) ==
+              SLC_ERR_ABI_MISMATCH);
+        CHECK(slab_p == NULL);
+
+        scfg.struct_size = (uint32_t)sizeof(scfg);
+        CHECK(slc_ipc_slab_init(
+                  slc_ipc_region_data(slab_reg), slc_ipc_region_size(slab_reg), &scfg, &slab_p) ==
+              SLC_OK);
+        CHECK(slab_p != NULL);
+
+        slc_ipc_slab_t slab_c = NULL;
+        CHECK(slc_ipc_slab_attach(
+                  slc_ipc_region_data(slab_reg), slc_ipc_region_size(slab_reg), &slab_c) == SLC_OK);
+        CHECK(slab_c != NULL);
+
+        slc_ipc_buf_desc_t desc;
+        void* wptr = NULL;
+        CHECK(slc_ipc_slab_try_alloc(
+                  slab_p,
+                  SLC_IPC_ROLE_PRODUCER,
+                  1024u,
+                  SLC_IPC_BUF_FLAG_DLPACK_TENSOR,
+                  &desc,
+                  &wptr) == SLC_OK);
+        CHECK(wptr != NULL);
+        CHECK(desc.pool_id == 7u);
+        CHECK(desc.generation != 0u);
+        CHECK(desc.length == 1024u);
+        memset(wptr, 0x5A, 1024u);
+
+        void* rptr = NULL;
+        CHECK(slc_ipc_slab_resolve(slab_c, &desc, &rptr) == SLC_OK);
+        CHECK(rptr != NULL);
+        CHECK(((const unsigned char*)rptr)[0] == 0x5Au);
+        CHECK(((const unsigned char*)rptr)[1023] == 0x5Au);
+
+        /* Multi-ref retain -> release -> release -> stale ABA reject */
+        CHECK(slc_ipc_slab_retain(slab_c, &desc) == SLC_OK);
+        CHECK(slc_ipc_slab_release(slab_p, &desc) == SLC_OK);
+        CHECK(slc_ipc_slab_resolve(slab_c, &desc, &rptr) == SLC_OK);
+        CHECK(slc_ipc_slab_release(slab_c, &desc) == SLC_OK);
+        CHECK(slc_ipc_slab_resolve(slab_c, &desc, &rptr) == SLC_ERR_INVALID_ARG);
+
+        /* Allocate 2 slots owned by consumer and reclaim them as dead peer */
+        slc_ipc_buf_desc_t d1, d2;
+        void* p1 = NULL;
+        void* p2 = NULL;
+        CHECK(slc_ipc_slab_try_alloc(slab_c, SLC_IPC_ROLE_CONSUMER, 512u, 0u, &d1, &p1) == SLC_OK);
+        CHECK(slc_ipc_slab_try_alloc(slab_c, SLC_IPC_ROLE_CONSUMER, 512u, 0u, &d2, &p2) == SLC_OK);
+        uint32_t reclaimed = 0u;
+        CHECK(slc_ipc_slab_reclaim_dead_peer(slab_p, SLC_IPC_ROLE_CONSUMER, &reclaimed) == SLC_OK);
+        CHECK(reclaimed == 2u);
+        CHECK(slc_ipc_slab_resolve(slab_p, &d1, &rptr) == SLC_ERR_INVALID_ARG);
+
+        slc_ipc_slab_stats_t sst;
+        memset(&sst, 0, sizeof(sst));
+        CHECK(slc_ipc_slab_stats(slab_p, &sst) == SLC_ERR_ABI_MISMATCH);
+        sst.struct_size = (uint32_t)sizeof(sst);
+        CHECK(slc_ipc_slab_stats(slab_p, &sst) == SLC_OK);
+        CHECK(sst.pool_id == 7u);
+        CHECK(sst.slot_bytes == slot_bytes);
+        CHECK(sst.slot_count == slot_count);
+        CHECK(sst.active_slots == 0u);
+        CHECK(sst.alloc_count == 3u);
+        CHECK(sst.release_count == 1u);
+        CHECK(sst.reclaim_count == 2u);
+
+        slc_ipc_slab_destroy(slab_c);
+        slc_ipc_slab_destroy(slab_p);
+        slc_ipc_region_destroy(slab_reg);
+    }
+
+    printf("PASS: test_ipc_c99 (all 39 slc_ipc_* symbols verified)\n");
     return 0;
 }

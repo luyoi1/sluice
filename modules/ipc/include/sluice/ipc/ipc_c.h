@@ -34,11 +34,18 @@ extern "C" {
  */
 
 #define SLC_IPC_ABI_VERSION_1_0 ((uint32_t)0x00010000u)
+#define SLC_IPC_ABI_VERSION_1_1 ((uint32_t)0x00010100u)
 
 /* ShmRing configuration & header capability flags */
 #define SLC_IPC_FLAG_SHARED_FUTEX  ((uint32_t)(1u << 1))
 #define SLC_IPC_FLAG_PEER_LIVENESS ((uint32_t)(1u << 2))
 #define SLC_IPC_FLAG_EVENTFD_WAKE  ((uint32_t)(1u << 3))
+#define SLC_IPC_FLAG_URING_FUTEX   ((uint32_t)(1u << 4))
+
+/* ShmBufDesc flags */
+#define SLC_IPC_BUF_FLAG_READONLY      ((uint32_t)(1u << 0))
+#define SLC_IPC_BUF_FLAG_DLPACK_TENSOR ((uint32_t)(1u << 1))
+#define SLC_IPC_BUF_FLAG_ARROW_IPC     ((uint32_t)(1u << 2))
 
 /* ShmRingHeader::liveness_flags bitmask */
 #define SLC_IPC_LIVENESS_PRODUCER_REGISTERED ((uint32_t)(1u << 0))
@@ -191,6 +198,78 @@ SLUICE_IPC_API slc_err_t slc_ipc_ring_mark_peer_dead(
     slc_ipc_ring_t ring, uint32_t role);
 
 SLUICE_IPC_API slc_err_t slc_ipc_ring_reset_epoch(slc_ipc_ring_t ring);
+
+/* ---- SLUICE_IPC_1.1 Shared-Memory Slab Pool (10 symbols -> 39 total) ---- */
+
+typedef struct slc_ipc_slab_s* slc_ipc_slab_t;
+
+/* 24-byte cross-language zero-copy buffer descriptor (exact match with ShmBufDesc) */
+typedef struct slc_ipc_buf_desc_s {
+    uint32_t pool_id;
+    uint32_t slot_idx;
+    uint32_t generation;
+    uint32_t flags;
+    uint32_t offset;
+    uint32_t length;
+} slc_ipc_buf_desc_t;
+
+typedef struct slc_ipc_slab_config_s {
+    uint32_t struct_size;
+    uint32_t pool_id;
+    uint32_t slot_bytes;
+    uint32_t slot_count;
+    uint32_t flags;
+    uint32_t reserved;
+} slc_ipc_slab_config_t;
+
+typedef struct slc_ipc_slab_stats_s {
+    uint32_t struct_size;
+    uint32_t pool_id;
+    uint32_t slot_bytes;
+    uint32_t slot_count;
+    uint32_t active_slots;
+    uint32_t reserved;
+    uint64_t epoch;
+    uint64_t alloc_count;
+    uint64_t release_count;
+    uint64_t reclaim_count;
+} slc_ipc_slab_stats_t;
+
+SLUICE_IPC_API uint64_t slc_ipc_slab_required_bytes(
+    uint32_t slot_bytes, uint32_t slot_count);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_init(
+    void* base, size_t bytes, const slc_ipc_slab_config_t* cfg, slc_ipc_slab_t* out);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_attach(
+    void* base, size_t bytes, slc_ipc_slab_t* out);
+
+SLUICE_IPC_API void slc_ipc_slab_destroy(slc_ipc_slab_t slab);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_try_alloc(
+    slc_ipc_slab_t slab,
+    uint32_t owner_role,
+    uint32_t length,
+    uint32_t flags,
+    slc_ipc_buf_desc_t* out_desc,
+    void** out_ptr);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_resolve(
+    slc_ipc_slab_t slab,
+    const slc_ipc_buf_desc_t* desc,
+    void** out_ptr);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_retain(
+    slc_ipc_slab_t slab, const slc_ipc_buf_desc_t* desc);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_release(
+    slc_ipc_slab_t slab, const slc_ipc_buf_desc_t* desc);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_reclaim_dead_peer(
+    slc_ipc_slab_t slab, uint32_t dead_role, uint32_t* out_reclaimed);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_stats(
+    slc_ipc_slab_t slab, slc_ipc_slab_stats_t* out);
 
 #ifdef __cplusplus
 } /* extern "C" */

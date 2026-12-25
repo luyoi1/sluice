@@ -37,6 +37,7 @@ inline constexpr uint32_t kIpcFlagInitialized  = 1u << 0;
 inline constexpr uint32_t kIpcFlagSharedFutex  = 1u << 1;
 inline constexpr uint32_t kIpcFlagPeerLiveness = 1u << 2;
 inline constexpr uint32_t kIpcFlagEventFdWake  = 1u << 3;
+inline constexpr uint32_t kIpcFlagUringFutex   = 1u << 4;
 
 inline constexpr uint32_t kLivenessProducerRegistered = 1u << 0;
 inline constexpr uint32_t kLivenessConsumerRegistered = 1u << 1;
@@ -56,6 +57,7 @@ struct IpcConfig {
     bool enable_shared_futex = true; ///< Cross-process non-private futex wakeup on Linux.
     bool enable_peer_liveness = true; ///< Advertise Line 3 liveness fields active.
     bool enable_eventfd_wake = false; ///< Advertise external eventfd/pipe wake support.
+    bool enable_uring_futex = false; ///< Advertise Linux 6.7+ IORING_OP_FUTEX_WAIT support.
 };
 
 struct IpcStats {

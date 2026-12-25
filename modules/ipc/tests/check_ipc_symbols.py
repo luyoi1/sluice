@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify libsluice_ipc exports exact 29 slc_ipc_* C99 symbols and 0 Core ABI pollution."""
+"""Verify libsluice_ipc exports exact 39 slc_ipc_* C99 symbols and 0 Core ABI pollution."""
 
 from __future__ import annotations
 
@@ -39,6 +39,16 @@ EXPECTED_IPC_C_SYMBOLS = {
     "slc_ipc_ring_touch_heartbeat",
     "slc_ipc_ring_mark_peer_dead",
     "slc_ipc_ring_reset_epoch",
+    "slc_ipc_slab_required_bytes",
+    "slc_ipc_slab_init",
+    "slc_ipc_slab_attach",
+    "slc_ipc_slab_destroy",
+    "slc_ipc_slab_try_alloc",
+    "slc_ipc_slab_resolve",
+    "slc_ipc_slab_retain",
+    "slc_ipc_slab_release",
+    "slc_ipc_slab_reclaim_dead_peer",
+    "slc_ipc_slab_stats",
 }
 
 
@@ -88,7 +98,7 @@ def main() -> int:
             return 1
 
     print(
-        f"PASS: libsluice_ipc exports exact {len(slc_c_syms)}/29 slc_ipc_* symbols (0 Core ABI pollution)."
+        f"PASS: libsluice_ipc exports exact {len(slc_c_syms)}/{len(EXPECTED_IPC_C_SYMBOLS)} slc_ipc_* symbols (0 Core ABI pollution)."
     )
     return 0
 

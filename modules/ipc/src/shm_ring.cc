@@ -147,7 +147,8 @@ ShmRing::init(std::byte* region_base, std::size_t region_bytes, const IpcConfig&
     hdr->flags = kIpcFlagInitialized |
                  (cfg.enable_shared_futex ? kIpcFlagSharedFutex : 0u) |
                  (cfg.enable_peer_liveness ? kIpcFlagPeerLiveness : 0u) |
-                 (cfg.enable_eventfd_wake ? kIpcFlagEventFdWake : 0u);
+                 (cfg.enable_eventfd_wake ? kIpcFlagEventFdWake : 0u) |
+                 (cfg.enable_uring_futex ? kIpcFlagUringFutex : 0u);
     hdr->reserved0 = 0u;
 
     hdr->write_pos.store(0u, std::memory_order_relaxed);
@@ -171,7 +172,8 @@ ShmRing::init(std::byte* region_base, std::size_t region_bytes, const IpcConfig&
 
     hdr->epoch.store(1u, std::memory_order_release);
 
-    return ShmRing(hdr, region_base + kIpcHeaderBytes, cfg.data_capacity, cfg.enable_shared_futex);
+    const bool shared_futex = cfg.enable_shared_futex || cfg.enable_uring_futex;
+    return ShmRing(hdr, region_base + kIpcHeaderBytes, cfg.data_capacity, shared_futex);
 }
 
 cxx::Expected<ShmRing, cxx::Error>
@@ -220,7 +222,7 @@ ShmRing::attach(std::byte* region_base, std::size_t region_bytes) noexcept {
         return cxx::Error::invalid_arg;
     }
 
-    const bool shared_futex = (flags & kIpcFlagSharedFutex) != 0u;
+    const bool shared_futex = (flags & (kIpcFlagSharedFutex | kIpcFlagUringFutex)) != 0u;
     return ShmRing(hdr, region_base + kIpcHeaderBytes, data_capacity, shared_futex);
 }
 

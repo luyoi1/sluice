@@ -19,9 +19,11 @@ target_sources(sluice_ipc
     PRIVATE
         src/shm_region.cc
         src/shm_ring.cc
+        src/shm_slab.cc
         src/peer_liveness.cc
         src/handshake.cc
         src/wake_channel.cc
+        src/native_wake.cc
         src/ipc_c.cc
 )
 
@@ -249,7 +251,20 @@ if(SLUICE_BUILD_TESTS)
     )
     target_compile_options(test_ipc_trilang_driver PRIVATE ${_slc_ipc_test_opts})
 
-    # Seam 2 Net x IPC integration test (conditionally enabled only when sluice_net is built;
+    # v1.4.0 Contract A & B: ShmSlabPool + ShmCreditLedger + ShmShardedChannel + NativeWakeEvent + ShmRingNetBridge
+    add_executable(test_ipc_slab_and_sharded tests/test_ipc_slab_and_sharded.cc)
+    target_link_libraries(test_ipc_slab_and_sharded PRIVATE Sluice::ipc Threads::Threads)
+    set_target_properties(test_ipc_slab_and_sharded PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_ipc_slab_and_sharded PRIVATE ${_slc_ipc_test_opts})
+    add_test(NAME test_ipc_slab_and_sharded COMMAND test_ipc_slab_and_sharded)
+    set_tests_properties(test_ipc_slab_and_sharded PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
+    _sluice_ipc_set_win_dll_path(test_ipc_slab_and_sharded)
+
+    # Seam 2 Net x IPC integration tests (conditionally enabled only when sluice_net is built;
     # Sluice::ipc itself maintains ZERO link dependency on Sluice::net).
     if(TARGET sluice_net)
         add_executable(test_ipc_net_seam2 tests/test_ipc_net_seam2.cc)
@@ -263,6 +278,18 @@ if(SLUICE_BUILD_TESTS)
         add_test(NAME test_ipc_net_seam2 COMMAND test_ipc_net_seam2)
         set_tests_properties(test_ipc_net_seam2 PROPERTIES LABELS "mod_ipc;mod_net" TIMEOUT 60)
         _sluice_ipc_set_win_dll_path(test_ipc_net_seam2)
+
+        add_executable(test_ipc_uring_futex_64ring tests/test_ipc_uring_futex_64ring.cc)
+        target_link_libraries(test_ipc_uring_futex_64ring PRIVATE Sluice::ipc Sluice::net Threads::Threads)
+        set_target_properties(test_ipc_uring_futex_64ring PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_ipc_uring_futex_64ring PRIVATE ${_slc_ipc_test_opts})
+        add_test(NAME test_ipc_uring_futex_64ring COMMAND test_ipc_uring_futex_64ring)
+        set_tests_properties(test_ipc_uring_futex_64ring PROPERTIES LABELS "mod_ipc;mod_net" TIMEOUT 60)
+        _sluice_ipc_set_win_dll_path(test_ipc_uring_futex_64ring)
     endif()
 
     find_package(Python3 COMPONENTS Interpreter)

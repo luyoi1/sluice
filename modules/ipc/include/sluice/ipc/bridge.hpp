@@ -255,14 +255,13 @@ public:
  * Zero-allocation stateful pump that drains frames from a response ShmRing and submits
  * them to an OrderedCommitter in batches via SLUICE_1.9 complete_batch().
  *
- * When OrderedCommitter returns Error::busy (reorder window full), unsubmitted tail items
- * remain safely buffered in `pending_` without losing frames, and arm_window_watch()
- * registers a non-polling SLUICE_1.9 watch_window_ex() notification on the blocked ordinal.
- *
- * Precondition: because `pump()` flushes `pending_` before reading additional frames from
- * `resp_ring`, callers MUST bound in-flight ordinal reorder skew strictly below
- * `committer.max_reorder_window` (e.g., via `ResourceLane` / `ByteGate` ingress bounding)
- * so an older missing ordinal is not queued behind a future ordinal blocking `pending_[head_]`.
+ * v1.2 Anti-HOL design:
+ * - Maintains `pending_[0..count_)` sorted ascending by `ordinal` (0 heap allocation).
+ * - Even when `pending_[0]` is blocked on the reorder window (`Error::busy`), `pump()`
+ *   continues draining up to `MaxBatch - count_` additional frames from `resp_ring` so
+ *   earlier missing ordinals behind a future ordinal are inserted at index 0 and
+ *   immediately unblock OrderedCommitter progress.
+ * - `next_blocked_ordinal()` and `arm_window_watch()` always target `pending_[0]`.
  */
 template <std::size_t MaxBatch = 32u>
 class IpcCommitterPump {
@@ -272,15 +271,16 @@ class IpcCommitterPump {
 public:
     IpcCommitterPump() noexcept = default;
 
-    [[nodiscard]] bool has_pending() const noexcept { return head_ < tail_; }
-    [[nodiscard]] std::size_t pending_count() const noexcept { return tail_ - head_; }
+    [[nodiscard]] bool has_pending() const noexcept { return count_ > 0u; }
+    [[nodiscard]] std::size_t pending_count() const noexcept { return count_; }
+    [[nodiscard]] static constexpr std::size_t pending_capacity() noexcept { return MaxBatch; }
 
-    /// Ordinal of the first buffered item blocked on the committer reorder window.
+    /// Smallest buffered ordinal currently blocked on the committer reorder window.
     [[nodiscard]] uint64_t next_blocked_ordinal() const noexcept {
-        return has_pending() ? pending_[head_].ordinal : 0u;
+        return has_pending() ? pending_[0].ordinal : 0u;
     }
 
-    /// Drain pending items (if any) and up to `MaxBatch` new frames from `resp_ring`,
+    /// Drain pending items (if any) and up to `MaxBatch - count_` new frames from `resp_ring`,
     /// converting each frame via `make_artifact(const IpcEnvelope&, Span<const std::byte>)`
     /// -> `cxx::Expected<void*, cxx::Error>`, then submit via SLUICE_1.9 complete_batch().
     template <typename ArtifactFactory>
@@ -289,24 +289,24 @@ public:
         cxx::OrderedCommitter& committer,
         ArtifactFactory&& make_artifact) noexcept {
         IpcPumpResult result{};
+        bool saw_busy = false;
 
-        // 1. Flush any previously buffered items first.
-        if (head_ < tail_) {
+        // 1. Flush any previously buffered lowest ordinals first to free buffer slots.
+        if (count_ > 0u) {
             const cxx::Status flush_st = flush_pending(committer, result);
             if (!flush_st) {
                 if (flush_st.error() == cxx::Error::busy) {
-                    result.window_full = true;
-                    result.pending_remaining = tail_ - head_;
-                    return result;
+                    saw_busy = true;
+                } else {
+                    return flush_st.error();
                 }
-                return flush_st.error();
             }
         }
 
-        // 2. Collect a fresh batch from resp_ring (head_ == tail_ == 0 here).
-        head_ = 0u;
-        tail_ = 0u;
-        while (tail_ < MaxBatch) {
+        // 2. Anti-HOL drain: continue reading from resp_ring while pending_ has room so
+        //    earlier missing ordinals behind a blocked future ordinal can leapfrog to index 0.
+        std::size_t newly_read = 0u;
+        while (count_ < MaxBatch) {
             auto fv_exp = resp_ring.try_peek();
             if (!fv_exp.has_value()) {
                 if (fv_exp.error() == cxx::Error::busy) {
@@ -333,30 +333,33 @@ public:
             PendingItem item{};
             item.ordinal = env_exp->ordinal;
             item.artifact = *art_exp;
-            pending_[tail_++] = item;
+            insert_sorted(item);
             resp_ring.consume(fv);
             ++result.frames_read;
+            ++newly_read;
         }
 
-        // 3. Submit collected batch under a single OrderedCommitter lock acquisition.
-        if (head_ < tail_) {
+        // 3. Submit sorted pending items if new items arrived or step 1 did not hit busy.
+        if (count_ > 0u && (newly_read > 0u || !saw_busy)) {
             const cxx::Status sub_st = flush_pending(committer, result);
             if (!sub_st) {
                 if (sub_st.error() == cxx::Error::busy) {
                     result.window_full = true;
-                    result.pending_remaining = tail_ - head_;
+                    result.pending_remaining = count_;
                     return result;
                 }
                 return sub_st.error();
             }
+        } else if (count_ > 0u && saw_busy) {
+            result.window_full = true;
         }
 
-        result.pending_remaining = tail_ - head_;
+        result.pending_remaining = count_;
         return result;
     }
 
 #if defined(SLC_ABI_VERSION_1_9)
-    /// Arm a SLUICE_1.9 multi-slot window watch for the first buffered blocked ordinal.
+    /// Arm a SLUICE_1.9 multi-slot window watch for the smallest buffered blocked ordinal.
     [[nodiscard]] cxx::Expected<cxx::WindowWatchResult, cxx::Error> arm_window_watch(
         cxx::OrderedCommitter& committer,
         cxx::CqRef cq,
@@ -366,7 +369,7 @@ public:
         if (!has_pending()) {
             return cxx::WindowWatchResult{true, 0u};
         }
-        return committer.watch_window_ex(pending_[head_].ordinal, cq, node, user_ctx, user_tag);
+        return committer.watch_window_ex(pending_[0].ordinal, cq, node, user_ctx, user_tag);
     }
 
     [[nodiscard]] cxx::Expected<cxx::WindowWatchResult, cxx::Error> arm_window_watch(
@@ -382,11 +385,10 @@ public:
     /// Release any unsubmitted buffered artifacts via `destroy_fn` (e.g. on teardown/cancel).
     template <typename DestroyFn>
     void discard_pending(DestroyFn&& destroy_fn) noexcept {
-        for (std::size_t i = head_; i < tail_; ++i) {
+        for (std::size_t i = 0u; i < count_; ++i) {
             destroy_fn(pending_[i].artifact);
         }
-        head_ = 0u;
-        tail_ = 0u;
+        count_ = 0u;
     }
 
 private:
@@ -399,36 +401,45 @@ private:
     };
 #endif
 
+    void insert_sorted(const PendingItem& item) noexcept {
+        std::size_t pos = count_;
+        while (pos > 0u && pending_[pos - 1u].ordinal > item.ordinal) {
+            pending_[pos] = pending_[pos - 1u];
+            --pos;
+        }
+        pending_[pos] = item;
+        ++count_;
+    }
+
     [[nodiscard]] cxx::Status flush_pending(
         cxx::OrderedCommitter& committer, IpcPumpResult& result) noexcept {
         std::size_t submitted = 0u;
-        const std::size_t count = tail_ - head_;
 #if defined(SLC_ABI_VERSION_1_9)
         const cxx::Status st = committer.complete_batch(
-            cxx::Span<const slc_committer_batch_item_t>(pending_ + head_, count), submitted);
+            cxx::Span<const slc_committer_batch_item_t>(pending_, count_), submitted);
 #else
         cxx::Status st = cxx::Status::ok();
-        for (std::size_t i = 0u; i < count; ++i) {
-            const auto& it = pending_[head_ + i];
-            st = committer.try_submit(it.ordinal, it.artifact);
+        for (std::size_t i = 0u; i < count_; ++i) {
+            st = committer.try_submit(pending_[i].ordinal, pending_[i].artifact);
             if (!st) {
                 break;
             }
             ++submitted;
         }
 #endif
-        head_ += submitted;
-        result.committed += submitted;
-        if (head_ == tail_) {
-            head_ = 0u;
-            tail_ = 0u;
+        if (submitted > 0u) {
+            result.committed += submitted;
+            const std::size_t remaining = count_ - submitted;
+            for (std::size_t i = 0u; i < remaining; ++i) {
+                pending_[i] = pending_[i + submitted];
+            }
+            count_ = remaining;
         }
         return st;
     }
 
     PendingItem pending_[MaxBatch]{};
-    std::size_t head_ = 0u;
-    std::size_t tail_ = 0u;
+    std::size_t count_ = 0u;
 };
 
 } // namespace ipc

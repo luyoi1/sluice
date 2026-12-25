@@ -22,6 +22,7 @@
 #  include <windows.h>
 #else
 #  include <time.h>
+#  include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -143,7 +144,10 @@ ShmRing::init(std::byte* region_base, std::size_t region_bytes, const IpcConfig&
     hdr->header_bytes = kIpcHeaderBytes;
     hdr->data_capacity = cfg.data_capacity;
     hdr->data_mask = cfg.data_capacity - 1u;
-    hdr->flags = kIpcFlagInitialized | (cfg.enable_shared_futex ? kIpcFlagSharedFutex : 0u);
+    hdr->flags = kIpcFlagInitialized |
+                 (cfg.enable_shared_futex ? kIpcFlagSharedFutex : 0u) |
+                 (cfg.enable_peer_liveness ? kIpcFlagPeerLiveness : 0u) |
+                 (cfg.enable_eventfd_wake ? kIpcFlagEventFdWake : 0u);
     hdr->reserved0 = 0u;
 
     hdr->write_pos.store(0u, std::memory_order_relaxed);
@@ -157,6 +161,13 @@ ShmRing::init(std::byte* region_base, std::size_t region_bytes, const IpcConfig&
     hdr->consumer_wake_seq.store(0u, std::memory_order_relaxed);
     hdr->frames_consumed.store(0u, std::memory_order_relaxed);
     hdr->bytes_consumed.store(0u, std::memory_order_relaxed);
+
+    hdr->producer_pid.store(0u, std::memory_order_relaxed);
+    hdr->consumer_pid.store(0u, std::memory_order_relaxed);
+    hdr->producer_heartbeat_ns.store(0u, std::memory_order_relaxed);
+    hdr->consumer_heartbeat_ns.store(0u, std::memory_order_relaxed);
+    hdr->reset_gen.store(0u, std::memory_order_relaxed);
+    hdr->liveness_flags.store(0u, std::memory_order_relaxed);
 
     hdr->epoch.store(1u, std::memory_order_release);
 
@@ -221,6 +232,44 @@ void ShmRing::notify_consumer_wake() noexcept {
     wake_seq_word(hdr_->consumer_wake_seq);
 }
 
+void ShmRing::notify_wake_fd() noexcept {
+#if defined(__linux__)
+    if (wake_write_fd_ < 0) {
+        return;
+    }
+    const uint64_t one = 1u;
+    ssize_t rc = 0;
+    do {
+        rc = ::write(wake_write_fd_, &one, sizeof(one));
+    } while (rc < 0 && errno == EINTR);
+    (void)rc;
+#elif !defined(_WIN32)
+    if (wake_write_fd_ < 0) {
+        return;
+    }
+    const uint8_t b = 1u;
+    ssize_t rc = 0;
+    do {
+        rc = ::write(wake_write_fd_, &b, sizeof(b));
+    } while (rc < 0 && errno == EINTR);
+    (void)rc;
+#endif
+}
+
+cxx::Status ShmRing::set_wake_fds(int wake_write_fd, int wake_read_fd) noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+#if defined(_WIN32)
+    if (wake_write_fd >= 0 || wake_read_fd >= 0) {
+        return cxx::Error::invalid_arg;
+    }
+#endif
+    wake_write_fd_ = wake_write_fd;
+    wake_read_fd_ = wake_read_fd;
+    return cxx::Status::ok();
+}
+
 void ShmRing::close_producer() noexcept {
     if (!valid()) {
         return;
@@ -231,6 +280,9 @@ void ShmRing::close_producer() noexcept {
         if ((hdr_->producer_wake_seq.load(std::memory_order_relaxed) & 1u) != 0u) {
             notify_producer_wake();
         }
+    }
+    if (SLUICE_IPC_UNLIKELY(wake_write_fd_ >= 0)) {
+        notify_wake_fd();
     }
 }
 
@@ -244,6 +296,9 @@ void ShmRing::close_consumer() noexcept {
         if ((hdr_->consumer_wake_seq.load(std::memory_order_relaxed) & 1u) != 0u) {
             notify_consumer_wake();
         }
+    }
+    if (SLUICE_IPC_UNLIKELY(wake_write_fd_ >= 0)) {
+        notify_wake_fd();
     }
 }
 
@@ -383,6 +438,82 @@ cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns)
     }
 }
 
+cxx::Status ShmRing::register_peer(PeerRole role, uint32_t pid) noexcept {
+    if (!valid() || pid == 0u) {
+        return cxx::Error::invalid_arg;
+    }
+    if (role == PeerRole::producer) {
+        hdr_->producer_pid.store(pid, std::memory_order_release);
+        hdr_->liveness_flags.fetch_or(kLivenessProducerRegistered, std::memory_order_acq_rel);
+        return cxx::Status::ok();
+    }
+    if (role == PeerRole::consumer) {
+        hdr_->consumer_pid.store(pid, std::memory_order_release);
+        hdr_->liveness_flags.fetch_or(kLivenessConsumerRegistered, std::memory_order_acq_rel);
+        return cxx::Status::ok();
+    }
+    return cxx::Error::invalid_arg;
+}
+
+cxx::Status ShmRing::touch_heartbeat(PeerRole role, uint64_t now_ns) noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+    if (role == PeerRole::producer) {
+        hdr_->producer_heartbeat_ns.store(now_ns, std::memory_order_release);
+        return cxx::Status::ok();
+    }
+    if (role == PeerRole::consumer) {
+        hdr_->consumer_heartbeat_ns.store(now_ns, std::memory_order_release);
+        return cxx::Status::ok();
+    }
+    return cxx::Error::invalid_arg;
+}
+
+cxx::Status ShmRing::mark_peer_dead(PeerRole role) noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+    if (role == PeerRole::producer) {
+        hdr_->liveness_flags.fetch_or(kLivenessProducerDead, std::memory_order_acq_rel);
+        close_producer();
+        return cxx::Status::ok();
+    }
+    if (role == PeerRole::consumer) {
+        hdr_->liveness_flags.fetch_or(kLivenessConsumerDead, std::memory_order_acq_rel);
+        close_consumer();
+        return cxx::Status::ok();
+    }
+    return cxx::Error::invalid_arg;
+}
+
+cxx::Status ShmRing::reset_epoch() noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+    hdr_->write_pos.store(0u, std::memory_order_relaxed);
+    hdr_->producer_closed.store(0u, std::memory_order_relaxed);
+    hdr_->producer_wake_seq.store(0u, std::memory_order_relaxed);
+    hdr_->frames_committed.store(0u, std::memory_order_relaxed);
+    hdr_->bytes_committed.store(0u, std::memory_order_relaxed);
+
+    hdr_->read_pos.store(0u, std::memory_order_relaxed);
+    hdr_->consumer_closed.store(0u, std::memory_order_relaxed);
+    hdr_->consumer_wake_seq.store(0u, std::memory_order_relaxed);
+    hdr_->frames_consumed.store(0u, std::memory_order_relaxed);
+    hdr_->bytes_consumed.store(0u, std::memory_order_relaxed);
+
+    hdr_->producer_pid.store(0u, std::memory_order_relaxed);
+    hdr_->consumer_pid.store(0u, std::memory_order_relaxed);
+    hdr_->producer_heartbeat_ns.store(0u, std::memory_order_relaxed);
+    hdr_->consumer_heartbeat_ns.store(0u, std::memory_order_relaxed);
+    hdr_->liveness_flags.store(0u, std::memory_order_relaxed);
+
+    hdr_->reset_gen.fetch_add(1u, std::memory_order_relaxed);
+    hdr_->epoch.fetch_add(1u, std::memory_order_release);
+    return cxx::Status::ok();
+}
+
 cxx::Expected<IpcStats, cxx::Error> ShmRing::stats() const noexcept {
     if (!valid()) {
         return cxx::Error::invalid_arg;
@@ -399,6 +530,12 @@ cxx::Expected<IpcStats, cxx::Error> ShmRing::stats() const noexcept {
     s.frames_consumed = hdr_->frames_consumed.load(std::memory_order_relaxed);
     s.bytes_consumed = hdr_->bytes_consumed.load(std::memory_order_relaxed);
     s.epoch = hdr_->epoch.load(std::memory_order_acquire);
+    s.producer_heartbeat_ns = hdr_->producer_heartbeat_ns.load(std::memory_order_acquire);
+    s.consumer_heartbeat_ns = hdr_->consumer_heartbeat_ns.load(std::memory_order_acquire);
+    s.producer_pid = hdr_->producer_pid.load(std::memory_order_acquire);
+    s.consumer_pid = hdr_->consumer_pid.load(std::memory_order_acquire);
+    s.reset_gen = hdr_->reset_gen.load(std::memory_order_acquire);
+    s.liveness_flags = hdr_->liveness_flags.load(std::memory_order_acquire);
     s.producer_closed = hdr_->producer_closed.load(std::memory_order_acquire) != 0u;
     s.consumer_closed = hdr_->consumer_closed.load(std::memory_order_acquire) != 0u;
     return s;

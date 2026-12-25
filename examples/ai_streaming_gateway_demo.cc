@@ -311,6 +311,15 @@ int main(int argc, char** argv) {
     ShmRing resp_prod = std::move(*resp_prod_exp);
     ShmRing resp_cons = std::move(*resp_cons_exp);
 
+    const uint32_t self_pid = PeerLivenessProbe::current_pid();
+    if (self_pid != 0u) {
+        check(req_prod.register_peer(PeerRole::producer, self_pid).has_value() &&
+                  req_cons.register_peer(PeerRole::consumer, self_pid).has_value() &&
+                  resp_prod.register_peer(PeerRole::producer, self_pid).has_value() &&
+                  resp_cons.register_peer(PeerRole::consumer, self_pid).has_value(),
+              "ShmRing::register_peer");
+    }
+
     // 4. SLUICE_1.9 OrderedCommitter + CompletionQueue for watch_window_ex
     CqWaiter cq_waiter{};
     CqConfig cq_cfg{};

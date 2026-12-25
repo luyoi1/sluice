@@ -30,9 +30,12 @@ ALLOWED_SLUICE_HEADERS = {
 HEADER_RANK = {
     "sluice/ipc/config.hpp": 0,
     "sluice/ipc/shm_region.hpp": 1,
+    "sluice/ipc/peer_liveness.hpp": 1,
+    "sluice/ipc/handshake.hpp": 1,
     "sluice/ipc/shm_ring.hpp": 2,
     "sluice/ipc/bridge.hpp": 3,
-    "sluice/ipc.hpp": 4,
+    "sluice/ipc/committer_pump.hpp": 4,
+    "sluice/ipc.hpp": 5,
 }
 
 FORBIDDEN_KEYWORDS = re.compile(

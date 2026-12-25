@@ -19,7 +19,27 @@ target_sources(sluice_ipc
     PRIVATE
         src/shm_region.cc
         src/shm_ring.cc
+        src/peer_liveness.cc
+        src/handshake.cc
+        src/wake_channel.cc
+        src/ipc_c.cc
 )
+
+if(SLUICE_BUILD_SHARED)
+    if(WIN32 AND MSVC)
+        target_sources(sluice_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice_ipc.def")
+        set_property(TARGET sluice_ipc APPEND PROPERTY
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice_ipc.def"
+        )
+    elseif(UNIX AND NOT APPLE)
+        target_link_options(sluice_ipc PRIVATE
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice_ipc.lds"
+        )
+        set_property(TARGET sluice_ipc APPEND PROPERTY
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/sluice_ipc.lds"
+        )
+    endif()
+endif()
 
 target_include_directories(sluice_ipc
     PUBLIC
@@ -189,6 +209,36 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_ipc_fuzz_shm_ring PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
     _sluice_ipc_set_win_dll_path(test_ipc_fuzz_shm_ring)
 
+    # Pure C99 (-std=c99 -Wall -Wextra -Werror) ABI & 29-symbol contract test
+    add_executable(test_ipc_c99 tests/test_ipc_c99.c)
+    target_link_libraries(test_ipc_c99 PRIVATE Sluice::ipc)
+    set_target_properties(test_ipc_c99 PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(test_ipc_c99 PRIVATE /W4 /WX /utf-8)
+    else()
+        target_compile_options(test_ipc_c99 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME test_ipc_c99 COMMAND test_ipc_c99)
+    set_tests_properties(test_ipc_c99 PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
+    _sluice_ipc_set_win_dll_path(test_ipc_c99)
+
+    # v1.2.0 Line 3 liveness, OS SIGKILL probe, SCM_RIGHTS handshake, eventfd wake, Anti-HOL pump
+    add_executable(test_ipc_v120 tests/test_ipc_v120.cc)
+    target_link_libraries(test_ipc_v120 PRIVATE Sluice::ipc Threads::Threads)
+    set_target_properties(test_ipc_v120 PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_ipc_v120 PRIVATE ${_slc_ipc_test_opts})
+    add_test(NAME test_ipc_v120 COMMAND test_ipc_v120)
+    set_tests_properties(test_ipc_v120 PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
+    _sluice_ipc_set_win_dll_path(test_ipc_v120)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(
@@ -205,5 +255,16 @@ if(SLUICE_BUILD_TESTS)
                     --run-self-test
         )
         set_tests_properties(test_ipc_formal_ring PROPERTIES LABELS "mod_ipc" TIMEOUT 30)
+
+        if(SLUICE_BUILD_SHARED AND UNIX)
+            add_test(
+                NAME test_ipc_symbols
+                COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ipc_symbols.py"
+                        --ipc-lib "$<TARGET_FILE:sluice_ipc>"
+                        --core-lib "$<TARGET_FILE:sluice>"
+            )
+            set_tests_properties(test_ipc_symbols PROPERTIES LABELS "mod_ipc" TIMEOUT 30)
+        endif()
     endif()
 endif()

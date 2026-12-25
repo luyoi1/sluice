@@ -48,9 +48,16 @@ struct alignas(64) ShmRingHeader {
     std::atomic<uint64_t> bytes_consumed;
     uint8_t pad2[32];
 
-    // Line 3 [192..256): extension / epoch line
-    std::atomic<uint64_t> epoch;
-    uint8_t pad3[56];
+    // Line 3 [192..256): cold extension / epoch / peer liveness line
+    // INVARIANT: NEVER touched by try_reserve / commit / try_peek / consume hot paths.
+    std::atomic<uint64_t> epoch;                 // [192..200)
+    std::atomic<uint32_t> producer_pid;          // [200..204)
+    std::atomic<uint32_t> consumer_pid;          // [204..208)
+    std::atomic<uint64_t> producer_heartbeat_ns; // [208..216)
+    std::atomic<uint64_t> consumer_heartbeat_ns; // [216..224)
+    std::atomic<uint32_t> reset_gen;             // [224..228)
+    std::atomic<uint32_t> liveness_flags;        // [228..232)
+    uint8_t pad3_reserved[24];                   // [232..256) reserved for v1.4.0, must be 0
 };
 
 static_assert(sizeof(ShmRingHeader) == kIpcHeaderBytes,
@@ -63,6 +70,20 @@ static_assert(offsetof(ShmRingHeader, read_pos) == 128u,
               "ShmRingHeader::read_pos must start at cache line 2 (offset 128)");
 static_assert(offsetof(ShmRingHeader, epoch) == 192u,
               "ShmRingHeader::epoch must start at cache line 3 (offset 192)");
+static_assert(offsetof(ShmRingHeader, producer_pid) == 200u,
+              "ShmRingHeader::producer_pid must be at offset 200");
+static_assert(offsetof(ShmRingHeader, consumer_pid) == 204u,
+              "ShmRingHeader::consumer_pid must be at offset 204");
+static_assert(offsetof(ShmRingHeader, producer_heartbeat_ns) == 208u,
+              "ShmRingHeader::producer_heartbeat_ns must be at offset 208");
+static_assert(offsetof(ShmRingHeader, consumer_heartbeat_ns) == 216u,
+              "ShmRingHeader::consumer_heartbeat_ns must be at offset 216");
+static_assert(offsetof(ShmRingHeader, reset_gen) == 224u,
+              "ShmRingHeader::reset_gen must be at offset 224");
+static_assert(offsetof(ShmRingHeader, liveness_flags) == 228u,
+              "ShmRingHeader::liveness_flags must be at offset 228");
+static_assert(offsetof(ShmRingHeader, pad3_reserved) == 232u,
+              "ShmRingHeader::pad3_reserved must be at offset 232");
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "std::atomic<uint64_t> must be lock-free for cross-process IPC");
 static_assert(std::atomic<uint32_t>::is_always_lock_free,
@@ -242,6 +263,9 @@ public:
                 notify_producer_wake();
             }
         }
+        if (SLUICE_IPC_UNLIKELY(wake_write_fd_ >= 0)) {
+            notify_wake_fd();
+        }
     }
 
     /// Consumer: peek the next contiguous frame without copying.
@@ -341,6 +365,9 @@ public:
                 notify_consumer_wake();
             }
         }
+        if (SLUICE_IPC_UNLIKELY(wake_write_fd_ >= 0)) {
+            notify_wake_fd();
+        }
     }
 
     /// Producer: signal EOF to consumer and wake any blocked wait_readable().
@@ -358,6 +385,32 @@ public:
     [[nodiscard]] SLUICE_IPC_API cxx::Status
     wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns) noexcept;
 
+    /// Attach process-local non-blocking wake fds (e.g. Linux eventfd or POSIX pipe)
+    /// triggered independently on commit/consume/close. Pass -1 to detach.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    set_wake_fds(int wake_write_fd, int wake_read_fd) noexcept;
+
+    [[nodiscard]] int wake_write_fd() const noexcept { return wake_write_fd_; }
+    [[nodiscard]] int wake_read_fd() const noexcept { return wake_read_fd_; }
+
+    /// Cold-path Line 3 peer registration (stores OS PID and sets Registered bit).
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    register_peer(PeerRole role, uint32_t pid) noexcept;
+
+    /// Cold-path Line 3 monotonic heartbeat timestamp update (nanoseconds).
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    touch_heartbeat(PeerRole role, uint64_t now_ns) noexcept;
+
+    /// Cold-path peer crash handler: marks Dead bit in Line 3 and closes that side
+    /// to wake any blocked waiters with Error::engine_closing.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    mark_peer_dead(PeerRole role) noexcept;
+
+    /// Cold-path caller-quiesced orphan recovery: clears ring pointers, closed bits,
+    /// wake sequences, counters, and all Line 3 peer metadata, then increments
+    /// reset_gen and release-increments epoch so the ShmRegion can be reused safely.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status reset_epoch() noexcept;
+
     /// Capture a point-in-time statistics snapshot.
     [[nodiscard]] SLUICE_IPC_API cxx::Expected<IpcStats, cxx::Error> stats() const noexcept;
 
@@ -367,12 +420,15 @@ private:
 
     SLUICE_IPC_API void notify_producer_wake() noexcept;
     SLUICE_IPC_API void notify_consumer_wake() noexcept;
+    SLUICE_IPC_API void notify_wake_fd() noexcept;
 
     ShmRingHeader* hdr_ = nullptr;
     std::byte* data_ = nullptr;
     uint64_t capacity_ = 0u;
     uint64_t mask_ = 0u;
     bool shared_futex_ = false;
+    int wake_write_fd_ = -1;
+    int wake_read_fd_ = -1;
 };
 
 } // namespace ipc

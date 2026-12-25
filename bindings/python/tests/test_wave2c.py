@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import gc
 import os
 import struct
 import sys
 import threading
 import time
+from typing import Any
 import unittest
 import weakref
 
@@ -272,6 +274,200 @@ class TestWave2C_SLUICE19(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_nb8_win32_relay_shard_wait_failed_isolates_bad_slot(self) -> None:
+        """NB-8 regression: WAIT_FAILED isolates only the invalid handle and keeps healthy CQs running."""
+        from sluice.asyncio import _Win32ProactorRelayShard
+
+        class _FakeWintypes:
+            HANDLE = ctypes.c_void_p
+
+        class _FakeCq:
+            closed = False
+
+        class _FakeOwner:
+            def __init__(self) -> None:
+                self._cq = _FakeCq()
+                self.closed = False
+                self.readable_event = threading.Event()
+                self.readable_count = 0
+
+            def _on_readable(self) -> None:
+                self.readable_count += 1
+                self.readable_event.set()
+
+        class _FakeLoop:
+            def is_closed(self) -> bool:
+                return False
+
+            def call_soon_threadsafe(self, cb: Any, *args: Any) -> None:
+                cb(*args)
+
+        class _FakeWinState:
+            def __init__(self) -> None:
+                self.cond = threading.Condition()
+                self.next_handle = 1000
+                self.signaled: set[int] = set()
+                self.invalid: set[int] = set()
+                self.closed: list[int] = []
+                self.waiting_count = 0
+
+            def alloc_handle(self) -> int:
+                with self.cond:
+                    h = self.next_handle
+                    self.next_handle += 1
+                    return h
+
+            def set_event(self, h: int) -> int:
+                with self.cond:
+                    self.signaled.add(int(h))
+                    self.cond.notify_all()
+                return 1
+
+            def reset_event(self, h: int) -> int:
+                with self.cond:
+                    self.signaled.discard(int(h))
+                return 1
+
+            def close_handle(self, h: int) -> int:
+                with self.cond:
+                    self.closed.append(int(h))
+                return 1
+
+            def invalidate(self, h: int) -> None:
+                with self.cond:
+                    self.invalid.add(int(h))
+                    self.cond.notify_all()
+
+            def wait_for_multiple(
+                self, n: int, handles: Any, _wait_all: bool, timeout: int
+            ) -> int:
+                hs = [int(handles[i]) for i in range(int(n))]
+                with self.cond:
+                    if timeout == 0:
+                        for i, h in enumerate(hs):
+                            if h in self.invalid:
+                                return 0xFFFFFFFF
+                            if h in self.signaled:
+                                return i
+                        return 0x00000102
+                    self.waiting_count += 1
+                    self.cond.notify_all()
+                    while True:
+                        if any(h in self.invalid for h in hs):
+                            return 0xFFFFFFFF
+                        for i, h in enumerate(hs):
+                            if h in self.signaled:
+                                return i
+                        self.cond.wait(timeout=0.5)
+
+        class _FakeWs2:
+            def __init__(self, st: _FakeWinState) -> None:
+                self._st = st
+
+            def WSACreateEvent(self) -> int:
+                return self._st.alloc_handle()
+
+            def WSAEventSelect(self, _sock: int, _ev: Any, _flags: int) -> int:
+                return 0
+
+            def WSAResetEvent(self, ev: int) -> int:
+                return self._st.reset_event(ev)
+
+            def WSACloseEvent(self, ev: int) -> int:
+                return self._st.close_handle(ev)
+
+        class _FakeK32:
+            def __init__(self, st: _FakeWinState) -> None:
+                self._st = st
+
+            def CreateEventW(
+                self, _sa: Any, _manual: bool, _init: bool, _name: Any
+            ) -> int:
+                return self._st.alloc_handle()
+
+            def SetEvent(self, ev: int) -> int:
+                return self._st.set_event(ev)
+
+            def ResetEvent(self, ev: int) -> int:
+                return self._st.reset_event(ev)
+
+            def CloseHandle(self, ev: int) -> int:
+                return self._st.close_handle(ev)
+
+            def WaitForMultipleObjects(
+                self, n: int, handles: Any, wait_all: bool, timeout: int
+            ) -> int:
+                return self._st.wait_for_multiple(n, handles, wait_all, timeout)
+
+        # Case 1: One bad CQ handle triggers WAIT_FAILED; shard isolates only
+        # that slot and continues delivering events to the two healthy CQs.
+        st = _FakeWinState()
+        ws2 = _FakeWs2(st)
+        k32 = _FakeK32(st)
+        shard = _Win32ProactorRelayShard(ctypes, _FakeWintypes, ws2, k32)
+        loop: Any = _FakeLoop()
+        ok1 = _FakeOwner()
+        bad = _FakeOwner()
+        ok2 = _FakeOwner()
+
+        self.assertTrue(shard.try_register(1, 101, loop, ok1))  # type: ignore[arg-type]
+        self.assertTrue(shard.try_register(2, 102, loop, bad))  # type: ignore[arg-type]
+        self.assertTrue(shard.try_register(3, 103, loop, ok2))  # type: ignore[arg-type]
+
+        with shard._lock:
+            ev_ok1 = shard._entries[1].read_ev
+            ev_bad = shard._entries[2].read_ev
+            ev_ok2 = shard._entries[3].read_ev
+            thread = shard._thread
+        self.assertIsNotNone(thread)
+        assert thread is not None
+
+        # Wait until relay loop has entered WaitForMultipleObjects, then corrupt slot 2.
+        with st.cond:
+            st.cond.wait_for(lambda: st.waiting_count >= 1, timeout=2.0)
+        st.invalidate(ev_bad)
+
+        # Signal both healthy CQs; both must still be dispatched!
+        st.set_event(ev_ok1)
+        st.set_event(ev_ok2)
+        self.assertTrue(ok1.readable_event.wait(timeout=2.0))
+        self.assertTrue(ok2.readable_event.wait(timeout=2.0))
+        self.assertEqual(bad.readable_count, 0)
+
+        with shard._lock:
+            self.assertFalse(shard._stopped)
+            self.assertNotIn(2, shard._entries)
+            self.assertIn(1, shard._entries)
+            self.assertIn(3, shard._entries)
+
+        # Isolated handle must NOT have been closed by the relay thread, and
+        # late unregister(2) must return immediately without hanging.
+        self.assertNotIn(ev_bad, st.closed)
+        shard.unregister(2)
+        shard.unregister(1)
+        shard.unregister(3)
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(shard._stopped)
+
+        # Case 2: If ctrl_ev itself becomes invalid, shard unwinds cleanly without spinning.
+        st2 = _FakeWinState()
+        shard2 = _Win32ProactorRelayShard(
+            ctypes, _FakeWintypes, _FakeWs2(st2), _FakeK32(st2)
+        )
+        ctrl_ev2 = shard2._ctrl_ev
+        ok3 = _FakeOwner()
+        self.assertTrue(shard2.try_register(10, 201, loop, ok3))  # type: ignore[arg-type]
+        with shard2._lock:
+            thread2 = shard2._thread
+        assert thread2 is not None
+        with st2.cond:
+            st2.cond.wait_for(lambda: st2.waiting_count >= 1, timeout=2.0)
+        st2.invalidate(ctrl_ev2)
+        thread2.join(timeout=2.0)
+        self.assertFalse(thread2.is_alive())
+        self.assertTrue(shard2._stopped)
+
 
 class TestWave2C_ControlExt(unittest.TestCase):
     def setUp(self) -> None:
@@ -457,6 +653,52 @@ class TestWave2C_ControlExt(unittest.TestCase):
         ac = self.ctrl.AdaptiveConcurrency()
         with self.assertRaises(RuntimeError):
             ac.__init__()
+
+    def test_nb7_dropped_does_not_double_count_deadline_expired(self) -> None:
+        """NB-7 regression: dropped=True sets delta_overloaded=1 only (delta_deadline_expired=0)."""
+        # GradientPolicy: under flat RTT (gradient == 1.0), delta_overloaded=1 suppresses
+        # headroom growth (limit holds at 20) instead of triggering deadline_backoff halving.
+        grad = self.ctrl.GradientPolicy(
+            initial_limit=20,
+            min_limit=2,
+            max_limit=64,
+            smoothing=0.5,
+            min_gradient=0.5,
+        )
+        self.assertEqual(grad.on_sample(2_000_000, 16, False), 20)
+        self.assertEqual(grad.on_sample(2_000_000, 16, True), 20)
+        self.assertGreater(grad.on_sample(2_000_000, 16, False), 20)
+
+        # AdaptiveConcurrency(mode="gradient") must match GradientPolicy dropped=True semantics.
+        ac_grad = self.ctrl.AdaptiveConcurrency(
+            mode="gradient", initial_limit=20, min_limit=2, max_limit=64
+        )
+        self.assertEqual(ac_grad.on_sample(2_000_000, 16, False), 20)
+        self.assertEqual(ac_grad.on_sample(2_000_000, 16, True), 20)
+        self.assertGreater(ac_grad.on_sample(2_000_000, 16, False), 20)
+
+        # AdaptiveConcurrency(mode="aimd") must match AimdPolicy on identical sample sequences.
+        aimd = self.ctrl.AimdPolicy(
+            initial_limit=10, min_limit=2, max_limit=32, target_latency_us=5000.0
+        )
+        ac_aimd = self.ctrl.AdaptiveConcurrency(
+            mode="aimd",
+            initial_limit=10,
+            min_limit=2,
+            max_limit=32,
+            target_latency_us=5000.0,
+        )
+        for rtt_ns, inflight, dropped in [
+            (1_000_000, 8, False),
+            (1_000_000, 8, True),
+            (1_000_000, 8, False),
+            (10_000_000, 8, True),
+        ]:
+            self.assertEqual(
+                ac_aimd.on_sample(rtt_ns, inflight, dropped),
+                aimd.on_sample(rtt_ns, inflight, dropped),
+            )
+
 
 
 class TestWave2C_TelemetryExt(unittest.TestCase):

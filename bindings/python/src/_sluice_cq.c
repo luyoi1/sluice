@@ -101,9 +101,9 @@ static void py_cq_wake_drain_fd(py_cq_wake_ctx_t *w) {
     for (;;) {
         int r = recv((SOCKET)w->rfd, buf, (int)sizeof(buf), 0);
         if (r > 0) {
-            if ((size_t)r < sizeof(buf)) {
-                break;
-            }
+            /* Keep draining until WSAEWOULDBLOCK so WSAEventSelect(FD_READ)
+             * always re-arms reliably even when a short read < 128 bytes
+             * leaves queued bytes or races with WSAResetEvent. */
             continue;
         }
         if (r == SOCKET_ERROR) {

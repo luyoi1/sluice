@@ -35,6 +35,7 @@ HEADER_RANK = {
     "sluice/micro/task.hpp": 1,
     "sluice/micro/deque.hpp": 2,
     "sluice/micro/mpsc_inbox.hpp": 2,
+    "sluice/micro/spsc_queue.hpp": 2,
     "sluice/micro/micro_pool.hpp": 3,
     "sluice/micro/sharded_byte_cache.hpp": 3,
     "sluice/micro/bridge.hpp": 4,

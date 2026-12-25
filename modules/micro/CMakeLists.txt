@@ -123,6 +123,7 @@ if(SLUICE_BUILD_TESTS)
     _sluice_micro_add_test(test_micro_park_stress tests/test_micro_park_stress.cc)
     _sluice_micro_add_test(test_micro_sharded_gate tests/test_micro_sharded_gate.cc)
     _sluice_micro_add_test(test_micro_bridge_safety tests/test_micro_bridge_safety.cc)
+    _sluice_micro_add_test(test_micro_v120_scalability tests/test_micro_v120_scalability.cc)
 
     add_executable(test_micro_fork_guard_no_getpid tests/test_micro_fork_guard_no_getpid.cc)
     target_link_libraries(test_micro_fork_guard_no_getpid PRIVATE Sluice::micro Threads::Threads)
@@ -233,5 +234,13 @@ if(SLUICE_BUILD_TESTS)
                     --run-self-test
         )
         set_tests_properties(test_micro_formal_byte_cache PROPERTIES LABELS "mod_micro" TIMEOUT 30)
+
+        add_test(
+            NAME test_micro_formal_pool_park
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_micro_pool_park.py"
+                    --run-self-test
+        )
+        set_tests_properties(test_micro_formal_pool_park PROPERTIES LABELS "mod_micro" TIMEOUT 30)
     endif()
 endif()

@@ -46,6 +46,7 @@ public:
     [[nodiscard]] int64_t cached_bytes() const noexcept {
         return (owner_ != nullptr && flags_ == 0u) ? static_cast<int64_t>(payload_) : 0;
     }
+    [[nodiscard]] cxx::Status shrink(int64_t new_bytes) noexcept;
     [[nodiscard]] cxx::Status reset() noexcept;
 
 private:

@@ -5,6 +5,7 @@
 #include <sluice/micro/task.hpp>
 #include <sluice/micro/deque.hpp>
 #include <sluice/micro/mpsc_inbox.hpp>
+#include <sluice/micro/spsc_queue.hpp>
 #include <sluice/micro/micro_pool.hpp>
 #include <sluice/micro/sharded_byte_cache.hpp>
 #include <sluice/micro/bridge.hpp>

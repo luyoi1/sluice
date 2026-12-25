@@ -7,7 +7,7 @@ use sluice_sys::*;
 #[test]
 fn test_abi_version_and_err_str() {
     unsafe {
-        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_9);
+        assert_eq!(slc_abi_version(), SLC_ABI_VERSION_1_10);
         let ok_str = CStr::from_ptr(slc_err_str(SLC_OK))
             .to_str()
             .expect("utf8");
@@ -22,7 +22,7 @@ fn test_abi_version_and_err_str() {
 }
 
 #[test]
-fn test_all_100_exports_whitelist_parity_and_linkable() {
+fn test_all_102_exports_whitelist_parity_and_linkable() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let vendor_wl = manifest_dir
         .join("vendor")
@@ -56,7 +56,7 @@ fn test_all_100_exports_whitelist_parity_and_linkable() {
             let sym = trimmed.split_whitespace().next().unwrap();
             symbols.push(sym.to_string());
         }
-        assert_eq!(symbols.len(), 100, "expected 100 exported C symbols");
+        assert_eq!(symbols.len(), 102, "expected 102 exported C symbols");
 
         let mut missing = Vec::new();
         for sym in &symbols {
@@ -71,8 +71,8 @@ fn test_all_100_exports_whitelist_parity_and_linkable() {
         );
     }
 
-    // Force linker resolution of all 100 symbols as function pointers.
-    let ptrs: [usize; 100] = [
+    // Force linker resolution of all 102 symbols as function pointers.
+    let ptrs: [usize; 102] = [
         slc_abi_version as *const () as usize,
         slc_committer_cancel_window_watch as *const () as usize,
         slc_committer_complete_batch as *const () as usize,
@@ -127,6 +127,7 @@ fn test_all_100_exports_whitelist_parity_and_linkable() {
         slc_gate_get_stats as *const () as usize,
         slc_gate_options_init as *const () as usize,
         slc_gate_release as *const () as usize,
+        slc_gate_release_batch as *const () as usize,
         slc_gate_set_budget as *const () as usize,
         slc_gate_shrink_lease as *const () as usize,
         slc_gate_try_acquire as *const () as usize,
@@ -151,6 +152,7 @@ fn test_all_100_exports_whitelist_parity_and_linkable() {
         slc_lane_ops_init as *const () as usize,
         slc_lane_options_init as *const () as usize,
         slc_lane_release_permit as *const () as usize,
+        slc_lane_release_permit_batch as *const () as usize,
         slc_lane_run_async as *const () as usize,
         slc_lane_run_async_ex as *const () as usize,
         slc_lane_run_async_prio as *const () as usize,

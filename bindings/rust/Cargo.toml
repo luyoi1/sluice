@@ -4,6 +4,7 @@ members = [
     "sluice-sys",
     "sluice",
     "sluice-ipc",
+    "sluice-tower",
 ]
 
 [workspace.package]

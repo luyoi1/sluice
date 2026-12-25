@@ -1,4 +1,4 @@
-//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.9`).
+//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.10`).
 
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
@@ -20,6 +20,7 @@ pub const SLC_ABI_VERSION_1_6: u32 = 0x0001_0600;
 pub const SLC_ABI_VERSION_1_7: u32 = 0x0001_0700;
 pub const SLC_ABI_VERSION_1_8: u32 = 0x0001_0800;
 pub const SLC_ABI_VERSION_1_9: u32 = 0x0001_0900;
+pub const SLC_ABI_VERSION_1_10: u32 = 0x0001_0A00;
 
 pub const SLC_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
 pub const SLC_ENGINE_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
@@ -58,6 +59,7 @@ pub const SLC_DEADLINE_MODE_LAZY: u32 = 0;
 pub const SLC_DEADLINE_MODE_ACTIVE: u32 = 1;
 
 pub const SLC_FLAG_LATENCY_HIST: u32 = 1 << 0;
+pub const SLC_FLAG_TRACE_OVERWRITE_OLDEST: u32 = 1 << 1;
 pub const SLC_LANE_FLAG_PERMIT_TOKEN: u32 = 1 << 1;
 pub const SLC_LATENCY_BUCKETS: usize = 24;
 
@@ -186,6 +188,7 @@ pub const SLC_TRACE_FLAG_SKIPPED_CANCELLED: u8 = 1 << 5;
 
 pub const SLC_TRACE_DRAIN_FLAG_MORE: u32 = 1 << 0;
 pub const SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP: u32 = 1 << 1;
+pub const SLC_TRACE_DRAIN_FLAG_OVERWRITTEN: u32 = 1 << 2;
 
 /* --------------------------------------------------------------------------
  * SLUICE_1.7 Timer Constants
@@ -1049,6 +1052,12 @@ extern "C" {
         out_lease: *mut slc_lease_token_t,
     ) -> slc_err_t;
     pub fn slc_gate_release(gate: slc_gate_t, lease: slc_lease_token_t) -> slc_err_t;
+    pub fn slc_gate_release_batch(
+        gate: slc_gate_t,
+        leases: *const slc_lease_token_t,
+        count: usize,
+        out_released: *mut usize,
+    ) -> slc_err_t;
     pub fn slc_gate_shrink_lease(
         gate: slc_gate_t,
         lease: slc_lease_token_t,
@@ -1067,7 +1076,7 @@ extern "C" {
     ) -> slc_err_t;
     pub fn slc_gate_destroy(gate: slc_gate_t) -> slc_err_t;
 
-    // ResourceLane (12)
+    // ResourceLane (13)
     pub fn slc_lane_create(
         eng: slc_engine_t,
         capacity_k: u32,
@@ -1159,6 +1168,12 @@ extern "C" {
         out_op: *mut slc_op_t,
     ) -> slc_err_t;
     pub fn slc_lane_release_permit(lane: slc_lane_t, token: slc_permit_token_t) -> slc_err_t;
+    pub fn slc_lane_release_permit_batch(
+        lane: slc_lane_t,
+        tokens: *const slc_permit_token_t,
+        count: usize,
+        out_released: *mut usize,
+    ) -> slc_err_t;
     pub fn slc_lane_set_limit(
         lane: slc_lane_t,
         new_active_limit: u32,

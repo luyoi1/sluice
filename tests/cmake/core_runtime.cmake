@@ -315,3 +315,18 @@ set_target_properties(test_v110_cxx_sluice_1_9 PROPERTIES
 target_compile_options(test_v110_cxx_sluice_1_9 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
 add_test(NAME test_v110_cxx_sluice_1_9 COMMAND test_v110_cxx_sluice_1_9)
 set_tests_properties(test_v110_cxx_sluice_1_9 PROPERTIES TIMEOUT 90)
+
+# v1.2.0 Core scalability: CQ Z1 split, GroupCore lock-free finish_task, >1024 CPU affinity, SlotLocalPool
+add_executable(test_v120_core_scalability
+    "${PROJECT_SOURCE_DIR}/tests/test_v120_core_scalability.cc"
+)
+target_link_libraries(test_v120_core_scalability PRIVATE Sluice::cxx Threads::Threads)
+target_compile_definitions(test_v120_core_scalability PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+set_target_properties(test_v120_core_scalability PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v120_core_scalability PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+add_test(NAME test_v120_core_scalability COMMAND test_v120_core_scalability)
+set_tests_properties(test_v120_core_scalability PROPERTIES TIMEOUT 90)

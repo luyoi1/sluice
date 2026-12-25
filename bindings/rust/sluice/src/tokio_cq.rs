@@ -275,7 +275,7 @@ use wake_impl::WakeTransport;
  * Pre-allocated heap-stable OpSlot slab
  * -------------------------------------------------------------------------- */
 #[derive(Clone, Copy)]
-enum SlotResult {
+pub(crate) enum SlotResult {
     Gate {
         ec: slc_err_t,
         lease: slc_lease_token_t,
@@ -296,10 +296,12 @@ enum SlotResult {
     },
 }
 
-enum SlotCleanup {
+pub(crate) enum SlotCleanup {
     None,
-    Gate(Arc<GateInner>),
-    Lane(Arc<LaneInner>),
+    #[allow(dead_code)]
+    Gate(Arc<GateInner>, Option<Arc<GroupInner>>),
+    #[allow(dead_code)]
+    Lane(Arc<LaneInner>, Option<Arc<GroupInner>>),
     #[allow(dead_code)]
     Timer(Arc<EngineInner>),
     CommitterWatch {
@@ -310,19 +312,19 @@ enum SlotCleanup {
     GroupDrained(Arc<GroupInner>),
 }
 
-struct OpSlot {
+pub(crate) struct OpSlot {
     // Raw heap allocations to avoid `Box` `noalias` UB while C holds pointers
     // into `slc_op_storage_t` / `slc_cq_node_t`. Freed strictly in `OpSlot::drop`.
     storage: *mut slc_op_storage_t,
     cq_node: *mut slc_cq_node_t,
-    op: slc_op_t,
-    generation: u32,
-    in_use: bool,
-    abandoned: bool,
+    pub(crate) op: slc_op_t,
+    pub(crate) generation: u32,
+    pub(crate) in_use: bool,
+    pub(crate) abandoned: bool,
     cq_done: bool,
     cancelling: bool,
-    waker: Option<Waker>,
-    result: Option<SlotResult>,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) result: Option<SlotResult>,
     cleanup: SlotCleanup,
 }
 
@@ -368,7 +370,7 @@ impl OpSlot {
     }
 
     #[inline]
-    fn encode_tag(idx: usize, generation: u32) -> u64 {
+    pub(crate) fn encode_tag(idx: usize, generation: u32) -> u64 {
         ((generation as u64) << 32) | (idx as u64 & 0xFFFF_FFFF)
     }
 
@@ -378,8 +380,8 @@ impl OpSlot {
     }
 }
 
-struct SlabInner {
-    slots: Vec<OpSlot>,
+pub(crate) struct SlabInner {
+    pub(crate) slots: Vec<OpSlot>,
     free: VecDeque<usize>,
 }
 
@@ -394,7 +396,7 @@ impl SlabInner {
         Self { slots, free }
     }
 
-    fn alloc(
+    pub(crate) fn alloc(
         &mut self,
         cleanup: SlotCleanup,
     ) -> Option<(usize, u32, *mut slc_op_storage_t, *mut slc_cq_node_t)> {
@@ -414,7 +416,7 @@ impl SlabInner {
         Some((idx, gen, storage_ptr, cq_node_ptr))
     }
 
-    fn release_slot(&mut self, idx: usize) {
+    pub(crate) fn release_slot(&mut self, idx: usize) {
         let slot = &mut self.slots[idx];
         slot.in_use = false;
         slot.abandoned = false;
@@ -430,8 +432,8 @@ impl SlabInner {
     }
 }
 
-struct CqSlabInner {
-    cq: slc_cq_t,
+pub(crate) struct CqSlabInner {
+    pub(crate) cq: slc_cq_t,
     // Kept alive until after slc_cq_destroy() returns (Lifetime C).
     // Shared with drain_task so the fd stays valid with no reference cycle.
     wake: Arc<WakeTransport>,
@@ -440,8 +442,8 @@ struct CqSlabInner {
     // retains reusable scratch buffers across drains to avoid per-drain
     // heap allocations.
     drain_mu: Mutex<DrainScratch>,
-    slab: Mutex<SlabInner>,
-    closing: AtomicBool,
+    pub(crate) slab: Mutex<SlabInner>,
+    pub(crate) closing: AtomicBool,
 }
 
 unsafe impl Send for CqSlabInner {}
@@ -609,14 +611,14 @@ impl CqSlabInner {
                                 if slot.abandoned {
                                     // Cancel-vs-grant race: extract resource to release outside lock.
                                     match core::mem::replace(&mut slot.cleanup, SlotCleanup::None) {
-                                        SlotCleanup::Gate(g)
+                                        SlotCleanup::Gate(g, _)
                                             if ev.kind == SLC_CQ_EVENT_GATE
                                                 && ev.op_ec == SLC_OK
                                                 && ev.lease != 0 =>
                                         {
                                             scratch.gate_releases.push((g, ev.lease));
                                         }
-                                        SlotCleanup::Lane(l)
+                                        SlotCleanup::Lane(l, _)
                                             if ev.kind == SLC_CQ_EVENT_LANE_PERMIT
                                                 && ev.op_ec == SLC_OK =>
                                         {
@@ -732,7 +734,7 @@ impl CqSlabInner {
     /// slab lock so `drain_events` cannot reuse `slc_op_storage_t` / `slc_cq_node_t`
     /// while `slc_op_cancel(op)` or `slc_committer_cancel_window_watch()` runs,
     /// then releases any already-drained resource strictly outside the slab lock.
-    fn abandon_and_cancel(&self, idx: usize, gen: u32) {
+    pub(crate) fn abandon_and_cancel(&self, idx: usize, gen: u32) {
         let mut gate_release: Option<(Arc<GateInner>, slc_lease_token_t)> = None;
         let mut lane_release: Option<(Arc<LaneInner>, slc_permit_token_t)> = None;
         let mut watch_to_cancel: Option<(Arc<CommitterInner>, slc_window_watch_token_t)> = None;
@@ -754,7 +756,7 @@ impl CqSlabInner {
                 slot.cq_done = true;
                 let cleanup = core::mem::replace(&mut slot.cleanup, SlotCleanup::None);
                 match (res, cleanup) {
-                    (SlotResult::Gate { ec: SLC_OK, lease }, SlotCleanup::Gate(g))
+                    (SlotResult::Gate { ec: SLC_OK, lease }, SlotCleanup::Gate(g, _))
                         if lease != 0 =>
                     {
                         gate_release = Some((g, lease));
@@ -765,7 +767,7 @@ impl CqSlabInner {
                             permit_token,
                             ..
                         },
-                        SlotCleanup::Lane(l),
+                        SlotCleanup::Lane(l, _),
                     ) if permit_token != 0 => {
                         lane_release = Some((l, permit_token));
                     }
@@ -1023,6 +1025,11 @@ impl TokioCqDriver {
             inner,
             drain_task: Some(drain_task),
         })
+    }
+
+    #[inline]
+    pub(crate) fn inner(&self) -> &Arc<CqSlabInner> {
+        &self.inner
     }
 
     pub fn acquire_lease<'g>(
@@ -1341,7 +1348,7 @@ impl<'g> Future for TokioGateFuture<'g> {
             if self.cq_inner.closing.load(Ordering::Acquire) {
                 Err(SLC_ERR_ENGINE_CLOSING)
             } else if let Some((idx, gen, storage_ptr, _cq_node_ptr)) =
-                slab.alloc(SlotCleanup::Gate(Arc::clone(self.gate.inner())))
+                slab.alloc(SlotCleanup::Gate(Arc::clone(self.gate.inner()), None))
             {
                 slab.slots[idx].waker = Some(cx.waker().clone());
                 Ok((idx, gen, storage_ptr))
@@ -1558,7 +1565,7 @@ impl<'l> Future for TokioLaneFuture<'l> {
             if self.cq_inner.closing.load(Ordering::Acquire) {
                 Err(SLC_ERR_ENGINE_CLOSING)
             } else if let Some((idx, gen, storage_ptr, _cq_node_ptr)) =
-                slab.alloc(SlotCleanup::Lane(Arc::clone(self.lane.inner())))
+                slab.alloc(SlotCleanup::Lane(Arc::clone(self.lane.inner()), None))
             {
                 slab.slots[idx].waker = Some(cx.waker().clone());
                 Ok((idx, gen, storage_ptr))

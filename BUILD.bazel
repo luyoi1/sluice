@@ -1,0 +1,362 @@
+"""Bazel build definitions for Sluice Core and all 6 opt-in modules.
+
+Targets:
+  - //:sluice            Core C99 ABI + C++17/20 headers (static, 0 external deps)
+  - //:sluice_c          Alias for //:sluice (C99 API)
+  - //:sluice_cxx        Alias for //:sluice (C++17 API)
+  - //:sluice_cxx_coro   C++20 coroutine headers on top of //:sluice_cxx
+  - //:sluice_execution  P2300-style sender/receiver headers on top of //:sluice_cxx
+  - //:sluice_telemetry  Opt-in header-only Prometheus/OTLP/Perfetto exporters
+  - //:sluice_control    Opt-in header-only adaptive admission & overload control
+  - //:sluice_coro_ext   Opt-in header-only C++20 coroutine combinators/channels
+  - //:sluice_micro      Opt-in Chase-Lev work-stealing pool & sharded ByteGate cache
+  - //:sluice_net        Opt-in cross-platform async networking (epoll/io_uring/kqueue/IOCP)
+  - //:sluice_ipc        Opt-in shared-memory zero-copy SPSC ring & C99/C++ IPC bridge
+
+Optional backend selectors (zero external skylib dependency):
+  - --define=sluice_net_linux_backend=io_uring  (default on Linux: epoll)
+  - --define=sluice_net_win32_backend=wsapoll   (default on Windows: iocp)
+"""
+
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["LICENSE"])
+
+# ---------------------------------------------------------------------------
+# Platform & backend config_settings
+# ---------------------------------------------------------------------------
+
+config_setting(
+    name = "is_linux",
+    constraint_values = ["@platforms//os:linux"],
+)
+
+config_setting(
+    name = "is_macos",
+    constraint_values = ["@platforms//os:macos"],
+)
+
+config_setting(
+    name = "is_windows",
+    constraint_values = ["@platforms//os:windows"],
+)
+
+config_setting(
+    name = "is_linux_io_uring",
+    constraint_values = ["@platforms//os:linux"],
+    define_values = {"sluice_net_linux_backend": "io_uring"},
+)
+
+config_setting(
+    name = "is_windows_wsapoll",
+    constraint_values = ["@platforms//os:windows"],
+    define_values = {"sluice_net_win32_backend": "wsapoll"},
+)
+
+# ---------------------------------------------------------------------------
+# Common compiler flags (no exceptions, no RTTI, strict warnings)
+# ---------------------------------------------------------------------------
+
+_POSIX_CXX17_COPTS = [
+    "-std=c++17",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fvisibility=hidden",
+    "-fvisibility-inlines-hidden",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+]
+
+_MSVC_CXX17_COPTS = [
+    "/std:c++17",
+    "/EHs-c-",
+    "/GR-",
+    "/D_HAS_EXCEPTIONS=0",
+    "/DWIN32_LEAN_AND_MEAN",
+    "/DNOMINMAX",
+    "/W4",
+    "/wd4324",
+    "/utf-8",
+]
+
+_POSIX_CXX20_COPTS = [
+    "-std=c++20",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-fvisibility=hidden",
+    "-fvisibility-inlines-hidden",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+]
+
+_MSVC_CXX20_COPTS = [
+    "/std:c++20",
+    "/EHs-c-",
+    "/GR-",
+    "/D_HAS_EXCEPTIONS=0",
+    "/DWIN32_LEAN_AND_MEAN",
+    "/DNOMINMAX",
+    "/W4",
+    "/wd4324",
+    "/utf-8",
+]
+
+_CXX17_COPTS = select({
+    ":is_windows": _MSVC_CXX17_COPTS,
+    "//conditions:default": _POSIX_CXX17_COPTS,
+})
+
+_CXX20_COPTS = select({
+    ":is_windows": _MSVC_CXX20_COPTS,
+    "//conditions:default": _POSIX_CXX20_COPTS,
+})
+
+# ---------------------------------------------------------------------------
+# Core runtime (Sluice::sluice / Sluice::c / Sluice::cxx / Sluice::cxx_coro)
+# ---------------------------------------------------------------------------
+
+cc_library(
+    name = "sluice_internal_hdrs",
+    hdrs = glob(["src/**/*.h"]),
+    strip_include_prefix = "src",
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "sluice",
+    srcs = [
+        "src/capi/sluice_c_api.cc",
+        "src/core/byte_gate.cc",
+        "src/core/cgroup_topology.cc",
+        "src/core/completion_queue.cc",
+        "src/core/fork_guard.cc",
+        "src/core/group_core.cc",
+        "src/core/op_state.cc",
+        "src/core/ordered_committer.cc",
+        "src/core/platform_thread.cc",
+        "src/core/priority_pool.cc",
+        "src/core/resource_lane.cc",
+        "src/core/timer_core.cc",
+        "src/core/timer_heap.cc",
+        "src/core/worker_slot.cc",
+    ],
+    hdrs = glob([
+        "include/sluice/**/*.h",
+        "include/sluice/**/*.hpp",
+    ]),
+    copts = _CXX17_COPTS,
+    defines = [
+        "SLC_STATIC=1",
+        "SLUICE_STATIC=1",
+    ],
+    includes = ["include"],
+    linkopts = select({
+        ":is_linux": ["-pthread"],
+        ":is_windows": [],
+        "//conditions:default": ["-pthread"],
+    }),
+    local_defines = select({
+        ":is_windows": [
+            "WIN32_LEAN_AND_MEAN",
+            "NOMINMAX",
+        ],
+        "//conditions:default": [],
+    }),
+    strip_include_prefix = "include",
+    deps = [":sluice_internal_hdrs"],
+)
+
+alias(
+    name = "sluice_c",
+    actual = ":sluice",
+)
+
+alias(
+    name = "sluice_cxx",
+    actual = ":sluice",
+)
+
+cc_library(
+    name = "sluice_cxx_coro",
+    copts = _CXX20_COPTS,
+    deps = [":sluice_cxx"],
+)
+
+cc_library(
+    name = "sluice_execution",
+    copts = _CXX17_COPTS,
+    deps = [":sluice_cxx"],
+)
+
+# ---------------------------------------------------------------------------
+# Opt-in Modules (6 modules, 0 external dependencies)
+# ---------------------------------------------------------------------------
+
+cc_library(
+    name = "sluice_telemetry",
+    hdrs = glob(
+        [
+            "modules/telemetry/include/**/*.hpp",
+            "modules/telemetry/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    includes = ["modules/telemetry/include"],
+    strip_include_prefix = "modules/telemetry/include",
+    deps = [":sluice_cxx"],
+)
+
+cc_library(
+    name = "sluice_control",
+    hdrs = glob(
+        [
+            "modules/control/include/**/*.hpp",
+            "modules/control/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    includes = ["modules/control/include"],
+    strip_include_prefix = "modules/control/include",
+    deps = [":sluice_cxx"],
+)
+
+cc_library(
+    name = "sluice_coro_ext",
+    hdrs = glob(
+        [
+            "modules/coro_ext/include/**/*.hpp",
+            "modules/coro_ext/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    copts = _CXX20_COPTS,
+    includes = ["modules/coro_ext/include"],
+    strip_include_prefix = "modules/coro_ext/include",
+    deps = [":sluice_cxx_coro"],
+)
+
+cc_library(
+    name = "sluice_micro",
+    srcs = [
+        "modules/micro/src/micro_fork_guard.cc",
+        "modules/micro/src/micro_pool.cc",
+        "modules/micro/src/sharded_byte_cache.cc",
+    ] + glob(
+        ["modules/micro/src/**/*.h"],
+        allow_empty = True,
+    ),
+    hdrs = glob(
+        [
+            "modules/micro/include/**/*.hpp",
+            "modules/micro/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    copts = _CXX17_COPTS,
+    defines = ["SLUICE_MICRO_STATIC=1"],
+    includes = ["modules/micro/include"],
+    linkopts = select({
+        ":is_linux": ["-pthread"],
+        ":is_windows": ["-DEFAULTLIB:Synchronization.lib"],
+        "//conditions:default": ["-pthread"],
+    }),
+    strip_include_prefix = "modules/micro/include",
+    deps = [":sluice_cxx"],
+)
+
+cc_library(
+    name = "sluice_net",
+    srcs = [
+        "modules/net/src/fork_guard_net.cc",
+    ] + select({
+        ":is_linux_io_uring": [
+            "modules/net/src/posix_socket.cc",
+            "modules/net/src/io_uring_reactor.cc",
+        ],
+        ":is_linux": [
+            "modules/net/src/posix_socket.cc",
+            "modules/net/src/epoll_reactor.cc",
+        ],
+        ":is_macos": [
+            "modules/net/src/posix_socket.cc",
+            "modules/net/src/kqueue_reactor.cc",
+        ],
+        ":is_windows_wsapoll": [
+            "modules/net/src/reactor_common.cc",
+            "modules/net/src/win32_socket.cc",
+            "modules/net/src/wsapoll_reactor.cc",
+        ],
+        ":is_windows": [
+            "modules/net/src/reactor_common.cc",
+            "modules/net/src/win32_socket.cc",
+            "modules/net/src/iocp_reactor.cc",
+        ],
+    }) + glob(
+        ["modules/net/src/**/*.h"],
+        allow_empty = True,
+    ),
+    hdrs = glob(
+        [
+            "modules/net/include/**/*.hpp",
+            "modules/net/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    copts = _CXX20_COPTS,
+    defines = ["SLUICE_NET_STATIC=1"],
+    includes = ["modules/net/include"],
+    linkopts = select({
+        ":is_linux": ["-pthread"],
+        ":is_windows_wsapoll": ["-DEFAULTLIB:ws2_32.lib"],
+        ":is_windows": [
+            "-DEFAULTLIB:ws2_32.lib",
+            "-DEFAULTLIB:mswsock.lib",
+        ],
+        "//conditions:default": ["-pthread"],
+    }),
+    local_defines = select({
+        ":is_linux_io_uring": ["SLUICE_NET_BACKEND_IO_URING=1"],
+        "//conditions:default": [],
+    }),
+    strip_include_prefix = "modules/net/include",
+    deps = [":sluice_cxx_coro"],
+)
+
+cc_library(
+    name = "sluice_ipc",
+    srcs = [
+        "modules/ipc/src/handshake.cc",
+        "modules/ipc/src/ipc_c.cc",
+        "modules/ipc/src/peer_liveness.cc",
+        "modules/ipc/src/shm_region.cc",
+        "modules/ipc/src/shm_ring.cc",
+        "modules/ipc/src/wake_channel.cc",
+    ] + glob(
+        ["modules/ipc/src/**/*.h"],
+        allow_empty = True,
+    ),
+    hdrs = glob(
+        [
+            "modules/ipc/include/**/*.hpp",
+            "modules/ipc/include/**/*.h",
+        ],
+        allow_empty = True,
+    ),
+    copts = _CXX17_COPTS,
+    defines = ["SLUICE_IPC_STATIC=1"],
+    includes = ["modules/ipc/include"],
+    linkopts = select({
+        ":is_linux": [
+            "-pthread",
+            "-lrt",
+        ],
+        ":is_windows": [],
+        "//conditions:default": ["-pthread"],
+    }),
+    strip_include_prefix = "modules/ipc/include",
+    deps = [":sluice_cxx"],
+)

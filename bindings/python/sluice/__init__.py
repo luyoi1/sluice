@@ -54,8 +54,15 @@ try:
 except ImportError:
     _telemetry_ext = None  # type: ignore[assignment]
 
+try:
+    from . import _ipc_ext as _ipc_ext
+except ImportError:
+    _ipc_ext = None  # type: ignore[assignment]
+
+__version__: str = "1.2.0"
 HAS_CONTROL_EXT: bool = _control_ext is not None
 HAS_TELEMETRY_EXT: bool = _telemetry_ext is not None
+HAS_IPC_EXT: bool = _ipc_ext is not None
 
 # Exact 64-byte slc_trace_event_t layout for Engine.drain_trace(raw=True).
 TRACE_EVENT_STRUCT_FORMAT = "<QQQQQIIIiBBBBBBBB"
@@ -253,6 +260,7 @@ __all__ = [
     "ErrCode",
     "GroupState",
     "HAS_CONTROL_EXT",
+    "HAS_IPC_EXT",
     "HAS_TELEMETRY_EXT",
     "LaneClass",
     "Lease",
@@ -284,7 +292,9 @@ __all__ = [
     "TracePrimitive",
     "WaitReason",
     "WakeReason",
+    "__version__",
     "_control_ext",
+    "_ipc_ext",
     "_telemetry_ext",
     "abi_version",
     "err_str",

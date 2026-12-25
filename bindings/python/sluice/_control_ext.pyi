@@ -1,7 +1,32 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import Literal, Optional
+from typing import Literal, Optional, TypedDict
+
+FAIR_QUOTA_MAX_TENANTS: int
+
+class CodelStatsDict(TypedDict):
+    dropping: bool
+    drop_count: int
+    last_count: int
+    min_sojourn_ns: int
+    total_dequeued: int
+    total_accepted: int
+    total_shed: int
+    total_prefer_lifo: int
+    drop_state_entries: int
+    drop_state_exits: int
+
+class TenantQuotaStatsDict(TypedDict):
+    registered: bool
+    weight: int
+    guaranteed_units_per_sec: int
+    effective_rate_per_sec: int
+    max_burst_units: int
+    available_units: int
+    acquired_units: int
+    borrowed_units: int
+    rejected_requests: int
 
 class GcraRateLimiter:
     def __init__(self, rate_per_sec: float, burst: float = 1.0) -> None: ...
@@ -116,3 +141,48 @@ class AdaptiveConcurrency:
     def limit(self) -> int: ...
     def inflight(self) -> int: ...
     def stats(self) -> dict[str, int]: ...
+
+class CodelShedder:
+    def __init__(
+        self,
+        target_ns: int = 5000000,
+        interval_ns: int = 100000000,
+        enable_adaptive_lifo: bool = True,
+    ) -> None: ...
+    def on_dequeue(
+        self, sojourn_ns: int, now_ns: Optional[int] = None
+    ) -> tuple[Literal["accept", "shed", "prefer_lifo"], bool, int, int]: ...
+    def is_dropping(self) -> bool: ...
+    def reset(self) -> None: ...
+    def stats(self) -> CodelStatsDict: ...
+
+class WeightedFairQuota:
+    @property
+    def max_tenants(self) -> int: ...
+    def __init__(
+        self,
+        total_units_per_sec: int = 1000,
+        shared_burst_units: int = 1000,
+        work_conserving: bool = True,
+    ) -> None: ...
+    def configure_tenant(
+        self,
+        tenant_id: int,
+        weight: int = 1,
+        guaranteed_units_per_sec: int = 0,
+        max_burst_units: int = 100,
+    ) -> None: ...
+    def remove_tenant(self, tenant_id: int, /) -> None: ...
+    def try_acquire(
+        self,
+        tenant_id: int,
+        cost: int = 1,
+        now_ns: Optional[int] = None,
+    ) -> bool: ...
+    def tenant_stats(
+        self, tenant_id: int, now_ns: Optional[int] = None
+    ) -> TenantQuotaStatsDict: ...
+    def reset(self) -> None: ...
+    def active_tenants(self) -> int: ...
+    def total_weight(self) -> int: ...
+    def shared_debt(self) -> int: ...

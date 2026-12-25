@@ -1,0 +1,2208 @@
+/*
+ * sluice._ipc_ext — Zero-dependency pure C11 CPython C-API extension for libsluice_ipc.
+ *
+ * - Links strictly against libsluice_ipc (<sluice/ipc/ipc_c.h>, Contract 2), 0 C++ runtime dep.
+ * - PEP 489 multi-phase init with Py_MOD_GIL_NOT_USED (Python 3.13t / 3.14t free-threaded safe).
+ * - Zero-copy buffer protocol (Py_bf_getbuffer / Py_bf_releasebuffer) on ShmRegion,
+ *   Reservation (writable), and FrameView (read-only).
+ * - Lock-free 64-bit atomic view_state guard preventing commit()/consume()/close() while any
+ *   memoryview, Arrow PyCapsule, or DLPack tensor is exported (zero UAF / zero wrap corruption).
+ * - Zero-dependency Arrow C Data Interface (__arrow_c_array__) and DLPack v0.8/v1.0
+ *   (__dlpack__ / __dlpack_device__) implemented purely in C11 without pyarrow/numpy/torch.
+ */
+
+/* NEVER define Py_LIMITED_API: incompatible with Py_GIL_DISABLED (3.13t/3.14t). */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
+
+#if !defined(_MSC_VER) || (_MSC_VER >= 1935)
+#  include <stdatomic.h>
+#else
+#  error "C11 <stdatomic.h> is required (Clang, GCC, or MSVC 17.5+)"
+#endif
+
+#include <sluice/ipc/ipc_c.h>
+
+#ifndef Py_TPFLAGS_IMMUTABLETYPE
+#  define Py_TPFLAGS_IMMUTABLETYPE 0
+#endif
+
+#define IPC_PY_BASE_TPFLAGS \
+    (Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE)
+
+#define IPC_PY_CFUNC(fn) ((PyCFunction)(void (*)(void))(fn))
+
+/* --------------------------------------------------------------------------
+ * 64-bit Lock-Free Atomic Handle Use-Guard (3.13t / 3.14t safe)
+ * -------------------------------------------------------------------------- */
+#define IPC_GUARD_CLOSING (UINT64_C(1) << 63)
+#define IPC_GUARD_CLOSED  (UINT64_C(1) << 62)
+#define IPC_GUARD_MASK    ((UINT64_C(1) << 62) - UINT64_C(1))
+
+typedef struct ipc_py_guard_s {
+    _Atomic uint64_t state;
+} ipc_py_guard_t;
+
+typedef enum ipc_py_close_state_e {
+    IPC_CLOSE_BEGIN          = 0,
+    IPC_CLOSE_ALREADY_CLOSED = 1,
+    IPC_CLOSE_IN_PROGRESS    = 2,
+    IPC_CLOSE_BUSY_ACTIVE    = 3
+} ipc_py_close_state_t;
+
+static inline void ipc_guard_init(ipc_py_guard_t *g) {
+    atomic_init(&g->state, UINT64_C(0));
+}
+
+static inline bool ipc_guard_is_closed(const ipc_py_guard_t *g) {
+    return (atomic_load_explicit(&g->state, memory_order_acquire) & IPC_GUARD_CLOSED) != UINT64_C(0);
+}
+
+static inline bool ipc_guard_enter(ipc_py_guard_t *g) {
+    uint64_t s = atomic_load_explicit(&g->state, memory_order_relaxed);
+    for (;;) {
+        if ((s & (IPC_GUARD_CLOSING | IPC_GUARD_CLOSED)) != UINT64_C(0)) {
+            return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g->state, &s, s + UINT64_C(1),
+                memory_order_acquire, memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+static inline void ipc_guard_leave(ipc_py_guard_t *g) {
+    atomic_fetch_sub_explicit(&g->state, UINT64_C(1), memory_order_release);
+}
+
+static inline ipc_py_close_state_t ipc_guard_try_begin_close(ipc_py_guard_t *g) {
+    uint64_t s = atomic_load_explicit(&g->state, memory_order_acquire);
+    for (;;) {
+        if ((s & IPC_GUARD_CLOSED) != UINT64_C(0)) {
+            return IPC_CLOSE_ALREADY_CLOSED;
+        }
+        if ((s & IPC_GUARD_CLOSING) != UINT64_C(0)) {
+            return IPC_CLOSE_IN_PROGRESS;
+        }
+        if ((s & IPC_GUARD_MASK) != UINT64_C(0)) {
+            return IPC_CLOSE_BUSY_ACTIVE;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g->state, &s, IPC_GUARD_CLOSING,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return IPC_CLOSE_BEGIN;
+        }
+    }
+}
+
+static inline void ipc_guard_finish_closed(ipc_py_guard_t *g) {
+    atomic_store_explicit(&g->state, IPC_GUARD_CLOSED, memory_order_release);
+}
+
+static inline void ipc_guard_abort_close(ipc_py_guard_t *g) {
+    atomic_store_explicit(&g->state, UINT64_C(0), memory_order_release);
+}
+
+/* --------------------------------------------------------------------------
+ * 64-bit Lock-Free Atomic Export / Finalize State (for Reservation & FrameView)
+ *
+ * Bit 63: FINALIZED (committed / aborted / consumed)
+ * Bits [0..62]: export_view_count (active memoryviews + Arrow + DLPack exports)
+ * -------------------------------------------------------------------------- */
+#define IPC_VIEW_FINALIZED (UINT64_C(1) << 63)
+#define IPC_VIEW_COUNT_MASK ((UINT64_C(1) << 63) - UINT64_C(1))
+
+typedef enum ipc_view_finalize_rc_e {
+    IPC_VIEW_FIN_OK         = 0,
+    IPC_VIEW_FIN_ALREADY    = 1,
+    IPC_VIEW_FIN_EXPORTED   = 2
+} ipc_view_finalize_rc_t;
+
+static inline bool ipc_view_try_acquire_export(_Atomic uint64_t *vs) {
+    uint64_t s = atomic_load_explicit(vs, memory_order_acquire);
+    for (;;) {
+        if ((s & IPC_VIEW_FINALIZED) != UINT64_C(0)) {
+            return false;
+        }
+        if ((s & IPC_VIEW_COUNT_MASK) == IPC_VIEW_COUNT_MASK) {
+            return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                vs, &s, s + UINT64_C(1),
+                memory_order_acq_rel, memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static inline void ipc_view_release_export(_Atomic uint64_t *vs) {
+    atomic_fetch_sub_explicit(vs, UINT64_C(1), memory_order_release);
+}
+
+static inline ipc_view_finalize_rc_t ipc_view_try_finalize(_Atomic uint64_t *vs) {
+    uint64_t s = atomic_load_explicit(vs, memory_order_acquire);
+    for (;;) {
+        if ((s & IPC_VIEW_FINALIZED) != UINT64_C(0)) {
+            return IPC_VIEW_FIN_ALREADY;
+        }
+        if ((s & IPC_VIEW_COUNT_MASK) != UINT64_C(0)) {
+            return IPC_VIEW_FIN_EXPORTED;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                vs, &s, IPC_VIEW_FINALIZED,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return IPC_VIEW_FIN_OK;
+        }
+    }
+}
+
+static inline bool ipc_view_is_active(const _Atomic uint64_t *vs) {
+    return (atomic_load_explicit(vs, memory_order_acquire) & IPC_VIEW_FINALIZED) == UINT64_C(0);
+}
+
+static inline uint64_t ipc_view_export_count(const _Atomic uint64_t *vs) {
+    return atomic_load_explicit(vs, memory_order_acquire) & IPC_VIEW_COUNT_MASK;
+}
+
+/* --------------------------------------------------------------------------
+ * Zero-Dependency Apache Arrow C Data Interface (ABI-exact C11 definitions)
+ * https://arrow.apache.org/docs/format/CDataInterface.html
+ * -------------------------------------------------------------------------- */
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+/* --------------------------------------------------------------------------
+ * Zero-Dependency DLPack v0.8 / v1.0 C ABI Definitions
+ * https://dmlc.github.io/dlpack/latest/c_api.html
+ * -------------------------------------------------------------------------- */
+#define IPC_DLPACK_MAJOR_VERSION 1u
+#define IPC_DLPACK_MINOR_VERSION 0u
+#define IPC_DL_CPU               1
+#define IPC_DL_UINT              1u
+#define IPC_DLPACK_FLAG_READ_ONLY  (UINT64_C(1) << 0)
+#define IPC_DLPACK_FLAG_IS_COPIED  (UINT64_C(1) << 1)
+
+typedef struct ipc_dl_version_s {
+    uint32_t major;
+    uint32_t minor;
+} ipc_dl_version_t;
+
+typedef struct ipc_dl_device_s {
+    int32_t device_type;
+    int32_t device_id;
+} ipc_dl_device_t;
+
+typedef struct ipc_dl_dtype_s {
+    uint8_t  code;
+    uint8_t  bits;
+    uint16_t lanes;
+} ipc_dl_dtype_t;
+
+typedef struct ipc_dl_tensor_s {
+    void           *data;
+    ipc_dl_device_t device;
+    int32_t         ndim;
+    ipc_dl_dtype_t  dtype;
+    int64_t        *shape;
+    int64_t        *strides;
+    uint64_t        byte_offset;
+} ipc_dl_tensor_t;
+
+typedef struct ipc_dl_managed_tensor_s {
+    ipc_dl_tensor_t dl_tensor;
+    void           *manager_ctx;
+    void          (*deleter)(struct ipc_dl_managed_tensor_s *self);
+} ipc_dl_managed_tensor_t;
+
+typedef struct ipc_dl_managed_tensor_v1_s {
+    ipc_dl_version_t version;
+    void            *manager_ctx;
+    void           (*deleter)(struct ipc_dl_managed_tensor_v1_s *self);
+    uint64_t         flags;
+    ipc_dl_tensor_t  dl_tensor;
+} ipc_dl_managed_tensor_v1_t;
+
+/* --------------------------------------------------------------------------
+ * Per-module PEP 489 state (zero mutable C globals)
+ * -------------------------------------------------------------------------- */
+typedef struct ipc_mod_state_s {
+    PyTypeObject *region_type;
+    PyTypeObject *ring_type;
+    PyTypeObject *reservation_type;
+    PyTypeObject *frame_view_type;
+
+    /* Imported from sluice._sluice_ext for unified exception hierarchy. */
+    PyObject *err_base;
+    PyObject *err_busy;
+    PyObject *err_cancelled;
+    PyObject *err_timeout;
+    PyObject *err_over_budget;
+    PyObject *err_engine_closing;
+    PyObject *err_overloaded;
+    PyObject *err_deadline;
+    PyObject *err_fork_poisoned;
+    PyObject *err_would_deadlock;
+} ipc_mod_state_t;
+
+static ipc_mod_state_t *ipc_state_from_obj(PyObject *obj) {
+    return (ipc_mod_state_t *)PyType_GetModuleState(Py_TYPE(obj));
+}
+
+static ipc_mod_state_t *ipc_state_from_type(PyTypeObject *tp) {
+    return (ipc_mod_state_t *)PyType_GetModuleState(tp);
+}
+
+static PyObject *ipc_err_cls(ipc_mod_state_t *st, slc_err_t code) {
+    switch (code) {
+        case SLC_ERR_BUSY:              return st->err_busy;
+        case SLC_ERR_CANCELLED:         return st->err_cancelled;
+        case SLC_ERR_TIMEOUT:           return st->err_timeout;
+        case SLC_ERR_OVER_BUDGET:       return st->err_over_budget;
+        case SLC_ERR_ENGINE_CLOSING:    return st->err_engine_closing;
+        case SLC_ERR_OVERLOADED:        return st->err_overloaded;
+        case SLC_ERR_DEADLINE_EXCEEDED: return st->err_deadline;
+        case SLC_ERR_FORK_POISONED:     return st->err_fork_poisoned;
+        case SLC_ERR_WOULD_DEADLOCK:    return st->err_would_deadlock;
+        default:                        return st->err_base;
+    }
+}
+
+static PyObject *ipc_set_err(ipc_mod_state_t *st, slc_err_t code, const char *ctx) {
+    if (code == SLC_ERR_INVALID_ARG) {
+        PyErr_Format(PyExc_ValueError, "%s: invalid argument (%d)", ctx ? ctx : "sluice.ipc", (int)code);
+        return NULL;
+    }
+    if (code == SLC_ERR_NO_MEM) {
+        return PyErr_NoMemory();
+    }
+    PyObject *cls = ipc_err_cls(st, code);
+    if (cls == NULL) {
+        cls = PyExc_RuntimeError;
+    }
+    const char *name = slc_err_str(code);
+    PyObject *msg = (ctx != NULL && ctx[0] != '\0')
+        ? PyUnicode_FromFormat("%s: %s (%d)", ctx, name ? name : "SLC_ERR", (int)code)
+        : PyUnicode_FromFormat("%s (%d)", name ? name : "SLC_ERR", (int)code);
+    if (msg == NULL) {
+        return NULL;
+    }
+    PyObject *exc = PyObject_CallOneArg(cls, msg);
+    Py_DECREF(msg);
+    if (exc == NULL) {
+        return NULL;
+    }
+    PyObject *code_obj = PyLong_FromLong((long)code);
+    if (code_obj != NULL) {
+        (void)PyObject_SetAttrString(exc, "code", code_obj);
+        Py_DECREF(code_obj);
+    }
+    PyErr_SetObject((PyObject *)Py_TYPE(exc), exc);
+    Py_DECREF(exc);
+    return NULL;
+}
+
+static PyObject *ipc_set_closed_err(ipc_mod_state_t *st, const char *what) {
+    return ipc_set_err(st, SLC_ERR_ENGINE_CLOSING, what);
+}
+
+static int ipc_dict_set_u64(PyObject *d, const char *k, uint64_t v) {
+    PyObject *o = PyLong_FromUnsignedLongLong(v);
+    if (o == NULL) {
+        return -1;
+    }
+    int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+static int ipc_dict_set_bool(PyObject *d, const char *k, int v) {
+    PyObject *o = PyBool_FromLong(v ? 1 : 0);
+    if (o == NULL) {
+        return -1;
+    }
+    int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+static uint32_t ipc_current_pid(void) {
+#if defined(_WIN32)
+    return (uint32_t)GetCurrentProcessId();
+#else
+    return (uint32_t)getpid();
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * Refcounted C Control Blocks
+ * -------------------------------------------------------------------------- */
+typedef struct py_ipc_region_ctrl_s {
+    _Atomic uint32_t  refcnt;
+    ipc_py_guard_t    guard;
+    slc_ipc_region_t  region;
+    void             *data;
+    size_t            size;
+    _Atomic uint64_t  export_count; /* active memoryviews + attached ShmRings */
+} py_ipc_region_ctrl_t;
+
+typedef struct py_ipc_ring_ctrl_s {
+    _Atomic uint32_t      refcnt;
+    ipc_py_guard_t        guard;
+    slc_ipc_ring_t        ring;
+    py_ipc_region_ctrl_t *region_ctrl; /* retained so shm cannot unmap while ring/views exist */
+    uint64_t              capacity;
+    uint64_t              max_payload_bytes;
+} py_ipc_ring_ctrl_t;
+
+static inline void py_ipc_region_ctrl_retain(py_ipc_region_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+
+static void py_ipc_region_ctrl_release(py_ipc_region_ctrl_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->region != NULL) {
+        slc_ipc_region_t reg = c->region;
+        c->region = NULL;
+        c->data = NULL;
+        slc_ipc_region_destroy(reg);
+        ipc_guard_finish_closed(&c->guard);
+    }
+    PyMem_RawFree(c);
+}
+
+static inline void py_ipc_ring_ctrl_retain(py_ipc_ring_ctrl_t *c) {
+    atomic_fetch_add_explicit(&c->refcnt, 1u, memory_order_relaxed);
+}
+
+static void py_ipc_ring_ctrl_release(py_ipc_ring_ctrl_t *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&c->refcnt, 1u, memory_order_acq_rel) != 1u) {
+        return;
+    }
+    if (c->ring != NULL) {
+        slc_ipc_ring_t r = c->ring;
+        c->ring = NULL;
+        slc_ipc_ring_destroy(r);
+        ipc_guard_finish_closed(&c->guard);
+    }
+    if (c->region_ctrl != NULL) {
+        atomic_fetch_sub_explicit(&c->region_ctrl->export_count, UINT64_C(1), memory_order_release);
+        py_ipc_region_ctrl_release(c->region_ctrl);
+        c->region_ctrl = NULL;
+    }
+    PyMem_RawFree(c);
+}
+
+/* --------------------------------------------------------------------------
+ * Python Object Structs
+ * -------------------------------------------------------------------------- */
+typedef struct PySluiceShmRegion_s {
+    PyObject_HEAD
+    py_ipc_region_ctrl_t *ctrl;
+} PySluiceShmRegion;
+
+typedef struct PySluiceShmRing_s {
+    PyObject_HEAD
+    py_ipc_ring_ctrl_t *ctrl;
+} PySluiceShmRing;
+
+typedef struct PySluiceReservation_s {
+    PyObject_HEAD
+    py_ipc_ring_ctrl_t    *ring_ctrl;
+    slc_ipc_reservation_t  res;
+    _Atomic uint64_t       view_state;
+} PySluiceReservation;
+
+typedef struct PySluiceFrameView_s {
+    PyObject_HEAD
+    py_ipc_ring_ctrl_t    *ring_ctrl;
+    slc_ipc_frame_view_t   fv;
+    _Atomic uint64_t       view_state;
+} PySluiceFrameView;
+
+/* --------------------------------------------------------------------------
+ * Shared Zero-Dependency DLPack Exporter (for Reservation & FrameView)
+ * -------------------------------------------------------------------------- */
+typedef struct py_ipc_dlpack_ctx_s {
+    PyObject         *owner;       /* NULL if is_copied == 1 */
+    _Atomic uint64_t *view_state;  /* NULL if is_copied == 1 */
+    void             *owned_copy;  /* non-NULL if copy=True */
+    int64_t           shape[1];
+    int64_t           strides[1];
+} py_ipc_dlpack_ctx_t;
+
+static void ipc_dlpack_ctx_free(py_ipc_dlpack_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->owned_copy != NULL) {
+        free(ctx->owned_copy);
+        ctx->owned_copy = NULL;
+    }
+    if (ctx->view_state != NULL) {
+        ipc_view_release_export(ctx->view_state);
+        ctx->view_state = NULL;
+    }
+    if (ctx->owner != NULL) {
+        PyObject *owner = ctx->owner;
+        ctx->owner = NULL;
+        if (Py_IsInitialized()) {
+            PyGILState_STATE gstate = PyGILState_Ensure();
+            Py_DECREF(owner);
+            PyGILState_Release(gstate);
+        }
+    }
+    free(ctx);
+}
+
+static void ipc_dlpack_v0_deleter(ipc_dl_managed_tensor_t *mt) {
+    if (mt == NULL) {
+        return;
+    }
+    py_ipc_dlpack_ctx_t *ctx = (py_ipc_dlpack_ctx_t *)mt->manager_ctx;
+    mt->manager_ctx = NULL;
+    ipc_dlpack_ctx_free(ctx);
+    free(mt);
+}
+
+static void ipc_dlpack_v1_deleter(ipc_dl_managed_tensor_v1_t *mt) {
+    if (mt == NULL) {
+        return;
+    }
+    py_ipc_dlpack_ctx_t *ctx = (py_ipc_dlpack_ctx_t *)mt->manager_ctx;
+    mt->manager_ctx = NULL;
+    ipc_dlpack_ctx_free(ctx);
+    free(mt);
+}
+
+static void ipc_dlpack_v0_capsule_destructor(PyObject *cap) {
+    if (PyCapsule_IsValid(cap, "dltensor")) {
+        ipc_dl_managed_tensor_t *mt =
+            (ipc_dl_managed_tensor_t *)PyCapsule_GetPointer(cap, "dltensor");
+        if (mt != NULL && mt->deleter != NULL) {
+            mt->deleter(mt);
+        }
+    }
+}
+
+static void ipc_dlpack_v1_capsule_destructor(PyObject *cap) {
+    if (PyCapsule_IsValid(cap, "dltensor_versioned")) {
+        ipc_dl_managed_tensor_v1_t *mt =
+            (ipc_dl_managed_tensor_v1_t *)PyCapsule_GetPointer(cap, "dltensor_versioned");
+        if (mt != NULL && mt->deleter != NULL) {
+            mt->deleter(mt);
+        }
+    }
+}
+
+static PyObject *ipc_export_dlpack(
+    PyObject *owner,
+    _Atomic uint64_t *view_state,
+    void *payload,
+    uint32_t payload_len,
+    bool readonly,
+    PyObject *args,
+    PyObject *kwds) {
+    static char *kwlist[] = {"stream", "max_version", "dl_device", "copy", NULL};
+    PyObject *stream_obj = Py_None;
+    PyObject *max_ver_obj = Py_None;
+    PyObject *dl_device_obj = Py_None;
+    PyObject *copy_obj = Py_None;
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|OOOO:__dlpack__", kwlist,
+            &stream_obj, &max_ver_obj, &dl_device_obj, &copy_obj)) {
+        return NULL;
+    }
+
+    if (dl_device_obj != Py_None) {
+        long dev_type = 0;
+        long dev_id = 0;
+        if (!PyTuple_Check(dl_device_obj) || PyTuple_GET_SIZE(dl_device_obj) != 2) {
+            PyErr_SetString(PyExc_ValueError, "dl_device must be a (device_type, device_id) tuple");
+            return NULL;
+        }
+        dev_type = PyLong_AsLong(PyTuple_GET_ITEM(dl_device_obj, 0));
+        dev_id = PyLong_AsLong(PyTuple_GET_ITEM(dl_device_obj, 1));
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        if (dev_type != IPC_DL_CPU || dev_id != 0) {
+            PyErr_SetString(PyExc_BufferError, "sluice.ipc only supports CPU DLPack device (1, 0)");
+            return NULL;
+        }
+    }
+
+    bool do_copy = false;
+    if (copy_obj != Py_None) {
+        int truth = PyObject_IsTrue(copy_obj);
+        if (truth < 0) {
+            return NULL;
+        }
+        do_copy = (truth != 0);
+    }
+
+    bool use_versioned = false;
+    if (max_ver_obj != Py_None) {
+        if (!PyTuple_Check(max_ver_obj) || PyTuple_GET_SIZE(max_ver_obj) != 2) {
+            PyErr_SetString(PyExc_ValueError, "max_version must be a (major, minor) tuple");
+            return NULL;
+        }
+        long major = PyLong_AsLong(PyTuple_GET_ITEM(max_ver_obj, 0));
+        (void)PyLong_AsLong(PyTuple_GET_ITEM(max_ver_obj, 1));
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        if (major >= 1) {
+            use_versioned = true;
+        }
+    }
+
+    /* Acquire export pin BEFORE reading/exposing payload. */
+    if (!ipc_view_try_acquire_export(view_state)) {
+        PyErr_SetString(PyExc_ValueError, "Cannot export DLPack from an inactive Reservation/FrameView");
+        return NULL;
+    }
+
+    py_ipc_dlpack_ctx_t *ctx = (py_ipc_dlpack_ctx_t *)calloc(1u, sizeof(py_ipc_dlpack_ctx_t));
+    if (ctx == NULL) {
+        ipc_view_release_export(view_state);
+        return PyErr_NoMemory();
+    }
+    ctx->shape[0] = (int64_t)payload_len;
+    ctx->strides[0] = 1;
+
+    void *data_ptr = payload;
+    if (do_copy) {
+        size_t alloc_len = (payload_len > 0u) ? (size_t)payload_len : 1u;
+        ctx->owned_copy = malloc(alloc_len);
+        if (ctx->owned_copy == NULL) {
+            free(ctx);
+            ipc_view_release_export(view_state);
+            return PyErr_NoMemory();
+        }
+        if (payload_len > 0u && payload != NULL) {
+            memcpy(ctx->owned_copy, payload, (size_t)payload_len);
+        }
+        data_ptr = ctx->owned_copy;
+        /* Copy complete: release ring pin immediately so ring can advance. */
+        ipc_view_release_export(view_state);
+        ctx->owner = NULL;
+        ctx->view_state = NULL;
+    } else {
+        ctx->owner = Py_NewRef(owner);
+        ctx->view_state = view_state;
+    }
+
+    ipc_dl_tensor_t tensor;
+    memset(&tensor, 0, sizeof(tensor));
+    tensor.data = data_ptr;
+    tensor.device.device_type = IPC_DL_CPU;
+    tensor.device.device_id = 0;
+    tensor.ndim = 1;
+    tensor.dtype.code = IPC_DL_UINT;
+    tensor.dtype.bits = 8u;
+    tensor.dtype.lanes = 1u;
+    tensor.shape = ctx->shape;
+    tensor.strides = ctx->strides;
+    tensor.byte_offset = 0u;
+
+    if (use_versioned) {
+        ipc_dl_managed_tensor_v1_t *mt =
+            (ipc_dl_managed_tensor_v1_t *)calloc(1u, sizeof(ipc_dl_managed_tensor_v1_t));
+        if (mt == NULL) {
+            ipc_dlpack_ctx_free(ctx);
+            return PyErr_NoMemory();
+        }
+        mt->version.major = IPC_DLPACK_MAJOR_VERSION;
+        mt->version.minor = IPC_DLPACK_MINOR_VERSION;
+        mt->manager_ctx = ctx;
+        mt->deleter = ipc_dlpack_v1_deleter;
+        mt->flags = (readonly && !do_copy ? IPC_DLPACK_FLAG_READ_ONLY : UINT64_C(0)) |
+                    (do_copy ? IPC_DLPACK_FLAG_IS_COPIED : UINT64_C(0));
+        mt->dl_tensor = tensor;
+
+        PyObject *cap = PyCapsule_New(mt, "dltensor_versioned", ipc_dlpack_v1_capsule_destructor);
+        if (cap == NULL) {
+            ipc_dlpack_v1_deleter(mt);
+            return NULL;
+        }
+        return cap;
+    }
+
+    ipc_dl_managed_tensor_t *mt =
+        (ipc_dl_managed_tensor_t *)calloc(1u, sizeof(ipc_dl_managed_tensor_t));
+    if (mt == NULL) {
+        ipc_dlpack_ctx_free(ctx);
+        return PyErr_NoMemory();
+    }
+    mt->dl_tensor = tensor;
+    mt->manager_ctx = ctx;
+    mt->deleter = ipc_dlpack_v0_deleter;
+
+    PyObject *cap = PyCapsule_New(mt, "dltensor", ipc_dlpack_v0_capsule_destructor);
+    if (cap == NULL) {
+        ipc_dlpack_v0_deleter(mt);
+        return NULL;
+    }
+    return cap;
+}
+
+static PyObject *ipc_dlpack_device(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return Py_BuildValue("(ii)", IPC_DL_CPU, 0);
+}
+
+/* --------------------------------------------------------------------------
+ * Zero-Dependency Apache Arrow C Data Interface Exporter (for FrameView)
+ * -------------------------------------------------------------------------- */
+typedef struct py_ipc_arrow_ctx_s {
+    PyObject         *owner;
+    _Atomic uint64_t *view_state;
+    const void       *buffers[2];
+} py_ipc_arrow_ctx_t;
+
+static void ipc_arrow_schema_release(struct ArrowSchema *schema) {
+    if (schema == NULL || schema->release == NULL) {
+        return;
+    }
+    schema->release = NULL;
+}
+
+static void ipc_arrow_schema_capsule_destructor(PyObject *cap) {
+    if (!PyCapsule_IsValid(cap, "arrow_schema")) {
+        return;
+    }
+    struct ArrowSchema *schema =
+        (struct ArrowSchema *)PyCapsule_GetPointer(cap, "arrow_schema");
+    if (schema != NULL) {
+        if (schema->release != NULL) {
+            schema->release(schema);
+        }
+        free(schema);
+    }
+}
+
+static void ipc_arrow_array_release(struct ArrowArray *array) {
+    if (array == NULL || array->release == NULL) {
+        return;
+    }
+    array->release = NULL;
+    py_ipc_arrow_ctx_t *ctx = (py_ipc_arrow_ctx_t *)array->private_data;
+    array->private_data = NULL;
+    array->buffers = NULL;
+    if (ctx != NULL) {
+        if (ctx->view_state != NULL) {
+            ipc_view_release_export(ctx->view_state);
+            ctx->view_state = NULL;
+        }
+        if (ctx->owner != NULL) {
+            PyObject *owner = ctx->owner;
+            ctx->owner = NULL;
+            if (Py_IsInitialized()) {
+                PyGILState_STATE gstate = PyGILState_Ensure();
+                Py_DECREF(owner);
+                PyGILState_Release(gstate);
+            }
+        }
+        free(ctx);
+    }
+}
+
+static void ipc_arrow_array_capsule_destructor(PyObject *cap) {
+    if (!PyCapsule_IsValid(cap, "arrow_array")) {
+        return;
+    }
+    struct ArrowArray *array =
+        (struct ArrowArray *)PyCapsule_GetPointer(cap, "arrow_array");
+    if (array != NULL) {
+        if (array->release != NULL) {
+            array->release(array);
+        }
+        free(array);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * ShmRegion Type
+ * -------------------------------------------------------------------------- */
+static int region_traverse(PySluiceShmRegion *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+static int region_clear(PySluiceShmRegion *self) {
+    return 0;
+}
+
+static void region_dealloc(PySluiceShmRegion *self) {
+    PyObject_GC_UnTrack(self);
+    PyObject *et = NULL, *ev = NULL, *etb = NULL;
+    PyErr_Fetch(&et, &ev, &etb);
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_ipc_region_ctrl_release(ctrl);
+    }
+    PyErr_Restore(et, ev, etb);
+    PyTypeObject *tp = Py_TYPE(self);
+    tp->tp_free((PyObject *)self);
+    Py_DECREF(tp);
+}
+
+static PyObject *region_wrap_handle(PyTypeObject *type, slc_ipc_region_t reg) {
+    py_ipc_region_ctrl_t *ctrl =
+        (py_ipc_region_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_ipc_region_ctrl_t));
+    if (ctrl == NULL) {
+        slc_ipc_region_destroy(reg);
+        return PyErr_NoMemory();
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    ipc_guard_init(&ctrl->guard);
+    ctrl->region = reg;
+    ctrl->data = slc_ipc_region_data(reg);
+    ctrl->size = slc_ipc_region_size(reg);
+    atomic_init(&ctrl->export_count, UINT64_C(0));
+
+    PySluiceShmRegion *self = (PySluiceShmRegion *)type->tp_alloc(type, 0);
+    if (self == NULL) {
+        py_ipc_region_ctrl_release(ctrl);
+        return NULL;
+    }
+    self->ctrl = ctrl;
+    return (PyObject *)self;
+}
+
+static PyObject *region_create_anonymous(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"size", "debug_name", NULL};
+    Py_ssize_t size = 0;
+    const char *debug_name = NULL;
+    ipc_mod_state_t *st = ipc_state_from_type(type);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "n|z:create_anonymous", kwlist, &size, &debug_name)) {
+        return NULL;
+    }
+    if (size <= 0) {
+        PyErr_SetString(PyExc_ValueError, "size must be > 0");
+        return NULL;
+    }
+    slc_ipc_region_t reg = NULL;
+    slc_err_t rc = slc_ipc_region_create_anonymous((size_t)size, debug_name, &reg);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_region_create_anonymous");
+    }
+    return region_wrap_handle(type, reg);
+}
+
+static PyObject *region_from_fd(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"fd", "size", "take_ownership", NULL};
+    int fd = -1;
+    Py_ssize_t size = 0;
+    int take_ownership = 1;
+    ipc_mod_state_t *st = ipc_state_from_type(type);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "in|p:from_fd", kwlist, &fd, &size, &take_ownership)) {
+        return NULL;
+    }
+    if (fd < 0 || size <= 0) {
+        PyErr_SetString(PyExc_ValueError, "fd must be >= 0 and size must be > 0");
+        return NULL;
+    }
+    slc_ipc_region_t reg = NULL;
+    slc_err_t rc = slc_ipc_region_from_fd(fd, (size_t)size, take_ownership != 0, &reg);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_region_from_fd");
+    }
+    return region_wrap_handle(type, reg);
+}
+
+static PyObject *region_open_named(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"name", "size", "mode", NULL};
+    const char *name = NULL;
+    Py_ssize_t size = 0;
+    unsigned int mode = SLC_IPC_SHM_CREATE_OR_OPEN;
+    ipc_mod_state_t *st = ipc_state_from_type(type);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "sn|I:open_named", kwlist, &name, &size, &mode)) {
+        return NULL;
+    }
+    if (size <= 0) {
+        PyErr_SetString(PyExc_ValueError, "size must be > 0");
+        return NULL;
+    }
+    slc_ipc_region_t reg = NULL;
+    slc_err_t rc = slc_ipc_region_open_named(name, (size_t)size, mode, &reg);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_region_open_named");
+    }
+    return region_wrap_handle(type, reg);
+}
+
+static PyObject *region_unlink_named(PyObject *Py_UNUSED(cls), PyObject *args) {
+    const char *name = NULL;
+    if (!PyArg_ParseTuple(args, "s:unlink_named", &name)) {
+        return NULL;
+    }
+    slc_err_t rc = slc_ipc_region_unlink_named(name);
+    if (rc != SLC_OK) {
+        PyErr_Format(PyExc_OSError, "slc_ipc_region_unlink_named failed (%d)", (int)rc);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *region_get_size(PySluiceShmRegion *self, void *closure) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRegion is closed");
+    }
+    size_t sz = ctrl->size;
+    ipc_guard_leave(&ctrl->guard);
+    return PyLong_FromSize_t(sz);
+}
+
+static PyObject *region_get_native_fd(PySluiceShmRegion *self, void *closure) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRegion is closed");
+    }
+    int fd = slc_ipc_region_native_fd(ctrl->region);
+    ipc_guard_leave(&ctrl->guard);
+    return PyLong_FromLong((long)fd);
+}
+
+static PyObject *region_get_closed(PySluiceShmRegion *self, void *closure) {
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) ? 1 : 0);
+}
+
+static PyObject *region_close(PySluiceShmRegion *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) {
+        Py_RETURN_NONE;
+    }
+    ipc_py_close_state_t cs = ipc_guard_try_begin_close(&ctrl->guard);
+    if (cs == IPC_CLOSE_ALREADY_CLOSED) {
+        Py_RETURN_NONE;
+    }
+    if (cs != IPC_CLOSE_BEGIN) {
+        return ipc_set_err(st, SLC_ERR_BUSY, "ShmRegion is busy");
+    }
+    if (atomic_load_explicit(&ctrl->export_count, memory_order_acquire) != UINT64_C(0)) {
+        ipc_guard_abort_close(&ctrl->guard);
+        PyErr_SetString(PyExc_BufferError,
+                        "Cannot close ShmRegion while exported memoryviews or attached ShmRings exist");
+        return NULL;
+    }
+    slc_ipc_region_t reg = ctrl->region;
+    ctrl->region = NULL;
+    ctrl->data = NULL;
+    if (reg != NULL) {
+        slc_ipc_region_destroy(reg);
+    }
+    ipc_guard_finish_closed(&ctrl->guard);
+    Py_RETURN_NONE;
+}
+
+static PyObject *region_enter(PySluiceShmRegion *self, PyObject *Py_UNUSED(ignored)) {
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *region_exit(PySluiceShmRegion *self, PyObject *args) {
+    return region_close(self, NULL);
+}
+
+static int region_getbuffer(PySluiceShmRegion *self, Py_buffer *view, int flags) {
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        PyErr_SetString(PyExc_ValueError, "ShmRegion is closed");
+        return -1;
+    }
+    if (ctrl->size > (size_t)PY_SSIZE_T_MAX) {
+        ipc_guard_leave(&ctrl->guard);
+        PyErr_SetString(PyExc_OverflowError, "ShmRegion exceeds PY_SSIZE_T_MAX");
+        return -1;
+    }
+    atomic_fetch_add_explicit(&ctrl->export_count, UINT64_C(1), memory_order_acq_rel);
+    void *data = ctrl->data;
+    Py_ssize_t len = (Py_ssize_t)ctrl->size;
+    ipc_guard_leave(&ctrl->guard);
+
+    if (PyBuffer_FillInfo(view, (PyObject *)self, data, len, 0, flags) < 0) {
+        atomic_fetch_sub_explicit(&ctrl->export_count, UINT64_C(1), memory_order_release);
+        return -1;
+    }
+    return 0;
+}
+
+static void region_releasebuffer(PySluiceShmRegion *self, Py_buffer *view) {
+    py_ipc_region_ctrl_t *ctrl = self->ctrl;
+    if (ctrl != NULL) {
+        atomic_fetch_sub_explicit(&ctrl->export_count, UINT64_C(1), memory_order_release);
+    }
+}
+
+static PyGetSetDef region_getset[] = {
+    {"size", (getter)region_get_size, NULL, "Mapped region size in bytes", NULL},
+    {"native_fd", (getter)region_get_native_fd, NULL, "Underlying OS file descriptor (-1 if unsupported)", NULL},
+    {"closed", (getter)region_get_closed, NULL, "True if ShmRegion has been closed", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef region_methods[] = {
+    {"create_anonymous", IPC_PY_CFUNC(region_create_anonymous), METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     "Create an anonymous shared-memory region"},
+    {"from_fd", IPC_PY_CFUNC(region_from_fd), METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     "Map an existing OS shared-memory file descriptor"},
+    {"open_named", IPC_PY_CFUNC(region_open_named), METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     "Open or create a named POSIX/Win32 shared-memory region"},
+    {"unlink_named", IPC_PY_CFUNC(region_unlink_named), METH_STATIC | METH_VARARGS,
+     "Unlink a named shared-memory region"},
+    {"close", IPC_PY_CFUNC(region_close), METH_NOARGS, "Unmap and close the shared-memory region"},
+    {"__enter__", IPC_PY_CFUNC(region_enter), METH_NOARGS, "Enter context manager"},
+    {"__exit__", IPC_PY_CFUNC(region_exit), METH_VARARGS, "Exit context manager"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot region_slots[] = {
+    {Py_tp_doc, (void *)"Cross-process shared memory region handle (libsluice_ipc)"},
+    {Py_tp_dealloc, (void *)(uintptr_t)region_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)region_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)region_clear},
+    {Py_tp_getset, region_getset},
+    {Py_tp_methods, region_methods},
+    {Py_bf_getbuffer, (void *)(uintptr_t)region_getbuffer},
+    {Py_bf_releasebuffer, (void *)(uintptr_t)region_releasebuffer},
+    {0, NULL}
+};
+
+static PyType_Spec region_spec = {
+    .name = "sluice._ipc_ext.ShmRegion",
+    .basicsize = sizeof(PySluiceShmRegion),
+    .itemsize = 0,
+    .flags = IPC_PY_BASE_TPFLAGS,
+    .slots = region_slots,
+};
+
+/* --------------------------------------------------------------------------
+ * Reservation Type (Zero-Copy Writable Buffer Protocol + DLPack)
+ * -------------------------------------------------------------------------- */
+static int reservation_traverse(PySluiceReservation *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+static int reservation_clear(PySluiceReservation *self) {
+    return 0;
+}
+
+static void reservation_dealloc(PySluiceReservation *self) {
+    PyObject_GC_UnTrack(self);
+    PyObject *et = NULL, *ev = NULL, *etb = NULL;
+    PyErr_Fetch(&et, &ev, &etb);
+    /* Dropping an uncommitted Reservation safely aborts (write_pos never advanced). */
+    atomic_store_explicit(&self->view_state, IPC_VIEW_FINALIZED, memory_order_release);
+    py_ipc_ring_ctrl_t *rc = self->ring_ctrl;
+    self->ring_ctrl = NULL;
+    if (rc != NULL) {
+        py_ipc_ring_ctrl_release(rc);
+    }
+    PyErr_Restore(et, ev, etb);
+    PyTypeObject *tp = Py_TYPE(self);
+    tp->tp_free((PyObject *)self);
+    Py_DECREF(tp);
+}
+
+static PyObject *reservation_new_internal(
+    ipc_mod_state_t *st,
+    py_ipc_ring_ctrl_t *ring_ctrl,
+    const slc_ipc_reservation_t *res) {
+    /* Takes ownership of caller's pre-retained ring_ctrl reference. */
+    PySluiceReservation *self =
+        (PySluiceReservation *)st->reservation_type->tp_alloc(st->reservation_type, 0);
+    if (self == NULL) {
+        py_ipc_ring_ctrl_release(ring_ctrl);
+        return NULL;
+    }
+    self->ring_ctrl = ring_ctrl;
+    self->res = *res;
+    atomic_init(&self->view_state, UINT64_C(0));
+    return (PyObject *)self;
+}
+
+static PyObject *reservation_commit(PySluiceReservation *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    ipc_view_finalize_rc_t frc = ipc_view_try_finalize(&self->view_state);
+    if (frc == IPC_VIEW_FIN_EXPORTED) {
+        PyErr_SetString(
+            PyExc_BufferError,
+            "Cannot commit Reservation while exported memoryviews or DLPack tensors are still alive");
+        return NULL;
+    }
+    if (frc == IPC_VIEW_FIN_ALREADY) {
+        PyErr_SetString(PyExc_ValueError, "Reservation has already been committed or aborted");
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *rc = self->ring_ctrl;
+    self->ring_ctrl = NULL;
+    if (rc == NULL || !ipc_guard_enter(&rc->guard)) {
+        if (rc != NULL) {
+            py_ipc_ring_ctrl_release(rc);
+        }
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t err = slc_ipc_ring_commit(rc->ring, &self->res);
+    ipc_guard_leave(&rc->guard);
+    py_ipc_ring_ctrl_release(rc);
+    if (err != SLC_OK) {
+        return ipc_set_err(st, err, "slc_ipc_ring_commit");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *reservation_abort(PySluiceReservation *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_view_finalize_rc_t frc = ipc_view_try_finalize(&self->view_state);
+    if (frc == IPC_VIEW_FIN_EXPORTED) {
+        PyErr_SetString(
+            PyExc_BufferError,
+            "Cannot abort Reservation while exported memoryviews or DLPack tensors are still alive");
+        return NULL;
+    }
+    if (frc == IPC_VIEW_FIN_ALREADY) {
+        Py_RETURN_NONE;
+    }
+    self->res.active = 0u;
+    py_ipc_ring_ctrl_t *rc = self->ring_ctrl;
+    self->ring_ctrl = NULL;
+    if (rc != NULL) {
+        py_ipc_ring_ctrl_release(rc);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *reservation_enter(PySluiceReservation *self, PyObject *Py_UNUSED(ignored)) {
+    if (!ipc_view_is_active(&self->view_state)) {
+        PyErr_SetString(PyExc_ValueError, "Reservation is no longer active");
+        return NULL;
+    }
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *reservation_exit(PySluiceReservation *self, PyObject *args) {
+    PyObject *exc_type = Py_None;
+    PyObject *exc_val = Py_None;
+    PyObject *exc_tb = Py_None;
+    if (!PyArg_ParseTuple(args, "OOO:__exit__", &exc_type, &exc_val, &exc_tb)) {
+        return NULL;
+    }
+    if (!ipc_view_is_active(&self->view_state)) {
+        Py_RETURN_FALSE;
+    }
+    if (exc_type != Py_None) {
+        /* Exception inside with-block: abort without committing. */
+        PyObject *r = reservation_abort(self, NULL);
+        if (r == NULL) {
+            return NULL;
+        }
+        Py_DECREF(r);
+        Py_RETURN_FALSE;
+    }
+    PyObject *r = reservation_commit(self, NULL);
+    if (r == NULL) {
+        return NULL;
+    }
+    Py_DECREF(r);
+    Py_RETURN_FALSE;
+}
+
+static Py_ssize_t reservation_len(PySluiceReservation *self) {
+    return (Py_ssize_t)self->res.payload_len;
+}
+
+static int reservation_getbuffer(PySluiceReservation *self, Py_buffer *view, int flags) {
+    if (!ipc_view_try_acquire_export(&self->view_state)) {
+        PyErr_SetString(PyExc_ValueError, "Reservation has already been committed or aborted");
+        return -1;
+    }
+    if (PyBuffer_FillInfo(
+            view, (PyObject *)self, self->res.payload,
+            (Py_ssize_t)self->res.payload_len, 0 /* writable */, flags) < 0) {
+        ipc_view_release_export(&self->view_state);
+        return -1;
+    }
+    return 0;
+}
+
+static void reservation_releasebuffer(PySluiceReservation *self, Py_buffer *view) {
+    ipc_view_release_export(&self->view_state);
+}
+
+static PyObject *reservation_dlpack(PySluiceReservation *self, PyObject *args, PyObject *kwds) {
+    return ipc_export_dlpack(
+        (PyObject *)self, &self->view_state,
+        self->res.payload, self->res.payload_len,
+        false /* writable */, args, kwds);
+}
+
+static PyObject *reservation_get_active(PySluiceReservation *self, void *closure) {
+    return PyBool_FromLong(ipc_view_is_active(&self->view_state) ? 1 : 0);
+}
+
+static PyObject *reservation_get_length(PySluiceReservation *self, void *closure) {
+    return PyLong_FromUnsignedLong(self->res.payload_len);
+}
+
+static PyObject *reservation_get_user_flags(PySluiceReservation *self, void *closure) {
+    return PyLong_FromUnsignedLong(self->res.user_flags);
+}
+
+static PyObject *reservation_get_export_count(PySluiceReservation *self, void *closure) {
+    return PyLong_FromUnsignedLongLong(ipc_view_export_count(&self->view_state));
+}
+
+static PyGetSetDef reservation_getset[] = {
+    {"active", (getter)reservation_get_active, NULL, "True while reservation is uncommitted/unaborted", NULL},
+    {"length", (getter)reservation_get_length, NULL, "Payload byte length", NULL},
+    {"user_flags", (getter)reservation_get_user_flags, NULL, "User-defined frame flags", NULL},
+    {"export_count", (getter)reservation_get_export_count, NULL, "Number of live exported views/capsules", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef reservation_methods[] = {
+    {"commit", IPC_PY_CFUNC(reservation_commit), METH_NOARGS, "Commit reserved frame to the ring"},
+    {"abort", IPC_PY_CFUNC(reservation_abort), METH_NOARGS, "Abort reservation without publishing"},
+    {"__enter__", IPC_PY_CFUNC(reservation_enter), METH_NOARGS, "Enter RAII reservation context"},
+    {"__exit__", IPC_PY_CFUNC(reservation_exit), METH_VARARGS, "Commit on normal exit or abort on exception"},
+    {"__dlpack__", IPC_PY_CFUNC(reservation_dlpack), METH_VARARGS | METH_KEYWORDS,
+     "Export zero-copy writable uint8 CPU DLPack capsule"},
+    {"__dlpack_device__", IPC_PY_CFUNC(ipc_dlpack_device), METH_NOARGS,
+     "Return DLPack CPU device tuple (1, 0)"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot reservation_slots[] = {
+    {Py_tp_doc, (void *)"Zero-copy writable ShmRing producer reservation"},
+    {Py_tp_dealloc, (void *)(uintptr_t)reservation_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)reservation_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)reservation_clear},
+    {Py_tp_getset, reservation_getset},
+    {Py_tp_methods, reservation_methods},
+    {Py_sq_length, (void *)(uintptr_t)reservation_len},
+    {Py_bf_getbuffer, (void *)(uintptr_t)reservation_getbuffer},
+    {Py_bf_releasebuffer, (void *)(uintptr_t)reservation_releasebuffer},
+    {0, NULL}
+};
+
+static PyType_Spec reservation_spec = {
+    .name = "sluice._ipc_ext.Reservation",
+    .basicsize = sizeof(PySluiceReservation),
+    .itemsize = 0,
+    .flags = IPC_PY_BASE_TPFLAGS,
+    .slots = reservation_slots,
+};
+
+/* --------------------------------------------------------------------------
+ * FrameView Type (Zero-Copy Read-Only Buffer + Arrow PyCapsule + DLPack)
+ * -------------------------------------------------------------------------- */
+static int frame_view_traverse(PySluiceFrameView *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+static int frame_view_clear(PySluiceFrameView *self) {
+    return 0;
+}
+
+static void frame_view_dealloc(PySluiceFrameView *self) {
+    PyObject_GC_UnTrack(self);
+    PyObject *et = NULL, *ev = NULL, *etb = NULL;
+    PyErr_Fetch(&et, &ev, &etb);
+    atomic_store_explicit(&self->view_state, IPC_VIEW_FINALIZED, memory_order_release);
+    py_ipc_ring_ctrl_t *rc = self->ring_ctrl;
+    self->ring_ctrl = NULL;
+    if (rc != NULL) {
+        py_ipc_ring_ctrl_release(rc);
+    }
+    PyErr_Restore(et, ev, etb);
+    PyTypeObject *tp = Py_TYPE(self);
+    tp->tp_free((PyObject *)self);
+    Py_DECREF(tp);
+}
+
+static PyObject *frame_view_new_internal(
+    ipc_mod_state_t *st,
+    py_ipc_ring_ctrl_t *ring_ctrl,
+    const slc_ipc_frame_view_t *fv) {
+    /* Takes ownership of caller's pre-retained ring_ctrl reference. */
+    PySluiceFrameView *self =
+        (PySluiceFrameView *)st->frame_view_type->tp_alloc(st->frame_view_type, 0);
+    if (self == NULL) {
+        py_ipc_ring_ctrl_release(ring_ctrl);
+        return NULL;
+    }
+    self->ring_ctrl = ring_ctrl;
+    self->fv = *fv;
+    atomic_init(&self->view_state, UINT64_C(0));
+    return (PyObject *)self;
+}
+
+static PyObject *frame_view_consume(PySluiceFrameView *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    ipc_view_finalize_rc_t frc = ipc_view_try_finalize(&self->view_state);
+    if (frc == IPC_VIEW_FIN_EXPORTED) {
+        PyErr_SetString(
+            PyExc_BufferError,
+            "Cannot consume FrameView while exported memoryviews, Arrow arrays, or DLPack tensors are still alive");
+        return NULL;
+    }
+    if (frc == IPC_VIEW_FIN_ALREADY) {
+        PyErr_SetString(PyExc_ValueError, "FrameView has already been consumed");
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *rc = self->ring_ctrl;
+    self->ring_ctrl = NULL;
+    if (rc == NULL || !ipc_guard_enter(&rc->guard)) {
+        if (rc != NULL) {
+            py_ipc_ring_ctrl_release(rc);
+        }
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t err = slc_ipc_ring_consume(rc->ring, &self->fv);
+    ipc_guard_leave(&rc->guard);
+    py_ipc_ring_ctrl_release(rc);
+    if (err != SLC_OK) {
+        return ipc_set_err(st, err, "slc_ipc_ring_consume");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *frame_view_enter(PySluiceFrameView *self, PyObject *Py_UNUSED(ignored)) {
+    if (!ipc_view_is_active(&self->view_state)) {
+        PyErr_SetString(PyExc_ValueError, "FrameView has already been consumed");
+        return NULL;
+    }
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *frame_view_exit(PySluiceFrameView *self, PyObject *args) {
+    PyObject *exc_type = Py_None;
+    PyObject *exc_val = Py_None;
+    PyObject *exc_tb = Py_None;
+    if (!PyArg_ParseTuple(args, "OOO:__exit__", &exc_type, &exc_val, &exc_tb)) {
+        return NULL;
+    }
+    if (!ipc_view_is_active(&self->view_state)) {
+        Py_RETURN_FALSE;
+    }
+    PyObject *r = frame_view_consume(self, NULL);
+    if (r == NULL) {
+        return NULL;
+    }
+    Py_DECREF(r);
+    Py_RETURN_FALSE;
+}
+
+static Py_ssize_t frame_view_len(PySluiceFrameView *self) {
+    return (Py_ssize_t)self->fv.payload_len;
+}
+
+static int frame_view_getbuffer(PySluiceFrameView *self, Py_buffer *view, int flags) {
+    if ((flags & PyBUF_WRITABLE) != 0) {
+        PyErr_SetString(PyExc_BufferError, "FrameView buffer is read-only");
+        return -1;
+    }
+    if (!ipc_view_try_acquire_export(&self->view_state)) {
+        PyErr_SetString(PyExc_ValueError, "FrameView has already been consumed");
+        return -1;
+    }
+    if (PyBuffer_FillInfo(
+            view, (PyObject *)self, (void *)self->fv.payload,
+            (Py_ssize_t)self->fv.payload_len, 1 /* readonly */, flags) < 0) {
+        ipc_view_release_export(&self->view_state);
+        return -1;
+    }
+    return 0;
+}
+
+static void frame_view_releasebuffer(PySluiceFrameView *self, Py_buffer *view) {
+    ipc_view_release_export(&self->view_state);
+}
+
+static PyObject *frame_view_arrow_c_array(
+    PySluiceFrameView *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"requested_schema", NULL};
+    PyObject *requested_schema = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|O:__arrow_c_array__", kwlist, &requested_schema)) {
+        return NULL;
+    }
+    if (requested_schema != Py_None) {
+        PyErr_SetString(
+            PyExc_NotImplementedError,
+            "FrameView.__arrow_c_array__ only exports non-nullable uint8 ('C') arrays");
+        return NULL;
+    }
+    if (!ipc_view_try_acquire_export(&self->view_state)) {
+        PyErr_SetString(PyExc_ValueError, "FrameView has already been consumed");
+        return NULL;
+    }
+
+    struct ArrowSchema *schema = (struct ArrowSchema *)calloc(1u, sizeof(struct ArrowSchema));
+    struct ArrowArray *array = (struct ArrowArray *)calloc(1u, sizeof(struct ArrowArray));
+    py_ipc_arrow_ctx_t *ctx = (py_ipc_arrow_ctx_t *)calloc(1u, sizeof(py_ipc_arrow_ctx_t));
+    if (schema == NULL || array == NULL || ctx == NULL) {
+        free(schema);
+        free(array);
+        free(ctx);
+        ipc_view_release_export(&self->view_state);
+        return PyErr_NoMemory();
+    }
+
+    /* Arrow uint8 primitive schema: format = "C", non-nullable (flags = 0). */
+    schema->format = "C";
+    schema->name = "";
+    schema->metadata = NULL;
+    schema->flags = 0;
+    schema->n_children = 0;
+    schema->children = NULL;
+    schema->dictionary = NULL;
+    schema->release = ipc_arrow_schema_release;
+    schema->private_data = NULL;
+
+    /* Arrow uint8 primitive array: 2 buffers = [validity=NULL, data=payload]. */
+    ctx->owner = Py_NewRef((PyObject *)self);
+    ctx->view_state = &self->view_state;
+    ctx->buffers[0] = NULL;
+    ctx->buffers[1] = self->fv.payload;
+
+    array->length = (int64_t)self->fv.payload_len;
+    array->null_count = 0;
+    array->offset = 0;
+    array->n_buffers = 2;
+    array->n_children = 0;
+    array->buffers = ctx->buffers;
+    array->children = NULL;
+    array->dictionary = NULL;
+    array->release = ipc_arrow_array_release;
+    array->private_data = ctx;
+
+    PyObject *schema_cap = PyCapsule_New(
+        schema, "arrow_schema", ipc_arrow_schema_capsule_destructor);
+    if (schema_cap == NULL) {
+        ipc_arrow_schema_release(schema);
+        free(schema);
+        ipc_arrow_array_release(array);
+        free(array);
+        return NULL;
+    }
+    PyObject *array_cap = PyCapsule_New(
+        array, "arrow_array", ipc_arrow_array_capsule_destructor);
+    if (array_cap == NULL) {
+        Py_DECREF(schema_cap);
+        ipc_arrow_array_release(array);
+        free(array);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_Pack(2, schema_cap, array_cap);
+    Py_DECREF(schema_cap);
+    Py_DECREF(array_cap);
+    return tup;
+}
+
+static PyObject *frame_view_dlpack(PySluiceFrameView *self, PyObject *args, PyObject *kwds) {
+    return ipc_export_dlpack(
+        (PyObject *)self, &self->view_state,
+        (void *)self->fv.payload, self->fv.payload_len,
+        true /* readonly */, args, kwds);
+}
+
+static PyObject *frame_view_get_active(PySluiceFrameView *self, void *closure) {
+    return PyBool_FromLong(ipc_view_is_active(&self->view_state) ? 1 : 0);
+}
+
+static PyObject *frame_view_get_length(PySluiceFrameView *self, void *closure) {
+    return PyLong_FromUnsignedLong(self->fv.payload_len);
+}
+
+static PyObject *frame_view_get_user_flags(PySluiceFrameView *self, void *closure) {
+    return PyLong_FromUnsignedLong(self->fv.user_flags);
+}
+
+static PyObject *frame_view_get_export_count(PySluiceFrameView *self, void *closure) {
+    return PyLong_FromUnsignedLongLong(ipc_view_export_count(&self->view_state));
+}
+
+static PyGetSetDef frame_view_getset[] = {
+    {"active", (getter)frame_view_get_active, NULL, "True while frame has not been consumed", NULL},
+    {"length", (getter)frame_view_get_length, NULL, "Payload byte length", NULL},
+    {"user_flags", (getter)frame_view_get_user_flags, NULL, "User-defined frame flags", NULL},
+    {"export_count", (getter)frame_view_get_export_count, NULL, "Number of live exported views/capsules", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef frame_view_methods[] = {
+    {"consume", IPC_PY_CFUNC(frame_view_consume), METH_NOARGS, "Consume frame and advance read_pos"},
+    {"__enter__", IPC_PY_CFUNC(frame_view_enter), METH_NOARGS, "Enter RAII frame context"},
+    {"__exit__", IPC_PY_CFUNC(frame_view_exit), METH_VARARGS, "Consume frame on context exit"},
+    {"__arrow_c_array__", IPC_PY_CFUNC(frame_view_arrow_c_array), METH_VARARGS | METH_KEYWORDS,
+     "Export zero-copy non-nullable uint8 Arrow C Data Interface PyCapsule pair"},
+    {"__dlpack__", IPC_PY_CFUNC(frame_view_dlpack), METH_VARARGS | METH_KEYWORDS,
+     "Export zero-copy read-only uint8 CPU DLPack capsule"},
+    {"__dlpack_device__", IPC_PY_CFUNC(ipc_dlpack_device), METH_NOARGS,
+     "Return DLPack CPU device tuple (1, 0)"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot frame_view_slots[] = {
+    {Py_tp_doc, (void *)"Zero-copy read-only ShmRing consumer frame view"},
+    {Py_tp_dealloc, (void *)(uintptr_t)frame_view_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)frame_view_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)frame_view_clear},
+    {Py_tp_getset, frame_view_getset},
+    {Py_tp_methods, frame_view_methods},
+    {Py_sq_length, (void *)(uintptr_t)frame_view_len},
+    {Py_bf_getbuffer, (void *)(uintptr_t)frame_view_getbuffer},
+    {Py_bf_releasebuffer, (void *)(uintptr_t)frame_view_releasebuffer},
+    {0, NULL}
+};
+
+static PyType_Spec frame_view_spec = {
+    .name = "sluice._ipc_ext.FrameView",
+    .basicsize = sizeof(PySluiceFrameView),
+    .itemsize = 0,
+    .flags = IPC_PY_BASE_TPFLAGS,
+    .slots = frame_view_slots,
+};
+
+/* --------------------------------------------------------------------------
+ * ShmRing Type
+ * -------------------------------------------------------------------------- */
+static int ring_traverse(PySluiceShmRing *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+static int ring_clear(PySluiceShmRing *self) {
+    return 0;
+}
+
+static void ring_dealloc(PySluiceShmRing *self) {
+    PyObject_GC_UnTrack(self);
+    PyObject *et = NULL, *ev = NULL, *etb = NULL;
+    PyErr_Fetch(&et, &ev, &etb);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    self->ctrl = NULL;
+    if (ctrl != NULL) {
+        py_ipc_ring_ctrl_release(ctrl);
+    }
+    PyErr_Restore(et, ev, etb);
+    PyTypeObject *tp = Py_TYPE(self);
+    tp->tp_free((PyObject *)self);
+    Py_DECREF(tp);
+}
+
+static PyObject *ring_create_from_region(
+    PyTypeObject *type,
+    PyObject *region_obj,
+    bool do_init,
+    uint64_t data_capacity,
+    uint32_t flags) {
+    ipc_mod_state_t *st = ipc_state_from_type(type);
+    if (!PyObject_TypeCheck(region_obj, st->region_type)) {
+        PyErr_SetString(PyExc_TypeError, "region must be a sluice._ipc_ext.ShmRegion");
+        return NULL;
+    }
+    PySluiceShmRegion *reg_py = (PySluiceShmRegion *)region_obj;
+    py_ipc_region_ctrl_t *rctrl = reg_py->ctrl;
+    if (rctrl == NULL || !ipc_guard_enter(&rctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRegion is closed");
+    }
+
+    /* Pin region export_count so region.close() cannot unmap while ring is live. */
+    atomic_fetch_add_explicit(&rctrl->export_count, UINT64_C(1), memory_order_acq_rel);
+    py_ipc_region_ctrl_retain(rctrl);
+    void *base = rctrl->data;
+    size_t bytes = rctrl->size;
+    ipc_guard_leave(&rctrl->guard);
+
+    slc_ipc_ring_t ring = NULL;
+    slc_err_t rc;
+    if (do_init) {
+        uint64_t eff_cap = data_capacity;
+        if (eff_cap == UINT64_C(0) && bytes > 256u) {
+            /* Default: infer largest power-of-two capacity fitting in (region.size - 256B header). */
+            uint64_t avail = (uint64_t)(bytes - 256u);
+            uint64_t pow2 = UINT64_C(1);
+            while ((pow2 << 1u) != UINT64_C(0) && (pow2 << 1u) <= avail) {
+                pow2 <<= 1u;
+            }
+            eff_cap = pow2;
+        }
+        slc_ipc_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.struct_size = (uint32_t)sizeof(cfg);
+        cfg.flags = flags;
+        cfg.data_capacity = eff_cap;
+        rc = slc_ipc_ring_init(base, bytes, &cfg, &ring);
+    } else {
+        rc = slc_ipc_ring_attach(base, bytes, &ring);
+    }
+
+    if (rc != SLC_OK) {
+        atomic_fetch_sub_explicit(&rctrl->export_count, UINT64_C(1), memory_order_release);
+        py_ipc_region_ctrl_release(rctrl);
+        return ipc_set_err(st, rc, do_init ? "slc_ipc_ring_init" : "slc_ipc_ring_attach");
+    }
+
+    py_ipc_ring_ctrl_t *ctrl =
+        (py_ipc_ring_ctrl_t *)PyMem_RawCalloc(1u, sizeof(py_ipc_ring_ctrl_t));
+    if (ctrl == NULL) {
+        slc_ipc_ring_destroy(ring);
+        atomic_fetch_sub_explicit(&rctrl->export_count, UINT64_C(1), memory_order_release);
+        py_ipc_region_ctrl_release(rctrl);
+        return PyErr_NoMemory();
+    }
+    atomic_init(&ctrl->refcnt, 1u);
+    ipc_guard_init(&ctrl->guard);
+    ctrl->ring = ring;
+    ctrl->region_ctrl = rctrl; /* transfers retained ref + export_count pin */
+    ctrl->capacity = slc_ipc_ring_capacity(ring);
+    ctrl->max_payload_bytes = slc_ipc_ring_max_payload_bytes(ring);
+
+    PySluiceShmRing *self = (PySluiceShmRing *)type->tp_alloc(type, 0);
+    if (self == NULL) {
+        py_ipc_ring_ctrl_release(ctrl);
+        return NULL;
+    }
+    self->ctrl = ctrl;
+    return (PyObject *)self;
+}
+
+static PyObject *ring_init_cls(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"region", "data_capacity", "flags", NULL};
+    PyObject *region_obj = NULL;
+    unsigned long long data_capacity = 0ULL;
+    unsigned int flags = (unsigned int)(SLC_IPC_FLAG_SHARED_FUTEX | SLC_IPC_FLAG_PEER_LIVENESS);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "O|KI:init", kwlist, &region_obj, &data_capacity, &flags)) {
+        return NULL;
+    }
+    return ring_create_from_region(type, region_obj, true, (uint64_t)data_capacity, (uint32_t)flags);
+}
+
+static PyObject *ring_attach_cls(PyTypeObject *type, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"region", NULL};
+    PyObject *region_obj = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O:attach", kwlist, &region_obj)) {
+        return NULL;
+    }
+    return ring_create_from_region(type, region_obj, false, UINT64_C(0), 0u);
+}
+
+static PyObject *ring_try_reserve(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"length", "user_flags", NULL};
+    unsigned int length = 0u;
+    unsigned int user_flags = 0u;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "I|I:try_reserve", kwlist, &length, &user_flags)) {
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_ipc_reservation_t res;
+    memset(&res, 0, sizeof(res));
+    slc_err_t rc = slc_ipc_ring_try_reserve(ctrl->ring, (uint32_t)length, (uint32_t)user_flags, &res);
+    if (rc == SLC_OK) {
+        /* Retain ring_ctrl BEFORE leaving guard so concurrent ring.close() sees refcnt > 1. */
+        py_ipc_ring_ctrl_retain(ctrl);
+    }
+    ipc_guard_leave(&ctrl->guard);
+
+    if (rc == SLC_ERR_BUSY) {
+        Py_RETURN_NONE;
+    }
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_try_reserve");
+    }
+    return reservation_new_internal(st, ctrl, &res);
+}
+
+static PyObject *ring_try_peek(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_ipc_frame_view_t fv;
+    memset(&fv, 0, sizeof(fv));
+    slc_err_t rc = slc_ipc_ring_try_peek(ctrl->ring, &fv);
+    if (rc == SLC_OK) {
+        /* Retain ring_ctrl BEFORE leaving guard so concurrent ring.close() sees refcnt > 1. */
+        py_ipc_ring_ctrl_retain(ctrl);
+    }
+    ipc_guard_leave(&ctrl->guard);
+
+    if (rc == SLC_ERR_BUSY) {
+        Py_RETURN_NONE;
+    }
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_try_peek");
+    }
+    return frame_view_new_internal(st, ctrl, &fv);
+}
+
+static PyObject *ring_wait_readable(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"timeout_ns", NULL};
+    unsigned long long timeout_ns = 0ULL;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|K:wait_readable", kwlist, &timeout_ns)) {
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = slc_ipc_ring_wait_readable(ctrl->ring, (uint64_t)timeout_ns);
+    Py_END_ALLOW_THREADS
+    ipc_guard_leave(&ctrl->guard);
+
+    if (rc == SLC_OK) {
+        Py_RETURN_TRUE;
+    }
+    if (rc == SLC_ERR_TIMEOUT) {
+        Py_RETURN_FALSE;
+    }
+    return ipc_set_err(st, rc, "slc_ipc_ring_wait_readable");
+}
+
+static PyObject *ring_wait_writable(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"min_free_bytes", "timeout_ns", NULL};
+    unsigned long long min_free_bytes = 0ULL;
+    unsigned long long timeout_ns = 0ULL;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "K|K:wait_writable", kwlist, &min_free_bytes, &timeout_ns)) {
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = slc_ipc_ring_wait_writable(ctrl->ring, (uint64_t)min_free_bytes, (uint64_t)timeout_ns);
+    Py_END_ALLOW_THREADS
+    ipc_guard_leave(&ctrl->guard);
+
+    if (rc == SLC_OK) {
+        Py_RETURN_TRUE;
+    }
+    if (rc == SLC_ERR_TIMEOUT) {
+        Py_RETURN_FALSE;
+    }
+    return ipc_set_err(st, rc, "slc_ipc_ring_wait_writable");
+}
+
+static PyObject *ring_close_producer(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_close_producer(ctrl->ring);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_close_producer");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_close_consumer(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_close_consumer(ctrl->ring);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_close_consumer");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_set_wake_fds(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"wake_write_fd", "wake_read_fd", NULL};
+    int wake_write_fd = -1;
+    int wake_read_fd = -1;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|ii:set_wake_fds", kwlist, &wake_write_fd, &wake_read_fd)) {
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_set_wake_fds(ctrl->ring, wake_write_fd, wake_read_fd);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_set_wake_fds");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_register_peer(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"role", "pid", NULL};
+    unsigned int role = 0u;
+    unsigned int pid = 0u;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "I|I:register_peer", kwlist, &role, &pid)) {
+        return NULL;
+    }
+    if (pid == 0u) {
+        pid = ipc_current_pid();
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_register_peer(ctrl->ring, (uint32_t)role, (uint32_t)pid);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_register_peer");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_touch_heartbeat(PySluiceShmRing *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"role", "now_ns", NULL};
+    unsigned int role = 0u;
+    unsigned long long now_ns = 0ULL;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "I|K:touch_heartbeat", kwlist, &role, &now_ns)) {
+        return NULL;
+    }
+    if (now_ns == 0ULL) {
+        now_ns = (unsigned long long)slc_monotonic_now_ns();
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_touch_heartbeat(ctrl->ring, (uint32_t)role, (uint64_t)now_ns);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_touch_heartbeat");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_mark_peer_dead(PySluiceShmRing *self, PyObject *args) {
+    unsigned int role = 0u;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTuple(args, "I:mark_peer_dead", &role)) {
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_mark_peer_dead(ctrl->ring, (uint32_t)role);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_mark_peer_dead");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_reset_epoch(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_reset_epoch(ctrl->ring);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_reset_epoch");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_stats(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_ipc_stats_t s;
+    memset(&s, 0, sizeof(s));
+    s.struct_size = (uint32_t)sizeof(s);
+    slc_err_t rc = slc_ipc_ring_stats(ctrl->ring, &s);
+    ipc_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_stats");
+    }
+    PyObject *d = PyDict_New();
+    if (d == NULL) {
+        return NULL;
+    }
+    if (ipc_dict_set_u64(d, "data_capacity", s.data_capacity) < 0 ||
+        ipc_dict_set_u64(d, "write_pos", s.write_pos) < 0 ||
+        ipc_dict_set_u64(d, "read_pos", s.read_pos) < 0 ||
+        ipc_dict_set_u64(d, "used_bytes", s.used_bytes) < 0 ||
+        ipc_dict_set_u64(d, "frames_committed", s.frames_committed) < 0 ||
+        ipc_dict_set_u64(d, "bytes_committed", s.bytes_committed) < 0 ||
+        ipc_dict_set_u64(d, "frames_consumed", s.frames_consumed) < 0 ||
+        ipc_dict_set_u64(d, "bytes_consumed", s.bytes_consumed) < 0 ||
+        ipc_dict_set_u64(d, "epoch", s.epoch) < 0 ||
+        ipc_dict_set_u64(d, "reset_gen", s.reset_gen) < 0 ||
+        ipc_dict_set_u64(d, "producer_pid", s.producer_pid) < 0 ||
+        ipc_dict_set_u64(d, "consumer_pid", s.consumer_pid) < 0 ||
+        ipc_dict_set_u64(d, "producer_heartbeat_ns", s.producer_heartbeat_ns) < 0 ||
+        ipc_dict_set_u64(d, "consumer_heartbeat_ns", s.consumer_heartbeat_ns) < 0 ||
+        ipc_dict_set_u64(d, "liveness_flags", s.liveness_flags) < 0 ||
+        ipc_dict_set_bool(d, "producer_closed", s.producer_closed) < 0 ||
+        ipc_dict_set_bool(d, "consumer_closed", s.consumer_closed) < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    return d;
+}
+
+static PyObject *ring_close(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) {
+        Py_RETURN_NONE;
+    }
+    ipc_py_close_state_t cs = ipc_guard_try_begin_close(&ctrl->guard);
+    if (cs == IPC_CLOSE_ALREADY_CLOSED) {
+        Py_RETURN_NONE;
+    }
+    if (cs != IPC_CLOSE_BEGIN) {
+        return ipc_set_err(st, SLC_ERR_BUSY, "ShmRing has active concurrent operations");
+    }
+    /* Refcount > 1 means outstanding Reservation/FrameView objects still hold ring_ctrl. */
+    if (atomic_load_explicit(&ctrl->refcnt, memory_order_acquire) > 1u) {
+        ipc_guard_abort_close(&ctrl->guard);
+        PyErr_SetString(
+            PyExc_BufferError,
+            "Cannot close ShmRing while Reservation or FrameView handles are still alive");
+        return NULL;
+    }
+    slc_ipc_ring_t r = ctrl->ring;
+    ctrl->ring = NULL;
+    if (r != NULL) {
+        slc_ipc_ring_destroy(r);
+    }
+    if (ctrl->region_ctrl != NULL) {
+        atomic_fetch_sub_explicit(&ctrl->region_ctrl->export_count, UINT64_C(1), memory_order_release);
+        py_ipc_region_ctrl_release(ctrl->region_ctrl);
+        ctrl->region_ctrl = NULL;
+    }
+    ipc_guard_finish_closed(&ctrl->guard);
+    Py_RETURN_NONE;
+}
+
+static PyObject *ring_enter(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored)) {
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *ring_exit(PySluiceShmRing *self, PyObject *args) {
+    return ring_close(self, NULL);
+}
+
+static PyObject *ring_get_capacity(PySluiceShmRing *self, void *closure) {
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    return PyLong_FromUnsignedLongLong(ctrl != NULL ? ctrl->capacity : UINT64_C(0));
+}
+
+static PyObject *ring_get_max_payload_bytes(PySluiceShmRing *self, void *closure) {
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    return PyLong_FromUnsignedLongLong(ctrl != NULL ? ctrl->max_payload_bytes : UINT64_C(0));
+}
+
+static PyObject *ring_get_closed(PySluiceShmRing *self, void *closure) {
+    py_ipc_ring_ctrl_t *ctrl = self->ctrl;
+    return PyBool_FromLong((ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) ? 1 : 0);
+}
+
+static PyGetSetDef ring_getset[] = {
+    {"capacity", (getter)ring_get_capacity, NULL, "Ring data buffer capacity in bytes", NULL},
+    {"max_payload_bytes", (getter)ring_get_max_payload_bytes, NULL, "Maximum single frame payload bytes", NULL},
+    {"closed", (getter)ring_get_closed, NULL, "True if ShmRing has been closed", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef ring_methods[] = {
+    {"init", IPC_PY_CFUNC(ring_init_cls), METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     "Initialize a new ShmRing header inside a ShmRegion"},
+    {"attach", IPC_PY_CFUNC(ring_attach_cls), METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     "Attach to an existing ShmRing inside a ShmRegion"},
+    {"try_reserve", IPC_PY_CFUNC(ring_try_reserve), METH_VARARGS | METH_KEYWORDS,
+     "Non-blocking reserve of `length` payload bytes -> Reservation | None"},
+    {"try_peek", IPC_PY_CFUNC(ring_try_peek), METH_NOARGS,
+     "Non-blocking peek of next committed frame -> FrameView | None"},
+    {"wait_readable", IPC_PY_CFUNC(ring_wait_readable), METH_VARARGS | METH_KEYWORDS,
+     "Wait until readable (GIL released) -> bool (False on timeout)"},
+    {"wait_writable", IPC_PY_CFUNC(ring_wait_writable), METH_VARARGS | METH_KEYWORDS,
+     "Wait until `min_free_bytes` available (GIL released) -> bool (False on timeout)"},
+    {"close_producer", IPC_PY_CFUNC(ring_close_producer), METH_NOARGS, "Signal EOF from producer side"},
+    {"close_consumer", IPC_PY_CFUNC(ring_close_consumer), METH_NOARGS, "Signal shutdown from consumer side"},
+    {"set_wake_fds", IPC_PY_CFUNC(ring_set_wake_fds), METH_VARARGS | METH_KEYWORDS,
+     "Bind optional external eventfd/pipe wake fds"},
+    {"register_peer", IPC_PY_CFUNC(ring_register_peer), METH_VARARGS | METH_KEYWORDS,
+     "Register producer/consumer PID in Line 3 liveness header"},
+    {"touch_heartbeat", IPC_PY_CFUNC(ring_touch_heartbeat), METH_VARARGS | METH_KEYWORDS,
+     "Update monotonic heartbeat timestamp in Line 3 liveness header"},
+    {"mark_peer_dead", IPC_PY_CFUNC(ring_mark_peer_dead), METH_VARARGS,
+     "Mark peer dead and wake blocked waiters"},
+    {"reset_epoch", IPC_PY_CFUNC(ring_reset_epoch), METH_NOARGS,
+     "Reset quiescent/orphaned ring epoch and increment reset_gen"},
+    {"stats", IPC_PY_CFUNC(ring_stats), METH_NOARGS, "Return ring statistics & liveness snapshot dict"},
+    {"close", IPC_PY_CFUNC(ring_close), METH_NOARGS, "Destroy ring handle and release ShmRegion pin"},
+    {"__enter__", IPC_PY_CFUNC(ring_enter), METH_NOARGS, "Enter context manager"},
+    {"__exit__", IPC_PY_CFUNC(ring_exit), METH_VARARGS, "Exit context manager"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot ring_slots[] = {
+    {Py_tp_doc, (void *)"Cross-process zero-copy SPSC ShmRing handle (libsluice_ipc)"},
+    {Py_tp_dealloc, (void *)(uintptr_t)ring_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)ring_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)ring_clear},
+    {Py_tp_getset, ring_getset},
+    {Py_tp_methods, ring_methods},
+    {0, NULL}
+};
+
+static PyType_Spec ring_spec = {
+    .name = "sluice._ipc_ext.ShmRing",
+    .basicsize = sizeof(PySluiceShmRing),
+    .itemsize = 0,
+    .flags = IPC_PY_BASE_TPFLAGS,
+    .slots = ring_slots,
+};
+
+/* --------------------------------------------------------------------------
+ * Module-Level Functions & PEP 489 Multi-Phase Init
+ * -------------------------------------------------------------------------- */
+static PyObject *ipc_mod_abi_version(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromUnsignedLong(slc_ipc_abi_version());
+}
+
+static PyObject *ipc_mod_required_bytes(PyObject *self, PyObject *args) {
+    unsigned long long data_capacity = 0ULL;
+    if (!PyArg_ParseTuple(args, "K:required_bytes", &data_capacity)) {
+        return NULL;
+    }
+    return PyLong_FromUnsignedLongLong(slc_ipc_required_bytes((uint64_t)data_capacity));
+}
+
+static PyMethodDef ipc_module_methods[] = {
+    {"abi_version", ipc_mod_abi_version, METH_NOARGS, "Return linked libsluice_ipc ABI version"},
+    {"required_bytes", ipc_mod_required_bytes, METH_VARARGS,
+     "Return total shared-memory bytes required for `data_capacity`"},
+    {NULL, NULL, 0, NULL}
+};
+
+static int ipc_add_type(
+    PyObject *mod, PyTypeObject **slot, PyType_Spec *spec, const char *attr_name) {
+    PyObject *tp = PyType_FromModuleAndSpec(mod, spec, NULL);
+    if (tp == NULL) {
+        return -1;
+    }
+    *slot = (PyTypeObject *)tp;
+    if (PyModule_AddObjectRef(mod, attr_name, tp) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static PyObject *ipc_import_exc(PyObject *core_mod, const char *name, PyObject *fallback) {
+    if (core_mod != NULL) {
+        PyObject *attr = PyObject_GetAttrString(core_mod, name);
+        if (attr != NULL) {
+            return attr;
+        }
+        PyErr_Clear();
+    }
+    return Py_NewRef(fallback);
+}
+
+static int ipc_mod_exec(PyObject *mod) {
+    ipc_mod_state_t *st = (ipc_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return -1;
+    }
+
+    PyObject *core_mod = PyImport_ImportModule("sluice._sluice_ext");
+    if (core_mod == NULL) {
+        PyErr_Clear();
+    }
+    st->err_base = ipc_import_exc(core_mod, "SluiceError", PyExc_RuntimeError);
+    st->err_busy = ipc_import_exc(core_mod, "SluiceBusyError", st->err_base);
+    st->err_cancelled = ipc_import_exc(core_mod, "SluiceCancelledError", st->err_base);
+    st->err_timeout = ipc_import_exc(core_mod, "SluiceTimeoutError", st->err_base);
+    st->err_over_budget = ipc_import_exc(core_mod, "SluiceOverBudgetError", st->err_base);
+    st->err_engine_closing = ipc_import_exc(core_mod, "SluiceEngineClosingError", st->err_base);
+    st->err_overloaded = ipc_import_exc(core_mod, "SluiceOverloadedError", st->err_base);
+    st->err_deadline = ipc_import_exc(core_mod, "SluiceDeadlineExceededError", st->err_base);
+    st->err_fork_poisoned = ipc_import_exc(core_mod, "SluiceForkPoisonedError", st->err_base);
+    st->err_would_deadlock = ipc_import_exc(core_mod, "SluiceWouldDeadlockError", st->err_base);
+    Py_XDECREF(core_mod);
+
+    if (ipc_add_type(mod, &st->region_type, &region_spec, "ShmRegion") < 0 ||
+        ipc_add_type(mod, &st->ring_type, &ring_spec, "ShmRing") < 0 ||
+        ipc_add_type(mod, &st->reservation_type, &reservation_spec, "Reservation") < 0 ||
+        ipc_add_type(mod, &st->frame_view_type, &frame_view_spec, "FrameView") < 0) {
+        return -1;
+    }
+
+    if (PyModule_AddIntConstant(mod, "ROLE_PRODUCER", (long)SLC_IPC_ROLE_PRODUCER) < 0 ||
+        PyModule_AddIntConstant(mod, "ROLE_CONSUMER", (long)SLC_IPC_ROLE_CONSUMER) < 0 ||
+        PyModule_AddIntConstant(mod, "SHM_CREATE_EXCL", (long)SLC_IPC_SHM_CREATE_EXCL) < 0 ||
+        PyModule_AddIntConstant(mod, "SHM_CREATE_OR_OPEN", (long)SLC_IPC_SHM_CREATE_OR_OPEN) < 0 ||
+        PyModule_AddIntConstant(mod, "SHM_OPEN_EXISTING", (long)SLC_IPC_SHM_OPEN_EXISTING) < 0 ||
+        /* Header read-only initialized bit (not passed to ShmRing.init config flags). */
+        PyModule_AddIntConstant(mod, "FLAG_INITIALIZED", 1L << 0) < 0 ||
+        PyModule_AddIntConstant(mod, "FLAG_SHARED_FUTEX", (long)SLC_IPC_FLAG_SHARED_FUTEX) < 0 ||
+        PyModule_AddIntConstant(mod, "FLAG_PEER_LIVENESS", (long)SLC_IPC_FLAG_PEER_LIVENESS) < 0 ||
+        PyModule_AddIntConstant(mod, "FLAG_EVENTFD_WAKE", (long)SLC_IPC_FLAG_EVENTFD_WAKE) < 0 ||
+        PyModule_AddIntConstant(mod, "LIVENESS_PRODUCER_REGISTERED", (long)SLC_IPC_LIVENESS_PRODUCER_REGISTERED) < 0 ||
+        PyModule_AddIntConstant(mod, "LIVENESS_CONSUMER_REGISTERED", (long)SLC_IPC_LIVENESS_CONSUMER_REGISTERED) < 0 ||
+        PyModule_AddIntConstant(mod, "LIVENESS_PRODUCER_DEAD", (long)SLC_IPC_LIVENESS_PRODUCER_DEAD) < 0 ||
+        PyModule_AddIntConstant(mod, "LIVENESS_CONSUMER_DEAD", (long)SLC_IPC_LIVENESS_CONSUMER_DEAD) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int ipc_mod_traverse(PyObject *mod, visitproc visit, void *arg) {
+    ipc_mod_state_t *st = (ipc_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return 0;
+    }
+    Py_VISIT(st->region_type);
+    Py_VISIT(st->ring_type);
+    Py_VISIT(st->reservation_type);
+    Py_VISIT(st->frame_view_type);
+    Py_VISIT(st->err_base);
+    Py_VISIT(st->err_busy);
+    Py_VISIT(st->err_cancelled);
+    Py_VISIT(st->err_timeout);
+    Py_VISIT(st->err_over_budget);
+    Py_VISIT(st->err_engine_closing);
+    Py_VISIT(st->err_overloaded);
+    Py_VISIT(st->err_deadline);
+    Py_VISIT(st->err_fork_poisoned);
+    Py_VISIT(st->err_would_deadlock);
+    return 0;
+}
+
+static int ipc_mod_clear(PyObject *mod) {
+    ipc_mod_state_t *st = (ipc_mod_state_t *)PyModule_GetState(mod);
+    if (st == NULL) {
+        return 0;
+    }
+    Py_CLEAR(st->region_type);
+    Py_CLEAR(st->ring_type);
+    Py_CLEAR(st->reservation_type);
+    Py_CLEAR(st->frame_view_type);
+    Py_CLEAR(st->err_base);
+    Py_CLEAR(st->err_busy);
+    Py_CLEAR(st->err_cancelled);
+    Py_CLEAR(st->err_timeout);
+    Py_CLEAR(st->err_over_budget);
+    Py_CLEAR(st->err_engine_closing);
+    Py_CLEAR(st->err_overloaded);
+    Py_CLEAR(st->err_deadline);
+    Py_CLEAR(st->err_fork_poisoned);
+    Py_CLEAR(st->err_would_deadlock);
+    return 0;
+}
+
+static void ipc_mod_free(void *mod) {
+    (void)ipc_mod_clear((PyObject *)mod);
+}
+
+static PyModuleDef_Slot ipc_mod_slots[] = {
+    {Py_mod_exec, (void *)(uintptr_t)ipc_mod_exec},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
+static struct PyModuleDef ipc_module_def = {
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "sluice._ipc_ext",
+    .m_doc = "Zero-dependency pure C11 CPython C-API extension for libsluice_ipc.",
+    .m_size = sizeof(ipc_mod_state_t),
+    .m_methods = ipc_module_methods,
+    .m_slots = ipc_mod_slots,
+    .m_traverse = ipc_mod_traverse,
+    .m_clear = ipc_mod_clear,
+    .m_free = ipc_mod_free,
+};
+
+PyMODINIT_FUNC PyInit__ipc_ext(void) {
+    return PyModuleDef_Init(&ipc_module_def);
+}

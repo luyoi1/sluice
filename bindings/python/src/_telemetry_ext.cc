@@ -373,6 +373,9 @@ struct PftraceWriterState {
     std::mutex mu;
     sluice::telemetry::PftraceStreamWriter writer;
     std::size_t max_bytes = 0u;
+
+    PftraceWriterState(const char* process_name, std::size_t max_b)
+        : writer(process_name), max_bytes(max_b) {}
 };
 
 struct PyPftraceStreamWriter {
@@ -407,14 +410,20 @@ PyObject* pfwriter_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
 }
 
 int pfwriter_init(PyPftraceStreamWriter* self, PyObject* args, PyObject* kwds) {
-    static char* kwlist[] = {const_cast<char*>("max_bytes"), nullptr};
+    static char* kwlist[] = {
+        const_cast<char*>("max_bytes"),
+        const_cast<char*>("process_name"),
+        nullptr
+    };
     Py_ssize_t max_bytes = 0;
+    const char* process_name = "sluice";
 
     if (self->state.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "PftraceStreamWriter is already initialized");
         return -1;
     }
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|n:PftraceStreamWriter", kwlist, &max_bytes)) {
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|ns:PftraceStreamWriter", kwlist, &max_bytes, &process_name)) {
         return -1;
     }
     if (max_bytes < 0) {
@@ -422,12 +431,11 @@ int pfwriter_init(PyPftraceStreamWriter* self, PyObject* args, PyObject* kwds) {
         return -1;
     }
 
-    auto* st = new (std::nothrow) PftraceWriterState();
+    auto* st = new (std::nothrow) PftraceWriterState(process_name, static_cast<std::size_t>(max_bytes));
     if (st == nullptr) {
         PyErr_NoMemory();
         return -1;
     }
-    st->max_bytes = static_cast<std::size_t>(max_bytes);
 
     bool already = false;
     Py_BEGIN_CRITICAL_SECTION(self);
@@ -625,15 +633,17 @@ PyObject* mod_encode_otlp_traces(PyObject* mod, PyObject* args, PyObject* kwds) 
     static char* kwlist[] = {
         const_cast<char*>("raw_trace_bytes"),
         const_cast<char*>("service_name"),
+        const_cast<char*>("wall_clock_offset_ns"),
         nullptr
     };
     Py_buffer view{};
     const char* svc_name = "sluice";
     Py_ssize_t svc_len = 6;
+    long long wall_clock_offset_ns = 0LL;
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "y*|$s#:encode_otlp_traces", kwlist,
-            &view, &svc_name, &svc_len)) {
+            args, kwds, "y*|$s#L:encode_otlp_traces", kwlist,
+            &view, &svc_name, &svc_len, &wall_clock_offset_ns)) {
         return nullptr;
     }
     if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
@@ -652,7 +662,11 @@ PyObject* mod_encode_otlp_traces(PyObject* mod, PyObject* args, PyObject* kwds) 
         std::memcpy(events.data(), view.buf, count * sizeof(slc_trace_event_t));
     }
     encoded = sluice::telemetry::encode_otlp_traces_protobuf(
-        events.empty() ? nullptr : events.data(), count, svc_sv);
+        events.empty() ? nullptr : events.data(),
+        count,
+        svc_sv,
+        0u,
+        static_cast<int64_t>(wall_clock_offset_ns));
     Py_END_ALLOW_THREADS
 
     PyBuffer_Release(&view);

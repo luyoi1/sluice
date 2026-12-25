@@ -1157,7 +1157,152 @@ MUTATIONS = [
     ("untrusted", "untrusted_omit_align_check", {"ERR_OOB_ACCESS", "ERR_CORRUPT_ACCEPTED"}),
     ("untrusted", "untrusted_omit_skip_tail_check", {"ERR_OOB_ACCESS", "ERR_CORRUPT_ACCEPTED"}),
     ("untrusted", "untrusted_omit_trailing_skip_check", {"ERR_CORRUPT_ACCEPTED"}),
+    ("epoch", "epoch_reset_omit_clear_liveness", {"ERR_STALE_LIVENESS_AFTER_RESET"}),
+    ("epoch", "epoch_reset_no_gen_bump", {"ERR_EPOCH_ABA"}),
 ]
+
+
+@dataclass(**_DC_KW)
+class EpochLivenessState:
+    epoch: int
+    reset_gen: int
+    prod_pid: int
+    cons_pid: int
+    liveness_flags: int  # bit0=prod_reg, bit1=cons_reg, bit2=prod_dead, bit3=cons_dead
+    prod_closed: bool
+    cons_closed: bool
+    has_unread: bool
+    phase: int  # 0=init, 1=active, 2=crashed_marked, 3=reset_done, 4=reused_done
+
+
+def run_epoch_liveness_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
+    init = EpochLivenessState(
+        epoch=1,
+        reset_gen=0,
+        prod_pid=0,
+        cons_pid=0,
+        liveness_flags=0,
+        prod_closed=False,
+        cons_closed=False,
+        has_unread=False,
+        phase=0,
+    )
+    q: deque[EpochLivenessState] = deque([init])
+    seen: set[EpochLivenessState] = {init}
+    terminals = 0
+
+    while q:
+        s = q.popleft()
+        if s.phase == 3:
+            if s.liveness_flags != 0 or s.prod_pid != 0 or s.cons_pid != 0:
+                raise InvariantViolation(
+                    "ERR_STALE_LIVENESS_AFTER_RESET",
+                    f"stale Line 3 metadata after reset_epoch: flags={s.liveness_flags}, pids=({s.prod_pid},{s.cons_pid})",
+                )
+            if s.epoch < 2 or s.reset_gen < 1:
+                raise InvariantViolation(
+                    "ERR_EPOCH_ABA",
+                    f"epoch/reset_gen did not advance: epoch={s.epoch}, reset_gen={s.reset_gen}",
+                )
+            if s.prod_closed or s.cons_closed or s.has_unread:
+                raise InvariantViolation(
+                    "ERR_STALE_RING_AFTER_RESET",
+                    "ring pointers or closed flags not cleared on reset_epoch",
+                )
+
+        if s.phase == 4:
+            terminals += 1
+            continue
+
+        nxt: list[EpochLivenessState] = []
+        if s.phase == 0:
+            # Register producer & consumer peers, commit optional frame
+            for unread in (False, True):
+                nxt.append(
+                    EpochLivenessState(
+                        epoch=s.epoch,
+                        reset_gen=s.reset_gen,
+                        prod_pid=101,
+                        cons_pid=202,
+                        liveness_flags=0x3,
+                        prod_closed=False,
+                        cons_closed=False,
+                        has_unread=unread,
+                        phase=1,
+                    )
+                )
+        elif s.phase == 1:
+            # Either producer or consumer crashes -> mark_peer_dead sets dead bit + closed bit
+            nxt.append(
+                EpochLivenessState(
+                    epoch=s.epoch,
+                    reset_gen=s.reset_gen,
+                    prod_pid=s.prod_pid,
+                    cons_pid=s.cons_pid,
+                    liveness_flags=s.liveness_flags | 0x4,
+                    prod_closed=True,
+                    cons_closed=s.cons_closed,
+                    has_unread=s.has_unread,
+                    phase=2,
+                )
+            )
+            nxt.append(
+                EpochLivenessState(
+                    epoch=s.epoch,
+                    reset_gen=s.reset_gen,
+                    prod_pid=s.prod_pid,
+                    cons_pid=s.cons_pid,
+                    liveness_flags=s.liveness_flags | 0x8,
+                    prod_closed=s.prod_closed,
+                    cons_closed=True,
+                    has_unread=s.has_unread,
+                    phase=2,
+                )
+            )
+        elif s.phase == 2:
+            # Quiesced reset_epoch()
+            new_flags = s.liveness_flags if mutation == "epoch_reset_omit_clear_liveness" else 0
+            new_ppid = s.prod_pid if mutation == "epoch_reset_omit_clear_liveness" else 0
+            new_cpid = s.cons_pid if mutation == "epoch_reset_omit_clear_liveness" else 0
+            new_ep = s.epoch if mutation == "epoch_reset_no_gen_bump" else (s.epoch + 1)
+            new_rg = s.reset_gen if mutation == "epoch_reset_no_gen_bump" else (s.reset_gen + 1)
+            nxt.append(
+                EpochLivenessState(
+                    epoch=new_ep,
+                    reset_gen=new_rg,
+                    prod_pid=new_ppid,
+                    cons_pid=new_cpid,
+                    liveness_flags=new_flags,
+                    prod_closed=False,
+                    cons_closed=False,
+                    has_unread=False,
+                    phase=3,
+                )
+            )
+        elif s.phase == 3:
+            # New epoch reuse with fresh PIDs
+            nxt.append(
+                EpochLivenessState(
+                    epoch=s.epoch,
+                    reset_gen=s.reset_gen,
+                    prod_pid=303,
+                    cons_pid=404,
+                    liveness_flags=0x3,
+                    prod_closed=False,
+                    cons_closed=False,
+                    has_unread=False,
+                    phase=4,
+                )
+            )
+
+        for ns in nxt:
+            if ns not in seen:
+                seen.add(ns)
+                q.append(ns)
+
+    if terminals == 0:
+        raise InvariantViolation("ERR_DEADLOCK", "epoch liveness BFS reached 0 terminals")
+    return len(seen), terminals
 
 
 def run_normal() -> bool:
@@ -1177,9 +1322,13 @@ def run_normal() -> bool:
     total_states += untrusted_n
     print(f"  [PASS] untrusted_shm_header_bounds: {untrusted_n} adversarial cases verified, 0 violations")
 
+    ep_states, ep_terms = run_epoch_liveness_bfs(mutation=None)
+    total_states += ep_states
+    print(f"  [PASS] epoch_liveness_reset: {ep_states} states explored, {ep_terms} terminal states, 0 violations")
+
     elapsed = time.monotonic() - t0
     print(
-        f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted, "
+        f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted + 1 epoch, "
         f"{total_states} states/cases, {elapsed:.3f}s)"
     )
     return True
@@ -1196,6 +1345,8 @@ def run_self_test() -> bool:
                 run_dekker_bfs(pre_armed=False, mutation=mut_name)
             elif model_kind == "untrusted":
                 run_untrusted_model(mutation=mut_name)
+            elif model_kind == "epoch":
+                run_epoch_liveness_bfs(mutation=mut_name)
             else:
                 raise RuntimeError(f"unknown model_kind: {model_kind}")
         except InvariantViolation as exc:

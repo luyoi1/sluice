@@ -1,0 +1,30 @@
+[package]
+name = "sluice-ipc"
+description = "Zero-copy cross-process SPSC shared-memory ring buffer and SCM_RIGHTS handshake compatible with Sluice C++ and Python IPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ipc", "shared-memory", "ring-buffer", "zero-copy", "lock-free"]
+categories = ["concurrency", "os", "asynchronous"]
+readme = "README.md"
+include = [
+    "Cargo.toml",
+    "src/**",
+    "tests/**",
+    "README*",
+    "LICENSE*",
+]
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[package.metadata.docs.rs]
+features = ["tokio"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"], optional = true }

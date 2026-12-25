@@ -176,7 +176,6 @@ private:
     CondVar       drained_cv_;
 
     State    state_ = State::Open;
-    uint64_t active_tickets_ = 0;
 
     /* Intrusive list of pending Gate/Lane OpState waiters linked to this GroupCore */
     OpState* pending_ops_head_ = nullptr;
@@ -214,12 +213,17 @@ private:
     /* Guarded strictly by EngineCore::timer_heap().mu_ (never accessed outside TimerHeap::mu_). */
     alignas(kCacheLineBytes) size_t timer_heap_idx_ = kInvalidTimerHeapIndex;
 
-    /* Zone 3: Lock-free observation mirrors (isolated from cancel_snapshot_ & mu_) */
+    /* Zone 3: Lock-free observation mirrors & lock-free Open-state ticket_state_ */
+    static constexpr uint64_t kGroupDrainedBit = uint64_t{1} << 63;
+    static constexpr uint64_t kGroupSealedBit  = uint64_t{1} << 62;
+    static constexpr uint64_t kGroupTicketMask = (uint64_t{1} << 62) - 1u;
+
     alignas(kCacheLineBytes) std::atomic<uint32_t> stat_state_{static_cast<uint32_t>(State::Open)};
     std::atomic<uint32_t> stat_cancel_active_{0};
     std::atomic<uint32_t> stat_cancel_from_ordinal_{UINT32_MAX};
     std::atomic<uint32_t> stat_has_task_err_{0};
-    std::atomic<uint64_t> stat_active_tickets_{0};
+    /* Single 64-bit lock-free state word: [63]=Drained, [62]=Sealed, [61:0]=active_tickets */
+    std::atomic<uint64_t> ticket_state_{0u};
     std::atomic<uint64_t> stat_pending_ops_{0};
     std::atomic<uint64_t> stat_submitted_tasks_{0};
     std::atomic<uint64_t> stat_completed_tasks_{0};

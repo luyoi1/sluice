@@ -262,7 +262,7 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
             const uint64_t req_free = cursor.range_u64(0u, cap);
             (void)ring.wait_writable(req_free, 0u);
         } else if (op == 10u) {
-            // Tamper header copy and test ShmRing::attach()
+            // Tamper header copy and test ShmRing::attach() + ShmHandshakeMsg decode
             alignas(64) std::byte copy_buf[kRawBufBytes]{};
             std::memcpy(copy_buf, base, total_bytes);
             tamper_header_or_body(cursor, copy_buf, cap, true);
@@ -277,12 +277,42 @@ void run_fuzz(FuzzCursor& cursor, FuzzContext& ctx, uint64_t steps) {
                 (void)att_exp->try_peek();
                 (void)att_exp->stats();
             }
+
+            // Fuzz 48-byte ShmHandshakeMsg decoding (fail-closed invariants)
+            std::byte hs_raw[kShmHandshakeMsgBytes]{};
+            (void)cursor.consume_bytes(reinterpret_cast<uint8_t*>(hs_raw), kShmHandshakeMsgBytes);
+            auto hs_exp = decode_handshake_msg(
+                Span<const std::byte>(hs_raw, kShmHandshakeMsgBytes));
+            if (hs_exp.has_value()) {
+                FUZZ_CHECK(ctx, hs_exp->magic == kShmHandshakeMagic);
+                FUZZ_CHECK(ctx, hs_exp->version == kShmHandshakeVersion);
+                FUZZ_CHECK(ctx, hs_exp->msg_bytes == kShmHandshakeMsgBytes);
+                FUZZ_CHECK(ctx, (hs_exp->flags & ~kShmHandshakeKnownFlags) == 0u);
+                FUZZ_CHECK(ctx, hs_exp->reserved == 0u);
+                FUZZ_CHECK(ctx, hs_exp->fd_count >= 1u && hs_exp->fd_count <= kShmHandshakeMaxFds);
+            }
         } else {
-            // Re-init cleanly so subsequent steps also exercise healthy wraparound paths
-            cfg.enable_shared_futex = cursor.next_bool();
-            auto re_exp = ShmRing::init(base, base_bytes, cfg);
-            FUZZ_CHECK(ctx, re_exp.has_value());
-            ring = std::move(*re_exp);
+            // Exercise Line 3 liveness + reset_epoch() or clean re-init
+            if (cursor.next_bool()) {
+                const uint32_t pid = cursor.range_u32(1u, 65535u);
+                (void)ring.register_peer(PeerRole::producer, pid);
+                (void)ring.touch_heartbeat(PeerRole::producer, cursor.next_u64());
+                (void)ring.mark_peer_dead(PeerRole::producer);
+                const auto prev_st = ring.stats();
+                FUZZ_CHECK(ctx, prev_st.has_value());
+                const auto rst = ring.reset_epoch();
+                FUZZ_CHECK(ctx, rst.has_value());
+                const auto next_st = ring.stats();
+                FUZZ_CHECK(ctx, next_st.has_value());
+                FUZZ_CHECK(ctx, next_st->epoch == prev_st->epoch + 1u);
+                FUZZ_CHECK(ctx, next_st->reset_gen == prev_st->reset_gen + 1u);
+                FUZZ_CHECK(ctx, next_st->producer_pid == 0u && next_st->liveness_flags == 0u);
+            } else {
+                cfg.enable_shared_futex = cursor.next_bool();
+                auto re_exp = ShmRing::init(base, base_bytes, cfg);
+                FUZZ_CHECK(ctx, re_exp.has_value());
+                ring = std::move(*re_exp);
+            }
         }
     }
     (void)sink;

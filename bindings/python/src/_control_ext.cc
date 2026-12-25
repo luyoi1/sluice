@@ -12,6 +12,8 @@
 
 #include <sluice/control/adaptive.hpp>
 #include <sluice/control/circuit_breaker.hpp>
+#include <sluice/control/codel.hpp>
+#include <sluice/control/fair_quota.hpp>
 #include <sluice/control/gcra.hpp>
 #include <sluice/control/retry_budget.hpp>
 #include <sluice/sluice_c.h>
@@ -47,6 +49,8 @@ struct ControlModState {
     PyTypeObject* aimd_type;
     PyTypeObject* gradient_type;
     PyTypeObject* adaptive_type;
+    PyTypeObject* codel_type;
+    PyTypeObject* fair_quota_type;
 };
 
 ControlModState* state_from_obj(PyObject* obj) noexcept {
@@ -1822,6 +1826,597 @@ PyType_Spec adaptive_spec = {
 };
 
 /* ==========================================================================
+ * 6. CodelShedder (RFC 8289 Controlled Delay + Adaptive LIFO)
+ * ========================================================================== */
+int dict_set_bool(PyObject* d, const char* k, bool v) noexcept {
+    PyObject* o = PyBool_FromLong(v ? 1 : 0);
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+struct CodelState {
+    std::mutex mu;
+    sluice::control::CodelShedder shedder;
+};
+
+struct PyCodelShedder {
+    PyObject_HEAD
+    std::atomic<CodelState*> state;
+};
+
+int codel_traverse(PyCodelShedder* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int codel_clear(PyCodelShedder* self) {
+    return 0;
+}
+
+void codel_dealloc(PyCodelShedder* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* codel_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyCodelShedder*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<CodelState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int codel_init(PyCodelShedder* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("target_ns"),
+        const_cast<char*>("interval_ns"),
+        const_cast<char*>("enable_adaptive_lifo"),
+        nullptr
+    };
+    unsigned long long target_ns = 5000000ULL;
+    unsigned long long interval_ns = 100000000ULL;
+    int enable_adaptive_lifo = 1;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KKp:CodelShedder", kwlist,
+            &target_ns, &interval_ns, &enable_adaptive_lifo)) {
+        return -1;
+    }
+
+    sluice::control::CodelConfig cfg{};
+    cfg.target_ns = static_cast<uint64_t>(target_ns);
+    cfg.interval_ns = static_cast<uint64_t>(interval_ns);
+    cfg.enable_adaptive_lifo = (enable_adaptive_lifo != 0);
+
+    auto* st = new (std::nothrow) CodelState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!st->shedder.init(cfg)) {
+        delete st;
+        PyErr_SetString(PyExc_ValueError, "invalid CodelShedder configuration (require 0 < target_ns <= interval_ns)");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* codel_on_dequeue(PyCodelShedder* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("sojourn_ns"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned long long sojourn_ns = 0ULL;
+    PyObject* now_obj = Py_None;
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "K|O:on_dequeue", kwlist, &sojourn_ns, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    sluice::control::CodelDecision dec{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    dec = st->shedder.on_dequeue(static_cast<uint64_t>(sojourn_ns), now_ns);
+    Py_END_ALLOW_THREADS
+
+    const char* action_str = "accept";
+    if (dec.action == sluice::control::ShedAction::shed) {
+        action_str = "shed";
+    } else if (dec.action == sluice::control::ShedAction::prefer_lifo) {
+        action_str = "prefer_lifo";
+    }
+    PyObject* act_obj = PyUnicode_FromString(action_str);
+    PyObject* drop_obj = PyBool_FromLong(dec.dropping ? 1 : 0);
+    PyObject* cnt_obj = PyLong_FromUnsignedLong(static_cast<unsigned long>(dec.drop_count));
+    PyObject* min_obj = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(dec.min_sojourn_ns));
+    if (act_obj == nullptr || drop_obj == nullptr || cnt_obj == nullptr || min_obj == nullptr) {
+        Py_XDECREF(act_obj);
+        Py_XDECREF(drop_obj);
+        Py_XDECREF(cnt_obj);
+        Py_XDECREF(min_obj);
+        return nullptr;
+    }
+    PyObject* tup = PyTuple_Pack(4, act_obj, drop_obj, cnt_obj, min_obj);
+    Py_DECREF(act_obj);
+    Py_DECREF(drop_obj);
+    Py_DECREF(cnt_obj);
+    Py_DECREF(min_obj);
+    return tup;
+}
+
+PyObject* codel_is_dropping(PyCodelShedder* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is not initialized");
+        return nullptr;
+    }
+    bool dropping = false;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    dropping = st->shedder.is_dropping();
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(dropping ? 1 : 0);
+}
+
+PyObject* codel_reset(PyCodelShedder* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->shedder.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* codel_stats(PyCodelShedder* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CodelShedder is not initialized");
+        return nullptr;
+    }
+    sluice::control::CodelStats s{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    s = st->shedder.stats();
+    Py_END_ALLOW_THREADS
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_bool(d, "dropping", s.dropping) < 0 ||
+        dict_set_u64(d, "drop_count", s.drop_count) < 0 ||
+        dict_set_u64(d, "last_count", s.last_count) < 0 ||
+        dict_set_u64(d, "min_sojourn_ns", s.min_sojourn_ns) < 0 ||
+        dict_set_u64(d, "total_dequeued", s.total_dequeued) < 0 ||
+        dict_set_u64(d, "total_accepted", s.total_accepted) < 0 ||
+        dict_set_u64(d, "total_shed", s.total_shed) < 0 ||
+        dict_set_u64(d, "total_prefer_lifo", s.total_prefer_lifo) < 0 ||
+        dict_set_u64(d, "drop_state_entries", s.drop_state_entries) < 0 ||
+        dict_set_u64(d, "drop_state_exits", s.drop_state_exits) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyMethodDef codel_methods[] = {
+    {"on_dequeue", SLC_CTRL_CFUNC(codel_on_dequeue), METH_VARARGS | METH_KEYWORDS,
+     "Evaluate dequeued item sojourn_ns -> (action, dropping, drop_count, min_sojourn_ns)"},
+    {"is_dropping", SLC_CTRL_CFUNC(codel_is_dropping), METH_NOARGS,
+     "Return True if CoDel is currently in dropping state"},
+    {"reset", SLC_CTRL_CFUNC(codel_reset), METH_NOARGS, "Reset CoDel state and counters"},
+    {"stats", SLC_CTRL_CFUNC(codel_stats), METH_NOARGS, "Return CoDel stats dict"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot codel_slots[] = {
+    {Py_tp_doc, const_cast<char*>("RFC 8289 CoDel queue sojourn load shedder with adaptive LIFO")},
+    {Py_tp_new, reinterpret_cast<void*>(codel_new)},
+    {Py_tp_init, reinterpret_cast<void*>(codel_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(codel_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(codel_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(codel_clear)},
+    {Py_tp_methods, codel_methods},
+    {0, nullptr}
+};
+
+PyType_Spec codel_spec = {
+    "sluice._control_ext.CodelShedder",
+    sizeof(PyCodelShedder),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    codel_slots
+};
+
+/* ==========================================================================
+ * 7. WeightedFairQuota (64-tenant work-conserving weighted fair quota)
+ * ========================================================================== */
+constexpr std::size_t kPyFairQuotaMaxTenants = 64u;
+
+struct FairQuotaState {
+    std::mutex mu;
+    sluice::control::WeightedFairQuota<kPyFairQuotaMaxTenants> quota;
+};
+
+struct PyWeightedFairQuota {
+    PyObject_HEAD
+    std::atomic<FairQuotaState*> state;
+};
+
+int wfq_traverse(PyWeightedFairQuota* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int wfq_clear(PyWeightedFairQuota* self) {
+    return 0;
+}
+
+void wfq_dealloc(PyWeightedFairQuota* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* wfq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyWeightedFairQuota*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<FairQuotaState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int wfq_init(PyWeightedFairQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("total_units_per_sec"),
+        const_cast<char*>("shared_burst_units"),
+        const_cast<char*>("work_conserving"),
+        nullptr
+    };
+    unsigned long long total_units_per_sec = 1000ULL;
+    unsigned long long shared_burst_units = 1000ULL;
+    int work_conserving = 1;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KKp:WeightedFairQuota", kwlist,
+            &total_units_per_sec, &shared_burst_units, &work_conserving)) {
+        return -1;
+    }
+
+    sluice::control::FairQuotaConfig cfg{};
+    cfg.total_units_per_sec = static_cast<uint64_t>(total_units_per_sec);
+    cfg.shared_burst_units = static_cast<uint64_t>(shared_burst_units);
+    cfg.work_conserving = (work_conserving != 0);
+
+    auto* st = new (std::nothrow) FairQuotaState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!st->quota.init(cfg)) {
+        delete st;
+        PyErr_SetString(PyExc_ValueError, "invalid WeightedFairQuota configuration");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* wfq_configure_tenant(PyWeightedFairQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("weight"),
+        const_cast<char*>("guaranteed_units_per_sec"),
+        const_cast<char*>("max_burst_units"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned int weight = 1u;
+    unsigned long long guaranteed = 0ULL;
+    unsigned long long max_burst = 100ULL;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "I|IKK:configure_tenant", kwlist,
+            &tenant_id, &weight, &guaranteed, &max_burst)) {
+        return nullptr;
+    }
+
+    sluice::control::TenantQuotaConfig tcfg{};
+    tcfg.weight = static_cast<uint32_t>(weight);
+    tcfg.guaranteed_units_per_sec = static_cast<uint64_t>(guaranteed);
+    tcfg.max_burst_units = static_cast<uint64_t>(max_burst);
+
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    ok = static_cast<bool>(st->quota.configure_tenant(static_cast<uint32_t>(tenant_id), tcfg));
+    Py_END_ALLOW_THREADS
+
+    if (!ok) {
+        PyErr_SetString(PyExc_ValueError, "invalid tenant_id or TenantQuotaConfig");
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* wfq_remove_tenant(PyWeightedFairQuota* self, PyObject* args) {
+    unsigned int tenant_id = 0u;
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTuple(args, "I:remove_tenant", &tenant_id)) {
+        return nullptr;
+    }
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    ok = static_cast<bool>(st->quota.remove_tenant(static_cast<uint32_t>(tenant_id)));
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        PyErr_SetString(PyExc_ValueError, "tenant_id is out of range or not registered");
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* wfq_try_acquire(PyWeightedFairQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("cost"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned long long cost = 1ULL;
+    PyObject* now_obj = Py_None;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "I|KO:try_acquire", kwlist, &tenant_id, &cost, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    bool granted = false;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    granted = st->quota.try_acquire(
+        static_cast<uint32_t>(tenant_id), static_cast<uint64_t>(cost), now_ns);
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(granted ? 1 : 0);
+}
+
+PyObject* wfq_tenant_stats(PyWeightedFairQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    PyObject* now_obj = Py_None;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "I|O:tenant_stats", kwlist, &tenant_id, &now_obj)) {
+        return nullptr;
+    }
+    const bool has_now = (now_obj != nullptr && now_obj != Py_None);
+    uint64_t now_ns = 0u;
+    if (has_now && parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    sluice::control::TenantQuotaStats s{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    s = has_now ? st->quota.stats(static_cast<uint32_t>(tenant_id), now_ns)
+                : st->quota.stats(static_cast<uint32_t>(tenant_id));
+    Py_END_ALLOW_THREADS
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_bool(d, "registered", s.registered) < 0 ||
+        dict_set_u64(d, "weight", s.weight) < 0 ||
+        dict_set_u64(d, "guaranteed_units_per_sec", s.guaranteed_units_per_sec) < 0 ||
+        dict_set_u64(d, "effective_rate_per_sec", s.effective_rate_per_sec) < 0 ||
+        dict_set_u64(d, "max_burst_units", s.max_burst_units) < 0 ||
+        dict_set_u64(d, "available_units", s.available_units) < 0 ||
+        dict_set_u64(d, "acquired_units", s.acquired_units) < 0 ||
+        dict_set_u64(d, "borrowed_units", s.borrowed_units) < 0 ||
+        dict_set_u64(d, "rejected_requests", s.rejected_requests) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* wfq_reset(PyWeightedFairQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->quota.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* wfq_active_tenants(PyWeightedFairQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    std::size_t n = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    n = st->quota.active_tenants();
+    Py_END_ALLOW_THREADS
+    return PyLong_FromSize_t(n);
+}
+
+PyObject* wfq_total_weight(PyWeightedFairQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    uint64_t w = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    w = st->quota.total_weight();
+    Py_END_ALLOW_THREADS
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(w));
+}
+
+PyObject* wfq_shared_debt(PyWeightedFairQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    uint64_t debt = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    debt = st->quota.shared_debt();
+    Py_END_ALLOW_THREADS
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(debt));
+}
+
+PyObject* wfq_get_max_tenants(PyWeightedFairQuota* Py_UNUSED(self), void* Py_UNUSED(closure)) {
+    return PyLong_FromSize_t(kPyFairQuotaMaxTenants);
+}
+
+PyGetSetDef wfq_getset[] = {
+    {"max_tenants", reinterpret_cast<getter>(wfq_get_max_tenants), nullptr,
+     "Fixed inline maximum tenant capacity (64)", nullptr},
+    {nullptr, nullptr, nullptr, nullptr, nullptr}
+};
+
+PyMethodDef wfq_methods[] = {
+    {"configure_tenant", SLC_CTRL_CFUNC(wfq_configure_tenant), METH_VARARGS | METH_KEYWORDS,
+     "Register or update tenant_id in [0, 64)"},
+    {"remove_tenant", SLC_CTRL_CFUNC(wfq_remove_tenant), METH_VARARGS,
+     "Remove a registered tenant"},
+    {"try_acquire", SLC_CTRL_CFUNC(wfq_try_acquire), METH_VARARGS | METH_KEYWORDS,
+     "O(1) lazy-refill admission check -> bool"},
+    {"tenant_stats", SLC_CTRL_CFUNC(wfq_tenant_stats), METH_VARARGS | METH_KEYWORDS,
+     "Return per-tenant quota stats dict"},
+    {"reset", SLC_CTRL_CFUNC(wfq_reset), METH_NOARGS,
+     "Reset buckets and counters while preserving tenant configs"},
+    {"active_tenants", SLC_CTRL_CFUNC(wfq_active_tenants), METH_NOARGS,
+     "Return number of registered tenants"},
+    {"total_weight", SLC_CTRL_CFUNC(wfq_total_weight), METH_NOARGS,
+     "Return sum of registered tenant weights"},
+    {"shared_debt", SLC_CTRL_CFUNC(wfq_shared_debt), METH_NOARGS,
+     "Return current work-conserving shared overdraft debt"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot wfq_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Work-conserving multi-tenant WeightedFairQuota<64>")},
+    {Py_tp_new, reinterpret_cast<void*>(wfq_new)},
+    {Py_tp_init, reinterpret_cast<void*>(wfq_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(wfq_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(wfq_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(wfq_clear)},
+    {Py_tp_getset, wfq_getset},
+    {Py_tp_methods, wfq_methods},
+    {0, nullptr}
+};
+
+PyType_Spec fair_quota_spec = {
+    "sluice._control_ext.WeightedFairQuota",
+    sizeof(PyWeightedFairQuota),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    wfq_slots
+};
+
+/* ==========================================================================
  * PEP 489 Module Initialization
  * ========================================================================== */
 int add_type(PyObject* mod, PyTypeObject** slot, PyType_Spec* spec, const char* name) {
@@ -1847,11 +2442,15 @@ int control_mod_exec(PyObject* mod) {
         add_type(mod, &st->retry_budget_type, &retry_budget_spec, "RetryBudget") < 0 ||
         add_type(mod, &st->aimd_type, &aimd_spec, "AimdPolicy") < 0 ||
         add_type(mod, &st->gradient_type, &gradient_spec, "GradientPolicy") < 0 ||
-        add_type(mod, &st->adaptive_type, &adaptive_spec, "AdaptiveConcurrency") < 0) {
+        add_type(mod, &st->adaptive_type, &adaptive_spec, "AdaptiveConcurrency") < 0 ||
+        add_type(mod, &st->codel_type, &codel_spec, "CodelShedder") < 0 ||
+        add_type(mod, &st->fair_quota_type, &fair_quota_spec, "WeightedFairQuota") < 0) {
         return -1;
     }
     if (PyModule_AddObjectRef(mod, "TokenBucket",
-                              reinterpret_cast<PyObject*>(st->gcra_type)) < 0) {
+                              reinterpret_cast<PyObject*>(st->gcra_type)) < 0 ||
+        PyModule_AddIntConstant(mod, "FAIR_QUOTA_MAX_TENANTS",
+                                static_cast<long>(kPyFairQuotaMaxTenants)) < 0) {
         return -1;
     }
     return 0;
@@ -1869,6 +2468,8 @@ int control_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
     Py_VISIT(st->aimd_type);
     Py_VISIT(st->gradient_type);
     Py_VISIT(st->adaptive_type);
+    Py_VISIT(st->codel_type);
+    Py_VISIT(st->fair_quota_type);
     return 0;
 }
 
@@ -1884,6 +2485,8 @@ int control_mod_clear(PyObject* mod) {
     Py_CLEAR(st->aimd_type);
     Py_CLEAR(st->gradient_type);
     Py_CLEAR(st->adaptive_type);
+    Py_CLEAR(st->codel_type);
+    Py_CLEAR(st->fair_quota_type);
     return 0;
 }
 

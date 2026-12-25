@@ -157,12 +157,27 @@ constexpr size_t kSmallFileBufSize = 256;
 
 uint32_t query_affinity_cpus() noexcept {
 #if defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
-        int cnt = CPU_COUNT(&set);
-        if (cnt > 0) {
-            return static_cast<uint32_t>(cnt);
+    /* Probe dynamically sized cpu_set_t so hosts with >1024 logical CPUs
+     * (where fixed sizeof(cpu_set_t)==128 returns EINVAL) are counted accurately. */
+    for (size_t ncpus = 1024u; ncpus <= 65536u; ncpus *= 2u) {
+        cpu_set_t* set = CPU_ALLOC(ncpus);
+        if (set == nullptr) {
+            break;
+        }
+        const size_t sz = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(sz, set);
+        if (::sched_getaffinity(0, sz, set) == 0) {
+            const int cnt = CPU_COUNT_S(sz, set);
+            CPU_FREE(set);
+            if (cnt > 0) {
+                return static_cast<uint32_t>(cnt);
+            }
+            break;
+        }
+        const int err = errno;
+        CPU_FREE(set);
+        if (err != EINVAL) {
+            break;
         }
     }
 #endif

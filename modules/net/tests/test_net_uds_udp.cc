@@ -741,6 +741,167 @@ void test_uds_listener_dtor_deferred_completion_no_uaf() noexcept {
     NET_TEST_CHECK(loop.shutdown().has_value());
 }
 
+#if !defined(_WIN32)
+cxx::coro::ExpectedTask<std::size_t> uds_send_fds_coro(
+    UdsStream& s, cxx::Span<const std::byte> payload, cxx::Span<const int> fds) noexcept {
+    co_return co_await s.async_send_fds(payload, fds);
+}
+
+cxx::coro::ExpectedTask<UdsFdsRecvResult> uds_recv_fds_coro(
+    UdsStream& s, cxx::Span<std::byte> payload, cxx::Span<int> out_fds) noexcept {
+    co_return co_await s.async_recv_fds(payload, out_fds);
+}
+
+void test_uds_scm_rights_fd_passing() noexcept {
+    NET_TEST_CHECK(SocketApi::supports_uds_fd_passing());
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    char sock_path[96]{};
+    std::snprintf(sock_path, sizeof(sock_path), "/tmp/slc_scm_%ld.sock",
+                  static_cast<long>(::getpid()));
+    unlink_file_raw(sock_path);
+
+    auto listener = UdsListener::bind(loop, sock_path);
+    NET_TEST_CHECK(listener.has_value());
+
+    TaskRunner<cxx::Expected<UdsStream, cxx::Error>> acc;
+    TaskRunner<cxx::Expected<UdsStream, cxx::Error>> cli_t;
+    acc.start([](UdsListener& l) noexcept -> cxx::coro::ExpectedTask<UdsStream> {
+        co_return co_await l.async_accept();
+    }(*listener));
+    cli_t.start([](NetLoop& lp, const char* p) noexcept -> cxx::coro::ExpectedTask<UdsStream> {
+        co_return co_await UdsStream::async_connect(lp, p);
+    }(loop, sock_path));
+    while (!acc.is_done() || !cli_t.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(10).has_value());
+    }
+    auto srv_r = acc.take_result();
+    auto cli_r = cli_t.take_result();
+    NET_TEST_CHECK(srv_r.has_value() && cli_r.has_value());
+    UdsStream srv = std::move(*srv_r);
+    UdsStream cli = std::move(*cli_r);
+
+    // 1. Parameter validation: empty payload, > kMaxScmRightsFds, negative fd.
+    {
+        int bad_fd = -1;
+        std::byte b[4]{};
+        auto r1 = cli.try_send_fds(cxx::Span<const std::byte>{}, cxx::Span<const int>(&bad_fd, 0u));
+        NET_TEST_CHECK(!r1.has_value() && r1.error() == cxx::Error::invalid_arg);
+        auto r2 = cli.try_send_fds(cxx::Span<const std::byte>(b, sizeof(b)), cxx::Span<const int>(&bad_fd, 1u));
+        NET_TEST_CHECK(!r2.has_value() && r2.error() == cxx::Error::invalid_arg);
+        int too_many[kMaxScmRightsFds + 1u]{};
+        auto r3 = cli.try_send_fds(cxx::Span<const std::byte>(b, sizeof(b)),
+                                   cxx::Span<const int>(too_many, kMaxScmRightsFds + 1u));
+        NET_TEST_CHECK(!r3.has_value() && r3.error() == cxx::Error::invalid_arg);
+    }
+
+    // 2. Async pass 4 pipe read-ends + 48B payload; verify FD_CLOEXEC and data transfer.
+    {
+        int pipes[4][2]{};
+        int send_fds[4]{};
+        for (int i = 0; i < 4; ++i) {
+            NET_TEST_CHECK(::pipe(pipes[i]) == 0);
+            send_fds[i] = pipes[i][0];
+            const char msg = static_cast<char>('A' + i);
+            NET_TEST_CHECK(::write(pipes[i][1], &msg, 1u) == 1);
+        }
+
+        std::byte tx[48]{};
+        for (std::size_t i = 0u; i < sizeof(tx); ++i) {
+            tx[i] = static_cast<std::byte>((i * 3u + 7u) & 0xFFu);
+        }
+        std::byte rx[48]{};
+        int recv_fds[4]{-1, -1, -1, -1};
+
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> st;
+        TaskRunner<cxx::Expected<UdsFdsRecvResult, cxx::Error>> rt;
+        rt.start(uds_recv_fds_coro(srv, cxx::Span<std::byte>(rx, sizeof(rx)), cxx::Span<int>(recv_fds, 4u)));
+        st.start(uds_send_fds_coro(cli, cxx::Span<const std::byte>(tx, sizeof(tx)), cxx::Span<const int>(send_fds, 4u)));
+        while (!st.is_done() || !rt.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+        }
+        auto sr = st.take_result();
+        auto rr = rt.take_result();
+        NET_TEST_CHECK(sr.has_value() && *sr == sizeof(tx));
+        NET_TEST_CHECK(rr.has_value() && rr->bytes_read == sizeof(tx) &&
+                       rr->fds_received == 4u && !rr->fds_truncated);
+        NET_TEST_CHECK(std::memcmp(tx, rx, sizeof(tx)) == 0);
+
+        for (int i = 0; i < 4; ++i) {
+            NET_TEST_CHECK(recv_fds[i] >= 0);
+            NET_TEST_CHECK(SocketApi::has_cloexec(recv_fds[i]));
+            char ch = 0;
+            NET_TEST_CHECK(::read(recv_fds[i], &ch, 1u) == 1 && ch == static_cast<char>('A' + i));
+            (void)::close(recv_fds[i]);
+            (void)::close(pipes[i][0]);
+            (void)::close(pipes[i][1]);
+        }
+    }
+
+    // 3. Fail-closed overflow test: send 4 fds, receive with max_fds=2 -> Error::over_budget & 0 fd leak!
+    {
+        int pipes[4][2]{};
+        int send_fds[4]{};
+        for (int i = 0; i < 4; ++i) {
+            NET_TEST_CHECK(::pipe(pipes[i]) == 0);
+            send_fds[i] = pipes[i][0];
+        }
+        const int probe_before = ::dup(0);
+        NET_TEST_CHECK(probe_before >= 0);
+        (void)::close(probe_before);
+
+        std::byte tx[8]{std::byte{0x55}};
+        auto sr = cli.try_send_fds(cxx::Span<const std::byte>(tx, sizeof(tx)),
+                                   cxx::Span<const int>(send_fds, 4u));
+        NET_TEST_CHECK(sr.has_value() && *sr == sizeof(tx));
+
+        std::byte rx[8]{};
+        int small_buf[2]{-1, -1};
+        auto rr = srv.try_recv_fds(cxx::Span<std::byte>(rx, sizeof(rx)),
+                                   cxx::Span<int>(small_buf, 2u));
+        NET_TEST_CHECK(!rr.has_value() && rr.error() == cxx::Error::over_budget);
+        NET_TEST_CHECK(small_buf[0] == -1 && small_buf[1] == -1);
+
+        const int probe_after = ::dup(0);
+        NET_TEST_CHECK(probe_after == probe_before);
+        (void)::close(probe_after);
+
+        for (int i = 0; i < 4; ++i) {
+            (void)::close(pipes[i][0]);
+            (void)::close(pipes[i][1]);
+        }
+    }
+
+    // 4. Async CoroEnv::cancel on suspended async_recv_fds.
+    {
+        cxx::coro::CancelSource cs;
+        cxx::coro::CoroEnv env{};
+        env.cancel = cs.token();
+        std::byte rx[16]{};
+        int fds[2]{-1, -1};
+        TaskRunner<cxx::Expected<UdsFdsRecvResult, cxx::Error>> rt;
+        rt.start(uds_recv_fds_coro(srv, cxx::Span<std::byte>(rx, sizeof(rx)), cxx::Span<int>(fds, 2u)), &env);
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+        (void)cs.request_cancel(cxx::Error::cancelled);
+        while (!rt.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto rr = rt.take_result();
+        NET_TEST_CHECK(!rr.has_value() && rr.error() == cxx::Error::cancelled);
+    }
+
+    NET_TEST_CHECK(cli.close().has_value());
+    NET_TEST_CHECK(srv.close().has_value());
+    NET_TEST_CHECK(listener->close().has_value());
+    unlink_file_raw(sock_path);
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -748,6 +909,7 @@ int main() {
     test_udp_nullptr_bounds_checks();
 #if !defined(_WIN32)
     test_uds_inode_replacement_no_misdelete();
+    test_uds_scm_rights_fd_passing();
 #endif
     test_uds_listener_dtor_deferred_completion_no_uaf();
 

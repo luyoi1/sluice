@@ -78,3 +78,18 @@ foreach(_mod_spec IN ITEMS
         endif()
     endif()
 endforeach()
+
+if(SLUICE_BUILD_MODULE_IPC)
+    add_executable(fetchcontent_ipc_c_smoke ipc_c_smoke.c)
+    target_link_libraries(fetchcontent_ipc_c_smoke PRIVATE Sluice::ipc)
+    set_target_properties(fetchcontent_ipc_c_smoke PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(fetchcontent_ipc_c_smoke PRIVATE /W4 /WX)
+    else()
+        target_compile_options(fetchcontent_ipc_c_smoke PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()

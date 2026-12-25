@@ -699,6 +699,61 @@ class TestWave2C_ControlExt(unittest.TestCase):
                 aimd.on_sample(rtt_ns, inflight, dropped),
             )
 
+    def test_codel_shedder_and_weighted_fair_quota(self) -> None:
+        codel = self.ctrl.CodelShedder(
+            target_ns=5_000_000, interval_ns=100_000_000, enable_adaptive_lifo=True
+        )
+        act, dropping, cnt, _ = codel.on_dequeue(1_000_000, now_ns=1_000_000_000)
+        self.assertEqual(act, "accept")
+        self.assertFalse(dropping)
+        self.assertEqual(cnt, 0)
+
+        act2, dropping2, _, _ = codel.on_dequeue(10_000_000, now_ns=1_010_000_000)
+        self.assertEqual(act2, "prefer_lifo")
+        self.assertFalse(dropping2)
+
+        act3, dropping3, cnt3, _ = codel.on_dequeue(10_000_000, now_ns=1_120_000_000)
+        self.assertEqual(act3, "shed")
+        self.assertTrue(dropping3)
+        self.assertGreaterEqual(cnt3, 1)
+        self.assertTrue(codel.is_dropping())
+        st = codel.stats()
+        self.assertEqual(st["total_dequeued"], 3)
+        self.assertEqual(st["total_shed"], 1)
+        codel.reset()
+        self.assertFalse(codel.is_dropping())
+
+        wfq = self.ctrl.WeightedFairQuota(
+            total_units_per_sec=1000, shared_burst_units=100, work_conserving=True
+        )
+        self.assertEqual(wfq.max_tenants, 64)
+        self.assertEqual(self.ctrl.FAIR_QUOTA_MAX_TENANTS, 64)
+        wfq.configure_tenant(0, weight=3, guaranteed_units_per_sec=200, max_burst_units=50)
+        wfq.configure_tenant(1, weight=1, guaranteed_units_per_sec=100, max_burst_units=20)
+        self.assertEqual(wfq.active_tenants(), 2)
+        self.assertEqual(wfq.total_weight(), 4)
+        self.assertTrue(wfq.try_acquire(0, cost=30, now_ns=1_000_000_000))
+        ts = wfq.tenant_stats(0)
+        self.assertTrue(ts["registered"])
+        self.assertEqual(ts["acquired_units"], 30)
+        wfq.remove_tenant(1)
+        self.assertEqual(wfq.active_tenants(), 1)
+        wfq.reset()
+
+    def test_asyncio_lease_and_permit_context_managers(self) -> None:
+        async def _run() -> None:
+            with Engine(compute_threads=1) as eng:
+                with ByteGate(eng, total_bytes=1024) as gate:
+                    with ResourceLane(eng, 2) as lane:
+                        async with AsyncCompletionQueue() as ac:
+                            async with ac.lease(gate, 256) as lease:
+                                self.assertTrue(lease.active)
+                                async with ac.permit(lane) as permit:
+                                    self.assertTrue(permit.active)
+                                self.assertFalse(permit.active)
+                            self.assertFalse(lease.active)
+
+        asyncio.run(_run())
 
 
 class TestWave2C_TelemetryExt(unittest.TestCase):
@@ -846,6 +901,32 @@ class TestWave2C_TelemetryExt(unittest.TestCase):
                 for th in threads:
                     th.join()
                 self.assertEqual(errors, [])
+
+    def test_pftrace_process_name_and_otlp_wall_clock_offset(self) -> None:
+        with Engine(
+            compute_threads=1,
+            trace_ring_capacity=64,
+            trace_init_mask=int(TraceMask.ALL),
+        ) as eng:
+            with ByteGate(eng, total_bytes=1024) as gate:
+                lease = gate.try_acquire(64)
+                assert lease is not None
+                lease.release()
+            raw, _, _ = eng.drain_trace(max_events=64, raw=True)
+            self.assertGreater(len(raw), 0)
+
+            sw = self.tel.PftraceStreamWriter(max_bytes=0, process_name="sluice-custom-proc")
+            written = sw.write_raw(raw)
+            self.assertGreater(written, 0)
+            out = sw.finish()
+            self.assertIn(b"sluice-custom-proc", out)
+
+            offset_ns = 1_700_000_000_000_000_000
+            otlp_t = self.tel.encode_otlp_traces(
+                raw, service_name="sluice-offset-svc", wall_clock_offset_ns=offset_ns
+            )
+            self.assertIn(b"sluice-offset-svc", otlp_t)
+            self.assertGreater(len(otlp_t), 0)
 
 
 if __name__ == "__main__":

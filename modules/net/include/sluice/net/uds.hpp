@@ -77,6 +77,191 @@ public:
         return SocketApi::peer_uds_creds(fd_, os_err);
     }
 
+    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_send_fds(
+        cxx::Span<const std::byte> payload,
+        cxx::Span<const int> fds) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        auto res = SocketApi::send_uds_fds_nonblock(
+            fd_, payload.data(), payload.size(), fds.data(), fds.size(), os_err);
+        last_os_err_ = os_err;
+        if (res.has_value() && *res > 0u) {
+            loop_->reactor().record_bytes_written(*res);
+        }
+        return res;
+    }
+
+    [[nodiscard]] cxx::Expected<UdsFdsRecvResult, cxx::Error> try_recv_fds(
+        cxx::Span<std::byte> payload,
+        cxx::Span<int> out_fds) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        auto res = SocketApi::recv_uds_fds_nonblock(
+            fd_, payload.data(), payload.size(), out_fds.data(), out_fds.size(), os_err);
+        last_os_err_ = os_err;
+        if (res.has_value() && res->bytes_read > 0u) {
+            loop_->reactor().record_bytes_read(res->bytes_read);
+        }
+        return res;
+    }
+
+    template <typename Arena>
+    [[nodiscard]] cxx::coro::ExpectedTask<std::size_t> async_send_fds(
+        std::allocator_arg_t, Arena& arena,
+        cxx::Span<const std::byte> payload,
+        cxx::Span<const int> fds,
+        cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || payload.empty() || fds.size() > kMaxScmRightsFds) {
+            co_return cxx::Error::invalid_arg;
+        }
+        if (!SocketApi::supports_uds_fd_passing()) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t sent = 0u;
+        for (;;) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
+            }
+            auto r = try_send_fds(payload, fds);
+            if (r.has_value()) {
+                sent = *r;
+                if (sent == 0u) {
+                    co_return cxx::Error::internal;
+                }
+                break;
+            }
+            if (r.error() != cxx::Error::busy) {
+                co_return r.error();
+            }
+            const cxx::Status w = co_await async_wait_writable(cancel);
+            if (!w) {
+                co_return w.error();
+            }
+        }
+        if (sent < payload.size()) {
+            auto rest = co_await async_write_all(
+                std::allocator_arg, arena,
+                cxx::Span<const std::byte>(payload.data() + sent, payload.size() - sent), cancel);
+            if (!rest) {
+                co_return rest.error();
+            }
+            sent += *rest;
+        }
+        co_return sent;
+    }
+
+    template <typename Arena>
+    [[nodiscard]] cxx::coro::ExpectedTask<UdsFdsRecvResult> async_recv_fds(
+        std::allocator_arg_t, Arena& /*arena*/,
+        cxx::Span<std::byte> payload,
+        cxx::Span<int> out_fds,
+        cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || payload.empty() || out_fds.size() > kMaxScmRightsFds) {
+            co_return cxx::Error::invalid_arg;
+        }
+        if (!SocketApi::supports_uds_fd_passing()) {
+            co_return cxx::Error::invalid_arg;
+        }
+        for (;;) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
+            }
+            auto r = try_recv_fds(payload, out_fds);
+            if (r.has_value()) {
+                co_return *r;
+            }
+            if (r.error() != cxx::Error::busy) {
+                co_return r.error();
+            }
+            const cxx::Status w = co_await async_wait_readable(cancel);
+            if (!w) {
+                co_return w.error();
+            }
+        }
+    }
+
+#if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+    [[nodiscard]] cxx::coro::ExpectedTask<std::size_t> async_send_fds(
+        cxx::Span<const std::byte> payload,
+        cxx::Span<const int> fds,
+        cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || payload.empty() || fds.size() > kMaxScmRightsFds) {
+            co_return cxx::Error::invalid_arg;
+        }
+        if (!SocketApi::supports_uds_fd_passing()) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t sent = 0u;
+        for (;;) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
+            }
+            auto r = try_send_fds(payload, fds);
+            if (r.has_value()) {
+                sent = *r;
+                if (sent == 0u) {
+                    co_return cxx::Error::internal;
+                }
+                break;
+            }
+            if (r.error() != cxx::Error::busy) {
+                co_return r.error();
+            }
+            const cxx::Status w = co_await async_wait_writable(cancel);
+            if (!w) {
+                co_return w.error();
+            }
+        }
+        if (sent < payload.size()) {
+            auto rest = co_await async_write_all(
+                cxx::Span<const std::byte>(payload.data() + sent, payload.size() - sent), cancel);
+            if (!rest) {
+                co_return rest.error();
+            }
+            sent += *rest;
+        }
+        co_return sent;
+    }
+
+    [[nodiscard]] cxx::coro::ExpectedTask<UdsFdsRecvResult> async_recv_fds(
+        cxx::Span<std::byte> payload,
+        cxx::Span<int> out_fds,
+        cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || payload.empty() || out_fds.size() > kMaxScmRightsFds) {
+            co_return cxx::Error::invalid_arg;
+        }
+        if (!SocketApi::supports_uds_fd_passing()) {
+            co_return cxx::Error::invalid_arg;
+        }
+        for (;;) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
+            }
+            auto r = try_recv_fds(payload, out_fds);
+            if (r.has_value()) {
+                co_return *r;
+            }
+            if (r.error() != cxx::Error::busy) {
+                co_return r.error();
+            }
+            const cxx::Status w = co_await async_wait_readable(cancel);
+            if (!w) {
+                co_return w.error();
+            }
+        }
+    }
+#endif
+
     static UdsStream adopt_registered(NetLoop& loop, NativeSocket fd,
                                       uint32_t slot_idx, uint32_t slot_gen) noexcept {
         UdsStream s{};

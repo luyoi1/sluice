@@ -1,5 +1,6 @@
 #include <sluice/micro/sharded_byte_cache.hpp>
 
+#include "micro_cgroup.h"
 #include "micro_fork_guard.h"
 #include "micro_parker.h"
 
@@ -41,13 +42,13 @@ inline uint32_t next_pow2_u32(uint32_t v) noexcept {
 }
 
 inline uint32_t auto_shard_count() noexcept {
-    const unsigned hw = std::thread::hardware_concurrency();
-    uint32_t want = (hw == 0u ? 4u : hw) * 2u;
+    const uint32_t eff = detail::micro_detect_cgroup_cpus().effective_cpus;
+    uint32_t want = (eff == 0u ? 4u : eff) * 2u;
     if (want < 8u) {
         want = 8u;
     }
-    if (want > 64u) {
-        want = 64u;
+    if (want > 256u) {
+        want = 256u;
     }
     return next_pow2_u32(want);
 }
@@ -80,8 +81,9 @@ inline uint32_t current_thread_shard(uint32_t shard_mask) noexcept {
 namespace detail {
 
 struct alignas(kMicroCacheLineBytes) ByteCacheShard {
-    // Line 0: Owner fast path
+    // Line 0: Owner fast path (release guard shares owner's already-dirty cache line)
     alignas(kMicroCacheLineBytes) std::atomic<int64_t> local_avail{0};
+    std::atomic<uint64_t> active_releases{0u};
     std::atomic<uint64_t> stat_fast_hits{0u};
 
     // Line 1: Cross-thread return target (isolated from Line 0)
@@ -109,7 +111,6 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
     alignas(kMicroCacheLineBytes) std::atomic<bool> closing{false};
     std::atomic<uint64_t> active_direct_leases{0u};
     std::atomic<uint64_t> stat_bypasses{0u};
-    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> active_releases{0u};
 
     bool core_has_waiters() const noexcept {
         slc_gate_stats_t raw{};
@@ -358,12 +359,11 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
         return acquire_direct(cxx::LaneClass::fast, bytes);
     }
 
-    cxx::Status release_lease(uint32_t shard_idx, uint64_t payload, uint32_t flags) noexcept {
+    cxx::Status return_cached_bytes(uint32_t shard_idx, int64_t bytes) noexcept {
         if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
             return cxx::Error::fork_poisoned;
         }
-
-        // Pin `this` until all post-publish accesses to `impl_` complete, preventing close() UAF.
+        const uint32_t my_shard = current_thread_shard(shard_mask);
         struct ReleaseGuard {
             std::atomic<uint64_t>& cnt;
             explicit ReleaseGuard(std::atomic<uint64_t>& c) noexcept : cnt(c) {
@@ -372,16 +372,8 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
             ~ReleaseGuard() noexcept {
                 cnt.fetch_sub(1u, std::memory_order_release);
             }
-        } guard(active_releases);
+        } guard(shards[my_shard].active_releases);
 
-        if (flags != 0u) {
-            const slc_err_t rc = slc_gate_release(gate, static_cast<slc_lease_token_t>(payload));
-            active_direct_leases.fetch_sub(1u, std::memory_order_release);
-            return cxx::status_from_raw(rc);
-        }
-
-        const int64_t bytes = static_cast<int64_t>(payload);
-        const uint32_t my_shard = current_thread_shard(shard_mask);
         ByteCacheShard& origin = shards[shard_idx];
         if (shard_idx == my_shard) {
             const int64_t prev = origin.local_avail.fetch_add(bytes, std::memory_order_release);
@@ -401,6 +393,42 @@ struct alignas(kMicroCacheLineBytes) ShardedByteCacheImpl {
             origin.stat_remote_returns.fetch_add(1u, std::memory_order_relaxed);
         }
         return cxx::Status::ok();
+    }
+
+    cxx::Status shrink_direct_lease(slc_lease_token_t tok, int64_t new_bytes) noexcept {
+        if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (is_in_wake_fn_ctx()) {
+            return cxx::Error::would_deadlock;
+        }
+        const slc_err_t rc = slc_gate_shrink_lease(gate, tok, new_bytes);
+        return cxx::status_from_raw(rc);
+    }
+
+    cxx::Status release_lease(uint32_t shard_idx, uint64_t payload, uint32_t flags) noexcept {
+        if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
+            return cxx::Error::fork_poisoned;
+        }
+        if (flags == 0u) {
+            return return_cached_bytes(shard_idx, static_cast<int64_t>(payload));
+        }
+
+        // Pin `this` on releasing thread's own shard until post-publish accesses complete.
+        const uint32_t my_shard = current_thread_shard(shard_mask);
+        struct ReleaseGuard {
+            std::atomic<uint64_t>& cnt;
+            explicit ReleaseGuard(std::atomic<uint64_t>& c) noexcept : cnt(c) {
+                cnt.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            ~ReleaseGuard() noexcept {
+                cnt.fetch_sub(1u, std::memory_order_release);
+            }
+        } guard(shards[my_shard].active_releases);
+
+        const slc_err_t rc = slc_gate_release(gate, static_cast<slc_lease_token_t>(payload));
+        active_direct_leases.fetch_sub(1u, std::memory_order_release);
+        return cxx::status_from_raw(rc);
     }
 };
 
@@ -445,6 +473,25 @@ MicroLease::~MicroLease() noexcept {
             cxx::detail::fatal_dtor_error("MicroLease", st.error());
         }
     }
+}
+
+cxx::Status MicroLease::shrink(int64_t new_bytes) noexcept {
+    if (owner_ == nullptr || new_bytes <= 0) {
+        return cxx::Error::invalid_arg;
+    }
+    if (flags_ != 0u) {
+        return owner_->shrink_direct_lease(static_cast<slc_lease_token_t>(payload_), new_bytes);
+    }
+    const int64_t cur = static_cast<int64_t>(payload_);
+    if (new_bytes > cur) {
+        return cxx::Error::invalid_arg;
+    }
+    if (new_bytes == cur) {
+        return cxx::Status::ok();
+    }
+    const int64_t delta = cur - new_bytes;
+    payload_ = static_cast<uint64_t>(new_bytes);
+    return owner_->return_cached_bytes(shard_idx_, delta);
 }
 
 cxx::Status MicroLease::reset() noexcept {
@@ -662,10 +709,13 @@ cxx::Status ShardedByteCache::close() noexcept {
         }
     }
 
-    // Must observe active_releases == 0 AFTER draining all shards so no in-flight
-    // release_lease() can still access `impl_` post-publish when we free it.
-    if (impl_->active_releases.load(std::memory_order_acquire) != 0u) {
-        any_in_use = true;
+    // Must observe active_releases == 0 across all shards AFTER draining all shards so no
+    // in-flight release_lease() / shrink() can still access `impl_` post-publish when we free it.
+    for (uint32_t i = 0u; i < impl_->shard_count; ++i) {
+        if (impl_->shards[i].active_releases.load(std::memory_order_acquire) != 0u) {
+            any_in_use = true;
+            break;
+        }
     }
 
     if (any_in_use) {

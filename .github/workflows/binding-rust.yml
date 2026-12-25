@@ -108,6 +108,17 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path bindings/rust/Cargo.toml --features vendored
 
+      - name: Test Pure-Rust sluice-ipc (Zero C++ Dependency)
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_TARGET_DIR: '${{ runner.temp }}/rust-ipc'
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path bindings/rust/Cargo.toml -p sluice-ipc
+          cargo test --manifest-path bindings/rust/Cargo.toml -p sluice-ipc --features tokio
+          cargo clippy --manifest-path bindings/rust/Cargo.toml -p sluice-ipc --all-targets --all-features -- -D warnings
+          cargo package --manifest-path bindings/rust/Cargo.toml -p sluice-ipc --allow-dirty
+
       - name: Verify DOCS_RS=1 Metadata Check
         env:
           CARGO_TERM_COLOR: always

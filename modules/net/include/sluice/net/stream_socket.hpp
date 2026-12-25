@@ -21,9 +21,7 @@ namespace net {
 
 class ReadAwaiter;
 class WriteAwaiter;
-#if defined(_WIN32)
 class WritevAwaiter;
-#endif
 class WaitReadableAwaiter;
 class WaitWritableAwaiter;
 
@@ -43,10 +41,8 @@ public:
     [[nodiscard]] WriteAwaiter async_write(
         cxx::Span<const std::byte> buf, cxx::coro::CancelToken cancel = {}) noexcept;
 
-#if defined(_WIN32)
     [[nodiscard]] WritevAwaiter async_writev(
         cxx::Span<const IoVec> iovs, cxx::coro::CancelToken cancel = {}) noexcept;
-#endif
 
     [[nodiscard]] WaitReadableAwaiter async_wait_readable(
         cxx::coro::CancelToken cancel = {}) noexcept;
@@ -765,7 +761,6 @@ private:
     bool                   immediate_done_ = false;
 };
 
-#if defined(_WIN32)
 class [[nodiscard]] WritevAwaiter : public cxx::coro::detail::EnvAwareTag {
 public:
     using result_type = cxx::Expected<std::size_t, cxx::Error>;
@@ -912,13 +907,10 @@ private:
     bool                   immediate_done_ = false;
     bool                   immediate_ok_ = false;
 };
-#endif
 
 template <> struct IsNetIoAwaiterImpl<ReadAwaiter>         : std::true_type {};
 template <> struct IsNetIoAwaiterImpl<WriteAwaiter>        : std::true_type {};
-#if defined(_WIN32)
 template <> struct IsNetIoAwaiterImpl<WritevAwaiter>       : std::true_type {};
-#endif
 template <> struct IsNetIoAwaiterImpl<WaitReadableAwaiter> : std::true_type {};
 template <> struct IsNetIoAwaiterImpl<WaitWritableAwaiter> : std::true_type {};
 
@@ -958,12 +950,10 @@ namespace detail {
     return WriteAwaiter(*this, buf, cancel);
 }
 
-#if defined(_WIN32)
 [[nodiscard]] inline WritevAwaiter StreamSocket::async_writev(
     cxx::Span<const IoVec> iovs, cxx::coro::CancelToken cancel) noexcept {
     return WritevAwaiter(*this, iovs, cancel);
 }
-#endif
 
 [[nodiscard]] inline WaitReadableAwaiter StreamSocket::async_wait_readable(
     cxx::coro::CancelToken cancel) noexcept {
@@ -1040,7 +1030,6 @@ template <typename Arena>
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
             }
-#if defined(_WIN32)
             auto wr = co_await async_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx), cancel);
             if (!wr) {
                 co_return wr.error();
@@ -1049,23 +1038,6 @@ template <typename Arena>
                 co_return cxx::Error::cancelled;
             }
             total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
-#else
-            auto wr = try_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx));
-            if (wr.has_value()) {
-                if (*wr == 0u) {
-                    co_return cxx::Error::cancelled;
-                }
-                total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
-                continue;
-            }
-            if (wr.error() != cxx::Error::busy) {
-                co_return wr.error();
-            }
-            const cxx::Status ww = co_await async_wait_writable(cancel);
-            if (!ww) {
-                co_return ww.error();
-            }
-#endif
         }
         idx = orig_indices[nlocal - 1u] + 1u;
     }
@@ -1131,7 +1103,6 @@ template <typename Arena>
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
             }
-#if defined(_WIN32)
             auto wr = co_await async_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx), cancel);
             if (!wr) {
                 co_return wr.error();
@@ -1140,23 +1111,6 @@ template <typename Arena>
                 co_return cxx::Error::cancelled;
             }
             total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
-#else
-            auto wr = try_writev(cxx::Span<const IoVec>(local + head_idx, nlocal - head_idx));
-            if (wr.has_value()) {
-                if (*wr == 0u) {
-                    co_return cxx::Error::cancelled;
-                }
-                total += detail::advance_iovecs(local, head_idx, nlocal, *wr);
-                continue;
-            }
-            if (wr.error() != cxx::Error::busy) {
-                co_return wr.error();
-            }
-            const cxx::Status ww = co_await async_wait_writable(cancel);
-            if (!ww) {
-                co_return ww.error();
-            }
-#endif
         }
         idx = orig_indices[nlocal - 1u] + 1u;
     }

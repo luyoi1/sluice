@@ -57,7 +57,7 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.9` | +5 | **100** | Multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`) |
 | *`SLUICE_1.10+` (future)* | *additive* | *100 + N* | *Reserved next version node chained after `SLUICE_1.9`; must leave `SLUICE_1.0..1.9` untouched.* |
 
-*(At `v1.1.1`, `SLUICE_1.0..1.9` export **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. All future `SLUICE_1.10+` additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
+*(At `v1.2.0`, Core `libsluice` `SLUICE_1.0..1.9` exports **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_0`, 29 `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.10+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.10+` or Any New Version Node
 
@@ -74,7 +74,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.1.1` / `SLUICE_1.9`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.2.0` / `SLUICE_1.9`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -134,7 +134,7 @@ Sluice tracks execution context in `slc_thread_context_flags()` (`SLUICE_1.5`):
 
 ## 4. Formal Verification & Deterministic Fuzz Stack
 
-Across the repository, Sluice maintains **17 exhaustive BFS model checkers** (**9 core** + **8 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
+Across the repository, Sluice maintains **18 exhaustive BFS model checkers** (**9 core** + **9 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
 
 ### 4.1 Nine Core Exhaustive BFS Model Checkers (`formal/`)
 
@@ -144,7 +144,7 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | :--- | :--- | :---: | :---: | :---: |
 | `formal/check_op_lifecycle.py` | End-to-end `ByteGate` / `ResourceLane` / Token Mode / `ACTIVE` deadline / CQ lifecycle (mirrors `op_lifecycle.tla`) | 24 | — | 12 |
 | `formal/check_byte_gate.py` | `ByteGateCore`: fast-reserve isolation, `try_resize_lease`, `GroupCancelSnapshotTable` + overflow chain, 2-pass group cancel | 4 | 7 | 10 |
-| `formal/check_task_group.py` | `GroupCore`: `Open → Sealed → Drained`, `cancel_seq_` seqlock microsteps, `MinOrdinalError`, fork/re-entry guards | 4 | 7 | 10 |
+| `formal/check_task_group.py` | `GroupCore`: `Open → Sealed → Drained`, lock-free Open-state `finish_task` & seal quiesce, `cancel_seq_` seqlock microsteps, `MinOrdinalError`, fork/re-entry guards | 5 | 7 | 13 |
 | `formal/check_committer_lifecycle.py` | `SLUICE_1.5`/`1.8`/`1.9` `OrderedCommitterCore`: streaming, `MANUAL_PULL` 4-state sink, embedded `TaskNode`, dual DONE slots, single/multi-slot generational window watch & ABA cancel, active-list watch pruning, `complete_batch`, 3-lifetime retire | 8 | 20 | 20 |
 | `formal/check_resize_lifecycle.py` | `SLUICE_1.5` online `try_resize_lease`, `set_budget`, and Token-Mode `set_limit` | 6 | 9 | 10 |
 | `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, batched wakeup (`post_batch`), off-lock notify fence, Phase 1 Quiesce, lock-free tracked/timer quiesce, single-lock pop fusion | 7 | 5 | 18 |
@@ -152,7 +152,7 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |
 
-### 4.2 Eight Opt-In Module BFS Model Checkers (`modules/*/formal/`)
+### 4.2 Nine Opt-In Module BFS Model Checkers (`modules/*/formal/`)
 
 | Script | Verified Module / Protocol |
 | :--- | :--- |
@@ -160,8 +160,9 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` structured concurrency join/cancel/early-error & zero-leak retirement |
 | `modules/coro_ext/formal/check_coro_select_lifecycle.py` | `SelectAwaiter` Two-Phase Claim-Before-Pop, `seq_cst` Dekker arm-vs-cancel, timer/ambient cancel guards |
 | `modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py` | `BatchRecvAwaiter` partial-batch preservation & `Watch<T>` final-update-before-close drain |
-| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), Linux futex Dekker wake, fail-closed untrusted header validation (`13/13` mutations) |
+| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), Linux futex Dekker wake, Line 3 liveness / `reset_epoch()`, fail-closed untrusted header validation |
 | `modules/micro/formal/check_micro_deque.py` | `BoundedChaseLevDeque` + owner LIFO slot + 64-bit index wraparound |
+| `modules/micro/formal/check_micro_pool_park.py` | `MicroPool` Dekker park/wake, distributed `in_flight` two-pass quiesce, 16-shard `api_state` close guard, rotating `find_parked_worker` (`10/10` mutations) |
 | `modules/micro/formal/check_sharded_byte_cache.py` | `ShardedByteCache` `close()` vs `try_acquire()` CAS race & byte conservation |
 | `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, Multishot `RECV` (`PBUF_RING`), `SEND_ZC` (`IORING_CQE_F_NOTIF` dual-CQE rendezvous), fixed-file slot recycle, Lifetime C teardown |
 
@@ -186,7 +187,7 @@ bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
 bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 bash tests/scripts/test_install_package.sh
 
-# Formal checkers — 9 core + 8 module (run changed subsystem(s) + --self-test)
+# Formal checkers — 9 core + 9 module (run changed subsystem(s) + --self-test)
 python3 formal/check_op_lifecycle.py --self-test
 python3 formal/check_byte_gate.py --self-test
 python3 formal/check_task_group.py --self-test
@@ -202,6 +203,7 @@ python3 modules/coro_ext/formal/check_coro_select_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py --self-test
 python3 modules/ipc/formal/check_ipc_ring.py --self-test
 python3 modules/micro/formal/check_micro_deque.py --self-test
+python3 modules/micro/formal/check_micro_pool_park.py --self-test
 python3 modules/micro/formal/check_sharded_byte_cache.py --self-test
 python3 modules/net/formal/check_net_op_lifecycle.py --self-test
 ```

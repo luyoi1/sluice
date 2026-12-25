@@ -2,6 +2,7 @@
 #include <sluice/micro/micro_pool.hpp>
 #include <sluice/micro/mpsc_inbox.hpp>
 
+#include "micro_cgroup.h"
 #include "micro_fork_guard.h"
 #include "micro_parker.h"
 
@@ -97,6 +98,9 @@ thread_local detail::MicroPoolImpl* g_tls_worker_pool = nullptr;
 thread_local uint32_t g_tls_worker_idx = 0u;
 thread_local uint32_t g_tls_rr_cursor = 0u;
 thread_local uint64_t g_tls_ext_rng = 0u;
+std::atomic<uint32_t> g_micro_api_shard_rr{0u};
+thread_local uint32_t g_tls_api_shard = 0u;
+thread_local bool g_tls_api_shard_init = false;
 
 struct WorkerThreadStartArg {
     detail::MicroPoolImpl* impl = nullptr;
@@ -172,16 +176,22 @@ inline void owner_inc(std::atomic<uint64_t>& c, uint64_t delta = 1u) noexcept {
     c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
 }
 
+inline void owner_inc_release(std::atomic<uint64_t>& c, uint64_t delta = 1u) noexcept {
+    c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_release);
+}
+
 struct alignas(kMicroCacheLineBytes) MicroWorker {
     BoundedChaseLevDeque deque{};
     BoundedMpscInbox bounded_inbox{};
     IntrusiveMpscInbox intrusive_inbox{};
 
-    // Line A: Strictly owner-exclusive hot state (0 remote writes)
+    // Line A: Strictly owner-exclusive hot state (0 remote writes, 0 global RMW)
     alignas(kMicroCacheLineBytes) MicroTask lifo_slot{};
     uint32_t lifo_streak = 0u;
     uint32_t poll_tick = 0u;
     uint64_t rng_state = 0u;
+    std::atomic<uint64_t> local_submitted{0u};
+    std::atomic<uint64_t> local_completed{0u};
     std::atomic<uint64_t> stat_tasks_executed{0u};
     std::atomic<uint64_t> stat_steals_succeeded{0u};
     std::atomic<uint64_t> stat_lifo_hits{0u};
@@ -189,7 +199,8 @@ struct alignas(kMicroCacheLineBytes) MicroWorker {
     std::atomic<uint64_t> stat_parks{0u};
 
     // Line B: Remote producer-written counters (isolated from owner Line A)
-    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> stat_inbox_pushes{0u};
+    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> remote_submitted{0u};
+    std::atomic<uint64_t> stat_inbox_pushes{0u};
     std::atomic<uint64_t> stat_batch_posts{0u};
 
     // Line C: Futex park word & cross-thread wakeup counter (isolated from owner Line A)
@@ -225,52 +236,70 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     // Zone 2: Parked worker bitmask (up to 256 workers)
     alignas(kMicroCacheLineBytes) std::atomic<uint64_t> parked_mask[4]{};
 
-    // Zone 3: Cold drain/close quiesce futex & exact in-flight task counter
-    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> in_flight_tasks{0u};
+    // Zone 3: Cold drain/close quiesce futex & external-help completion counter
+    alignas(kMicroCacheLineBytes) std::atomic<uint64_t> external_completed{0u};
     alignas(kMicroCacheLineBytes) std::atomic<uint32_t> drain_waiters{0u};
     std::atomic<uint32_t> quiesce_word{0u};
     std::atomic<uint64_t> stat_post_overloaded{0u};
     std::atomic<uint64_t> stat_external_help_executed{0u};
 
-    // Zone 4: API admission & close synchronization (closing/draining/waking bits + refcount)
+    // Zone 4: Sharded API admission & close synchronization (16 cache-line shards)
+    static constexpr uint32_t kApiShardCount = 16u;
+    static constexpr uint32_t kApiShardMask = kApiShardCount - 1u;
     static constexpr uint64_t kApiClosingBit = uint64_t{1u} << 63;
     static constexpr uint64_t kApiDrainingCloseBit = uint64_t{1u} << 62;
     static constexpr uint64_t kApiWakingBit = uint64_t{1u} << 61;
     static constexpr uint64_t kApiCountMask =
         ~(kApiClosingBit | kApiDrainingCloseBit | kApiWakingBit);
-    alignas(kMicroCacheLineBytes) mutable std::atomic<uint64_t> api_state{0u};
-    mutable std::atomic<uint32_t> api_zero_word{0u};
 
-    bool try_enter_api(bool reject_on_closing) const noexcept {
+    struct alignas(kMicroCacheLineBytes) ApiShard {
+        std::atomic<uint64_t> state{0u};
+    };
+    mutable ApiShard api_shards[kApiShardCount]{};
+    alignas(kMicroCacheLineBytes) mutable std::atomic<uint32_t> api_zero_word{0u};
+
+    static uint32_t current_api_shard() noexcept {
+        if (SLUICE_MICRO_UNLIKELY(!g_tls_api_shard_init)) {
+            g_tls_api_shard =
+                g_micro_api_shard_rr.fetch_add(1u, std::memory_order_relaxed) & kApiShardMask;
+            g_tls_api_shard_init = true;
+        }
+        return g_tls_api_shard;
+    }
+
+    bool try_enter_api(bool reject_on_closing, uint32_t& out_shard) const noexcept {
+        out_shard = current_api_shard();
+        std::atomic<uint64_t>& st = api_shards[out_shard].state;
         const uint64_t reject_mask = reject_on_closing
                                          ? (kApiClosingBit | kApiDrainingCloseBit)
                                          : kApiDrainingCloseBit;
-        uint64_t s = api_state.load(std::memory_order_acquire);
+        uint64_t s = st.load(std::memory_order_acquire);
         for (;;) {
             if ((s & reject_mask) != 0u) {
                 return false;
             }
-            if (api_state.compare_exchange_weak(
+            if (st.compare_exchange_weak(
                     s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 return true;
             }
         }
     }
 
-    void leave_api() const noexcept {
-        uint64_t s = api_state.load(std::memory_order_acquire);
+    void leave_api(uint32_t shard) const noexcept {
+        std::atomic<uint64_t>& st = api_shards[shard].state;
+        uint64_t s = st.load(std::memory_order_acquire);
         for (;;) {
             const uint64_t cnt = s & kApiCountMask;
-            assert(cnt >= 1u && "MicroPool api_state underflow");
+            assert(cnt >= 1u && "MicroPool api_shards underflow");
             const bool need_wake = (cnt == 1u) && ((s & kApiDrainingCloseBit) != 0u);
             const uint64_t next = need_wake ? ((s - 1u) | kApiWakingBit) : (s - 1u);
-            if (api_state.compare_exchange_weak(
+            if (st.compare_exchange_weak(
                     s, next, std::memory_order_seq_cst, std::memory_order_acquire)) {
                 if (need_wake) {
                     api_zero_word.fetch_add(1u, std::memory_order_release);
                     micro_futex_wake_all(&api_zero_word);
                     // Clear kApiWakingBit as the final access to `this`.
-                    api_state.fetch_and(~kApiWakingBit, std::memory_order_release);
+                    st.fetch_and(~kApiWakingBit, std::memory_order_release);
                 }
                 return;
             }
@@ -280,7 +309,11 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     void wait_api_zero_once() const noexcept {
         const uint32_t word = api_zero_word.load(std::memory_order_acquire);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if ((api_state.load(std::memory_order_seq_cst) & kApiCountMask) == 0u) {
+        uint64_t active = 0u;
+        for (uint32_t i = 0u; i < kApiShardCount; ++i) {
+            active += (api_shards[i].state.load(std::memory_order_seq_cst) & kApiCountMask);
+        }
+        if (active == 0u) {
             return;
         }
         micro_futex_wait(&api_zero_word, word);
@@ -288,27 +321,50 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
 
     struct ApiScope {
         const MicroPoolImpl* self = nullptr;
+        uint32_t shard = 0u;
         bool active = false;
         ApiScope(const MicroPoolImpl* p, bool reject_on_closing) noexcept : self(p) {
-            active = self->try_enter_api(reject_on_closing);
+            active = self->try_enter_api(reject_on_closing, shard);
         }
         ~ApiScope() noexcept {
             if (active) {
-                self->leave_api();
+                self->leave_api(shard);
             }
         }
     };
 
-    void on_tasks_finished(uint64_t n) noexcept {
-        if (n == 0u) {
-            return;
+    // Two-pass monotonic quiescence check (Pass 1: completed -> seq_cst -> Pass 2: submitted).
+    // Mathematically guarantees C <= Comp(t1) <= Sub(t1) <= Sub(t2) <= S, so C == S implies
+    // strictly 0 in-flight tasks with zero false quiescence.
+    bool is_quiescent_seq_cst() const noexcept {
+        uint64_t completed = external_completed.load(std::memory_order_acquire);
+        for (uint32_t i = 0u; i < worker_count; ++i) {
+            completed += workers[i].local_completed.load(std::memory_order_acquire);
         }
-        const uint64_t prev = in_flight_tasks.fetch_sub(n, std::memory_order_seq_cst);
-        assert(prev >= n && "MicroPool in_flight_tasks underflow");
-        if (prev == n && drain_waiters.load(std::memory_order_seq_cst) > 0u) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        uint64_t submitted = 0u;
+        for (uint32_t i = 0u; i < worker_count; ++i) {
+            submitted += workers[i].local_submitted.load(std::memory_order_acquire);
+            submitted += workers[i].remote_submitted.load(std::memory_order_acquire);
+        }
+        assert(static_cast<int64_t>(submitted - completed) >= 0 &&
+               "MicroPool distributed in-flight counter underflow");
+        return submitted == completed;
+    }
+
+    void wake_drain_if_quiescent() noexcept {
+        if (drain_waiters.load(std::memory_order_seq_cst) > 0u && is_quiescent_seq_cst()) {
             quiesce_word.fetch_add(1u, std::memory_order_release);
             micro_futex_wake_all(&quiesce_word);
         }
+    }
+
+    void on_external_task_finished(uint64_t n) noexcept {
+        if (n == 0u) {
+            return;
+        }
+        external_completed.fetch_add(n, std::memory_order_seq_cst);
+        wake_drain_if_quiescent();
     }
 
     // Wakeup helpers
@@ -341,7 +397,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             return;
         }
         const uint32_t nwords = (worker_count + 63u) >> 6;
-        for (uint32_t wi = 0u; wi < nwords; ++wi) {
+        const uint32_t start_wi = (preferred_w < worker_count) ? (preferred_w >> 6) : 0u;
+        for (uint32_t step = 0u; step < nwords; ++step) {
+            const uint32_t wi = (start_wi + step) % nwords;
             uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
             while (m != 0u) {
                 const uint32_t b = ctz64_nz(m);
@@ -377,14 +435,45 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         return c % worker_count;
     }
 
-    // O(1) Idle-First hint: returns the first parked worker index in [0, worker_count),
-    // or worker_count if no worker is currently parked.
-    uint32_t find_parked_worker() const noexcept {
+    // O(nwords) rotating Idle-First hint: scans parked_mask starting at start_hint % worker_count
+    // to prevent multi-producer bit-0 stampede; returns worker_count if none parked.
+    uint32_t find_parked_worker(uint32_t start_hint) const noexcept {
+        if (worker_count == 0u) {
+            return 0u;
+        }
+        const uint32_t start = start_hint % worker_count;
         const uint32_t nwords = (worker_count + 63u) >> 6;
-        for (uint32_t wi = 0u; wi < nwords; ++wi) {
+        const uint32_t start_wi = start >> 6;
+        const uint32_t start_bit = start & 63u;
+
+        // 1. Upper bits of start_wi: [start_bit .. 63]
+        {
+            const uint64_t m =
+                parked_mask[start_wi].load(std::memory_order_acquire) & (~uint64_t{0u} << start_bit);
+            if (m != 0u) {
+                const uint32_t w = (start_wi << 6) + ctz64_nz(m);
+                if (w < worker_count) {
+                    return w;
+                }
+            }
+        }
+        // 2. Remaining words wrapping around
+        for (uint32_t step = 1u; step < nwords; ++step) {
+            const uint32_t wi = (start_wi + step) % nwords;
             const uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
             if (m != 0u) {
                 const uint32_t w = (wi << 6) + ctz64_nz(m);
+                if (w < worker_count) {
+                    return w;
+                }
+            }
+        }
+        // 3. Lower bits of start_wi: [0 .. start_bit - 1]
+        if (start_bit > 0u) {
+            const uint64_t low_mask = (uint64_t{1u} << start_bit) - 1u;
+            const uint64_t m = parked_mask[start_wi].load(std::memory_order_acquire) & low_mask;
+            if (m != 0u) {
+                const uint32_t w = (start_wi << 6) + ctz64_nz(m);
                 if (w < worker_count) {
                     return w;
                 }
@@ -591,14 +680,14 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         assert(task.fn != nullptr);
         task.fn(task.ctx);
         owner_inc(workers[w].stat_tasks_executed);
-        on_tasks_finished(1u);
+        owner_inc_release(workers[w].local_completed, 1u);
     }
 
     void execute_external_task(MicroTask task) noexcept {
         assert(task.fn != nullptr);
         task.fn(task.ctx);
         stat_external_help_executed.fetch_add(1u, std::memory_order_relaxed);
-        on_tasks_finished(1u);
+        on_external_task_finished(1u);
     }
 
     void drain_remaining_on_exit(uint32_t w) noexcept {
@@ -623,6 +712,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     void worker_loop(uint32_t w) noexcept {
         g_tls_worker_pool = this;
         g_tls_worker_idx = w;
+        micro_set_thread_name(w);
         if (macos_qos) {
             micro_set_thread_qos_user_initiated();
         }
@@ -651,7 +741,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             bool is_searcher = try_acquire_searcher();
             bool found_work = false;
             if (is_searcher) {
-                for (uint32_t i = 0u; i < spin_iters; ++i) {
+                const bool drain_active = (drain_waiters.load(std::memory_order_relaxed) > 0u);
+                const uint32_t eff_spins = drain_active ? 1u : spin_iters;
+                for (uint32_t i = 0u; i < eff_spins; ++i) {
                     if ((ec_state.load(std::memory_order_acquire) & kStopBit) != 0u) {
                         break;
                     }
@@ -667,15 +759,17 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                     }
                     micro_cpu_relax();
                 }
-                if (!found_work && !transient_gap &&
+                if (!found_work && !transient_gap && !drain_active &&
                     (ec_state.load(std::memory_order_acquire) & kStopBit) == 0u) {
 #if defined(__linux__)
                     // On Linux CFS (especially oversubscribed containers), repeated sched_yield()
                     // keeps idle searchers TASK_RUNNING and preempts busy workers/producers.
-                    // When other workers already have in-flight work, skip yield and enter Dekker
+                    // When other workers are active (not parked), skip yield and enter Dekker
                     // futex park immediately so parked_mask exposes this idle worker to Idle-First.
+                    const uint32_t cur_waiters =
+                        extract_waiters(ec_state.load(std::memory_order_relaxed));
                     const uint32_t eff_yields =
-                        (in_flight_tasks.load(std::memory_order_relaxed) > 0u)
+                        (cur_waiters + 1u < worker_count)
                             ? 0u
                             : ((yield_iters > 1u) ? 1u : yield_iters);
 #else
@@ -770,7 +864,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 if (drain_waiters.load(std::memory_order_seq_cst) > 0u) {
                     const uint64_t s_now = ec_state.load(std::memory_order_acquire);
                     if (extract_waiters(s_now) == worker_count && extract_searchers(s_now) == 0u &&
-                        in_flight_tasks.load(std::memory_order_acquire) == 0u) {
+                        is_quiescent_seq_cst()) {
                         quiesce_word.fetch_add(1u, std::memory_order_release);
                         micro_futex_wake_all(&quiesce_word);
                     }
@@ -797,7 +891,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         for (;;) {
             const uint32_t word = quiesce_word.load(std::memory_order_acquire);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (in_flight_tasks.load(std::memory_order_seq_cst) == 0u) {
+            if (is_quiescent_seq_cst()) {
                 break;
             }
             // Defensive: if a worker is parked with pending inbox/deque work, nudge it.
@@ -872,23 +966,35 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         if (!api.active) {
             return cxx::Error::engine_closing;
         }
-        in_flight_tasks.fetch_add(1u, std::memory_order_acq_rel);
-        const uint32_t idle_w = find_parked_worker();
-        if (idle_w < worker_count && workers[idle_w].bounded_inbox.try_push(task)) {
-            workers[idle_w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
-            notify_worker_inbox(idle_w);
-            return cxx::Status::ok();
+        const uint32_t hint = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker(hint);
+        uint64_t over_counted = 0u;
+        if (idle_w < worker_count) {
+            workers[idle_w].remote_submitted.fetch_add(1u, std::memory_order_release);
+            if (workers[idle_w].bounded_inbox.try_push(task)) {
+                workers[idle_w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
+                notify_worker_inbox(idle_w);
+                return cxx::Status::ok();
+            }
+            ++over_counted;
         }
-        const uint32_t start = next_rr_worker();
         for (uint32_t off = 0u; off < worker_count; ++off) {
-            const uint32_t w = (start + off) % worker_count;
+            const uint32_t w = (hint + off) % worker_count;
+            if (w == idle_w) {
+                continue;
+            }
+            workers[w].remote_submitted.fetch_add(1u, std::memory_order_release);
             if (workers[w].bounded_inbox.try_push(task)) {
+                if (over_counted > 0u) {
+                    on_external_task_finished(over_counted);
+                }
                 workers[w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
                 notify_worker_inbox(w);
                 return cxx::Status::ok();
             }
+            ++over_counted;
         }
-        on_tasks_finished(1u);
+        on_external_task_finished(over_counted);
         stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
         return cxx::Error::overloaded;
     }
@@ -920,12 +1026,12 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         const MicroTask* ptr = tasks.data();
         std::size_t remaining = tasks.size();
         std::size_t accepted = 0u;
+        const bool is_local_worker = (g_tls_worker_pool == this);
 
-        in_flight_tasks.fetch_add(static_cast<uint64_t>(remaining), std::memory_order_acq_rel);
-
-        // Inside a MicroPool worker: push directly into local deque first (1 STLR).
-        if (g_tls_worker_pool == this) {
+        // Inside a MicroPool worker: account full batch with 0 RMW on own Line A.
+        if (is_local_worker) {
             const uint32_t my_id = g_tls_worker_idx;
+            owner_inc(workers[my_id].local_submitted, static_cast<uint64_t>(remaining));
             const std::size_t pushed = workers[my_id].deque.try_push_batch(ptr, remaining);
             if (pushed > 0u) {
                 owner_inc(workers[my_id].stat_local_pushes, pushed);
@@ -936,25 +1042,33 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                     notify_worker(my_id);
                 }
             }
-        }
-
-        if (remaining == 0u) {
-            workers[g_tls_worker_idx].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
-            return accepted;
+            if (remaining == 0u) {
+                workers[my_id].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
+                return accepted;
+            }
         }
 
         // Partition remainder across workers (chunk >= 16 when possible, 1 CAS + 1 wake per worker).
-        // Prefer starting at a parked idle worker so small batches do not pile onto a busy worker.
-        const uint32_t idle_w = find_parked_worker();
-        const uint32_t start = (idle_w < worker_count) ? idle_w : next_rr_worker();
+        // Prefer starting at a rotating parked idle worker to avoid bit-0 stampede.
+        const uint32_t hint = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker(hint);
+        const uint32_t start = (idle_w < worker_count) ? idle_w : hint;
         std::size_t chunk_target = (remaining + worker_count - 1u) / worker_count;
         if (chunk_target < 16u) {
             chunk_target = 16u;
         }
+        uint64_t over_counted = 0u;
         for (uint32_t off = 0u; off < worker_count && remaining > 0u; ++off) {
             const uint32_t w = (start + off) % worker_count;
             const std::size_t want = (remaining < chunk_target) ? remaining : chunk_target;
+            if (!is_local_worker) {
+                workers[w].remote_submitted.fetch_add(
+                    static_cast<uint64_t>(want), std::memory_order_release);
+            }
             const std::size_t pushed = workers[w].bounded_inbox.try_push_batch(ptr, want);
+            if (!is_local_worker && pushed < want) {
+                over_counted += static_cast<uint64_t>(want - pushed);
+            }
             if (pushed > 0u) {
                 workers[w].stat_inbox_pushes.fetch_add(pushed, std::memory_order_relaxed);
                 notify_worker_inbox(w);
@@ -967,7 +1081,15 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         // If any worker had space left beyond chunk_target, sweep remaining once.
         for (uint32_t off = 0u; off < worker_count && remaining > 0u; ++off) {
             const uint32_t w = (start + off) % worker_count;
-            const std::size_t pushed = workers[w].bounded_inbox.try_push_batch(ptr, remaining);
+            const std::size_t want = remaining;
+            if (!is_local_worker) {
+                workers[w].remote_submitted.fetch_add(
+                    static_cast<uint64_t>(want), std::memory_order_release);
+            }
+            const std::size_t pushed = workers[w].bounded_inbox.try_push_batch(ptr, want);
+            if (!is_local_worker && pushed < want) {
+                over_counted += static_cast<uint64_t>(want - pushed);
+            }
             if (pushed > 0u) {
                 workers[w].stat_inbox_pushes.fetch_add(pushed, std::memory_order_relaxed);
                 notify_worker_inbox(w);
@@ -977,8 +1099,13 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             }
         }
 
-        if (remaining > 0u) {
-            on_tasks_finished(static_cast<uint64_t>(remaining));
+        if (is_local_worker) {
+            if (remaining > 0u) {
+                owner_inc_release(workers[g_tls_worker_idx].local_completed,
+                                  static_cast<uint64_t>(remaining));
+            }
+        } else if (over_counted > 0u) {
+            on_external_task_finished(over_counted);
         }
 
         if (accepted == 0u) {
@@ -1003,11 +1130,21 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         if (!api.active) {
             return cxx::Error::engine_closing;
         }
-        in_flight_tasks.fetch_add(1u, std::memory_order_acq_rel);
-        const uint32_t idle_w = find_parked_worker();
-        const uint32_t w = (idle_w < worker_count) ? idle_w : next_rr_worker();
+        const uint32_t hint = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker(hint);
+        const uint32_t w = (idle_w < worker_count) ? idle_w : hint;
+        const bool is_local_worker = (g_tls_worker_pool == this);
+        if (is_local_worker) {
+            owner_inc(workers[g_tls_worker_idx].local_submitted, 1u);
+        } else {
+            workers[w].remote_submitted.fetch_add(1u, std::memory_order_release);
+        }
         if (!workers[w].intrusive_inbox.push_node(&node)) {
-            on_tasks_finished(1u);
+            if (is_local_worker) {
+                owner_inc_release(workers[g_tls_worker_idx].local_completed, 1u);
+            } else {
+                on_external_task_finished(1u);
+            }
             return cxx::Error::busy;
         }
         workers[w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
@@ -1038,7 +1175,6 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
 
         // Validate and arm every node in the chain; roll back on error.
         MicroTaskNode* cur = first;
-        MicroTaskNode* prev = nullptr;
         for (std::size_t i = 0u; i < count; ++i) {
             if (cur == nullptr || cur->fn == nullptr ||
                 (i + 1u == count && cur != last)) {
@@ -1064,18 +1200,47 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 }
                 return cxx::Error::busy;
             }
-            prev = cur;
             cur = cur->next.load(std::memory_order_relaxed);
         }
-        (void)prev;
 
-        in_flight_tasks.fetch_add(static_cast<uint64_t>(count), std::memory_order_acq_rel);
-        const uint32_t idle_w = find_parked_worker();
-        const uint32_t w = (idle_w < worker_count) ? idle_w : next_rr_worker();
-        workers[w].intrusive_inbox.push_armed_chain(first, last, count);
-        workers[w].stat_inbox_pushes.fetch_add(count, std::memory_order_relaxed);
-        workers[w].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
-        notify_worker_inbox(w);
+        // M-03: Partition armed chain across min(count, worker_count) workers so sibling
+        // workers execute in parallel instead of trapping the whole chain in 1 inbox.
+        const uint32_t hint = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker(hint);
+        const uint32_t start = (idle_w < worker_count) ? idle_w : hint;
+        const bool is_local_worker = (g_tls_worker_pool == this);
+
+        const std::size_t num_shards =
+            (count < static_cast<std::size_t>(worker_count))
+                ? count
+                : static_cast<std::size_t>(worker_count);
+        const std::size_t base_chunk = count / num_shards;
+        const std::size_t rem = count % num_shards;
+
+        MicroTaskNode* seg_first = first;
+        for (std::size_t s = 0u; s < num_shards; ++s) {
+            const std::size_t seg_cnt = base_chunk + (s < rem ? 1u : 0u);
+            MicroTaskNode* seg_last = seg_first;
+            for (std::size_t k = 1u; k < seg_cnt; ++k) {
+                seg_last = seg_last->next.load(std::memory_order_relaxed);
+            }
+            MicroTaskNode* next_head = seg_last->next.load(std::memory_order_relaxed);
+            seg_last->next.store(nullptr, std::memory_order_relaxed);
+
+            const uint32_t w = (start + static_cast<uint32_t>(s)) % worker_count;
+            if (is_local_worker) {
+                owner_inc(workers[g_tls_worker_idx].local_submitted,
+                          static_cast<uint64_t>(seg_cnt));
+            } else {
+                workers[w].remote_submitted.fetch_add(
+                    static_cast<uint64_t>(seg_cnt), std::memory_order_release);
+            }
+            workers[w].intrusive_inbox.push_armed_chain(seg_first, seg_last, seg_cnt);
+            workers[w].stat_inbox_pushes.fetch_add(seg_cnt, std::memory_order_relaxed);
+            notify_worker_inbox(w);
+            seg_first = next_head;
+        }
+        workers[start].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
         return cxx::Status::ok();
     }
 
@@ -1089,9 +1254,10 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         if (micro_fork_is_poisoned(create_fork_gen, create_pid)) {
             return cxx::Error::fork_poisoned;
         }
-        in_flight_tasks.fetch_add(1u, std::memory_order_acq_rel);
         const uint32_t my_id = g_tls_worker_idx;
         MicroWorker& me = workers[my_id];
+        // M-01: 0 global RMW! Increment owner-exclusive local_submitted BEFORE publishing task.
+        owner_inc(me.local_submitted, 1u);
         if (me.lifo_slot.fn == nullptr) {
             me.lifo_slot = task;
             owner_inc(me.stat_local_pushes);
@@ -1114,7 +1280,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 return cxx::Status::ok();
             }
         }
-        on_tasks_finished(1u);
+        owner_inc_release(me.local_completed, 1u);
         stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
         return cxx::Error::overloaded;
     }
@@ -1128,21 +1294,23 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
         const bool is_worker = (g_tls_worker_pool == this);
         bool entered_api = false;
+        uint32_t api_shard = 0u;
         if (!is_worker) {
-            if (!try_enter_api(/*reject_on_closing=*/false)) {
+            if (!try_enter_api(/*reject_on_closing=*/false, api_shard)) {
                 return cxx::Error::engine_closing;
             }
             entered_api = true;
         }
         struct ConditionalLeave {
             const MicroPoolImpl* self;
+            uint32_t shard;
             bool active;
             ~ConditionalLeave() noexcept {
                 if (active) {
-                    self->leave_api();
+                    self->leave_api(shard);
                 }
             }
-        } guard{this, entered_api};
+        } guard{this, api_shard, entered_api};
 
         if (latch.done()) {
             return cxx::Status::ok();
@@ -1255,21 +1423,23 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
         const bool is_worker = (g_tls_worker_pool == this);
         bool entered_api = false;
+        uint32_t api_shard = 0u;
         if (!is_worker) {
-            if (!try_enter_api(/*reject_on_closing=*/false)) {
+            if (!try_enter_api(/*reject_on_closing=*/false, api_shard)) {
                 return cxx::Error::engine_closing;
             }
             entered_api = true;
         }
         struct ConditionalLeave {
             const MicroPoolImpl* self;
+            uint32_t shard;
             bool active;
             ~ConditionalLeave() noexcept {
                 if (active) {
-                    self->leave_api();
+                    self->leave_api(shard);
                 }
             }
-        } guard{this, entered_api};
+        } guard{this, api_shard, entered_api};
 
         MicroPoolStats out{};
         out.worker_count = worker_count;
@@ -1394,8 +1564,8 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
     }
     uint32_t wc = cfg.worker_count;
     if (wc == 0u) {
-        const unsigned hw = std::thread::hardware_concurrency();
-        wc = (hw == 0u) ? 4u : hw;
+        const detail::MicroCgroupResult cg = detail::micro_detect_cgroup_cpus();
+        wc = (cg.effective_cpus == 0u) ? 4u : cg.effective_cpus;
         if (wc > kMaxMicroWorkers) {
             wc = kMaxMicroWorkers;
         }
@@ -1589,7 +1759,10 @@ cxx::Status MicroPool::request_close() noexcept {
     if (!api.active) {
         return cxx::Status::ok();
     }
-    impl_->api_state.fetch_or(detail::MicroPoolImpl::kApiClosingBit, std::memory_order_seq_cst);
+    for (uint32_t s = 0u; s < detail::MicroPoolImpl::kApiShardCount; ++s) {
+        impl_->api_shards[s].state.fetch_or(
+            detail::MicroPoolImpl::kApiClosingBit, std::memory_order_seq_cst);
+    }
     impl_->ec_state.fetch_or(kClosingBit, std::memory_order_seq_cst);
     return cxx::Status::ok();
 }
@@ -1610,24 +1783,34 @@ cxx::Status MicroPool::close() noexcept {
         return cxx::Error::would_deadlock;
     }
 
-    // 1. Reject all new external API calls and mark pool closing.
-    impl_->api_state.fetch_or(
-        detail::MicroPoolImpl::kApiClosingBit | detail::MicroPoolImpl::kApiDrainingCloseBit,
-        std::memory_order_seq_cst);
+    // 1. Reject all new external API calls across all shards and mark pool closing.
+    constexpr uint64_t kCloseBits =
+        detail::MicroPoolImpl::kApiClosingBit | detail::MicroPoolImpl::kApiDrainingCloseBit;
+    for (uint32_t s = 0u; s < detail::MicroPoolImpl::kApiShardCount; ++s) {
+        impl_->api_shards[s].state.fetch_or(kCloseBits, std::memory_order_seq_cst);
+    }
     impl_->ec_state.fetch_or(kClosingBit, std::memory_order_seq_cst);
 
     // 2. Wait until BOTH all in-flight tasks (including external-helping tasks) AND
-    //    all already-admitted external API calls (try_post/post_node/wait_helping/stats/drain)
-    //    have completely exited before stopping workers and freeing storage.
+    //    all already-admitted external API calls across all shards have completely exited
+    //    before stopping workers and freeing storage.
     for (;;) {
         (void)impl_->drain_internal();
-        const uint64_t as = impl_->api_state.load(std::memory_order_seq_cst);
-        if ((as & detail::MicroPoolImpl::kApiCountMask) == 0u) {
+        uint64_t total_active = 0u;
+        bool any_waking = false;
+        for (uint32_t s = 0u; s < detail::MicroPoolImpl::kApiShardCount; ++s) {
+            const uint64_t as = impl_->api_shards[s].state.load(std::memory_order_seq_cst);
+            total_active += (as & detail::MicroPoolImpl::kApiCountMask);
             if ((as & detail::MicroPoolImpl::kApiWakingBit) != 0u) {
+                any_waking = true;
+            }
+        }
+        if (total_active == 0u) {
+            if (any_waking) {
                 detail::micro_cpu_relax();
                 continue;
             }
-            if (impl_->in_flight_tasks.load(std::memory_order_seq_cst) == 0u) {
+            if (impl_->is_quiescent_seq_cst()) {
                 break;
             }
             continue;

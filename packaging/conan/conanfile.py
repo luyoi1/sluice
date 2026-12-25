@@ -9,7 +9,7 @@ from conan.tools.files import copy, rmdir
 
 class SluiceConan(ConanFile):
     name = "sluice"
-    version = "1.1.1"
+    version = "1.2.0"
     license = "MIT"
     url = "https://github.com/luyoi1/sluice"
     homepage = "https://github.com/luyoi1/sluice"
@@ -54,6 +54,7 @@ class SluiceConan(ConanFile):
             "src/*",
             "modules/CMakeLists.txt",
             "modules/*/CMakeLists.txt",
+            "modules/*/cmake/*",
             "modules/*/include/*",
             "modules/*/src/*",
         ):

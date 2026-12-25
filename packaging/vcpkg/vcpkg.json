@@ -1,6 +1,6 @@
 {
   "name": "sluice",
-  "version-semver": "1.1.1",
+  "version-semver": "1.2.0",
   "description": "Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime (C99 ABI + header-only C++17/20 API)",
   "homepage": "https://github.com/luyoi1/sluice",
   "license": "MIT",
@@ -41,7 +41,7 @@
       "description": "Build opt-in Sluice::control closed-loop adaptive admission & overload control module"
     },
     "ipc": {
-      "description": "Build opt-in Sluice::ipc shared-memory zero-copy SPSC ring and IPC bridge module",
+      "description": "Build opt-in Sluice::ipc shared-memory zero-copy SPSC ring, C99 ipc_c.h facade, ShmHandshake, and IPC bridge module",
       "supports": "(linux | osx | windows) & !uwp"
     }
   }

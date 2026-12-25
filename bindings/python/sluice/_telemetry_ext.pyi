@@ -27,7 +27,9 @@ def encode_pftrace(
 ) -> bytes: ...
 
 class PftraceStreamWriter:
-    def __init__(self, max_bytes: int = 0) -> None: ...
+    def __init__(
+        self, max_bytes: int = 0, process_name: str = "sluice"
+    ) -> None: ...
     def write_raw(
         self, raw_trace_bytes: bytes | bytearray | memoryview, /
     ) -> int: ...
@@ -50,4 +52,5 @@ def encode_otlp_traces(
     raw_trace_bytes: bytes | bytearray | memoryview,
     *,
     service_name: str = "sluice",
+    wall_clock_offset_ns: int = 0,
 ) -> bytes: ...

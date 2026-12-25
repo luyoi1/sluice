@@ -22,6 +22,9 @@
 #include <windows.h>
 #include <process.h>
 #else
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #include <sched.h>
 #include <signal.h>
 #include <time.h>
@@ -497,13 +500,28 @@ void* PlatformThread::trampoline(void* raw) noexcept {
         (void)::pthread_setname_np(self->name_);
 #endif
     }
+#if defined(__APPLE__)
+    /* Opt into Performance cores on Apple Silicon without spawning hidden threads. */
+    (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     if (self->cpu_pin_id_ >= 0) {
 #if defined(__linux__)
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        if (static_cast<size_t>(self->cpu_pin_id_) < CPU_SETSIZE) {
-            CPU_SET(static_cast<size_t>(self->cpu_pin_id_), &set);
+        const size_t cpu = static_cast<size_t>(self->cpu_pin_id_);
+        if (cpu < CPU_SETSIZE) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpu, &set);
             (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+        } else if (cpu < 65536u) {
+            const size_t ncpus = cpu + 1u;
+            cpu_set_t* set = CPU_ALLOC(ncpus);
+            if (set != nullptr) {
+                const size_t sz = CPU_ALLOC_SIZE(ncpus);
+                CPU_ZERO_S(sz, set);
+                CPU_SET_S(cpu, sz, set);
+                (void)::pthread_setaffinity_np(::pthread_self(), sz, set);
+                CPU_FREE(set);
+            }
         }
 #endif
     }

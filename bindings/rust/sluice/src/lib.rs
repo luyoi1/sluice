@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod future;
+pub mod owned;
 #[cfg(feature = "tokio")]
 pub mod tokio_cq;
 
@@ -15,6 +16,9 @@ use std::sync::{Arc, Mutex};
 
 pub use error::{EngineCloseError, Result, SluiceError, SubmitError};
 pub use future::{GateAcquireFuture, LaneRunFuture, TimerSleepFuture};
+pub use owned::{OpAttrs, OwnedGateAcquireFuture, OwnedLease, OwnedPermit};
+#[cfg(feature = "tokio")]
+pub use owned::{TokioOwnedGateFuture, TokioOwnedLaneFuture};
 pub use sluice_sys::{
     slc_committer_stats_t as CommitterStats, slc_cq_event_t as CqEvent,
     slc_cq_stats_t as CqStats, slc_engine_stats_t as EngineStats, slc_gate_stats_t as GateStats,
@@ -540,7 +544,6 @@ impl ByteGate {
         self.inner.raw
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn inner(&self) -> &Arc<GateInner> {
         &self.inner
@@ -803,7 +806,6 @@ impl TokenLane {
         self.inner.raw
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn inner(&self) -> &Arc<LaneInner> {
         &self.inner
@@ -1535,7 +1537,6 @@ impl TaskGroup {
         self.inner.raw
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn inner(&self) -> &Arc<GroupInner> {
         &self.inner

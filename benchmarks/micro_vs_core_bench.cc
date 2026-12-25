@@ -1174,7 +1174,7 @@ static bool parse_cli(int argc, char** argv, BenchCli& cli) {
             cli.smoke = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             std::printf(
-                "Usage: %s [--suite all|granularity|scaling|burst|contention] "
+                "Usage: %s [--suite all|granularity|scaling|burst|contention|v12_scaling] "
                 "[--runs N] [--warmup W] [--smoke] [--seed S] "
                 "[--out-json <path>] [--out-csv <path>]\n",
                 argv[0]);
@@ -1188,7 +1188,7 @@ static bool parse_cli(int argc, char** argv, BenchCli& cli) {
         cli.warmup = 0u;
     }
     return cli.suite == "all" || cli.suite == "granularity" || cli.suite == "scaling" ||
-           cli.suite == "burst" || cli.suite == "contention";
+           cli.suite == "burst" || cli.suite == "contention" || cli.suite == "v12_scaling";
 }
 
 } // namespace
@@ -1257,6 +1257,35 @@ int main(int argc, char** argv) {
         const std::vector<uint32_t> thread_counts = cli.smoke
             ? std::vector<uint32_t>{1u, 4u}
             : std::vector<uint32_t>{1u, 2u, 4u, 8u};
+        const uint32_t ops_per_thread = cli.smoke ? 200u : 2000u;
+        for (uint32_t t : thread_counts) {
+            rows.push_back(run_contention_point(t, ops_per_thread, cli));
+#if SLUICE_MICRO_BENCH_ACTIVE
+            rows.push_back(run_sharded_contention_point(t, ops_per_thread, cli));
+#endif
+        }
+    }
+
+    if (cli.suite == "v12_scaling") {
+        const std::vector<uint32_t> thread_counts = cli.smoke
+            ? std::vector<uint32_t>{4u, 8u}
+            : std::vector<uint32_t>{4u, 8u, 16u};
+        const std::vector<uint64_t> works_ns = cli.smoke
+            ? std::vector<uint64_t>{0u}
+            : std::vector<uint64_t>{0u, 2000u};
+        const uint32_t n_tasks = cli.smoke ? 64u : 512u;
+        std::vector<std::string> v12_backends = {"core_post_node"};
+#if SLUICE_MICRO_BENCH_ACTIVE
+        v12_backends.push_back("micro_post");
+        v12_backends.push_back("micro_post_batch");
+#endif
+        for (uint64_t wns : works_ns) {
+            for (uint32_t t : thread_counts) {
+                for (const auto& b : v12_backends) {
+                    rows.push_back(run_grid_point("v12_scaling", b, t, n_tasks, wns, n_tasks, cli, iters_per_ns));
+                }
+            }
+        }
         const uint32_t ops_per_thread = cli.smoke ? 200u : 2000u;
         for (uint32_t t : thread_counts) {
             rows.push_back(run_contention_point(t, ops_per_thread, cli));

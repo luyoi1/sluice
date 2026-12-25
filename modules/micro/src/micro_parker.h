@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -46,12 +47,12 @@ static_assert(alignof(std::atomic<uint32_t>) == alignof(uint32_t),
 
 inline void micro_cpu_relax() noexcept {
 #if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
-#  if defined(__APPLE__)
-    __asm__ __volatile__("isb" ::: "memory");
-#  elif defined(_MSC_VER)
-    __yield();
+#  if defined(_MSC_VER)
+    __isb(_ARM64_BARRIER_SY);
 #  else
-    __asm__ __volatile__("yield" ::: "memory");
+    // On Apple Silicon and Linux Neoverse/Graviton, `yield` is a 1-cycle NOP;
+    // `isb` provides genuine spin-loop backoff without premature futex thrash.
+    __asm__ __volatile__("isb" ::: "memory");
 #  endif
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  if defined(_MSC_VER)
@@ -75,6 +76,20 @@ inline void micro_thread_yield() noexcept {
 inline void micro_set_thread_qos_user_initiated() noexcept {
 #if defined(__APPLE__)
     (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+}
+
+inline void micro_set_thread_name(uint32_t worker_idx) noexcept {
+#if defined(__linux__) && defined(_GNU_SOURCE)
+    char name[16]{};
+    (void)std::snprintf(name, sizeof(name), "slc-m%u", worker_idx);
+    (void)::pthread_setname_np(::pthread_self(), name);
+#elif defined(__APPLE__)
+    char name[16]{};
+    (void)std::snprintf(name, sizeof(name), "slc-m%u", worker_idx);
+    (void)::pthread_setname_np(name);
+#else
+    (void)worker_idx;
 #endif
 }
 

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "sluice-runtime"
-version = "1.2.0"
+version = "1.3.0"
 description = "Zero-dependency CPython C11 binding and asyncio bridge for the Sluice deterministic concurrency runtime"
 readme = "README.md"
 requires-python = ">=3.10"

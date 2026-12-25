@@ -20,7 +20,7 @@
 #include <vector>
 
 #ifndef SLUICE_TELEMETRY_SCOPE_VERSION
-#define SLUICE_TELEMETRY_SCOPE_VERSION "1.2.0"
+#define SLUICE_TELEMETRY_SCOPE_VERSION "1.3.0"
 #endif
 
 namespace sluice {

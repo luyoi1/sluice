@@ -203,8 +203,8 @@ int main(void) {
     SLC_CHECK(sizeof(slc_op_storage_t) == 256);
     SLC_CHECK(offsetof(slc_op_align_probe_t, s) == 8);
     SLC_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_10);
-    SLC_CHECK(SLC_VERSION_MAJOR == 1u && SLC_VERSION_MINOR == 2u && SLC_VERSION_PATCH == 0u);
-    SLC_CHECK(strcmp(SLC_VERSION_STRING, "1.2.0") == 0);
+    SLC_CHECK(SLC_VERSION_MAJOR == 1u && SLC_VERSION_MINOR == 3u && SLC_VERSION_PATCH == 0u);
+    SLC_CHECK(strcmp(SLC_VERSION_STRING, "1.3.0") == 0);
     SLC_CHECK(SLC_ABI_MAJOR(slc_abi_version()) == 1u);
     SLC_CHECK(SLC_STATS_ABI_VERSION == SLC_ABI_VERSION_1_1);
     SLC_CHECK(SLC_COMMITTER_STATS_ABI_VERSION == SLC_ABI_VERSION_1_5);

@@ -279,6 +279,41 @@ def parse_release_versions(root: pathlib.Path, errors: list[str]) -> str:
         else:
             errors.append(f"{rust_ipc_rel}: failed to extract package version")
 
+    rust_tower_rel = "bindings/rust/sluice-tower/Cargo.toml"
+    rust_tower_path = root / rust_tower_rel
+    if not rust_tower_path.is_file():
+        errors.append(f"Missing version file: {rust_tower_rel}")
+    else:
+        tower_txt = rust_tower_path.read_text(encoding="utf-8")
+        m_tw_exp = re.search(
+            r"\[package\][^\[]*^\s*version\s*=\s*\"(\d+\.\d+\.\d+)\"",
+            tower_txt,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        m_tw_ws = re.search(
+            r"\[package\][^\[]*^\s*version\.workspace\s*=\s*true\b",
+            tower_txt,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if m_tw_exp:
+            found[rust_tower_rel] = m_tw_exp.group(1)
+        elif m_tw_ws:
+            if ws_ver:
+                found[rust_tower_rel] = ws_ver
+            else:
+                errors.append(f"{rust_tower_rel}: version.workspace = true but workspace version missing")
+        else:
+            errors.append(f"{rust_tower_rel}: failed to extract package version")
+        m_tw_dep = re.search(
+            r'^\s*sluice\s*=\s*\{[^}]*version\s*=\s*"(\d+\.\d+\.\d+)"',
+            tower_txt,
+            flags=re.MULTILINE,
+        )
+        if not m_tw_dep:
+            errors.append(f"{rust_tower_rel}: failed to extract sluice dependency version")
+        else:
+            found[f"{rust_tower_rel} (sluice dep)"] = m_tw_dep.group(1)
+
     _extract_regex(
         "modules/telemetry/include/sluice/telemetry/otlp.hpp",
         r'#define\s+SLUICE_TELEMETRY_SCOPE_VERSION\s+"(\d+\.\d+\.\d+)"',
@@ -623,61 +658,66 @@ def _write(path: pathlib.Path, content: str) -> None:
 
 
 def _build_synthetic_repo(root: pathlib.Path) -> None:
-    _write(root / "CMakeLists.txt", "project(sluice VERSION 1.2.0 LANGUAGES C CXX)\n")
+    _write(root / "CMakeLists.txt", "project(sluice VERSION 1.3.0 LANGUAGES C CXX)\n")
     _write(
         root / "include" / "sluice" / "sluice_c.h",
         "#define SLC_VERSION_MAJOR 1u\n"
-        "#define SLC_VERSION_MINOR 2u\n"
+        "#define SLC_VERSION_MINOR 3u\n"
         "#define SLC_VERSION_PATCH 0u\n"
-        '#define SLC_VERSION_STRING "1.2.0"\n',
+        '#define SLC_VERSION_STRING "1.3.0"\n',
     )
     _write(
         root / "packaging" / "vcpkg" / "vcpkg.json",
-        '{"name": "sluice", "version-semver": "1.2.0"}\n',
+        '{"name": "sluice", "version-semver": "1.3.0"}\n',
     )
     _write(
         root / "packaging" / "conan" / "conanfile.py",
-        'class SluiceConan:\n    version = "1.2.0"\n',
+        'class SluiceConan:\n    version = "1.3.0"\n',
     )
     _write(
         root / "bindings" / "python" / "pyproject.toml",
-        '[project]\nname = "sluice-runtime"\nversion = "1.2.0"\n',
+        '[project]\nname = "sluice-runtime"\nversion = "1.3.0"\n',
     )
     _write(
         root / "bindings" / "python" / "CMakeLists.txt",
-        "project(sluice_python VERSION 1.2.0 LANGUAGES C)\n",
+        "project(sluice_python VERSION 1.3.0 LANGUAGES C)\n",
     )
     _write(
         root / "bindings" / "python" / "sluice" / "__init__.py",
-        '__version__: str = "1.2.0"\n',
+        '__version__: str = "1.3.0"\n',
     )
     _write(
         root / "bindings" / "rust" / "Cargo.toml",
-        '[workspace]\nmembers = ["sluice", "sluice-ipc"]\n\n[workspace.package]\nversion = "1.2.0"\n',
+        '[workspace]\nmembers = ["sluice", "sluice-ipc", "sluice-tower"]\n\n[workspace.package]\nversion = "1.3.0"\n',
     )
     _write(
         root / "bindings" / "rust" / "sluice" / "Cargo.toml",
-        '[dependencies]\nsluice-sys = { version = "1.2.0", path = "../sluice-sys" }\n',
+        '[dependencies]\nsluice-sys = { version = "1.3.0", path = "../sluice-sys" }\n',
     )
     _write(
         root / "bindings" / "rust" / "sluice-ipc" / "Cargo.toml",
         '[package]\nname = "sluice-ipc"\nversion.workspace = true\n',
     )
     _write(
+        root / "bindings" / "rust" / "sluice-tower" / "Cargo.toml",
+        '[package]\nname = "sluice-tower"\nversion.workspace = true\n\n'
+        '[dependencies]\nsluice = { version = "1.3.0", path = "../sluice", features = ["tokio"] }\n',
+    )
+    _write(
         root / "modules" / "telemetry" / "include" / "sluice" / "telemetry" / "otlp.hpp",
-        '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.2.0"\n',
+        '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.3.0"\n',
     )
     _write(
         root / "MODULE.bazel",
-        'module(\n    name = "sluice",\n    version = "1.2.0",\n)\n',
+        'module(\n    name = "sluice",\n    version = "1.3.0",\n)\n',
     )
     _write(
         root / "packaging" / "nix" / "flake.nix",
-        'version = "1.2.0";\n',
+        'version = "1.3.0";\n',
     )
     _write(
         root / "packaging" / "homebrew" / "sluice.rb",
-        'url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.2.0.tar.gz"\n',
+        'url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.3.0.tar.gz"\n',
     )
     _write(
         root / "cmake" / "exports_whitelist.txt",
@@ -742,7 +782,7 @@ def run_self_tests() -> int:
             "version_drift_otlp",
             lambda r: _write(
                 r / "modules" / "telemetry" / "include" / "sluice" / "telemetry" / "otlp.hpp",
-                '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.1.1"\n',
+                '#define SLUICE_TELEMETRY_SCOPE_VERSION "1.2.0"\n',
             ),
             "Cross-repo release version mismatch",
         ),
@@ -750,7 +790,7 @@ def run_self_tests() -> int:
             "version_drift_rust_dep",
             lambda r: _write(
                 r / "bindings" / "rust" / "sluice" / "Cargo.toml",
-                '[dependencies]\nsluice-sys = { version = "1.1.1", path = "../sluice-sys" }\n',
+                '[dependencies]\nsluice-sys = { version = "1.2.0", path = "../sluice-sys" }\n',
             ),
             "Cross-repo release version mismatch",
         ),
@@ -759,9 +799,9 @@ def run_self_tests() -> int:
             lambda r: _write(
                 r / "include" / "sluice" / "sluice_c.h",
                 "#define SLC_VERSION_MAJOR 1u\n"
-                "#define SLC_VERSION_MINOR 2u\n"
+                "#define SLC_VERSION_MINOR 3u\n"
                 "#define SLC_VERSION_PATCH 1u\n"
-                '#define SLC_VERSION_STRING "1.2.0"\n',
+                '#define SLC_VERSION_STRING "1.3.0"\n',
             ),
             "Cross-repo release version mismatch",
         ),
@@ -769,7 +809,7 @@ def run_self_tests() -> int:
             "version_drift_py_init",
             lambda r: _write(
                 r / "bindings" / "python" / "sluice" / "__init__.py",
-                '__version__: str = "1.1.1"\n',
+                '__version__: str = "1.2.0"\n',
             ),
             "Cross-repo release version mismatch",
         ),
@@ -777,7 +817,25 @@ def run_self_tests() -> int:
             "version_drift_rust_ipc",
             lambda r: _write(
                 r / "bindings" / "rust" / "sluice-ipc" / "Cargo.toml",
-                '[package]\nname = "sluice-ipc"\nversion = "1.1.1"\n',
+                '[package]\nname = "sluice-ipc"\nversion = "1.2.0"\n',
+            ),
+            "Cross-repo release version mismatch",
+        ),
+        (
+            "version_drift_rust_tower",
+            lambda r: _write(
+                r / "bindings" / "rust" / "sluice-tower" / "Cargo.toml",
+                '[package]\nname = "sluice-tower"\nversion = "1.2.0"\n\n'
+                '[dependencies]\nsluice = { version = "1.3.0", path = "../sluice" }\n',
+            ),
+            "Cross-repo release version mismatch",
+        ),
+        (
+            "version_drift_rust_tower_dep",
+            lambda r: _write(
+                r / "bindings" / "rust" / "sluice-tower" / "Cargo.toml",
+                '[package]\nname = "sluice-tower"\nversion.workspace = true\n\n'
+                '[dependencies]\nsluice = { version = "1.2.0", path = "../sluice" }\n',
             ),
             "Cross-repo release version mismatch",
         ),
@@ -785,7 +843,7 @@ def run_self_tests() -> int:
             "version_drift_bazel",
             lambda r: _write(
                 r / "MODULE.bazel",
-                'module(\n    name = "sluice",\n    version = "1.1.1",\n)\n',
+                'module(\n    name = "sluice",\n    version = "1.2.0",\n)\n',
             ),
             "Cross-repo release version mismatch",
         ),

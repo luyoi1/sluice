@@ -23,7 +23,7 @@
       mkSluice = { pkgs, withModules ? false, doCheck ? false }:
         pkgs.stdenv.mkDerivation {
           pname = if withModules then "sluice-full" else "sluice";
-          version = "1.2.0";
+          version = "1.3.0";
           src = self;
 
           nativeBuildInputs = [

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice_python VERSION 1.2.0 LANGUAGES C)
+project(sluice_python VERSION 1.3.0 LANGUAGES C)
 
 # Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
 set(Python3_FIND_FRAMEWORK LAST)

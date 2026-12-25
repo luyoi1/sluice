@@ -25,6 +25,7 @@ namespace {
 
 using namespace sluice::ipc;
 
+#if !defined(_WIN32)
 void fail(const char* msg, int line) noexcept {
     std::fprintf(stderr, "test_ipc_trilang_driver FAILED at line %d: %s\n", line, msg);
     std::fflush(stderr);
@@ -32,6 +33,7 @@ void fail(const char* msg, int line) noexcept {
 }
 
 #define CHECK(expr) do { if (!(expr)) { fail(#expr, __LINE__); } } while (0)
+#endif
 
 } // namespace
 

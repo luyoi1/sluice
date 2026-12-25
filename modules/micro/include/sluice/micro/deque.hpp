@@ -24,8 +24,9 @@ struct AtomicMicroSlot {
     std::atomic<void*> ctx{nullptr};
 };
 
-static_assert(sizeof(AtomicMicroSlot) == 16u && alignof(AtomicMicroSlot) == 8u,
-              "AtomicMicroSlot must be 16 bytes and 8-byte aligned");
+static_assert((sizeof(void*) == 8u && sizeof(AtomicMicroSlot) == 16u && alignof(AtomicMicroSlot) == 8u) ||
+              (sizeof(void*) == 4u && sizeof(AtomicMicroSlot) == 8u && alignof(AtomicMicroSlot) == 4u),
+              "AtomicMicroSlot must be 16B/8B-aligned on 64-bit or 8B/4B-aligned on 32-bit");
 static_assert(std::atomic<MicroTaskFn>::is_always_lock_free,
               "atomic<MicroTaskFn> must be lock-free");
 static_assert(std::atomic<void*>::is_always_lock_free,

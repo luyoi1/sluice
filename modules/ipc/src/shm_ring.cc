@@ -87,21 +87,6 @@ inline void futex_wait_shared(std::atomic<uint32_t>* addr,
     (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT, expected,
                     &ts, nullptr, 0);
 }
-#endif
-
-inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
-    uint32_t seq = word.load(std::memory_order_relaxed);
-    while ((seq & 1u) != 0u) {
-        if (word.compare_exchange_weak(seq, seq + 1u,
-                                       std::memory_order_release,
-                                       std::memory_order_relaxed)) {
-#if defined(__linux__)
-            futex_wake_shared(&word, 1);
-#endif
-            return;
-        }
-    }
-}
 
 [[nodiscard]] inline uint32_t arm_waiter_bit(std::atomic<uint32_t>& word) noexcept {
     uint32_t seq = word.load(std::memory_order_acquire);
@@ -118,6 +103,21 @@ inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
             // prevents following acquire loads (e.g., ARMv8.3 LDAPR) from reordering before CAS.
             std::atomic_thread_fence(std::memory_order_seq_cst);
             return armed;
+        }
+    }
+}
+#endif
+
+inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
+    uint32_t seq = word.load(std::memory_order_relaxed);
+    while ((seq & 1u) != 0u) {
+        if (word.compare_exchange_weak(seq, seq + 1u,
+                                       std::memory_order_release,
+                                       std::memory_order_relaxed)) {
+#if defined(__linux__)
+            futex_wake_shared(&word, 1);
+#endif
+            return;
         }
     }
 }

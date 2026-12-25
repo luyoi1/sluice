@@ -407,7 +407,7 @@ class _Win32ProactorRelay:
 class _Win32ProactorBridge:
     """Per-AsyncCompletionQueue handle bound to the shared _Win32ProactorRelay."""
 
-    __slots__ = ("_shard", "_entry_id", "_lock", "_stopped")
+    __slots__ = ("_shard", "_entry_id", "_lock", "_stopped", "__weakref__")
 
     def __init__(
         self,

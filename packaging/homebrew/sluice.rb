@@ -39,8 +39,8 @@ class Sluice < Formula
       #include <assert.h>
 
       int main(void) {
-        assert(slc_abi_version() >= SLC_ABI_VERSION_1_9);
-        assert(slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_0);
+        assert(slc_abi_version() >= SLC_ABI_VERSION_1_10);
+        assert(slc_ipc_abi_version() >= SLC_IPC_ABI_VERSION_1_1);
         return 0;
       }
     EOS

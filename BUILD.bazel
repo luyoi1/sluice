@@ -331,9 +331,11 @@ cc_library(
     srcs = [
         "modules/ipc/src/handshake.cc",
         "modules/ipc/src/ipc_c.cc",
+        "modules/ipc/src/native_wake.cc",
         "modules/ipc/src/peer_liveness.cc",
         "modules/ipc/src/shm_region.cc",
         "modules/ipc/src/shm_ring.cc",
+        "modules/ipc/src/shm_slab.cc",
         "modules/ipc/src/wake_channel.cc",
     ] + glob(
         ["modules/ipc/src/**/*.h"],

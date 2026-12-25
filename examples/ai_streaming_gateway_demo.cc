@@ -378,7 +378,9 @@ int main(int argc, char** argv) {
                 ord = slow_q.front();
                 slow_q.erase(slow_q.begin());
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            // Simulate long-context decode latency well above Windows 15.6ms default timer tick
+            // so Fast short-chat vs Slow long-context latency isolation holds deterministically on all OSes.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             emit_resp(ord, true);
         }
     });
@@ -408,7 +410,12 @@ int main(int argc, char** argv) {
                 }
                 slow_q_cv.notify_one();
             } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                // Spin-wait 100us via monotonic clock rather than sleep_for(100us), which Windows
+                // quantizes up to a full 15.6ms timer tick.
+                const uint64_t t_fast_start = slc_monotonic_now_ns();
+                while ((slc_monotonic_now_ns() - t_fast_start) < 100000ULL) {
+                    std::this_thread::yield();
+                }
                 emit_resp(ord, false);
             }
         }

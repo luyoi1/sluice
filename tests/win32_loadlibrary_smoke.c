@@ -161,7 +161,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    printf("Windows LoadLibraryW smoke passed: %zu/100 symbols resolved, abi=0x%08x\n",
-           total, (unsigned)ver);
+    printf("Windows LoadLibraryW smoke passed: %zu/%zu symbols resolved, abi=0x%08x\n",
+           total, total, (unsigned)ver);
     return 0;
 }

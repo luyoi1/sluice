@@ -124,7 +124,7 @@ class TestSluiceIpc(unittest.TestCase):
         self.assertEqual(req, cap + 256)
 
         with sipc.ShmRegion.create_anonymous(req, "py_test_ring") as reg:
-            with sipc.ShmRing.init(reg) as ring:
+            with sipc.ShmRing.init(reg, data_capacity=cap) as ring:
                 self.assertEqual(ring.capacity, cap)
                 self.assertGreater(ring.max_payload_bytes, 0)
 

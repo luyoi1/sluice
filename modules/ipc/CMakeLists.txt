@@ -141,7 +141,7 @@ endif()
 
 if(SLUICE_BUILD_TESTS)
     if(MSVC)
-        set(_slc_ipc_test_opts /W4 /WX /wd4324 /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
+        set(_slc_ipc_test_opts /W4 /WX /wd4324 /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0 /D_CRT_SECURE_NO_WARNINGS)
     else()
         set(_slc_ipc_test_opts -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
     endif()

@@ -24,8 +24,8 @@
     } while (0)
 
 static void test_trace_overwrite_seqlock_tsan_stress() noexcept {
-    constexpr int kWriters = 4;
-    constexpr int kEventsPerWriter = 50000; /* 200,000 total events across 64-slot ring */
+    static constexpr int kWriters = 4;
+    static constexpr int kEventsPerWriter = 50000; /* 200,000 total events across 64-slot ring */
 
     slc_engine_options_t eopts{};
     CXX110_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
@@ -103,9 +103,9 @@ static void test_trace_overwrite_seqlock_tsan_stress() noexcept {
 }
 
 static void test_batch_release_concurrent_stress() noexcept {
-    constexpr int kThreads = 4;
-    constexpr int kRounds = 500;
-    constexpr size_t kBatch = 8u;
+    static constexpr int kThreads = 4;
+    static constexpr int kRounds = 500;
+    static constexpr size_t kBatch = 8u;
 
     slc_engine_options_t eopts{};
     CXX110_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);

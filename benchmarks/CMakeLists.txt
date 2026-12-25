@@ -52,6 +52,15 @@ target_compile_options(micro_vs_core_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS
 if(SLUICE_BUILD_TESTS)
     add_test(NAME micro_vs_core_bench_smoke COMMAND micro_vs_core_bench --smoke)
     set_tests_properties(micro_vs_core_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+    if(WIN32 AND SLUICE_BUILD_SHARED AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+        set(_sluice_micro_bench_path "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>")
+        if(SLUICE_BUILD_MODULE_MICRO AND TARGET sluice_micro)
+            list(APPEND _sluice_micro_bench_path "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice_micro>")
+        endif()
+        set_tests_properties(micro_vs_core_bench_smoke PROPERTIES
+            ENVIRONMENT_MODIFICATION "${_sluice_micro_bench_path}"
+        )
+    endif()
 endif()
 
 if(SLUICE_BUILD_MODULE_NET AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

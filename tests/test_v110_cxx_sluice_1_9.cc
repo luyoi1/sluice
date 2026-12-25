@@ -61,6 +61,9 @@ static void test_committer_cxx_zero_alloc(Engine& eng) noexcept {
 
     CqNode nodes[4];
 
+    /* Warm up main-thread TLS (Darwin lazy TLV allocates once on first access). */
+    (void)slc_thread_context_flags();
+
     /* Hot-path zero heap allocation verification for watch_window_ex + cancel + complete_batch */
     const uint64_t m0 = sluice_test_malloc_calls();
     const uint64_t f0 = sluice_test_free_calls();
@@ -318,7 +321,16 @@ static void test_lockfree_quiesce_chaos() noexcept {
                                 }
                             }
                         } else {
-                            CXX19_CHECK(trc == SLC_ERR_ENGINE_CLOSING);
+                            if (trc != SLC_ERR_ENGINE_CLOSING) {
+                                std::fprintf(stderr,
+                                             "test_v110_cxx_sluice_1_9 FAILED %s:%d: expected "
+                                             "SLC_ERR_ENGINE_CLOSING, got trc=%d (&st=%p, mod8=%zu)\n",
+                                             __FILE__, __LINE__, static_cast<int>(trc),
+                                             static_cast<const void*>(&st),
+                                             static_cast<std::size_t>(
+                                                 reinterpret_cast<std::uintptr_t>(&st) % 8u));
+                                std::abort();
+                            }
                             break;
                         }
                     }

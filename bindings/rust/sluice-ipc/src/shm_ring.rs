@@ -183,6 +183,13 @@ mod posix_shm {
 
     pub(super) const EINTR: i32 = 4;
 
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    extern "C" {
+        pub(super) fn shm_open(name: *const c_char, oflag: i32, ...) -> i32;
+        pub(super) fn shm_unlink(name: *const c_char) -> i32;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[cfg_attr(all(target_os = "linux", target_env = "gnu"), link(name = "rt"))]
     extern "C" {
         pub(super) fn shm_open(name: *const c_char, oflag: i32, mode: u32) -> i32;
@@ -378,6 +385,7 @@ impl ShmRegion {
     /// Creates an anonymous page-aligned shared-memory region (`memfd_create`
     /// with `MFD_CLOEXEC` on Linux, falling back to unique `shm_open` + `shm_unlink`).
     pub fn create_anonymous(bytes: usize, debug_name: &str) -> Result<Self> {
+        let _ = debug_name;
         let mapped_size = posix_shm::align_up_page(bytes).ok_or(IpcError::InvalidArg)?;
         let mut fd: RawFd = -1;
 
@@ -421,7 +429,7 @@ impl ShmRegion {
                 posix_shm::shm_open(
                     cname.as_ptr(),
                     posix_shm::O_RDWR | posix_shm::O_CREAT | posix_shm::O_EXCL,
-                    0o600,
+                    0o600 as core::ffi::c_uint,
                 )
             };
             if fd < 0 {
@@ -504,7 +512,9 @@ impl ShmRegion {
             ShmMode::CreateOrOpen => posix_shm::O_RDWR | posix_shm::O_CREAT,
             ShmMode::OpenExisting => posix_shm::O_RDWR,
         };
-        let fd = unsafe { posix_shm::shm_open(cname.as_ptr(), oflags, 0o600) };
+        let fd = unsafe {
+            posix_shm::shm_open(cname.as_ptr(), oflags, 0o600 as core::ffi::c_uint)
+        };
         if fd < 0 {
             return Err(posix_shm::map_last_errno());
         }

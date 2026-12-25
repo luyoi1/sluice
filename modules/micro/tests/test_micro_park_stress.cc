@@ -540,7 +540,9 @@ void test_idle_first_avoids_busy_worker_inbox() {
         REQ(pool.try_post(MicroTask{fast_fn, &fast_done}).has_value());
         if (!wait_for_count(fast_done, i + 1u)) {
             bctx.release.count_down();
-            REQ(false && "try_post stalled behind busy worker inbox");
+            std::fprintf(stderr, "FAIL %s:%d: try_post stalled behind busy worker inbox\n",
+                         __FILE__, __LINE__);
+            std::abort();
         }
     }
 
@@ -553,7 +555,9 @@ void test_idle_first_avoids_busy_worker_inbox() {
         REQ(pool.post_node(nodes[i]).has_value());
         if (!wait_for_count(fast_done, 16u + i + 1u)) {
             bctx.release.count_down();
-            REQ(false && "post_node stalled behind busy worker inbox");
+            std::fprintf(stderr, "FAIL %s:%d: post_node stalled behind busy worker inbox\n",
+                         __FILE__, __LINE__);
+            std::abort();
         }
     }
 

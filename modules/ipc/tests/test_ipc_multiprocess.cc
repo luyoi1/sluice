@@ -23,14 +23,14 @@ void check(bool cond, const char* msg) noexcept {
     }
 }
 
+#if !defined(_WIN32)
+
 uint64_t mix64(uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
 }
-
-#if !defined(_WIN32)
 
 void test_fork_anonymous_memfd() noexcept {
     constexpr uint64_t kCap = 8192u;

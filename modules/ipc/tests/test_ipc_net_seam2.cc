@@ -31,6 +31,7 @@ using namespace sluice::cxx;
 using namespace sluice::ipc;
 using namespace sluice::net;
 
+#if !defined(_WIN32)
 void check(bool cond, const char* expr, int line) noexcept {
     if (!cond) {
         std::fprintf(stderr, "test_ipc_net_seam2 FAILED at line %d: %s\n", line, expr);
@@ -41,7 +42,6 @@ void check(bool cond, const char* expr, int line) noexcept {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-#if !defined(_WIN32)
 template <typename T>
 struct Seam2TaskRunner {
     using HandleT = typename coro::Task<T>::handle_type;

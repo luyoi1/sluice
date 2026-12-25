@@ -922,18 +922,18 @@ template <typename Arena>
  *   - SLUICE_1.7 TimerBackend (e.g. cxx::Timer& or cxx::EngineRef)
  */
 template <AsyncByteStream Stream = StreamSocket>
-class HttpEndpointServer {
+class BasicHttpEndpointServer {
 public:
-    HttpEndpointServer(const HttpServerConfig& cfg,
-                       HttpHandlerFn handler,
-                       void* handler_ctx,
-                       DrainCoordinator* external_drain = nullptr) noexcept
+    BasicHttpEndpointServer(const HttpServerConfig& cfg,
+                            HttpHandlerFn handler,
+                            void* handler_ctx,
+                            DrainCoordinator* external_drain = nullptr) noexcept
         : cfg_(cfg), handler_(handler), handler_ctx_(handler_ctx), ext_drain_(external_drain) {}
 
-    HttpEndpointServer(const HttpEndpointServer&) = delete;
-    HttpEndpointServer& operator=(const HttpEndpointServer&) = delete;
-    HttpEndpointServer(HttpEndpointServer&&) = delete;
-    HttpEndpointServer& operator=(HttpEndpointServer&&) = delete;
+    BasicHttpEndpointServer(const BasicHttpEndpointServer&) = delete;
+    BasicHttpEndpointServer& operator=(const BasicHttpEndpointServer&) = delete;
+    BasicHttpEndpointServer(BasicHttpEndpointServer&&) = delete;
+    BasicHttpEndpointServer& operator=(BasicHttpEndpointServer&&) = delete;
 
     [[nodiscard]] const HttpServerConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] uint32_t active_connections() const noexcept {
@@ -997,7 +997,7 @@ public:
         }                                                                                           \
     }                                                                                               \
     struct ConnSlotGuard {                                                                          \
-        const HttpEndpointServer* self;                                                             \
+        const BasicHttpEndpointServer* self;                                                        \
         ~ConnSlotGuard() noexcept {                                                                 \
             self->active_conns_.fetch_sub(1u, std::memory_order_release);                           \
         }                                                                                           \
@@ -1252,8 +1252,10 @@ private:
     mutable std::atomic<uint32_t> active_conns_{0u};
 };
 
-HttpEndpointServer(const HttpServerConfig&, HttpHandlerFn, void*, DrainCoordinator* = nullptr)
-    -> HttpEndpointServer<StreamSocket>;
+BasicHttpEndpointServer(const HttpServerConfig&, HttpHandlerFn, void*, DrainCoordinator* = nullptr)
+    -> BasicHttpEndpointServer<StreamSocket>;
+
+using HttpEndpointServer = BasicHttpEndpointServer<StreamSocket>;
 
 } // namespace net
 } // namespace sluice

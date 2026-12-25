@@ -1,6 +1,6 @@
 [package]
 name = "sluice-sys"
-description = "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.9)"
+description = "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.10)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

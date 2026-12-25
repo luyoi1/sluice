@@ -165,7 +165,11 @@ typedef void (*slc_cq_wake_fn_t)(void* wake_ctx);
 
 /* Caller-provided inline storage for zero-malloc async op (alignment 8, 256B) */
 typedef struct slc_op_storage_s {
+#if defined(_MSC_VER) && defined(_M_IX86)
+    __declspec(align(8)) uint64_t opaque[32];
+#else
     uint64_t opaque[32];
+#endif
 } slc_op_storage_t;
 
 typedef struct slc_cq_options_s {

@@ -95,4 +95,4 @@ jobs:
           python -m pip wheel --wheel-dir dist-wheel ./bindings/python
           python -m venv /tmp/slc-clean-venv
           /tmp/slc-clean-venv/bin/pip install --no-index --find-links=dist-wheel sluice-runtime
-          (cd /tmp && /tmp/slc-clean-venv/bin/python -c "import sluice; assert sluice.abi_version() == 0x00010900; eng = sluice.Engine(compute_threads=1); grp = sluice.TaskGroup(eng); grp.seal(); grp.close(); eng.close()")
+          (cd /tmp && /tmp/slc-clean-venv/bin/python -c "import sluice; assert sluice.abi_version() == 0x00010A00; eng = sluice.Engine(compute_threads=1); grp = sluice.TaskGroup(eng); grp.seal(); grp.close(); eng.close()")

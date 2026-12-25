@@ -142,10 +142,13 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
         return SLC_ERR_NO_MEM;
     }
 
+    constexpr uint32_t kAllowedFlags =
+        SLC_FLAG_LATENCY_HIST | SLC_FLAG_TRACE_OVERWRITE_OLDEST;
+    const bool overwrite_oldest = (opts.flags & SLC_FLAG_TRACE_OVERWRITE_OLDEST) != 0u;
     if ((opts.trace_init_mask & ~SLC_TRACE_MASK_ALL) != 0u ||
         !is_valid_trace_ring_capacity(opts.trace_ring_capacity) ||
-        (opts.trace_ring_capacity == 0u && opts.trace_init_mask != 0u) ||
-        (opts.flags & ~SLC_FLAG_LATENCY_HIST) != 0u ||
+        (opts.trace_ring_capacity == 0u && (opts.trace_init_mask != 0u || overwrite_oldest)) ||
+        (opts.flags & ~kAllowedFlags) != 0u ||
         opts.reserved0 != 0u) {
         return SLC_ERR_INVALID_ARG;
     }
@@ -166,7 +169,8 @@ slc_err_t EngineCore::create(const slc_engine_options_t& opts, EngineCore** out)
 
     eng->create_fork_gen_ = fork_guard_generation();
     if (opts.trace_ring_capacity > 0u) {
-        eng->trace_ring_ = TraceRing::create(opts.trace_ring_capacity, eng->create_fork_gen_);
+        eng->trace_ring_ = TraceRing::create(
+            opts.trace_ring_capacity, eng->create_fork_gen_, overwrite_oldest);
         if (eng->trace_ring_ == nullptr) {
             delete eng;
             return SLC_ERR_NO_MEM;

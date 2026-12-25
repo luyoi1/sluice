@@ -26,9 +26,9 @@ extern "C" {
 #endif
 
 #define SLC_VERSION_MAJOR               1u
-#define SLC_VERSION_MINOR               2u
+#define SLC_VERSION_MINOR               3u
 #define SLC_VERSION_PATCH               0u
-#define SLC_VERSION_STRING              "1.2.0"
+#define SLC_VERSION_STRING              "1.3.0"
 
 #define SLC_ABI_VERSION_1               0x00010000u
 #define SLC_ABI_VERSION_1_1             0x00010100u
@@ -40,6 +40,7 @@ extern "C" {
 #define SLC_ABI_VERSION_1_7             0x00010700u
 #define SLC_ABI_VERSION_1_8             0x00010800u
 #define SLC_ABI_VERSION_1_9             0x00010900u
+#define SLC_ABI_VERSION_1_10            0x00010A00u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_5 /* 1.1(32B) -> 1.5(56B) */
@@ -71,8 +72,9 @@ extern "C" {
 #define SLC_DEADLINE_MODE_LAZY      ((uint32_t)0u)
 #define SLC_DEADLINE_MODE_ACTIVE    ((uint32_t)1u)
 
-#define SLC_FLAG_LATENCY_HIST       ((uint32_t)(1u << 0))
-#define SLC_LANE_FLAG_PERMIT_TOKEN  ((uint32_t)(1u << 1)) /* ResourceLane dedicated token mode */
+#define SLC_FLAG_LATENCY_HIST           ((uint32_t)(1u << 0))
+#define SLC_FLAG_TRACE_OVERWRITE_OLDEST ((uint32_t)(1u << 1)) /* slc_engine_options_t::flags bit 1 (SLUICE_1.10) */
+#define SLC_LANE_FLAG_PERMIT_TOKEN      ((uint32_t)(1u << 1)) /* ResourceLane dedicated token mode */
 #define SLC_LATENCY_BUCKETS         24u
 
 typedef int32_t  slc_err_t;         /* Fixed-width 4-byte signed status/error code on all ABIs */
@@ -1307,6 +1309,7 @@ SLC_API uint32_t slc_thread_context_flags(void);
 /* Flags returned by slc_engine_drain_trace() */
 #define SLC_TRACE_DRAIN_FLAG_MORE             ((uint32_t)(1u << 0))
 #define SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP    ((uint32_t)(1u << 1))
+#define SLC_TRACE_DRAIN_FLAG_OVERWRITTEN      ((uint32_t)(1u << 2)) /* SLUICE_1.10 overwrite-oldest ring wrapped */
 
 /* Fixed 64-byte trace event record (align 8, zero implicit padding on 32/64-bit ABIs) */
 typedef struct slc_trace_event_s {
@@ -1590,6 +1593,34 @@ SLC_API slc_err_t slc_committer_complete_batch(
     const slc_committer_batch_item_t* items,
     size_t count,
     size_t* out_submitted);
+
+/* --- SLUICE_1.10 Batched Lease/Permit Release & Flight-Recorder TraceRing --- */
+
+/*
+ * Batched release of ByteGate leases under a single mutex acquisition and single drain_fifo_locked().
+ * - Always clears *out_released = 0 (when non-NULL) before validating arguments.
+ * - Processes leases[0..count-1] sequentially; stops at the first invalid/stale/duplicate token,
+ *   commits the released prefix [0..*out_released-1], drains waiters once, and returns SLC_ERR_INVALID_ARG.
+ * - Zero heap allocation; Class C callback-safe (forbidden in wake_fn -> SLC_ERR_WOULD_DEADLOCK).
+ */
+SLC_API slc_err_t slc_gate_release_batch(
+    slc_gate_t gate,
+    const slc_lease_token_t* leases,
+    size_t count,
+    size_t* out_released);
+
+/*
+ * Batched release of Token-Mode ResourceLane permits under a single mutex acquisition and single drain.
+ * - Always clears *out_released = 0 (when non-NULL); returns SLC_ERR_TYPE_MISMATCH on non-token lanes.
+ * - Processes tokens[0..count-1] sequentially; stops at the first invalid/stale/duplicate token,
+ *   commits the released prefix [0..*out_released-1], drains waiters once, and returns SLC_ERR_INVALID_ARG.
+ * - Zero heap allocation; Class C callback-safe (forbidden in wake_fn -> SLC_ERR_WOULD_DEADLOCK).
+ */
+SLC_API slc_err_t slc_lane_release_permit_batch(
+    slc_lane_t lane,
+    const slc_permit_token_t* tokens,
+    size_t count,
+    size_t* out_released);
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,7 @@
 class Sluice < Formula
   desc "Deterministic concurrency, hard memory backpressure, and lock-free CQ runtime"
   homepage "https://github.com/luyoi1/sluice"
-  url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.2.0.tar.gz"
+  url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.3.0.tar.gz"
   # Replace with exact SHA-256 of the immutable release tarball when cutting a release tag.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"

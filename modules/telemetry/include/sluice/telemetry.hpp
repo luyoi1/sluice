@@ -2,6 +2,7 @@
 #define SLUICE_TELEMETRY_HPP
 
 #include <sluice/telemetry/hdr_histogram.hpp>
+#include <sluice/telemetry/live_analyzer.hpp>
 #include <sluice/telemetry/module_snapshots.hpp>
 #include <sluice/telemetry/wire.hpp>
 #include <sluice/telemetry/prometheus.hpp>

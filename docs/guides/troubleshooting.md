@@ -182,13 +182,14 @@ Allocate the fixed-capacity lock-free MPSC ring once at engine creation (`trace_
 
 ```cpp
 sluice::cxx::EngineConfig cfg{};
-cfg.compute_threads      = 4;
-cfg.trace_ring_capacity  = 16384;                             // power of 2 in [64, 1u << 20]
-cfg.trace_init_mask      = sluice::cxx::TraceMask::wait_diag; // 0x1F (SLC_TRACE_MASK_WAIT_DIAG): waits, wakes, cancels, HoL (excludes fast_path)
-cfg.enable_latency_hist  = true;                              // optional SLUICE_1.7 Engine queue/exec histograms
+cfg.compute_threads        = 4;
+cfg.trace_ring_capacity    = 16384;                             // power of 2 in [64, 1u << 20]
+cfg.trace_init_mask        = sluice::cxx::TraceMask::wait_diag; // 0x1F (SLC_TRACE_MASK_WAIT_DIAG): waits, wakes, cancels, HoL (excludes fast_path)
+cfg.trace_overwrite_oldest = true;                              // optional SLUICE_1.10 Seqlock flight-recorder (SLC_FLAG_TRACE_OVERWRITE_OLDEST)
+cfg.enable_latency_hist    = true;                              // optional SLUICE_1.7 Engine queue/exec histograms
 ```
 
-You can also start with `cfg.trace_init_mask = sluice::cxx::TraceMask::none` (C99 `slc_engine_options_t`: `opts.trace_init_mask = SLC_TRACE_MASK_NONE`) and toggle tracing dynamically at runtime with `eng.set_trace_mask(sluice::cxx::TraceMask::wait_diag)` (C99: `slc_engine_set_trace_mask(eng, SLC_TRACE_MASK_WAIT_DIAG)`, or `TraceMask::all` / `SLC_TRACE_MASK_ALL` = `0x3F` to include `TraceMask::fast_path` / `SLC_TRACE_MASK_FAST_PATH`).
+You can also start with `cfg.trace_init_mask = sluice::cxx::TraceMask::none` (C99 `slc_engine_options_t`: `opts.trace_init_mask = SLC_TRACE_MASK_NONE`) and toggle tracing dynamically at runtime with `eng.set_trace_mask(sluice::cxx::TraceMask::wait_diag)` (C99: `slc_engine_set_trace_mask(eng, SLC_TRACE_MASK_WAIT_DIAG)`, or `TraceMask::all` / `SLC_TRACE_MASK_ALL` = `0x3F` to include `TraceMask::fast_path` / `SLC_TRACE_MASK_FAST_PATH`). For always-on zero-alloc production diagnosis, feed drained events into `sluice::telemetry::LiveTraceAnalyzer<1024>` (`31.65M ev/s`, `0/0` heap allocs in [`v130_linux_benchmark.md`](../benchmarks/v130_linux_benchmark.md) §2) with an `AlertHook` that flips `TraceMask::none -> wait_diag` on HOL or tail-latency breaches (`SLC_TRACE_DRAIN_FLAG_OVERWRITTEN` indicates overwrite-oldest wrap).
 
 ### Step 2: Drain Events on a Host/Observer Thread
 

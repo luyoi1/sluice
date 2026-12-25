@@ -13,9 +13,12 @@
 #include <sluice/control/adaptive.hpp>
 #include <sluice/control/circuit_breaker.hpp>
 #include <sluice/control/codel.hpp>
+#include <sluice/control/committer_ingress.hpp>
 #include <sluice/control/fair_quota.hpp>
 #include <sluice/control/gcra.hpp>
+#include <sluice/control/priority_shedder.hpp>
 #include <sluice/control/retry_budget.hpp>
+#include <sluice/control/tenant_quota.hpp>
 #include <sluice/sluice_c.h>
 
 #include <atomic>
@@ -51,6 +54,10 @@ struct ControlModState {
     PyTypeObject* adaptive_type;
     PyTypeObject* codel_type;
     PyTypeObject* fair_quota_type;
+    PyTypeObject* pid_type;
+    PyTypeObject* committer_ingress_type;
+    PyTypeObject* priority_shedder_type;
+    PyTypeObject* tenant_quota_type;
 };
 
 ControlModState* state_from_obj(PyObject* obj) noexcept {
@@ -2376,13 +2383,60 @@ PyGetSetDef wfq_getset[] = {
     {nullptr, nullptr, nullptr, nullptr, nullptr}
 };
 
-PyMethodDef wfq_methods[] = {
+PyObject* wfq_try_acquire_ex(PyWeightedFairQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("cost"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned long long cost = 1ULL;
+    PyObject* now_obj = Py_None;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "WeightedFairQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "I|KO:try_acquire_ex", kwlist, &tenant_id, &cost, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    sluice::control::WeightedFairQuota<kPyFairQuotaMaxTenants>::AcquireResult res{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    res = st->quota.try_acquire_ex(
+        static_cast<uint32_t>(tenant_id), static_cast<uint64_t>(cost), now_ns);
+    Py_END_ALLOW_THREADS
+
+    PyObject* ok_obj = PyBool_FromLong(res.allowed ? 1 : 0);
+    PyObject* retry_obj = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(res.retry_after_ns));
+    if (ok_obj == nullptr || retry_obj == nullptr) {
+        Py_XDECREF(ok_obj);
+        Py_XDECREF(retry_obj);
+        return nullptr;
+    }
+    PyObject* tup = PyTuple_Pack(2, ok_obj, retry_obj);
+    Py_DECREF(ok_obj);
+    Py_DECREF(retry_obj);
+    return tup;
+}
+
+PyMethodDef wfq_methods_v130[] = {
     {"configure_tenant", SLC_CTRL_CFUNC(wfq_configure_tenant), METH_VARARGS | METH_KEYWORDS,
      "Register or update tenant_id in [0, 64)"},
     {"remove_tenant", SLC_CTRL_CFUNC(wfq_remove_tenant), METH_VARARGS,
      "Remove a registered tenant"},
     {"try_acquire", SLC_CTRL_CFUNC(wfq_try_acquire), METH_VARARGS | METH_KEYWORDS,
      "O(1) lazy-refill admission check -> bool"},
+    {"try_acquire_ex", SLC_CTRL_CFUNC(wfq_try_acquire_ex), METH_VARARGS | METH_KEYWORDS,
+     "O(1) lazy-refill admission check -> (granted, retry_after_ns)"},
     {"tenant_stats", SLC_CTRL_CFUNC(wfq_tenant_stats), METH_VARARGS | METH_KEYWORDS,
      "Return per-tenant quota stats dict"},
     {"reset", SLC_CTRL_CFUNC(wfq_reset), METH_NOARGS,
@@ -2404,7 +2458,7 @@ PyType_Slot wfq_slots[] = {
     {Py_tp_traverse, reinterpret_cast<void*>(wfq_traverse)},
     {Py_tp_clear, reinterpret_cast<void*>(wfq_clear)},
     {Py_tp_getset, wfq_getset},
-    {Py_tp_methods, wfq_methods},
+    {Py_tp_methods, wfq_methods_v130},
     {0, nullptr}
 };
 
@@ -2414,6 +2468,906 @@ PyType_Spec fair_quota_spec = {
     0,
     SLC_CTRL_BASE_TPFLAGS,
     wfq_slots
+};
+
+/* ==========================================================================
+ * 8. PidPolicy (anti-windup derivative-on-measurement discrete PID)
+ * ========================================================================== */
+struct PidState {
+    std::mutex mu;
+    sluice::control::PidPolicy policy;
+};
+
+struct PyPidPolicy {
+    PyObject_HEAD
+    std::atomic<PidState*> state;
+};
+
+int pid_traverse(PyPidPolicy* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int pid_clear(PyPidPolicy* self) {
+    return 0;
+}
+
+void pid_dealloc(PyPidPolicy* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* pid_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyPidPolicy*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<PidState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int pid_init(PyPidPolicy* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("initial_limit"),
+        const_cast<char*>("min_limit"),
+        const_cast<char*>("max_limit"),
+        const_cast<char*>("target_latency_us"),
+        const_cast<char*>("kp"),
+        const_cast<char*>("ki"),
+        const_cast<char*>("kd"),
+        const_cast<char*>("integral_clamp"),
+        nullptr
+    };
+    unsigned long long initial_limit = 16ULL;
+    unsigned long long min_limit = 1ULL;
+    unsigned long long max_limit = 1024ULL;
+    double target_us = 5000.0;
+    double kp = 0.5;
+    double ki = 0.05;
+    double kd = 0.1;
+    double integral_clamp = 128.0;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PidPolicy is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KKKddddd:PidPolicy", kwlist,
+            &initial_limit, &min_limit, &max_limit,
+            &target_us, &kp, &ki, &kd, &integral_clamp)) {
+        return -1;
+    }
+
+    sluice::control::PidConfig cfg{};
+    cfg.initial_limit = static_cast<uint64_t>(initial_limit);
+    cfg.min_limit = static_cast<uint64_t>(min_limit);
+    cfg.max_limit = static_cast<uint64_t>(max_limit);
+    cfg.target_latency_us = target_us;
+    cfg.kp = kp;
+    cfg.ki = ki;
+    cfg.kd = kd;
+    cfg.integral_clamp = integral_clamp;
+
+    auto* st = new (std::nothrow) PidState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!st->policy.init(cfg)) {
+        delete st;
+        PyErr_SetString(PyExc_ValueError, "invalid PidPolicy configuration");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "PidPolicy is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* pid_on_sample(PyPidPolicy* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("rtt_ns"),
+        const_cast<char*>("inflight"),
+        const_cast<char*>("dropped"),
+        nullptr
+    };
+    unsigned long long rtt_ns = 0ULL;
+    unsigned long long inflight = 0ULL;
+    int dropped = 0;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PidPolicy is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "KK|p:on_sample", kwlist, &rtt_ns, &inflight, &dropped)) {
+        return nullptr;
+    }
+    uint64_t lim = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    lim = st->policy.on_sample(
+        static_cast<uint64_t>(rtt_ns), static_cast<uint64_t>(inflight), dropped != 0);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(lim));
+}
+
+PyObject* pid_limit(PyPidPolicy* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PidPolicy is not initialized");
+        return nullptr;
+    }
+    uint64_t lim = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    lim = st->policy.limit();
+    Py_END_ALLOW_THREADS
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(lim));
+}
+
+PyObject* pid_reset(PyPidPolicy* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("limit"), nullptr};
+    PyObject* limit_obj = Py_None;
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PidPolicy is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:reset", kwlist, &limit_obj)) {
+        return nullptr;
+    }
+    bool has_override = (limit_obj != nullptr && limit_obj != Py_None);
+    uint64_t override_val = 0u;
+    if (has_override) {
+        const unsigned long long v = PyLong_AsUnsignedLongLong(limit_obj);
+        if (v == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+            return nullptr;
+        }
+        override_val = static_cast<uint64_t>(v);
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    if (has_override) {
+        st->policy.reset(override_val);
+    } else {
+        st->policy.reset();
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyMethodDef pid_methods[] = {
+    {"on_sample", SLC_CTRL_CFUNC(pid_on_sample), METH_VARARGS | METH_KEYWORDS,
+     "Feed (rtt_ns, inflight, dropped) -> updated limit"},
+    {"limit", SLC_CTRL_CFUNC(pid_limit), METH_NOARGS, "Return current concurrency limit"},
+    {"reset", SLC_CTRL_CFUNC(pid_reset), METH_VARARGS | METH_KEYWORDS,
+     "Reset PID state and optional limit override"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot pid_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Anti-windup derivative-on-measurement discrete PidPolicy")},
+    {Py_tp_new, reinterpret_cast<void*>(pid_new)},
+    {Py_tp_init, reinterpret_cast<void*>(pid_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(pid_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(pid_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(pid_clear)},
+    {Py_tp_methods, pid_methods},
+    {0, nullptr}
+};
+
+PyType_Spec pid_policy_spec = {
+    "sluice._control_ext.PidPolicy",
+    sizeof(PyPidPolicy),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    pid_slots
+};
+
+/* ==========================================================================
+ * 9. CommitterIngressController (HOL self-healing ingress controller)
+ * ========================================================================== */
+struct CommitterIngressState {
+    std::mutex mu;
+    sluice::control::CommitterIngressController ctrl;
+};
+
+struct PyCommitterIngressController {
+    PyObject_HEAD
+    std::atomic<CommitterIngressState*> state;
+};
+
+int cing_traverse(PyCommitterIngressController* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int cing_clear(PyCommitterIngressController* self) {
+    return 0;
+}
+
+void cing_dealloc(PyCommitterIngressController* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* cing_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyCommitterIngressController*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<CommitterIngressState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int cing_init(PyCommitterIngressController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("fast_reserve_min"),
+        const_cast<char*>("fast_reserve_max"),
+        const_cast<char*>("stall_threshold_ns"),
+        const_cast<char*>("window_high_water_permille"),
+        const_cast<char*>("min_slow_scale_permille"),
+        nullptr
+    };
+    unsigned long long fast_min = 0ULL;
+    unsigned long long fast_max = 0ULL;
+    unsigned long long stall_ns = 50000000ULL;
+    unsigned int high_water = 750u;
+    unsigned int min_scale = 100u;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CommitterIngressController is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KKKII:CommitterIngressController", kwlist,
+            &fast_min, &fast_max, &stall_ns, &high_water, &min_scale)) {
+        return -1;
+    }
+
+    sluice::control::CommitterIngressConfig cfg{};
+    cfg.fast_reserve_min = static_cast<uint64_t>(fast_min);
+    cfg.fast_reserve_max = static_cast<uint64_t>(fast_max);
+    cfg.stall_threshold_ns = static_cast<uint64_t>(stall_ns);
+    cfg.window_high_water_permille = static_cast<uint32_t>(high_water);
+    cfg.min_slow_scale_permille = static_cast<uint32_t>(min_scale);
+
+    auto* st = new (std::nothrow) CommitterIngressState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!st->ctrl.init(cfg)) {
+        delete st;
+        PyErr_SetString(PyExc_ValueError, "invalid CommitterIngressController configuration");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "CommitterIngressController is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* cing_evaluate_raw(PyCommitterIngressController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("pending_count"),
+        const_cast<char*>("max_reorder_window"),
+        const_cast<char*>("next_commit_ord"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned long long pending_count = 0ULL;
+    unsigned long long max_window = 0ULL;
+    unsigned long long next_ord = 0ULL;
+    PyObject* now_obj = Py_None;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CommitterIngressController is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "KKK|O:evaluate_raw", kwlist,
+            &pending_count, &max_window, &next_ord, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    sluice::control::CommitterIngressDecision dec{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    dec = st->ctrl.evaluate_raw(
+        static_cast<uint64_t>(pending_count),
+        static_cast<uint64_t>(max_window),
+        static_cast<uint64_t>(next_ord),
+        now_ns);
+    Py_END_ALLOW_THREADS
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_u64(d, "slow_budget_scale_permille", dec.slow_budget_scale_permille) < 0 ||
+        dict_set_u64(d, "recommended_fast_reserve_bytes", dec.recommended_fast_reserve_bytes) < 0 ||
+        dict_set_bool(d, "hol_stalled", dec.hol_stalled) < 0 ||
+        dict_set_u64(d, "stall_ns", dec.stall_ns) < 0 ||
+        dict_set_u64(d, "window_occupancy_permille", dec.window_occupancy_permille) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* cing_reset(PyCommitterIngressController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "CommitterIngressController is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->ctrl.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyMethodDef cing_methods[] = {
+    {"evaluate_raw", SLC_CTRL_CFUNC(cing_evaluate_raw), METH_VARARGS | METH_KEYWORDS,
+     "Evaluate (pending_count, max_reorder_window, next_commit_ord, now_ns) -> decision dict"},
+    {"reset", SLC_CTRL_CFUNC(cing_reset), METH_NOARGS, "Reset stall tracking state"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot cing_slots[] = {
+    {Py_tp_doc, const_cast<char*>("OrderedCommitter HOL self-healing ingress controller")},
+    {Py_tp_new, reinterpret_cast<void*>(cing_new)},
+    {Py_tp_init, reinterpret_cast<void*>(cing_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(cing_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(cing_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(cing_clear)},
+    {Py_tp_methods, cing_methods},
+    {0, nullptr}
+};
+
+PyType_Spec committer_ingress_spec = {
+    "sluice._control_ext.CommitterIngressController",
+    sizeof(PyCommitterIngressController),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    cing_slots
+};
+
+/* ==========================================================================
+ * 10. PriorityLoadShedder (1-to-8 tier CoDel stepped shedder)
+ * ========================================================================== */
+struct PriorityShedderState {
+    std::mutex mu;
+    sluice::control::PriorityLoadShedder shedder;
+};
+
+struct PyPriorityLoadShedder {
+    PyObject_HEAD
+    std::atomic<PriorityShedderState*> state;
+};
+
+int pshed_traverse(PyPriorityLoadShedder* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int pshed_clear(PyPriorityLoadShedder* self) {
+    return 0;
+}
+
+void pshed_dealloc(PyPriorityLoadShedder* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* pshed_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyPriorityLoadShedder*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<PriorityShedderState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int pshed_init(PyPriorityLoadShedder* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("num_levels"),
+        const_cast<char*>("target_ns"),
+        const_cast<char*>("interval_ns"),
+        const_cast<char*>("enable_adaptive_lifo"),
+        nullptr
+    };
+    unsigned int num_levels = 4u;
+    unsigned long long target_ns = 5000000ULL;
+    unsigned long long interval_ns = 100000000ULL;
+    int enable_lifo = 1;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PriorityLoadShedder is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|IKKp:PriorityLoadShedder", kwlist,
+            &num_levels, &target_ns, &interval_ns, &enable_lifo)) {
+        return -1;
+    }
+    if (num_levels < 1u || num_levels > 8u) {
+        PyErr_SetString(PyExc_ValueError, "num_levels must be in [1, 8]");
+        return -1;
+    }
+
+    sluice::control::PriorityLoadShedderConfig cfg{};
+    cfg.num_levels = static_cast<uint8_t>(num_levels);
+    cfg.target_ns = static_cast<uint64_t>(target_ns);
+    cfg.interval_ns = static_cast<uint64_t>(interval_ns);
+    cfg.enable_adaptive_lifo = (enable_lifo != 0);
+
+    auto* st = new (std::nothrow) PriorityShedderState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!st->shedder.init(cfg)) {
+        delete st;
+        PyErr_SetString(PyExc_ValueError, "invalid PriorityLoadShedder configuration");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "PriorityLoadShedder is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* pshed_on_dequeue(PyPriorityLoadShedder* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("priority"),
+        const_cast<char*>("sojourn_ns"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned int priority = 0u;
+    unsigned long long sojourn_ns = 0ULL;
+    PyObject* now_obj = Py_None;
+
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PriorityLoadShedder is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "IK|O:on_dequeue", kwlist, &priority, &sojourn_ns, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+
+    sluice::control::CodelDecision dec{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    dec = st->shedder.on_dequeue(
+        static_cast<uint8_t>(priority > 255u ? 255u : priority),
+        static_cast<uint64_t>(sojourn_ns),
+        now_ns);
+    Py_END_ALLOW_THREADS
+
+    const char* action_str = "accept";
+    if (dec.action == sluice::control::ShedAction::shed) {
+        action_str = "shed";
+    } else if (dec.action == sluice::control::ShedAction::prefer_lifo) {
+        action_str = "prefer_lifo";
+    }
+    PyObject* act_obj = PyUnicode_FromString(action_str);
+    PyObject* drop_obj = PyBool_FromLong(dec.dropping ? 1 : 0);
+    PyObject* cnt_obj = PyLong_FromUnsignedLong(static_cast<unsigned long>(dec.drop_count));
+    PyObject* min_obj = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(dec.min_sojourn_ns));
+    if (act_obj == nullptr || drop_obj == nullptr || cnt_obj == nullptr || min_obj == nullptr) {
+        Py_XDECREF(act_obj);
+        Py_XDECREF(drop_obj);
+        Py_XDECREF(cnt_obj);
+        Py_XDECREF(min_obj);
+        return nullptr;
+    }
+    PyObject* tup = PyTuple_Pack(4, act_obj, drop_obj, cnt_obj, min_obj);
+    Py_DECREF(act_obj);
+    Py_DECREF(drop_obj);
+    Py_DECREF(cnt_obj);
+    Py_DECREF(min_obj);
+    return tup;
+}
+
+PyObject* pshed_stats(PyPriorityLoadShedder* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PriorityLoadShedder is not initialized");
+        return nullptr;
+    }
+    sluice::control::PriorityShedderStats s{};
+    uint8_t levels = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    s = st->shedder.stats();
+    levels = st->shedder.num_levels();
+    Py_END_ALLOW_THREADS
+
+    PyObject* d = PyDict_New();
+    PyObject* by_lvl = PyList_New(static_cast<Py_ssize_t>(levels));
+    if (d == nullptr || by_lvl == nullptr) {
+        Py_XDECREF(d);
+        Py_XDECREF(by_lvl);
+        return nullptr;
+    }
+    for (uint8_t i = 0u; i < levels; ++i) {
+        PyObject* v = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(s.shed_by_level[i]));
+        if (v == nullptr) {
+            Py_DECREF(d);
+            Py_DECREF(by_lvl);
+            return nullptr;
+        }
+        PyList_SET_ITEM(by_lvl, static_cast<Py_ssize_t>(i), v);
+    }
+    if (dict_set_u64(d, "total_dequeued", s.total_dequeued) < 0 ||
+        dict_set_u64(d, "total_accepted", s.total_accepted) < 0 ||
+        dict_set_u64(d, "total_shed", s.total_shed) < 0 ||
+        dict_set_u64(d, "total_prefer_lifo", s.total_prefer_lifo) < 0 ||
+        PyDict_SetItemString(d, "shed_by_level", by_lvl) < 0) {
+        Py_DECREF(d);
+        Py_DECREF(by_lvl);
+        return nullptr;
+    }
+    Py_DECREF(by_lvl);
+    return d;
+}
+
+PyObject* pshed_reset(PyPriorityLoadShedder* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "PriorityLoadShedder is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->shedder.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyMethodDef pshed_methods[] = {
+    {"on_dequeue", SLC_CTRL_CFUNC(pshed_on_dequeue), METH_VARARGS | METH_KEYWORDS,
+     "Evaluate (priority, sojourn_ns, now_ns) -> (action, dropping, drop_count, min_sojourn_ns)"},
+    {"stats", SLC_CTRL_CFUNC(pshed_stats), METH_NOARGS, "Return aggregated shedder stats dict"},
+    {"reset", SLC_CTRL_CFUNC(pshed_reset), METH_NOARGS, "Reset all criticality levels"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot pshed_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Multi-level criticality CoDel stepped PriorityLoadShedder")},
+    {Py_tp_new, reinterpret_cast<void*>(pshed_new)},
+    {Py_tp_init, reinterpret_cast<void*>(pshed_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(pshed_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(pshed_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(pshed_clear)},
+    {Py_tp_methods, pshed_methods},
+    {0, nullptr}
+};
+
+PyType_Spec priority_shedder_spec = {
+    "sluice._control_ext.PriorityLoadShedder",
+    sizeof(PyPriorityLoadShedder),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    pshed_slots
+};
+
+/* ==========================================================================
+ * 11. TenantConcurrencyQuota (lock-free 64-tenant inflight/bytes cap)
+ * ========================================================================== */
+constexpr std::size_t kPyTenantQuotaMax = 64u;
+
+struct PyTenantConcurrencyQuota {
+    PyObject_HEAD
+    std::atomic<sluice::control::TenantConcurrencyQuota<kPyTenantQuotaMax>*> impl;
+};
+
+int tcq_traverse(PyTenantConcurrencyQuota* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int tcq_clear(PyTenantConcurrencyQuota* self) {
+    return 0;
+}
+
+void tcq_dealloc(PyTenantConcurrencyQuota* self) {
+    PyObject_GC_UnTrack(self);
+    auto* q = self->impl.exchange(nullptr, std::memory_order_acq_rel);
+    delete q;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* tcq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyTenantConcurrencyQuota*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->impl) std::atomic<sluice::control::TenantConcurrencyQuota<kPyTenantQuotaMax>*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int tcq_init(PyTenantConcurrencyQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("total_max_inflight"),
+        const_cast<char*>("total_max_bytes"),
+        nullptr
+    };
+    unsigned long long total_inflight = 0ULL;
+    unsigned long long total_bytes = 0ULL;
+
+    if (self->impl.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "K|K:TenantConcurrencyQuota", kwlist, &total_inflight, &total_bytes)) {
+        return -1;
+    }
+
+    auto* q = new (std::nothrow) sluice::control::TenantConcurrencyQuota<kPyTenantQuotaMax>();
+    if (q == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!q->init(static_cast<uint64_t>(total_inflight), static_cast<uint64_t>(total_bytes))) {
+        delete q;
+        PyErr_SetString(PyExc_ValueError, "total_max_inflight must be > 0");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->impl.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->impl.store(q, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete q;
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* tcq_configure_tenant(PyTenantConcurrencyQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("max_inflight"),
+        const_cast<char*>("max_bytes"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned long long max_inflight = 0ULL;
+    unsigned long long max_bytes = 0ULL;
+
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "IK|K:configure_tenant", kwlist, &tenant_id, &max_inflight, &max_bytes)) {
+        return nullptr;
+    }
+    if (!q->configure_tenant(tenant_id, static_cast<uint64_t>(max_inflight), static_cast<uint64_t>(max_bytes))) {
+        PyErr_SetString(PyExc_ValueError, "invalid tenant_id or max_inflight");
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* tcq_try_acquire(PyTenantConcurrencyQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("nbytes"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned long long nbytes = 0ULL;
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "I|K:try_acquire", kwlist, &tenant_id, &nbytes)) {
+        return nullptr;
+    }
+    bool ok = false;
+    Py_BEGIN_ALLOW_THREADS
+    ok = q->try_acquire(tenant_id, static_cast<uint64_t>(nbytes));
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(ok ? 1 : 0);
+}
+
+PyObject* tcq_release(PyTenantConcurrencyQuota* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("tenant_id"),
+        const_cast<char*>("nbytes"),
+        nullptr
+    };
+    unsigned int tenant_id = 0u;
+    unsigned long long nbytes = 0ULL;
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "I|K:release", kwlist, &tenant_id, &nbytes)) {
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    q->release(tenant_id, static_cast<uint64_t>(nbytes));
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* tcq_tenant_stats(PyTenantConcurrencyQuota* self, PyObject* args) {
+    unsigned int tenant_id = 0u;
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTuple(args, "I:tenant_stats", &tenant_id)) {
+        return nullptr;
+    }
+    const auto s = q->tenant_stats(tenant_id);
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_bool(d, "registered", s.registered) < 0 ||
+        dict_set_u64(d, "max_inflight", s.max_inflight) < 0 ||
+        dict_set_u64(d, "max_bytes", s.max_bytes) < 0 ||
+        dict_set_u64(d, "current_inflight", s.current_inflight) < 0 ||
+        dict_set_u64(d, "current_bytes", s.current_bytes) < 0 ||
+        dict_set_u64(d, "rejected_requests", s.rejected_requests) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* tcq_total_inflight(PyTenantConcurrencyQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(q->total_inflight()));
+}
+
+PyObject* tcq_total_bytes(PyTenantConcurrencyQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(q->total_bytes()));
+}
+
+PyObject* tcq_reset(PyTenantConcurrencyQuota* self, PyObject* Py_UNUSED(ignored)) {
+    auto* q = self->impl.load(std::memory_order_acquire);
+    if (q == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "TenantConcurrencyQuota is not initialized");
+        return nullptr;
+    }
+    q->reset();
+    Py_RETURN_NONE;
+}
+
+PyObject* tcq_get_max_tenants(PyTenantConcurrencyQuota* Py_UNUSED(self), void* Py_UNUSED(closure)) {
+    return PyLong_FromSize_t(kPyTenantQuotaMax);
+}
+
+PyGetSetDef tcq_getset[] = {
+    {"max_tenants", reinterpret_cast<getter>(tcq_get_max_tenants), nullptr,
+     "Fixed inline maximum tenant capacity (64)", nullptr},
+    {nullptr, nullptr, nullptr, nullptr, nullptr}
+};
+
+PyMethodDef tcq_methods[] = {
+    {"configure_tenant", SLC_CTRL_CFUNC(tcq_configure_tenant), METH_VARARGS | METH_KEYWORDS,
+     "Configure per-tenant max_inflight and optional max_bytes"},
+    {"try_acquire", SLC_CTRL_CFUNC(tcq_try_acquire), METH_VARARGS | METH_KEYWORDS,
+     "Lock-free atomic reservation of 1 inflight slot + nbytes -> bool"},
+    {"release", SLC_CTRL_CFUNC(tcq_release), METH_VARARGS | METH_KEYWORDS,
+     "Release 1 inflight slot + nbytes"},
+    {"tenant_stats", SLC_CTRL_CFUNC(tcq_tenant_stats), METH_VARARGS,
+     "Return per-tenant concurrency stats dict"},
+    {"total_inflight", SLC_CTRL_CFUNC(tcq_total_inflight), METH_NOARGS,
+     "Return aggregate in-flight count"},
+    {"total_bytes", SLC_CTRL_CFUNC(tcq_total_bytes), METH_NOARGS,
+     "Return aggregate in-flight bytes"},
+    {"reset", SLC_CTRL_CFUNC(tcq_reset), METH_NOARGS, "Reset inflight/bytes/rejected counters"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot tcq_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Lock-free per-tenant TenantConcurrencyQuota<64>")},
+    {Py_tp_new, reinterpret_cast<void*>(tcq_new)},
+    {Py_tp_init, reinterpret_cast<void*>(tcq_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(tcq_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(tcq_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(tcq_clear)},
+    {Py_tp_getset, tcq_getset},
+    {Py_tp_methods, tcq_methods},
+    {0, nullptr}
+};
+
+PyType_Spec tenant_quota_spec = {
+    "sluice._control_ext.TenantConcurrencyQuota",
+    sizeof(PyTenantConcurrencyQuota),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    tcq_slots
 };
 
 /* ==========================================================================
@@ -2444,7 +3398,11 @@ int control_mod_exec(PyObject* mod) {
         add_type(mod, &st->gradient_type, &gradient_spec, "GradientPolicy") < 0 ||
         add_type(mod, &st->adaptive_type, &adaptive_spec, "AdaptiveConcurrency") < 0 ||
         add_type(mod, &st->codel_type, &codel_spec, "CodelShedder") < 0 ||
-        add_type(mod, &st->fair_quota_type, &fair_quota_spec, "WeightedFairQuota") < 0) {
+        add_type(mod, &st->fair_quota_type, &fair_quota_spec, "WeightedFairQuota") < 0 ||
+        add_type(mod, &st->pid_type, &pid_policy_spec, "PidPolicy") < 0 ||
+        add_type(mod, &st->committer_ingress_type, &committer_ingress_spec, "CommitterIngressController") < 0 ||
+        add_type(mod, &st->priority_shedder_type, &priority_shedder_spec, "PriorityLoadShedder") < 0 ||
+        add_type(mod, &st->tenant_quota_type, &tenant_quota_spec, "TenantConcurrencyQuota") < 0) {
         return -1;
     }
     if (PyModule_AddObjectRef(mod, "TokenBucket",
@@ -2470,6 +3428,10 @@ int control_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
     Py_VISIT(st->adaptive_type);
     Py_VISIT(st->codel_type);
     Py_VISIT(st->fair_quota_type);
+    Py_VISIT(st->pid_type);
+    Py_VISIT(st->committer_ingress_type);
+    Py_VISIT(st->priority_shedder_type);
+    Py_VISIT(st->tenant_quota_type);
     return 0;
 }
 
@@ -2487,6 +3449,10 @@ int control_mod_clear(PyObject* mod) {
     Py_CLEAR(st->adaptive_type);
     Py_CLEAR(st->codel_type);
     Py_CLEAR(st->fair_quota_type);
+    Py_CLEAR(st->pid_type);
+    Py_CLEAR(st->committer_ingress_type);
+    Py_CLEAR(st->priority_shedder_type);
+    Py_CLEAR(st->tenant_quota_type);
     return 0;
 }
 

@@ -14,6 +14,7 @@
 #include "_sluice_capi_bridge.h"
 
 #include <sluice/sluice_c.h>
+#include <sluice/telemetry/live_analyzer.hpp>
 #include <sluice/telemetry/otlp.hpp>
 #include <sluice/telemetry/pftrace.hpp>
 #include <sluice/telemetry/prometheus.hpp>
@@ -54,6 +55,7 @@ uint64_t unix_now_ns() noexcept {
 struct TelemetryModState {
     std::atomic<const slc_py_c_api_t*> c_api;
     PyTypeObject* pftrace_writer_type;
+    PyTypeObject* live_analyzer_type;
 };
 
 const slc_py_c_api_t* get_c_api(PyObject* mod) noexcept {
@@ -673,6 +675,305 @@ PyObject* mod_encode_otlp_traces(PyObject* mod, PyObject* args, PyObject* kwds) 
     return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
 }
 
+/* ==========================================================================
+ * 4. LiveTraceAnalyzer (zero-heap open-addressing incremental trace analyzer)
+ * ========================================================================== */
+int tel_dict_set_u64(PyObject* d, const char* k, uint64_t v) noexcept {
+    PyObject* o = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+int tel_dict_set_bool(PyObject* d, const char* k, bool v) noexcept {
+    PyObject* o = PyBool_FromLong(v ? 1 : 0);
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+struct LiveAnalyzerState {
+    std::mutex mu;
+    sluice::telemetry::LiveTraceAnalyzer<1024u> analyzer;
+
+    explicit LiveAnalyzerState(const sluice::telemetry::LiveAnalyzerConfig& cfg) noexcept
+        : analyzer(cfg) {}
+};
+
+struct PyLiveTraceAnalyzer {
+    PyObject_HEAD
+    std::atomic<LiveAnalyzerState*> state;
+};
+
+int live_analyzer_traverse(PyLiveTraceAnalyzer* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return 0;
+}
+
+int live_analyzer_clear(PyLiveTraceAnalyzer* self) {
+    return 0;
+}
+
+void live_analyzer_dealloc(PyLiveTraceAnalyzer* self) {
+    PyObject_GC_UnTrack(self);
+    LiveAnalyzerState* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    PyTypeObject* tp = Py_TYPE(self);
+    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* live_analyzer_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+    auto* self = reinterpret_cast<PyLiveTraceAnalyzer*>(type->tp_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->state) std::atomic<LiveAnalyzerState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int live_analyzer_init(PyLiveTraceAnalyzer* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("hol_stall_threshold_ns"),
+        const_cast<char*>("cancel_storm_threshold"),
+        const_cast<char*>("wait_p99_threshold_ns"),
+        nullptr
+    };
+    unsigned long long hol_stall_ns = 10000000ULL;
+    unsigned long long cancel_thresh = 32ULL;
+    unsigned long long wait_p99_ns = 50000000ULL;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "LiveTraceAnalyzer is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KKK:LiveTraceAnalyzer", kwlist,
+            &hol_stall_ns, &cancel_thresh, &wait_p99_ns)) {
+        return -1;
+    }
+
+    sluice::telemetry::LiveAnalyzerConfig cfg{};
+    cfg.hol_stall_threshold_ns = static_cast<uint64_t>(hol_stall_ns);
+    cfg.cancel_storm_threshold = static_cast<uint64_t>(cancel_thresh);
+    cfg.wait_p99_threshold_ns = static_cast<uint64_t>(wait_p99_ns);
+
+    auto* st = new (std::nothrow) LiveAnalyzerState(cfg);
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "LiveTraceAnalyzer is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* live_analyzer_ingest_raw(PyLiveTraceAnalyzer* self, PyObject* args) {
+    Py_buffer view{};
+    LiveAnalyzerState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "LiveTraceAnalyzer is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTuple(args, "y*:ingest_raw", &view)) {
+        return nullptr;
+    }
+    if (view.len < 0 || (static_cast<std::size_t>(view.len) % sizeof(slc_trace_event_t)) != 0u) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_ValueError,
+                        "raw_trace_bytes length must be a multiple of 64 bytes");
+        return nullptr;
+    }
+
+    const std::size_t count = static_cast<std::size_t>(view.len) / sizeof(slc_trace_event_t);
+    std::size_t ingested = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    const auto* raw_ptr = static_cast<const uint8_t*>(view.buf);
+    slc_trace_event_t batch[64]{};
+    std::size_t offset = 0u;
+    while (offset < count) {
+        const std::size_t chunk = ((count - offset) < 64u) ? (count - offset) : 64u;
+        std::memcpy(batch, raw_ptr + offset * sizeof(slc_trace_event_t),
+                    chunk * sizeof(slc_trace_event_t));
+        ingested += st->analyzer.ingest(batch, chunk);
+        offset += chunk;
+    }
+    Py_END_ALLOW_THREADS
+
+    PyBuffer_Release(&view);
+    return PyLong_FromSize_t(ingested);
+}
+
+PyObject* live_analyzer_snapshot(PyLiveTraceAnalyzer* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
+    PyObject* now_obj = Py_None;
+    LiveAnalyzerState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "LiveTraceAnalyzer is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:snapshot", kwlist, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (now_obj != nullptr && now_obj != Py_None) {
+        const unsigned long long v = PyLong_AsUnsignedLongLong(now_obj);
+        if (v == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+            return nullptr;
+        }
+        now_ns = static_cast<uint64_t>(v);
+    }
+
+    sluice::telemetry::LiveAnalysisSnapshot snap{};
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    snap = st->analyzer.snapshot(now_ns);
+    Py_END_ALLOW_THREADS
+
+    PyObject* root = PyDict_New();
+    PyObject* wait_dict = PyDict_New();
+    PyObject* hol_dict = PyDict_New();
+    PyObject* cancel_list = PyList_New(static_cast<Py_ssize_t>(snap.cancel_storm_len));
+    if (root == nullptr || wait_dict == nullptr || hol_dict == nullptr || cancel_list == nullptr) {
+        Py_XDECREF(root);
+        Py_XDECREF(wait_dict);
+        Py_XDECREF(hol_dict);
+        Py_XDECREF(cancel_list);
+        return nullptr;
+    }
+
+    for (std::size_t r = 0u; r < sluice::telemetry::LiveAnalysisSnapshot::kWaitReasonCount; ++r) {
+        if (snap.wait_reason_samples[r] > 0u) {
+            PyObject* rk = PyLong_FromSize_t(r);
+            PyObject* rv = PyLong_FromUnsignedLongLong(
+                static_cast<unsigned long long>(snap.wait_reason_p99_us[r]));
+            if (rk == nullptr || rv == nullptr || PyDict_SetItem(wait_dict, rk, rv) < 0) {
+                Py_XDECREF(rk);
+                Py_XDECREF(rv);
+                Py_DECREF(root);
+                Py_DECREF(wait_dict);
+                Py_DECREF(hol_dict);
+                Py_DECREF(cancel_list);
+                return nullptr;
+            }
+            Py_DECREF(rk);
+            Py_DECREF(rv);
+        }
+    }
+
+    for (std::size_t i = 0u; i < snap.cancel_storm_len; ++i) {
+        PyObject* cid = PyLong_FromUnsignedLongLong(
+            static_cast<unsigned long long>(snap.cancel_storm_top[i].cause_id));
+        PyObject* cnt = PyLong_FromUnsignedLongLong(
+            static_cast<unsigned long long>(snap.cancel_storm_top[i].count));
+        if (cid == nullptr || cnt == nullptr) {
+            Py_XDECREF(cid);
+            Py_XDECREF(cnt);
+            Py_DECREF(root);
+            Py_DECREF(wait_dict);
+            Py_DECREF(hol_dict);
+            Py_DECREF(cancel_list);
+            return nullptr;
+        }
+        PyObject* pair = PyTuple_Pack(2, cid, cnt);
+        Py_DECREF(cid);
+        Py_DECREF(cnt);
+        if (pair == nullptr) {
+            Py_DECREF(root);
+            Py_DECREF(wait_dict);
+            Py_DECREF(hol_dict);
+            Py_DECREF(cancel_list);
+            return nullptr;
+        }
+        PyList_SET_ITEM(cancel_list, static_cast<Py_ssize_t>(i), pair);
+    }
+
+    if (tel_dict_set_bool(hol_dict, "stalled", snap.committer_hol.stalled) < 0 ||
+        tel_dict_set_u64(hol_dict, "obj_id", snap.committer_hol.obj_id) < 0 ||
+        tel_dict_set_u64(hol_dict, "ordinal", snap.committer_hol.ordinal) < 0 ||
+        tel_dict_set_u64(hol_dict, "ticket_id", snap.committer_hol.ticket_id) < 0 ||
+        tel_dict_set_u64(hol_dict, "stall_ns", snap.committer_hol.stall_ns) < 0 ||
+        tel_dict_set_u64(hol_dict, "blocked_waiters", snap.committer_hol.blocked_waiters) < 0 ||
+        tel_dict_set_u64(root, "events_processed", snap.events_processed) < 0 ||
+        tel_dict_set_u64(root, "table_evictions", snap.table_evictions) < 0 ||
+        tel_dict_set_bool(root, "alert_triggered", snap.alert_triggered) < 0 ||
+        tel_dict_set_u64(root, "alert_reason_mask", snap.alert_reason_mask) < 0 ||
+        PyDict_SetItemString(root, "wait_reason_p99_us", wait_dict) < 0 ||
+        PyDict_SetItemString(root, "committer_hol", hol_dict) < 0 ||
+        PyDict_SetItemString(root, "cancel_storm_top", cancel_list) < 0) {
+        Py_DECREF(root);
+        Py_DECREF(wait_dict);
+        Py_DECREF(hol_dict);
+        Py_DECREF(cancel_list);
+        return nullptr;
+    }
+    Py_DECREF(wait_dict);
+    Py_DECREF(hol_dict);
+    Py_DECREF(cancel_list);
+    return root;
+}
+
+PyObject* live_analyzer_reset(PyLiveTraceAnalyzer* self, PyObject* Py_UNUSED(ignored)) {
+    LiveAnalyzerState* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "LiveTraceAnalyzer is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    std::lock_guard<std::mutex> lk(st->mu);
+    st->analyzer.reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyMethodDef live_analyzer_methods[] = {
+    {"ingest_raw", SLC_TEL_CFUNC(live_analyzer_ingest_raw), METH_VARARGS,
+     "Zero-heap incremental ingest of 64-byte slc_trace_event_t buffer -> count"},
+    {"snapshot", SLC_TEL_CFUNC(live_analyzer_snapshot), METH_VARARGS | METH_KEYWORDS,
+     "Return structured wait-reason P99, committer HOL, and cancel-storm snapshot dict"},
+    {"reset", SLC_TEL_CFUNC(live_analyzer_reset), METH_NOARGS,
+     "Reset analyzer tables, histograms, and alert latches"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot live_analyzer_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Zero-heap incremental LiveTraceAnalyzer<1024>")},
+    {Py_tp_new, reinterpret_cast<void*>(live_analyzer_new)},
+    {Py_tp_init, reinterpret_cast<void*>(live_analyzer_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(live_analyzer_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(live_analyzer_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(live_analyzer_clear)},
+    {Py_tp_methods, live_analyzer_methods},
+    {0, nullptr}
+};
+
+PyType_Spec live_analyzer_spec = {
+    "sluice._telemetry_ext.LiveTraceAnalyzer",
+    sizeof(PyLiveTraceAnalyzer),
+    0,
+    SLC_TEL_BASE_TPFLAGS,
+    live_analyzer_slots
+};
+
 PyMethodDef telemetry_methods[] = {
     {"render_prometheus", SLC_TEL_CFUNC(mod_render_prometheus), METH_VARARGS | METH_KEYWORDS,
      "Render lock-free Sluice snapshots as Prometheus text v0.0.4"},
@@ -702,6 +1003,14 @@ int telemetry_mod_exec(PyObject* mod) {
     if (PyModule_AddObjectRef(mod, "PftraceStreamWriter", tp) < 0) {
         return -1;
     }
+    PyObject* la_tp = PyType_FromModuleAndSpec(mod, &live_analyzer_spec, nullptr);
+    if (la_tp == nullptr) {
+        return -1;
+    }
+    st->live_analyzer_type = reinterpret_cast<PyTypeObject*>(la_tp);
+    if (PyModule_AddObjectRef(mod, "LiveTraceAnalyzer", la_tp) < 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -711,6 +1020,7 @@ int telemetry_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
         return 0;
     }
     Py_VISIT(st->pftrace_writer_type);
+    Py_VISIT(st->live_analyzer_type);
     return 0;
 }
 
@@ -720,6 +1030,7 @@ int telemetry_mod_clear(PyObject* mod) {
         return 0;
     }
     Py_CLEAR(st->pftrace_writer_type);
+    Py_CLEAR(st->live_analyzer_type);
     st->c_api.store(nullptr, std::memory_order_release);
     return 0;
 }

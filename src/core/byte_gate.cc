@@ -1159,6 +1159,79 @@ slc_err_t ByteGateCore::release(slc_lease_token_t lease) noexcept {
 #endif
 }
 
+slc_err_t ByteGateCore::release_batch(const slc_lease_token_t* leases,
+                                      size_t count,
+                                      size_t* out_released) noexcept {
+    if (out_released != nullptr) {
+        *out_released = 0u;
+    }
+    if (count > 0u && leases == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if (count == 0u) {
+        return SLC_OK;
+    }
+
+    size_t released = 0u;
+    slc_err_t ret_rc = SLC_OK;
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(mu_);
+        for (size_t i = 0u; i < count; ++i) {
+            const slc_lease_token_t lease = leases[i];
+            if (lease == 0u) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            const UnpackedTaggedToken unpacked = unpack_tagged_token(lease);
+            const size_t idx = static_cast<size_t>(unpacked.idx);
+            if (unpacked.tag != gate_tag_ || unpacked.gen == 0u || idx >= slots_cap_) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            LeaseSlot& slot = slots_[idx];
+            if (!slot.active || slot.gen != unpacked.gen) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            debit_lease_bytes_locked(slot, slot.bytes);
+            slot.is_slow = false;
+            slot.active = false;
+            slot.gen = next_nonzero_token_gen(slot.gen);
+            slot.next_free = free_head_;
+            free_head_ = static_cast<uint32_t>(idx);
+            --active_leases_;
+            ++released;
+        }
+        if (released > 0u) {
+            stat_active_leases_.store(active_leases_, std::memory_order_relaxed);
+            drain_fifo_locked(batch_head, batch_tail);
+        }
+    }
+
+    if (out_released != nullptr) {
+        *out_released = released;
+    }
+    /* Never dereference `this` after unlocking mu_ / dispatching callbacks. */
+    if (batch_head != nullptr) {
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+        if (fork_guard_generation() != entry_fork_gen) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return ret_rc;
+}
+
 slc_err_t ByteGateCore::shrink_lease(slc_lease_token_t lease, int64_t new_bytes) noexcept {
     if (lease == 0 || new_bytes < 0) {
         return SLC_ERR_INVALID_ARG;

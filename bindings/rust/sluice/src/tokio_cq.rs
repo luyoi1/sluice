@@ -6,9 +6,8 @@ use core::ffi::c_void;
 use core::future::Future;
 use core::pin::Pin;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -378,57 +377,43 @@ impl OpSlot {
     fn decode_tag(tag: u64) -> (usize, u32) {
         ((tag & 0xFFFF_FFFF) as usize, (tag >> 32) as u32)
     }
+
+    #[inline]
+    fn reset_and_bump_gen(&mut self) {
+        self.in_use = false;
+        self.abandoned = false;
+        self.cq_done = false;
+        self.cancelling = false;
+        self.op = ptr::null_mut();
+        self.waker = None;
+        self.result = None;
+        self.cleanup = SlotCleanup::None;
+        let next = self.generation.wrapping_add(1);
+        self.generation = if next == 0 { 1 } else { next };
+    }
 }
 
-pub(crate) struct SlabInner {
-    pub(crate) slots: Vec<OpSlot>,
-    free: VecDeque<usize>,
+const FREE_EMPTY: u32 = u32::MAX;
+const SLOT_STATE_FREE: u8 = 0;
+const SLOT_STATE_ARMED: u8 = 1;
+const SLOT_STATE_READY: u8 = 2;
+
+/// Cache-line isolated per-slot container eliminating global slab mutex
+/// contention across Tokio worker threads.
+#[repr(align(64))]
+struct PaddedSlot {
+    next_free: AtomicU32,
+    state: AtomicU8,
+    inner: Mutex<OpSlot>,
 }
 
-impl SlabInner {
-    fn new(capacity: usize) -> Self {
-        let mut slots = Vec::with_capacity(capacity);
-        let mut free = VecDeque::with_capacity(capacity);
-        for i in 0..capacity {
-            slots.push(OpSlot::new());
-            free.push_back(i);
+impl PaddedSlot {
+    fn new(next_free: u32) -> Self {
+        Self {
+            next_free: AtomicU32::new(next_free),
+            state: AtomicU8::new(SLOT_STATE_FREE),
+            inner: Mutex::new(OpSlot::new()),
         }
-        Self { slots, free }
-    }
-
-    pub(crate) fn alloc(
-        &mut self,
-        cleanup: SlotCleanup,
-    ) -> Option<(usize, u32, *mut slc_op_storage_t, *mut slc_cq_node_t)> {
-        let idx = self.free.pop_front()?;
-        let slot = &mut self.slots[idx];
-        slot.in_use = true;
-        slot.abandoned = false;
-        slot.cq_done = false;
-        slot.cancelling = false;
-        slot.op = ptr::null_mut();
-        slot.waker = None;
-        slot.result = None;
-        slot.cleanup = cleanup;
-        let gen = slot.generation;
-        let storage_ptr = slot.storage;
-        let cq_node_ptr = slot.cq_node;
-        Some((idx, gen, storage_ptr, cq_node_ptr))
-    }
-
-    pub(crate) fn release_slot(&mut self, idx: usize) {
-        let slot = &mut self.slots[idx];
-        slot.in_use = false;
-        slot.abandoned = false;
-        slot.cq_done = false;
-        slot.cancelling = false;
-        slot.op = ptr::null_mut();
-        slot.waker = None;
-        slot.result = None;
-        slot.cleanup = SlotCleanup::None;
-        let next = slot.generation.wrapping_add(1);
-        slot.generation = if next == 0 { 1 } else { next };
-        self.free.push_back(idx);
     }
 }
 
@@ -442,12 +427,242 @@ pub(crate) struct CqSlabInner {
     // retains reusable scratch buffers across drains to avoid per-drain
     // heap allocations.
     drain_mu: Mutex<DrainScratch>,
-    pub(crate) slab: Mutex<SlabInner>,
+    // Lock-free ABA-safe tagged Treiber stack `(tag: u32 << 32) | idx: u32`.
+    free_head: AtomicU64,
+    free_count: AtomicUsize,
+    slots: Box<[PaddedSlot]>,
     pub(crate) closing: AtomicBool,
 }
 
 unsafe impl Send for CqSlabInner {}
 unsafe impl Sync for CqSlabInner {}
+
+impl CqSlabInner {
+    #[inline]
+    fn pack_free_head(tag: u32, idx: u32) -> u64 {
+        ((tag as u64) << 32) | (idx as u64)
+    }
+
+    #[inline]
+    fn unpack_free_head(head: u64) -> (u32, u32) {
+        ((head >> 32) as u32, (head & 0xFFFF_FFFF) as u32)
+    }
+
+    fn new_slots(capacity: usize) -> (Box<[PaddedSlot]>, u64) {
+        let cap = capacity.clamp(1, (u32::MAX - 1) as usize);
+        let mut slots = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let next = if i + 1 < cap { (i + 1) as u32 } else { FREE_EMPTY };
+            slots.push(PaddedSlot::new(next));
+        }
+        (slots.into_boxed_slice(), Self::pack_free_head(1, 0))
+    }
+
+    /// Lock-free ABA-safe pop from the Treiber freelist.
+    fn pop_free(&self) -> Option<usize> {
+        let mut head = self.free_head.load(Ordering::Acquire);
+        loop {
+            let (tag, idx) = Self::unpack_free_head(head);
+            if idx == FREE_EMPTY {
+                return None;
+            }
+            let next = self.slots[idx as usize].next_free.load(Ordering::Relaxed);
+            let next_head = Self::pack_free_head(tag.wrapping_add(1), next);
+            match self.free_head.compare_exchange_weak(
+                head,
+                next_head,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.free_count.fetch_sub(1, Ordering::Relaxed);
+                    return Some(idx as usize);
+                }
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    /// Lock-free ABA-safe push onto the Treiber freelist.
+    /// Caller MUST have already reset the slot and dropped its per-slot mutex.
+    fn push_free(&self, idx: usize) {
+        let idx32 = idx as u32;
+        let mut head = self.free_head.load(Ordering::Relaxed);
+        loop {
+            let (tag, cur) = Self::unpack_free_head(head);
+            self.slots[idx].next_free.store(cur, Ordering::Relaxed);
+            let next_head = Self::pack_free_head(tag.wrapping_add(1), idx32);
+            match self.free_head.compare_exchange_weak(
+                head,
+                next_head,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.free_count.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    /// Allocates a slot lock-free, initializes it under its per-slot mutex, and
+    /// registers `waker` while checking `closing` to prevent close races.
+    pub(crate) fn alloc_slot(
+        &self,
+        cleanup: SlotCleanup,
+        waker: &Waker,
+    ) -> core::result::Result<(usize, u32, *mut slc_op_storage_t, *mut slc_cq_node_t), slc_err_t>
+    {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(SLC_ERR_ENGINE_CLOSING);
+        }
+        let Some(idx) = self.pop_free() else {
+            return Err(SLC_ERR_OVERLOADED);
+        };
+        let res = {
+            let mut slot = self.slots[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.closing.load(Ordering::Acquire) {
+                Err(SLC_ERR_ENGINE_CLOSING)
+            } else {
+                slot.in_use = true;
+                slot.abandoned = false;
+                slot.cq_done = false;
+                slot.cancelling = false;
+                slot.op = ptr::null_mut();
+                slot.waker = Some(waker.clone());
+                slot.result = None;
+                slot.cleanup = cleanup;
+                self.slots[idx]
+                    .state
+                    .store(SLOT_STATE_ARMED, Ordering::Release);
+                Ok((idx, slot.generation, slot.storage, slot.cq_node))
+            }
+        };
+        if res.is_err() {
+            self.push_free(idx);
+        }
+        res
+    }
+
+    /// Resets `slots[idx]`, bumps its generation, and returns it to the lock-free freelist.
+    pub(crate) fn release_slot(&self, idx: usize) {
+        {
+            let mut slot = self.slots[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.reset_and_bump_gen();
+            self.slots[idx]
+                .state
+                .store(SLOT_STATE_FREE, Ordering::Release);
+        }
+        self.push_free(idx);
+    }
+
+    /// Polls an already-armed slot using only its cache-line-isolated per-slot lock.
+    pub(crate) fn poll_slot(
+        &self,
+        idx: usize,
+        gen: u32,
+        cx: &Context<'_>,
+    ) -> Poll<core::result::Result<SlotResult, slc_err_t>> {
+        let mut need_cancel_for_close = false;
+        let mut push_back = false;
+        let outcome = {
+            let mut slot = self.slots[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.in_use && slot.generation == gen {
+                if let Some(res) = slot.result.take() {
+                    slot.reset_and_bump_gen();
+                    self.slots[idx]
+                        .state
+                        .store(SLOT_STATE_FREE, Ordering::Release);
+                    push_back = true;
+                    Some(Ok(res))
+                } else if slot.abandoned {
+                    Some(Err(SLC_ERR_ENGINE_CLOSING))
+                } else if self.closing.load(Ordering::Acquire) {
+                    need_cancel_for_close = true;
+                    Some(Err(SLC_ERR_ENGINE_CLOSING))
+                } else {
+                    slot.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            } else {
+                Some(Err(SLC_ERR_ENGINE_CLOSING))
+            }
+        };
+        if push_back {
+            self.push_free(idx);
+        }
+        if need_cancel_for_close {
+            self.abandon_and_cancel(idx, gen);
+        }
+        Poll::Ready(outcome.unwrap())
+    }
+
+    /// Records `op_or_null` / `watch_token_or_zero` after `SLC_PENDING` and checks
+    /// whether the CQ drain already completed or driver closed concurrently.
+    pub(crate) fn finish_pending_submit(
+        &self,
+        idx: usize,
+        gen: u32,
+        op_or_null: slc_op_t,
+        watch_token_or_zero: slc_window_watch_token_t,
+    ) -> Option<core::result::Result<SlotResult, slc_err_t>> {
+        let mut need_cancel_for_close = false;
+        let mut push_back = false;
+        let outcome = {
+            let mut slot = self.slots[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.in_use && slot.generation == gen {
+                if !op_or_null.is_null() {
+                    slot.op = op_or_null;
+                }
+                if watch_token_or_zero != 0 {
+                    if let SlotCleanup::CommitterWatch {
+                        token: ref mut slot_tok,
+                        ..
+                    } = slot.cleanup
+                    {
+                        *slot_tok = watch_token_or_zero;
+                    }
+                }
+                if let Some(res) = slot.result.take() {
+                    slot.reset_and_bump_gen();
+                    self.slots[idx]
+                        .state
+                        .store(SLOT_STATE_FREE, Ordering::Release);
+                    push_back = true;
+                    Some(Ok(res))
+                } else if slot.abandoned || self.closing.load(Ordering::Acquire) {
+                    need_cancel_for_close = true;
+                    Some(Err(SLC_ERR_ENGINE_CLOSING))
+                } else {
+                    None
+                }
+            } else {
+                Some(Err(SLC_ERR_ENGINE_CLOSING))
+            }
+        };
+        if push_back {
+            self.push_free(idx);
+        }
+        if need_cancel_for_close {
+            self.abandon_and_cancel(idx, gen);
+        }
+        outcome
+    }
+}
 
 impl Drop for CqSlabInner {
     fn drop(&mut self) {
@@ -463,25 +678,23 @@ impl Drop for CqSlabInner {
         let mut to_cancel_ops: Vec<slc_op_t> = Vec::new();
         let mut to_cancel_watches: Vec<(usize, Arc<CommitterInner>, slc_window_watch_token_t)> =
             Vec::new();
-        {
-            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
-            for (idx, slot) in slab.slots.iter_mut().enumerate() {
-                if slot.in_use && !slot.cq_done {
-                    slot.abandoned = true;
-                    slot.waker = None;
-                    if !slot.op.is_null() && !slot.cancelling {
+        for (idx, pslot) in self.slots.iter_mut().enumerate() {
+            let slot = pslot.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+            if slot.in_use && !slot.cq_done {
+                slot.abandoned = true;
+                slot.waker = None;
+                if !slot.op.is_null() && !slot.cancelling {
+                    slot.cancelling = true;
+                    cancelled_op_indices.push(idx);
+                    to_cancel_ops.push(slot.op);
+                } else if let SlotCleanup::CommitterWatch {
+                    ref committer,
+                    token,
+                } = slot.cleanup
+                {
+                    if token != 0 && !slot.cancelling {
                         slot.cancelling = true;
-                        cancelled_op_indices.push(idx);
-                        to_cancel_ops.push(slot.op);
-                    } else if let SlotCleanup::CommitterWatch {
-                        ref committer,
-                        token,
-                    } = slot.cleanup
-                    {
-                        if token != 0 && !slot.cancelling {
-                            slot.cancelling = true;
-                            to_cancel_watches.push((idx, Arc::clone(committer), token));
-                        }
+                        to_cancel_watches.push((idx, Arc::clone(committer), token));
                     }
                 }
             }
@@ -499,29 +712,58 @@ impl Drop for CqSlabInner {
             };
             watch_results.push((idx, rc == SLC_OK && cancelled));
         }
-        if !cancelled_op_indices.is_empty() || !watch_results.is_empty() {
-            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
-            for idx in cancelled_op_indices {
-                if idx < slab.slots.len() && slab.slots[idx].in_use {
-                    slab.slots[idx].cancelling = false;
-                    if slab.slots[idx].cq_done {
-                        slab.release_slot(idx);
+        for idx in cancelled_op_indices {
+            if idx < self.slots.len() {
+                let mut push_back = false;
+                {
+                    let slot = self.slots[idx]
+                        .inner
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.in_use {
+                        slot.cancelling = false;
+                        if slot.cq_done {
+                            slot.reset_and_bump_gen();
+                            self.slots[idx]
+                                .state
+                                .store(SLOT_STATE_FREE, Ordering::Release);
+                            push_back = true;
+                        }
                     }
                 }
+                if push_back {
+                    self.push_free(idx);
+                }
             }
-            for (idx, cancelled) in watch_results {
-                if idx < slab.slots.len() && slab.slots[idx].in_use {
-                    slab.slots[idx].cancelling = false;
-                    if cancelled || slab.slots[idx].cq_done {
-                        slab.release_slot(idx);
+        }
+        for (idx, cancelled) in watch_results {
+            if idx < self.slots.len() {
+                let mut push_back = false;
+                {
+                    let slot = self.slots[idx]
+                        .inner
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.in_use {
+                        slot.cancelling = false;
+                        if cancelled || slot.cq_done {
+                            slot.reset_and_bump_gen();
+                            self.slots[idx]
+                                .state
+                                .store(SLOT_STATE_FREE, Ordering::Release);
+                            push_back = true;
+                        }
                     }
+                }
+                if push_back {
+                    self.push_free(idx);
                 }
             }
         }
         // Per Lifetime C (sluice_c.h), slc_cq_destroy() returns SLC_ERR_BUSY
         // immediately while any binding or queued event remains. Drain and retry
         // up to a bounded limit until SLC_OK (or SLC_ERR_FORK_POISONED) before
-        // dropping `self.slab` (`slc_op_storage_t` / `slc_cq_node_t`) and `self.wake`.
+        // dropping `self.slots` (`slc_op_storage_t` / `slc_cq_node_t`) and `self.wake`.
         const MAX_DESTROY_RETRIES: u32 = 5_128; // 64 spins + 64 yields + ~5s sleep
         let mut spins = 0u32;
         let rc = loop {
@@ -552,8 +794,8 @@ impl Drop for CqSlabInner {
             // `wake` (`wake_ctx`) and any still-in-use `OpSlot::storage` / `cq_node`
             // buffers rather than risking a heap UAF or panicking inside Drop.
             core::mem::forget(Arc::clone(&self.wake));
-            let slab = self.slab.get_mut().unwrap_or_else(|e| e.into_inner());
-            for slot in &mut slab.slots {
+            for pslot in self.slots.iter_mut() {
+                let slot = pslot.inner.get_mut().unwrap_or_else(|e| e.into_inner());
                 if slot.in_use {
                     slot.storage = ptr::null_mut();
                     slot.cq_node = ptr::null_mut();
@@ -600,12 +842,15 @@ impl CqSlabInner {
             let mut released_any = false;
             if n > 0 {
                 total += n;
-                {
-                    let mut slab = self.slab.lock().unwrap_or_else(|e| e.into_inner());
-                    for ev in &evs[..n] {
-                        let (idx, gen) = OpSlot::decode_tag(ev.user_tag);
-                        if idx < slab.slots.len() {
-                            let slot = &mut slab.slots[idx];
+                for ev in &evs[..n] {
+                    let (idx, gen) = OpSlot::decode_tag(ev.user_tag);
+                    if idx < self.slots.len() {
+                        let mut push_back = false;
+                        {
+                            let mut slot = self.slots[idx]
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             if slot.in_use && slot.generation == gen {
                                 slot.cq_done = true;
                                 if slot.abandoned {
@@ -639,7 +884,11 @@ impl CqSlabInner {
                                         _ => {}
                                     }
                                     if !slot.cancelling {
-                                        slab.release_slot(idx);
+                                        slot.reset_and_bump_gen();
+                                        self.slots[idx]
+                                            .state
+                                            .store(SLOT_STATE_FREE, Ordering::Release);
+                                        push_back = true;
                                     }
                                 } else {
                                     let res = match ev.kind {
@@ -681,18 +930,22 @@ impl CqSlabInner {
                                         _ => SlotResult::Timer { ec: ev.op_ec },
                                     };
                                     slot.result = Some(res);
+                                    self.slots[idx]
+                                        .state
+                                        .store(SLOT_STATE_READY, Ordering::Release);
                                     if let Some(w) = slot.waker.take() {
                                         scratch.wakers.push(w);
                                     }
                                 }
                             }
                         }
+                        if push_back {
+                            self.push_free(idx);
+                        }
                     }
                 }
 
-                // Release any raced resources and wake tasks strictly outside the slab mutex.
-                // Releasing a gate lease or lane permit can synchronously grant another waiter
-                // on this CQ, so re-drain if any release occurred.
+                // Release any raced resources and wake tasks strictly outside per-slot locks.
                 released_any =
                     !scratch.gate_releases.is_empty() || !scratch.lane_releases.is_empty();
                 for (g, tok) in scratch.gate_releases.drain(..) {
@@ -730,25 +983,25 @@ impl CqSlabInner {
         total
     }
 
-    /// Cancels an abandoned slot safely: marks `cancelling = true` under the
-    /// slab lock so `drain_events` cannot reuse `slc_op_storage_t` / `slc_cq_node_t`
-    /// while `slc_op_cancel(op)` or `slc_committer_cancel_window_watch()` runs,
-    /// then releases any already-drained resource strictly outside the slab lock.
+    /// Cancels an abandoned slot safely using only its per-slot lock.
     pub(crate) fn abandon_and_cancel(&self, idx: usize, gen: u32) {
+        if idx >= self.slots.len() {
+            return;
+        }
         let mut gate_release: Option<(Arc<GateInner>, slc_lease_token_t)> = None;
         let mut lane_release: Option<(Arc<LaneInner>, slc_permit_token_t)> = None;
         let mut watch_to_cancel: Option<(Arc<CommitterInner>, slc_window_watch_token_t)> = None;
         let op_to_cancel: slc_op_t;
+        let mut push_back = false;
 
         {
-            let mut slab = self.slab.lock().expect("slab mutex poisoned");
-            if idx >= slab.slots.len()
-                || !slab.slots[idx].in_use
-                || slab.slots[idx].generation != gen
-            {
+            let mut slot = self.slots[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !slot.in_use || slot.generation != gen {
                 return;
             }
-            let slot = &mut slab.slots[idx];
             slot.abandoned = true;
             slot.waker = None;
 
@@ -774,33 +1027,45 @@ impl CqSlabInner {
                     _ => {}
                 }
                 if !slot.cancelling {
-                    slab.release_slot(idx);
+                    slot.reset_and_bump_gen();
+                    self.slots[idx]
+                        .state
+                        .store(SLOT_STATE_FREE, Ordering::Release);
+                    push_back = true;
                 }
                 op_to_cancel = ptr::null_mut();
             } else if slot.cq_done {
                 if !slot.cancelling {
-                    slab.release_slot(idx);
+                    slot.reset_and_bump_gen();
+                    self.slots[idx]
+                        .state
+                        .store(SLOT_STATE_FREE, Ordering::Release);
+                    push_back = true;
                 }
                 op_to_cancel = ptr::null_mut();
             } else if !slot.op.is_null() && !slot.cancelling {
                 slot.cancelling = true;
                 op_to_cancel = slot.op;
             } else {
-                if let SlotCleanup::CommitterWatch {
-                    ref committer,
-                    token,
-                } = slot.cleanup
-                {
-                    if token != 0 && !slot.cancelling {
-                        slot.cancelling = true;
-                        watch_to_cancel = Some((Arc::clone(committer), token));
-                    }
+                let watch_info = match slot.cleanup {
+                    SlotCleanup::CommitterWatch {
+                        ref committer,
+                        token,
+                    } if token != 0 && !slot.cancelling => Some((Arc::clone(committer), token)),
+                    _ => None,
+                };
+                if let Some((committer, token)) = watch_info {
+                    slot.cancelling = true;
+                    watch_to_cancel = Some((committer, token));
                 }
                 op_to_cancel = ptr::null_mut();
             }
         }
+        if push_back {
+            self.push_free(idx);
+        }
 
-        // Perform resource releases and cancellations strictly outside the slab lock.
+        // Perform resource releases and cancellations strictly outside per-slot lock.
         if let Some((g, tok)) = gate_release {
             unsafe {
                 let _ = slc_gate_release(g.raw, tok);
@@ -815,16 +1080,25 @@ impl CqSlabInner {
             unsafe {
                 let _ = slc_op_cancel(op_to_cancel);
             }
-            let mut slab = self.slab.lock().expect("slab mutex poisoned");
-            if idx < slab.slots.len()
-                && slab.slots[idx].in_use
-                && slab.slots[idx].generation == gen
+            let mut push_after_cancel = false;
             {
-                let slot = &mut slab.slots[idx];
-                slot.cancelling = false;
-                if slot.cq_done {
-                    slab.release_slot(idx);
+                let mut slot = self.slots[idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.in_use && slot.generation == gen {
+                    slot.cancelling = false;
+                    if slot.cq_done {
+                        slot.reset_and_bump_gen();
+                        self.slots[idx]
+                            .state
+                            .store(SLOT_STATE_FREE, Ordering::Release);
+                        push_after_cancel = true;
+                    }
                 }
+            }
+            if push_after_cancel {
+                self.push_free(idx);
             }
         }
         if let Some((committer, token)) = watch_to_cancel {
@@ -833,16 +1107,25 @@ impl CqSlabInner {
                 slc_committer_cancel_window_watch(committer.raw, token, &mut cancelled)
             };
             let disarmed = rc == SLC_OK && cancelled;
-            let mut slab = self.slab.lock().expect("slab mutex poisoned");
-            if idx < slab.slots.len()
-                && slab.slots[idx].in_use
-                && slab.slots[idx].generation == gen
+            let mut push_after_watch = false;
             {
-                let slot = &mut slab.slots[idx];
-                slot.cancelling = false;
-                if disarmed || slot.cq_done {
-                    slab.release_slot(idx);
+                let mut slot = self.slots[idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.in_use && slot.generation == gen {
+                    slot.cancelling = false;
+                    if disarmed || slot.cq_done {
+                        slot.reset_and_bump_gen();
+                        self.slots[idx]
+                            .state
+                            .store(SLOT_STATE_FREE, Ordering::Release);
+                        push_after_watch = true;
+                    }
                 }
+            }
+            if push_after_watch {
+                self.push_free(idx);
             }
         }
     }
@@ -888,12 +1171,16 @@ impl TokioCqDriver {
         }
 
         let shutdown = Arc::new(Notify::new());
+        let (slots, initial_free_head) = CqSlabInner::new_slots(cap);
+        let slot_len = slots.len();
         let inner = Arc::new(CqSlabInner {
             cq,
             wake: Arc::clone(&wake),
             shutdown: Arc::clone(&shutdown),
             drain_mu: Mutex::new(DrainScratch::default()),
-            slab: Mutex::new(SlabInner::new(cap)),
+            free_head: AtomicU64::new(initial_free_head),
+            free_count: AtomicUsize::new(slot_len),
+            slots,
             closing: AtomicBool::new(false),
         });
 
@@ -1080,9 +1367,9 @@ impl TokioCqDriver {
         TokioGroupDrainedFuture::new(Arc::clone(&self.inner), Arc::clone(group.inner()))
     }
 
-    /// Returns the number of currently free slots in the fixed slab.
+    /// Returns the number of currently free slots in the fixed slab (lock-free).
     pub fn free_slots(&self) -> usize {
-        self.inner.slab.lock().expect("slab mutex poisoned").free.len()
+        self.inner.free_count.load(Ordering::Relaxed)
     }
 
     /// Returns lock-free CQ stats.
@@ -1114,41 +1401,33 @@ impl TokioCqDriver {
                 slc_window_watch_token_t,
             )> = Vec::new();
             let mut wakers_to_wake: Vec<Waker> = Vec::new();
-            {
-                let mut slab = self.inner.slab.lock().expect("slab mutex poisoned");
-                self.inner.closing.store(true, Ordering::Release);
-                for (idx, slot) in slab.slots.iter_mut().enumerate() {
-                    if !slot.in_use {
-                        continue;
-                    }
-                    if let Some(w) = slot.waker.take() {
-                        wakers_to_wake.push(w);
-                    }
-                    if !slot.cq_done {
-                        slot.abandoned = true;
-                        if !slot.cancelling {
-                            if !slot.op.is_null() {
+            self.inner.closing.store(true, Ordering::Release);
+            for (idx, pslot) in self.inner.slots.iter().enumerate() {
+                let mut slot = pslot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !slot.in_use {
+                    continue;
+                }
+                if let Some(w) = slot.waker.take() {
+                    wakers_to_wake.push(w);
+                }
+                if !slot.cq_done {
+                    slot.abandoned = true;
+                    if !slot.cancelling {
+                        if !slot.op.is_null() {
+                            slot.cancelling = true;
+                            to_cancel_ops.push((idx, slot.generation, slot.op));
+                        } else {
+                            let watch_info = match slot.cleanup {
+                                SlotCleanup::CommitterWatch {
+                                    ref committer,
+                                    token,
+                                } if token != 0 => Some((Arc::clone(committer), token)),
+                                _ => None,
+                            };
+                            if let Some((committer, token)) = watch_info {
                                 slot.cancelling = true;
-                                to_cancel_ops.push((idx, slot.generation, slot.op));
-                            } else if let SlotCleanup::CommitterWatch {
-                                ref committer,
-                                token,
-                            } = slot.cleanup
-                            {
-                                if token != 0 {
-                                    slot.cancelling = true;
-                                    to_cancel_watches.push((
-                                        idx,
-                                        slot.generation,
-                                        Arc::clone(committer),
-                                        token,
-                                    ));
-                                }
+                                to_cancel_watches.push((idx, slot.generation, committer, token));
                             }
-                            // Note: `SlotCleanup::GroupDrained` has no C cancel API;
-                            // marking `slot.abandoned = true` and waking its waker lets
-                            // the awaiting future immediately return `SLC_ERR_ENGINE_CLOSING`,
-                            // while `drain_events` / `CqSlabInner::drop` reclaims the slot.
                         }
                     }
                 }
@@ -1170,30 +1449,51 @@ impl TokioCqDriver {
                 };
                 watch_results.push((idx, gen, rc == SLC_OK && cancelled));
             }
-            if !to_cancel_ops.is_empty() || !watch_results.is_empty() {
-                let mut slab = self.inner.slab.lock().expect("slab mutex poisoned");
-                for (idx, gen, _) in to_cancel_ops {
-                    if idx < slab.slots.len()
-                        && slab.slots[idx].in_use
-                        && slab.slots[idx].generation == gen
+            for (idx, gen, _) in to_cancel_ops {
+                if idx < self.inner.slots.len() {
+                    let mut push_back = false;
                     {
-                        let slot = &mut slab.slots[idx];
-                        slot.cancelling = false;
-                        if slot.cq_done {
-                            slab.release_slot(idx);
+                        let mut slot = self.inner.slots[idx]
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.in_use && slot.generation == gen {
+                            slot.cancelling = false;
+                            if slot.cq_done {
+                                slot.reset_and_bump_gen();
+                                self.inner.slots[idx]
+                                    .state
+                                    .store(SLOT_STATE_FREE, Ordering::Release);
+                                push_back = true;
+                            }
                         }
                     }
+                    if push_back {
+                        self.inner.push_free(idx);
+                    }
                 }
-                for (idx, gen, cancelled) in watch_results {
-                    if idx < slab.slots.len()
-                        && slab.slots[idx].in_use
-                        && slab.slots[idx].generation == gen
+            }
+            for (idx, gen, cancelled) in watch_results {
+                if idx < self.inner.slots.len() {
+                    let mut push_back = false;
                     {
-                        let slot = &mut slab.slots[idx];
-                        slot.cancelling = false;
-                        if cancelled || slot.cq_done {
-                            slab.release_slot(idx);
+                        let mut slot = self.inner.slots[idx]
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if slot.in_use && slot.generation == gen {
+                            slot.cancelling = false;
+                            if cancelled || slot.cq_done {
+                                slot.reset_and_bump_gen();
+                                self.inner.slots[idx]
+                                    .state
+                                    .store(SLOT_STATE_FREE, Ordering::Release);
+                                push_back = true;
+                            }
                         }
+                    }
+                    if push_back {
+                        self.inner.push_free(idx);
                     }
                 }
             }
@@ -1212,14 +1512,16 @@ impl TokioCqDriver {
 
 impl Drop for TokioCqDriver {
     fn drop(&mut self) {
-        let wakers_to_wake: Vec<Waker> = {
-            let mut slab = self.inner.slab.lock().expect("slab mutex poisoned");
-            self.inner.closing.store(true, Ordering::Release);
-            slab.slots
-                .iter_mut()
-                .filter_map(|slot| if slot.in_use { slot.waker.take() } else { None })
-                .collect()
-        };
+        self.inner.closing.store(true, Ordering::Release);
+        let mut wakers_to_wake: Vec<Waker> = Vec::new();
+        for pslot in self.inner.slots.iter() {
+            let mut slot = pslot.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.in_use {
+                if let Some(w) = slot.waker.take() {
+                    wakers_to_wake.push(w);
+                }
+            }
+        }
         for w in wakers_to_wake {
             w.wake();
         }
@@ -1273,52 +1575,29 @@ impl<'g> Future for TokioGateFuture<'g> {
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
         }
         if let Some((idx, gen)) = self.slot {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                let slot = &mut slab.slots[idx];
-                if slot.in_use && slot.generation == gen {
-                    if let Some(SlotResult::Gate { ec, lease }) = slot.result.take() {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok(lease)
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slot.abandoned {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else if self.cq_inner.closing.load(Ordering::Acquire) {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        slot.waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
+            match self.cq_inner.poll_slot(idx, gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.slot = None;
+                    self.done = true;
+                    return match res {
+                        Ok(SlotResult::Gate { ec: SLC_OK, lease }) => {
+                            Poll::Ready(Ok(Lease::from_raw(self.gate, lease)))
+                        }
+                        Ok(SlotResult::Gate { ec, .. }) => Poll::Ready(Err(SluiceError::new(ec))),
+                        Ok(_) => Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL))),
+                        Err(ec) => Poll::Ready(Err(SluiceError::new(ec))),
+                    };
                 }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            if let Some(res) = outcome {
-                self.slot = None;
-                self.done = true;
-                return Poll::Ready(res.map(|lease| Lease::from_raw(self.gate, lease)));
             }
         }
 
-        // Check closing flag before attempting the non-blocking fast path so
-        // acquires on a closing driver always return SLC_ERR_ENGINE_CLOSING.
         if self.cq_inner.closing.load(Ordering::Acquire) {
             self.done = true;
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)));
         }
 
-        // Lock-free try-acquire fast path avoids slab mutex contention when uncontended.
-        // `ByteGateCore::try_acquire` enforces a zero-alloc contract and returns
-        // `SLC_ERR_NO_MEM` when the initial lease slot table (default 64) is full;
-        // fall through to `slc_gate_acquire_async_ex` so the table can grow.
+        // Lock-free try-acquire fast path avoids slot allocation when uncontended.
         match self
             .gate
             .try_acquire(self.est_bytes, self.cls, self.ordinal)
@@ -1342,21 +1621,10 @@ impl<'g> Future for TokioGateFuture<'g> {
             return Poll::Ready(Err(SluiceError::new(init_rc)));
         }
 
-        // Check closing flag, allocate slab slot, and register waker in one lock acquisition.
-        let alloc = {
-            let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            if self.cq_inner.closing.load(Ordering::Acquire) {
-                Err(SLC_ERR_ENGINE_CLOSING)
-            } else if let Some((idx, gen, storage_ptr, _cq_node_ptr)) =
-                slab.alloc(SlotCleanup::Gate(Arc::clone(self.gate.inner()), None))
-            {
-                slab.slots[idx].waker = Some(cx.waker().clone());
-                Ok((idx, gen, storage_ptr))
-            } else {
-                Err(SLC_ERR_OVERLOADED)
-            }
-        };
-        let (idx, gen, storage_ptr) = match alloc {
+        let (idx, gen, storage_ptr, _cq_node_ptr) = match self
+            .cq_inner
+            .alloc_slot(SlotCleanup::Gate(Arc::clone(self.gate.inner()), None), cx.waker())
+        {
             Ok(t) => t,
             Err(code) => {
                 self.done = true;
@@ -1385,60 +1653,34 @@ impl<'g> Future for TokioGateFuture<'g> {
         };
         match rc {
             SLC_OK => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Ok(Lease::from_raw(self.gate, out_lease)))
             }
-            SLC_PENDING => {
-                let mut need_cancel_for_close = false;
-                let outcome = {
-                    let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                    if slab.slots[idx].in_use && slab.slots[idx].generation == gen {
-                        slab.slots[idx].op = out_op;
-                        if let Some(SlotResult::Gate { ec, lease }) = slab.slots[idx].result.take()
-                        {
-                            slab.release_slot(idx);
-                            Some(if ec == SLC_OK {
-                                Ok(lease)
-                            } else {
-                                Err(SluiceError::new(ec))
-                            })
-                        } else if slab.slots[idx].abandoned
-                            || self.cq_inner.closing.load(Ordering::Acquire)
-                        {
-                            need_cancel_for_close = true;
-                            Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    }
-                };
-                if need_cancel_for_close {
-                    self.cq_inner.abandon_and_cancel(idx, gen);
+            SLC_PENDING => match self.cq_inner.finish_pending_submit(idx, gen, out_op, 0) {
+                Some(Ok(SlotResult::Gate { ec: SLC_OK, lease })) => {
+                    self.done = true;
+                    Poll::Ready(Ok(Lease::from_raw(self.gate, lease)))
                 }
-                match outcome {
-                    Some(res) => {
-                        self.done = true;
-                        Poll::Ready(res.map(|lease| Lease::from_raw(self.gate, lease)))
-                    }
-                    None => {
-                        self.slot = Some((idx, gen));
-                        Poll::Pending
-                    }
+                Some(Ok(SlotResult::Gate { ec, .. })) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
                 }
-            }
+                Some(Ok(_)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                }
+                Some(Err(ec)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
+                }
+                None => {
+                    self.slot = Some((idx, gen));
+                    Poll::Pending
+                }
+            },
             err => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Err(SluiceError::new(err)))
             }
@@ -1492,54 +1734,30 @@ impl<'l> Future for TokioLaneFuture<'l> {
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
         }
         if let Some((idx, gen)) = self.slot {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                let slot = &mut slab.slots[idx];
-                if slot.in_use && slot.generation == gen {
-                    if let Some(SlotResult::Lane {
-                        ec,
-                        permit_token,
-                        permit_id,
-                    }) = slot.result.take()
-                    {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok((permit_token, permit_id))
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slot.abandoned {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else if self.cq_inner.closing.load(Ordering::Acquire) {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        slot.waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
+            match self.cq_inner.poll_slot(idx, gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.slot = None;
+                    self.done = true;
+                    return match res {
+                        Ok(SlotResult::Lane {
+                            ec: SLC_OK,
+                            permit_token,
+                            permit_id,
+                        }) => Poll::Ready(Ok(Permit::from_raw(self.lane, permit_token, permit_id))),
+                        Ok(SlotResult::Lane { ec, .. }) => Poll::Ready(Err(SluiceError::new(ec))),
+                        Ok(_) => Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL))),
+                        Err(ec) => Poll::Ready(Err(SluiceError::new(ec))),
+                    };
                 }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            if let Some(res) = outcome {
-                self.slot = None;
-                self.done = true;
-                return Poll::Ready(res.map(|(tok, pid)| Permit::from_raw(self.lane, tok, pid)));
             }
         }
 
-        // Check closing flag before attempting the non-blocking fast path so
-        // acquires on a closing driver always return SLC_ERR_ENGINE_CLOSING.
         if self.cq_inner.closing.load(Ordering::Acquire) {
             self.done = true;
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)));
         }
 
-        // Lock-free try-acquire fast path avoids slab mutex contention when uncontended.
         match self.lane.try_acquire_permit(self.cls, self.ordinal) {
             Ok(Some(permit)) => {
                 self.done = true;
@@ -1559,21 +1777,10 @@ impl<'l> Future for TokioLaneFuture<'l> {
             return Poll::Ready(Err(SluiceError::new(init_rc)));
         }
 
-        // Check closing flag, allocate slab slot, and register waker in one lock acquisition.
-        let alloc = {
-            let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            if self.cq_inner.closing.load(Ordering::Acquire) {
-                Err(SLC_ERR_ENGINE_CLOSING)
-            } else if let Some((idx, gen, storage_ptr, _cq_node_ptr)) =
-                slab.alloc(SlotCleanup::Lane(Arc::clone(self.lane.inner()), None))
-            {
-                slab.slots[idx].waker = Some(cx.waker().clone());
-                Ok((idx, gen, storage_ptr))
-            } else {
-                Err(SLC_ERR_OVERLOADED)
-            }
-        };
-        let (idx, gen, storage_ptr) = match alloc {
+        let (idx, gen, storage_ptr, _cq_node_ptr) = match self
+            .cq_inner
+            .alloc_slot(SlotCleanup::Lane(Arc::clone(self.lane.inner()), None), cx.waker())
+        {
             Ok(t) => t,
             Err(code) => {
                 self.done = true;
@@ -1605,11 +1812,7 @@ impl<'l> Future for TokioLaneFuture<'l> {
         };
         match rc {
             SLC_OK => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Ok(Permit::from_raw(
                     self.lane,
@@ -1617,56 +1820,34 @@ impl<'l> Future for TokioLaneFuture<'l> {
                     out_permit.permit_id,
                 )))
             }
-            SLC_PENDING => {
-                let mut need_cancel_for_close = false;
-                let outcome = {
-                    let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                    if slab.slots[idx].in_use && slab.slots[idx].generation == gen {
-                        slab.slots[idx].op = out_op;
-                        if let Some(SlotResult::Lane {
-                            ec,
-                            permit_token,
-                            permit_id,
-                        }) = slab.slots[idx].result.take()
-                        {
-                            slab.release_slot(idx);
-                            Some(if ec == SLC_OK {
-                                Ok((permit_token, permit_id))
-                            } else {
-                                Err(SluiceError::new(ec))
-                            })
-                        } else if slab.slots[idx].abandoned
-                            || self.cq_inner.closing.load(Ordering::Acquire)
-                        {
-                            need_cancel_for_close = true;
-                            Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    }
-                };
-                if need_cancel_for_close {
-                    self.cq_inner.abandon_and_cancel(idx, gen);
+            SLC_PENDING => match self.cq_inner.finish_pending_submit(idx, gen, out_op, 0) {
+                Some(Ok(SlotResult::Lane {
+                    ec: SLC_OK,
+                    permit_token,
+                    permit_id,
+                })) => {
+                    self.done = true;
+                    Poll::Ready(Ok(Permit::from_raw(self.lane, permit_token, permit_id)))
                 }
-                match outcome {
-                    Some(res) => {
-                        self.done = true;
-                        Poll::Ready(res.map(|(tok, pid)| Permit::from_raw(self.lane, tok, pid)))
-                    }
-                    None => {
-                        self.slot = Some((idx, gen));
-                        Poll::Pending
-                    }
+                Some(Ok(SlotResult::Lane { ec, .. })) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
                 }
-            }
+                Some(Ok(_)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                }
+                Some(Err(ec)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
+                }
+                None => {
+                    self.slot = Some((idx, gen));
+                    Poll::Pending
+                }
+            },
             err => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Err(SluiceError::new(err)))
             }
@@ -1715,38 +1896,18 @@ impl Future for TokioSleepFuture {
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
         }
         if let Some((idx, gen)) = self.slot {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                let slot = &mut slab.slots[idx];
-                if slot.in_use && slot.generation == gen {
-                    if let Some(SlotResult::Timer { ec }) = slot.result.take() {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok(())
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slot.abandoned {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else if self.cq_inner.closing.load(Ordering::Acquire) {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        slot.waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
+            match self.cq_inner.poll_slot(idx, gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.slot = None;
+                    self.done = true;
+                    return match res {
+                        Ok(SlotResult::Timer { ec: SLC_OK }) => Poll::Ready(Ok(())),
+                        Ok(SlotResult::Timer { ec }) => Poll::Ready(Err(SluiceError::new(ec))),
+                        Ok(_) => Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL))),
+                        Err(ec) => Poll::Ready(Err(SluiceError::new(ec))),
+                    };
                 }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            if let Some(res) = outcome {
-                self.slot = None;
-                self.done = true;
-                return Poll::Ready(res);
             }
         }
 
@@ -1757,21 +1918,10 @@ impl Future for TokioSleepFuture {
             return Poll::Ready(Err(SluiceError::new(init_rc)));
         }
 
-        // Check closing flag, allocate slab slot, and register waker in one lock acquisition.
-        let alloc = {
-            let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            if self.cq_inner.closing.load(Ordering::Acquire) {
-                Err(SLC_ERR_ENGINE_CLOSING)
-            } else if let Some((idx, gen, storage_ptr, _cq_node_ptr)) =
-                slab.alloc(SlotCleanup::Timer(Arc::clone(&self.engine)))
-            {
-                slab.slots[idx].waker = Some(cx.waker().clone());
-                Ok((idx, gen, storage_ptr))
-            } else {
-                Err(SLC_ERR_OVERLOADED)
-            }
-        };
-        let (idx, gen, storage_ptr) = match alloc {
+        let (idx, gen, storage_ptr, _cq_node_ptr) = match self
+            .cq_inner
+            .alloc_slot(SlotCleanup::Timer(Arc::clone(&self.engine)), cx.waker())
+        {
             Ok(t) => t,
             Err(code) => {
                 self.done = true;
@@ -1795,60 +1945,35 @@ impl Future for TokioSleepFuture {
             )
         };
         match rc {
-            SLC_PENDING => {
-                let mut need_cancel_for_close = false;
-                let outcome = {
-                    let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                    if slab.slots[idx].in_use && slab.slots[idx].generation == gen {
-                        slab.slots[idx].op = out_op;
-                        if let Some(SlotResult::Timer { ec }) = slab.slots[idx].result.take() {
-                            slab.release_slot(idx);
-                            Some(if ec == SLC_OK {
-                                Ok(())
-                            } else {
-                                Err(SluiceError::new(ec))
-                            })
-                        } else if slab.slots[idx].abandoned
-                            || self.cq_inner.closing.load(Ordering::Acquire)
-                        {
-                            need_cancel_for_close = true;
-                            Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    }
-                };
-                if need_cancel_for_close {
-                    self.cq_inner.abandon_and_cancel(idx, gen);
+            SLC_PENDING => match self.cq_inner.finish_pending_submit(idx, gen, out_op, 0) {
+                Some(Ok(SlotResult::Timer { ec: SLC_OK })) => {
+                    self.done = true;
+                    Poll::Ready(Ok(()))
                 }
-                match outcome {
-                    Some(res) => {
-                        self.done = true;
-                        Poll::Ready(res)
-                    }
-                    None => {
-                        self.slot = Some((idx, gen));
-                        Poll::Pending
-                    }
+                Some(Ok(SlotResult::Timer { ec })) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
                 }
-            }
+                Some(Ok(_)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                }
+                Some(Err(ec)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
+                }
+                None => {
+                    self.slot = Some((idx, gen));
+                    Poll::Pending
+                }
+            },
             SLC_OK => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Ok(()))
             }
             err => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Err(SluiceError::new(err)))
             }
@@ -1901,59 +2026,30 @@ impl Future for TokioWindowWatchFuture {
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
         }
         if let Some((idx, gen)) = self.slot {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                let slot = &mut slab.slots[idx];
-                if slot.in_use && slot.generation == gen {
-                    if let Some(SlotResult::WindowWatch { ec }) = slot.result.take() {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok(())
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slot.abandoned {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else if self.cq_inner.closing.load(Ordering::Acquire) {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        slot.waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
+            match self.cq_inner.poll_slot(idx, gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.slot = None;
+                    self.done = true;
+                    return match res {
+                        Ok(SlotResult::WindowWatch { ec: SLC_OK }) => Poll::Ready(Ok(())),
+                        Ok(SlotResult::WindowWatch { ec }) => {
+                            Poll::Ready(Err(SluiceError::new(ec)))
+                        }
+                        Ok(_) => Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL))),
+                        Err(ec) => Poll::Ready(Err(SluiceError::new(ec))),
+                    };
                 }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            if let Some(res) = outcome {
-                self.slot = None;
-                self.done = true;
-                return Poll::Ready(res);
             }
         }
 
-        // Check closing flag, allocate slab slot, and register waker in one lock acquisition.
-        let alloc = {
-            let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            if self.cq_inner.closing.load(Ordering::Acquire) {
-                Err(SLC_ERR_ENGINE_CLOSING)
-            } else if let Some((idx, gen, _storage_ptr, cq_node_ptr)) = slab.alloc(
-                SlotCleanup::CommitterWatch {
-                    committer: Arc::clone(&self.committer),
-                    token: 0,
-                },
-            ) {
-                slab.slots[idx].waker = Some(cx.waker().clone());
-                Ok((idx, gen, cq_node_ptr))
-            } else {
-                Err(SLC_ERR_OVERLOADED)
-            }
-        };
-        let (idx, gen, cq_node_ptr) = match alloc {
+        let (idx, gen, _storage_ptr, cq_node_ptr) = match self.cq_inner.alloc_slot(
+            SlotCleanup::CommitterWatch {
+                committer: Arc::clone(&self.committer),
+                token: 0,
+            },
+            cx.waker(),
+        ) {
             Ok(t) => t,
             Err(code) => {
                 self.done = true;
@@ -1975,66 +2071,37 @@ impl Future for TokioWindowWatchFuture {
         };
         match rc {
             SLC_OK => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Ok(()))
             }
-            SLC_PENDING => {
-                let mut need_cancel_for_close = false;
-                let outcome = {
-                    let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                    if slab.slots[idx].in_use && slab.slots[idx].generation == gen {
-                        if let SlotCleanup::CommitterWatch {
-                            token: ref mut slot_tok,
-                            ..
-                        } = slab.slots[idx].cleanup
-                        {
-                            *slot_tok = token;
-                        }
-                        if let Some(SlotResult::WindowWatch { ec }) = slab.slots[idx].result.take()
-                        {
-                            slab.release_slot(idx);
-                            Some(if ec == SLC_OK {
-                                Ok(())
-                            } else {
-                                Err(SluiceError::new(ec))
-                            })
-                        } else if slab.slots[idx].abandoned
-                            || self.cq_inner.closing.load(Ordering::Acquire)
-                        {
-                            need_cancel_for_close = true;
-                            Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    }
-                };
-                if need_cancel_for_close {
-                    self.cq_inner.abandon_and_cancel(idx, gen);
+            SLC_PENDING => match self
+                .cq_inner
+                .finish_pending_submit(idx, gen, ptr::null_mut(), token)
+            {
+                Some(Ok(SlotResult::WindowWatch { ec: SLC_OK })) => {
+                    self.done = true;
+                    Poll::Ready(Ok(()))
                 }
-                match outcome {
-                    Some(res) => {
-                        self.done = true;
-                        Poll::Ready(res)
-                    }
-                    None => {
-                        self.slot = Some((idx, gen));
-                        Poll::Pending
-                    }
+                Some(Ok(SlotResult::WindowWatch { ec })) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
                 }
-            }
+                Some(Ok(_)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                }
+                Some(Err(ec)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
+                }
+                None => {
+                    self.slot = Some((idx, gen));
+                    Poll::Pending
+                }
+            },
             err => {
-                self.cq_inner
-                    .slab
-                    .lock()
-                    .expect("slab mutex poisoned")
-                    .release_slot(idx);
+                self.cq_inner.release_slot(idx);
                 self.done = true;
                 Poll::Ready(Err(SluiceError::new(err)))
             }
@@ -2081,55 +2148,27 @@ impl Future for TokioGroupDrainedFuture {
             return Poll::Ready(Err(SluiceError::new(SLC_ERR_INVALID_ARG)));
         }
         if let Some((idx, gen)) = self.slot {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                let slot = &mut slab.slots[idx];
-                if slot.in_use && slot.generation == gen {
-                    if let Some(SlotResult::GroupDrained { ec }) = slot.result.take() {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok(())
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slot.abandoned {
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else if self.cq_inner.closing.load(Ordering::Acquire) {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        slot.waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
+            match self.cq_inner.poll_slot(idx, gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.slot = None;
+                    self.done = true;
+                    return match res {
+                        Ok(SlotResult::GroupDrained { ec: SLC_OK }) => Poll::Ready(Ok(())),
+                        Ok(SlotResult::GroupDrained { ec }) => {
+                            Poll::Ready(Err(SluiceError::new(ec)))
+                        }
+                        Ok(_) => Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL))),
+                        Err(ec) => Poll::Ready(Err(SluiceError::new(ec))),
+                    };
                 }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            if let Some(res) = outcome {
-                self.slot = None;
-                self.done = true;
-                return Poll::Ready(res);
             }
         }
 
-        let alloc = {
-            let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-            if self.cq_inner.closing.load(Ordering::Acquire) {
-                Err(SLC_ERR_ENGINE_CLOSING)
-            } else if let Some((idx, gen, _storage_ptr, cq_node_ptr)) =
-                slab.alloc(SlotCleanup::GroupDrained(Arc::clone(&self.group)))
-            {
-                slab.slots[idx].waker = Some(cx.waker().clone());
-                Ok((idx, gen, cq_node_ptr))
-            } else {
-                Err(SLC_ERR_OVERLOADED)
-            }
-        };
-        let (idx, gen, cq_node_ptr) = match alloc {
+        let (idx, gen, _storage_ptr, cq_node_ptr) = match self
+            .cq_inner
+            .alloc_slot(SlotCleanup::GroupDrained(Arc::clone(&self.group)), cx.waker())
+        {
             Ok(t) => t,
             Err(code) => {
                 self.done = true;
@@ -2147,36 +2186,25 @@ impl Future for TokioGroupDrainedFuture {
             )
         };
         if rc == SLC_OK {
-            let mut need_cancel_for_close = false;
-            let outcome = {
-                let mut slab = self.cq_inner.slab.lock().expect("slab mutex poisoned");
-                if slab.slots[idx].in_use && slab.slots[idx].generation == gen {
-                    if let Some(SlotResult::GroupDrained { ec }) = slab.slots[idx].result.take() {
-                        slab.release_slot(idx);
-                        Some(if ec == SLC_OK {
-                            Ok(())
-                        } else {
-                            Err(SluiceError::new(ec))
-                        })
-                    } else if slab.slots[idx].abandoned
-                        || self.cq_inner.closing.load(Ordering::Acquire)
-                    {
-                        need_cancel_for_close = true;
-                        Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(Err(SluiceError::new(SLC_ERR_ENGINE_CLOSING)))
-                }
-            };
-            if need_cancel_for_close {
-                self.cq_inner.abandon_and_cancel(idx, gen);
-            }
-            match outcome {
-                Some(res) => {
+            match self
+                .cq_inner
+                .finish_pending_submit(idx, gen, ptr::null_mut(), 0)
+            {
+                Some(Ok(SlotResult::GroupDrained { ec: SLC_OK })) => {
                     self.done = true;
-                    Poll::Ready(res)
+                    Poll::Ready(Ok(()))
+                }
+                Some(Ok(SlotResult::GroupDrained { ec })) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
+                }
+                Some(Ok(_)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(SLC_ERR_INTERNAL)))
+                }
+                Some(Err(ec)) => {
+                    self.done = true;
+                    Poll::Ready(Err(SluiceError::new(ec)))
                 }
                 None => {
                     self.slot = Some((idx, gen));
@@ -2184,11 +2212,7 @@ impl Future for TokioGroupDrainedFuture {
                 }
             }
         } else {
-            self.cq_inner
-                .slab
-                .lock()
-                .expect("slab mutex poisoned")
-                .release_slot(idx);
+            self.cq_inner.release_slot(idx);
             self.done = true;
             Poll::Ready(Err(SluiceError::new(rc)))
         }

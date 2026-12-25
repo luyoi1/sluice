@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice_python VERSION 1.2.0 LANGUAGES C)
+project(sluice_python VERSION 1.3.0 LANGUAGES C)
 
 # Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
 set(Python3_FIND_FRAMEWORK LAST)
@@ -533,6 +533,8 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_wave2c_control:test_wave2c.TestWave2C_ControlExt"
         "test_python_wave2c_telemetry:test_wave2c.TestWave2C_TelemetryExt"
         "test_python_ipc:test_ipc.TestSluiceIpc"
+        "test_python_v130_sluice110:test_v130_sluice_1_10.TestV130Sluice110"
+        "test_python_v130_control_telemetry:test_v130_control_telemetry.TestV130ControlTelemetry"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

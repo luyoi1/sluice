@@ -1,6 +1,6 @@
 # Architecture & ABI Stability Guide
 
-This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.9`, 100 exported symbols on `SOVERSION 1`, plus the additive extension rules governing future `SLUICE_1.10+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
+This guide summarizes Sluice's four-layer architecture, C99 binary compatibility contract (`SLUICE_1.0`..`1.10`, 102 exported symbols on `SOVERSION 1`, plus the additive extension rules governing future `SLUICE_1.11+`), zero-allocation and deadlock-prevention invariants, and formal/fuzz verification stack.
 
 ---
 
@@ -10,10 +10,10 @@ Sluice enforces strict unidirectional layering with zero third-party runtime dep
 
 ```mermaid
 flowchart TD
-    L4A["Layer 4: Sluice::asio (include/sluice/asio.hpp)"]
+    L4A["Layer 4: Sluice::asio (include/sluice/asio.hpp + asio/*.hpp)"]
     L4B["Layer 4: Sluice::sluice (include/sluice/sluice.hpp)"]
-    L3C["Layer 3: Sluice::execution (include/sluice/execution.hpp)"]
-    L3B["Layer 3: Sluice::cxx_coro (include/sluice/cxx/coro.hpp)"]
+    L3C["Layer 3: Sluice::execution (include/sluice/execution.hpp + execution_coro.hpp)"]
+    L3B["Layer 3: Sluice::cxx_coro (include/sluice/cxx/coro.hpp + cxx/coro/*.hpp)"]
     L3A["Layer 3: Sluice::cxx (include/sluice/cxx.hpp + cxx/*.hpp)"]
     CABI["Layer 1 (Public ABI): Sluice::c (include/sluice/sluice_c.h)"]
     CORE["Layer 2 (Runtime Core): src/core/* + src/capi/sluice_c_api.cc"]
@@ -30,14 +30,14 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Pure C99 ABI** | `Sluice::c` (`c_std_99`) | `include/sluice/sluice_c.h` | `-std=c99 -Werror` clean; zero STL/Asio; sole exported dynamic-symbol surface (`cmake/exports_whitelist.txt`, `cmake/sluice.lds`, `cmake/sluice.def`). |
 | **Core Runtime** | `sluice` (shared/static) | Internal `src/core/*.{h,cc}` | `PriorityPool`, `ByteGate`, `ResourceLane`, `OrderedCommitter`, `TaskGroup`, `CompletionQueue`, `TimerHeap`, `TraceRing`, `OpState`, `platform_thread`, `fork_guard`, `cgroup_topology`. Owns lock order, state machines, memory ordering, and cache-line layout. |
-| **First-Class C++17/20/23** | `Sluice::cxx` (`cxx_std_17`), `Sluice::cxx_coro` (`cxx_std_20`), `Sluice::execution` (`cxx_std_20`) | `include/sluice/cxx.hpp`, `include/sluice/cxx/*.hpp`, `include/sluice/execution.hpp` | **19 checked C++ public headers**: **17 core** `-fno-exceptions -fno-rtti` headers (incl. C++23 `cxx/std_compat.hpp`, strictly acyclic DAG verified by `tests/scripts/check_cxx_includes.py`) + **2 independent opt-in exception headers** (`cxx/exceptions.hpp`, `cxx/coro_exceptions.hpp`). |
-| **Optional Adapters & Legacy** | `Sluice::asio` (`COMPONENTS Asio`), `Sluice::sluice` | `include/sluice/asio.hpp`, `include/sluice/sluice.hpp` | `Sluice::asio` is Standalone Asio header-only with **zero hidden background threads** and **zero `::asio::detail::` coupling**. `Sluice::sluice` preserves 100% backward compatibility with v0.1–v0.8 C++ callers. |
+| **First-Class C++17/20/23** | `Sluice::cxx` (`cxx_std_17`), `Sluice::cxx_coro` (`cxx_std_20`), `Sluice::execution` (`cxx_std_20`), optional `-DSLUICE_BUILD_CXX_MODULES=ON` | `include/sluice/cxx.hpp`, `include/sluice/cxx/*.hpp`, `include/sluice/cxx/coro/*.hpp`, `include/sluice/execution.hpp`, `include/sluice/execution_coro.hpp` | **28 checked C++ public headers**: **26 core** `-fno-exceptions -fno-rtti` headers (incl. 8 split `cxx/coro/*.hpp` subheaders, C++23 `cxx/std_compat.hpp`, `execution_coro.hpp`, strictly acyclic DAG verified by `tests/scripts/check_cxx_includes.py`) + **2 independent opt-in exception headers** (`cxx/exceptions.hpp`, `cxx/coro_exceptions.hpp`). |
+| **Optional Adapters & Legacy** | `Sluice::asio` (`COMPONENTS Asio`), `Sluice::sluice` | `include/sluice/asio.hpp` (+ 5 `asio/*.hpp` subheaders), `include/sluice/sluice.hpp` | `Sluice::asio` is Standalone Asio header-only with **zero hidden background threads** and **zero `::asio::detail::` coupling**. `Sluice::sluice` preserves 100% backward compatibility with v0.1–v0.8 C++ callers. |
 
 **Platform boundary**: OS differences are confined to `platform_thread.{h,cc}`, `cgroup_topology.{h,cc}`, and `fork_guard.{h,cc}` across Linux (`x86_64` / `aarch64`), macOS (`arm64` Darwin), and Windows (`x64` MSVC / MinGW-w64).
 
 ---
 
-## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.9` & Additive `1.10+`)
+## 2. Forward ABI Compatibility (`SLUICE_1.0`..`1.10` & Additive `1.11+`)
 
 ### 2.1 Versioned Symbol Chain
 
@@ -54,15 +54,16 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.6` | +3 | 83 | `TraceRing` (`slc_engine_{set_trace_mask,get_trace_mask,drain_trace}`) |
 | `SLUICE_1.7` | +10 | 93 | Nanosecond `Timer` (`slc_monotonic_now_ns`, `slc_timer_{options_init,create,arm_after_ms,arm_at_ns,arm_op,cancel,destroy}`), `slc_cq_get_stats`, `slc_engine_get_latency` |
 | `SLUICE_1.8` | +2 | 95 | `OrderedCommitter` one-shot window-entry CQ watch (`slc_committer_watch_window`, `slc_committer_disarm_window_watch`, `SLC_CQ_EVENT_COMMITTER_WINDOW`) |
-| `SLUICE_1.9` | +5 | **100** | Multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`) |
-| *`SLUICE_1.10+` (future)* | *additive* | *100 + N* | *Reserved next version node chained after `SLUICE_1.9`; must leave `SLUICE_1.0..1.9` untouched.* |
+| `SLUICE_1.9` | +5 | 100 | Multi-slot generational-token window watch (`slc_committer_watch_window_ex`, `slc_committer_cancel_window_watch`), exact CQ quiesce (`slc_cq_close_and_quiesce`), batched submission (`slc_engine_post_batch`, `slc_committer_complete_batch`) |
+| `SLUICE_1.10` | +2 | **102** | Single-lock batched release (`slc_gate_release_batch`, `slc_lane_release_permit_batch`) + Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` / `SLC_TRACE_DRAIN_FLAG_OVERWRITTEN` |
+| *`SLUICE_1.11+` (future)* | *additive* | *102 + N* | *Reserved next version node chained after `SLUICE_1.10`; must leave `SLUICE_1.0..1.10` untouched.* |
 
-*(At `v1.2.0`, Core `libsluice` `SLUICE_1.0..1.9` exports **100** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.9.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_0`, 29 `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.10+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.9` in `cmake/sluice.lds`.)*
+*(At `v1.3.0`, Core `libsluice` `SLUICE_1.0..1.10` exports **102** symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_0`, 29 `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
 
-### 2.2 Mandatory Rules for Adding `SLUICE_1.10+` or Any New Version Node
+### 2.2 Mandatory Rules for Adding `SLUICE_1.11+` or Any New Version Node
 
-1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.9` are immutable.
-2. **Keep all export tables in lockstep**: Add new symbols strictly under the new version node in `cmake/sluice.lds`, and update `cmake/exports_whitelist.txt`, `cmake/sluice.def`, `MACHO_CURRENT_VERSION`, `tests/abi/baseline/` (`abidw`/`abidiff`), and frozen ABI compatibility tests (`tests/abi/v1_0`..`v1_7`+, `tests/scripts/test_abi_1_0_compat.sh`).
+1. **Never mutate published nodes**: Existing signatures, layouts, and runtime semantics in `SLUICE_1.0`..`1.10` are immutable.
+2. **Keep all export tables in lockstep**: Add new symbols strictly under the new version node in `cmake/sluice.lds`, and update `cmake/exports_whitelist.txt`, `cmake/sluice.def`, `MACHO_CURRENT_VERSION`, `tests/abi/baseline/` (`abidw`/`abidiff`), and frozen ABI compatibility tests (`tests/abi/v1_0`..`v1_9`+, `tests/scripts/test_abi_1_0_compat.sh`).
 3. **Zero symbol-version creep**: Legacy `<sluice/sluice.hpp>`, `Sluice::asio`, and `SLUICE_1.0` paths inside `<sluice/cxx.hpp>` must bind exclusively to `@SLUICE_1.0` symbols (verified by `test_abi_1_0_compat.sh` Part 3b/3c and `check_asio_1_0_symbols.py`).
 4. **Release binary hygiene**: Verify with `tests/scripts/audit_symbols.sh` (including `--release-profile bullseye`: `GLIBC <= 2.31`, `GLIBCXX <= 3.4.28`, `CXXABI <= 1.3.12`, `GCC <= 7.0.0`, zero unexpected `DT_NEEDED`, `-Wl,-z,nodelete`, zero unintended writable global state) and `tests/scripts/check_abidiff.sh`.
 
@@ -74,7 +75,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.2.0` / `SLUICE_1.9`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.3.0` / `SLUICE_1.10`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -134,7 +135,7 @@ Sluice tracks execution context in `slc_thread_context_flags()` (`SLUICE_1.5`):
 
 ## 4. Formal Verification & Deterministic Fuzz Stack
 
-Across the repository, Sluice maintains **18 exhaustive BFS model checkers** (**9 core** + **9 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
+Across the repository, Sluice maintains **19 exhaustive BFS model checkers** (**9 core** + **10 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
 
 ### 4.1 Nine Core Exhaustive BFS Model Checkers (`formal/`)
 
@@ -150,13 +151,14 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_engine_wakeup_quiesce.py` | `EngineCore`: `idle_workers_` / `pending_wakeups_` gating, batched wakeup (`post_batch`), off-lock notify fence, Phase 1 Quiesce, lock-free tracked/timer quiesce, single-lock pop fusion | 7 | 5 | 18 |
 | `formal/check_completion_queue.py` | `CompletionQueueCore`: Vyukov MPSC `stub_` reinsertion, ARM64 store-buffer Dekker wakeup, `ww_` destroy fence, `close_and_quiesce`, fork poison | 5 | 7 | 9 |
 | `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
-| `formal/check_trace_ring.py` | `SLUICE_1.6` `TraceRing`: wrap-around drop-newest, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 4 | 6 | 9 |
+| `formal/check_trace_ring.py` | `SLUICE_1.6`/`1.10` `TraceRing`: drop-newest wrap, Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` & `OVERWRITTEN` flag, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 5 | 6 | 15 |
 
-### 4.2 Nine Opt-In Module BFS Model Checkers (`modules/*/formal/`)
+### 4.2 Ten Opt-In Module BFS Model Checkers (`modules/*/formal/`)
 
 | Script | Verified Module / Protocol |
 | :--- | :--- |
 | `modules/control/formal/check_control_fsm.py` | `CircuitBreaker` packed 64-bit atomic 3-state FSM (`CLOSED` / `OPEN` / `HALF_OPEN`) & `open_until_gen_` publication |
+| `modules/coro_ext/formal/check_coro_combinators.py` | `buffered_ordered`, `batch_with_timeout`, `retry` / `hedged` cancellation & zero-leak retirement (`8/8` mutations) |
 | `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` structured concurrency join/cancel/early-error & zero-leak retirement |
 | `modules/coro_ext/formal/check_coro_select_lifecycle.py` | `SelectAwaiter` Two-Phase Claim-Before-Pop, `seq_cst` Dekker arm-vs-cancel, timer/ambient cancel guards |
 | `modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py` | `BatchRecvAwaiter` partial-batch preservation & `Watch<T>` final-update-before-close drain |
@@ -187,7 +189,7 @@ bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
 bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 bash tests/scripts/test_install_package.sh
 
-# Formal checkers — 9 core + 9 module (run changed subsystem(s) + --self-test)
+# Formal checkers — 9 core + 10 module (run changed subsystem(s) + --self-test)
 python3 formal/check_op_lifecycle.py --self-test
 python3 formal/check_byte_gate.py --self-test
 python3 formal/check_task_group.py --self-test
@@ -198,6 +200,7 @@ python3 formal/check_completion_queue.py --self-test
 python3 formal/check_timer_heap.py --self-test
 python3 formal/check_trace_ring.py --self-test
 python3 modules/control/formal/check_control_fsm.py --self-test
+python3 modules/coro_ext/formal/check_coro_combinators.py --self-test
 python3 modules/coro_ext/formal/check_coro_scope_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_select_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py --self-test

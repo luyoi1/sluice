@@ -179,6 +179,12 @@ class WeightedFairQuota:
         cost: int = 1,
         now_ns: Optional[int] = None,
     ) -> bool: ...
+    def try_acquire_ex(
+        self,
+        tenant_id: int,
+        cost: int = 1,
+        now_ns: Optional[int] = None,
+    ) -> tuple[bool, int]: ...
     def tenant_stats(
         self, tenant_id: int, now_ns: Optional[int] = None
     ) -> TenantQuotaStatsDict: ...
@@ -186,3 +192,94 @@ class WeightedFairQuota:
     def active_tenants(self) -> int: ...
     def total_weight(self) -> int: ...
     def shared_debt(self) -> int: ...
+
+class CommitterIngressDecisionDict(TypedDict):
+    slow_budget_scale_permille: int
+    recommended_fast_reserve_bytes: int
+    hol_stalled: bool
+    stall_ns: int
+    window_occupancy_permille: int
+
+class PriorityShedderStatsDict(TypedDict):
+    total_dequeued: int
+    total_accepted: int
+    total_shed: int
+    total_prefer_lifo: int
+    shed_by_level: list[int]
+
+class TenantConcurrencyStatsDict(TypedDict):
+    registered: bool
+    max_inflight: int
+    max_bytes: int
+    current_inflight: int
+    current_bytes: int
+    rejected_requests: int
+
+class PidPolicy:
+    def __init__(
+        self,
+        initial_limit: int = 16,
+        min_limit: int = 1,
+        max_limit: int = 1024,
+        target_latency_us: float = 5000.0,
+        kp: float = 0.5,
+        ki: float = 0.05,
+        kd: float = 0.1,
+        integral_clamp: float = 128.0,
+    ) -> None: ...
+    def on_sample(
+        self, rtt_ns: int, inflight: int, dropped: bool = False
+    ) -> int: ...
+    def limit(self) -> int: ...
+    def reset(self, limit: Optional[int] = None) -> None: ...
+
+class CommitterIngressController:
+    def __init__(
+        self,
+        fast_reserve_min: int = 0,
+        fast_reserve_max: int = 0,
+        stall_threshold_ns: int = 50000000,
+        window_high_water_permille: int = 750,
+        min_slow_scale_permille: int = 100,
+    ) -> None: ...
+    def evaluate_raw(
+        self,
+        pending_count: int,
+        max_reorder_window: int,
+        next_commit_ord: int,
+        now_ns: Optional[int] = None,
+    ) -> CommitterIngressDecisionDict: ...
+    def reset(self) -> None: ...
+
+class PriorityLoadShedder:
+    def __init__(
+        self,
+        num_levels: int = 4,
+        target_ns: int = 5000000,
+        interval_ns: int = 100000000,
+        enable_adaptive_lifo: bool = True,
+    ) -> None: ...
+    def on_dequeue(
+        self,
+        priority: int,
+        sojourn_ns: int,
+        now_ns: Optional[int] = None,
+    ) -> tuple[Literal["accept", "shed", "prefer_lifo"], bool, int, int]: ...
+    def stats(self) -> PriorityShedderStatsDict: ...
+    def reset(self) -> None: ...
+
+class TenantConcurrencyQuota:
+    @property
+    def max_tenants(self) -> int: ...
+    def __init__(
+        self, total_max_inflight: int, total_max_bytes: int = 0
+    ) -> None: ...
+    def configure_tenant(
+        self, tenant_id: int, max_inflight: int, max_bytes: int = 0
+    ) -> None: ...
+    def try_acquire(self, tenant_id: int, nbytes: int = 0) -> bool: ...
+    def release(self, tenant_id: int, nbytes: int = 0) -> None: ...
+    def tenant_stats(self, tenant_id: int) -> TenantConcurrencyStatsDict: ...
+    def total_inflight(self) -> int: ...
+    def total_bytes(self) -> int: ...
+    def reset(self) -> None: ...

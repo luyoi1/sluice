@@ -3213,11 +3213,13 @@ public:
 
     template <typename E>
         requires TypeListContains<std::remove_cvref_t<E>, TypeList<Es...>>::value
-    void emplace(E&& e) noexcept(std::is_nothrow_constructible_v<std::remove_cvref_t<E>, E&&>) {
+    std::remove_cvref_t<E>& emplace(E&& e) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<E>, E&&>) {
         using DecayedE = std::remove_cvref_t<E>;
         reset();
-        ::new (static_cast<void*>(raw_)) DecayedE(std::forward<E>(e));
+        DecayedE* p = ::new (static_cast<void*>(raw_)) DecayedE(std::forward<E>(e));
         index_ = TypeIndexOf<DecayedE, Es...>::value;
+        return *p;
     }
 
     template <typename Fn>
@@ -4615,7 +4617,1439 @@ template <sender S>
 #endif // SLUICE_EXEC_STD_INTEROP
 
 // ============================================================================
-// 7. P3149 counting_scope (Zero-Alloc nest / spawn_in / spawn(slab) / join)
+// 6B. v1.3.0 Zero-Alloc Factories & Combinators:
+//     just / just_error / just_stopped, let_error / let_stopped,
+//     stopped_as_expected, bulk / bulk_chunked (-> slc_engine_post_batch),
+//     with_timeout, when_any
+// ============================================================================
+
+namespace detail {
+
+// --- just / just_error / just_stopped ---
+
+template <typename Rcvr, typename... Ts>
+class JustOp {
+public:
+    using operation_state_concept = operation_state_t;
+
+    JustOp(std::tuple<Ts...>&& vals, Rcvr&& rcvr) noexcept
+        : vals_(std::move(vals)), rcvr_(std::move(rcvr)) {}
+
+    JustOp(const JustOp&) = delete;
+    JustOp& operator=(const JustOp&) = delete;
+    JustOp(JustOp&&) = delete;
+    JustOp& operator=(JustOp&&) = delete;
+
+    void start() noexcept {
+        std::apply(
+            [this](auto&&... xs) noexcept {
+                ::sluice::execution::set_value(
+                    std::move(rcvr_), std::forward<decltype(xs)>(xs)...);
+            },
+            std::move(vals_));
+    }
+
+private:
+    std::tuple<Ts...> vals_;
+    Rcvr              rcvr_;
+};
+
+template <typename... Ts>
+class JustSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit JustSender(Ts... vals) noexcept((std::is_nothrow_move_constructible_v<Ts> && ...))
+        : vals_(std::move(vals)...) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_value_t(Ts...)> {
+        return {};
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> completion_signatures<set_value_t(Ts...)> {
+        return {};
+    }
+
+    template <receiver R>
+    [[nodiscard]] JustOp<std::remove_cvref_t<R>, Ts...> connect(R&& r) && noexcept {
+        return JustOp<std::remove_cvref_t<R>, Ts...>(std::move(vals_), std::forward<R>(r));
+    }
+
+    template <receiver R>
+        requires (std::is_copy_constructible_v<Ts> && ...)
+    [[nodiscard]] JustOp<std::remove_cvref_t<R>, Ts...> connect(R&& r) const& noexcept(
+        (std::is_nothrow_copy_constructible_v<Ts> && ...)) {
+        return JustOp<std::remove_cvref_t<R>, Ts...>(std::tuple<Ts...>(vals_), std::forward<R>(r));
+    }
+
+private:
+    std::tuple<Ts...> vals_;
+};
+
+template <typename Rcvr, typename E>
+class JustErrorOp {
+public:
+    using operation_state_concept = operation_state_t;
+
+    JustErrorOp(E&& err, Rcvr&& rcvr) noexcept
+        : err_(std::move(err)), rcvr_(std::move(rcvr)) {}
+
+    JustErrorOp(const JustErrorOp&) = delete;
+    JustErrorOp& operator=(const JustErrorOp&) = delete;
+    JustErrorOp(JustErrorOp&&) = delete;
+    JustErrorOp& operator=(JustErrorOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::set_error(std::move(rcvr_), std::move(err_));
+    }
+
+private:
+    E    err_;
+    Rcvr rcvr_;
+};
+
+template <typename E>
+class JustErrorSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit JustErrorSender(E err) noexcept(std::is_nothrow_move_constructible_v<E>)
+        : err_(std::move(err)) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_error_t(E)> {
+        return {};
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> completion_signatures<set_error_t(E)> {
+        return {};
+    }
+
+    template <receiver R>
+    [[nodiscard]] JustErrorOp<std::remove_cvref_t<R>, E> connect(R&& r) && noexcept {
+        return JustErrorOp<std::remove_cvref_t<R>, E>(std::move(err_), std::forward<R>(r));
+    }
+
+    template <receiver R>
+        requires std::is_copy_constructible_v<E>
+    [[nodiscard]] JustErrorOp<std::remove_cvref_t<R>, E> connect(R&& r) const& noexcept(
+        std::is_nothrow_copy_constructible_v<E>) {
+        return JustErrorOp<std::remove_cvref_t<R>, E>(E(err_), std::forward<R>(r));
+    }
+
+private:
+    E err_;
+};
+
+template <typename Rcvr>
+class JustStoppedOp {
+public:
+    using operation_state_concept = operation_state_t;
+
+    explicit JustStoppedOp(Rcvr&& rcvr) noexcept : rcvr_(std::move(rcvr)) {}
+
+    JustStoppedOp(const JustStoppedOp&) = delete;
+    JustStoppedOp& operator=(const JustStoppedOp&) = delete;
+    JustStoppedOp(JustStoppedOp&&) = delete;
+    JustStoppedOp& operator=(JustStoppedOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::set_stopped(std::move(rcvr_));
+    }
+
+private:
+    Rcvr rcvr_;
+};
+
+class JustStoppedSender {
+public:
+    using sender_concept = sender_t;
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept
+        -> completion_signatures<set_stopped_t()> {
+        return {};
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept
+        -> completion_signatures<set_stopped_t()> {
+        return {};
+    }
+
+    template <receiver R>
+    [[nodiscard]] JustStoppedOp<std::remove_cvref_t<R>> connect(R&& r) const noexcept {
+        return JustStoppedOp<std::remove_cvref_t<R>>(std::forward<R>(r));
+    }
+};
+
+// --- let_error ---
+
+template <typename Fn, typename ErrList>
+struct LetErrorNextSigsImpl;
+
+template <typename Fn>
+struct LetErrorNextSigsImpl<Fn, TypeList<>> {
+    template <typename Env>
+    using sigs_t = completion_signatures<>;
+};
+
+template <typename Fn, typename... Es>
+struct LetErrorNextSigsImpl<Fn, TypeList<Es...>> {
+    template <typename Env>
+    using sigs_t = typename SigListMergeAll<
+        CompletionSigsOf<std::remove_cvref_t<std::invoke_result_t<Fn, Es&>>, Env>...>::type;
+};
+
+template <typename List>
+class ImmovableVariantStorage;
+
+template <>
+class ImmovableVariantStorage<TypeList<>> {
+public:
+    void reset() noexcept {}
+};
+
+template <typename... Ops>
+class ImmovableVariantStorage<TypeList<Ops...>> {
+    static constexpr std::size_t kCount = sizeof...(Ops);
+    static constexpr std::size_t kMaxSize = MaxSizeOf<Ops...>::value;
+    static constexpr std::size_t kMaxAlign = MaxAlignOf<Ops...>::value;
+
+    template <std::size_t I, typename T, typename... Rest>
+    void destroy_at(std::size_t idx) noexcept {
+        if (idx == I) {
+            std::launder(reinterpret_cast<T*>(raw_))->~T();
+        } else if constexpr (sizeof...(Rest) > 0u) {
+            destroy_at<I + 1u, Rest...>(idx);
+        }
+    }
+
+public:
+    ImmovableVariantStorage() noexcept = default;
+    ImmovableVariantStorage(const ImmovableVariantStorage&) = delete;
+    ImmovableVariantStorage& operator=(const ImmovableVariantStorage&) = delete;
+    ~ImmovableVariantStorage() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (index_ < kCount) {
+            const std::size_t cur = index_;
+            index_ = kCount;
+            destroy_at<0u, Ops...>(cur);
+        }
+    }
+
+    template <typename OpT, typename Factory>
+    OpT& emplace_with(Factory&& f) noexcept {
+        reset();
+        OpT* p = ::new (static_cast<void*>(raw_)) OpT(std::forward<Factory>(f)());
+        index_ = TypeIndexOf<OpT, Ops...>::value;
+        return *p;
+    }
+
+private:
+    alignas(kMaxAlign) unsigned char raw_[kMaxSize]{};
+    std::size_t index_ = kCount;
+};
+
+template <typename PrevSndr, typename Fn, typename Rcvr>
+class LetErrorOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using PrevSigs  = CompletionSigsOf<PrevSndr, ParentEnv>;
+    using ErrorList = typename ErrorTypesOfSigs<PrevSigs>::type;
+
+    template <typename EList>
+    struct NextOpList;
+
+    template <typename... Es>
+    struct NextOpList<TypeList<Es...>> {
+        using type = TypeList<decltype(connect(
+            std::declval<std::remove_cvref_t<std::invoke_result_t<Fn, Es&>>>(),
+            std::declval<Rcvr>()))...>;
+    };
+
+    struct PrevReceiver {
+        using receiver_concept = receiver_t;
+        LetErrorOp* op;
+
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            using DecayedE = std::remove_cvref_t<E>;
+            static_assert(std::is_nothrow_invocable_v<Fn, DecayedE&>,
+                          "sluice::execution::let_error callable must be noexcept(E&)");
+            LetErrorOp* const self = op;
+            DecayedE& stored_err = self->err_.emplace(std::forward<E>(e));
+            using NextSndr = std::remove_cvref_t<std::invoke_result_t<Fn, DecayedE&>>;
+            using NextOpT  = decltype(connect(std::declval<NextSndr>(), std::declval<Rcvr>()));
+            auto& next_op = self->next_op_.template emplace_with<NextOpT>([self, &stored_err]() noexcept {
+                NextSndr ns = std::move(self->fn_)(stored_err);
+                return connect(std::move(ns), std::move(self->rcvr_));
+            });
+            ::sluice::execution::start(next_op);
+        }
+
+        void set_stopped() && noexcept {
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+        }
+    };
+
+    using PrevOp = decltype(connect(std::declval<PrevSndr>(), std::declval<PrevReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    LetErrorOp(PrevSndr&& prev, Fn&& fn, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          fn_(std::move(fn)),
+          prev_op_(connect(std::move(prev), PrevReceiver{this})) {}
+
+    LetErrorOp(const LetErrorOp&) = delete;
+    LetErrorOp& operator=(const LetErrorOp&) = delete;
+    LetErrorOp(LetErrorOp&&) = delete;
+    LetErrorOp& operator=(LetErrorOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(prev_op_);
+    }
+
+private:
+    Rcvr                                                     rcvr_;
+    Fn                                                       fn_;
+    ErrorStorage<ErrorList>                                  err_{};
+    ImmovableVariantStorage<typename NextOpList<ErrorList>::type> next_op_{};
+    PrevOp                                                   prev_op_;
+};
+
+template <typename PrevSndr, typename Fn>
+class LetErrorSender {
+public:
+    using sender_concept = sender_t;
+
+    LetErrorSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : prev_(std::move(prev)), fn_(std::move(fn)) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, CleanEnv>;
+        using NonErrSigs = typename SigListFilterOut<IsErrorSig, PrevSigs>::type;
+        using ErrList = typename ErrorTypesOfSigs<PrevSigs>::type;
+        using NextSigs = typename LetErrorNextSigsImpl<Fn, ErrList>::template sigs_t<CleanEnv>;
+        return typename SigListMergeUnique<NonErrSigs, NextSigs>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] LetErrorOp<PrevSndr, Fn, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return LetErrorOp<PrevSndr, Fn, std::remove_cvref_t<R>>(
+            std::move(prev_), std::move(fn_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+    Fn       fn_;
+};
+
+template <typename Fn>
+struct LetErrorAdaptor {
+    Fn fn;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, LetErrorAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
+        return LetErrorSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), std::move(ad.fn));
+    }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const LetErrorAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        return LetErrorSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
+    }
+};
+
+// --- let_stopped ---
+
+template <typename PrevSndr, typename Fn, typename Rcvr>
+class LetStoppedOp {
+    using NextSndr = std::remove_cvref_t<std::invoke_result_t<Fn>>;
+    using NextOp   = decltype(connect(std::declval<NextSndr>(), std::declval<Rcvr>()));
+
+    struct PrevReceiver {
+        using receiver_concept = receiver_t;
+        LetStoppedOp* op;
+
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
+        }
+
+        void set_stopped() && noexcept {
+            static_assert(std::is_nothrow_invocable_v<Fn>,
+                          "sluice::execution::let_stopped callable must be noexcept()");
+            LetStoppedOp* const self = op;
+            self->next_op_.emplace_with([self]() noexcept {
+                NextSndr ns = std::move(self->fn_)();
+                return connect(std::move(ns), std::move(self->rcvr_));
+            });
+            ::sluice::execution::start(self->next_op_.get());
+        }
+    };
+
+    using PrevOp = decltype(connect(std::declval<PrevSndr>(), std::declval<PrevReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    LetStoppedOp(PrevSndr&& prev, Fn&& fn, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          fn_(std::move(fn)),
+          prev_op_(connect(std::move(prev), PrevReceiver{this})) {}
+
+    LetStoppedOp(const LetStoppedOp&) = delete;
+    LetStoppedOp& operator=(const LetStoppedOp&) = delete;
+    LetStoppedOp(LetStoppedOp&&) = delete;
+    LetStoppedOp& operator=(LetStoppedOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(prev_op_);
+    }
+
+private:
+    Rcvr                rcvr_;
+    Fn                  fn_;
+    SlotStorage<NextOp> next_op_{};
+    PrevOp              prev_op_;
+};
+
+template <typename PrevSndr, typename Fn>
+class LetStoppedSender {
+public:
+    using sender_concept = sender_t;
+
+    LetStoppedSender(PrevSndr prev, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : prev_(std::move(prev)), fn_(std::move(fn)) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using CleanEnv = std::remove_cvref_t<Env>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, CleanEnv>;
+        using NonStopped = typename SigListFilterOut<IsStoppedSig, PrevSigs>::type;
+        using NextSndr = std::remove_cvref_t<std::invoke_result_t<Fn>>;
+        using NextSigs = CompletionSigsOf<NextSndr, CleanEnv>;
+        return typename SigListMergeUnique<NonStopped, NextSigs>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] LetStoppedOp<PrevSndr, Fn, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return LetStoppedOp<PrevSndr, Fn, std::remove_cvref_t<R>>(
+            std::move(prev_), std::move(fn_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+    Fn       fn_;
+};
+
+template <typename Fn>
+struct LetStoppedAdaptor {
+    Fn fn;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, LetStoppedAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
+        static_assert(std::is_nothrow_invocable_v<Fn>,
+                      "sluice::execution::let_stopped callable must be noexcept()");
+        return LetStoppedSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), std::move(ad.fn));
+    }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const LetStoppedAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        static_assert(std::is_nothrow_invocable_v<Fn>,
+                      "sluice::execution::let_stopped callable must be noexcept()");
+        return LetStoppedSender<std::remove_cvref_t<S>, Fn>(
+            std::forward<S>(sndr), ad.fn);
+    }
+};
+
+// --- stopped_as_expected (zero-alloc set_stopped -> Expected<T_or_void, Error>(cancelled)) ---
+
+template <typename Sig>
+struct IsValueOrStoppedSig : std::false_type {};
+
+template <typename... Args>
+struct IsValueOrStoppedSig<set_value_t(Args...)> : std::true_type {};
+
+template <>
+struct IsValueOrStoppedSig<set_stopped_t()> : std::true_type {};
+
+template <typename PrevSigs>
+struct StoppedAsExpectedSigs {
+    using ResultT = typename SenderSigTraits<PrevSigs>::sync_wait_type;
+    using Filtered = typename SigListFilterOut<IsValueOrStoppedSig, PrevSigs>::type;
+    using type = typename SigListPrependUnique<set_value_t(ResultT), Filtered>::type;
+};
+
+template <typename Rcvr, typename ResultT>
+struct StoppedAsExpectedReceiver {
+    using receiver_concept = receiver_t;
+    Rcvr rcvr;
+
+    [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
+        return ::sluice::execution::get_env(rcvr);
+    }
+
+    void set_value() && noexcept {
+        if constexpr (std::is_same_v<ResultT, Status>) {
+            ::sluice::execution::set_value(std::move(rcvr), Status::ok());
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr), ResultT{});
+        }
+    }
+
+    template <typename T>
+    void set_value(T&& v) && noexcept {
+        ::sluice::execution::set_value(std::move(rcvr), ResultT(in_place, std::forward<T>(v)));
+    }
+
+    template <typename T0, typename T1, typename... Rest>
+    void set_value(T0&& v0, T1&& v1, Rest&&... rest) && noexcept {
+        ::sluice::execution::set_value(
+            std::move(rcvr),
+            ResultT(in_place,
+                    std::make_tuple(std::forward<T0>(v0),
+                                    std::forward<T1>(v1),
+                                    std::forward<Rest>(rest)...)));
+    }
+
+    template <typename E>
+    void set_error(E&& e) && noexcept {
+        ::sluice::execution::set_error(std::move(rcvr), std::forward<E>(e));
+    }
+
+    void set_stopped() && noexcept {
+        if constexpr (std::is_same_v<ResultT, Status>) {
+            ::sluice::execution::set_value(std::move(rcvr), Status(Error::cancelled));
+        } else {
+            ::sluice::execution::set_value(std::move(rcvr), ResultT(unexpect, Error::cancelled));
+        }
+    }
+};
+
+template <typename PrevSndr, typename Rcvr>
+class StoppedAsExpectedOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ResultT   = SyncWaitResultOf<PrevSndr, ParentEnv>;
+    using InnerRcvr = StoppedAsExpectedReceiver<Rcvr, ResultT>;
+    using InnerOp   = decltype(connect(std::declval<PrevSndr>(), std::declval<InnerRcvr>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    StoppedAsExpectedOp(PrevSndr&& prev, Rcvr&& rcvr) noexcept
+        : inner_(connect(std::move(prev), InnerRcvr{std::move(rcvr)})) {}
+
+    StoppedAsExpectedOp(const StoppedAsExpectedOp&) = delete;
+    StoppedAsExpectedOp& operator=(const StoppedAsExpectedOp&) = delete;
+    StoppedAsExpectedOp(StoppedAsExpectedOp&&) = delete;
+    StoppedAsExpectedOp& operator=(StoppedAsExpectedOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    InnerOp inner_;
+};
+
+template <typename PrevSndr>
+class StoppedAsExpectedSender {
+public:
+    using sender_concept = sender_t;
+
+    explicit StoppedAsExpectedSender(PrevSndr prev) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr>)
+        : prev_(std::move(prev)) {}
+
+    [[nodiscard]] constexpr AsExpectedEnv<env_of_t<PrevSndr>> get_env() const noexcept {
+        return AsExpectedEnv<env_of_t<PrevSndr>>{::sluice::execution::get_env(prev_)};
+    }
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using PrevSigs = CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>;
+        return typename StoppedAsExpectedSigs<PrevSigs>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] StoppedAsExpectedOp<PrevSndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return StoppedAsExpectedOp<PrevSndr, std::remove_cvref_t<R>>(
+            std::move(prev_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr prev_;
+};
+
+struct StoppedAsExpectedAdaptor {
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, StoppedAsExpectedAdaptor) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+        return StoppedAsExpectedSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+    }
+};
+
+// --- bulk / bulk_chunked (zero-heap stack-embedded slc_engine_post_batch fan-out) ---
+
+template <typename PrevSndr, typename Fn, typename Rcvr, bool IsChunked>
+class BulkOp {
+    static constexpr std::size_t kMaxInlineChunks = 32u;
+
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ValTuple  = ValueTupleOf<PrevSndr, ParentEnv>;
+
+    struct ChunkCtx {
+        BulkOp*     op = nullptr;
+        std::size_t begin = 0u;
+        std::size_t end = 0u;
+    };
+
+    struct PrevReceiver {
+        using receiver_concept = receiver_t;
+        BulkOp* op;
+
+        [[nodiscard]] constexpr env_of_t<Rcvr> get_env() const noexcept {
+            return ::sluice::execution::get_env(op->rcvr_);
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            op->vals_.emplace(std::forward<Args>(args)...);
+            op->dispatch_chunks();
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
+        }
+
+        void set_stopped() && noexcept {
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+        }
+    };
+
+    using PrevOp = decltype(connect(std::declval<PrevSndr>(), std::declval<PrevReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    BulkOp(PrevSndr&& prev,
+           slc_engine_t eng,
+           std::size_t shape,
+           std::size_t requested_chunks,
+           Fn&& fn,
+           Rcvr&& rcvr) noexcept
+        : eng_(eng),
+          shape_(shape),
+          requested_chunks_(requested_chunks),
+          fn_(std::move(fn)),
+          rcvr_(std::move(rcvr)),
+          prev_op_(connect(std::move(prev), PrevReceiver{this})) {}
+
+    BulkOp(const BulkOp&) = delete;
+    BulkOp& operator=(const BulkOp&) = delete;
+    BulkOp(BulkOp&&) = delete;
+    BulkOp& operator=(BulkOp&&) = delete;
+
+    void start() noexcept {
+        ::sluice::execution::start(prev_op_);
+    }
+
+private:
+    void run_range(std::size_t begin, std::size_t end) noexcept {
+        auto& tup = vals_.get();
+        if constexpr (IsChunked) {
+            std::apply(
+                [this, begin, end](auto&... xs) noexcept {
+                    fn_(begin, end, xs...);
+                },
+                tup);
+        } else {
+            for (std::size_t i = begin; i < end; ++i) {
+                std::apply(
+                    [this, i](auto&... xs) noexcept {
+                        fn_(i, xs...);
+                    },
+                    tup);
+            }
+        }
+    }
+
+    void finish_values() noexcept {
+        auto v = vals_.take();
+        std::apply(
+            [this](auto&&... xs) noexcept {
+                ::sluice::execution::set_value(
+                    std::move(rcvr_), std::forward<decltype(xs)>(xs)...);
+            },
+            std::move(v));
+    }
+
+    void complete_chunk() noexcept {
+        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            finish_values();
+        }
+    }
+
+    static void chunk_work(uint32_t /*slot*/, void* /*ws*/, void* raw) noexcept {
+        auto* ctx = static_cast<ChunkCtx*>(raw);
+        BulkOp* const self = ctx->op;
+        self->run_range(ctx->begin, ctx->end);
+        self->complete_chunk();
+    }
+
+    void dispatch_chunks() noexcept {
+        if (shape_ == 0u) {
+            finish_values();
+            return;
+        }
+        std::size_t n_chunks = requested_chunks_;
+        if (n_chunks == 0u && eng_ != nullptr) {
+            const uint32_t wc = slc_engine_worker_count(eng_);
+            n_chunks = (wc > 0u) ? static_cast<std::size_t>(wc) : 1u;
+        }
+        if (n_chunks == 0u) {
+            n_chunks = 1u;
+        }
+        if (n_chunks > shape_) {
+            n_chunks = shape_;
+        }
+        if (n_chunks > kMaxInlineChunks) {
+            n_chunks = kMaxInlineChunks;
+        }
+        if (eng_ == nullptr || n_chunks <= 1u) {
+            run_range(0u, shape_);
+            finish_values();
+            return;
+        }
+
+        const std::size_t base = shape_ / n_chunks;
+        const std::size_t rem  = shape_ % n_chunks;
+        std::size_t cur = 0u;
+        for (std::size_t c = 0u; c < n_chunks; ++c) {
+            const std::size_t len = base + (c < rem ? 1u : 0u);
+            ctxs_[c] = ChunkCtx{this, cur, cur + len};
+            cur += len;
+            (void)slc_task_node_init(nodes_[c].raw(), sizeof(slc_task_node_t));
+        }
+
+#if defined(SLC_ABI_VERSION_1_9)
+        slc_engine_batch_item_t items[kMaxInlineChunks]{};
+        for (std::size_t c = 0u; c < n_chunks; ++c) {
+            items[c].node_or_null = nodes_[c].raw();
+            items[c].fn           = &BulkOp::chunk_work;
+            items[c].task_ctx     = &ctxs_[c];
+            items[c].destroy_ctx  = nullptr;
+            items[c].prio         = SLC_PRIO_P1_COMPUTE;
+            items[c].lane_cls     = SLC_LANE_FAST;
+        }
+        remaining_.store(static_cast<uint32_t>(n_chunks + 1u), std::memory_order_release);
+        std::size_t submitted = 0u;
+        (void)slc_engine_post_batch(eng_, items, n_chunks, &submitted);
+        for (std::size_t c = submitted; c < n_chunks; ++c) {
+            run_range(ctxs_[c].begin, ctxs_[c].end);
+            complete_chunk();
+        }
+        complete_chunk();
+#else
+        remaining_.store(static_cast<uint32_t>(n_chunks + 1u), std::memory_order_release);
+        for (std::size_t c = 0u; c < n_chunks; ++c) {
+            const slc_err_t rc = slc_engine_post_node(
+                eng_, nodes_[c].raw(), SLC_PRIO_P1_COMPUTE, SLC_LANE_FAST,
+                &BulkOp::chunk_work, &ctxs_[c], nullptr);
+            if (rc != SLC_OK) {
+                run_range(ctxs_[c].begin, ctxs_[c].end);
+                complete_chunk();
+            }
+        }
+        complete_chunk();
+#endif
+    }
+
+    slc_engine_t          eng_ = nullptr;
+    std::size_t           shape_ = 0u;
+    std::size_t           requested_chunks_ = 0u;
+    Fn                    fn_;
+    Rcvr                  rcvr_;
+    SlotStorage<ValTuple> vals_{};
+    TaskNode              nodes_[kMaxInlineChunks]{};
+    ChunkCtx              ctxs_[kMaxInlineChunks]{};
+    std::atomic<uint32_t> remaining_{0u};
+    PrevOp                prev_op_;
+};
+
+template <typename PrevSndr, typename Fn, bool IsChunked>
+class BulkSender {
+public:
+    using sender_concept = sender_t;
+
+    BulkSender(PrevSndr prev,
+               slc_engine_t eng,
+               std::size_t shape,
+               std::size_t requested_chunks,
+               Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : prev_(std::move(prev)),
+          eng_(eng),
+          shape_(shape),
+          requested_chunks_(requested_chunks),
+          fn_(std::move(fn)) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        return CompletionSigsOf<PrevSndr, std::remove_cvref_t<Env>>{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] BulkOp<PrevSndr, Fn, std::remove_cvref_t<R>, IsChunked> connect(R&& r) && noexcept {
+        return BulkOp<PrevSndr, Fn, std::remove_cvref_t<R>, IsChunked>(
+            std::move(prev_), eng_, shape_, requested_chunks_, std::move(fn_), std::forward<R>(r));
+    }
+
+private:
+    PrevSndr     prev_;
+    slc_engine_t eng_ = nullptr;
+    std::size_t  shape_ = 0u;
+    std::size_t  requested_chunks_ = 0u;
+    Fn           fn_;
+};
+
+template <typename Fn, bool IsChunked>
+struct BulkAdaptor {
+    slc_engine_t eng = nullptr;
+    std::size_t  shape = 0u;
+    std::size_t  requested_chunks = 0u;
+    Fn           fn;
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, BulkAdaptor&& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
+        return BulkSender<std::remove_cvref_t<S>, Fn, IsChunked>(
+            std::forward<S>(sndr), ad.eng, ad.shape, ad.requested_chunks, std::move(ad.fn));
+    }
+
+    template <sender S>
+        requires std::is_copy_constructible_v<Fn>
+    [[nodiscard]] friend auto operator|(S&& sndr, const BulkAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+        std::is_nothrow_copy_constructible_v<Fn>) {
+        return BulkSender<std::remove_cvref_t<S>, Fn, IsChunked>(
+            std::forward<S>(sndr), ad.eng, ad.shape, ad.requested_chunks, ad.fn);
+    }
+};
+
+// --- with_timeout (zero-alloc single-atomic winner CAS + 2-branch quiesce barrier) ---
+
+#if defined(SLC_ABI_VERSION_1_7)
+
+template <typename PrevSndr, typename Rcvr>
+class WithTimeoutOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ParentST  = stop_token_of_t<ParentEnv>;
+    using ChildEnv  = OverrideStopTokenEnv<ParentEnv>;
+    using ValTuple  = ValueTupleOf<PrevSndr, ChildEnv>;
+    using PrevSigs  = CompletionSigsOf<PrevSndr, ChildEnv>;
+    using ErrorList = typename ErrorTypesOfSigs<PrevSigs>::type;
+
+    enum class Outcome : uint8_t {
+        none    = 0u,
+        value   = 1u,
+        error   = 2u,
+        stopped = 3u,
+        timeout = 4u,
+    };
+
+    struct ForwardStop {
+        WithTimeoutOp* op;
+        void operator()() const noexcept {
+            if (op->try_pin()) {
+                (void)op->stop_src_.request_stop();
+                op->complete_one();
+            }
+        }
+    };
+
+    struct ChildReceiver {
+        using receiver_concept = receiver_t;
+        WithTimeoutOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{op->stop_src_.get_token(), ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            uint8_t expected = 0u;
+            if (op->winner_.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(Outcome::value),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                op->val_.emplace(std::forward<Args>(args)...);
+            }
+            (void)op->stop_src_.request_stop();
+            op->complete_one();
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            uint8_t expected = 0u;
+            if (op->winner_.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(Outcome::error),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                op->err_.emplace(std::forward<E>(e));
+            }
+            (void)op->stop_src_.request_stop();
+            op->complete_one();
+        }
+
+        void set_stopped() && noexcept {
+            uint8_t expected = 0u;
+            (void)op->winner_.compare_exchange_strong(
+                expected, static_cast<uint8_t>(Outcome::stopped),
+                std::memory_order_acq_rel, std::memory_order_acquire);
+            (void)op->stop_src_.request_stop();
+            op->complete_one();
+        }
+    };
+
+    struct TimerReceiver {
+        using receiver_concept = receiver_t;
+        WithTimeoutOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{op->stop_src_.get_token(), ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        void set_value() && noexcept {
+            uint8_t expected = 0u;
+            if (op->winner_.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(Outcome::timeout),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                (void)op->stop_src_.request_stop();
+            }
+            op->complete_one();
+        }
+
+        template <typename E>
+        void set_error(E&&) && noexcept {
+            op->complete_one();
+        }
+
+        void set_stopped() && noexcept {
+            op->complete_one();
+        }
+    };
+
+    using ChildOp = decltype(connect(std::declval<PrevSndr>(), std::declval<ChildReceiver>()));
+    using TimerOp = decltype(connect(std::declval<ScheduleAfterSender>(), std::declval<TimerReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    WithTimeoutOp(PrevSndr&& prev,
+                  slc_engine_t eng,
+                  uint64_t timeout_ms,
+                  TimerScheduleOpts opts,
+                  Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          child_op_(connect(std::move(prev), ChildReceiver{this})),
+          timer_op_(connect(
+              ScheduleAfterSender(eng, timeout_ms, SLC_TIMER_ARM_RELATIVE_MS, opts),
+              TimerReceiver{this})) {}
+
+    WithTimeoutOp(const WithTimeoutOp&) = delete;
+    WithTimeoutOp& operator=(const WithTimeoutOp&) = delete;
+    WithTimeoutOp(WithTimeoutOp&&) = delete;
+    WithTimeoutOp& operator=(WithTimeoutOp&&) = delete;
+
+    void start() noexcept {
+        const auto parent_st = get_stop_token(get_env(rcvr_));
+        parent_stop_cb_.emplace(parent_st, ForwardStop{this});
+        ::sluice::execution::start(timer_op_);
+        ::sluice::execution::start(child_op_);
+        complete_one();
+    }
+
+private:
+    bool try_pin() noexcept {
+        uint32_t cur = remaining_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            if (remaining_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void complete_one() noexcept {
+        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            finish();
+        }
+    }
+
+    void finish() noexcept {
+        parent_stop_cb_.reset();
+        const auto w = static_cast<Outcome>(winner_.load(std::memory_order_acquire));
+        switch (w) {
+            case Outcome::value: {
+                auto v = val_.take();
+                std::apply(
+                    [this](auto&&... xs) noexcept {
+                        ::sluice::execution::set_value(
+                            std::move(rcvr_), std::forward<decltype(xs)>(xs)...);
+                    },
+                    std::move(v));
+                break;
+            }
+            case Outcome::error:
+                err_.visit([this](auto&& e) noexcept {
+                    ::sluice::execution::set_error(
+                        std::move(rcvr_), std::forward<decltype(e)>(e));
+                });
+                break;
+            case Outcome::timeout:
+                ::sluice::execution::set_error(std::move(rcvr_), Error::timeout);
+                break;
+            case Outcome::stopped:
+            case Outcome::none:
+                ::sluice::execution::set_stopped(std::move(rcvr_));
+                break;
+        }
+    }
+
+    Rcvr                    rcvr_;
+    inplace_stop_source     stop_src_{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS StopCallbackSlot<ParentST, ForwardStop> parent_stop_cb_{};
+    SlotStorage<ValTuple>   val_{};
+    ErrorStorage<ErrorList> err_{};
+    std::atomic<uint32_t>   remaining_{3u};
+    std::atomic<uint8_t>    winner_{0u};
+    ChildOp                 child_op_;
+    TimerOp                 timer_op_;
+};
+
+template <typename PrevSndr>
+class WithTimeoutSender {
+public:
+    using sender_concept = sender_t;
+
+    WithTimeoutSender(PrevSndr prev,
+                      slc_engine_t eng,
+                      uint64_t timeout_ms,
+                      TimerScheduleOpts opts) noexcept(
+        std::is_nothrow_move_constructible_v<PrevSndr>)
+        : prev_(std::move(prev)), eng_(eng), timeout_ms_(timeout_ms), opts_(opts) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
+        using PrevSigs = CompletionSigsOf<PrevSndr, ChildEnv>;
+        using WithErr  = typename SigListAppendUnique<PrevSigs, set_error_t(Error)>::type;
+        return typename SigListAppendUnique<WithErr, set_stopped_t()>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] WithTimeoutOp<PrevSndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        return WithTimeoutOp<PrevSndr, std::remove_cvref_t<R>>(
+            std::move(prev_), eng_, timeout_ms_, opts_, std::forward<R>(r));
+    }
+
+private:
+    PrevSndr          prev_;
+    slc_engine_t      eng_ = nullptr;
+    uint64_t          timeout_ms_ = 0u;
+    TimerScheduleOpts opts_{};
+};
+
+struct WithTimeoutAdaptor {
+    slc_engine_t      eng = nullptr;
+    uint64_t          timeout_ms = 0u;
+    TimerScheduleOpts opts{};
+
+    template <sender S>
+    [[nodiscard]] friend auto operator|(S&& sndr, const WithTimeoutAdaptor& ad) noexcept(
+        std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+        return WithTimeoutSender<std::remove_cvref_t<S>>(
+            std::forward<S>(sndr), ad.eng, ad.timeout_ms, ad.opts);
+    }
+};
+
+#endif // defined(SLC_ABI_VERSION_1_7)
+
+// --- when_any (variadic N >= 2, zero-alloc, first-winner wins + cancels siblings) ---
+
+template <typename Acc, typename... Ts>
+struct UniqueTypeListImpl {
+    using type = Acc;
+};
+
+template <typename Acc, typename Head, typename... Tail>
+struct UniqueTypeListImpl<Acc, Head, Tail...>
+    : UniqueTypeListImpl<typename TypeListAppendUnique<Acc, Head>::type, Tail...> {};
+
+template <typename Rcvr, typename IndexSeq, typename... Sndrs>
+class WhenAnyOp;
+
+template <typename Rcvr, std::size_t... Is, typename... Sndrs>
+class WhenAnyOp<Rcvr, std::index_sequence<Is...>, Sndrs...> {
+    using ParentEnv     = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ParentST      = stop_token_of_t<ParentEnv>;
+    using ChildEnv      = OverrideStopTokenEnv<ParentEnv>;
+    using AllChildSigs  = typename SigListMergeAll<CompletionSigsOf<Sndrs, ChildEnv>...>::type;
+    using ValueList     = typename UniqueTypeListImpl<TypeList<>, ValueTupleOf<Sndrs, ChildEnv>...>::type;
+    using ErrorList     = typename ErrorTypesOfSigs<AllChildSigs>::type;
+
+    enum class WinnerKind : uint8_t { none = 0u, value = 1u, error = 2u };
+
+    struct ForwardStop {
+        WhenAnyOp* op;
+        void operator()() const noexcept {
+            if (op->try_pin()) {
+                (void)op->stop_src_.request_stop();
+                op->complete_one();
+            }
+        }
+    };
+
+    template <std::size_t I>
+    struct ChildReceiver {
+        using receiver_concept = receiver_t;
+        WhenAnyOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{op->stop_src_.get_token(), ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            using MyTuple = ValueTupleOf<std::tuple_element_t<I, std::tuple<Sndrs...>>, ChildEnv>;
+            uint8_t expected = 0u;
+            if (op->winner_kind_.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(WinnerKind::value),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                op->win_val_.emplace(MyTuple(std::forward<Args>(args)...));
+                (void)op->stop_src_.request_stop();
+            }
+            op->complete_one();
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            uint8_t expected = 0u;
+            if (op->winner_kind_.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(WinnerKind::error),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                op->win_err_.emplace(std::forward<E>(e));
+                (void)op->stop_src_.request_stop();
+            }
+            op->complete_one();
+        }
+
+        void set_stopped() && noexcept {
+            op->complete_one();
+        }
+    };
+
+    template <std::size_t I>
+    using ChildOpT = decltype(
+        connect(std::declval<std::tuple_element_t<I, std::tuple<Sndrs...>>>(),
+                std::declval<ChildReceiver<I>>()));
+
+    using OpsPack = ImmovableOpPack<std::index_sequence<Is...>, ChildOpT<Is>...>;
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    WhenAnyOp(std::tuple<Sndrs...>&& sndrs, Rcvr&& rcvr) noexcept
+        : rcvr_(std::move(rcvr)),
+          ops_([this, &sndrs]() noexcept {
+              return connect(std::get<Is>(std::move(sndrs)), ChildReceiver<Is>{this});
+          }...) {}
+
+    WhenAnyOp(const WhenAnyOp&) = delete;
+    WhenAnyOp& operator=(const WhenAnyOp&) = delete;
+    WhenAnyOp(WhenAnyOp&&) = delete;
+    WhenAnyOp& operator=(WhenAnyOp&&) = delete;
+
+    void start() noexcept {
+        const auto parent_st = get_stop_token(get_env(rcvr_));
+        parent_stop_cb_.emplace(parent_st, ForwardStop{this});
+        (::sluice::execution::start(ops_.template get<Is>()), ...);
+        complete_one();
+    }
+
+private:
+    bool try_pin() noexcept {
+        uint32_t cur = remaining_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            if (remaining_.compare_exchange_weak(
+                    cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void complete_one() noexcept {
+        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            finish();
+        }
+    }
+
+    void finish() noexcept {
+        parent_stop_cb_.reset();
+        const auto wk = static_cast<WinnerKind>(winner_kind_.load(std::memory_order_acquire));
+        if (wk == WinnerKind::value) {
+            win_val_.visit([this](auto&& tup) noexcept {
+                std::apply(
+                    [this](auto&&... xs) noexcept {
+                        ::sluice::execution::set_value(
+                            std::move(rcvr_), std::forward<decltype(xs)>(xs)...);
+                    },
+                    std::forward<decltype(tup)>(tup));
+            });
+            return;
+        }
+        if (wk == WinnerKind::error) {
+            win_err_.visit([this](auto&& err) noexcept {
+                ::sluice::execution::set_error(
+                    std::move(rcvr_), std::forward<decltype(err)>(err));
+            });
+            return;
+        }
+        ::sluice::execution::set_stopped(std::move(rcvr_));
+    }
+
+    Rcvr                    rcvr_;
+    inplace_stop_source     stop_src_{};
+    SLUICE_EXEC_NO_UNIQUE_ADDRESS StopCallbackSlot<ParentST, ForwardStop> parent_stop_cb_{};
+    ErrorStorage<ValueList> win_val_{};
+    ErrorStorage<ErrorList> win_err_{};
+    std::atomic<uint32_t>   remaining_{static_cast<uint32_t>(sizeof...(Sndrs) + 1u)};
+    std::atomic<uint8_t>    winner_kind_{0u};
+    OpsPack                 ops_;
+};
+
+template <typename... Sndrs>
+class WhenAnySender {
+public:
+    using sender_concept = sender_t;
+
+    explicit WhenAnySender(Sndrs... sndrs) noexcept(
+        (std::is_nothrow_move_constructible_v<Sndrs> && ...))
+        : sndrs_(std::move(sndrs)...) {}
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
+        using AllChildSigs = typename SigListMergeAll<CompletionSigsOf<Sndrs, ChildEnv>...>::type;
+        return typename SigListAppendUnique<AllChildSigs, set_stopped_t()>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] auto connect(R&& r) && noexcept
+        -> WhenAnyOp<std::remove_cvref_t<R>, std::index_sequence_for<Sndrs...>, Sndrs...> {
+        return WhenAnyOp<std::remove_cvref_t<R>, std::index_sequence_for<Sndrs...>, Sndrs...>(
+            std::move(sndrs_), std::forward<R>(r));
+    }
+
+private:
+    std::tuple<Sndrs...> sndrs_;
+};
+
+} // namespace detail
+
+template <typename... Ts>
+[[nodiscard]] inline detail::JustSender<std::decay_t<Ts>...> just(Ts&&... vals) noexcept(
+    (std::is_nothrow_constructible_v<std::decay_t<Ts>, Ts&&> && ...)) {
+    return detail::JustSender<std::decay_t<Ts>...>(std::forward<Ts>(vals)...);
+}
+
+template <typename E>
+[[nodiscard]] inline detail::JustErrorSender<std::decay_t<E>> just_error(E&& err) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<E>, E&&>) {
+    return detail::JustErrorSender<std::decay_t<E>>(std::forward<E>(err));
+}
+
+[[nodiscard]] inline constexpr detail::JustStoppedSender just_stopped() noexcept {
+    return detail::JustStoppedSender{};
+}
+
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::LetErrorSender<std::remove_cvref_t<S>, std::decay_t<Fn>> let_error(
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::LetErrorSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
+        std::forward<S>(sndr), std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::LetErrorAdaptor<std::decay_t<Fn>> let_error(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::LetErrorAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
+}
+
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::LetStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>> let_stopped(
+    S&& sndr, Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    static_assert(std::is_nothrow_invocable_v<std::decay_t<Fn>>,
+                  "sluice::execution::let_stopped callable must be noexcept()");
+    return detail::LetStoppedSender<std::remove_cvref_t<S>, std::decay_t<Fn>>(
+        std::forward<S>(sndr), std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::LetStoppedAdaptor<std::decay_t<Fn>> let_stopped(Fn&& fn) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::LetStoppedAdaptor<std::decay_t<Fn>>{std::forward<Fn>(fn)};
+}
+
+template <sender S>
+[[nodiscard]] inline detail::StoppedAsExpectedSender<std::remove_cvref_t<S>> stopped_as_expected(
+    S&& sndr) noexcept(std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+    return detail::StoppedAsExpectedSender<std::remove_cvref_t<S>>(std::forward<S>(sndr));
+}
+
+[[nodiscard]] inline constexpr detail::StoppedAsExpectedAdaptor stopped_as_expected() noexcept {
+    return detail::StoppedAsExpectedAdaptor{};
+}
+
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::BulkSender<std::remove_cvref_t<S>, std::decay_t<Fn>, false> bulk(
+    S&& sndr, Engine& eng, std::size_t shape, Fn&& fn, std::size_t chunks = 0u) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::BulkSender<std::remove_cvref_t<S>, std::decay_t<Fn>, false>(
+        std::forward<S>(sndr), eng.native_handle(), shape, chunks, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::BulkAdaptor<std::decay_t<Fn>, false> bulk(
+    Engine& eng, std::size_t shape, Fn&& fn, std::size_t chunks = 0u) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::BulkAdaptor<std::decay_t<Fn>, false>{
+        eng.native_handle(), shape, chunks, std::forward<Fn>(fn)};
+}
+
+template <sender S, typename Fn>
+[[nodiscard]] inline detail::BulkSender<std::remove_cvref_t<S>, std::decay_t<Fn>, true> bulk_chunked(
+    S&& sndr, Engine& eng, std::size_t shape, Fn&& fn, std::size_t chunks = 0u) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&> &&
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::BulkSender<std::remove_cvref_t<S>, std::decay_t<Fn>, true>(
+        std::forward<S>(sndr), eng.native_handle(), shape, chunks, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+[[nodiscard]] inline detail::BulkAdaptor<std::decay_t<Fn>, true> bulk_chunked(
+    Engine& eng, std::size_t shape, Fn&& fn, std::size_t chunks = 0u) noexcept(
+    std::is_nothrow_constructible_v<std::decay_t<Fn>, Fn&&>) {
+    return detail::BulkAdaptor<std::decay_t<Fn>, true>{
+        eng.native_handle(), shape, chunks, std::forward<Fn>(fn)};
+}
+
+#if defined(SLC_ABI_VERSION_1_7)
+template <sender S>
+[[nodiscard]] inline detail::WithTimeoutSender<std::remove_cvref_t<S>> with_timeout(
+    S&& sndr, Engine& eng, uint64_t timeout_ms, TimerScheduleOpts opts = {}) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+    return detail::WithTimeoutSender<std::remove_cvref_t<S>>(
+        std::forward<S>(sndr), eng.native_handle(), timeout_ms, opts);
+}
+
+[[nodiscard]] inline detail::WithTimeoutAdaptor with_timeout(
+    Engine& eng, uint64_t timeout_ms, TimerScheduleOpts opts = {}) noexcept {
+    return detail::WithTimeoutAdaptor{eng.native_handle(), timeout_ms, opts};
+}
+#endif // defined(SLC_ABI_VERSION_1_7)
+
+template <sender S0, sender S1, sender... Rest>
+[[nodiscard]] inline detail::WhenAnySender<
+    std::remove_cvref_t<S0>, std::remove_cvref_t<S1>, std::remove_cvref_t<Rest>...>
+when_any(S0&& s0, S1&& s1, Rest&&... rest) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S0>, S0&&> &&
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S1>, S1&&> &&
+    (std::is_nothrow_constructible_v<std::remove_cvref_t<Rest>, Rest&&> && ...)) {
+    return detail::WhenAnySender<
+        std::remove_cvref_t<S0>, std::remove_cvref_t<S1>, std::remove_cvref_t<Rest>...>(
+        std::forward<S0>(s0), std::forward<S1>(s1), std::forward<Rest>(rest)...);
+}
+
+// ============================================================================
+// 7. P3149 counting_scope (Zero-Alloc nest / associate / spawn_in / spawn(slab) / join)
 // ============================================================================
 
 template <std::size_t SlotBytes = 1024u, std::size_t SlotCount = 32u>
@@ -4720,6 +6154,9 @@ public:
             return (scope_ != nullptr) ? scope_->group() : GroupRef{};
         }
         [[nodiscard]] counting_scope* scope() const noexcept { return scope_; }
+
+        template <sender S>
+        [[nodiscard]] auto associate(S&& sndr) const noexcept;
 
     private:
         friend class counting_scope;
@@ -5141,6 +6578,166 @@ template <sender S>
     S&& sndr, counting_scope::token tok) noexcept(
     std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
     return detail::NestSender<std::remove_cvref_t<S>>(std::forward<S>(sndr), tok.scope());
+}
+
+namespace detail {
+
+template <typename Sndr, typename Rcvr>
+class AssociateOp {
+    using ParentEnv = std::remove_cvref_t<env_of_t<Rcvr>>;
+    using ChildEnv  = OverrideStopTokenEnv<ParentEnv>;
+
+    struct AssocReceiver {
+        using receiver_concept = receiver_t;
+        AssociateOp* op;
+
+        [[nodiscard]] constexpr ChildEnv get_env() const noexcept {
+            return ChildEnv{
+                (op->scope_ != nullptr) ? op->scope_->stop_token() : inplace_stop_token{},
+                ::sluice::execution::get_env(op->rcvr_)};
+        }
+
+        template <typename... Args>
+        void set_value(Args&&... args) && noexcept {
+            counting_scope* const sc = op->release_scope();
+            if (sc != nullptr) {
+                sc->disassociate();
+            }
+            ::sluice::execution::set_value(std::move(op->rcvr_), std::forward<Args>(args)...);
+        }
+
+        template <typename E>
+        void set_error(E&& e) && noexcept {
+            counting_scope* const sc = op->release_scope();
+            if (sc != nullptr) {
+                sc->disassociate();
+            }
+            ::sluice::execution::set_error(std::move(op->rcvr_), std::forward<E>(e));
+        }
+
+        void set_stopped() && noexcept {
+            counting_scope* const sc = op->release_scope();
+            if (sc != nullptr) {
+                sc->disassociate();
+            }
+            ::sluice::execution::set_stopped(std::move(op->rcvr_));
+        }
+    };
+
+    using InnerOp = decltype(connect(std::declval<Sndr>(), std::declval<AssocReceiver>()));
+
+public:
+    using operation_state_concept = operation_state_t;
+
+    AssociateOp(Sndr&& sndr, counting_scope* scope, bool associated, Rcvr&& rcvr) noexcept
+        : scope_(associated ? scope : nullptr),
+          rcvr_(std::move(rcvr)),
+          inner_(connect(std::move(sndr), AssocReceiver{this})) {}
+
+    AssociateOp(const AssociateOp&) = delete;
+    AssociateOp& operator=(const AssociateOp&) = delete;
+    AssociateOp(AssociateOp&&) = delete;
+    AssociateOp& operator=(AssociateOp&&) = delete;
+
+    ~AssociateOp() noexcept {
+        counting_scope* const sc = release_scope();
+        if (sc != nullptr) {
+            sc->disassociate();
+        }
+    }
+
+    void start() noexcept {
+        if (scope_ == nullptr) {
+            set_stopped(std::move(rcvr_));
+            return;
+        }
+        ::sluice::execution::start(inner_);
+    }
+
+private:
+    counting_scope* release_scope() noexcept {
+        counting_scope* const sc = scope_;
+        scope_ = nullptr;
+        return sc;
+    }
+
+    counting_scope* scope_ = nullptr;
+    Rcvr            rcvr_;
+    InnerOp         inner_;
+};
+
+template <typename Sndr>
+class AssociateSender {
+public:
+    using sender_concept = sender_t;
+
+    AssociateSender(Sndr sndr, counting_scope* scope) noexcept(
+        std::is_nothrow_move_constructible_v<Sndr>)
+        : sndr_(std::move(sndr)),
+          scope_(scope),
+          associated_(scope != nullptr && scope->try_associate()) {}
+
+    AssociateSender(const AssociateSender&) = delete;
+    AssociateSender& operator=(const AssociateSender&) = delete;
+
+    AssociateSender(AssociateSender&& other) noexcept(
+        std::is_nothrow_move_constructible_v<Sndr>)
+        : sndr_(std::move(other.sndr_)),
+          scope_(other.scope_),
+          associated_(other.associated_) {
+        other.scope_ = nullptr;
+        other.associated_ = false;
+    }
+
+    AssociateSender& operator=(AssociateSender&&) = delete;
+
+    ~AssociateSender() noexcept {
+        if (associated_ && scope_ != nullptr) {
+            scope_->disassociate();
+        }
+    }
+
+    [[nodiscard]] bool associated() const noexcept { return associated_; }
+
+    [[nodiscard]] static constexpr auto get_completion_signatures() noexcept {
+        return get_completion_signatures(empty_env{});
+    }
+
+    template <typename Env>
+    [[nodiscard]] static constexpr auto get_completion_signatures(Env&&) noexcept {
+        using ChildEnv = OverrideStopTokenEnv<std::remove_cvref_t<Env>>;
+        using Sigs = CompletionSigsOf<Sndr, ChildEnv>;
+        return typename SigListAppendUnique<Sigs, set_stopped_t()>::type{};
+    }
+
+    template <receiver R>
+    [[nodiscard]] AssociateOp<Sndr, std::remove_cvref_t<R>> connect(R&& r) && noexcept {
+        counting_scope* const sc = scope_;
+        const bool assoc = associated_;
+        scope_ = nullptr;
+        associated_ = false;
+        return AssociateOp<Sndr, std::remove_cvref_t<R>>(
+            std::move(sndr_), sc, assoc, std::forward<R>(r));
+    }
+
+private:
+    Sndr            sndr_;
+    counting_scope* scope_ = nullptr;
+    bool            associated_ = false;
+};
+
+} // namespace detail
+
+template <sender S>
+[[nodiscard]] inline detail::AssociateSender<std::remove_cvref_t<S>> associate(
+    S&& sndr, counting_scope::token tok) noexcept(
+    std::is_nothrow_constructible_v<std::remove_cvref_t<S>, S&&>) {
+    return detail::AssociateSender<std::remove_cvref_t<S>>(std::forward<S>(sndr), tok.scope());
+}
+
+template <sender S>
+[[nodiscard]] inline auto counting_scope::token::associate(S&& sndr) const noexcept {
+    return ::sluice::execution::associate(std::forward<S>(sndr), *this);
 }
 
 template <sender S>

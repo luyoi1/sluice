@@ -5,6 +5,7 @@
 #include <sluice/coro_ext/channel.hpp>
 #include <sluice/coro_ext/combinators.hpp>
 #include <sluice/coro_ext/generator.hpp>
+#include <sluice/coro_ext/resilience.hpp>
 #include <sluice/coro_ext/scope.hpp>
 #include <sluice/coro_ext/select.hpp>
 #include <sluice/coro_ext/stream_ops.hpp>

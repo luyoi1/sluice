@@ -31,7 +31,7 @@ fn test_engine_gate_lane_raii_and_child_drop_order() {
     assert!(!eng.in_worker_thread());
     assert_eq!(thread_context_flags(), 0);
     assert!(monotonic_now_ns() > 0);
-    assert_eq!(abi_version(), SLC_ABI_VERSION_1_9);
+    assert_eq!(abi_version(), SLC_ABI_VERSION_1_10);
 
     let gate = ByteGate::new(
         &eng,

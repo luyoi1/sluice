@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence, TypedDict
 
 from ._sluice_ext import (
     ByteGate,
@@ -9,6 +9,23 @@ from ._sluice_ext import (
     OrderedCommitter,
     ResourceLane,
 )
+
+class CommitterHolDict(TypedDict):
+    stalled: bool
+    obj_id: int
+    ordinal: int
+    ticket_id: int
+    stall_ns: int
+    blocked_waiters: int
+
+class LiveAnalysisDict(TypedDict):
+    events_processed: int
+    table_evictions: int
+    alert_triggered: bool
+    alert_reason_mask: int
+    wait_reason_p99_us: dict[int, int]
+    committer_hol: CommitterHolDict
+    cancel_storm_top: list[tuple[int, int]]
 
 def render_prometheus(
     engine: Engine,
@@ -37,6 +54,19 @@ class PftraceStreamWriter:
     def finish(self) -> bytes: ...
     def reset(self) -> None: ...
     def size(self) -> int: ...
+
+class LiveTraceAnalyzer:
+    def __init__(
+        self,
+        hol_stall_threshold_ns: int = 10000000,
+        cancel_storm_threshold: int = 32,
+        wait_p99_threshold_ns: int = 50000000,
+    ) -> None: ...
+    def ingest_raw(
+        self, raw_trace_bytes: bytes | bytearray | memoryview, /
+    ) -> int: ...
+    def snapshot(self, now_ns: Optional[int] = None) -> LiveAnalysisDict: ...
+    def reset(self) -> None: ...
 
 def encode_otlp_metrics(
     engine: Engine,

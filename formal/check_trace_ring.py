@@ -1786,9 +1786,560 @@ MUTATIONS: Tuple[Tuple[str, str, str], ...] = (
 )
 
 
+# =============================================================================
+# SLUICE_1.10 (v1.3.0): Overwrite-Oldest Flight-Recorder Seqlock BFS Model (S5)
+# =============================================================================
+
+@dataclass(**_DC_KW)
+class OwSlot:
+    seq: int            # even = stable/published; odd = writer holds exclusive slot lock
+    w0: int             # atomic<uint64_t> word 0 (event_seq = pos + 1)
+    w1: int             # atomic<uint64_t> word 1 (payload = expected_payload(event_seq))
+    active_writers: int # ghost counter: must never exceed 1
+
+
+@dataclass(**_DC_KW)
+class OwState:
+    slots: Tuple[OwSlot, ...]
+    enqueue_pos: int
+    dequeue_pos: int
+    dropped_events: int
+    # Producer tuple: (phase, rem, pos, spins, saved_seq)
+    #   "IDLE" | "TRY_LOCK" | "WRITE_W0" | "WRITE_W1" | "PUBLISH" | "EARLY_PUB_W1"
+    producers: Tuple[Tuple[str, int, int, int, int], ...]
+    # Consumer tuple: (phase, start, cur_pos, end_pos, s1, r_w0, r_w1, flag_overwritten, saw_stale_s2_budget)
+    #   "IDLE" | "READ_S1" | "READ_W0" | "READ_W1" | "READ_S2"
+    consumer: Tuple[str, int, int, int, int, int, int, bool, int]
+    fault: Optional[str]
+
+
+OVERWRITE_MUTATIONS: Tuple[Tuple[str, str], ...] = (
+    ("mut_ow_no_even_odd_cas", "[ERR_OW_CONCURRENT_WRITERS]"),
+    ("mut_ow_missing_acquire_fence", "[ERR_OW_TORN_READ]"),
+    ("mut_ow_ignore_odd_seq", "[ERR_OW_TORN_READ]"),
+    ("mut_ow_publish_before_w1", "[ERR_OW_TORN_READ]"),
+    ("mut_ow_unbounded_writer_spin", "[ERR_OW_UNBOUNDED_SPIN]"),
+    ("mut_ow_miss_overwritten_flag", "[ERR_OW_FLAG_MISSING]"),
+)
+
+
+def run_overwrite_seqlock_scenario(
+    mutation: Optional[str] = None,
+) -> Tuple[bool, int, Set[str], Optional[str]]:
+    """
+    Exhaustive BFS for SLUICE_1.10 SLC_FLAG_TRACE_OVERWRITE_OLDEST:
+      - cap = 2, 2 producers with (2, 2) emits (forces wrap-around & same-slot collisions)
+      - 128B TraceSlot with atomic<uint64_t> words[8] (modeled as split w0/w1 writes)
+      - Writer even->odd CAS with bounded short spin (max 2 in model == 8 in C++) -> drop on collision
+      - Single-consumer drain(): start = max(dequeue_pos, enq - cap), SLC_TRACE_DRAIN_FLAG_OVERWRITTEN,
+        seqlock s1 -> load w0, w1 -> acquire fence -> load s2, zero torn reads.
+    """
+    cap = 2
+    mask = cap - 1
+    max_writer_spin = 2
+
+    init_slots_ow = tuple(OwSlot(seq=0, w0=0, w1=0, active_writers=0) for _ in range(cap))
+    init_prods = tuple(sorted([("IDLE", 2, -1, 0, 0), ("IDLE", 2, -1, 0, 0)]))
+    init_cons = ("IDLE", 0, 0, 0, 0, 0, 0, False, 1)
+    init = OwState(
+        slots=init_slots_ow,
+        enqueue_pos=0,
+        dequeue_pos=0,
+        dropped_events=0,
+        producers=init_prods,
+        consumer=init_cons,
+        fault=None,
+    )
+
+    visited: Set[OwState] = {init}
+    q: deque = deque([init])
+    witnesses: Set[str] = set()
+    req_witnesses = (
+        "ow_ring_wrapped",
+        "ow_writer_collision_dropped",
+        "ow_overwritten_flag_set",
+        "ow_seqlock_clean_read",
+        "ow_seqlock_retry_caught_overwrite",
+    )
+
+    def _replace_ow_slot(slots: Tuple[OwSlot, ...], idx: int, ns: OwSlot) -> Tuple[OwSlot, ...]:
+        lst = list(slots)
+        lst[idx] = ns
+        return tuple(lst)
+
+    while q:
+        st = q.popleft()
+        if st.fault is not None:
+            return False, len(visited), witnesses, st.fault
+
+        for idx, sl in enumerate(st.slots):
+            if sl.active_writers > 1:
+                return (
+                    False,
+                    len(visited),
+                    witnesses,
+                    f"[ERR_OW_CONCURRENT_WRITERS] slot[{idx}] active_writers={sl.active_writers}",
+                )
+
+        all_p_done = all(p[0] == "IDLE" and p[1] == 0 for p in st.producers)
+        if all_p_done and st.consumer[0] == "IDLE" and st.dequeue_pos >= st.enqueue_pos:
+            continue
+
+        nxts: List[Tuple[OwState, Optional[str]]] = []
+
+        # 1. Producer transitions
+        seen_p: Set[Tuple[str, int, int, int, int]] = set()
+        for pi, p in enumerate(st.producers):
+            if p in seen_p:
+                continue
+            seen_p.add(p)
+            phase, rem, pos, spins, saved_seq = p
+            base_prods = list(st.producers)
+
+            if phase == "IDLE" and rem > 0:
+                npos = st.enqueue_pos
+                base_prods[pi] = ("TRY_LOCK", rem, npos, 0, 0)
+                wit = "ow_ring_wrapped" if npos >= cap else None
+                nxts.append(
+                    (
+                        OwState(
+                            slots=st.slots,
+                            enqueue_pos=st.enqueue_pos + 1,
+                            dequeue_pos=st.dequeue_pos,
+                            dropped_events=st.dropped_events,
+                            producers=tuple(sorted(base_prods)),
+                            consumer=st.consumer,
+                            fault=None,
+                        ),
+                        wit,
+                    )
+                )
+            elif phase == "TRY_LOCK":
+                idx = pos & mask
+                sl = st.slots[idx]
+                if (sl.seq & 1) == 0:
+                    # Even -> odd CAS acquires exclusive slot write ownership
+                    nsl = OwSlot(
+                        seq=sl.seq + 1,
+                        w0=sl.w0,
+                        w1=sl.w1,
+                        active_writers=sl.active_writers + 1,
+                    )
+                    base_prods[pi] = ("WRITE_W0", rem, pos, 0, sl.seq)
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=_replace_ow_slot(st.slots, idx, nsl),
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=tuple(sorted(base_prods)),
+                                consumer=st.consumer,
+                                fault=None,
+                            ),
+                            None,
+                        )
+                    )
+                else:
+                    # Odd seq: slot currently held by a wrapped-around preempted writer
+                    if mutation == "mut_ow_no_even_odd_cas":
+                        nsl = OwSlot(
+                            seq=sl.seq,
+                            w0=sl.w0,
+                            w1=sl.w1,
+                            active_writers=sl.active_writers + 1,
+                        )
+                        base_prods[pi] = ("WRITE_W0", rem, pos, 0, sl.seq)
+                        nxts.append(
+                            (
+                                OwState(
+                                    slots=_replace_ow_slot(st.slots, idx, nsl),
+                                    enqueue_pos=st.enqueue_pos,
+                                    dequeue_pos=st.dequeue_pos,
+                                    dropped_events=st.dropped_events,
+                                    producers=tuple(sorted(base_prods)),
+                                    consumer=st.consumer,
+                                    fault=None,
+                                ),
+                                None,
+                            )
+                        )
+                    elif spins < max_writer_spin:
+                        base_prods[pi] = ("TRY_LOCK", rem, pos, spins + 1, 0)
+                        nxts.append(
+                            (
+                                OwState(
+                                    slots=st.slots,
+                                    enqueue_pos=st.enqueue_pos,
+                                    dequeue_pos=st.dequeue_pos,
+                                    dropped_events=st.dropped_events,
+                                    producers=tuple(sorted(base_prods)),
+                                    consumer=st.consumer,
+                                    fault=None,
+                                ),
+                                None,
+                            )
+                        )
+                    else:
+                        if mutation == "mut_ow_unbounded_writer_spin":
+                            nxts.append(
+                                (
+                                    OwState(
+                                        slots=st.slots,
+                                        enqueue_pos=st.enqueue_pos,
+                                        dequeue_pos=st.dequeue_pos,
+                                        dropped_events=st.dropped_events,
+                                        producers=st.producers,
+                                        consumer=st.consumer,
+                                        fault="[ERR_OW_UNBOUNDED_SPIN] writer exceeded bounded spin budget",
+                                    ),
+                                    None,
+                                )
+                            )
+                        else:
+                            # Bounded spin exhausted -> drop without blocking
+                            base_prods[pi] = ("IDLE", rem - 1, -1, 0, 0)
+                            nxts.append(
+                                (
+                                    OwState(
+                                        slots=st.slots,
+                                        enqueue_pos=st.enqueue_pos,
+                                        dequeue_pos=st.dequeue_pos,
+                                        dropped_events=st.dropped_events + 1,
+                                        producers=tuple(sorted(base_prods)),
+                                        consumer=st.consumer,
+                                        fault=None,
+                                    ),
+                                    "ow_writer_collision_dropped",
+                                )
+                            )
+            elif phase == "WRITE_W0":
+                idx = pos & mask
+                sl = st.slots[idx]
+                nsl = OwSlot(
+                    seq=sl.seq,
+                    w0=pos + 1,
+                    w1=sl.w1,
+                    active_writers=sl.active_writers,
+                )
+                if mutation == "mut_ow_publish_before_w1":
+                    # Buggy: publish even seq BEFORE writing w1!
+                    nsl_pub = OwSlot(
+                        seq=saved_seq + 2,
+                        w0=pos + 1,
+                        w1=sl.w1,
+                        active_writers=sl.active_writers,
+                    )
+                    base_prods[pi] = ("EARLY_PUB_W1", rem, pos, 0, saved_seq)
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=_replace_ow_slot(st.slots, idx, nsl_pub),
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=tuple(sorted(base_prods)),
+                                consumer=st.consumer,
+                                fault=None,
+                            ),
+                            None,
+                        )
+                    )
+                else:
+                    base_prods[pi] = ("WRITE_W1", rem, pos, 0, saved_seq)
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=_replace_ow_slot(st.slots, idx, nsl),
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=tuple(sorted(base_prods)),
+                                consumer=st.consumer,
+                                fault=None,
+                            ),
+                            None,
+                        )
+                    )
+            elif phase == "EARLY_PUB_W1":
+                idx = pos & mask
+                sl = st.slots[idx]
+                nsl = OwSlot(
+                    seq=sl.seq,
+                    w0=sl.w0,
+                    w1=expected_payload(pos + 1),
+                    active_writers=max(0, sl.active_writers - 1),
+                )
+                base_prods[pi] = ("IDLE", rem - 1, -1, 0, 0)
+                nxts.append(
+                    (
+                        OwState(
+                            slots=_replace_ow_slot(st.slots, idx, nsl),
+                            enqueue_pos=st.enqueue_pos,
+                            dequeue_pos=st.dequeue_pos,
+                            dropped_events=st.dropped_events,
+                            producers=tuple(sorted(base_prods)),
+                            consumer=st.consumer,
+                            fault=None,
+                        ),
+                        None,
+                    )
+                )
+            elif phase == "WRITE_W1":
+                idx = pos & mask
+                sl = st.slots[idx]
+                nsl = OwSlot(
+                    seq=sl.seq,
+                    w0=sl.w0,
+                    w1=expected_payload(pos + 1),
+                    active_writers=sl.active_writers,
+                )
+                base_prods[pi] = ("PUBLISH", rem, pos, 0, saved_seq)
+                nxts.append(
+                    (
+                        OwState(
+                            slots=_replace_ow_slot(st.slots, idx, nsl),
+                            enqueue_pos=st.enqueue_pos,
+                            dequeue_pos=st.dequeue_pos,
+                            dropped_events=st.dropped_events,
+                            producers=tuple(sorted(base_prods)),
+                            consumer=st.consumer,
+                            fault=None,
+                        ),
+                        None,
+                    )
+                )
+            elif phase == "PUBLISH":
+                idx = pos & mask
+                sl = st.slots[idx]
+                nsl = OwSlot(
+                    seq=saved_seq + 2,
+                    w0=sl.w0,
+                    w1=sl.w1,
+                    active_writers=max(0, sl.active_writers - 1),
+                )
+                base_prods[pi] = ("IDLE", rem - 1, -1, 0, 0)
+                nxts.append(
+                    (
+                        OwState(
+                            slots=_replace_ow_slot(st.slots, idx, nsl),
+                            enqueue_pos=st.enqueue_pos,
+                            dequeue_pos=st.dequeue_pos,
+                            dropped_events=st.dropped_events,
+                            producers=tuple(sorted(base_prods)),
+                            consumer=st.consumer,
+                            fault=None,
+                        ),
+                        None,
+                    )
+                )
+
+        # 2. Single-consumer drain() seqlock transitions
+        c_phase, c_start, c_cur, c_end, c_s1, c_w0, c_w1, c_ov, c_stale_b = st.consumer
+        if c_phase == "IDLE":
+            if st.enqueue_pos > st.dequeue_pos:
+                enq = st.enqueue_pos
+                start = max(st.dequeue_pos, max(0, enq - cap))
+                overwritten = start > st.dequeue_pos
+                if overwritten and mutation == "mut_ow_miss_overwritten_flag":
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=st.slots,
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=st.producers,
+                                consumer=st.consumer,
+                                fault="[ERR_OW_FLAG_MISSING] start > dequeue_pos without SLC_TRACE_DRAIN_FLAG_OVERWRITTEN",
+                            ),
+                            None,
+                        )
+                    )
+                else:
+                    wit = "ow_overwritten_flag_set" if overwritten else None
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=st.slots,
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=st.producers,
+                                consumer=("READ_S1", start, start, enq, 0, 0, 0, overwritten, c_stale_b),
+                                fault=None,
+                            ),
+                            wit,
+                        )
+                    )
+        elif c_phase == "READ_S1":
+            if c_cur >= c_end:
+                nxts.append(
+                    (
+                        OwState(
+                            slots=st.slots,
+                            enqueue_pos=st.enqueue_pos,
+                            dequeue_pos=max(st.dequeue_pos, c_end),
+                            dropped_events=st.dropped_events,
+                            producers=st.producers,
+                            consumer=("IDLE", 0, 0, 0, 0, 0, 0, False, c_stale_b),
+                            fault=None,
+                        ),
+                        None,
+                    )
+                )
+            else:
+                sl = st.slots[c_cur & mask]
+                if (sl.seq & 1) == 1 and mutation != "mut_ow_ignore_odd_seq":
+                    # Slot currently being written -> skip without accepting torn data
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=st.slots,
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=st.producers,
+                                consumer=("READ_S1", c_start, c_cur + 1, c_end, 0, 0, 0, c_ov, c_stale_b),
+                                fault=None,
+                            ),
+                            "ow_seqlock_retry_caught_overwrite",
+                        )
+                    )
+                else:
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=st.slots,
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=st.producers,
+                                consumer=("READ_W0", c_start, c_cur, c_end, sl.seq, 0, 0, c_ov, c_stale_b),
+                                fault=None,
+                            ),
+                            None,
+                        )
+                    )
+        elif c_phase == "READ_W0":
+            sl = st.slots[c_cur & mask]
+            nxts.append(
+                (
+                    OwState(
+                        slots=st.slots,
+                        enqueue_pos=st.enqueue_pos,
+                        dequeue_pos=st.dequeue_pos,
+                        dropped_events=st.dropped_events,
+                        producers=st.producers,
+                        consumer=("READ_W1", c_start, c_cur, c_end, c_s1, sl.w0, 0, c_ov, c_stale_b),
+                        fault=None,
+                    ),
+                    None,
+                )
+            )
+        elif c_phase == "READ_W1":
+            sl = st.slots[c_cur & mask]
+            nxts.append(
+                (
+                    OwState(
+                        slots=st.slots,
+                        enqueue_pos=st.enqueue_pos,
+                        dequeue_pos=st.dequeue_pos,
+                        dropped_events=st.dropped_events,
+                        producers=st.producers,
+                        consumer=("READ_S2", c_start, c_cur, c_end, c_s1, c_w0, sl.w1, c_ov, c_stale_b),
+                        fault=None,
+                    ),
+                    None,
+                )
+            )
+        elif c_phase == "READ_S2":
+            sl = st.slots[c_cur & mask]
+            s2_candidates = [sl.seq]
+            if mutation == "mut_ow_missing_acquire_fence" and c_stale_b > 0 and sl.seq != c_s1:
+                # Without acquire fence before s2, CPU/compiler may hoist s2 before w0/w1 loads
+                s2_candidates.append(c_s1)
+            for s2 in s2_candidates:
+                nb = c_stale_b - 1 if (s2 != sl.seq) else c_stale_b
+                if mutation == "mut_ow_ignore_odd_seq":
+                    seq_ok = (c_s1 == s2)
+                else:
+                    seq_ok = (c_s1 == s2) and ((c_s1 & 1) == 0)
+                if seq_ok and c_w0 >= c_start + 1:
+                    if c_w1 != expected_payload(c_w0):
+                        nxts.append(
+                            (
+                                OwState(
+                                    slots=st.slots,
+                                    enqueue_pos=st.enqueue_pos,
+                                    dequeue_pos=st.dequeue_pos,
+                                    dropped_events=st.dropped_events,
+                                    producers=st.producers,
+                                    consumer=st.consumer,
+                                    fault=f"[ERR_OW_TORN_READ] accepted torn event w0={c_w0} w1={c_w1} "
+                                          f"(expected {expected_payload(c_w0)}) s1={c_s1} s2={s2}",
+                                ),
+                                None,
+                            )
+                        )
+                    else:
+                        nxts.append(
+                            (
+                                OwState(
+                                    slots=st.slots,
+                                    enqueue_pos=st.enqueue_pos,
+                                    dequeue_pos=st.dequeue_pos,
+                                    dropped_events=st.dropped_events,
+                                    producers=st.producers,
+                                    consumer=("READ_S1", c_start, c_cur + 1, c_end, 0, 0, 0, c_ov, nb),
+                                    fault=None,
+                                ),
+                                "ow_seqlock_clean_read",
+                            )
+                        )
+                else:
+                    nxts.append(
+                        (
+                            OwState(
+                                slots=st.slots,
+                                enqueue_pos=st.enqueue_pos,
+                                dequeue_pos=st.dequeue_pos,
+                                dropped_events=st.dropped_events,
+                                producers=st.producers,
+                                consumer=("READ_S1", c_start, c_cur + 1, c_end, 0, 0, 0, c_ov, nb),
+                                fault=None,
+                            ),
+                            "ow_seqlock_retry_caught_overwrite",
+                        )
+                    )
+
+        if not nxts:
+            return (
+                False,
+                len(visited),
+                witnesses,
+                f"[ERR_OW_DEADLOCK] non-terminal deadlock enq={st.enqueue_pos} deq={st.dequeue_pos}",
+            )
+
+        for nst, wit in nxts:
+            if wit is not None:
+                witnesses.add(wit)
+            if nst not in visited:
+                visited.add(nst)
+                if len(visited) > MAX_STATES_PER_SCENARIO:
+                    return False, len(visited), witnesses, "[ERR_STATE_BUDGET_EXCEEDED]"
+                q.append(nst)
+
+    if mutation is None:
+        missing = [w for w in req_witnesses if w not in witnesses]
+        if missing:
+            return False, len(visited), witnesses, f"[ERR_MISSING_WITNESSES] {missing}"
+    return True, len(visited), witnesses, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="BFS model checker for SLUICE_1.6 lock-free MPSC TraceRing"
+        description="BFS model checker for SLUICE_1.6/1.10 lock-free MPSC TraceRing (drop-newest & overwrite-oldest)"
     )
     parser.add_argument(
         "--self-test",
@@ -1812,11 +2363,21 @@ def main() -> int:
                 f"PASS [{cfg.name}]: {n_states:,} states, "
                 f"{len(cfg.required_witnesses)}/{len(cfg.required_witnesses)} witnesses"
             )
+        ok_ow, n_ow, wits_ow, err_ow = run_overwrite_seqlock_scenario(mutation=None)
+        total_states += n_ow
+        if not ok_ow:
+            print(f"FAIL [S5_overwrite_oldest_seqlock]: {err_ow} (states={n_ow})", file=sys.stderr)
+            return 1
+        print(
+            f"PASS [S5_overwrite_oldest_seqlock]: {n_ow:,} states, "
+            f"{len(wits_ow)}/{len(wits_ow)} witnesses"
+        )
         dt = time.monotonic() - t0
-        print(f"ALL {len(SCENARIOS)} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
+        print(f"ALL {len(SCENARIOS) + 1} SCENARIOS PASSED ({total_states:,} total states in {dt:.2f}s)")
         return 0
 
     caught = 0
+    total_muts = len(MUTATIONS) + len(OVERWRITE_MUTATIONS)
     for mut_name, sc_name, expected_tag in MUTATIONS:
         cfg = scenario_map[sc_name]
         ok, n_states, _wits, err = run_scenario(cfg, mutation=mut_name)
@@ -1830,8 +2391,20 @@ def main() -> int:
         caught += 1
         print(f"CAUGHT [{mut_name}] on [{sc_name}] ({n_states:,} states): {err}")
 
+    for mut_name, expected_tag in OVERWRITE_MUTATIONS:
+        ok, n_states, _wits, err = run_overwrite_seqlock_scenario(mutation=mut_name)
+        if ok or err is None or expected_tag not in err:
+            print(
+                f"SELF-TEST FAIL: mutation '{mut_name}' on 'S5_overwrite_oldest_seqlock' "
+                f"expected '{expected_tag}', got ok={ok}, err={err} (states={n_states})",
+                file=sys.stderr,
+            )
+            return 1
+        caught += 1
+        print(f"CAUGHT [{mut_name}] on [S5_overwrite_oldest_seqlock] ({n_states:,} states): {err}")
+
     dt = time.monotonic() - t0
-    print(f"ALL {caught}/{len(MUTATIONS)} MUTATIONS CAUGHT in {dt:.2f}s")
+    print(f"ALL {caught}/{total_muts} MUTATIONS CAUGHT in {dt:.2f}s")
     return 0
 
 

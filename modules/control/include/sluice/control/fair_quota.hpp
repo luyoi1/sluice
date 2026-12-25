@@ -363,6 +363,49 @@ public:
         return false;
     }
 
+    /// Extended admission check returning `(allowed, retry_after_ns)` without 64-bit overflow.
+    struct AcquireResult {
+        bool     allowed = false;
+        uint64_t retry_after_ns = 0u;
+    };
+
+    [[nodiscard]] AcquireResult try_acquire_ex(
+        uint32_t tenant_id, uint64_t cost, uint64_t now_ns) noexcept {
+        if (!valid_ || tenant_id >= MaxTenants || !slots_[tenant_id].registered) {
+            return AcquireResult{false, (std::numeric_limits<uint64_t>::max)()};
+        }
+        if (cost == 0u) {
+            return AcquireResult{true, 0u};
+        }
+        if (try_acquire(tenant_id, cost, now_ns)) {
+            return AcquireResult{true, 0u};
+        }
+        const TenantSlot& slot = slots_[tenant_id];
+        if (cost > slot.max_burst_units &&
+            (!cfg_.work_conserving || cost > cfg_.shared_burst_units)) {
+            return AcquireResult{false, (std::numeric_limits<uint64_t>::max)()};
+        }
+        const uint64_t eff_rate = effective_rate_for(slot);
+        const uint64_t deficit = detail::sat_sub_u64(cost, slot.bucket.tokens);
+        uint64_t wait_ns = (cost <= slot.max_burst_units)
+                               ? compute_wait_ns(deficit, eff_rate, slot.bucket.frac_num)
+                               : (std::numeric_limits<uint64_t>::max)();
+        if (cfg_.work_conserving && cost <= cfg_.shared_burst_units) {
+            const uint64_t shared_need = detail::sat_add_u64(
+                shared_debt_, detail::sat_sub_u64(cost, shared_bucket_.tokens));
+            const uint64_t shared_wait = compute_wait_ns(
+                shared_need, cfg_.total_units_per_sec, shared_bucket_.frac_num);
+            if (shared_wait < wait_ns) {
+                wait_ns = shared_wait;
+            }
+        }
+        return AcquireResult{false, wait_ns};
+    }
+
+    [[nodiscard]] AcquireResult try_acquire_ex_now(uint32_t tenant_id, uint64_t cost) noexcept {
+        return try_acquire_ex(tenant_id, cost, detail::monotonic_now_ns());
+    }
+
     /// Convenience overload reading slc_monotonic_now_ns().
     [[nodiscard]] bool try_acquire_now(uint32_t tenant_id, uint64_t cost) noexcept {
         return try_acquire(tenant_id, cost, detail::monotonic_now_ns());
@@ -427,6 +470,29 @@ private:
                 ? detail::mul_ratio_floor_sat(unreserved, static_cast<uint64_t>(slot.weight), total_weight_)
                 : 0u;
         return detail::sat_add_u64(slot.guaranteed_units_per_sec, weighted_share);
+    }
+
+    [[nodiscard]] static uint64_t compute_wait_ns(
+        uint64_t deficit_units, uint64_t rate_per_sec, uint64_t frac_num) noexcept {
+        if (deficit_units == 0u) {
+            return 0u;
+        }
+        if (rate_per_sec == 0u) {
+            return (std::numeric_limits<uint64_t>::max)();
+        }
+        const uint64_t adj_frac = (frac_num < detail::kNsPerSec) ? frac_num : (detail::kNsPerSec - 1u);
+        uint64_t q = 0u;
+        uint64_t r = 0u;
+        if (!detail::mul_add_divmod_u64(deficit_units, detail::kNsPerSec, 0u, 1u, q, r)) {
+            const uint64_t sec_ceil = (deficit_units / rate_per_sec) +
+                                      ((deficit_units % rate_per_sec) != 0u ? 1u : 0u);
+            constexpr uint64_t kMaxSec = (std::numeric_limits<uint64_t>::max)() / detail::kNsPerSec;
+            return (sec_ceil >= kMaxSec)
+                       ? (std::numeric_limits<uint64_t>::max)()
+                       : (sec_ceil * detail::kNsPerSec);
+        }
+        const uint64_t needed_num = (q > adj_frac) ? (q - adj_frac) : 1u;
+        return (needed_num / rate_per_sec) + ((needed_num % rate_per_sec) != 0u ? 1u : 0u);
     }
 
     FairQuotaConfig cfg_{};

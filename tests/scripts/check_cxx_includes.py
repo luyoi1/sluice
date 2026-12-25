@@ -171,10 +171,44 @@ CORE_EXPECTED_HEADERS = {
         },
         "std": set(),
     },
-    "include/sluice/cxx/coro.hpp": {
+    "include/sluice/cxx/coro/core.hpp": {
         "rank": 9,
         "internal": {
-            "sluice/cxx.hpp",
+            "sluice/cxx/error.hpp",
+            "sluice/cxx/types.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "memory",
+            "new",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/cancel.hpp": {
+        "rank": 10,
+        "internal": {
+            "sluice/cxx/coro/core.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/task.hpp": {
+        "rank": 11,
+        "internal": {
+            "sluice/cxx/coro/cancel.hpp",
+            "sluice/cxx/engine.hpp",
         },
         "std": {
             "atomic",
@@ -188,6 +222,108 @@ CORE_EXPECTED_HEADERS = {
             "type_traits",
             "utility",
         },
+    },
+    "include/sluice/cxx/coro/schedulers.hpp": {
+        "rank": 12,
+        "internal": {
+            "sluice/cxx/coro/task.hpp",
+            "sluice/cxx/cq.hpp",
+            "sluice/cxx/engine.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/awaiters.hpp": {
+        "rank": 13,
+        "internal": {
+            "sluice/cxx/coro/schedulers.hpp",
+            "sluice/cxx/committer.hpp",
+            "sluice/cxx/gate.hpp",
+            "sluice/cxx/group.hpp",
+            "sluice/cxx/lane.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/structured.hpp": {
+        "rank": 14,
+        "internal": {
+            "sluice/cxx/coro/awaiters.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "memory",
+            "new",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/manual_pull.hpp": {
+        "rank": 14,
+        "internal": {
+            "sluice/cxx/coro/awaiters.hpp",
+            "sluice/cxx/committer.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "memory",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro/timer.hpp": {
+        "rank": 14,
+        "internal": {
+            "sluice/cxx/coro/awaiters.hpp",
+            "sluice/cxx/timer.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "coroutine",
+            "cstddef",
+            "cstdint",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/cxx/coro.hpp": {
+        "rank": 15,
+        "internal": {
+            "sluice/cxx.hpp",
+            "sluice/cxx/coro/core.hpp",
+            "sluice/cxx/coro/cancel.hpp",
+            "sluice/cxx/coro/task.hpp",
+            "sluice/cxx/coro/schedulers.hpp",
+            "sluice/cxx/coro/awaiters.hpp",
+            "sluice/cxx/coro/structured.hpp",
+            "sluice/cxx/coro/manual_pull.hpp",
+            "sluice/cxx/coro/timer.hpp",
+        },
+        "std": set(),
     },
     "include/sluice/cxx/std_compat.hpp": {
         "rank": 9,
@@ -222,6 +358,20 @@ CORE_EXPECTED_HEADERS = {
             "version",
         },
     },
+    "include/sluice/execution_coro.hpp": {
+        "rank": 16,
+        "internal": {
+            "sluice/cxx/coro/task.hpp",
+            "sluice/execution.hpp",
+        },
+        "std": {
+            "atomic",
+            "coroutine",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
 }
 
 OPT_IN_EXCEPTION_HEADERS = {
@@ -234,12 +384,67 @@ OPT_IN_EXCEPTION_HEADERS = {
         "std": {"new", "string", "system_error", "type_traits", "utility"},
     },
     "include/sluice/cxx/coro_exceptions.hpp": {
-        "rank": 10,
+        "rank": 16,
         "internal": {
             "sluice/cxx/coro.hpp",
             "sluice/cxx/exceptions.hpp",
         },
         "std": {"cassert", "coroutine", "exception", "type_traits", "utility"},
+    },
+}
+
+ASIO_DAG_HEADERS = {
+    "include/sluice/asio/executor.hpp": {
+        "rank": 0,
+        "allowed_internal": {"sluice/sluice.hpp", "sluice/cxx/engine.hpp"},
+        "forbidden_internal": {"sluice/cxx.hpp"},
+    },
+    "include/sluice/asio/legacy_ops.hpp": {
+        "rank": 1,
+        "allowed_internal": {
+            "sluice/asio/executor.hpp",
+            "sluice/cxx/gate.hpp",
+            "sluice/cxx/lane.hpp",
+        },
+        "forbidden_internal": {"sluice/cxx.hpp"},
+    },
+    "include/sluice/asio/cq_bridge.hpp": {
+        "rank": 2,
+        "allowed_internal": {
+            "sluice/asio/executor.hpp",
+            "sluice/cxx/cq.hpp",
+        },
+        "forbidden_internal": {"sluice/cxx.hpp"},
+    },
+    "include/sluice/asio/ops.hpp": {
+        "rank": 3,
+        "allowed_internal": {
+            "sluice/asio/cq_bridge.hpp",
+            "sluice/cxx/committer.hpp",
+            "sluice/cxx/group.hpp",
+        },
+        "forbidden_internal": {"sluice/cxx.hpp"},
+    },
+    "include/sluice/asio/parity.hpp": {
+        "rank": 4,
+        "allowed_internal": {
+            "sluice/asio/ops.hpp",
+            "sluice/cxx/timer.hpp",
+        },
+        "forbidden_internal": {"sluice/cxx.hpp"},
+    },
+    "include/sluice/asio.hpp": {
+        "rank": 5,
+        "allowed_internal": {
+            "sluice/sluice.hpp",
+            "sluice/cxx.hpp",
+            "sluice/asio/executor.hpp",
+            "sluice/asio/legacy_ops.hpp",
+            "sluice/asio/cq_bridge.hpp",
+            "sluice/asio/ops.hpp",
+            "sluice/asio/parity.hpp",
+        },
+        "forbidden_internal": set(),
     },
 }
 
@@ -916,8 +1121,8 @@ def check_repo(root: pathlib.Path) -> int:
     all_headers = {**CORE_EXPECTED_HEADERS, **OPT_IN_EXCEPTION_HEADERS}
     cxx_dir = root / "include" / "sluice" / "cxx"
     actual_subheaders = {
-        f"include/sluice/cxx/{p.name}"
-        for p in sorted(cxx_dir.glob("*.hpp"))
+        str(p.relative_to(root).as_posix())
+        for p in sorted(cxx_dir.rglob("*.hpp"))
     }
     expected_subheaders = {
         k for k in all_headers if k.startswith("include/sluice/cxx/")
@@ -973,6 +1178,63 @@ def check_repo(root: pathlib.Path) -> int:
     return 0
 
 
+def check_asio_dag(root: pathlib.Path) -> int:
+    errors: list[str] = []
+    asio_dir = root / "include" / "sluice" / "asio"
+    actual_sub = {
+        str(p.relative_to(root).as_posix())
+        for p in sorted(asio_dir.glob("*.hpp"))
+    } if asio_dir.is_dir() else set()
+    expected_sub = {
+        k for k in ASIO_DAG_HEADERS if k.startswith("include/sluice/asio/")
+    }
+    if actual_sub != expected_sub:
+        errors.append(
+            f"Unexpected subheaders in include/sluice/asio/: "
+            f"extra={sorted(actual_sub - expected_sub)}, "
+            f"missing={sorted(expected_sub - actual_sub)}"
+        )
+
+    for rel_path, spec in ASIO_DAG_HEADERS.items():
+        fpath = root / rel_path
+        if not fpath.is_file():
+            errors.append(f"Missing {rel_path}")
+            continue
+        direct_inc, _, _ = parse_direct_includes(rel_path, fpath, errors)
+        seen_internal: set[str] = set()
+        for lineno, _, inc in direct_inc:
+            if inc.startswith("sluice/"):
+                seen_internal.add(inc)
+                if inc in spec["forbidden_internal"]:
+                    errors.append(f"{rel_path}:{lineno}: forbidden include <{inc}>")
+                target_key = f"include/{inc}"
+                if target_key in ASIO_DAG_HEADERS:
+                    if ASIO_DAG_HEADERS[target_key]["rank"] >= spec["rank"]:
+                        errors.append(
+                            f"{rel_path}:{lineno}: Asio DAG violation: "
+                            f"{rel_path} (rank {spec['rank']}) includes {target_key} "
+                            f"(rank {ASIO_DAG_HEADERS[target_key]['rank']})"
+                        )
+        missing_int = spec["allowed_internal"] - seen_internal
+        extra_int = seen_internal - spec["allowed_internal"]
+        if missing_int or extra_int:
+            errors.append(
+                f"{rel_path}: internal include mismatch: "
+                f"extra={sorted(extra_int)}, missing={sorted(missing_int)}"
+            )
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Asio DAG check passed across {len(ASIO_DAG_HEADERS)} headers "
+        f"(5 sub-headers + umbrella; acyclic A0..A5; executor.hpp pruned of <sluice/cxx.hpp>)."
+    )
+    return 0
+
+
 def main() -> int:
     default_root = pathlib.Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
@@ -984,12 +1246,22 @@ def main() -> int:
         action="store_true",
         help="Run only the built-in lexer and #define continuation self-tests.",
     )
+    parser.add_argument(
+        "--check-asio-dag",
+        action="store_true",
+        help="Also verify include/sluice/asio/*.hpp + asio.hpp acyclic DAG and pruning.",
+    )
     args = parser.parse_args()
     run_self_tests()
     if args.self_test:
         print("C++ include hygiene script self-tests passed.")
         return 0
-    return check_repo(args.root.resolve())
+    rc = check_repo(args.root.resolve())
+    if rc != 0:
+        return rc
+    if args.check_asio_dag:
+        return check_asio_dag(args.root.resolve())
+    return 0
 
 
 if __name__ == "__main__":

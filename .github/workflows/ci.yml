@@ -520,10 +520,10 @@ jobs:
           bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.1 cmake/exports_whitelist.txt
           bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.1
 
-      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA baseline, additive SLUICE_1.9)
+      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA baseline, additive SLUICE_1.10)
         run: |
-          # Backward-compatible additive comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8 -> SLUICE_1.9);
-          # --no-added-syms allows strictly additive SLUICE_1.9 exports while failing on any broken/changed v1.0.0 ABI.
+          # Backward-compatible additive comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8 -> SLUICE_1.10);
+          # --no-added-syms allows strictly additive SLUICE_1.10 exports while failing on any broken/changed v1.0.0 ABI.
           SLUICE_ABIDIFF_EXTRA_ARGS="--no-added-syms" \
             bash tests/scripts/check_abidiff.sh \
               tests/abi/baseline/libsluice_1_0_ga_x86_64.xml \
@@ -531,7 +531,7 @@ jobs:
           echo "PASS: v1.0.0 GA structural ABI backward-compat check (rc=0, --no-added-syms)"
 
   formal-and-hygiene:
-    name: Formal BFS Model Checkers (17) & Repo Hygiene
+    name: Formal BFS Model Checkers (19) & Repo Hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -555,15 +555,17 @@ jobs:
             python3 "$checker" --self-test
           done
 
-      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (8)
+      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (10)
         run: |
           for checker in \
             modules/micro/formal/check_micro_deque.py \
+            modules/micro/formal/check_micro_pool_park.py \
             modules/micro/formal/check_sharded_byte_cache.py \
             modules/net/formal/check_net_op_lifecycle.py \
             modules/coro_ext/formal/check_coro_select_lifecycle.py \
             modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py \
             modules/coro_ext/formal/check_coro_scope_lifecycle.py \
+            modules/coro_ext/formal/check_coro_combinators.py \
             modules/control/formal/check_control_fsm.py \
             modules/ipc/formal/check_ipc_ring.py; do
             echo "=== Running $checker ==="
@@ -622,12 +624,12 @@ jobs:
           DYLIB="$(pwd)/build-rel/libsluice.1.dylib"
           test -f "$DYLIB"
 
-          # 1. Verify exact 100 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          # 1. Verify exact 102 exported _slc_* symbols matching cmake/exports_whitelist.txt
           awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
           nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
           exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
           echo "Exported Mach-O symbols: $exp_count"
-          test "$exp_count" -eq 100
+          test "$exp_count" -eq 102
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
 
           # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
@@ -647,7 +649,7 @@ jobs:
           self_line="$(printf '%s\n' "$otool_l_out" | grep '@rpath/libsluice.1.dylib' | head -n 1)"
           echo "otool -L self: $self_line"
           printf '%s\n' "$self_line" | grep -q 'compatibility version 1.0.0'
-          printf '%s\n' "$self_line" | grep -q 'current version 1.9.0'
+          printf '%s\n' "$self_line" | grep -q 'current version 1.10.0'
           deps_list="$(printf '%s\n' "$otool_l_out" | tail -n +2 | awk '{print $1}')"
           test -n "$deps_list"
           bad_deps=""
@@ -684,8 +686,8 @@ jobs:
                   return 1;
               }
               uint32_t ver = fn();
-              if (ver != 0x00010900u) {
-                  fprintf(stderr, "unexpected abi version: 0x%08x (expected 0x00010900)\n", ver);
+              if (ver != 0x00010A00u) {
+                  fprintf(stderr, "unexpected abi version: 0x%08x (expected 0x00010A00)\n", ver);
                   return 1;
               }
               if (dlclose(h) != 0) {
@@ -714,7 +716,7 @@ jobs:
           done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
-          # Export list must remain exact 100 _slc_* symbols even with TEST_HOOKS=ON
+          # Export list must remain exact 102 _slc_* symbols even with TEST_HOOKS=ON
           nm -gU build-hooks/libsluice.1.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
 
@@ -756,16 +758,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 106) {
-            throw "Unexpected MSVC Release CTest count (expected 106):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 113) {
+            throw "Unexpected MSVC Release CTest count (expected 113):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_v130_sluice_1_10_c99','test_v130_sluice_1_10','test_v130_abi_v19_compat','test_v130_cxx_split','test_v130_execution_ext','test_v130_execution_coro','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Audit Release DLL Exports (100 symbols) & LoadLibraryW Smoke
+      - name: Audit Release DLL Exports (102 symbols) & LoadLibraryW Smoke
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -844,7 +846,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_9) {
+              if (ver != SLC_ABI_VERSION_1_10) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -863,7 +865,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_9 || error_string(Error::busy) == nullptr) {
+              if (abi_version() != SLC_ABI_VERSION_1_10 || error_string(Error::busy) == nullptr) {
                   return 1;
               }
               auto eng_r = Engine::create(EngineConfig{});
@@ -893,7 +895,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_9) {
+              if (ver != SLC_ABI_VERSION_1_10) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -1020,15 +1022,15 @@ jobs:
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
           $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 91) {
-            throw "Unexpected MSVC Hooks CTest count (expected 91):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 97) {
+            throw "Unexpected MSVC Hooks CTest count (expected 97):`n$testList"
           }
-          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept')) {
+          foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_v130_sluice_1_10_c99','test_v130_sluice_1_10','test_v130_abi_v19_compat','test_v130_cxx_split','test_v130_execution_ext','test_v130_execution_coro','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
 
-      - name: Audit Hooks DLL Exports (still exact 100 symbols)
+      - name: Audit Hooks DLL Exports (still exact 102 symbols)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -1075,14 +1077,14 @@ jobs:
           cmake --build build-mingw -j 4
           test_list="$(ctest --test-dir build-mingw -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 104
-          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime test_v09_sluice17_core test_v013_abi_v17_compat test_v013_c99_window_watch test_v013_committer_window_watch test_abi_layout_golden test_cq_dispatcher_sharded test_cq_dispatcher_sharded_noexcept example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
+          test "${count:-0}" -eq 110
+          for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime test_v09_sluice17_core test_v013_abi_v17_compat test_v013_c99_window_watch test_v013_committer_window_watch test_v130_sluice_1_10_c99 test_v130_sluice_1_10 test_v130_abi_v19_compat test_v130_cxx_split test_v130_execution_ext test_v130_execution_coro test_abi_layout_golden test_cq_dispatcher_sharded test_cq_dispatcher_sharded_noexcept example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
           cmake --install build-mingw --prefix install-mingw-shared
 
-      - name: Audit MinGW DLL Exports (100 symbols, EAT + Name Table) & LoadLibraryW Smoke
+      - name: Audit MinGW DLL Exports (102 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
           objdump -p build-mingw/libsluice.dll > build-mingw/exports_mingw.txt
           python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt
@@ -1131,7 +1133,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_9) return 1;
+              if (ver != SLC_ABI_VERSION_1_10) return 1;
               printf("MinGW Sluice::c consumer passed: abi=0x%08x\n", (unsigned)ver);
               return 0;
           }
@@ -1146,7 +1148,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_9) return 1;
+              if (abi_version() != SLC_ABI_VERSION_1_10) return 1;
               auto eng_r = Engine::create(EngineConfig{});
               if (!eng_r.has_value() || !eng_r->close().has_value()) return 2;
               std::printf("MinGW Sluice::cxx consumer passed: abi=0x%08x\n",

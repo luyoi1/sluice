@@ -1326,6 +1326,78 @@ slc_err_t ResourceLaneCore::release_permit(slc_permit_token_t token) noexcept {
     return SLC_OK;
 }
 
+slc_err_t ResourceLaneCore::release_permit_batch(const slc_permit_token_t* tokens,
+                                                 size_t count,
+                                                 size_t* out_released) noexcept {
+    if (out_released != nullptr) {
+        *out_released = 0u;
+    }
+    if (count > 0u && tokens == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    const uint64_t entry_fork_gen = fork_guard_generation();
+    if (entry_fork_gen != engine_->create_fork_gen()) {
+        return SLC_ERR_FORK_POISONED;
+    }
+    if ((tls_thread_context_flags() & SLC_THREAD_CTX_IN_WAKE_FN) != 0u) {
+        return SLC_ERR_WOULD_DEADLOCK;
+    }
+    if (!token_mode_) {
+        return SLC_ERR_TYPE_MISMATCH;
+    }
+    if (count == 0u) {
+        return SLC_OK;
+    }
+
+    size_t released = 0u;
+    slc_err_t ret_rc = SLC_OK;
+    OpState* batch_head = nullptr;
+    OpState* batch_tail = nullptr;
+    {
+        LockGuard lk(mu_);
+        const uint64_t now_ns = track_latency_ ? monotonic_now_ns() : 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            const slc_permit_token_t token = tokens[i];
+            if (token == 0u) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            const UnpackedTaggedToken unpacked = unpack_tagged_token(token);
+            if (unpacked.tag != lane_tag_ || unpacked.gen == 0u || unpacked.idx >= capacity_k_) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            const uint32_t pid = unpacked.idx;
+            if (!permits_[pid].active || permits_[pid].gen != unpacked.gen) {
+                ret_rc = SLC_ERR_INVALID_ARG;
+                break;
+            }
+            if (track_latency_) {
+                exec_hist_.record_ns_diff_locked(permits_[pid].acquire_ts_ns, now_ns);
+            }
+            free_permit_locked(pid);
+            ++released;
+        }
+        if (released > 0u) {
+            drain_fifo_locked(batch_head, batch_tail);
+        }
+    }
+
+    if (out_released != nullptr) {
+        *out_released = released;
+    }
+    /* WC-MC1 / MC-D5: NEVER dereference `this` or `this->engine_` after unlocking mu_ / dispatching callbacks. */
+    if (batch_head != nullptr) {
+        if (!dispatch_op_batch(batch_head, batch_tail)) {
+            return SLC_ERR_FORK_POISONED;
+        }
+        if (fork_guard_generation() != entry_fork_gen) {
+            return SLC_ERR_FORK_POISONED;
+        }
+    }
+    return ret_rc;
+}
+
 slc_err_t ResourceLaneCore::run_sync(GroupCore* grp, uint32_t ordinal, slc_lane_class_t cls,
                                      uint64_t priority_key, slc_lane_leaf_fn_t leaf_fn,
                                      void* leaf_ctx, slc_err_t* out_leaf_rc) noexcept {

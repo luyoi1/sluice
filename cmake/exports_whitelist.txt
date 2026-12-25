@@ -52,6 +52,7 @@ slc_gate_get_latency @@SLUICE_1.3
 slc_gate_get_stats @@SLUICE_1.1
 slc_gate_options_init @@SLUICE_1.3
 slc_gate_release @@SLUICE_1.0
+slc_gate_release_batch @@SLUICE_1.10
 slc_gate_set_budget @@SLUICE_1.5
 slc_gate_shrink_lease @@SLUICE_1.2
 slc_gate_try_acquire @@SLUICE_1.4
@@ -76,6 +77,7 @@ slc_lane_get_stats @@SLUICE_1.1
 slc_lane_ops_init @@SLUICE_1.0
 slc_lane_options_init @@SLUICE_1.3
 slc_lane_release_permit @@SLUICE_1.4
+slc_lane_release_permit_batch @@SLUICE_1.10
 slc_lane_run_async @@SLUICE_1.0
 slc_lane_run_async_ex @@SLUICE_1.3
 slc_lane_run_async_prio @@SLUICE_1.2

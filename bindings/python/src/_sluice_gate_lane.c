@@ -762,11 +762,111 @@ static PyObject *gate_wrap_lease(PySluiceGate *self, PyObject *args) {
     return slc_py_lease_new(st, self->ctrl, (slc_lease_token_t)tok);
 }
 
+static PyObject *gate_release_batch(PySluiceGate *self, PyObject *arg) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "ByteGate is closed");
+    }
+
+    /* Immutable tuple snapshot: 3.13t-safe locking for mutable lists, O(1) for tuples,
+     * and guarantees every Lease in objs[] remains strongly referenced across GIL release. */
+    PyObject *tup = PySequence_Tuple(arg);
+    if (tup == NULL) {
+        slc_py_guard_leave(&ctrl->guard);
+        return NULL;
+    }
+    Py_ssize_t n = PyTuple_GET_SIZE(tup);
+    if (n == 0) {
+        Py_DECREF(tup);
+        slc_py_guard_leave(&ctrl->guard);
+        return PyLong_FromSize_t(0u);
+    }
+
+    /* Phase 1: Validate all elements before mutating any Lease token. */
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject *item = PyTuple_GET_ITEM(tup, i);
+        if (!PyObject_TypeCheck(item, st->lease_type)) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            PyErr_SetString(PyExc_TypeError, "leases must contain only sluice.Lease instances");
+            return NULL;
+        }
+        PySluiceLease *ls = (PySluiceLease *)item;
+        if (ls->gate_ctrl != NULL && ls->gate_ctrl != ctrl) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            PyErr_SetString(PyExc_ValueError, "Lease belongs to a different ByteGate");
+            return NULL;
+        }
+    }
+
+    slc_lease_token_t stack_toks[64];
+    PySluiceLease *stack_objs[64];
+    slc_lease_token_t *toks = stack_toks;
+    PySluiceLease **objs = stack_objs;
+
+    if ((size_t)n > 64u) {
+        toks = (slc_lease_token_t *)PyMem_Malloc((size_t)n * sizeof(slc_lease_token_t));
+        objs = (PySluiceLease **)PyMem_Malloc((size_t)n * sizeof(PySluiceLease *));
+        if (toks == NULL || objs == NULL) {
+            if (toks != NULL && toks != stack_toks) PyMem_Free(toks);
+            if (objs != NULL && objs != stack_objs) PyMem_Free(objs);
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            return PyErr_NoMemory();
+        }
+    }
+
+    /* Phase 2: Atomically claim active tokens (idempotent on already-released leases). */
+    size_t n_active = 0u;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PySluiceLease *ls = (PySluiceLease *)PyTuple_GET_ITEM(tup, i);
+        uint64_t tok = atomic_exchange_explicit(&ls->token, UINT64_C(0), memory_order_acq_rel);
+        if (tok != UINT64_C(0)) {
+            toks[n_active] = (slc_lease_token_t)tok;
+            objs[n_active] = ls;
+            ++n_active;
+        }
+    }
+
+    size_t released = 0u;
+    slc_err_t rc = SLC_OK;
+    if (n_active > 0u) {
+        Py_BEGIN_ALLOW_THREADS
+        rc = slc_gate_release_batch(ctrl->gate, toks, n_active, &released);
+        Py_END_ALLOW_THREADS
+    }
+
+    /* Phase 3: Restore unprocessed suffix tokens on error so active leases never leak. */
+    if (rc != SLC_OK && released < n_active) {
+        size_t restore_start = (rc == SLC_ERR_INVALID_ARG) ? (released + 1u) : released;
+        for (size_t i = restore_start; i < n_active; ++i) {
+            uint64_t expected = UINT64_C(0);
+            (void)atomic_compare_exchange_strong_explicit(
+                &objs[i]->token, &expected, (uint64_t)toks[i],
+                memory_order_release, memory_order_relaxed);
+        }
+    }
+
+    if (toks != stack_toks) PyMem_Free(toks);
+    if (objs != stack_objs) PyMem_Free(objs);
+    Py_DECREF(tup);
+    slc_py_guard_leave(&ctrl->guard);
+
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_gate_release_batch");
+    }
+    return PyLong_FromSize_t(released);
+}
+
 static PyMethodDef gate_methods[] = {
     {"acquire", SLC_PY_CFUNC(gate_acquire), METH_VARARGS | METH_KEYWORDS,
      "Blocking GIL-released byte lease acquire"},
     {"try_acquire", SLC_PY_CFUNC(gate_try_acquire), METH_VARARGS | METH_KEYWORDS,
      "Non-blocking byte lease probe (returns Lease or None)"},
+    {"release_batch", SLC_PY_CFUNC(gate_release_batch), METH_O,
+     "Single-lock batch release of Lease sequence -> released count (SLUICE_1.10)"},
     {"_acquire_async_cq", SLC_PY_CFUNC(gate_acquire_async_cq), METH_VARARGS | METH_KEYWORDS,
      "Internal CQ-backed async acquire returning (Lease, None) or (None, _OpBox)"},
     {"_wrap_lease", SLC_PY_CFUNC(gate_wrap_lease), METH_VARARGS,
@@ -1640,11 +1740,111 @@ static PyObject *lane_wrap_permit(PySluiceLane *self, PyObject *args) {
     return slc_py_permit_new(st, self->ctrl, &p);
 }
 
+static PyObject *lane_release_permit_batch(PySluiceLane *self, PyObject *arg) {
+    sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        return slc_py_set_closed_err(st, "ResourceLane is closed");
+    }
+
+    /* Immutable tuple snapshot: 3.13t-safe locking for mutable lists, O(1) for tuples,
+     * and guarantees every Permit in objs[] remains strongly referenced across GIL release. */
+    PyObject *tup = PySequence_Tuple(arg);
+    if (tup == NULL) {
+        slc_py_guard_leave(&ctrl->guard);
+        return NULL;
+    }
+    Py_ssize_t n = PyTuple_GET_SIZE(tup);
+    if (n == 0) {
+        Py_DECREF(tup);
+        slc_py_guard_leave(&ctrl->guard);
+        return PyLong_FromSize_t(0u);
+    }
+
+    /* Phase 1: Validate all elements before mutating any Permit token. */
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject *item = PyTuple_GET_ITEM(tup, i);
+        if (!PyObject_TypeCheck(item, st->permit_type)) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            PyErr_SetString(PyExc_TypeError, "permits must contain only sluice.Permit instances");
+            return NULL;
+        }
+        PySluicePermit *pm = (PySluicePermit *)item;
+        if (pm->lane_ctrl != NULL && pm->lane_ctrl != ctrl) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            PyErr_SetString(PyExc_ValueError, "Permit belongs to a different ResourceLane");
+            return NULL;
+        }
+    }
+
+    slc_permit_token_t stack_toks[64];
+    PySluicePermit *stack_objs[64];
+    slc_permit_token_t *toks = stack_toks;
+    PySluicePermit **objs = stack_objs;
+
+    if ((size_t)n > 64u) {
+        toks = (slc_permit_token_t *)PyMem_Malloc((size_t)n * sizeof(slc_permit_token_t));
+        objs = (PySluicePermit **)PyMem_Malloc((size_t)n * sizeof(PySluicePermit *));
+        if (toks == NULL || objs == NULL) {
+            if (toks != NULL && toks != stack_toks) PyMem_Free(toks);
+            if (objs != NULL && objs != stack_objs) PyMem_Free(objs);
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            return PyErr_NoMemory();
+        }
+    }
+
+    /* Phase 2: Atomically claim active tokens (idempotent on already-released permits). */
+    size_t n_active = 0u;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PySluicePermit *pm = (PySluicePermit *)PyTuple_GET_ITEM(tup, i);
+        uint64_t tok = atomic_exchange_explicit(&pm->token, UINT64_C(0), memory_order_acq_rel);
+        if (tok != UINT64_C(0)) {
+            toks[n_active] = (slc_permit_token_t)tok;
+            objs[n_active] = pm;
+            ++n_active;
+        }
+    }
+
+    size_t released = 0u;
+    slc_err_t rc = SLC_OK;
+    if (n_active > 0u) {
+        Py_BEGIN_ALLOW_THREADS
+        rc = slc_lane_release_permit_batch(ctrl->lane, toks, n_active, &released);
+        Py_END_ALLOW_THREADS
+    }
+
+    /* Phase 3: Restore unprocessed suffix tokens on error so active permits never leak. */
+    if (rc != SLC_OK && released < n_active) {
+        size_t restore_start = (rc == SLC_ERR_INVALID_ARG) ? (released + 1u) : released;
+        for (size_t i = restore_start; i < n_active; ++i) {
+            uint64_t expected = UINT64_C(0);
+            (void)atomic_compare_exchange_strong_explicit(
+                &objs[i]->token, &expected, (uint64_t)toks[i],
+                memory_order_release, memory_order_relaxed);
+        }
+    }
+
+    if (toks != stack_toks) PyMem_Free(toks);
+    if (objs != stack_objs) PyMem_Free(objs);
+    Py_DECREF(tup);
+    slc_py_guard_leave(&ctrl->guard);
+
+    if (rc != SLC_OK) {
+        return slc_py_set_err(st, rc, "slc_lane_release_permit_batch");
+    }
+    return PyLong_FromSize_t(released);
+}
+
 static PyMethodDef lane_methods[] = {
     {"try_acquire_permit", SLC_PY_CFUNC(lane_try_acquire_permit), METH_VARARGS | METH_KEYWORDS,
      "Non-blocking permit probe (returns Permit or None)"},
     {"acquire_permit", SLC_PY_CFUNC(lane_acquire_permit), METH_VARARGS | METH_KEYWORDS,
      "Blocking GIL-released Token-Mode permit acquire"},
+    {"release_permit_batch", SLC_PY_CFUNC(lane_release_permit_batch), METH_O,
+     "Single-lock batch release of Token-Mode Permit sequence -> released count (SLUICE_1.10)"},
     {"_acquire_permit_async_cq", SLC_PY_CFUNC(lane_acquire_permit_async_cq),
      METH_VARARGS | METH_KEYWORDS,
      "Internal CQ-backed async permit acquire returning (Permit, None) or (None, _OpBox)"},

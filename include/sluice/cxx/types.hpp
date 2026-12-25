@@ -294,6 +294,9 @@ enum class TraceDrainFlags : uint32_t {
     none          = 0u,
     more          = SLC_TRACE_DRAIN_FLAG_MORE,
     transient_gap = SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP,
+#if defined(SLC_TRACE_DRAIN_FLAG_OVERWRITTEN)
+    overwritten   = SLC_TRACE_DRAIN_FLAG_OVERWRITTEN,
+#endif
 };
 
 [[nodiscard]] constexpr TraceDrainFlags operator|(TraceDrainFlags lhs, TraceDrainFlags rhs) noexcept {

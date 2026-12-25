@@ -54,6 +54,8 @@ public:
                                    slc_op_t* out_op) noexcept;
 
     slc_err_t release_permit(slc_permit_token_t token) noexcept;
+    slc_err_t release_permit_batch(const slc_permit_token_t* tokens, size_t count,
+                                   size_t* out_released) noexcept;
     slc_err_t set_limit(uint32_t new_active_limit, uint32_t new_fast_reserve_k) noexcept;
 
     slc_err_t destroy() noexcept;

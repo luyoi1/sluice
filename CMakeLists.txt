@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice VERSION 1.2.0 LANGUAGES C CXX)
+project(sluice VERSION 1.3.0 LANGUAGES C CXX)
 
 # CMake 3.20 predates PROJECT_IS_TOP_LEVEL (added in 3.21).
 set(_sluice_is_top_level OFF)
@@ -103,7 +103,7 @@ if(SLUICE_BUILD_SHARED)
         sluice_apply_macos_test_hooks(sluice)
         set_target_properties(sluice PROPERTIES
             MACHO_COMPATIBILITY_VERSION 1.0.0
-            MACHO_CURRENT_VERSION 1.9.0
+            MACHO_CURRENT_VERSION 1.10.0
             INSTALL_NAME_DIR "@rpath"
             LINK_DEPENDS "${SLUICE_MACOS_EXP}"
         )
@@ -252,6 +252,12 @@ endif()
 # Opt-in modules (all OFF by default); must precede SluiceConfig.cmake generation
 # so SLUICE_ENABLED_MODULES is populated.
 add_subdirectory(modules)
+
+# Opt-in C++20 named modules (OFF by default); must precede install(EXPORT SluiceTargets).
+option(SLUICE_BUILD_CXX_MODULES "Build optional C++20 named modules (sluice, sluice.coro, ...)" OFF)
+if(SLUICE_BUILD_CXX_MODULES)
+    add_subdirectory(cxx_modules)
+endif()
 
 if(SLUICE_INSTALL)
     configure_package_config_file(

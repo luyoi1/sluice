@@ -16,7 +16,7 @@
 #include <string.h>
 
 typedef char pin_v110_major[(SLC_VERSION_MAJOR == 1u) ? 1 : -1];
-typedef char pin_v110_minor[(SLC_VERSION_MINOR == 2u) ? 1 : -1];
+typedef char pin_v110_minor[(SLC_VERSION_MINOR == 3u) ? 1 : -1];
 typedef char pin_v110_patch[(SLC_VERSION_PATCH == 0u) ? 1 : -1];
 
 #define C99_19_CHECK(cond)                                                     \
@@ -433,8 +433,8 @@ int main(void) {
     slc_engine_options_t eopts;
     slc_engine_t eng = NULL;
 
-    C99_19_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_9);
-    C99_19_CHECK(strcmp(SLC_VERSION_STRING, "1.2.0") == 0);
+    C99_19_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_10);
+    C99_19_CHECK(strcmp(SLC_VERSION_STRING, "1.3.0") == 0);
 
     C99_19_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
     eopts.compute_threads = 2u;

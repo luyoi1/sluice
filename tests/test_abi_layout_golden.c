@@ -303,9 +303,9 @@ static void print_row(const char* name, size_t sz, size_t al) {
 }
 
 int main(void) {
-    if (slc_abi_version() != SLC_ABI_VERSION_1_9) {
+    if (slc_abi_version() != SLC_ABI_VERSION_1_10) {
         fprintf(stderr, "Unexpected slc_abi_version()=0x%08x (expected 0x%08x)\n",
-                (unsigned)slc_abi_version(), (unsigned)SLC_ABI_VERSION_1_9);
+                (unsigned)slc_abi_version(), (unsigned)SLC_ABI_VERSION_1_10);
         return 1;
     }
 

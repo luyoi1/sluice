@@ -210,6 +210,7 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
         "trace_ring_capacity",
         "trace_init_mask",
         "enable_latency_hist",
+        "trace_overwrite_oldest",
         NULL
     };
     unsigned int compute_threads = 0u;
@@ -220,6 +221,7 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     unsigned int trace_cap = 0u;
     unsigned int trace_mask = 0u;
     int enable_latency = 0;
+    int trace_overwrite = 0;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     if (self->ctrl != NULL) {
@@ -228,7 +230,7 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     }
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "|InIIOIIp:Engine", kwlist,
+            args, kwds, "|InIIOIIpp:Engine", kwlist,
             &compute_threads,
             &worker_stack_bytes,
             &fast_slow_ratio,
@@ -236,7 +238,8 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
             &pin_obj,
             &trace_cap,
             &trace_mask,
-            &enable_latency)) {
+            &enable_latency,
+            &trace_overwrite)) {
         return -1;
     }
     if (worker_stack_bytes < 0) {
@@ -311,7 +314,8 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     opts.pin_cpu_count = pin_count;
     opts.trace_ring_capacity = trace_cap;
     opts.trace_init_mask = trace_mask;
-    opts.flags = enable_latency ? SLC_FLAG_LATENCY_HIST : 0u;
+    opts.flags = (enable_latency ? SLC_FLAG_LATENCY_HIST : 0u) |
+                 (trace_overwrite ? SLC_FLAG_TRACE_OVERWRITE_OLDEST : 0u);
 
     slc_engine_t eng = NULL;
     Py_BEGIN_ALLOW_THREADS

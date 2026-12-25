@@ -3,7 +3,7 @@
 > **Date**: 2026-12-25  
 > **Host**: `Linux-6.18.65-x86_64-with-glibc2.39` (`x86_64`, `4` container vCPUs)  
 > **Raw Artifacts**: `/tmp/sluice-heavy-diag/{core_1e.json,cross_lib_smoke.json,suspense_a_net.json,suspense_b_suite1.json,diag_v111_summary.json}`  
-> **Reproducibility**: All numbers below were collected under `@verify-heavy` exclusive lock in a single contiguous host window (`2026-12-25T02:58:29Z`). Every metric cites its exact command and raw JSON field path.
+> **Reproducibility**: All numbers below were collected in an isolated single-job run in a single contiguous host window (`2026-12-25T02:58:29Z`). Every metric cites its exact command and raw JSON field path.
 
 ---
 

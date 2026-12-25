@@ -2,6 +2,7 @@
 
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
 
+pub mod committer_raw;
 pub mod error;
 pub mod future;
 pub mod owned;
@@ -14,6 +15,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use committer_raw::{BatchScratch, OrderedCommitterRaw};
 pub use error::{EngineCloseError, Result, SluiceError, SubmitError};
 pub use future::{GateAcquireFuture, LaneRunFuture, TimerSleepFuture};
 pub use owned::{OpAttrs, OwnedGateAcquireFuture, OwnedLease, OwnedPermit};
@@ -24,16 +26,17 @@ pub use sluice_sys::{
     slc_cq_stats_t as CqStats, slc_engine_stats_t as EngineStats, slc_gate_stats_t as GateStats,
     slc_group_stats_t as GroupStats, slc_lane_stats_t as LaneStats,
     slc_latency_hist_t as LatencyHist, slc_trace_event_t as TraceEvent, slc_window_watch_token_t,
-    SLC_ABI_VERSION_1_7, SLC_ABI_VERSION_1_8, SLC_ABI_VERSION_1_9,
+    SLC_ABI_VERSION_1_10, SLC_ABI_VERSION_1_7, SLC_ABI_VERSION_1_8, SLC_ABI_VERSION_1_9,
     SLC_COMMITTER_WATCH_NEXT_ADVANCE, SLC_CQ_EVENT_COMMITTER_WINDOW, SLC_CQ_EVENT_GROUP_DRAINED,
-    SLC_LANE_PRIO_DEFAULT, SLC_TRACE_DRAIN_FLAG_MORE, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP,
-    SLC_TRACE_MASK_ALL, SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
+    SLC_FLAG_TRACE_OVERWRITE_OLDEST, SLC_LANE_PRIO_DEFAULT, SLC_TRACE_DRAIN_FLAG_MORE,
+    SLC_TRACE_DRAIN_FLAG_OVERWRITTEN, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP, SLC_TRACE_MASK_ALL,
+    SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
     SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_MASK_GATE, SLC_TRACE_MASK_LANE, SLC_TRACE_MASK_NONE,
     SLC_TRACE_MASK_WAIT_DIAG,
 };
 use sluice_sys::*;
 
-/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_9`).
+/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_10`).
 #[inline]
 pub fn abi_version() -> u32 {
     unsafe { slc_abi_version() }
@@ -132,6 +135,9 @@ pub struct EngineOptions {
     pub trace_ring_capacity: u32,
     pub trace_init_mask: u32,
     pub enable_latency_hist: bool,
+    /// `SLUICE_1.10`: flight-recorder overwrite-oldest mode for TraceRing
+    /// (requires `trace_ring_capacity > 0`).
+    pub trace_overwrite_oldest: bool,
 }
 
 /// Result of [`Engine::drain_trace`].
@@ -171,6 +177,9 @@ impl Engine {
         if opts.enable_latency_hist {
             raw_opts.flags |= SLC_FLAG_LATENCY_HIST;
         }
+        if opts.trace_overwrite_oldest {
+            raw_opts.flags |= SLC_FLAG_TRACE_OVERWRITE_OLDEST;
+        }
         let mut raw: slc_engine_t = ptr::null_mut();
         error::check(unsafe { slc_engine_create(&raw_opts, &mut raw) })?;
         Ok(Self {
@@ -186,7 +195,6 @@ impl Engine {
         self.inner.raw
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn inner(&self) -> &Arc<EngineInner> {
         &self.inner

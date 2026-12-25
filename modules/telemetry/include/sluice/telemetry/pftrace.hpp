@@ -37,6 +37,10 @@ inline constexpr uint8_t kVirtualPrimCircuitBreaker = 131u;
 inline constexpr uint8_t kVirtualPrimRetryBudget    = 132u;
 inline constexpr uint8_t kVirtualPrimGcraLimiter    = 133u;
 inline constexpr uint8_t kVirtualPrimAdaptiveCtrl   = 134u;
+inline constexpr uint8_t kVirtualPrimCodel          = 135u;
+inline constexpr uint8_t kVirtualPrimHedge          = 136u;
+inline constexpr uint8_t kVirtualPrimIpcRing        = 137u;
+inline constexpr uint8_t kVirtualPrimWfq            = 138u;
 
 inline uint64_t mix64(uint64_t v) noexcept {
     v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -79,7 +83,7 @@ inline uint64_t counter_uuid(uint8_t prim, uint32_t obj_id, uint32_t counter_idx
 }
 
 // Positive 31-bit logical ThreadDescriptor.tid.
-// Known primitives map injectively into [1..13] << 27 | obj_id for obj_id < 2^27 (zero LSB aliasing);
+// Known primitives map injectively into [1..17] << 26 | obj_id for obj_id < 2^26 (zero LSB aliasing);
 // higher obj_id or unknown primitives hash into disjoint range [0x78000001, 0x7FFFFFFF].
 inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
     uint32_t compact = 0u;
@@ -97,10 +101,14 @@ inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
         case kVirtualPrimRetryBudget:    compact = 11u; break;
         case kVirtualPrimGcraLimiter:    compact = 12u; break;
         case kVirtualPrimAdaptiveCtrl:   compact = 13u; break;
+        case kVirtualPrimCodel:          compact = 14u; break;
+        case kVirtualPrimHedge:          compact = 15u; break;
+        case kVirtualPrimIpcRing:        compact = 16u; break;
+        case kVirtualPrimWfq:            compact = 17u; break;
         default:                         compact = 0u; break;
     }
-    if (compact != 0u && obj_id < (uint32_t{1u} << 27u)) {
-        return (compact << 27u) | obj_id;
+    if (compact != 0u && obj_id < (uint32_t{1u} << 26u)) {
+        return (compact << 26u) | obj_id;
     }
     const uint64_t h = mix64((safe_prim_u64(prim) << 32u) | static_cast<uint64_t>(obj_id));
     uint32_t lo = static_cast<uint32_t>(h & 0x07FFFFFFu);
@@ -195,6 +203,10 @@ inline std::string_view prim_name(uint8_t prim) noexcept {
         case kVirtualPrimRetryBudget:    return "RetryBudget";
         case kVirtualPrimGcraLimiter:    return "GcraRateLimiter";
         case kVirtualPrimAdaptiveCtrl:   return "AdaptiveController";
+        case kVirtualPrimCodel:          return "CodelShedder";
+        case kVirtualPrimHedge:          return "HedgeController";
+        case kVirtualPrimIpcRing:        return "IpcShmRing";
+        case kVirtualPrimWfq:            return "WeightedFairQuota";
         default:                         return "Unknown";
     }
 }

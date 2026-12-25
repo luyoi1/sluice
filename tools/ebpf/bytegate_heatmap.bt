@@ -1,0 +1,83 @@
+#!/usr/bin/env bpftrace
+/*
+ * Sluice ByteGate & ResourceLane Backpressure Heatmap (eBPF Diagnostic Pack)
+ *
+ * Offline, zero-runtime-dependency bpftrace script attaching strictly to Sluice's
+ * opt-in .note.stapsdt USDT control-plane probes (built with -DSLUICE_ENABLE_USDT=ON,
+ * provider `sluice`, zero writable _semaphore globals).
+ *
+ * Usage:
+ *   sudo bpftrace tools/ebpf/bytegate_heatmap.bt /path/to/libsluice.so.1
+ *   sudo bpftrace tools/ebpf/bytegate_heatmap.bt /path/to/static_sluice_binary
+ *
+ * Core USDT probe signatures (src/core/{byte_gate,resource_lane}.cc):
+ *   sluice:gate_overloaded(obj_id, lane_class, eff_bytes, queued_ops)
+ *   sluice:gate_budget_changed(obj_id, total_bytes, fast_reserve_bytes)
+ *   sluice:lane_overloaded(obj_id, lane_class)
+ *   sluice:lane_limit_changed(obj_id, active_limit_k, fast_reserve_k)
+ *   sluice:deadline_exceeded(prim_kind, obj_id, cancel_src_or_tag)
+ *     prim_kind (include/sluice/sluice_c.h):
+ *       2 = SLC_TRACE_PRIM_GATE, 3 = SLC_TRACE_PRIM_LANE, 6 = SLC_TRACE_PRIM_TIMER
+ */
+
+BEGIN
+{
+    printf("Tracing Sluice ByteGate/ResourceLane USDT probes on %s ... Hit Ctrl-C to end.\n", str($1));
+}
+
+usdt:$1:sluice:gate_overloaded
+{
+    @gate_overload_count[pid, arg0, arg1] = count();
+    @gate_overload_bytes[arg0, arg1] = hist(arg2);
+    @gate_overload_qdepth[arg0] = hist(arg3);
+}
+
+usdt:$1:sluice:gate_budget_changed
+{
+    time("[%H:%M:%S] ");
+    printf("pid=%d gate_budget_changed obj=%llu total_bytes=%llu fast_reserve_bytes=%llu\n",
+           pid, arg0, arg1, arg2);
+    @gate_budget_changes[arg0] = count();
+}
+
+usdt:$1:sluice:lane_overloaded
+{
+    @lane_overload_count[pid, arg0, arg1] = count();
+}
+
+usdt:$1:sluice:lane_limit_changed
+{
+    time("[%H:%M:%S] ");
+    printf("pid=%d lane_limit_changed obj=%llu active_limit_k=%llu fast_reserve_k=%llu\n",
+           pid, arg0, arg1, arg2);
+    @lane_limit_changes[arg0] = count();
+}
+
+usdt:$1:sluice:deadline_exceeded
+/arg0 == 2 || arg0 == 3/
+{
+    @wait_deadline_exceeded[pid, arg0, arg1] = count();
+}
+
+interval:s:5
+{
+    printf("\n--- Sluice ByteGate/Lane 5s Snapshot (");
+    time("%H:%M:%S");
+    printf(") ---\n");
+    print(@gate_overload_count);
+    print(@lane_overload_count);
+    print(@wait_deadline_exceeded);
+    print(@gate_overload_bytes);
+}
+
+END
+{
+    printf("\n=== Sluice ByteGate/Lane Final Summary ===\n");
+    print(@gate_overload_count);
+    print(@gate_overload_bytes);
+    print(@gate_overload_qdepth);
+    print(@gate_budget_changes);
+    print(@lane_overload_count);
+    print(@lane_limit_changes);
+    print(@wait_deadline_exceeded);
+}

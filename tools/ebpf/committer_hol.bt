@@ -1,0 +1,94 @@
+#!/usr/bin/env bpftrace
+/*
+ * Sluice OrderedCommitter HOL, Cancel Cascade & TraceRing Drop Monitor
+ *
+ * Offline, zero-runtime-dependency bpftrace script attaching strictly to Sluice's
+ * opt-in .note.stapsdt USDT control-plane probes (built with -DSLUICE_ENABLE_USDT=ON,
+ * provider `sluice`, zero writable _semaphore globals).
+ *
+ * Usage:
+ *   sudo bpftrace tools/ebpf/committer_hol.bt /path/to/libsluice.so.1
+ *   sudo bpftrace tools/ebpf/committer_hol.bt /path/to/static_sluice_binary
+ *
+ * Core USDT probe signatures (src/core/{ordered_committer,group_core,timer_core,priority_pool,trace_ring}.*):
+ *   sluice:committer_sink_error(obj_id, ordinal, err_code)
+ *   sluice:cancel_trigger(obj_id, next_ord, effective_reason, cancel_src)
+ *   sluice:deadline_exceeded(prim_kind, obj_id, cancel_src_or_tag)
+ *   sluice:trace_ring_drop(total_dropped, ring_capacity)
+ *   sluice:timer_armed(obj_id, deadline_ns, user_tag)
+ *   sluice:timer_fired(obj_id, user_tag, err_code)
+ *   sluice:timer_cancelled(obj_id, user_tag, cancel_src)
+ */
+
+BEGIN
+{
+    printf("Tracing Sluice OrderedCommitter HOL / Cancel / Timer USDT probes on %s ... Hit Ctrl-C to end.\n", str($1));
+}
+
+usdt:$1:sluice:committer_sink_error
+{
+    time("[%H:%M:%S] ");
+    printf("pid=%d committer_sink_error obj=%llu ord=%llu err=%lld\n",
+           pid, arg0, arg1, (int64)arg2);
+    @sink_errors[pid, arg0, (int64)arg2] = count();
+    @sink_error_ord_hist[arg0] = hist(arg1);
+}
+
+usdt:$1:sluice:cancel_trigger
+{
+    @cancel_triggers[pid, arg0, arg2, arg3] = count();
+    @cancel_next_ord[arg0] = hist(arg1);
+}
+
+usdt:$1:sluice:deadline_exceeded
+{
+    @deadline_exceeded[pid, arg0, arg1] = count();
+}
+
+usdt:$1:sluice:trace_ring_drop
+{
+    time("[%H:%M:%S] ");
+    printf("pid=%d trace_ring_drop total_dropped=%llu cap=%llu\n",
+           pid, arg0, arg1);
+    @trace_drops[pid] = max(arg0);
+}
+
+usdt:$1:sluice:timer_armed
+{
+    @timers_armed[pid, arg0] = count();
+}
+
+usdt:$1:sluice:timer_fired
+{
+    @timers_fired[pid, arg0] = count();
+}
+
+usdt:$1:sluice:timer_cancelled
+{
+    @timers_cancelled[pid, arg0, arg2] = count();
+}
+
+interval:s:5
+{
+    printf("\n--- Sluice Committer/Cancel/Timer 5s Snapshot (");
+    time("%H:%M:%S");
+    printf(") ---\n");
+    print(@sink_errors);
+    print(@cancel_triggers);
+    print(@deadline_exceeded);
+    print(@trace_drops);
+}
+
+END
+{
+    printf("\n=== Sluice Committer HOL & Cancel Final Summary ===\n");
+    print(@sink_errors);
+    print(@sink_error_ord_hist);
+    print(@cancel_triggers);
+    print(@cancel_next_ord);
+    print(@deadline_exceeded);
+    print(@trace_drops);
+    print(@timers_armed);
+    print(@timers_fired);
+    print(@timers_cancelled);
+}

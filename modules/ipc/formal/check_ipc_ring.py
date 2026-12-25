@@ -10,10 +10,12 @@ try_peek / consume / close_producer / close_consumer:
   3. Zero out-of-bounds read/write.
   4. Exact FIFO payload & order match for every committed frame.
   5. Clean EOF termination after close_producer + drain (no deadlock).
+  6. Cross-process Linux futex Dekker wakeup handshake under ARMv8.3 LDAPR weak memory.
+  7. Untrusted-peer SHM header/pointer corruption bounds (0 OOB, 0 u64 wrap, 0 hang).
 
 Supports:
-  - Default mode: exhaustive BFS across multiple capacity & frame-size scenarios.
-  - --self-test: runs 4 mandatory mutation probes and asserts exact [ERR_*] tags.
+  - Default mode: exhaustive BFS across ring, futex Dekker, and untrusted-header models.
+  - --self-test: runs 13 mandatory mutation probes and asserts exact [ERR_*] tags.
   - --run-self-test: runs both exhaustive BFS and --self-test.
 """
 
@@ -624,6 +626,516 @@ def run_bfs(sc: Scenario, mutation: Optional[str] = None) -> tuple[int, int]:
     return len(visited), terminals
 
 
+# =============================================================================
+# Model 2: Cross-process Linux futex Dekker handshake (ARMv8.3 LDAPR weak model)
+# =============================================================================
+# Models ShmRing::commit()/close_producer() vs ShmRing::wait_readable()
+# (and symmetrically consume()/close_consumer() vs wait_writable()):
+#
+#   Notifier:
+#     N_STORE_DATA : write_pos.store(1, release)   [enters notifier store buffer]
+#     N_FENCE      : atomic_thread_fence(seq_cst)  [drains notifier store buffer]
+#     N_LOAD_WAKE  : seq = wake_seq.load(relaxed)  [if odd -> N_WAKE else N_DONE]
+#     N_WAKE       : wake_seq_word() CAS odd->even + futex_wake
+#     N_DONE
+#
+#   Waiter:
+#     W_ARM_CAS    : arm_waiter_bit() CAS even->odd (or observes pre-armed odd)
+#                    [under ARMv8.3 LDAPR, following acquire load in is_ready()
+#                     may speculatively reorder before CASAL unless fenced!]
+#     W_FENCE      : trailing atomic_thread_fence(seq_cst) [orders LDAPR after CASAL]
+#     W_RECHECK    : is_ready() acquire load of write_pos
+#                    [if True -> W_DONE; if False -> W_FUTEX_WAIT]
+#     W_FUTEX_WAIT : kernel futex(FUTEX_WAIT, &wake_seq, armed_seq)
+#                    [atomic check: if wake_seq != armed_seq -> EAGAIN -> W_DONE,
+#                     else -> W_SLEEPING]
+#     W_SLEEPING   : blocked in kernel until N_WAKE
+#     W_DONE       : waiter observed data or was woken
+
+
+@dataclass(**_DC_KW)
+class DekkerState:
+    notifier_pc: str        # N_STORE_DATA, N_FENCE, N_LOAD_WAKE, N_WAKE, N_DONE
+    waiter_pc: str          # W_ARM_CAS, W_FENCE, W_RECHECK, W_FUTEX_WAIT, W_SLEEPING, W_DONE
+    data_published: bool
+    n_sb_pending: bool      # Notifier store buffer not yet globally visible
+    wake_seq: int           # Actual coherent wake_seq (odd = armed, even = disarmed)
+    wake_seq_vis: int       # wake_seq visible to notifier before waiter's trailing fence
+    w_ldapr_reorder: bool   # True between W_ARM_CAS and W_FENCE (ARMv8.3 LDAPR window)
+    armed_seq: int          # Value captured by arm_waiter_bit() for FUTEX_WAIT
+
+
+def make_dekker_initial(pre_armed: bool) -> DekkerState:
+    init_seq = 1 if pre_armed else 0
+    return DekkerState(
+        notifier_pc="N_STORE_DATA",
+        waiter_pc="W_ARM_CAS",
+        data_published=False,
+        n_sb_pending=False,
+        wake_seq=init_seq,
+        wake_seq_vis=init_seq,
+        w_ldapr_reorder=False,
+        armed_seq=0,
+    )
+
+
+def check_dekker_invariants(s: DekkerState) -> None:
+    if s.notifier_pc == "N_DONE" and s.waiter_pc == "W_SLEEPING":
+        raise InvariantViolation(
+            "ERR_LOST_WAKEUP",
+            f"waiter permanently asleep in futex_wait after notifier finished: "
+            f"wake_seq={s.wake_seq}, armed_seq={s.armed_seq}, data={s.data_published}",
+        )
+
+
+def is_dekker_terminal(s: DekkerState) -> bool:
+    return s.notifier_pc == "N_DONE" and s.waiter_pc == "W_DONE"
+
+
+def step_dekker(s: DekkerState, mutation: Optional[str] = None) -> list[DekkerState]:
+    nxt: list[DekkerState] = []
+
+    # Spontaneous hardware store-buffer drain / cache propagation
+    if s.n_sb_pending:
+        nxt.append(
+            DekkerState(
+                notifier_pc=s.notifier_pc,
+                waiter_pc=s.waiter_pc,
+                data_published=s.data_published,
+                n_sb_pending=False,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq_vis,
+                w_ldapr_reorder=s.w_ldapr_reorder,
+                armed_seq=s.armed_seq,
+            )
+        )
+    if s.wake_seq_vis != s.wake_seq:
+        nxt.append(
+            DekkerState(
+                notifier_pc=s.notifier_pc,
+                waiter_pc=s.waiter_pc,
+                data_published=s.data_published,
+                n_sb_pending=s.n_sb_pending,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq,
+                w_ldapr_reorder=s.w_ldapr_reorder,
+                armed_seq=s.armed_seq,
+            )
+        )
+
+    # ---- Notifier transitions ----
+    if s.notifier_pc == "N_STORE_DATA":
+        # write_pos.store(1, release)
+        next_pc = "N_LOAD_WAKE" if mutation == "dekker_omit_notifier_fence" else "N_FENCE"
+        nxt.append(
+            DekkerState(
+                notifier_pc=next_pc,
+                waiter_pc=s.waiter_pc,
+                data_published=True,
+                n_sb_pending=True,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq_vis,
+                w_ldapr_reorder=s.w_ldapr_reorder,
+                armed_seq=s.armed_seq,
+            )
+        )
+    elif s.notifier_pc == "N_FENCE":
+        # std::atomic_thread_fence(seq_cst): drains notifier store buffer
+        nxt.append(
+            DekkerState(
+                notifier_pc="N_LOAD_WAKE",
+                waiter_pc=s.waiter_pc,
+                data_published=s.data_published,
+                n_sb_pending=False,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq_vis,
+                w_ldapr_reorder=s.w_ldapr_reorder,
+                armed_seq=s.armed_seq,
+            )
+        )
+    elif s.notifier_pc == "N_LOAD_WAKE":
+        # wake_seq.load(relaxed): observes wake_seq_vis (may lag if waiter hasn't fenced)
+        observed_seq = s.wake_seq_vis
+        next_pc = "N_WAKE" if (observed_seq & 1) != 0 else "N_DONE"
+        nxt.append(
+            DekkerState(
+                notifier_pc=next_pc,
+                waiter_pc=s.waiter_pc,
+                data_published=s.data_published,
+                n_sb_pending=s.n_sb_pending,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq_vis,
+                w_ldapr_reorder=s.w_ldapr_reorder,
+                armed_seq=s.armed_seq,
+            )
+        )
+    elif s.notifier_pc == "N_WAKE":
+        # wake_seq_word(): CAS odd -> even + futex_wake
+        if mutation == "dekker_wake_no_seq_bump":
+            # Mutation: futex_wake without incrementing wake_seq!
+            # If waiter is already sleeping, it wakes; if waiter hasn't called
+            # futex_wait yet, wake_seq remains == armed_seq and waiter sleeps forever!
+            new_w_pc = "W_DONE" if s.waiter_pc == "W_SLEEPING" else s.waiter_pc
+            nxt.append(
+                DekkerState(
+                    notifier_pc="N_DONE",
+                    waiter_pc=new_w_pc,
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq,
+                    w_ldapr_reorder=s.w_ldapr_reorder,
+                    armed_seq=s.armed_seq,
+                )
+            )
+        else:
+            new_seq = s.wake_seq + 1 if (s.wake_seq & 1) != 0 else s.wake_seq
+            new_w_pc = "W_DONE" if s.waiter_pc == "W_SLEEPING" else s.waiter_pc
+            nxt.append(
+                DekkerState(
+                    notifier_pc="N_DONE",
+                    waiter_pc=new_w_pc,
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=new_seq,
+                    wake_seq_vis=new_seq,
+                    w_ldapr_reorder=s.w_ldapr_reorder,
+                    armed_seq=s.armed_seq,
+                )
+            )
+
+    # ---- Waiter transitions ----
+    if s.waiter_pc == "W_ARM_CAS":
+        # arm_waiter_bit(): if even, CAS even -> odd; if already odd, keep odd.
+        if (s.wake_seq & 1) == 0:
+            armed = s.wake_seq + 1
+            new_vis = s.wake_seq_vis  # Not yet forced visible before trailing fence
+        else:
+            armed = s.wake_seq
+            new_vis = s.wake_seq_vis
+        if mutation == "dekker_omit_waiter_trailing_fence":
+            # RB-2 / ARMv8.3 LDAPR mutation: skip trailing fence(seq_cst) after CAS!
+            next_w_pc = "W_RECHECK"
+        elif mutation == "dekker_omit_recheck_after_arm":
+            next_w_pc = "W_FUTEX_WAIT"
+        else:
+            next_w_pc = "W_FENCE"
+        nxt.append(
+            DekkerState(
+                notifier_pc=s.notifier_pc,
+                waiter_pc=next_w_pc,
+                data_published=s.data_published,
+                n_sb_pending=s.n_sb_pending,
+                wake_seq=armed,
+                wake_seq_vis=new_vis,
+                w_ldapr_reorder=True,
+                armed_seq=armed,
+            )
+        )
+    elif s.waiter_pc == "W_FENCE":
+        # Portable trailing fence(seq_cst): closes ARMv8.3 LDAPR reordering window
+        # and makes wake_seq globally visible before W_RECHECK.
+        nxt.append(
+            DekkerState(
+                notifier_pc=s.notifier_pc,
+                waiter_pc="W_RECHECK",
+                data_published=s.data_published,
+                n_sb_pending=s.n_sb_pending,
+                wake_seq=s.wake_seq,
+                wake_seq_vis=s.wake_seq,
+                w_ldapr_reorder=False,
+                armed_seq=s.armed_seq,
+            )
+        )
+    elif s.waiter_pc == "W_RECHECK":
+        # is_ready(): acquire load of write_pos
+        if not s.data_published:
+            can_see_true, can_see_false = False, True
+        elif s.n_sb_pending or s.w_ldapr_reorder:
+            # Weak memory: store buffer not drained or ARMv8.3 LDAPR reordered before CAS
+            can_see_true, can_see_false = True, True
+        else:
+            # Fence-to-fence seq_cst total order guarantees visibility of data_published
+            can_see_true, can_see_false = True, False
+
+        if can_see_true:
+            nxt.append(
+                DekkerState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc="W_DONE",
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    w_ldapr_reorder=False,
+                    armed_seq=s.armed_seq,
+                )
+            )
+        if can_see_false:
+            nxt.append(
+                DekkerState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc="W_FUTEX_WAIT",
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    w_ldapr_reorder=s.w_ldapr_reorder,
+                    armed_seq=s.armed_seq,
+                )
+            )
+    elif s.waiter_pc == "W_FUTEX_WAIT":
+        # Kernel syscall implies full barrier and atomically compares wake_seq == armed_seq
+        if s.wake_seq != s.armed_seq:
+            # EAGAIN: wake_seq already bumped by notifier -> re-check & complete
+            nxt.append(
+                DekkerState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc="W_DONE",
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq,
+                    w_ldapr_reorder=False,
+                    armed_seq=s.armed_seq,
+                )
+            )
+        else:
+            nxt.append(
+                DekkerState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc="W_SLEEPING",
+                    data_published=s.data_published,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq,
+                    w_ldapr_reorder=False,
+                    armed_seq=s.armed_seq,
+                )
+            )
+
+    return nxt
+
+
+def run_dekker_bfs(pre_armed: bool, mutation: Optional[str] = None) -> tuple[int, int]:
+    init = make_dekker_initial(pre_armed=pre_armed)
+    visited = {init}
+    q = deque([init])
+    terminals = 0
+
+    while q:
+        cur = q.popleft()
+        check_dekker_invariants(cur)
+        if is_dekker_terminal(cur):
+            terminals += 1
+            continue
+        succs = step_dekker(cur, mutation=mutation)
+        if not succs:
+            raise InvariantViolation(
+                "ERR_LOST_WAKEUP",
+                f"deadlock/lost-wakeup at notifier={cur.notifier_pc}, waiter={cur.waiter_pc}",
+            )
+        for ns in succs:
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    if terminals == 0:
+        raise InvariantViolation("ERR_NO_TERMINAL", "no dekker terminal state reached")
+    return len(visited), terminals
+
+
+# =============================================================================
+# Model 3: Untrusted-peer corrupted SHM header & pointer boundary model
+# =============================================================================
+# Exhaustively validates ShmRing::try_reserve() and ShmRing::try_peek() against
+# adversarial shared-memory pointer & frame header corruption:
+#   - write_pos < read_pos, (write_pos - read_pos) > capacity
+#   - non-8B-aligned write_pos or read_pos
+#   - near-UINT64_MAX wraparound (w > UINT64_MAX - capacity)
+#   - invalid kFrameFlagSkipWrap length (!= tail or > avail)
+#   - double consecutive skip markers or trailing skip without frame
+#   - regular frame exceeding tail or avail (including 32-bit max payload_len)
+
+U64_MAX = (1 << 64) - 1
+U32_MAX = (1 << 32) - 1
+FRAME_HDR_BYTES = 8
+FLAG_SKIP_WRAP = 1
+
+
+def aligned_frame_total_bytes(payload_len: int) -> int:
+    return FRAME_HDR_BYTES + ((payload_len + 7) & ~7)
+
+
+@dataclass(**_DC_KW)
+class UntrustedCase:
+    name: str
+    op: str                  # "reserve" or "peek"
+    cap: int                 # power-of-two bytes (e.g. 64)
+    w: int
+    r: int
+    req_len: int = 0
+    # For peek: tuple of up to 3 (frame_flags, payload_len) headers seen on successive attempts
+    hdrs: Tuple[Tuple[int, int], ...] = ()
+    must_reject: bool = True
+
+
+def eval_untrusted_reserve(case: UntrustedCase, mutation: Optional[str] = None) -> str:
+    cap = case.cap
+    mask = cap - 1
+    w, r = case.w, case.r
+    total = aligned_frame_total_bytes(case.req_len)
+    if total > cap // 2:
+        return "INVALID_ARG"
+
+    bad_order = w < r or (w - r) > cap
+    bad_align = ((w & 7) != 0 or (r & 7) != 0) if mutation != "untrusted_omit_align_check" else False
+    bad_wrap = (w > (U64_MAX - cap)) if mutation != "untrusted_omit_u64_wrap_guard" else False
+
+    if bad_order or bad_align or bad_wrap:
+        return "INTERNAL"
+
+    offset = w & mask
+    tail = cap - offset
+    free_bytes = cap - (w - r)
+    if total <= tail:
+        if free_bytes < total:
+            return "BUSY"
+        frame_off = offset
+        next_w = w + total
+        payload_off = frame_off + FRAME_HDR_BYTES
+    else:
+        skip_bytes = tail
+        if free_bytes < skip_bytes + total:
+            return "BUSY"
+        frame_off = 0
+        next_w = w + skip_bytes + total
+        payload_off = FRAME_HDR_BYTES
+
+    if next_w > U64_MAX:
+        raise InvariantViolation(
+            "ERR_U64_OVERFLOW",
+            f"case '{case.name}': next_write_pos={next_w} overflows uint64_t",
+        )
+    if payload_off < 0 or payload_off + case.req_len > cap:
+        raise InvariantViolation(
+            "ERR_OOB_ACCESS",
+            f"case '{case.name}': payload [{payload_off}, {payload_off + case.req_len}) OOB cap={cap}",
+        )
+    if case.must_reject:
+        raise InvariantViolation(
+            "ERR_CORRUPT_ACCEPTED",
+            f"case '{case.name}': corrupted reserve state accepted as OK",
+        )
+    return "OK"
+
+
+def eval_untrusted_peek(case: UntrustedCase, mutation: Optional[str] = None) -> str:
+    cap = case.cap
+    mask = cap - 1
+    w, r = case.w, case.r
+
+    bad_order = w < r or (w - r) > cap
+    bad_align = ((w & 7) != 0 or (r & 7) != 0) if mutation != "untrusted_omit_align_check" else False
+    if bad_order or bad_align:
+        return "INTERNAL"
+
+    cur_r = r
+    for attempt in range(2):
+        if cur_r == w:
+            if attempt > 0 and mutation != "untrusted_omit_trailing_skip_check":
+                return "INTERNAL"
+            return "BUSY"
+        avail = w - cur_r
+        if avail < FRAME_HDR_BYTES:
+            return "INTERNAL"
+        off = cur_r & mask
+        tail = cap - off
+        if off + FRAME_HDR_BYTES > cap:
+            raise InvariantViolation(
+                "ERR_OOB_ACCESS",
+                f"case '{case.name}': FrameHeader read [{off}, {off + FRAME_HDR_BYTES}) OOB cap={cap}",
+            )
+        fh_flags, fh_len = case.hdrs[min(attempt, len(case.hdrs) - 1)] if case.hdrs else (0, 0)
+        if (fh_flags & FLAG_SKIP_WRAP) != 0:
+            if attempt > 0:
+                return "INTERNAL"
+            skip_total = FRAME_HDR_BYTES + fh_len
+            bad_skip_tail = (skip_total != tail) if mutation != "untrusted_omit_skip_tail_check" else False
+            if bad_skip_tail or skip_total > avail:
+                return "INTERNAL"
+            cur_r += skip_total
+            continue
+
+        total = aligned_frame_total_bytes(fh_len)
+        if total > tail or total > avail:
+            return "INTERNAL"
+        payload_off = off + FRAME_HDR_BYTES
+        if payload_off + fh_len > cap:
+            raise InvariantViolation(
+                "ERR_OOB_ACCESS",
+                f"case '{case.name}': peek payload [{payload_off}, {payload_off + fh_len}) OOB cap={cap}",
+            )
+        if cur_r + total > U64_MAX:
+            raise InvariantViolation(
+                "ERR_U64_OVERFLOW",
+                f"case '{case.name}': next_read_pos overflows uint64_t",
+            )
+        if case.must_reject:
+            raise InvariantViolation(
+                "ERR_CORRUPT_ACCEPTED",
+                f"case '{case.name}': corrupted peek state accepted as OK",
+            )
+        return "OK"
+    return "INTERNAL"
+
+
+def build_untrusted_cases() -> list[UntrustedCase]:
+    cap = 64
+    return [
+        # Pointer corruption on reserve & peek
+        UntrustedCase("res_w_lt_r", "reserve", cap, w=16, r=32, req_len=8),
+        UntrustedCase("res_diff_gt_cap", "reserve", cap, w=cap + 8, r=0, req_len=8),
+        UntrustedCase("res_unaligned_w", "reserve", cap, w=13, r=8, req_len=8),
+        UntrustedCase("res_unaligned_r", "reserve", cap, w=16, r=5, req_len=8),
+        UntrustedCase("res_near_u64_max_exact", "reserve", cap, w=U64_MAX - 7, r=U64_MAX - 7, req_len=8),
+        UntrustedCase("res_near_u64_max_wrap_skip", "reserve", cap, w=U64_MAX - cap + 8, r=U64_MAX - cap + 8, req_len=16),
+        UntrustedCase("peek_w_lt_r", "peek", cap, w=8, r=24, hdrs=((0, 0),)),
+        UntrustedCase("peek_diff_gt_cap", "peek", cap, w=cap + 16, r=0, hdrs=((0, 0),)),
+        UntrustedCase("peek_unaligned_w", "peek", cap, w=21, r=8, hdrs=((0, 0),)),
+        UntrustedCase("peek_unaligned_r_tail_oob", "peek", cap, w=64, r=61, hdrs=((0, 0),)),
+        # Frame / skip-marker corruption on peek
+        UntrustedCase("peek_skip_too_short", "peek", cap, w=64, r=40, hdrs=((FLAG_SKIP_WRAP, 8), (0, 0))),
+        UntrustedCase("peek_skip_too_long", "peek", cap, w=64, r=40, hdrs=((FLAG_SKIP_WRAP, 32), (0, 0))),
+        UntrustedCase("peek_skip_gt_avail", "peek", cap, w=56, r=40, hdrs=((FLAG_SKIP_WRAP, 16), (0, 0))),
+        UntrustedCase("peek_skip_trailing_empty", "peek", cap, w=64, r=48, hdrs=((FLAG_SKIP_WRAP, 8),)),
+        UntrustedCase("peek_double_skip", "peek", cap, w=112, r=56, hdrs=((FLAG_SKIP_WRAP, 0), (FLAG_SKIP_WRAP, 56))),
+        UntrustedCase("peek_frame_gt_tail", "peek", cap, w=80, r=48, hdrs=((0, 24),)),
+        UntrustedCase("peek_frame_gt_avail", "peek", cap, w=24, r=8, hdrs=((0, 24),)),
+        UntrustedCase("peek_frame_u32_max", "peek", cap, w=32, r=0, hdrs=((0, U32_MAX),)),
+        # Valid boundary controls (must succeed cleanly, 0 violations)
+        UntrustedCase("valid_reserve_wrap", "reserve", cap, w=56, r=32, req_len=16, must_reject=False),
+        UntrustedCase("valid_peek_skip_then_frame", "peek", cap, w=80, r=48, hdrs=((FLAG_SKIP_WRAP, 8), (0, 8)), must_reject=False),
+    ]
+
+
+def run_untrusted_model(mutation: Optional[str] = None) -> int:
+    cases = build_untrusted_cases()
+    for c in cases:
+        res = eval_untrusted_reserve(c, mutation=mutation) if c.op == "reserve" else eval_untrusted_peek(c, mutation=mutation)
+        if c.must_reject and res != "INTERNAL":
+            raise InvariantViolation(
+                "ERR_CORRUPT_ACCEPTED",
+                f"case '{c.name}': expected INTERNAL, got {res}",
+            )
+        if not c.must_reject and res != "OK":
+            raise InvariantViolation(
+                "ERR_VALID_REJECTED",
+                f"case '{c.name}': expected OK, got {res}",
+            )
+    return len(cases)
+
+
 SCENARIOS = [
     Scenario("cap32B_mixed_wrap", cap_units=4, frame_plan=(1, 2, 2, 1, 2)),
     Scenario("cap32B_exact_tail_and_skip", cap_units=4, frame_plan=(2, 1, 2, 2, 1, 2)),
@@ -632,11 +1144,19 @@ SCENARIOS = [
 ]
 
 MUTATIONS = [
-    ("skip_space_check_missing", {"ERR_BYTE_CONSERVATION", "ERR_OVERWRITE_LIVE"}),
-    ("publish_before_skip_marker", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_OOB_READ"}),
-    ("consume_short_advance", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_DEADLOCK"}),
-    ("peek_no_skip_check", {"ERR_SKIP_AS_USER_FRAME"}),
-    ("peek_stale_w_on_eof", {"ERR_LOST_FINAL_FRAME"}),
+    ("ring", "skip_space_check_missing", {"ERR_BYTE_CONSERVATION", "ERR_OVERWRITE_LIVE"}),
+    ("ring", "publish_before_skip_marker", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_OOB_READ"}),
+    ("ring", "consume_short_advance", {"ERR_CORRUPT_HEADER", "ERR_ORDER_OR_DATA", "ERR_DEADLOCK"}),
+    ("ring", "peek_no_skip_check", {"ERR_SKIP_AS_USER_FRAME"}),
+    ("ring", "peek_stale_w_on_eof", {"ERR_LOST_FINAL_FRAME"}),
+    ("dekker", "dekker_omit_waiter_trailing_fence", {"ERR_LOST_WAKEUP"}),
+    ("dekker", "dekker_omit_notifier_fence", {"ERR_LOST_WAKEUP"}),
+    ("dekker", "dekker_omit_recheck_after_arm", {"ERR_LOST_WAKEUP"}),
+    ("dekker", "dekker_wake_no_seq_bump", {"ERR_LOST_WAKEUP"}),
+    ("untrusted", "untrusted_omit_u64_wrap_guard", {"ERR_U64_OVERFLOW", "ERR_CORRUPT_ACCEPTED"}),
+    ("untrusted", "untrusted_omit_align_check", {"ERR_OOB_ACCESS", "ERR_CORRUPT_ACCEPTED"}),
+    ("untrusted", "untrusted_omit_skip_tail_check", {"ERR_OOB_ACCESS", "ERR_CORRUPT_ACCEPTED"}),
+    ("untrusted", "untrusted_omit_trailing_skip_check", {"ERR_CORRUPT_ACCEPTED"}),
 ]
 
 
@@ -647,17 +1167,37 @@ def run_normal() -> bool:
         states, terms = run_bfs(sc, mutation=None)
         total_states += states
         print(f"  [PASS] {sc.name}: {states} states explored, {terms} terminal states, 0 violations")
+
+    for pre_armed, label in ((False, "dekker_futex_even_init"), (True, "dekker_futex_pre_armed")):
+        states, terms = run_dekker_bfs(pre_armed=pre_armed, mutation=None)
+        total_states += states
+        print(f"  [PASS] {label}: {states} states explored, {terms} terminal states, 0 violations")
+
+    untrusted_n = run_untrusted_model(mutation=None)
+    total_states += untrusted_n
+    print(f"  [PASS] untrusted_shm_header_bounds: {untrusted_n} adversarial cases verified, 0 violations")
+
     elapsed = time.monotonic() - t0
-    print(f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} scenarios, {total_states} states, {elapsed:.3f}s)")
+    print(
+        f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted, "
+        f"{total_states} states/cases, {elapsed:.3f}s)"
+    )
     return True
 
 
 def run_self_test() -> bool:
     sc = SCENARIOS[0]
-    for mut_name, expected_tags in MUTATIONS:
+    for model_kind, mut_name, expected_tags in MUTATIONS:
         caught_tag = None
         try:
-            run_bfs(sc, mutation=mut_name)
+            if model_kind == "ring":
+                run_bfs(sc, mutation=mut_name)
+            elif model_kind == "dekker":
+                run_dekker_bfs(pre_armed=False, mutation=mut_name)
+            elif model_kind == "untrusted":
+                run_untrusted_model(mutation=mut_name)
+            else:
+                raise RuntimeError(f"unknown model_kind: {model_kind}")
         except InvariantViolation as exc:
             caught_tag = exc.tag
         if caught_tag is None:

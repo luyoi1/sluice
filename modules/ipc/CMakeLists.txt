@@ -173,6 +173,22 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_ipc_bridge PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
     _sluice_ipc_set_win_dll_path(test_ipc_bridge)
 
+    # Dual-mode untrusted shared-memory fuzz target (standalone CTest + libFuzzer)
+    add_executable(test_ipc_fuzz_shm_ring fuzz/fuzz_shm_ring_untrusted.cc)
+    target_include_directories(test_ipc_fuzz_shm_ring PRIVATE
+        "${PROJECT_SOURCE_DIR}/tests/fuzz"
+    )
+    target_link_libraries(test_ipc_fuzz_shm_ring PRIVATE Sluice::ipc Threads::Threads)
+    set_target_properties(test_ipc_fuzz_shm_ring PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(test_ipc_fuzz_shm_ring PRIVATE ${_slc_ipc_test_opts})
+    add_test(NAME test_ipc_fuzz_shm_ring COMMAND test_ipc_fuzz_shm_ring)
+    set_tests_properties(test_ipc_fuzz_shm_ring PROPERTIES LABELS "mod_ipc" TIMEOUT 60)
+    _sluice_ipc_set_win_dll_path(test_ipc_fuzz_shm_ring)
+
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(

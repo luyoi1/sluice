@@ -227,8 +227,12 @@ public:
         fh.frame_flags = res.user_flags;
         std::memcpy(data_ + res.frame_offset, &fh, sizeof(fh));
 
-        hdr_->frames_committed.fetch_add(1u, std::memory_order_relaxed);
-        hdr_->bytes_committed.fetch_add(res.payload_len, std::memory_order_relaxed);
+        hdr_->frames_committed.store(
+            hdr_->frames_committed.load(std::memory_order_relaxed) + 1u,
+            std::memory_order_relaxed);
+        hdr_->bytes_committed.store(
+            hdr_->bytes_committed.load(std::memory_order_relaxed) + res.payload_len,
+            std::memory_order_relaxed);
         hdr_->write_pos.store(res.next_write_pos, std::memory_order_release);
         res.active = false;
 
@@ -322,8 +326,12 @@ public:
         if (SLUICE_IPC_UNLIKELY(!valid() || !fv.active)) {
             return;
         }
-        hdr_->frames_consumed.fetch_add(1u, std::memory_order_relaxed);
-        hdr_->bytes_consumed.fetch_add(fv.payload_len, std::memory_order_relaxed);
+        hdr_->frames_consumed.store(
+            hdr_->frames_consumed.load(std::memory_order_relaxed) + 1u,
+            std::memory_order_relaxed);
+        hdr_->bytes_consumed.store(
+            hdr_->bytes_consumed.load(std::memory_order_relaxed) + fv.payload_len,
+            std::memory_order_relaxed);
         hdr_->read_pos.store(fv.next_read_pos, std::memory_order_release);
         fv.active = false;
 

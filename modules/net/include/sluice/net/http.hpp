@@ -6,6 +6,7 @@
 #include <sluice/cxx/gate.hpp>
 #include <sluice/cxx/span.hpp>
 #include <sluice/cxx/timer.hpp>
+#include <sluice/net/bio_transport.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/drain.hpp>
 #include <sluice/net/leased_io.hpp>
@@ -783,8 +784,9 @@ struct ParsedHeaderOutcome {
 };
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+template <AsyncByteStream Stream>
 [[nodiscard]] inline cxx::coro::ExpectedTask<ParsedHeaderOutcome> read_headers_into_buf(
-    TcpStream& stream,
+    Stream& stream,
     std::byte* dst_base,
     std::size_t cap,
     std::size_t initial_len,
@@ -831,10 +833,10 @@ struct ParsedHeaderOutcome {
 }
 #endif
 
-template <typename Arena>
+template <typename Arena, AsyncByteStream Stream>
 [[nodiscard]] inline cxx::coro::ExpectedTask<ParsedHeaderOutcome> read_headers_into_buf(
     std::allocator_arg_t, Arena& /*arena*/,
-    TcpStream& stream,
+    Stream& stream,
     std::byte* dst_base,
     std::size_t cap,
     std::size_t initial_len,
@@ -919,6 +921,7 @@ template <typename Arena>
  *   - Inline response buffer (per conn_slot or shared for sequential handling)
  *   - SLUICE_1.7 TimerBackend (e.g. cxx::Timer& or cxx::EngineRef)
  */
+template <AsyncByteStream Stream = StreamSocket>
 class HttpEndpointServer {
 public:
     HttpEndpointServer(const HttpServerConfig& cfg,
@@ -1185,10 +1188,11 @@ public:
     co_return cxx::Status::ok();
 
     template <typename Arena, typename TimerBackendT,
-              std::size_t HeaderSlabBytes, std::size_t HeaderSlabs>
+              std::size_t HeaderSlabBytes, std::size_t HeaderSlabs,
+              AsyncByteStream ConnStream = TcpStream>
     [[nodiscard]] cxx::coro::StatusTask serve_connection(
         std::allocator_arg_t, Arena& arena,
-        TcpStream stream,
+        ConnStream stream,
         NetLoop& loop,
         cxx::GateRef gate,
         FixedSlabPool<HeaderSlabBytes, HeaderSlabs>& hdr_pool,
@@ -1201,7 +1205,7 @@ public:
                 std::allocator_arg, arena, cxx::Span<const IoVec>(iovs, iov_n),
                 cxx::coro::CancelToken{}),
             stream.async_write_all(std::allocator_arg, arena, ebuf, cxx::coro::CancelToken{}),
-            http_detail::read_headers_into_buf<Arena>(
+            http_detail::read_headers_into_buf(
                 std::allocator_arg, arena, stream, slab, hdr_cap, tail_len, allow_ka,
                 cxx::coro::CancelToken{}),
             http_detail::acquire_header_lease<Arena>(
@@ -1211,9 +1215,10 @@ public:
 
 #if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
     template <typename TimerBackendT,
-              std::size_t HeaderSlabBytes, std::size_t HeaderSlabs>
+              std::size_t HeaderSlabBytes, std::size_t HeaderSlabs,
+              AsyncByteStream ConnStream = TcpStream>
     [[nodiscard]] cxx::coro::StatusTask serve_connection(
-        TcpStream stream,
+        ConnStream stream,
         NetLoop& loop,
         cxx::GateRef gate,
         FixedSlabPool<HeaderSlabBytes, HeaderSlabs>& hdr_pool,
@@ -1225,7 +1230,7 @@ public:
             stream.async_writev_all(
                 cxx::Span<const IoVec>(iovs, iov_n), cxx::coro::CancelToken{}),
             stream.async_write_all(ebuf, cxx::coro::CancelToken{}),
-            http_detail::read_headers_into_buf(
+            http_detail::read_headers_into_buf<ConnStream>(
                 stream, slab, hdr_cap, tail_len, allow_ka, cxx::coro::CancelToken{}),
             http_detail::acquire_header_lease(
                 gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap), loop, acq_attrs))
@@ -1246,6 +1251,9 @@ private:
     mutable DrainCoordinator      own_drain_{};
     mutable std::atomic<uint32_t> active_conns_{0u};
 };
+
+HttpEndpointServer(const HttpServerConfig&, HttpHandlerFn, void*, DrainCoordinator* = nullptr)
+    -> HttpEndpointServer<StreamSocket>;
 
 } // namespace net
 } // namespace sluice

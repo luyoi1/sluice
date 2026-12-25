@@ -272,6 +272,16 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_net_cancel_close_stress COMMAND test_net_cancel_close_stress)
     set_tests_properties(test_net_cancel_close_stress PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
+    add_executable(test_net_bio_transport tests/test_net_bio_transport.cc)
+    _sluice_net_configure_exe(test_net_bio_transport)
+    add_test(NAME test_net_bio_transport COMMAND test_net_bio_transport)
+    set_tests_properties(test_net_bio_transport PROPERTIES LABELS "mod_net" TIMEOUT 60)
+
+    add_executable(test_net_v140_features tests/test_net_v140_features.cc)
+    _sluice_net_configure_exe(test_net_v140_features)
+    add_test(NAME test_net_v140_features COMMAND test_net_v140_features)
+    set_tests_properties(test_net_v140_features PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(test_net_io_uring_modern tests/test_net_io_uring_modern.cc)
         _sluice_net_configure_exe(test_net_io_uring_modern)

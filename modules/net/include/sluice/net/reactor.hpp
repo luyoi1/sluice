@@ -69,10 +69,15 @@ struct SocketApi {
     // UDP (SOCK_DGRAM) API
     SLUICE_NET_API static SocketResult create_udp(uint8_t family) noexcept;
     SLUICE_NET_API static cxx::Status  bind_udp(NativeSocket fd, SocketAddr local, const UdpOptions& opts, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  connect_udp(NativeSocket fd, SocketAddr peer, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> recvfrom_nonblock(
         NativeSocket fd, void* buf, std::size_t len, SocketAddr& out_peer, bool& out_truncated, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> sendto_nonblock(
         NativeSocket fd, const void* buf, std::size_t len, SocketAddr peer, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> recvmmsg_nonblock(
+        NativeSocket fd, UdpBatchPacket* pkts, std::size_t max_pkts, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> sendmmsg_nonblock(
+        NativeSocket fd, const UdpBatchPacket* pkts, std::size_t pkt_count, int32_t& out_os_err) noexcept;
 };
 
 struct ForkGuardApi {
@@ -174,6 +179,8 @@ public:
         uint16_t bgid, uint16_t entries, std::byte* base_addr, uint32_t buf_bytes) noexcept;
     SLUICE_NET_API void unregister_pbuf_ring(uint16_t bgid) noexcept;
     SLUICE_NET_API void replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint32_t buf_bytes) noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status register_fixed_buffers(cxx::Span<const IoVec> bufs) noexcept;
+    SLUICE_NET_API void unregister_fixed_buffers() noexcept;
     [[nodiscard]] SLUICE_NET_API bool has_buffered_multishot(uint32_t slot_idx, uint32_t gen) const noexcept;
 
     // T_reactor-only relaxed counter hooks (TSan-clean against concurrent stats() scrapes).
@@ -235,6 +242,8 @@ public:
     [[nodiscard]] SLUICE_NET_API cxx::Expected<uint32_t, cxx::Error> register_fd(
         NativeSocket fd, bool is_listener, uint32_t& out_gen,
         uint8_t addr_family = 0u, bool is_udp = false) noexcept;
+    [[nodiscard]] SLUICE_NET_API cxx::Status configure_accept_depth(
+        uint32_t slot_idx, uint32_t gen, uint16_t depth) noexcept;
 #else
     [[nodiscard]] SLUICE_NET_API cxx::Expected<uint32_t, cxx::Error> register_fd(
         NativeSocket fd, bool is_listener, uint32_t& out_gen) noexcept;
@@ -242,6 +251,10 @@ public:
         NativeSocket fd, bool is_listener, uint32_t& out_gen,
         uint8_t /*addr_family*/, bool /*is_udp*/ = false) noexcept {
         return register_fd(fd, is_listener, out_gen);
+    }
+    [[nodiscard]] cxx::Status configure_accept_depth(
+        uint32_t /*slot_idx*/, uint32_t /*gen*/, uint16_t /*depth*/) noexcept {
+        return cxx::Status::ok();
     }
 #endif
     [[nodiscard]] SLUICE_NET_API cxx::Status   close_fd(uint32_t slot_idx, uint32_t gen) noexcept;
@@ -255,6 +268,12 @@ public:
     // Arm/cancel an IoOpNode on T_reactor.
     // Returns true if the op was armed (caller suspends); false if completed/cancelled inline.
     [[nodiscard]] SLUICE_NET_API bool arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept;
+
+    // Arm a slot-less Linux 6.7+ IORING_OP_FUTEX_WAIT op on T_reactor.
+    // Caller sets op->kind = IoOpKind::futex_wait, op->buf_ptr = futex_addr,
+    // op->buf_len = expected_val, op->flags = kFutex2SizeU32 (NEVER FUTEX2_PRIVATE).
+    // Returns false with op->result_err = Error::invalid_arg on unsupported kernels/backends.
+    [[nodiscard]] SLUICE_NET_API bool arm_futex_wait(IoOpNode* op) noexcept;
 
     // Single-owner poll & drain primitives.
     SLUICE_NET_API std::size_t drain_local_ready_queue() noexcept;
@@ -352,6 +371,7 @@ private:
     std::atomic<uint64_t>    stale_event_drops_{0u};
     std::atomic<uint64_t>    cq_events_drained_{0u};
     std::atomic<uint64_t>    resume_nodes_drained_{0u};
+    std::atomic<uint64_t>    epoll_ctl_calls_{0u};
 };
 
 } // namespace net

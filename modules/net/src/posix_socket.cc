@@ -1358,6 +1358,161 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendto_nonblock(
     return detail::map_posix_errno(err);
 }
 
+cxx::Status SocketApi::connect_udp(int32_t fd, SocketAddr peer, int32_t& out_os_err) noexcept {
+    struct sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    int rc = -1;
+    do {
+        rc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&ss), slen);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        out_os_err = 0;
+        return cxx::Status::ok();
+    }
+    out_os_err = errno;
+    return detail::map_posix_errno(out_os_err);
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::recvmmsg_nonblock(
+    int32_t fd, UdpBatchPacket* pkts, std::size_t max_pkts, int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    if (max_pkts == 0u) {
+        return std::size_t{0u};
+    }
+    if (pkts == nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    const std::size_t batch = (max_pkts > kMaxUdpBatch) ? kMaxUdpBatch : max_pkts;
+#if defined(__linux__)
+    struct mmsghdr msgs[kMaxUdpBatch]{};
+    struct iovec iovs[kMaxUdpBatch]{};
+    struct sockaddr_storage addrs[kMaxUdpBatch]{};
+    uint8_t dummy = 0u;
+    for (std::size_t i = 0u; i < batch; ++i) {
+        if (pkts[i].data == nullptr && pkts[i].len > 0u) {
+            out_os_err = EINVAL;
+            return cxx::Error::invalid_arg;
+        }
+        iovs[i].iov_base = (pkts[i].len > 0u) ? static_cast<void*>(pkts[i].data) : static_cast<void*>(&dummy);
+        iovs[i].iov_len = pkts[i].len;
+        msgs[i].msg_hdr.msg_name = &addrs[i];
+        msgs[i].msg_hdr.msg_namelen = static_cast<socklen_t>(sizeof(addrs[i]));
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1u;
+    }
+    int n = -1;
+    do {
+        n = ::recvmmsg(fd, msgs, static_cast<unsigned int>(batch), MSG_DONTWAIT, nullptr);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    const std::size_t count = static_cast<std::size_t>(n);
+    for (std::size_t i = 0u; i < count; ++i) {
+        pkts[i].len = static_cast<std::size_t>(msgs[i].msg_len);
+        pkts[i].truncated = (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0;
+        pkts[i].peer = SocketAddr{};
+        (void)detail::sockaddr_to_endpoint(addrs[i], msgs[i].msg_hdr.msg_namelen, pkts[i].peer);
+    }
+    return count;
+#else
+    std::size_t received = 0u;
+    for (std::size_t i = 0u; i < batch; ++i) {
+        SocketAddr peer{};
+        bool trunc = false;
+        int32_t err = 0;
+        auto rr = recvfrom_nonblock(fd, pkts[i].data, pkts[i].len, peer, trunc, err);
+        if (!rr.has_value()) {
+            if (received > 0u && rr.error() == cxx::Error::busy) {
+                break;
+            }
+            out_os_err = err;
+            return rr.error();
+        }
+        pkts[i].len = *rr;
+        pkts[i].peer = peer;
+        pkts[i].truncated = trunc;
+        ++received;
+    }
+    return received;
+#endif
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::sendmmsg_nonblock(
+    int32_t fd, const UdpBatchPacket* pkts, std::size_t pkt_count, int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    if (pkt_count == 0u) {
+        return std::size_t{0u};
+    }
+    if (pkts == nullptr) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    const std::size_t batch = (pkt_count > kMaxUdpBatch) ? kMaxUdpBatch : pkt_count;
+#if defined(__linux__)
+    struct mmsghdr msgs[kMaxUdpBatch]{};
+    struct iovec iovs[kMaxUdpBatch]{};
+    struct sockaddr_storage addrs[kMaxUdpBatch]{};
+    static constexpr uint8_t kZeroDummy = 0u;
+    for (std::size_t i = 0u; i < batch; ++i) {
+        if (pkts[i].data == nullptr && pkts[i].len > 0u) {
+            out_os_err = EINVAL;
+            return cxx::Error::invalid_arg;
+        }
+        iovs[i].iov_base = (pkts[i].len > 0u)
+                               ? const_cast<void*>(static_cast<const void*>(pkts[i].data))
+                               : const_cast<void*>(static_cast<const void*>(&kZeroDummy));
+        iovs[i].iov_len = pkts[i].len;
+        if (pkts[i].peer.valid()) {
+            socklen_t slen = 0;
+            if (!detail::endpoint_to_sockaddr(pkts[i].peer, addrs[i], slen)) {
+                out_os_err = EINVAL;
+                return cxx::Error::invalid_arg;
+            }
+            msgs[i].msg_hdr.msg_name = &addrs[i];
+            msgs[i].msg_hdr.msg_namelen = slen;
+        } else {
+            msgs[i].msg_hdr.msg_name = nullptr;
+            msgs[i].msg_hdr.msg_namelen = 0u;
+        }
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1u;
+    }
+    int n = -1;
+    do {
+        n = ::sendmmsg(fd, msgs, static_cast<unsigned int>(batch), detail::kSendNoSignalFlags);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    return static_cast<std::size_t>(n);
+#else
+    std::size_t sent = 0u;
+    for (std::size_t i = 0u; i < batch; ++i) {
+        int32_t err = 0;
+        cxx::Expected<std::size_t, cxx::Error> sr = pkts[i].peer.valid()
+            ? sendto_nonblock(fd, pkts[i].data, pkts[i].len, pkts[i].peer, err)
+            : send_nonblock(fd, pkts[i].data, pkts[i].len, err);
+        if (!sr.has_value()) {
+            if (sent > 0u && sr.error() == cxx::Error::busy) {
+                break;
+            }
+            out_os_err = err;
+            return sr.error();
+        }
+        ++sent;
+    }
+    return sent;
+#endif
+}
+
 ReactorBackendKind Reactor::backend_kind() noexcept {
 #if defined(__APPLE__)
     return ReactorBackendKind::kqueue;

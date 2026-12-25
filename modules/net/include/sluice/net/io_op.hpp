@@ -35,6 +35,7 @@ enum class IoOpKind : uint8_t {
     send_to       = 9u,  // Write-side: UDP sendto_nonblock / WSASendTo
     writev        = 10u, // Write-side: scatter-gather writev / overlapped WSASend (Win32)
     connect_uds   = 11u, // Write-side: AF_UNIX ConnectEx (Win32 IOCP proactor)
+    futex_wait    = 12u, // Linux 6.7+ IORING_OP_FUTEX_WAIT (slot-less cross-process futex)
 };
 
 inline constexpr uint16_t kIoResultFlagTruncated   = 1u << 0; // MSG_TRUNC on recv_from
@@ -42,6 +43,10 @@ inline constexpr uint16_t kIoResultFlagBufSelected = 1u << 1; // IORING_CQE_F_BU
 
 inline constexpr uint16_t kIoOpFlagUsePbufRing = 1u << 1; // Opt-in IOSQE_BUFFER_SELECT on read
 inline constexpr uint16_t kIoOpFlagSendZc      = 1u << 2; // Opt-in IORING_OP_SEND_ZC on write
+inline constexpr uint16_t kIoOpFlagFixedBuf    = 1u << 3; // Opt-in IORING_RECVSEND_FIXED_BUF (pbuf_bgid = buf_index)
+
+inline constexpr uint32_t kFutex2SizeU32       = 0x02u;       // Cross-process 32-bit futex (NEVER set FUTEX2_PRIVATE!)
+inline constexpr uint32_t kFutexBitsetMatchAny = 0xFFFFFFFFu; // Match any futex wake bitset
 
 enum class IoOpState : uint8_t {
     idle      = 0u, // Constructed or reset; not linked anywhere; safe to arm or destroy

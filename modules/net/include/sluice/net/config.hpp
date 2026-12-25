@@ -284,11 +284,21 @@ struct UdpRecvResult {
     bool        truncated = false; // True if kernel set MSG_TRUNC
 };
 
+inline constexpr std::size_t kMaxUdpBatch = 32u;
+
+struct UdpBatchPacket {
+    std::byte*  data = nullptr;
+    std::size_t len = 0u;
+    SocketAddr  peer{};
+    bool        truncated = false;
+};
+
 struct ListenOptions {
-    int32_t backlog = 128;
-    bool    reuse_addr = true;
-    bool    reuse_port = false;
-    bool    tcp_nodelay = true;
+    int32_t  backlog = 128;
+    bool     reuse_addr = true;
+    bool     reuse_port = false;
+    bool     tcp_nodelay = true;
+    uint16_t iocp_accept_depth = 1u; // Optional Win32 IOCP pre-posted AcceptEx depth (1..16)
 };
 
 struct UringTuningConfig {
@@ -325,6 +335,7 @@ struct NetLoopStats {
     uint64_t stale_event_drops = 0u;        // generation-mismatched stale kevents dropped
     uint64_t cq_events_drained = 0u;        // events drained from CoroCqDispatcher in poll_once()
     uint64_t resume_nodes_drained = 0u;     // cross-thread NetResumeNodes drained on T_reactor
+    uint64_t epoll_ctl_calls = 0u;          // total epoll_ctl syscalls on Linux epoll backend
 };
 
 struct SocketResult {
@@ -349,6 +360,10 @@ struct UringCapabilities {
     bool     has_recv_multishot = false;      // IORING_RECV_MULTISHOT + PBUF_RING active
     // v1.2.0 additions (runtime-probed):
     bool     has_registered_ring_fd = false;  // IORING_REGISTER_RING_FDS active
+    // v1.4.0 additions (runtime-probed):
+    bool     has_futex_wait = false;          // Linux 6.7+ IORING_OP_FUTEX_WAIT active
+    bool     has_fixed_buffers = false;       // IORING_REGISTER_BUFFERS table active
+    uint32_t fixed_buffer_capacity = 0u;
 };
 
 inline constexpr std::size_t kMaxScmRightsFds = 8u; // Stack CMSG_SPACE cap, 0 heap allocs

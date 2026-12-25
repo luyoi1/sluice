@@ -1238,7 +1238,22 @@ void Reactor::unregister_pbuf_ring(uint16_t /*bgid*/) noexcept {}
 void Reactor::replenish_pbuf(
     uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
 
+cxx::Status Reactor::register_fixed_buffers(cxx::Span<const IoVec> /*bufs*/) noexcept {
+    return cxx::Error::invalid_arg;
+}
+
+void Reactor::unregister_fixed_buffers() noexcept {}
+
 bool Reactor::has_buffered_multishot(uint32_t /*slot_idx*/, uint32_t /*gen*/) const noexcept {
+    return false;
+}
+
+bool Reactor::arm_futex_wait(IoOpNode* op) noexcept {
+    if (op != nullptr) {
+        op->has_error = true;
+        op->result_err = cxx::Error::invalid_arg;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+    }
     return false;
 }
 

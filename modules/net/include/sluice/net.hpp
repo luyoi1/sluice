@@ -1,6 +1,7 @@
 #ifndef SLUICE_NET_HPP
 #define SLUICE_NET_HPP
 
+#include <sluice/net/bio_transport.hpp>
 #include <sluice/net/config.hpp>
 #include <sluice/net/drain.hpp>
 #include <sluice/net/framed.hpp>

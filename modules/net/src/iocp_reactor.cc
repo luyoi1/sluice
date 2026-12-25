@@ -17,10 +17,11 @@ namespace {
 constexpr ULONG_PTR   kWakeCompletionKey = static_cast<ULONG_PTR>(0xFFFFFFFFFFFFFFFFULL);
 constexpr std::size_t kMaxWin32IoChunk   = 0x40000000u; // 1 GiB (fits int/ULONG cleanly)
 constexpr DWORD       kAddrSlotLen       = static_cast<DWORD>(sizeof(struct sockaddr_storage) + 16u);
-constexpr uint8_t     kInflightReadBit   = 1u << 0;
-constexpr uint8_t     kInflightWriteBit  = 1u << 1;
+constexpr uint8_t     kInflightReadBit    = 1u << 0;
+constexpr uint8_t     kInflightWriteBit   = 1u << 1;
+constexpr uint16_t    kMaxIocpAcceptDepth = 16u;
 
-enum class IocpDir : uint8_t { read = 0u, write = 1u };
+enum class IocpDir : uint8_t { read = 0u, write = 1u, pre_accept = 2u };
 
 struct IocpOpContext {
     OVERLAPPED ov{};                         // MUST stay at offset 0 for OVERLAPPED* -> IocpOpContext* cast.
@@ -50,13 +51,24 @@ struct IocpOpContext {
 
 static_assert(offsetof(IocpOpContext, ov) == 0u, "OVERLAPPED must be at offset 0 of IocpOpContext");
 
+struct IocpAcceptPool {
+    uint16_t      depth = 0u;
+    uint16_t      inflight_count = 0u;
+    uint16_t      ready_head = 0u;
+    uint16_t      ready_tail = 0u;
+    uint16_t      ready_count = 0u;
+    uint16_t      ready_queue[kMaxIocpAcceptDepth]{};
+    IocpOpContext slots[kMaxIocpAcceptDepth]{};
+};
+
 struct IocpSlotState {
-    IocpOpContext read_ctx{};
-    IocpOpContext write_ctx{};
-    uint8_t       inflight_mask = 0u;
-    bool          closing = false;
-    bool          wait_writable_armed = false;
-    SOCKET        closing_sock = INVALID_SOCKET;
+    IocpOpContext   read_ctx{};
+    IocpOpContext   write_ctx{};
+    IocpAcceptPool* accept_pool = nullptr;
+    uint8_t         inflight_mask = 0u;
+    bool            closing = false;
+    bool            wait_writable_armed = false;
+    SOCKET          closing_sock = INVALID_SOCKET;
 };
 
 [[nodiscard]] inline SOCKET to_sock(NativeSocket s) noexcept {
@@ -198,14 +210,63 @@ struct ReactorBackend {
 
 namespace {
 
+void close_all_pool_accept_socks(IocpAcceptPool& pool) noexcept {
+    for (uint16_t i = 0u; i < pool.depth; ++i) {
+        if (!pool.slots[i].kernel_inflight) {
+            close_accept_sock_if_any(pool.slots[i]);
+        }
+    }
+    pool.ready_head = 0u;
+    pool.ready_tail = 0u;
+    pool.ready_count = 0u;
+}
+
+bool submit_pre_accept_slot(ReactorBackend& b, const FdSlot& slot,
+                            IocpAcceptPool& pool, uint16_t p_idx, uint32_t gen) noexcept {
+    if (p_idx >= pool.depth || b.fn_accept_ex == nullptr || !is_valid_socket(slot.fd)) {
+        return false;
+    }
+    IocpOpContext& ctx = pool.slots[p_idx];
+    const SOCKET listen_sock = to_sock(slot.fd);
+    const int af = (slot.addr_family == 6u) ? AF_INET6 : AF_INET;
+    close_accept_sock_if_any(ctx);
+    int32_t serr = 0;
+    ctx.accept_sock = create_accept_socket(af, IPPROTO_TCP, serr);
+    if (ctx.accept_sock == INVALID_SOCKET) {
+        return false;
+    }
+    reset_ctx_for_submit(ctx, gen);
+    ctx.dir = IocpDir::pre_accept;
+    ctx.completed_flags = p_idx;
+    std::memset(ctx.aux.accept_buf, 0, sizeof(ctx.aux.accept_buf));
+    DWORD bytes = 0u;
+    const BOOL ok = b.fn_accept_ex(
+        listen_sock, ctx.accept_sock, ctx.aux.accept_buf, 0u,
+        kAddrSlotLen, kAddrSlotLen, &bytes, &ctx.ov);
+    if (ok || ::WSAGetLastError() == WSA_IO_PENDING) {
+        ctx.kernel_inflight = true;
+        ++pool.inflight_count;
+        return true;
+    }
+    close_accept_sock_if_any(ctx);
+    return false;
+}
+
 void maybe_finish_closing_slot(Reactor& r, ReactorBackend& b, uint32_t slot_idx) noexcept {
     IocpSlotState& islot = b.slot_states[slot_idx];
     if (!islot.closing) {
         return;
     }
+    const bool pool_idle = (islot.accept_pool == nullptr || islot.accept_pool->inflight_count == 0u);
     if (islot.inflight_mask == 0u &&
         islot.read_ctx.op == nullptr &&
-        islot.write_ctx.op == nullptr) {
+        islot.write_ctx.op == nullptr &&
+        pool_idle) {
+        if (islot.accept_pool != nullptr) {
+            close_all_pool_accept_socks(*islot.accept_pool);
+            delete islot.accept_pool;
+            islot.accept_pool = nullptr;
+        }
         islot.closing = false;
         islot.closing_sock = INVALID_SOCKET;
         if (b.draining_slots > 0u) {
@@ -754,6 +815,57 @@ void handle_iocp_entry(Reactor& r, ReactorBackend& b, const OVERLAPPED_ENTRY& en
         return;
     }
     IocpSlotState& islot = b.slot_states[slot_idx];
+
+    if (ctx->dir == IocpDir::pre_accept) {
+        ctx->kernel_inflight = false;
+        IocpAcceptPool* const pool = islot.accept_pool;
+        if (pool == nullptr) {
+            close_accept_sock_if_any(*ctx);
+            return;
+        }
+        if (pool->inflight_count > 0u) {
+            --pool->inflight_count;
+        }
+        if (islot.closing || ctx->close_requested) {
+            close_accept_sock_if_any(*ctx);
+            maybe_finish_closing_slot(r, b, slot_idx);
+            return;
+        }
+        const uint16_t p_idx = ctx->completed_flags;
+        int32_t wsa_err = 0;
+        const LONG ntstatus = static_cast<LONG>(entry.Internal);
+        if (ntstatus < 0) {
+            wsa_err = ntstatus_to_wsa_error(entry.Internal, false);
+        }
+        FdSlot* const slot = r.get_slot(slot_idx, ctx->op_gen);
+        if (slot == nullptr || !is_valid_socket(slot->fd)) {
+            close_accept_sock_if_any(*ctx);
+            return;
+        }
+        if (slot->read_op != nullptr && slot->read_op->kind == IoOpKind::accept) {
+            IoOpNode* const op = slot->read_op;
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                apply_completion_outcome(r, b, *ctx, op, 0u, wsa_err, 0u, false);
+            } else {
+                close_accept_sock_if_any(*ctx);
+            }
+            (void)submit_pre_accept_slot(b, *slot, *pool, p_idx, ctx->op_gen);
+            return;
+        }
+        if (wsa_err == 0 && ctx->accept_sock != INVALID_SOCKET && pool->ready_count < pool->depth) {
+            pool->ready_queue[pool->ready_tail] = p_idx;
+            pool->ready_tail = static_cast<uint16_t>((pool->ready_tail + 1u) % pool->depth);
+            ++pool->ready_count;
+        } else {
+            close_accept_sock_if_any(*ctx);
+            (void)submit_pre_accept_slot(b, *slot, *pool, p_idx, ctx->op_gen);
+        }
+        return;
+    }
+
     const uint8_t dir_bit = (ctx->dir == IocpDir::read) ? kInflightReadBit : kInflightWriteBit;
 
     ctx->kernel_inflight = false;
@@ -1033,6 +1145,20 @@ void backend_destroy(Reactor& r, ReactorBackend* backend,
                 IocpSlotState& islot = backend->slot_states[i];
                 const bool r_inf = islot.read_ctx.kernel_inflight;
                 const bool w_inf = islot.write_ctx.kernel_inflight;
+                bool p_inf = false;
+                if (islot.accept_pool != nullptr) {
+                    IocpAcceptPool& pool = *islot.accept_pool;
+                    for (uint16_t k = 0u; k < pool.depth; ++k) {
+                        if (pool.slots[k].kernel_inflight) {
+                            pool.slots[k].close_requested = true;
+                            pool.slots[k].cancel_issued = true;
+                            ++inflight;
+                            p_inf = true;
+                        } else {
+                            close_accept_sock_if_any(pool.slots[k]);
+                        }
+                    }
+                }
                 if (r_inf) {
                     islot.read_ctx.close_requested = true;
                     islot.read_ctx.cancel_issued = true;
@@ -1043,7 +1169,7 @@ void backend_destroy(Reactor& r, ReactorBackend* backend,
                     islot.write_ctx.cancel_issued = true;
                     ++inflight;
                 }
-                if ((r_inf || w_inf) && slots != nullptr && i < slot_cap) {
+                if ((r_inf || w_inf || p_inf) && slots != nullptr && i < slot_cap) {
                     FdSlot& slot = slots[i];
                     if ((slot.flags & kSlotInUse) != 0u && is_valid_socket(slot.fd)) {
                         const SOCKET sock = to_sock(slot.fd);
@@ -1118,6 +1244,11 @@ void backend_destroy(Reactor& r, ReactorBackend* backend,
                 for (uint32_t i = 0u; i < backend->cap; ++i) {
                     retire_ctx_op(backend->slot_states[i].read_ctx);
                     retire_ctx_op(backend->slot_states[i].write_ctx);
+                    if (backend->slot_states[i].accept_pool != nullptr) {
+                        close_all_pool_accept_socks(*backend->slot_states[i].accept_pool);
+                        delete backend->slot_states[i].accept_pool;
+                        backend->slot_states[i].accept_pool = nullptr;
+                    }
                 }
             }
         }
@@ -1183,6 +1314,47 @@ cxx::Status backend_on_register_fd(Reactor& /*r*/, ReactorBackend* b,
     return cxx::Status::ok();
 }
 
+cxx::Status backend_configure_accept_depth(Reactor& /*r*/, ReactorBackend* b,
+                                           uint32_t slot_idx, uint32_t gen,
+                                           FdSlot& slot, uint16_t depth) noexcept {
+    if (b == nullptr || slot_idx >= b->cap) {
+        return cxx::Error::invalid_arg;
+    }
+    if (depth <= 1u) {
+        return cxx::Status::ok();
+    }
+    if (depth > kMaxIocpAcceptDepth) {
+        depth = kMaxIocpAcceptDepth;
+    }
+    IocpSlotState& islot = b->slot_states[slot_idx];
+    if (islot.accept_pool != nullptr) {
+        return cxx::Error::busy;
+    }
+    auto* pool = new (std::nothrow) IocpAcceptPool{};
+    if (pool == nullptr) {
+        return cxx::Error::no_mem;
+    }
+    pool->depth = depth;
+    for (uint16_t i = 0u; i < depth; ++i) {
+        pool->slots[i].slot_idx = slot_idx;
+        pool->slots[i].op_gen = gen;
+        pool->slots[i].dir = IocpDir::pre_accept;
+        pool->slots[i].accept_sock = INVALID_SOCKET;
+    }
+    uint16_t posted = 0u;
+    for (uint16_t i = 0u; i < depth; ++i) {
+        if (submit_pre_accept_slot(*b, slot, *pool, i, gen)) {
+            ++posted;
+        }
+    }
+    if (posted == 0u) {
+        delete pool;
+        return cxx::Error::internal;
+    }
+    islot.accept_pool = pool;
+    return cxx::Status::ok();
+}
+
 cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, uint32_t gen) noexcept {
     FdSlot* const slot = r.get_slot(slot_idx, gen);
     if (slot == nullptr || b == nullptr) {
@@ -1212,6 +1384,23 @@ cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, u
 
     const bool r_inflight = islot.read_ctx.kernel_inflight;
     const bool w_inflight = islot.write_ctx.kernel_inflight;
+    bool p_inflight = false;
+    if (islot.accept_pool != nullptr) {
+        IocpAcceptPool& pool = *islot.accept_pool;
+        close_all_pool_accept_socks(pool);
+        p_inflight = (pool.inflight_count > 0u);
+        if (p_inflight) {
+            for (uint16_t k = 0u; k < pool.depth; ++k) {
+                if (pool.slots[k].kernel_inflight) {
+                    pool.slots[k].close_requested = true;
+                    pool.slots[k].cancel_issued = true;
+                }
+            }
+        } else {
+            delete islot.accept_pool;
+            islot.accept_pool = nullptr;
+        }
+    }
     const bool r_pending = r_inflight || islot.read_ctx.kernel_done;
     const bool w_pending = w_inflight || islot.write_ctx.kernel_done;
 
@@ -1230,7 +1419,7 @@ cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, u
         ReactorAccess::complete_op_sync_in_close(r, w_op, WSAECANCELLED);
     }
 
-    if (r_pending || w_pending) {
+    if (r_pending || w_pending || p_inflight) {
         if (r_pending) {
             islot.read_ctx.close_requested = true;
             if (r_inflight) {
@@ -1246,7 +1435,7 @@ cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, u
         islot.closing = true;
         islot.closing_sock = sock;
         ++b->draining_slots;
-        if (r_inflight || w_inflight) {
+        if (r_inflight || w_inflight || p_inflight) {
             (void)::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
         }
     }
@@ -1341,6 +1530,51 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
     op->state.store(static_cast<uint8_t>(IoOpState::armed), std::memory_order_release);
     *slot_op = op;
     ReactorAccess::add_active_ops(r, uint32_t{1u});
+
+    if (op->kind == IoOpKind::accept && islot.accept_pool != nullptr) {
+        IocpAcceptPool& pool = *islot.accept_pool;
+        if (op->cancel_token.valid()) {
+            if (!op->cancel_reg.try_register(
+                    op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
+                *slot_op = nullptr;
+                ReactorAccess::sub_active_ops(r, uint32_t{1u});
+                op->has_error = true;
+                op->result_err = op->cancel_token.reason();
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+        }
+        if (pool.ready_count > 0u) {
+            const uint16_t p_idx = pool.ready_queue[pool.ready_head];
+            pool.ready_head = static_cast<uint16_t>((pool.ready_head + 1u) % pool.depth);
+            --pool.ready_count;
+            IocpOpContext& pctx = pool.slots[p_idx];
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            if (op->state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(IoOpState::completed),
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                apply_completion_outcome(r, *b, pctx, op, 0u, 0, 0u, false);
+            } else {
+                close_accept_sock_if_any(pctx);
+            }
+            (void)submit_pre_accept_slot(*b, slot, pool, p_idx, gen);
+            return true;
+        }
+        if (pool.inflight_count > 0u) {
+            return true;
+        }
+        // Fallback if all pre-posted accepts failed transiently: re-post one.
+        if (submit_pre_accept_slot(*b, slot, pool, 0u, gen)) {
+            return true;
+        }
+        *slot_op = nullptr;
+        op->cancel_reg.unregister();
+        ReactorAccess::sub_active_ops(r, uint32_t{1u});
+        op->has_error = true;
+        op->result_err = cxx::Error::internal;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+        return false;
+    }
 
     if (op->kind == IoOpKind::wait_readable && (slot.flags & kSlotIsUdp) != 0u) {
         // Fast-probe UDP readability with 0ms WSAPoll(POLLIN) so pre-buffered datagrams

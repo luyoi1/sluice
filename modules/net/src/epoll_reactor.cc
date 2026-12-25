@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -13,8 +14,12 @@ namespace sluice {
 namespace net {
 namespace {
 
-constexpr uint8_t kEpollArmedRead  = 1u << 0;
-constexpr uint8_t kEpollArmedWrite = 1u << 1;
+// Persistent EPOLLET | EPOLLRDHUP edge-cache bits stored in FdSlot::reserved[1]
+// (verified by Model C EpollPersistentET 6/6 mutations in check_net_op_lifecycle.py).
+constexpr uint8_t kEdgeReadReady  = 1u << 0;
+constexpr uint8_t kEdgeWriteReady = 1u << 1;
+constexpr uint8_t kEdgeRdhup      = 1u << 2;
+constexpr uint8_t kEdgeRegistered = 1u << 3;
 
 inline void write_eventfd_raw(int wake_efd) noexcept {
     if (wake_efd < 0) {
@@ -67,79 +72,30 @@ inline void reactor_sub(std::atomic<T>& counter, T delta) noexcept {
                   std::memory_order_relaxed);
 }
 
-inline int32_t sync_epoll_slot(int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept {
+inline int32_t register_persistent_epoll_slot(
+    int32_t epfd, FdSlot& slot, uint32_t slot_idx, uint32_t gen,
+    std::atomic<uint64_t>& ctl_counter) noexcept {
     if (epfd < 0 || slot.fd < 0) {
         return EBADF;
     }
-    uint8_t desired_bits = 0u;
-    if ((slot.flags & kSlotReadInKq) != 0u && (slot.flags & kSlotReadSuspended) == 0u) {
-        desired_bits = static_cast<uint8_t>(desired_bits | kEpollArmedRead);
-    }
-    if ((slot.flags & kSlotWriteInKq) != 0u) {
-        desired_bits = static_cast<uint8_t>(desired_bits | kEpollArmedWrite);
-    }
-
-    if (desired_bits == 0u) {
-        if (slot.reserved[0] != 0u && slot.reserved[1] != 0u) {
-            if (::epoll_ctl(epfd, EPOLL_CTL_DEL, slot.fd, nullptr) == 0 ||
-                errno == ENOENT || errno == EBADF) {
-                slot.reserved[0] = 0u;
-                slot.reserved[1] = 0u;
-            }
-        }
-        return 0;
-    }
-
-    uint32_t events = EPOLLONESHOT;
-    if ((desired_bits & kEpollArmedRead) != 0u) {
-        events |= (EPOLLIN | EPOLLRDHUP);
-    }
-    if ((desired_bits & kEpollArmedWrite) != 0u) {
-        events |= EPOLLOUT;
-    }
-
     struct epoll_event ev{};
-    ev.events = events;
+    ev.events = EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP;
     ev.data.u64 = encode_slot_udata(gen, slot_idx);
-
-    if (slot.reserved[0] == 0u) {
-        if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
-            slot.reserved[0] = 1u;
-            slot.reserved[1] = desired_bits;
-            return 0;
-        }
-        int err = errno;
-        if (err == EEXIST && ::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0) {
-            slot.reserved[0] = 1u;
-            slot.reserved[1] = desired_bits;
-            return 0;
-        }
-        if (err == EEXIST) {
-            err = errno;
-        }
-        return static_cast<int32_t>(err);
-    }
-
-    if (desired_bits == slot.reserved[1]) {
-        return 0;
-    }
-    if (::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0) {
-        slot.reserved[1] = desired_bits;
+    reactor_add(ctl_counter, uint64_t{1u});
+    if (::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
+        slot.reserved[0] = 1u;
+        slot.reserved[1] = kEdgeRegistered;
         return 0;
     }
     int err = errno;
-    if (err == ENOENT && ::epoll_ctl(epfd, EPOLL_CTL_ADD, slot.fd, &ev) == 0) {
-        slot.reserved[0] = 1u;
-        slot.reserved[1] = desired_bits;
-        return 0;
-    }
-    if (err == ENOENT) {
+    if (err == EEXIST) {
+        reactor_add(ctl_counter, uint64_t{1u});
+        if (::epoll_ctl(epfd, EPOLL_CTL_MOD, slot.fd, &ev) == 0) {
+            slot.reserved[0] = 1u;
+            slot.reserved[1] = kEdgeRegistered;
+            return 0;
+        }
         err = errno;
-        slot.reserved[0] = 0u;
-        slot.reserved[1] = 0u;
-    } else if (err == EBADF) {
-        slot.reserved[0] = 0u;
-        slot.reserved[1] = 0u;
     }
     return static_cast<int32_t>(err);
 }
@@ -259,6 +215,7 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     stale_event_drops_.store(0u, std::memory_order_relaxed);
     cq_events_drained_.store(0u, std::memory_order_relaxed);
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
+    epoll_ctl_calls_.store(1u, std::memory_order_relaxed); // 1 for wake eventfd EPOLL_CTL_ADD
     in_poll_ = false;
     closing_.store(false, std::memory_order_relaxed);
     closed_.store(false, std::memory_order_release);
@@ -283,6 +240,7 @@ NetLoopStats Reactor::stats() const noexcept {
     out.stale_event_drops = stale_event_drops_.load(std::memory_order_relaxed);
     out.cq_events_drained = cq_events_drained_.load(std::memory_order_relaxed);
     out.resume_nodes_drained = resume_nodes_drained_.load(std::memory_order_relaxed);
+    out.epoll_ctl_calls = epoll_ctl_calls_.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -318,6 +276,12 @@ void Reactor::unregister_pbuf_ring(uint16_t /*bgid*/) noexcept {}
 
 void Reactor::replenish_pbuf(
     uint16_t /*bgid*/, uint16_t /*bid*/, std::byte* /*addr*/, uint32_t /*buf_bytes*/) noexcept {}
+
+cxx::Status Reactor::register_fixed_buffers(cxx::Span<const IoVec> /*bufs*/) noexcept {
+    return cxx::Error::invalid_arg;
+}
+
+void Reactor::unregister_fixed_buffers() noexcept {}
 
 bool Reactor::has_buffered_multishot(uint32_t /*slot_idx*/, uint32_t /*gen*/) const noexcept {
     return false;
@@ -420,8 +384,7 @@ cxx::Expected<uint32_t, cxx::Error> Reactor::register_fd(
     }
     const uint32_t idx = free_head_;
     FdSlot& slot = slots_[idx];
-    free_head_ = slot.next_free;
-    slot.next_free = kInvalidSlot;
+    const uint32_t gen = slot.generation;
     slot.fd = fd;
     slot.read_op = nullptr;
     slot.write_op = nullptr;
@@ -429,7 +392,21 @@ cxx::Expected<uint32_t, cxx::Error> Reactor::register_fd(
     slot.reserved[0] = 0u;
     slot.reserved[1] = 0u;
     slot.reserved[2] = 0u;
-    out_gen = slot.generation;
+
+    // Persistent EPOLLET | EPOLLRDHUP: single EPOLL_CTL_ADD at registration time.
+    const int32_t ep_err = register_persistent_epoll_slot(
+        kq_fd_.load(std::memory_order_relaxed), slot, idx, gen, epoll_ctl_calls_);
+    if (ep_err != 0) {
+        slot.fd = -1;
+        slot.flags = 0u;
+        slot.reserved[0] = 0u;
+        slot.reserved[1] = 0u;
+        return detail::map_posix_errno(ep_err);
+    }
+
+    free_head_ = slot.next_free;
+    slot.next_free = kInvalidSlot;
+    out_gen = gen;
     reactor_add(active_fds_, uint32_t{1u});
     return idx;
 }
@@ -445,6 +422,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
     const int32_t fd = slot->fd;
     const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
     if (slot->reserved[0] != 0u && epfd >= 0 && fd >= 0) {
+        reactor_add(epoll_ctl_calls_, uint64_t{1u});
         (void)::epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
     }
 
@@ -513,11 +491,9 @@ cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
     if ((slot->flags & kSlotReadSuspended) == 0u) {
         reactor_add(read_throttles_, uint64_t{1u});
     }
+    // Persistent EPOLLET: 0 epoll_ctl calls on suspend_read; edges arriving while
+    // suspended remain cached in slot->reserved[1] until resume_read().
     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadSuspended);
-    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
-    if (ep_err != 0) {
-        fail_slot_ops_on_reg_error(*slot, false, (slot->flags & kSlotWriteInKq) != 0u, ep_err);
-    }
     return cxx::Status::ok();
 }
 
@@ -535,15 +511,10 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
     slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadSuspended);
     if (slot->read_op != nullptr) {
         slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadRegistered | kSlotReadInKq);
-    }
-    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
-    if (ep_err != 0) {
-        fail_slot_ops_on_reg_error(
-            *slot,
-            (slot->flags & kSlotReadInKq) != 0u,
-            (slot->flags & kSlotWriteInKq) != 0u,
-            ep_err);
-        return detail::map_posix_errno(ep_err);
+        // Dispatch immediately if a read/rdhup edge arrived while suspended (Model C invariant).
+        if ((slot->reserved[1] & (kEdgeReadReady | kEdgeRdhup)) != 0u) {
+            handle_read_ready(*slot, slot_idx, gen);
+        }
     }
     return cxx::Status::ok();
 }
@@ -613,33 +584,45 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
         }
     }
 
-    const uint8_t prev_flags = slot->flags;
     if (is_read) {
         slot->flags = static_cast<uint8_t>((slot->flags | kSlotReadRegistered | kSlotReadInKq) &
                                            ~kSlotReadSuspended);
+        // Persistent EPOLLET: 0 epoll_ctl calls; consume cached read/rdhup edge if present.
+        if ((slot->reserved[1] & (kEdgeReadReady | kEdgeRdhup)) != 0u) {
+            handle_read_ready(*slot, slot_idx, gen);
+        }
     } else {
         slot->flags = static_cast<uint8_t>(slot->flags | kSlotWriteRegistered | kSlotWriteInKq);
-    }
-    const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
-    if (ep_err != 0) {
-        slot->flags = prev_flags;
-        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
-        if (op->state.compare_exchange_strong(
-                expected, static_cast<uint8_t>(IoOpState::completed),
-                std::memory_order_acq_rel, std::memory_order_acquire)) {
-            *slot_op = nullptr;
-            op->has_error = true;
-            op->result_err = detail::map_posix_errno(ep_err);
-            op->result_os_err = ep_err;
-            op->cancel_reg.unregister();
-            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
-            reactor_sub(active_ops_, uint32_t{1u});
-            return false;
+        if (op->kind == IoOpKind::connect) {
+            if ((slot->reserved[1] & kEdgeWriteReady) != 0u) {
+                handle_write_ready(*slot, slot_idx, gen);
+            } else {
+                struct pollfd pfd{};
+                pfd.fd = slot->fd;
+                pfd.events = POLLOUT;
+                int prc = 0;
+                do {
+                    prc = ::poll(&pfd, 1u, 0);
+                } while (prc < 0 && errno == EINTR);
+                if (prc > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+                    slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeWriteReady);
+                    handle_write_ready(*slot, slot_idx, gen);
+                }
+            }
+        } else if ((slot->reserved[1] & kEdgeWriteReady) != 0u) {
+            handle_write_ready(*slot, slot_idx, gen);
         }
-        // Concurrent cancel won CAS and pushed op onto cancel_head_.
-        return true;
     }
     return true;
+}
+
+bool Reactor::arm_futex_wait(IoOpNode* op) noexcept {
+    if (op != nullptr) {
+        op->has_error = true;
+        op->result_err = cxx::Error::invalid_arg;
+        op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+    }
+    return false;
 }
 
 void Reactor::enqueue_local_ready(IoOpNode* op) noexcept {
@@ -682,35 +665,22 @@ std::size_t Reactor::drain_cancel_queue() noexcept {
     }
     std::size_t count = 0u;
     const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
-    const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
     while (rev != nullptr) {
         IoOpNode* const op = rev;
         rev = op->next_cancel;
         op->next_cancel = nullptr;
 
         // N-4: Verify slot generation and pointer identity before unlinking from FdSlot.
+        // Persistent EPOLLET: 0 epoll_ctl calls on cancel!
         if (slots_ != nullptr && op->slot_idx < cap) {
             FdSlot& slot = slots_[op->slot_idx];
             if ((slot.flags & kSlotInUse) != 0u && slot.generation == op->slot_gen) {
-                bool changed = false;
                 if (slot.read_op == op) {
                     slot.read_op = nullptr;
                     slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
-                    changed = true;
                 } else if (slot.write_op == op) {
                     slot.write_op = nullptr;
                     slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
-                    changed = true;
-                }
-                if (changed) {
-                    const int32_t ep_err = sync_epoll_slot(epfd, slot, op->slot_idx, op->slot_gen);
-                    if (ep_err != 0) {
-                        fail_slot_ops_on_reg_error(
-                            slot,
-                            (slot.flags & kSlotReadInKq) != 0u && (slot.flags & kSlotReadSuspended) == 0u,
-                            (slot.flags & kSlotWriteInKq) != 0u,
-                            ep_err);
-                    }
                 }
             }
         }
@@ -770,76 +740,100 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
 
     const int32_t epfd = kq_fd_.load(std::memory_order_relaxed);
     struct epoll_event ev_buf[kPollEventBatchSize]{};
-    int nev = 0;
 
-    if (timeout_ms < 0) {
-        do {
-            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), -1);
-        } while (nev < 0 && errno == EINTR);
-    } else if (timeout_ms == 0) {
-        do {
-            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), 0);
-        } while (nev < 0 && errno == EINTR);
-    } else {
-        constexpr uint64_t kNsPerMs = 1000000ULL;
-        constexpr uint64_t kMaxEpollMs =
-            static_cast<uint64_t>(std::numeric_limits<int>::max());
-        constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
-        constexpr uint64_t kClampMs = (kMaxEpollMs < kMaxDeltaMs) ? kMaxEpollMs : kMaxDeltaMs;
+    constexpr uint64_t kNsPerMs = 1000000ULL;
+    constexpr uint64_t kMaxEpollMs = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    constexpr uint64_t kMaxDeltaMs = std::numeric_limits<uint64_t>::max() / kNsPerMs;
+    constexpr uint64_t kClampMs = (kMaxEpollMs < kMaxDeltaMs) ? kMaxEpollMs : kMaxDeltaMs;
+    uint64_t deadline_ns = 0u;
+    if (timeout_ms > 0) {
         const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
         const uint64_t clamped_ms = (req_ms > kClampMs) ? kClampMs : req_ms;
         const uint64_t now0 = slc_monotonic_now_ns();
         const uint64_t delta_ns = clamped_ms * kNsPerMs;
-        const uint64_t deadline_ns =
-            (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
-                ? std::numeric_limits<uint64_t>::max()
-                : (now0 + delta_ns);
-        for (;;) {
-            const uint64_t cur = slc_monotonic_now_ns();
-            const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
-            const uint64_t rem_ms_u64 =
-                (rem_ns == 0u) ? 0u : (((rem_ns - 1u) / kNsPerMs) + 1u);
-            const int rem_ms = (rem_ms_u64 > kMaxEpollMs)
-                ? std::numeric_limits<int>::max()
-                : static_cast<int>(rem_ms_u64);
-            nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), rem_ms);
-            if (nev >= 0) {
-                break;
+        deadline_ns = (std::numeric_limits<uint64_t>::max() - now0 < delta_ns)
+                          ? std::numeric_limits<uint64_t>::max()
+                          : (now0 + delta_ns);
+    }
+
+    std::size_t total_dispatched = 0u;
+    for (;;) {
+        int nev = 0;
+        if (timeout_ms < 0) {
+            do {
+                nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), -1);
+            } while (nev < 0 && errno == EINTR);
+        } else if (timeout_ms == 0) {
+            do {
+                nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), 0);
+            } while (nev < 0 && errno == EINTR);
+        } else {
+            for (;;) {
+                const uint64_t cur = slc_monotonic_now_ns();
+                const uint64_t rem_ns = (cur >= deadline_ns) ? 0u : (deadline_ns - cur);
+                const uint64_t rem_ms_u64 =
+                    (rem_ns == 0u) ? 0u : (((rem_ns - 1u) / kNsPerMs) + 1u);
+                const int rem_ms = (rem_ms_u64 > kMaxEpollMs)
+                    ? std::numeric_limits<int>::max()
+                    : static_cast<int>(rem_ms_u64);
+                nev = ::epoll_wait(epfd, ev_buf, static_cast<int>(kPollEventBatchSize), rem_ms);
+                if (nev >= 0) {
+                    break;
+                }
+                if (errno != EINTR) {
+                    break;
+                }
+                if (slc_monotonic_now_ns() >= deadline_ns) {
+                    nev = 0;
+                    break;
+                }
             }
-            if (errno != EINTR) {
-                break;
+        }
+
+        if (nev < 0) {
+            return detail::map_posix_errno(errno);
+        }
+        reactor_add(kevent_polls_, uint64_t{1u});
+
+        bool woke = false;
+        std::size_t batch_dispatched = 0u;
+        for (int i = 0; i < nev; ++i) {
+            const struct epoll_event& ev = ev_buf[i];
+            const uint64_t udata = ev.data.u64;
+            if (udata == kWakeUdata) {
+                drain_eventfd_raw(wake_efd_.load(std::memory_order_relaxed));
+                reactor_add(wake_events_received_, uint64_t{1u});
+                woke = true;
+                ++batch_dispatched;
+                continue;
             }
-            if (slc_monotonic_now_ns() >= deadline_ns) {
-                nev = 0;
-                break;
-            }
+            const uint32_t gen = decode_udata_gen(udata);
+            const uint32_t slot_idx = decode_udata_slot(udata);
+            dispatch_ready_event(slot_idx, gen, 0, ev.events);
+            ++batch_dispatched;
+        }
+        total_dispatched += batch_dispatched;
+
+        // If any op completed, a cross-thread wake arrived, timeout_ms == 0, or epoll_wait
+        // timed out (nev == 0), return immediately. Otherwise, all events in this batch were
+        // purely cached non-armed-direction EPOLLET edges: continue waiting for remaining timeout.
+        if (woke ||
+            local_ready_head_ != nullptr ||
+            has_pending_cross_thread_work() ||
+            is_wake_pending_seq_cst() ||
+            nev == 0 ||
+            timeout_ms == 0) {
+            break;
+        }
+        if (timeout_ms > 0 && slc_monotonic_now_ns() >= deadline_ns) {
+            break;
         }
     }
 
-    if (nev < 0) {
-        return detail::map_posix_errno(errno);
+    if (total_dispatched > 0u) {
+        reactor_add(kevent_events_dispatched_, static_cast<uint64_t>(total_dispatched));
     }
-    reactor_add(kevent_polls_, uint64_t{1u});
-
-    std::size_t dispatched = 0u;
-    for (int i = 0; i < nev; ++i) {
-        const struct epoll_event& ev = ev_buf[i];
-        const uint64_t udata = ev.data.u64;
-        if (udata == kWakeUdata) {
-            drain_eventfd_raw(wake_efd_.load(std::memory_order_relaxed));
-            reactor_add(wake_events_received_, uint64_t{1u});
-            ++dispatched;
-            continue;
-        }
-        const uint32_t gen = decode_udata_gen(udata);
-        const uint32_t slot_idx = decode_udata_slot(udata);
-        dispatch_ready_event(slot_idx, gen, 0, ev.events);
-        ++dispatched;
-    }
-    if (dispatched > 0u) {
-        reactor_add(kevent_events_dispatched_, static_cast<uint64_t>(dispatched));
-    }
-    return dispatched;
+    return total_dispatched;
 }
 
 void Reactor::dispatch_ready_event(
@@ -850,20 +844,30 @@ void Reactor::dispatch_ready_event(
         return;
     }
 
-    // EPOLLONESHOT disabled the entire fd entry in the kernel.
-    slot->reserved[1] = 0u;
+    // Persistent EPOLLET | EPOLLRDHUP: ALWAYS cache edge bits in slot->reserved[1]
+    // even when kSlotReadSuspended is set so no edge is ever lost (Model C invariant).
+    if ((events & EPOLLIN) != 0u) {
+        slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeReadReady);
+    }
+    if ((events & EPOLLOUT) != 0u) {
+        slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeWriteReady);
+    }
+    if ((events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u) {
+        slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeRdhup);
+    }
+    if ((events & (EPOLLHUP | EPOLLERR)) != 0u) {
+        slot->reserved[1] = static_cast<uint8_t>(slot->reserved[1] | kEdgeWriteReady);
+    }
 
-    const bool err_or_hup = (events & (EPOLLERR | EPOLLHUP)) != 0u;
     const bool want_read =
-        ((slot->flags & kSlotReadInKq) != 0u) &&
+        (slot->read_op != nullptr) &&
         ((slot->flags & kSlotReadSuspended) == 0u) &&
-        (((events & (EPOLLIN | EPOLLRDHUP)) != 0u) || err_or_hup);
+        ((slot->reserved[1] & (kEdgeReadReady | kEdgeRdhup)) != 0u);
     const bool want_write =
-        ((slot->flags & kSlotWriteInKq) != 0u) &&
-        (((events & EPOLLOUT) != 0u) || err_or_hup);
+        (slot->write_op != nullptr) &&
+        ((slot->reserved[1] & kEdgeWriteReady) != 0u);
 
     if (want_read) {
-        slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
         handle_read_ready(*slot, slot_idx, gen);
     }
 
@@ -872,22 +876,9 @@ void Reactor::dispatch_ready_event(
         return;
     }
 
-    if (want_write) {
-        slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotWriteInKq);
+    if (want_write && slot->write_op != nullptr &&
+        (slot->reserved[1] & kEdgeWriteReady) != 0u) {
         handle_write_ready(*slot, slot_idx, gen);
-    }
-
-    slot = get_slot(slot_idx, gen);
-    if (slot != nullptr) {
-        // Re-arm remaining direction (full-duplex concurrent read+write) or EAGAIN retry.
-        const int32_t ep_err = sync_epoll_slot(kq_fd_.load(std::memory_order_relaxed), *slot, slot_idx, gen);
-        if (ep_err != 0) {
-            fail_slot_ops_on_reg_error(
-                *slot,
-                (slot->flags & kSlotReadInKq) != 0u && (slot->flags & kSlotReadSuspended) == 0u,
-                (slot->flags & kSlotWriteInKq) != 0u,
-                ep_err);
-        }
     }
 }
 
@@ -898,8 +889,10 @@ void Reactor::complete_op_won_by_reactor(
     uint16_t result_flags) noexcept {
     if (is_read) {
         slot.read_op = nullptr;
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
     } else {
         slot.write_op = nullptr;
+        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotWriteInKq);
     }
     op->has_error = has_err;
     op->result_err = err;
@@ -923,6 +916,22 @@ void Reactor::handle_read_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /*
     }
 
     if (op->kind == IoOpKind::wait_readable) {
+        if ((slot.reserved[1] & kEdgeRdhup) == 0u) {
+            struct pollfd pfd{};
+            pfd.fd = slot.fd;
+            pfd.events = POLLIN;
+            int prc = 0;
+            do {
+                prc = ::poll(&pfd, 1u, 0);
+            } while (prc < 0 && errno == EINTR);
+            if (prc == 0) {
+                slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeReadReady);
+                if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                    slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
+                }
+                return;
+            }
+        }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
                 expected, static_cast<uint8_t>(IoOpState::completed),
@@ -937,6 +946,7 @@ void Reactor::handle_read_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /*
         const bool nodelay = (op->flags & 1u) != 0u;
         const SocketResult sr = SocketApi::accept_nonblock(slot.fd, peer_ep, nodelay);
         if (sr.has_error && sr.err == cxx::Error::busy) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeReadReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
             }
@@ -959,6 +969,7 @@ void Reactor::handle_read_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /*
         auto* peer_addr = static_cast<UnixAddress*>(op->addr_ptr);
         const SocketResult sr = SocketApi::accept_uds_nonblock(slot.fd, peer_addr);
         if (sr.has_error && sr.err == cxx::Error::busy) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeReadReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
             }
@@ -984,6 +995,7 @@ void Reactor::handle_read_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /*
         auto rr = SocketApi::recvfrom_nonblock(
             slot.fd, op->buf_ptr, op->buf_len, local_peer, local_trunc, os_err);
         if (!rr.has_value() && rr.error() == cxx::Error::busy) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeReadReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
             }
@@ -1021,6 +1033,8 @@ void Reactor::handle_read_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /*
         int32_t os_err = 0;
         auto rr = SocketApi::recv_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
         if (!rr.has_value() && rr.error() == cxx::Error::busy) {
+            // Only clear kEdgeReadReady on EAGAIN/EWOULDBLOCK; NEVER on partial read!
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeReadReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotReadInKq);
             }
@@ -1056,6 +1070,20 @@ void Reactor::handle_write_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /
     }
 
     if (op->kind == IoOpKind::wait_writable) {
+        struct pollfd pfd{};
+        pfd.fd = slot.fd;
+        pfd.events = POLLOUT;
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1u, 0);
+        } while (prc < 0 && errno == EINTR);
+        if (prc == 0 || (prc > 0 && (pfd.revents & (POLLOUT | POLLERR)) == 0)) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeWriteReady);
+            if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                slot.flags = static_cast<uint8_t>(slot.flags | kSlotWriteInKq);
+            }
+            return;
+        }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
                 expected, static_cast<uint8_t>(IoOpState::completed),
@@ -1094,6 +1122,7 @@ void Reactor::handle_write_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /
         int32_t os_err = 0;
         auto wr = SocketApi::sendto_nonblock(slot.fd, op->buf_ptr, op->buf_len, peer, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeWriteReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotWriteInKq);
             }
@@ -1125,6 +1154,7 @@ void Reactor::handle_write_ready(FdSlot& slot, uint32_t /*slot_idx*/, uint32_t /
             ? SocketApi::writev_nonblock(slot.fd, static_cast<const IoVec*>(op->buf_ptr), op->buf_len, os_err)
             : SocketApi::send_nonblock(slot.fd, op->buf_ptr, op->buf_len, os_err);
         if (!wr.has_value() && wr.error() == cxx::Error::busy) {
+            slot.reserved[1] = static_cast<uint8_t>(slot.reserved[1] & ~kEdgeWriteReady);
             if (op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
                 slot.flags = static_cast<uint8_t>(slot.flags | kSlotWriteInKq);
             }

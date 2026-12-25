@@ -309,12 +309,31 @@ public:
         op_.buf_len = buf_.size();
     }
 
+    WriteZcAwaiter(StreamSocket& s,
+                   cxx::Span<const std::byte> buf,
+                   uint16_t fixed_buf_index,
+                   cxx::coro::CancelToken cancel = {}) noexcept
+        : stream_(&s),
+          loop_(s.loop()),
+          buf_(buf),
+          fixed_buf_index_(fixed_buf_index),
+          use_fixed_buf_(true),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::write;
+        op_.flags = static_cast<uint16_t>(kIoOpFlagSendZc | kIoOpFlagFixedBuf);
+        op_.pbuf_bgid = fixed_buf_index_;
+        op_.buf_ptr = const_cast<std::byte*>(buf_.data());
+        op_.buf_len = buf_.size();
+    }
+
     WriteZcAwaiter(const WriteZcAwaiter&) = delete;
     WriteZcAwaiter& operator=(const WriteZcAwaiter&) = delete;
     WriteZcAwaiter(WriteZcAwaiter&& other) noexcept
         : stream_(other.stream_),
           loop_(other.loop_),
           buf_(other.buf_),
+          fixed_buf_index_(other.fixed_buf_index_),
+          use_fixed_buf_(other.use_fixed_buf_),
           cancel_(other.cancel_),
           op_(),
           done_(other.done_),
@@ -324,7 +343,10 @@ public:
         assert(other.op_.state.load(std::memory_order_relaxed) ==
                static_cast<uint8_t>(IoOpState::idle));
         op_.kind = IoOpKind::write;
-        op_.flags = kIoOpFlagSendZc;
+        op_.flags = use_fixed_buf_
+                        ? static_cast<uint16_t>(kIoOpFlagSendZc | kIoOpFlagFixedBuf)
+                        : kIoOpFlagSendZc;
+        op_.pbuf_bgid = fixed_buf_index_;
         op_.buf_ptr = const_cast<std::byte*>(buf_.data());
         op_.buf_len = buf_.size();
         other.stream_ = nullptr;
@@ -382,7 +404,10 @@ public:
         stream_ = nullptr;
         op_.reset_for_arm();
         op_.kind = IoOpKind::write;
-        op_.flags = kIoOpFlagSendZc;
+        op_.flags = use_fixed_buf_
+                        ? static_cast<uint16_t>(kIoOpFlagSendZc | kIoOpFlagFixedBuf)
+                        : kIoOpFlagSendZc;
+        op_.pbuf_bgid = fixed_buf_index_;
         op_.buf_ptr = const_cast<std::byte*>(buf_.data());
         op_.buf_len = buf_.size();
         op_.coro = h;
@@ -415,6 +440,8 @@ private:
     StreamSocket*              stream_ = nullptr;
     NetLoop*                   loop_ = nullptr;
     cxx::Span<const std::byte> buf_{};
+    uint16_t                   fixed_buf_index_ = 0u;
+    bool                       use_fixed_buf_ = false;
     cxx::coro::CancelToken     cancel_{};
     IoOpNode                   op_{};
     bool                       done_ = false;
@@ -423,14 +450,145 @@ private:
     std::size_t                bytes_ = 0u;
 };
 
-template <> struct IsNetIoAwaiterImpl<PbufReadAwaiter> : std::true_type {};
-template <> struct IsNetIoAwaiterImpl<WriteZcAwaiter>  : std::true_type {};
+class [[nodiscard]] FutexWaitAwaiter : public cxx::coro::detail::EnvAwareTag {
+public:
+    using result_type = cxx::Status;
+
+    FutexWaitAwaiter(NetLoop& loop,
+                     uint32_t* futex_addr,
+                     uint32_t expected_val,
+                     cxx::coro::CancelToken cancel = {}) noexcept
+        : loop_(&loop),
+          futex_addr_(futex_addr),
+          expected_val_(expected_val),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::futex_wait;
+        op_.flags = static_cast<uint16_t>(kFutex2SizeU32);
+        op_.buf_ptr = futex_addr_;
+        op_.buf_len = static_cast<std::size_t>(expected_val_);
+    }
+
+    FutexWaitAwaiter(const FutexWaitAwaiter&) = delete;
+    FutexWaitAwaiter& operator=(const FutexWaitAwaiter&) = delete;
+    FutexWaitAwaiter(FutexWaitAwaiter&& other) noexcept
+        : loop_(other.loop_),
+          futex_addr_(other.futex_addr_),
+          expected_val_(other.expected_val_),
+          cancel_(other.cancel_),
+          op_(),
+          done_(other.done_),
+          has_err_(other.has_err_),
+          err_(other.err_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        op_.kind = IoOpKind::futex_wait;
+        op_.flags = static_cast<uint16_t>(kFutex2SizeU32);
+        op_.buf_ptr = futex_addr_;
+        op_.buf_len = static_cast<std::size_t>(expected_val_);
+        other.loop_ = nullptr;
+        other.futex_addr_ = nullptr;
+        other.done_ = false;
+        other.has_err_ = false;
+    }
+    FutexWaitAwaiter& operator=(FutexWaitAwaiter&&) = delete;
+    ~FutexWaitAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return loop_; }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (loop_ == nullptr || !loop_->valid() || futex_addr_ == nullptr) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::invalid_arg;
+            return true;
+        }
+        if (loop_->is_fork_poisoned()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::fork_poisoned;
+            return true;
+        }
+        if (cancel_.valid() && cancel_.is_cancelled()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cancel_.reason();
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        op_.reset_for_arm();
+        op_.kind = IoOpKind::futex_wait;
+        op_.flags = static_cast<uint16_t>(kFutex2SizeU32);
+        op_.buf_ptr = futex_addr_;
+        op_.buf_len = static_cast<std::size_t>(expected_val_);
+        op_.coro = h;
+        op_.cancel_token = cancel_;
+        if (loop_->reactor().arm_futex_wait(&op_)) {
+            return true;
+        }
+        done_ = true;
+        has_err_ = op_.has_error;
+        err_ = op_.result_err;
+        return false;
+    }
+
+    [[nodiscard]] result_type await_resume() noexcept {
+        if (done_) {
+            return has_err_ ? cxx::Status(err_) : cxx::Status::ok();
+        }
+        op_.cancel_reg.unregister();
+        if (op_.has_error) {
+            return op_.result_err;
+        }
+        return cxx::Status::ok();
+    }
+
+private:
+    NetLoop*               loop_ = nullptr;
+    uint32_t*              futex_addr_ = nullptr;
+    uint32_t               expected_val_ = 0u;
+    cxx::coro::CancelToken cancel_{};
+    IoOpNode               op_{};
+    bool                   done_ = false;
+    bool                   has_err_ = false;
+    cxx::Error             err_ = cxx::Error::internal;
+};
+
+template <> struct IsNetIoAwaiterImpl<PbufReadAwaiter>  : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<WriteZcAwaiter>   : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<FutexWaitAwaiter> : std::true_type {};
 
 [[nodiscard]] inline WriteZcAwaiter async_write_zc(
     StreamSocket& stream,
     cxx::Span<const std::byte> buf,
     cxx::coro::CancelToken cancel = {}) noexcept {
     return WriteZcAwaiter(stream, buf, cancel);
+}
+
+[[nodiscard]] inline WriteZcAwaiter async_write_zc_fixed(
+    StreamSocket& stream,
+    cxx::Span<const std::byte> buf,
+    uint16_t fixed_buf_index,
+    cxx::coro::CancelToken cancel = {}) noexcept {
+    return WriteZcAwaiter(stream, buf, fixed_buf_index, cancel);
+}
+
+[[nodiscard]] inline FutexWaitAwaiter async_futex_wait(
+    NetLoop& loop,
+    uint32_t* futex_addr,
+    uint32_t expected_val,
+    cxx::coro::CancelToken cancel = {}) noexcept {
+    return FutexWaitAwaiter(loop, futex_addr, expected_val, cancel);
 }
 
 template <std::size_t SlabBytes, std::size_t RingEntries>

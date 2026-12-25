@@ -1514,6 +1514,484 @@ def run_uring_send_zc_bfs(mutation: str = "none") -> tuple[bool, Optional[str], 
     return True, None, len(visited), transitions
 
 
+# --- Model C: Epoll Persistent EPOLLET | EPOLLRDHUP edge-cache state machine (v1.4.0) ---
+@dataclass(frozen=True)
+class EpollPersistentEtState:
+    kernel_buf: int = 0             # Unread bytes chunks in kernel socket rx buffer (0, 1, 2)
+    peer_eof: bool = False          # Peer closed write half (EPOLLRDHUP edge)
+    edge_latched_in: bool = False   # Kernel EPOLLET EPOLLIN edge pending delivery via epoll_wait
+    edge_latched_rdhup: bool = False
+    cached_read_ready: bool = False # FdSlot::reserved[1] & kEdgeReadReady
+    cached_rdhup: bool = False      # FdSlot::reserved[1] & kEdgeRdhup
+    read_suspended: bool = False    # FdSlot::flags & kSlotReadSuspended
+    op_armed: bool = False          # slot.read_op != nullptr waiting for data/EOF
+    poll_sleeping: bool = False     # Blocked in epoll_wait(-1)
+    ctl_mods: int = 0               # Steady-state epoll_ctl(MOD) calls (must remain 0!)
+    # Bounded one-shot budgets
+    arrivals: int = 0
+    did_suspend: bool = False
+    did_eof: bool = False
+    # Violation latches
+    lost_partial_read: bool = False
+    lost_arm_cached_edge: bool = False
+    lost_suspend_edge: bool = False
+    lost_resume_edge: bool = False
+    lost_rdhup_eof: bool = False
+
+
+def run_epoll_persistent_et_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for persistent EPOLLET | EPOLLRDHUP with FdSlot::reserved[1]
+    edge-readiness caching: partial-read non-clearing, suspend/resume edge preservation,
+    EPOLLRDHUP EOF wake, and zero steady-state epoll_ctl(MOD)."""
+    init = EpollPersistentEtState()
+    q: collections.deque[EpollPersistentEtState] = collections.deque([init])
+    visited: set[EpollPersistentEtState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.lost_partial_read:
+            return False, "EpollEtNoLostReadOnPartialDrain", len(visited), transitions
+        if s.lost_arm_cached_edge:
+            return False, "EpollEtArmUsesCachedEdge", len(visited), transitions
+        if s.lost_suspend_edge:
+            return False, "EpollEtNoLostEdgeDuringSuspend", len(visited), transitions
+        if s.lost_resume_edge:
+            return False, "EpollEtResumeChecksCachedEdge", len(visited), transitions
+        if s.lost_rdhup_eof:
+            return False, "EpollEtRdhupWakesReader", len(visited), transitions
+        if s.ctl_mods > 0:
+            return False, "EpollEtSteadyStateZeroCtlMod", len(visited), transitions
+
+        next_states: list[EpollPersistentEtState] = []
+
+        # Transition 1: Kernel receives data chunk (EPOLLET fires ONLY on 0 -> >0 transition!)
+        if s.arrivals < 2 and s.kernel_buf < 2 and not s.peer_eof:
+            edge_fire = (s.kernel_buf == 0)
+            next_states.append(EpollPersistentEtState(**{
+                **s.__dict__,
+                "kernel_buf": s.kernel_buf + 1,
+                "edge_latched_in": s.edge_latched_in or edge_fire,
+                "arrivals": s.arrivals + 1,
+            }))
+
+        # Transition 2: Peer closes write half -> kernel latches EPOLLRDHUP edge once
+        if not s.peer_eof and not s.did_eof:
+            next_states.append(EpollPersistentEtState(**{
+                **s.__dict__,
+                "peer_eof": True,
+                "did_eof": True,
+                "edge_latched_rdhup": True,
+            }))
+
+        # Transition 3: epoll_wait delivers latched edges into FdSlot::reserved[1] cache
+        if s.edge_latched_in or s.edge_latched_rdhup:
+            in_ev = s.edge_latched_in
+            rdhup_ev = s.edge_latched_rdhup
+            new_cached_in = s.cached_read_ready
+            new_cached_rdhup = s.cached_rdhup
+            lost_susp = False
+            lost_rdhup = False
+
+            if in_ev:
+                if s.read_suspended and mutation == "epoll_et_drop_edge_during_suspend":
+                    # Bug: drops EPOLLIN edge while suspended instead of caching kEdgeReadReady
+                    lost_susp = True
+                else:
+                    new_cached_in = True
+
+            if rdhup_ev:
+                if mutation == "epoll_et_ignore_rdhup_eof":
+                    # Bug: ignores EPOLLRDHUP edge flag
+                    lost_rdhup = True
+                else:
+                    new_cached_rdhup = True
+
+            # If op_armed and !read_suspended, reactor immediately dispatches recv_nonblock()
+            if s.op_armed and not s.read_suspended and (new_cached_in or new_cached_rdhup):
+                if s.kernel_buf > 0:
+                    # Partial read consumes 1 chunk; if kernel_buf still > 0, did NOT see EAGAIN!
+                    rem = s.kernel_buf - 1
+                    if rem > 0 and mutation == "epoll_et_clear_edge_on_partial_read":
+                        # Bug: clears kEdgeReadReady on partial read without EAGAIN
+                        next_states.append(EpollPersistentEtState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "edge_latched_in": False,
+                            "edge_latched_rdhup": False,
+                            "cached_read_ready": False,
+                            "cached_rdhup": new_cached_rdhup,
+                            "op_armed": False,
+                            "poll_sleeping": False,
+                            "lost_partial_read": True,
+                        }))
+                    else:
+                        next_states.append(EpollPersistentEtState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "edge_latched_in": False,
+                            "edge_latched_rdhup": False,
+                            "cached_read_ready": True if rem > 0 else False,
+                            "cached_rdhup": new_cached_rdhup,
+                            "op_armed": False,
+                            "poll_sleeping": False,
+                            "lost_suspend_edge": s.lost_suspend_edge or lost_susp,
+                            "lost_rdhup_eof": s.lost_rdhup_eof or lost_rdhup,
+                        }))
+                elif new_cached_rdhup:
+                    # EOF observed cleanly
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "edge_latched_in": False,
+                        "edge_latched_rdhup": False,
+                        "cached_read_ready": False,
+                        "cached_rdhup": True,
+                        "op_armed": False,
+                        "poll_sleeping": False,
+                    }))
+                else:
+                    # Spurious wake: recv_nonblock returned EAGAIN -> clear kEdgeReadReady
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "edge_latched_in": False,
+                        "edge_latched_rdhup": False,
+                        "cached_read_ready": False,
+                        "cached_rdhup": new_cached_rdhup,
+                        "poll_sleeping": False,
+                    }))
+            else:
+                next_states.append(EpollPersistentEtState(**{
+                    **s.__dict__,
+                    "edge_latched_in": False,
+                    "edge_latched_rdhup": False,
+                    "cached_read_ready": new_cached_in,
+                    "cached_rdhup": new_cached_rdhup,
+                    "poll_sleeping": False,
+                    "lost_suspend_edge": s.lost_suspend_edge or lost_susp,
+                    "lost_rdhup_eof": s.lost_rdhup_eof or lost_rdhup,
+                }))
+
+        # Transition 4: Caller arms read_op via arm_op()
+        if not s.op_armed and not s.poll_sleeping:
+            extra_mod = 1 if mutation == "epoll_et_mod_every_arm" else 0
+            if not s.read_suspended and (s.cached_read_ready or s.cached_rdhup):
+                if mutation == "epoll_et_skip_edge_cache_on_arm":
+                    # Bug: ignores cached kEdgeReadReady and parks in epoll_wait
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "op_armed": True,
+                        "ctl_mods": s.ctl_mods + extra_mod,
+                        "lost_arm_cached_edge": True,
+                    }))
+                elif s.kernel_buf > 0:
+                    rem = s.kernel_buf - 1
+                    if rem > 0 and mutation == "epoll_et_clear_edge_on_partial_read":
+                        next_states.append(EpollPersistentEtState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "cached_read_ready": False,
+                            "ctl_mods": s.ctl_mods + extra_mod,
+                            "lost_partial_read": True,
+                        }))
+                    else:
+                        next_states.append(EpollPersistentEtState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "cached_read_ready": True if rem > 0 else False,
+                            "ctl_mods": s.ctl_mods + extra_mod,
+                        }))
+                elif s.cached_rdhup:
+                    # Immediate EOF delivery
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "ctl_mods": s.ctl_mods + extra_mod,
+                    }))
+                else:
+                    # EAGAIN clears cached edge bit and arms op
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "cached_read_ready": False,
+                        "op_armed": True,
+                        "ctl_mods": s.ctl_mods + extra_mod,
+                    }))
+            else:
+                next_states.append(EpollPersistentEtState(**{
+                    **s.__dict__,
+                    "op_armed": True,
+                    "ctl_mods": s.ctl_mods + extra_mod,
+                }))
+
+        # Transition 5: suspend_read() sets kSlotReadSuspended (no epoll_ctl needed in persistent ET!)
+        if not s.read_suspended and not s.did_suspend and not s.poll_sleeping:
+            next_states.append(EpollPersistentEtState(**{
+                **s.__dict__,
+                "read_suspended": True,
+                "did_suspend": True,
+            }))
+
+        # Transition 6: resume_read() clears kSlotReadSuspended and checks cached edge bits
+        if s.read_suspended and not s.poll_sleeping:
+            if s.op_armed and (s.cached_read_ready or s.cached_rdhup):
+                if mutation == "epoll_et_no_dispatch_on_resume":
+                    # Bug: clears suspended flag without dispatching cached edge
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "lost_resume_edge": True,
+                    }))
+                elif s.kernel_buf > 0:
+                    rem = s.kernel_buf - 1
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "kernel_buf": rem,
+                        "cached_read_ready": True if rem > 0 else False,
+                        "op_armed": False,
+                    }))
+                else:
+                    next_states.append(EpollPersistentEtState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "op_armed": False,
+                    }))
+            else:
+                next_states.append(EpollPersistentEtState(**{
+                    **s.__dict__,
+                    "read_suspended": False,
+                }))
+
+        # Transition 7: Reactor sleeps in epoll_wait(-1) when op_armed and no cached/latched edge
+        if s.op_armed and not s.poll_sleeping and not s.edge_latched_in and not s.edge_latched_rdhup:
+            if not s.read_suspended and not s.cached_read_ready and not s.cached_rdhup:
+                next_states.append(EpollPersistentEtState(**{
+                    **s.__dict__,
+                    "poll_sleeping": True,
+                }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
+# --- Model D: Linux 6.7+ IORING_OP_FUTEX_WAIT cross-process Net+IPC wake (v1.4.0 Contract A) ---
+FUTEX_IDLE = 0
+FUTEX_WAIT_ARMED = 1      # Consumer set waiter bit in wake_seq (odd)
+FUTEX_RECHECKED = 2       # Consumer re-checked is_ready() == False
+FUTEX_SQE_SUBMITTED = 3   # IORING_OP_FUTEX_WAIT SQE submitted to kernel
+FUTEX_KERNEL_SLEEPING = 4 # Kernel verified *addr == expected_val and parked in futex bucket
+FUTEX_CQE_EAGAIN = 5      # Kernel saw *addr != expected_val -> returned -EAGAIN CQE
+FUTEX_CQE_WOKEN = 6       # Producer FUTEX_WAKE woke the SQE -> CQE res=0
+FUTEX_CQE_CANCELED = 7    # ASYNC_CANCEL terminated SQE -> CQE res=-ECANCELED
+FUTEX_DONE = 8
+
+
+@dataclass(frozen=True)
+class UringFutexWaitState:
+    phase: int = FUTEX_IDLE
+    wake_seq: int = 0               # Shared ShmRingHeader::producer_wake_seq (even=no waiter, odd=waiter)
+    expected_val: int = 0           # Value passed to IORING_OP_FUTEX_WAIT SQE
+    data_ready: bool = False        # Producer committed frame into ShmRing
+    producer_done: bool = False     # Producer completed commit + wake check
+    used_private_flag: bool = False # Bug: FUTEX2_PRIVATE set on cross-process shared futex
+    cancel_requested: bool = False  # Cross-thread / close cancel requested
+    cancel_submitted: bool = False  # IORING_OP_ASYNC_CANCEL submitted
+    op_freed: bool = False
+    resumes: int = 0
+    eagain_retries: int = 0
+    # Violation latches
+    failed_on_eagain: bool = False
+    eagain_spin_livelock: bool = False
+
+
+def run_uring_futex_wait_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for Linux 6.7+ IORING_OP_FUTEX_WAIT (opcode 51, FUTEX2_SIZE_U32,
+    non-private) unified Net+IPC wakeup with Dekker waiter-bit handshake, -EAGAIN re-check,
+    and concurrent ASYNC_CANCEL."""
+    init = UringFutexWaitState()
+    q: collections.deque[UringFutexWaitState] = collections.deque([init])
+    visited: set[UringFutexWaitState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant 1: UringFutexSingleResume
+        if s.resumes > 1:
+            return False, "UringFutexSingleResume", len(visited), transitions
+        # Invariant 2: UringFutexNoUafBeforeCancelCqe
+        if s.op_freed and s.phase in (FUTEX_SQE_SUBMITTED, FUTEX_KERNEL_SLEEPING):
+            return False, "UringFutexNoUafBeforeCancelCqe", len(visited), transitions
+        # Invariant 3: UringFutexCrossProcessNonPrivate
+        if s.phase == FUTEX_KERNEL_SLEEPING and s.producer_done and s.data_ready and s.used_private_flag:
+            return False, "UringFutexCrossProcessNonPrivate", len(visited), transitions
+        # Invariant 4: UringFutexDekkerNoLostWake
+        if s.phase == FUTEX_KERNEL_SLEEPING and s.producer_done and s.data_ready and not s.cancel_requested:
+            return False, "UringFutexDekkerNoLostWake", len(visited), transitions
+        # Invariant 5: UringFutexEagainRechecksNotFails
+        if s.failed_on_eagain:
+            return False, "UringFutexEagainRechecksNotFails", len(visited), transitions
+        # Invariant 6: UringFutexUsesPostArmExpectedVal
+        if s.eagain_spin_livelock:
+            return False, "UringFutexUsesPostArmExpectedVal", len(visited), transitions
+
+        next_states: list[UringFutexWaitState] = []
+
+        # Transition 1: Producer commits frame to ShmRing + seq_cst fence + checks (wake_seq & 1)
+        if not s.producer_done:
+            if (s.wake_seq & 1) != 0:
+                # Waiter bit is set: increment wake_seq (clears bit 0, advances epoch) + FUTEX_WAKE (shared)
+                new_seq = s.wake_seq + 1
+                wakes_kernel = (s.phase == FUTEX_KERNEL_SLEEPING) and (not s.used_private_flag)
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "data_ready": True,
+                    "producer_done": True,
+                    "wake_seq": new_seq,
+                    "phase": FUTEX_CQE_WOKEN if wakes_kernel else s.phase,
+                }))
+            else:
+                # No waiter bit observed -> skip FUTEX_WAKE syscall (fast path)
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "data_ready": True,
+                    "producer_done": True,
+                }))
+
+        # Transition 2: Consumer arms waiter bit via CAS(even -> odd) + trailing seq_cst
+        if s.phase == FUTEX_IDLE and not s.cancel_requested:
+            post_val = (s.wake_seq | 1)
+            exp_val = (s.wake_seq & ~1) if mutation == "uring_futex_stale_expected_val" else post_val
+            next_states.append(UringFutexWaitState(**{
+                **s.__dict__,
+                "phase": FUTEX_WAIT_ARMED,
+                "wake_seq": post_val,
+                "expected_val": exp_val,
+            }))
+
+        # Transition 3: Consumer Dekker re-check is_ready() BEFORE submitting IORING_OP_FUTEX_WAIT
+        if s.phase == FUTEX_WAIT_ARMED:
+            if s.data_ready and mutation != "uring_futex_skip_is_ready_after_arm_bit":
+                # Data already visible -> clear waiter bit and complete immediately without SQE!
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_DONE,
+                    "wake_seq": s.wake_seq & ~1,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                }))
+            else:
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_RECHECKED,
+                }))
+
+        # Transition 4: Consumer submits IORING_OP_FUTEX_WAIT(addr=&wake_seq, val=expected_val, flags)
+        if s.phase == FUTEX_RECHECKED:
+            use_priv = (mutation == "uring_futex_use_private_flag")
+            next_states.append(UringFutexWaitState(**{
+                **s.__dict__,
+                "phase": FUTEX_SQE_SUBMITTED,
+                "used_private_flag": use_priv,
+            }))
+
+        # Transition 5: Kernel evaluates *addr == expected_val atomically in futex hash bucket
+        if s.phase == FUTEX_SQE_SUBMITTED:
+            if s.wake_seq == s.expected_val:
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_KERNEL_SLEEPING,
+                }))
+            else:
+                # Race: wake_seq changed before kernel parked -> kernel returns -EAGAIN CQE
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_CQE_EAGAIN,
+                }))
+
+        # Transition 6: Reactor handles -EAGAIN CQE (re-check is_ready() or re-arm, NEVER fail!)
+        if s.phase == FUTEX_CQE_EAGAIN:
+            if mutation == "uring_futex_fail_op_on_eagain":
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_DONE,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                    "failed_on_eagain": True,
+                }))
+            elif s.data_ready or s.cancel_requested:
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_DONE,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                }))
+            elif s.eagain_retries >= 1:
+                # Still spinning on -EAGAIN with no data change (e.g. stale expected_val bug)
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "eagain_spin_livelock": True,
+                }))
+            else:
+                # Retry cleanly from FUTEX_IDLE
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "phase": FUTEX_IDLE,
+                    "eagain_retries": s.eagain_retries + 1,
+                }))
+
+        # Transition 7: Cross-thread cancel requested while SQE in flight
+        if not s.cancel_requested and s.phase in (FUTEX_SQE_SUBMITTED, FUTEX_KERNEL_SLEEPING):
+            if mutation == "uring_futex_retire_before_cancel_cqe":
+                # Bug: frees IoOpNode immediately before kernel -ECANCELED CQE arrives
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "cancel_requested": True,
+                    "op_freed": True,
+                    "resumes": s.resumes + 1,
+                }))
+            else:
+                next_states.append(UringFutexWaitState(**{
+                    **s.__dict__,
+                    "cancel_requested": True,
+                    "cancel_submitted": True,
+                }))
+
+        # Transition 8: Kernel delivers -ECANCELED CQE for cancelled futex_wait SQE
+        if s.cancel_submitted and s.phase in (FUTEX_SQE_SUBMITTED, FUTEX_KERNEL_SLEEPING):
+            next_states.append(UringFutexWaitState(**{
+                **s.__dict__,
+                "phase": FUTEX_CQE_CANCELED,
+                "cancel_submitted": False,
+            }))
+
+        # Transition 9: Reactor retires terminal CQE (FUTEX_CQE_WOKEN or FUTEX_CQE_CANCELED)
+        if s.phase in (FUTEX_CQE_WOKEN, FUTEX_CQE_CANCELED):
+            extra = 1 if (
+                mutation == "uring_futex_double_resume_on_wake_cancel_race"
+                and s.phase == FUTEX_CQE_WOKEN
+                and s.cancel_requested
+            ) else 0
+            next_states.append(UringFutexWaitState(**{
+                **s.__dict__,
+                "phase": FUTEX_DONE,
+                "op_freed": True,
+                "resumes": s.resumes + 1 + extra,
+            }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -1568,10 +2046,28 @@ URING_SEND_ZC_MUTATIONS = [
     ("uring_send_zc_double_retire_on_early_notif", "SendZcSingleResumeAndNoDoubleFree"),
 ]
 
+EPOLL_ET_MUTATIONS = [
+    ("epoll_et_clear_edge_on_partial_read", "EpollEtNoLostReadOnPartialDrain"),
+    ("epoll_et_skip_edge_cache_on_arm", "EpollEtArmUsesCachedEdge"),
+    ("epoll_et_drop_edge_during_suspend", "EpollEtNoLostEdgeDuringSuspend"),
+    ("epoll_et_no_dispatch_on_resume", "EpollEtResumeChecksCachedEdge"),
+    ("epoll_et_ignore_rdhup_eof", "EpollEtRdhupWakesReader"),
+    ("epoll_et_mod_every_arm", "EpollEtSteadyStateZeroCtlMod"),
+]
+
+URING_FUTEX_WAIT_MUTATIONS = [
+    ("uring_futex_use_private_flag", "UringFutexCrossProcessNonPrivate"),
+    ("uring_futex_skip_is_ready_after_arm_bit", "UringFutexDekkerNoLostWake"),
+    ("uring_futex_fail_op_on_eagain", "UringFutexEagainRechecksNotFails"),
+    ("uring_futex_retire_before_cancel_cqe", "UringFutexNoUafBeforeCancelCqe"),
+    ("uring_futex_stale_expected_val", "UringFutexUsesPostArmExpectedVal"),
+    ("uring_futex_double_resume_on_wake_cancel_race", "UringFutexSingleResume"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 30 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 42 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -1631,14 +2127,28 @@ def main() -> int:
     zcok, zctag, zcstates, zctrans = run_uring_send_zc_bfs("none")
     total_states += zcstates
     total_trans += zctrans
-    dt = time.monotonic() - t0
     if not zcok:
         print(f"FAIL: uring_send_zc baseline violated {zctag} (states={zcstates}, transitions={zctrans})", file=sys.stderr)
         return 1
 
+    etok, ettag, etstates, ettrans = run_epoll_persistent_et_bfs("none")
+    total_states += etstates
+    total_trans += ettrans
+    if not etok:
+        print(f"FAIL: epoll_persistent_et baseline violated {ettag} (states={etstates}, transitions={ettrans})", file=sys.stderr)
+        return 1
+
+    fwok, fwtag, fwstates, fwtrans = run_uring_futex_wait_bfs("none")
+    total_states += fwstates
+    total_trans += fwtrans
+    dt = time.monotonic() - t0
+    if not fwok:
+        print(f"FAIL: uring_futex_wait baseline violated {fwtag} (states={fwstates}, transitions={fwtrans})", file=sys.stderr)
+        return 1
+
     print(
         f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+"
-        f"uring_multishot+uring_multishot_pbuf+uring_send_zc: "
+        f"uring_multishot+uring_multishot_pbuf+uring_send_zc+epoll_persistent_et+uring_futex_wait: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -1737,6 +2247,32 @@ def main() -> int:
         for mut, expected_tag in URING_SEND_ZC_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_uring_send_zc_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in EPOLL_ET_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_epoll_persistent_et_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_FUTEX_WAIT_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_futex_wait_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

@@ -189,6 +189,21 @@ CORE_EXPECTED_HEADERS = {
             "utility",
         },
     },
+    "include/sluice/cxx/std_compat.hpp": {
+        "rank": 9,
+        "internal": {
+            "sluice/cxx/expected.hpp",
+            "sluice/cxx/span.hpp",
+        },
+        "std": {
+            "expected",
+            "ranges",
+            "span",
+            "type_traits",
+            "utility",
+            "version",
+        },
+    },
     "include/sluice/execution.hpp": {
         "rank": 9,
         "internal": {
@@ -533,11 +548,42 @@ def parse_direct_includes(
     return parse_direct_includes_from_text(rel_path, raw_text, errors)
 
 
+_PP_IF_INTEROP_RE = re.compile(r'^\s*#\s*if\s+SLUICE_EXEC_STD_INTEROP\s*$')
+_PP_IF_ANY_RE = re.compile(r'^\s*#\s*(if|ifdef|ifndef)\b')
+_PP_ELIF_ELSE_RE = re.compile(r'^\s*#\s*(elif|else)\b')
+_PP_ENDIF_RE = re.compile(r'^\s*#\s*endif\b')
+
+_EXEC_STD_INTEROP_OPT_IN_INCLUDES = {
+    "execution",
+    "stdexec/execution.hpp",
+    "system_error",
+}
+
+
 def _extract_direct_includes(
     rel_path: str, pp_lines: list[tuple[int, str, str]], errors: list[str]
 ) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
+    allow_interop_skip = (rel_path == "include/sluice/execution.hpp")
+    pp_stack: list[str] = []
+
     for lineno, line, _ in pp_lines:
+        if allow_interop_skip:
+            if _PP_IF_INTEROP_RE.match(line):
+                pp_stack.append("interop_if")
+                continue
+            if _PP_IF_ANY_RE.match(line):
+                pp_stack.append("other")
+                continue
+            if _PP_ELIF_ELSE_RE.match(line):
+                if pp_stack and pp_stack[-1] == "interop_if":
+                    pp_stack[-1] = "interop_else"
+                continue
+            if _PP_ENDIF_RE.match(line):
+                if pp_stack:
+                    pp_stack.pop()
+                continue
+
         if ANY_INCLUDE_DIRECTIVE_RE.match(line):
             m = INCLUDE_RE.match(line)
             if not m:
@@ -545,7 +591,15 @@ def _extract_direct_includes(
                     f"{rel_path}:{lineno}: unresolved or non-literal include directive: {line.strip()}"
                 )
                 continue
-            out.append((lineno, m.group(1), m.group(2)))
+            inc = m.group(2)
+            if (
+                allow_interop_skip
+                and "interop_if" in pp_stack
+                and m.group(1) == "<"
+                and inc in _EXEC_STD_INTEROP_OPT_IN_INCLUDES
+            ):
+                continue
+            out.append((lineno, m.group(1), inc))
     return out
 
 
@@ -790,6 +844,69 @@ def run_self_tests() -> None:
     assert any("forbidden direct include <exception>" in e for e in neg_exc_errs), (
         f"Expected forbidden direct include <exception>, got: {neg_exc_errs}"
     )
+
+    # 7. SLUICE_EXEC_STD_INTEROP conditional skip applies ONLY inside include/sluice/execution.hpp
+    def run_check_as(rel_path: str, src: str) -> list[str]:
+        errs: list[str] = []
+        check_header_text(
+            rel_path,
+            src,
+            dummy_spec,
+            all_headers,
+            CORE_FORBIDDEN_HEADERS,
+            forbid_exception_keywords=True,
+            require_noexcept_guard=False,
+            errors=errs,
+        )
+        return errs
+
+    interop_pos = (
+        "#if SLUICE_EXEC_STD_INTEROP\n"
+        "#  if defined(FOO)\n"
+        "#    include <execution>\n"
+        "#  else\n"
+        "#    include <stdexec/execution.hpp>\n"
+        "#  endif\n"
+        "#  include <system_error>\n"
+        "#endif\n"
+    )
+    assert run_check_as("include/sluice/execution.hpp", interop_pos) == [], (
+        f"Unexpected error on execution.hpp interop block: "
+        f"{run_check_as('include/sluice/execution.hpp', interop_pos)}"
+    )
+    # Same block in any other header MUST fail
+    other_errs = run_check_as("include/sluice/cxx/error.hpp", interop_pos)
+    assert any("forbidden direct include <system_error>" in e for e in other_errs), (
+        f"Expected forbidden <system_error> in non-execution header, got: {other_errs}"
+    )
+    # #else branch of #if SLUICE_EXEC_STD_INTEROP in execution.hpp MUST still be checked
+    interop_else_neg = (
+        "#if SLUICE_EXEC_STD_INTEROP\n"
+        "#  include <execution>\n"
+        "#else\n"
+        "#  include <system_error>\n"
+        "#endif\n"
+    )
+    else_errs = run_check_as("include/sluice/execution.hpp", interop_else_neg)
+    assert any("forbidden direct include <system_error>" in e for e in else_errs), (
+        f"Expected forbidden <system_error> in #else branch, got: {else_errs}"
+    )
+    # Unallowlisted forbidden include even inside #if SLUICE_EXEC_STD_INTEROP MUST still fail
+    interop_bad_neg = (
+        "#if SLUICE_EXEC_STD_INTEROP\n"
+        "#  include <vector>\n"
+        "#endif\n"
+    )
+    bad_errs = run_check_as("include/sluice/execution.hpp", interop_bad_neg)
+    assert any("forbidden direct include <vector>" in e for e in bad_errs), (
+        f"Expected forbidden <vector> inside interop block, got: {bad_errs}"
+    )
+    # Outside #if SLUICE_EXEC_STD_INTEROP in execution.hpp MUST fail
+    outside_neg = interop_pos + "#include <execution>\n#include <system_error>\n"
+    outside_errs = run_check_as("include/sluice/execution.hpp", outside_neg)
+    assert any("forbidden direct include <system_error>" in e for e in outside_errs) and any(
+        "std include mismatch" in e and "'execution'" in e for e in outside_errs
+    ), f"Expected errors outside interop block, got: {outside_errs}"
 
 
 def check_repo(root: pathlib.Path) -> int:

@@ -26,9 +26,9 @@ extern "C" {
 #endif
 
 #define SLC_VERSION_MAJOR               1u
-#define SLC_VERSION_MINOR               0u
+#define SLC_VERSION_MINOR               1u
 #define SLC_VERSION_PATCH               0u
-#define SLC_VERSION_STRING              "1.0.0"
+#define SLC_VERSION_STRING              "1.1.0"
 
 #define SLC_ABI_VERSION_1               0x00010000u
 #define SLC_ABI_VERSION_1_1             0x00010100u
@@ -39,6 +39,7 @@ extern "C" {
 #define SLC_ABI_VERSION_1_6             0x00010600u
 #define SLC_ABI_VERSION_1_7             0x00010700u
 #define SLC_ABI_VERSION_1_8             0x00010800u
+#define SLC_ABI_VERSION_1_9             0x00010900u
 #define SLC_STATS_ABI_VERSION           SLC_ABI_VERSION_1_1 /* Legacy stats layout version; kept 1.1 */
 #define SLC_ENGINE_STATS_ABI_VERSION    SLC_ABI_VERSION_1_1
 #define SLC_COMMITTER_STATS_ABI_VERSION SLC_ABI_VERSION_1_5 /* 1.1(32B) -> 1.5(56B) */
@@ -224,6 +225,9 @@ typedef struct slc_gate_options_s {
     /* SLUICE_1.4 tail extensions (bytes [56, 64)) */
     uint32_t prealloc_lease_slots; /* 0 = default 64; [0, 1u << 20]; exact preallocation */
     uint32_t reserved1;            /* Must be 0 */
+    /* SLUICE_1.9 tail extensions (bytes [64, 72)) */
+    uint32_t max_cancel_groups;    /* 0 = default (min(max_waiters_total, 4096), min 32); [1, 1u << 20] exact prealloc */
+    uint32_t reserved2;            /* Must be 0 */
 } slc_gate_options_t;
 
 typedef struct slc_slot_workspace_ops_s {
@@ -257,6 +261,9 @@ typedef struct slc_lane_options_s {
     uint32_t              max_waiters_slow;
     uint32_t              deadline_mode;
     uint32_t              flags;
+    /* SLUICE_1.9 tail extensions (bytes [40, 48) on LP64/LLP64, [36, 44) on ILP32) */
+    uint32_t              max_cancel_groups; /* 0 = default (min(max_waiters_total, 4096), min 32); [1, 1u << 20] exact prealloc */
+    uint32_t              reserved0;         /* Must be 0 */
 } slc_lane_options_t;
 
 typedef struct slc_latency_hist_s {
@@ -1006,6 +1013,9 @@ typedef struct slc_committer_options_s {
     uint64_t               ready_user_tag;          /* offset 72 (64b) / 48 (32b): delivered in SLC_CQ_EVENT_COMMITTER_READY */
     uint32_t               flags;                   /* offset 80 (64b) / 56 (32b): MUST be 0 in SLUICE_1.5 */
     uint32_t               reserved0;               /* offset 84 (64b) / 60 (32b): MUST be 0 (88B LP64/LLP64, 64B ILP32) */
+    /* SLUICE_1.9 tail extensions (bytes [88, 96) on LP64/LLP64, [64, 72) on ILP32) */
+    uint32_t               max_window_watches;      /* 0 = default 16 inline slots (0 extra heap alloc); [1, 4096] preallocated at create_ex */
+    uint32_t               reserved1;               /* Must be 0 */
 } slc_committer_options_t;
 
 /* 1-5) Streaming Unbounded & MANUAL_PULL OrderedCommitter
@@ -1489,6 +1499,97 @@ SLC_API slc_err_t slc_committer_watch_window(slc_committer_t committer,
  */
 SLC_API slc_err_t slc_committer_disarm_window_watch(slc_committer_t committer,
                                                     bool* out_disarmed);
+
+/* --- SLUICE_1.9 Multi-Slot Window Watch, Exact CQ Quiesce & Core Batch Primitives --- */
+
+typedef uint64_t slc_window_watch_token_t; /* 20/24/20 generational tagged token; 0 = invalid */
+#define SLC_COMMITTER_WATCH_NEXT_ADVANCE UINT64_MAX /* Fire on next next_commit_ord_ advance (>= 1) or terminal */
+
+/*
+ * Multi-slot generational-token window watch on OrderedCommitter (Class C; zero heap alloc on
+ * hot path; coexists independently with SLUICE_1.8 single-slot watch_window/disarm_window_watch).
+ * - target_ordinal: specific ordinal OR SLC_COMMITTER_WATCH_NEXT_ADVANCE (UINT64_MAX).
+ * - out_token: receives non-zero generational token iff returning SLC_PENDING; set to 0 otherwise.
+ * - Returns SLC_OK immediately if target_ordinal is already within the logical reorder window
+ *   (or stream is already done when watching SLC_COMMITTER_WATCH_NEXT_ADVANCE); node stays idle.
+ * - Returns SLC_PENDING if armed; exactly one SLC_CQ_EVENT_COMMITTER_WINDOW event will be enqueued
+ *   unless cancelled first via slc_committer_cancel_window_watch().
+ * - Returns SLC_ERR_BUSY if all configured watch slots are occupied or node is already armed.
+ */
+SLC_API slc_err_t slc_committer_watch_window_ex(
+    slc_committer_t committer,
+    uint64_t target_ordinal,
+    slc_cq_t cq,
+    slc_cq_node_t* node,
+    void* user_ctx,
+    uint64_t user_tag,
+    slc_window_watch_token_t* out_token);
+
+/*
+ * Cancels a specific multi-slot window watch identified by `token` (Class C; ABA-safe).
+ * - Rejects NULL committer, token == 0, mismatched instance tag, or out-of-range slot index with
+ *   SLC_ERR_INVALID_ARG.
+ * - Idempotent on already-fired or already-cancelled tokens of this committer: returns SLC_OK with
+ *   *out_cancelled = false.
+ * - If still armed, disarms atomically, resets node to idle, releases its CQ binding, sets
+ *   *out_cancelled = true (if non-NULL), and returns SLC_OK.
+ */
+SLC_API slc_err_t slc_committer_cancel_window_watch(
+    slc_committer_t committer,
+    slc_window_watch_token_t token,
+    bool* out_cancelled);
+
+/*
+ * Atomically closes the CQ (idempotent, same as slc_cq_close) and performs a non-blocking
+ * exact quiesce check across ALL bindings (including external L0 ops attached via native_cq())
+ * and in-flight wake_fn invocations.
+ * - SLC_OK: CQ is closed, active_bindings == 0, and no wake_fn is executing (safe to transition
+ *   bridge to kStopped without destroying the CQ yet).
+ * - SLC_ERR_BUSY: CQ is now closed, but active_bindings > 0 or a wake_fn is still unwinding;
+ *   caller must drain / wait for external ops and retry.
+ * - If out_active_bindings != NULL, receives the observed (bs_ & ~kClosed) count on SLC_OK or SLC_ERR_BUSY.
+ */
+SLC_API slc_err_t slc_cq_close_and_quiesce(slc_cq_t cq, uint64_t* out_active_bindings);
+
+typedef struct slc_engine_batch_item_s {
+    slc_task_node_t*  node_or_null; /* Non-NULL: zero-alloc intrusive node (slc_task_node_init'd); NULL: engine-pooled */
+    slc_work_fn_t     fn;           /* Required non-NULL */
+    void*             task_ctx;
+    void            (*destroy_ctx)(void*);
+    slc_priority_t    prio;         /* SLC_PRIO_P0_EGRESS..P2_INGRESS (+ optional SLC_PRIO_FLAG_*) */
+    slc_lane_class_t  lane_cls;     /* SLC_LANE_FAST or SLC_LANE_SLOW */
+    uint8_t           reserved[6];  /* Must be all 0 */
+} slc_engine_batch_item_t;          /* 40B on LP64/LLP64, 24B on ILP32, align 8/4, zero implicit padding */
+
+/*
+ * Batched task submission onto `engine` (amortized lock acquisition and worker wakeup).
+ * - Validates all items up front before enqueuing; invalid items or duplicate intrusive nodes roll
+ *   back all armed intrusive nodes with 0 side effects (*out_submitted = 0).
+ * - All-intrusive batches (node_or_null != NULL) perform 1 lock acquisition and 0 heap allocations.
+ * - out_submitted (optional): receives exact count of accepted tasks in [0..count].
+ */
+SLC_API slc_err_t slc_engine_post_batch(
+    slc_engine_t engine,
+    const slc_engine_batch_item_t* items,
+    size_t count,
+    size_t* out_submitted);
+
+typedef struct slc_committer_batch_item_s {
+    uint64_t ordinal;
+    void*    artifact;
+} slc_committer_batch_item_t;       /* 16B on LP64/LLP64 (align 8), 16B padded on ILP32 (align 8) or 12B on x86-32 */
+
+/*
+ * Batched non-blocking 64-bit submission onto OrderedCommitter under a single mutex acquisition.
+ * - Processes items[0..count-1] sequentially with try_submit() admission rules.
+ * - Stops at the first failing item: prefix [0..*out_submitted-1] transferred ownership to the
+ *   committer, suffix [*out_submitted..count-1] retains caller ownership.
+ */
+SLC_API slc_err_t slc_committer_complete_batch(
+    slc_committer_t committer,
+    const slc_committer_batch_item_t* items,
+    size_t count,
+    size_t* out_submitted);
 
 #ifdef __cplusplus
 }

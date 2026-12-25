@@ -43,7 +43,7 @@ SLC_CQ_FLAG_TRANSIENT_EMPTY = 2
 @dataclass(**_DC_KW)
 class ScenarioConfig:
     name: str
-    kind: str  # "S1" | "S2" | "S3" | "S4"
+    kind: str  # "S1" | "S2" | "S3" | "S4" | "S5"
     num_producers: int
     posts_per_producer: int
     has_wake_fn: bool
@@ -51,6 +51,7 @@ class ScenarioConfig:
     allow_fork: bool
     max_events: int
     required_witnesses: Tuple[str, ...]
+    has_close_and_quiesce: bool = False
 
 
 SCENARIOS: Tuple[ScenarioConfig, ...] = (
@@ -125,6 +126,22 @@ SCENARIOS: Tuple[ScenarioConfig, ...] = (
             "child_destroy_fork_poisoned",
             "child_unwound_after_wake_fork",
             "destroy_completed_cleanly",
+        ),
+    ),
+    ScenarioConfig(
+        name="S5_close_and_quiesce_2p_1c",
+        kind="S5",
+        num_producers=2,
+        posts_per_producer=1,
+        has_wake_fn=True,
+        has_destroyer=False,
+        allow_fork=False,
+        max_events=2,
+        has_close_and_quiesce=True,
+        required_witnesses=(
+            "close_quiesce_returned_busy_bs",
+            "close_quiesce_returned_busy_ww",
+            "close_quiesce_succeeded",
         ),
     ),
 )
@@ -234,6 +251,8 @@ class CqState:
     child_ops_done: Tuple[bool, bool, bool, bool]  # (post, drain, close, destroy)
     # Fault latched by transition check
     fault: Optional[str]
+    # SLUICE_1.9 exact non-terminal quiesce state
+    quiesced_ok: bool = False
 
 
 def _make_snapshot(st: CqState) -> CqSnapshot:
@@ -321,6 +340,7 @@ def _update_state(st: CqState, **kw) -> CqState:
         fork_snapshot=kw.get("fork_snapshot", st.fork_snapshot),
         child_ops_done=kw.get("child_ops_done", st.child_ops_done),
         fault=kw.get("fault", st.fault),
+        quiesced_ok=kw.get("quiesced_ok", st.quiesced_ok),
     )
 
 
@@ -371,6 +391,7 @@ def make_initial_state(cfg: ScenarioConfig) -> CqState:
         fork_snapshot=None,
         child_ops_done=(False, False, False, False),
         fault=None,
+        quiesced_ok=False,
     )
 
 
@@ -393,6 +414,9 @@ def _is_terminal(st: CqState, cfg: ScenarioConfig) -> bool:
         return (not in_wake) and all(st.child_ops_done)
     if cfg.has_destroyer:
         return st.d_phase == "FREED"
+    if cfg.has_close_and_quiesce:
+        all_p_done = all(p.phase == "DONE" and p.sb_target == NONE for p in st.producers)
+        return st.quiesced_ok and all_p_done
     all_p_done = all(p.phase == "DONE" and p.sb_target == NONE for p in st.producers)
     c_quiesced = st.c_phase in ("IDLE", "SLEEPING") and (not st.c_sb_wp)
     q_empty = (st.tail == STUB and st.head == STUB and st.stub_next == NONE and st.bs == 0)
@@ -508,6 +532,27 @@ def check_invariants(st: CqState, cfg: ScenarioConfig) -> Optional[str]:
                     f"stub.next={st.stub_next}, p_phases={[p.phase for p in st.producers]}, "
                     f"p_sb={[p.sb_target for p in st.producers]}"
                 )
+
+    # INV7_EXACT_NON_TERMINAL_QUIESCE (SLUICE_1.9)
+    if st.quiesced_ok:
+        active_prods = [
+            p.phase for p in st.producers
+            if p.phase in ("P0", "P1", "P2", "P3", "WAKE_FN", "POST_WAKE", "P4_LOAD", "P4_SLOW")
+        ]
+        if (
+            (not st.closed)
+            or st.bs != 0
+            or st.ww != 0
+            or st.head != STUB
+            or st.tail != STUB
+            or st.stub_next != NONE
+            or active_prods
+        ):
+            return (
+                f"[INV7_EXACT_NON_TERMINAL_QUIESCE] close_and_quiesce()==SLC_OK violated: "
+                f"closed={st.closed}, bs={st.bs}, ww={st.ww}, head={st.head}, tail={st.tail}, "
+                f"stub_next={st.stub_next}, active_prods={active_prods}"
+            )
 
     return None
 
@@ -1122,6 +1167,33 @@ def step_transitions(
                     "destroy_completed_cleanly",
                 ))
 
+    # 6. SLUICE_1.9 non-terminal exact close_and_quiesce() transitions (S5)
+    if cfg.has_close_and_quiesce and not st.quiesced_ok:
+        # Atomically sets closed=True, then checks bs == 0, ww == 0, !draining_guard, head==stub & stub.next==NONE
+        if st.bs != 0:
+            if not st.closed:
+                out.append((_update_state(st, closed=True), "close_quiesce_returned_busy_bs"))
+            elif not st.d_saw_busy:
+                out.append((_update_state(st, d_saw_busy=True), "close_quiesce_returned_busy_bs"))
+        elif st.ww != 0 and mut != "M9_close_quiesce_ignores_ww":
+            if not st.closed:
+                out.append((_update_state(st, closed=True), "close_quiesce_returned_busy_ww"))
+            else:
+                out.append((st, "close_quiesce_returned_busy_ww"))
+        elif (
+            st.c_phase not in ("IDLE", "SLEEPING")
+            or st.head != STUB
+            or st.stub_next != NONE
+        ):
+            if not st.closed:
+                out.append((_update_state(st, closed=True), None))
+        else:
+            # Either ww == 0 (valid) OR M9_close_quiesce_ignores_ww (triggers INV7!)
+            out.append((
+                _update_state(st, closed=True, quiesced_ok=True),
+                "close_quiesce_succeeded",
+            ))
+
     return out
 
 
@@ -1188,6 +1260,7 @@ MUTATIONS: Tuple[Tuple[str, str, str], ...] = (
     ("M6_skip_push_stub_on_last", "S1_vyukov_mpsc_2p_1c_stub_reinsert", "INV5_NODE_STATE_SAFETY"),
     ("M7_skip_fork_check_after_wake", "S4_fork_poison_in_wake_and_post", "INV6_FORK_ZERO_WRITE"),
     ("M8_skip_node_arm_cas", "S1_vyukov_mpsc_2p_1c_stub_reinsert", "INV5_NODE_STATE_SAFETY"),
+    ("M9_close_quiesce_ignores_ww", "S5_close_and_quiesce_2p_1c", "INV7_EXACT_NON_TERMINAL_QUIESCE"),
 )
 
 

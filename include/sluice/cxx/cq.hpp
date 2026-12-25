@@ -456,6 +456,19 @@ public:
         return status_from_raw(slc_cq_close(handle_));
     }
 
+#if defined(SLC_ABI_VERSION_1_9)
+    /// @SLUICE_1.9 Atomically closes the CQ and performs an exact non-blocking quiesce check.
+    [[nodiscard]] Status close_and_quiesce(uint64_t* out_active_bindings = nullptr) noexcept {
+        if (handle_ == nullptr) {
+            if (out_active_bindings != nullptr) {
+                *out_active_bindings = 0u;
+            }
+            return Status::ok();
+        }
+        return status_from_raw(slc_cq_close_and_quiesce(handle_, out_active_bindings));
+    }
+#endif
+
     [[nodiscard]] Status destroy() noexcept {
         if (handle_ == nullptr) {
             return Status::ok();

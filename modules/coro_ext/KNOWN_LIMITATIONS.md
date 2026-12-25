@@ -27,3 +27,18 @@
     - Large `InlineBatch<T, MaxK>` buffers should be owned outside the coroutine frame (passed by reference) to avoid coroutine frame bloat.
     - Timer windowing starts on the consumer's `await_suspend` (`from_start`), never inside a producer's `try_send()`. Use `batch_channel_recv_from_first` (or `co_await ch.recv()` + `co_await batch_channel_recv()`) for wait-for-first + coalesce semantics.
     - Under unoptimized (`-O0`) ASan/UBSan builds, `BatchRecvAwaiter` / `WatchChangedAwaiter` tests require >= 64 KiB pool slots (`CoroFramePool<65536u, N>`), and multi-branch `select` drivers require >= 128 KiB pool slots (`CoroFramePool<131072u, N>`).
+
+## Wave 4B Additions (`v1.1.0`: `AsyncScope`, `with_timeout` / `when_any`, `stream_ops`)
+
+11. **`AsyncScope` (P3149 Nursery)**:
+    - Single-joiner structured concurrency: concurrent second `co_await scope.join()` returns `Error::busy`; `spawn()` after `close()` or `join()` destroys the child frame and returns `Error::engine_closing`.
+    - Destroying `AsyncScope` while `active_count() != 0` or destroying `JoinAwaiter` while suspended invokes `fatal_dtor_error(..., Error::busy)`.
+    - Child frames are destroyed via `GroupChildDestroyTrampoline` strictly before decrementing `active_count`, ensuring all arena slots are returned before `join()` resumes the caller.
+12. **`with_timeout` & `when_any` (`combinators.hpp`)**:
+    - Both combinators enforce a strict dual-branch quiesce barrier (`remaining_ == 0`) before resuming the caller, guaranteeing zero UAF of coroutine frames or stack-owned state.
+    - `with_timeout(..., timeout_ms == 0)` expires immediately with `Error::timeout` without launching the child task.
+    - Destroying `TimeoutAwaiter` or `WhenAny2Awaiter` while `remaining_ != 0` invokes `fatal_dtor_error(..., Error::busy)`.
+13. **`stream_ops.hpp` (`take`, `filter`, `transform`, `batch`)**:
+    - `take` and `transform` allocate zero coroutine frames; `filter` and `batch` use an inline `8 KiB` 64-byte-aligned driver buffer (`alignas(64)`) with zero heap allocation (fully compatible with `-DSLUICE_CXX_FORBID_HEAP_ALLOC=1`).
+    - All stream adapters are single-consumer and non-thread-safe across concurrent `next()` calls, matching `AsyncGenerator<T>`.
+

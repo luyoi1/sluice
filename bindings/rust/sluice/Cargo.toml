@@ -14,6 +14,7 @@ include = [
     "Cargo.toml",
     "build.rs",
     "src/**",
+    "examples/**",
     "tests/**",
     "README*",
     "LICENSE*",
@@ -28,6 +29,10 @@ vendored = ["sluice-sys/vendored"]
 features = ["tokio"]
 rustdoc-args = ["--cfg", "docsrs"]
 
+[[example]]
+name = "rust_ffi_bench"
+required-features = ["tokio"]
+
 [dependencies]
-sluice-sys = { version = "1.0.0", path = "../sluice-sys" }
+sluice-sys = { version = "1.1.0", path = "../sluice-sys" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

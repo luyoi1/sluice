@@ -148,6 +148,48 @@ struct AdaptiveControllerSnapshot {
     uint64_t total_throttled = 0u;
 };
 
+struct CodelShedderSnapshot {
+    bool     dropping = false;
+    uint32_t drop_count = 0u;
+    uint64_t min_sojourn_ns = 0u;
+    uint64_t total_dequeued = 0u;
+    uint64_t total_accepted = 0u;
+    uint64_t total_shed = 0u;
+    uint64_t total_lifo_preferred = 0u;
+    uint64_t drop_transitions = 0u;
+
+    template <typename StatsT>
+    static CodelShedderSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct HedgeControllerSnapshot {
+    uint64_t primary_recorded = 0u;
+    uint64_t hedges_allowed = 0u;
+    uint64_t hedges_rejected = 0u;
+    uint64_t tokens_available = 0u;
+    uint64_t active_window_hedges = 0u;
+
+    template <typename StatsT>
+    static HedgeControllerSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct IpcRingSnapshot {
+    uint64_t data_capacity = 0u;
+    uint64_t write_pos = 0u;
+    uint64_t read_pos = 0u;
+    uint64_t used_bytes = 0u;
+    uint64_t frames_committed = 0u;
+    uint64_t bytes_committed = 0u;
+    uint64_t frames_consumed = 0u;
+    uint64_t bytes_consumed = 0u;
+    uint64_t epoch = 0u;
+    bool     producer_closed = false;
+    bool     consumer_closed = false;
+
+    template <typename StatsT>
+    static IpcRingSnapshot from_stats(const StatsT& s) noexcept;
+};
+
 namespace snapshot_detail {
 
 #define SLUICE_TELEMETRY_HAS_FIELD(TraitName, FieldName)                                     \
@@ -219,6 +261,51 @@ SLUICE_TELEMETRY_HAS_FIELD(has_total_applied, total_applied);
 SLUICE_TELEMETRY_HAS_FIELD(has_total_increases, total_increases);
 SLUICE_TELEMETRY_HAS_FIELD(has_total_decreases, total_decreases);
 SLUICE_TELEMETRY_HAS_FIELD(has_total_throttled, total_throttled);
+
+// CodelShedder stats traits (zero-coupling duck typing)
+SLUICE_TELEMETRY_HAS_FIELD(has_dropping, dropping);
+SLUICE_TELEMETRY_HAS_FIELD(has_drop_count, drop_count);
+SLUICE_TELEMETRY_HAS_FIELD(has_min_sojourn_ns, min_sojourn_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_dequeued, total_dequeued);
+SLUICE_TELEMETRY_HAS_FIELD(has_dequeued, dequeued);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_accepted, total_accepted);
+SLUICE_TELEMETRY_HAS_FIELD(has_accepted, accepted);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_shed, total_shed);
+SLUICE_TELEMETRY_HAS_FIELD(has_shed, shed);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_dropped, total_dropped);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_lifo_preferred, total_lifo_preferred);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_prefer_lifo, total_prefer_lifo);
+SLUICE_TELEMETRY_HAS_FIELD(has_lifo_preferred, lifo_preferred);
+SLUICE_TELEMETRY_HAS_FIELD(has_drop_transitions, drop_transitions);
+SLUICE_TELEMETRY_HAS_FIELD(has_drop_state_entries, drop_state_entries);
+
+// HedgeController stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_primary_recorded, primary_recorded);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_primaries, total_primaries);
+SLUICE_TELEMETRY_HAS_FIELD(has_primaries, primaries);
+SLUICE_TELEMETRY_HAS_FIELD(has_hedges_allowed, hedges_allowed);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_hedges_allowed, total_hedges_allowed);
+SLUICE_TELEMETRY_HAS_FIELD(has_hedges_allowed_budget, hedges_allowed_budget);
+SLUICE_TELEMETRY_HAS_FIELD(has_hedges_allowed_floor, hedges_allowed_floor);
+SLUICE_TELEMETRY_HAS_FIELD(has_hedges_rejected, hedges_rejected);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_hedges_rejected, total_hedges_rejected);
+SLUICE_TELEMETRY_HAS_FIELD(has_tokens_available, tokens_available);
+SLUICE_TELEMETRY_HAS_FIELD(has_current_tokens, current_tokens);
+SLUICE_TELEMETRY_HAS_FIELD(has_tokens, tokens);
+SLUICE_TELEMETRY_HAS_FIELD(has_active_window_hedges, active_window_hedges);
+
+// IpcRing (ShmRing::Stats / IpcStats) traits
+SLUICE_TELEMETRY_HAS_FIELD(has_data_capacity, data_capacity);
+SLUICE_TELEMETRY_HAS_FIELD(has_write_pos, write_pos);
+SLUICE_TELEMETRY_HAS_FIELD(has_read_pos, read_pos);
+SLUICE_TELEMETRY_HAS_FIELD(has_used_bytes, used_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_frames_committed, frames_committed);
+SLUICE_TELEMETRY_HAS_FIELD(has_bytes_committed, bytes_committed);
+SLUICE_TELEMETRY_HAS_FIELD(has_frames_consumed, frames_consumed);
+SLUICE_TELEMETRY_HAS_FIELD(has_bytes_consumed, bytes_consumed);
+SLUICE_TELEMETRY_HAS_FIELD(has_epoch, epoch);
+SLUICE_TELEMETRY_HAS_FIELD(has_producer_closed, producer_closed);
+SLUICE_TELEMETRY_HAS_FIELD(has_consumer_closed, consumer_closed);
 
 #undef SLUICE_TELEMETRY_HAS_FIELD
 
@@ -490,6 +577,158 @@ inline AdaptiveControllerSnapshot to_adaptive_controller_snapshot(const StatsT& 
         }
         return out;
     }
+}
+
+template <typename StatsT>
+inline CodelShedderSnapshot to_codel_shedder_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, CodelShedderSnapshot>) {
+        return s;
+    } else {
+        CodelShedderSnapshot out{};
+        if constexpr (snapshot_detail::has_dropping<StatsT>::value) {
+            out.dropping = static_cast<bool>(s.dropping);
+        }
+        if constexpr (snapshot_detail::has_drop_count<StatsT>::value) {
+            out.drop_count = static_cast<uint32_t>(s.drop_count);
+        }
+        if constexpr (snapshot_detail::has_min_sojourn_ns<StatsT>::value) {
+            out.min_sojourn_ns = static_cast<uint64_t>(s.min_sojourn_ns);
+        }
+        if constexpr (snapshot_detail::has_total_dequeued<StatsT>::value) {
+            out.total_dequeued = static_cast<uint64_t>(s.total_dequeued);
+        } else if constexpr (snapshot_detail::has_dequeued<StatsT>::value) {
+            out.total_dequeued = static_cast<uint64_t>(s.dequeued);
+        }
+        if constexpr (snapshot_detail::has_total_accepted<StatsT>::value) {
+            out.total_accepted = static_cast<uint64_t>(s.total_accepted);
+        } else if constexpr (snapshot_detail::has_accepted<StatsT>::value) {
+            out.total_accepted = static_cast<uint64_t>(s.accepted);
+        }
+        if constexpr (snapshot_detail::has_total_shed<StatsT>::value) {
+            out.total_shed = static_cast<uint64_t>(s.total_shed);
+        } else if constexpr (snapshot_detail::has_shed<StatsT>::value) {
+            out.total_shed = static_cast<uint64_t>(s.shed);
+        } else if constexpr (snapshot_detail::has_total_dropped<StatsT>::value) {
+            out.total_shed = static_cast<uint64_t>(s.total_dropped);
+        }
+        if constexpr (snapshot_detail::has_total_lifo_preferred<StatsT>::value) {
+            out.total_lifo_preferred = static_cast<uint64_t>(s.total_lifo_preferred);
+        } else if constexpr (snapshot_detail::has_total_prefer_lifo<StatsT>::value) {
+            out.total_lifo_preferred = static_cast<uint64_t>(s.total_prefer_lifo);
+        } else if constexpr (snapshot_detail::has_lifo_preferred<StatsT>::value) {
+            out.total_lifo_preferred = static_cast<uint64_t>(s.lifo_preferred);
+        }
+        if constexpr (snapshot_detail::has_drop_transitions<StatsT>::value) {
+            out.drop_transitions = static_cast<uint64_t>(s.drop_transitions);
+        } else if constexpr (snapshot_detail::has_drop_state_entries<StatsT>::value) {
+            out.drop_transitions = static_cast<uint64_t>(s.drop_state_entries);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline HedgeControllerSnapshot to_hedge_controller_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, HedgeControllerSnapshot>) {
+        return s;
+    } else {
+        HedgeControllerSnapshot out{};
+        if constexpr (snapshot_detail::has_primary_recorded<StatsT>::value) {
+            out.primary_recorded = static_cast<uint64_t>(s.primary_recorded);
+        } else if constexpr (snapshot_detail::has_total_primaries<StatsT>::value) {
+            out.primary_recorded = static_cast<uint64_t>(s.total_primaries);
+        } else if constexpr (snapshot_detail::has_primaries<StatsT>::value) {
+            out.primary_recorded = static_cast<uint64_t>(s.primaries);
+        }
+        if constexpr (snapshot_detail::has_hedges_allowed<StatsT>::value) {
+            out.hedges_allowed = static_cast<uint64_t>(s.hedges_allowed);
+        } else if constexpr (snapshot_detail::has_total_hedges_allowed<StatsT>::value) {
+            out.hedges_allowed = static_cast<uint64_t>(s.total_hedges_allowed);
+        } else {
+            uint64_t allowed = 0u;
+            if constexpr (snapshot_detail::has_hedges_allowed_budget<StatsT>::value) {
+                allowed += static_cast<uint64_t>(s.hedges_allowed_budget);
+            }
+            if constexpr (snapshot_detail::has_hedges_allowed_floor<StatsT>::value) {
+                allowed += static_cast<uint64_t>(s.hedges_allowed_floor);
+            }
+            out.hedges_allowed = allowed;
+        }
+        if constexpr (snapshot_detail::has_hedges_rejected<StatsT>::value) {
+            out.hedges_rejected = static_cast<uint64_t>(s.hedges_rejected);
+        } else if constexpr (snapshot_detail::has_total_hedges_rejected<StatsT>::value) {
+            out.hedges_rejected = static_cast<uint64_t>(s.total_hedges_rejected);
+        }
+        if constexpr (snapshot_detail::has_tokens_available<StatsT>::value) {
+            out.tokens_available = static_cast<uint64_t>(s.tokens_available);
+        } else if constexpr (snapshot_detail::has_current_tokens<StatsT>::value) {
+            out.tokens_available = static_cast<uint64_t>(s.current_tokens);
+        } else if constexpr (snapshot_detail::has_tokens<StatsT>::value) {
+            out.tokens_available = static_cast<uint64_t>(s.tokens);
+        }
+        if constexpr (snapshot_detail::has_active_window_hedges<StatsT>::value) {
+            out.active_window_hedges = static_cast<uint64_t>(s.active_window_hedges);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline IpcRingSnapshot to_ipc_ring_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, IpcRingSnapshot>) {
+        return s;
+    } else {
+        IpcRingSnapshot out{};
+        if constexpr (snapshot_detail::has_data_capacity<StatsT>::value) {
+            out.data_capacity = static_cast<uint64_t>(s.data_capacity);
+        }
+        if constexpr (snapshot_detail::has_write_pos<StatsT>::value) {
+            out.write_pos = static_cast<uint64_t>(s.write_pos);
+        }
+        if constexpr (snapshot_detail::has_read_pos<StatsT>::value) {
+            out.read_pos = static_cast<uint64_t>(s.read_pos);
+        }
+        if constexpr (snapshot_detail::has_used_bytes<StatsT>::value) {
+            out.used_bytes = static_cast<uint64_t>(s.used_bytes);
+        }
+        if constexpr (snapshot_detail::has_frames_committed<StatsT>::value) {
+            out.frames_committed = static_cast<uint64_t>(s.frames_committed);
+        }
+        if constexpr (snapshot_detail::has_bytes_committed<StatsT>::value) {
+            out.bytes_committed = static_cast<uint64_t>(s.bytes_committed);
+        }
+        if constexpr (snapshot_detail::has_frames_consumed<StatsT>::value) {
+            out.frames_consumed = static_cast<uint64_t>(s.frames_consumed);
+        }
+        if constexpr (snapshot_detail::has_bytes_consumed<StatsT>::value) {
+            out.bytes_consumed = static_cast<uint64_t>(s.bytes_consumed);
+        }
+        if constexpr (snapshot_detail::has_epoch<StatsT>::value) {
+            out.epoch = static_cast<uint64_t>(s.epoch);
+        }
+        if constexpr (snapshot_detail::has_producer_closed<StatsT>::value) {
+            out.producer_closed = static_cast<bool>(s.producer_closed);
+        }
+        if constexpr (snapshot_detail::has_consumer_closed<StatsT>::value) {
+            out.consumer_closed = static_cast<bool>(s.consumer_closed);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline CodelShedderSnapshot CodelShedderSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_codel_shedder_snapshot(s);
+}
+
+template <typename StatsT>
+inline HedgeControllerSnapshot HedgeControllerSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_hedge_controller_snapshot(s);
+}
+
+template <typename StatsT>
+inline IpcRingSnapshot IpcRingSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_ipc_ring_snapshot(s);
 }
 
 } // namespace telemetry

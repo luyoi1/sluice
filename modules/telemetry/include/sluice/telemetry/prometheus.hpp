@@ -2,6 +2,7 @@
 #define SLUICE_TELEMETRY_PROMETHEUS_HPP
 
 #include <sluice/sluice_c.h>
+#include <sluice/telemetry/hdr_histogram.hpp>
 #include <sluice/telemetry/module_snapshots.hpp>
 
 #include <array>
@@ -301,6 +302,92 @@ public:
         }
     }
 
+    // Emits a Prometheus histogram family from an HdrHistogram (cumulative buckets
+    // ending in le="+Inf", _sum scaled by unit_scale [default 1e-9: ns -> seconds],
+    // and _count == hist.count()).
+    template <uint8_t SubBucketBits, uint8_t MaxMagnitudeBits>
+    void write_hdr_histogram(std::string_view name,
+                             std::string_view help,
+                             const std::initializer_list<PromLabel>& labels,
+                             const HdrHistogram<SubBucketBits, MaxMagnitudeBits>& hist,
+                             bool emit_header = true,
+                             bool emit_max_gauge = false,
+                             double unit_scale = 1e-9) {
+        using HistT = HdrHistogram<SubBucketBits, MaxMagnitudeBits>;
+        if (emit_header) {
+            write_family_header(name, help, "histogram");
+        }
+
+        uint64_t cumulative = 0u;
+        for (std::size_t i = 0u; i < HistT::kBucketCount; ++i) {
+            cumulative += hist.bucket_count(i);
+            out_.append(name);
+            out_.append("_bucket{");
+            bool has_prefix = false;
+            for (const auto& kv : labels) {
+                if (has_prefix) {
+                    out_.push_back(',');
+                }
+                has_prefix = true;
+                out_.append(kv.key);
+                out_.append("=\"");
+                append_prom_escaped_label_value(out_, kv.value);
+                out_.push_back('"');
+            }
+            if (has_prefix) {
+                out_.push_back(',');
+            }
+            out_.append("le=\"");
+            if (i + 1u < HistT::kBucketCount) {
+                append_prom_double(
+                    out_, static_cast<double>(HistT::bucket_upper_bound(i)) * unit_scale);
+            } else {
+                out_.append("+Inf");
+            }
+            out_.append("\"} ");
+            append_prom_u64(out_, cumulative);
+            out_.push_back('\n');
+        }
+
+        out_.append(name);
+        out_.append("_sum");
+        append_labels(labels);
+        out_.push_back(' ');
+        append_prom_double(out_, static_cast<double>(hist.sum()) * unit_scale);
+        out_.push_back('\n');
+
+        out_.append(name);
+        out_.append("_count");
+        append_labels(labels);
+        out_.push_back(' ');
+        append_prom_u64(out_, cumulative);
+        out_.push_back('\n');
+
+        if (emit_max_gauge) {
+            std::string max_name;
+            max_name.reserve(name.size() + 12u);
+            max_name.append(name);
+            max_name.append("_max_seconds");
+            if (emit_header) {
+                write_family_header(max_name, "Maximum observed HDR histogram value.", "gauge");
+            }
+            write_sample_double(max_name, labels,
+                                static_cast<double>(hist.max_value()) * unit_scale);
+        }
+    }
+
+    template <uint8_t SubBucketBits, uint8_t MaxMagnitudeBits>
+    void write_hdr_histogram(std::string_view name,
+                             std::string_view help,
+                             const std::initializer_list<PromLabel>& labels,
+                             const AtomicHdrHistogram<SubBucketBits, MaxMagnitudeBits>& hist,
+                             bool emit_header = true,
+                             bool emit_max_gauge = false,
+                             double unit_scale = 1e-9) {
+        write_hdr_histogram(name, help, labels, hist.snapshot(),
+                            emit_header, emit_max_gauge, unit_scale);
+    }
+
     void write_engine_stats(std::string_view name,
                             const slc_engine_stats_t& s,
                             uint64_t trace_dropped_events = 0u,
@@ -553,6 +640,18 @@ struct TelemetrySnapshot {
         std::string name;
         AdaptiveControllerSnapshot stats{};
     };
+    struct CodelShedderEntry {
+        std::string name;
+        CodelShedderSnapshot stats{};
+    };
+    struct HedgeControllerEntry {
+        std::string name;
+        HedgeControllerSnapshot stats{};
+    };
+    struct IpcRingEntry {
+        std::string name;
+        IpcRingSnapshot stats{};
+    };
 
     uint64_t start_time_unix_ns = 0u;
     uint64_t time_unix_ns = 0u;
@@ -569,6 +668,9 @@ struct TelemetrySnapshot {
     std::vector<RetryBudgetEntry> retry_budgets;
     std::vector<GcraRateLimiterEntry> gcra_limiters;
     std::vector<AdaptiveControllerEntry> adaptive_controllers;
+    std::vector<CodelShedderEntry> codel_shedders;
+    std::vector<HedgeControllerEntry> hedge_controllers;
+    std::vector<IpcRingEntry> ipc_rings;
 
     void add_engine(std::string name, slc_engine_t eng, bool with_latency = true, bool with_trace_dropped = true) {
         EngineEntry e;
@@ -690,6 +792,21 @@ struct TelemetrySnapshot {
     template <typename StatsT>
     void add_adaptive_controller(std::string name, const StatsT& stats) {
         adaptive_controllers.push_back({std::move(name), to_adaptive_controller_snapshot(stats)});
+    }
+
+    template <typename StatsT>
+    void add_codel_shedder(std::string name, const StatsT& stats) {
+        codel_shedders.push_back({std::move(name), CodelShedderSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_hedge_controller(std::string name, const StatsT& stats) {
+        hedge_controllers.push_back({std::move(name), HedgeControllerSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_ipc_ring(std::string name, const StatsT& stats) {
+        ipc_rings.push_back({std::move(name), IpcRingSnapshot::from_stats(stats)});
     }
 };
 
@@ -1085,6 +1202,59 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
         for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_decreases_total", {{"controller", a.name}}, a.stats.total_decreases);
         f.write_family_header("sluice_control_adaptive_throttled_total", "Total steps skipped by min_interval_ns throttling.", "counter");
         for (const auto& a : snap.adaptive_controllers) f.write_sample_u64("sluice_control_adaptive_throttled_total", {{"controller", a.name}}, a.stats.total_throttled);
+    }
+
+    if (!snap.codel_shedders.empty()) {
+        f.write_family_header("sluice_control_codel_dropping", "1 if CodelShedder is currently in dropping state, else 0.", "gauge");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_dropping", {{"shedder", c.name}}, c.stats.dropping ? 1u : 0u);
+        f.write_family_header("sluice_control_codel_drop_count", "Current CoDel drop_count control variable.", "gauge");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_drop_count", {{"shedder", c.name}}, c.stats.drop_count);
+        f.write_family_header("sluice_control_codel_min_sojourn_seconds", "Minimum observed sojourn time in current CoDel window (seconds).", "gauge");
+        for (const auto& c : snap.codel_shedders) f.write_sample_double("sluice_control_codel_min_sojourn_seconds", {{"shedder", c.name}}, static_cast<double>(c.stats.min_sojourn_ns) * 1e-9);
+        f.write_family_header("sluice_control_codel_dequeued_total", "Total items evaluated by CodelShedder.", "counter");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_dequeued_total", {{"shedder", c.name}}, c.stats.total_dequeued);
+        f.write_family_header("sluice_control_codel_accepted_total", "Total items accepted by CodelShedder.", "counter");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_accepted_total", {{"shedder", c.name}}, c.stats.total_accepted);
+        f.write_family_header("sluice_control_codel_shed_total", "Total items shed by CodelShedder.", "counter");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_shed_total", {{"shedder", c.name}}, c.stats.total_shed);
+        f.write_family_header("sluice_control_codel_lifo_preferred_total", "Total adaptive LIFO recommendations emitted by CodelShedder.", "counter");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_lifo_preferred_total", {{"shedder", c.name}}, c.stats.total_lifo_preferred);
+        f.write_family_header("sluice_control_codel_drop_transitions_total", "Total transitions into CoDel dropping state.", "counter");
+        for (const auto& c : snap.codel_shedders) f.write_sample_u64("sluice_control_codel_drop_transitions_total", {{"shedder", c.name}}, c.stats.drop_transitions);
+    }
+
+    if (!snap.hedge_controllers.empty()) {
+        f.write_family_header("sluice_control_hedge_tokens_available", "Available hedge budget tokens.", "gauge");
+        for (const auto& h : snap.hedge_controllers) f.write_sample_u64("sluice_control_hedge_tokens_available", {{"hedge", h.name}}, h.stats.tokens_available);
+        f.write_family_header("sluice_control_hedge_active_window_hedges", "Hedges admitted in the current budget window.", "gauge");
+        for (const auto& h : snap.hedge_controllers) f.write_sample_u64("sluice_control_hedge_active_window_hedges", {{"hedge", h.name}}, h.stats.active_window_hedges);
+        f.write_family_header("sluice_control_hedge_primary_recorded_total", "Total primary requests recorded by HedgeController.", "counter");
+        for (const auto& h : snap.hedge_controllers) f.write_sample_u64("sluice_control_hedge_primary_recorded_total", {{"hedge", h.name}}, h.stats.primary_recorded);
+        f.write_family_header("sluice_control_hedge_allowed_total", "Total hedged requests allowed by HedgeController.", "counter");
+        for (const auto& h : snap.hedge_controllers) f.write_sample_u64("sluice_control_hedge_allowed_total", {{"hedge", h.name}}, h.stats.hedges_allowed);
+        f.write_family_header("sluice_control_hedge_rejected_total", "Total hedged requests rejected by HedgeController.", "counter");
+        for (const auto& h : snap.hedge_controllers) f.write_sample_u64("sluice_control_hedge_rejected_total", {{"hedge", h.name}}, h.stats.hedges_rejected);
+    }
+
+    if (!snap.ipc_rings.empty()) {
+        f.write_family_header("sluice_ipc_ring_data_capacity_bytes", "Configured ShmRing data capacity in bytes.", "gauge");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_data_capacity_bytes", {{"ring", r.name}}, r.stats.data_capacity);
+        f.write_family_header("sluice_ipc_ring_used_bytes", "Currently unread bytes in ShmRing.", "gauge");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_used_bytes", {{"ring", r.name}}, r.stats.used_bytes);
+        f.write_family_header("sluice_ipc_ring_producer_closed", "1 if ShmRing producer is closed, else 0.", "gauge");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_producer_closed", {{"ring", r.name}}, r.stats.producer_closed ? 1u : 0u);
+        f.write_family_header("sluice_ipc_ring_consumer_closed", "1 if ShmRing consumer is closed, else 0.", "gauge");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_consumer_closed", {{"ring", r.name}}, r.stats.consumer_closed ? 1u : 0u);
+        f.write_family_header("sluice_ipc_ring_epoch", "ShmRing header epoch.", "gauge");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_epoch", {{"ring", r.name}}, r.stats.epoch);
+        f.write_family_header("sluice_ipc_ring_frames_committed_total", "Total frames committed to ShmRing.", "counter");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_frames_committed_total", {{"ring", r.name}}, r.stats.frames_committed);
+        f.write_family_header("sluice_ipc_ring_bytes_committed_total", "Total payload bytes committed to ShmRing.", "counter");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_bytes_committed_total", {{"ring", r.name}}, r.stats.bytes_committed);
+        f.write_family_header("sluice_ipc_ring_frames_consumed_total", "Total frames consumed from ShmRing.", "counter");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_frames_consumed_total", {{"ring", r.name}}, r.stats.frames_consumed);
+        f.write_family_header("sluice_ipc_ring_bytes_consumed_total", "Total payload bytes consumed from ShmRing.", "counter");
+        for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_bytes_consumed_total", {{"ring", r.name}}, r.stats.bytes_consumed);
     }
 
     return f.take();

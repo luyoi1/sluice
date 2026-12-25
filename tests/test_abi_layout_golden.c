@@ -49,12 +49,15 @@ SLC_GOLDEN_DECL_ALIGN(slc_committer_options_t, slc_committer_options_t);
 SLC_GOLDEN_DECL_ALIGN(slc_trace_event_t,       slc_trace_event_t);
 SLC_GOLDEN_DECL_ALIGN(slc_timer_options_t,     slc_timer_options_t);
 SLC_GOLDEN_DECL_ALIGN(slc_cq_stats_t,          slc_cq_stats_t);
+SLC_GOLDEN_DECL_ALIGN(slc_engine_batch_item_t, slc_engine_batch_item_t);
+SLC_GOLDEN_DECL_ALIGN(slc_committer_batch_item_t, slc_committer_batch_item_t);
 #endif
 
 /* ---- Pointer-size-independent fixed-layout structs ---- */
 SLC_GOLDEN_ASSERT(sizeof(slc_err_t) == 4u, err_t_size);
 SLC_GOLDEN_ASSERT(sizeof(slc_lease_token_t) == 8u, lease_token_size);
 SLC_GOLDEN_ASSERT(sizeof(slc_permit_token_t) == 8u, permit_token_size);
+SLC_GOLDEN_ASSERT(sizeof(slc_window_watch_token_t) == 8u, window_watch_token_size);
 
 SLC_GOLDEN_ASSERT(sizeof(slc_op_storage_t) == 256u, op_storage_size);
 SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_op_storage_t) == 8u, op_storage_align);
@@ -67,7 +70,8 @@ SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_task_node_t) == 8u, task_node_align);
 SLC_GOLDEN_ASSERT(offsetof(slc_task_node_t, opaque_init_tag) == 0u, task_node_tag_off);
 SLC_GOLDEN_ASSERT(offsetof(slc_task_node_t, opaque_storage) == 8u, task_node_stor_off);
 
-SLC_GOLDEN_ASSERT(sizeof(slc_gate_options_t) == 64u, gate_opts_size);
+SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, reserved1) + sizeof(uint32_t) == 64u, gate_opts_v14_prefix);
+SLC_GOLDEN_ASSERT(sizeof(slc_gate_options_t) == 72u, gate_opts_size);
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, total_bytes) == 8u, gate_opts_total);
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, fast_reserve_bytes) == 16u, gate_opts_fast);
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, clamp_oversized) == 24u, gate_opts_clamp);
@@ -78,6 +82,8 @@ SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, max_queued_bytes) == 40u, gate_op
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, flags) == 48u, gate_opts_flags);
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, prealloc_lease_slots) == 56u, gate_opts_pre);
 SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, reserved1) == 60u, gate_opts_r1);
+SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, max_cancel_groups) == 64u, gate_opts_mcg);
+SLC_GOLDEN_ASSERT(offsetof(slc_gate_options_t, reserved2) == 68u, gate_opts_r2);
 
 SLC_GOLDEN_ASSERT(sizeof(slc_latency_hist_t) == 224u, lat_hist_size);
 SLC_GOLDEN_ASSERT(offsetof(slc_latency_hist_t, total_samples) == 8u, lat_hist_samples);
@@ -224,13 +230,16 @@ SLC_GOLDEN_ASSERT(offsetof(slc_lane_ops_t, user_ctx) == 16u, lane_ops_64_ctx);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_ops_t, init_permit) == 24u, lane_ops_64_init);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_ops_t, destroy_permit) == 32u, lane_ops_64_dst);
 
-SLC_GOLDEN_ASSERT(sizeof(slc_lane_options_t) == 40u, lane_opts_64_size);
+SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, flags) + sizeof(uint32_t) == 40u, lane_opts_v13_prefix);
+SLC_GOLDEN_ASSERT(sizeof(slc_lane_options_t) == 48u, lane_opts_64_size);
 SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_lane_options_t) == 8u, lane_opts_64_align);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, ops) == 16u, lane_opts_64_ops);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, max_waiters_total) == 24u, lane_opts_64_mwt);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, max_waiters_slow) == 28u, lane_opts_64_mws);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, deadline_mode) == 32u, lane_opts_64_dm);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, flags) == 36u, lane_opts_64_fl);
+SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, max_cancel_groups) == 40u, lane_opts_64_mcg);
+SLC_GOLDEN_ASSERT(offsetof(slc_lane_options_t, reserved0) == 44u, lane_opts_64_r0);
 
 SLC_GOLDEN_ASSERT(sizeof(slc_engine_options_t) == 80u, eng_opts_64_size);
 SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_engine_options_t) == 8u, eng_opts_64_align);
@@ -248,7 +257,8 @@ SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_lane_permit_t) == 8u, lane_perm_64_alig
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_permit_t, permit_id) == 8u, lane_perm_64_id);
 SLC_GOLDEN_ASSERT(offsetof(slc_lane_permit_t, permit_ctx) == 16u, lane_perm_64_ctx);
 
-SLC_GOLDEN_ASSERT(sizeof(slc_committer_options_t) == 88u, comm_opts_64_size);
+SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, reserved0) + sizeof(uint32_t) == 88u, comm_opts_v15_prefix);
+SLC_GOLDEN_ASSERT(sizeof(slc_committer_options_t) == 96u, comm_opts_64_size);
 SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_committer_options_t) == 8u, comm_opts_64_align);
 SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, total_items) == 8u, comm_opts_64_ti);
 SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, max_reorder_window) == 16u, comm_opts_64_mw);
@@ -262,6 +272,8 @@ SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, ready_user_ctx) == 64u, comm
 SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, ready_user_tag) == 72u, comm_opts_64_rut);
 SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, flags) == 80u, comm_opts_64_fl);
 SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, reserved0) == 84u, comm_opts_64_r0);
+SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, max_window_watches) == 88u, comm_opts_64_mww);
+SLC_GOLDEN_ASSERT(offsetof(slc_committer_options_t, reserved1) == 92u, comm_opts_64_r1);
 
 SLC_GOLDEN_ASSERT(sizeof(slc_timer_options_t) == 32u, timer_opts_64_size);
 SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_timer_options_t) == 8u, timer_opts_64_align);
@@ -269,6 +281,20 @@ SLC_GOLDEN_ASSERT(offsetof(slc_timer_options_t, cb_or_null) == 8u, timer_opts_64
 SLC_GOLDEN_ASSERT(offsetof(slc_timer_options_t, cq_or_null) == 16u, timer_opts_64_cq);
 SLC_GOLDEN_ASSERT(offsetof(slc_timer_options_t, flags) == 24u, timer_opts_64_fl);
 SLC_GOLDEN_ASSERT(offsetof(slc_timer_options_t, reserved0) == 28u, timer_opts_64_r0);
+
+SLC_GOLDEN_ASSERT(sizeof(slc_engine_batch_item_t) == 40u, eng_batch_64_size);
+SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_engine_batch_item_t) == 8u, eng_batch_64_align);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, fn) == 8u, eng_batch_64_fn);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, task_ctx) == 16u, eng_batch_64_ctx);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, destroy_ctx) == 24u, eng_batch_64_dst);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, prio) == 32u, eng_batch_64_prio);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, lane_cls) == 33u, eng_batch_64_cls);
+SLC_GOLDEN_ASSERT(offsetof(slc_engine_batch_item_t, reserved) == 34u, eng_batch_64_res);
+
+SLC_GOLDEN_ASSERT(sizeof(slc_committer_batch_item_t) == 16u, comm_batch_64_size);
+SLC_GOLDEN_ASSERT(SLC_GOLDEN_ALIGNOF(slc_committer_batch_item_t) == 8u, comm_batch_64_align);
+SLC_GOLDEN_ASSERT(offsetof(slc_committer_batch_item_t, ordinal) == 0u, comm_batch_64_ord);
+SLC_GOLDEN_ASSERT(offsetof(slc_committer_batch_item_t, artifact) == 8u, comm_batch_64_art);
 #endif
 
 static void print_row(const char* name, size_t sz, size_t al) {
@@ -277,9 +303,9 @@ static void print_row(const char* name, size_t sz, size_t al) {
 }
 
 int main(void) {
-    if (slc_abi_version() != SLC_ABI_VERSION_1_8) {
+    if (slc_abi_version() != SLC_ABI_VERSION_1_9) {
         fprintf(stderr, "Unexpected slc_abi_version()=0x%08x (expected 0x%08x)\n",
-                (unsigned)slc_abi_version(), (unsigned)SLC_ABI_VERSION_1_8);
+                (unsigned)slc_abi_version(), (unsigned)SLC_ABI_VERSION_1_9);
         return 1;
     }
 
@@ -307,6 +333,8 @@ int main(void) {
     print_row("slc_trace_event_t",       sizeof(slc_trace_event_t),       SLC_GOLDEN_ALIGNOF(slc_trace_event_t));
     print_row("slc_timer_options_t",     sizeof(slc_timer_options_t),     SLC_GOLDEN_ALIGNOF(slc_timer_options_t));
     print_row("slc_cq_stats_t",          sizeof(slc_cq_stats_t),          SLC_GOLDEN_ALIGNOF(slc_cq_stats_t));
-    printf("PASS: all 22 SLUICE_1.0..1.7 ABI layout golden assertions matched.\n");
+    print_row("slc_engine_batch_item_t", sizeof(slc_engine_batch_item_t), SLC_GOLDEN_ALIGNOF(slc_engine_batch_item_t));
+    print_row("slc_committer_batch_item_t", sizeof(slc_committer_batch_item_t), SLC_GOLDEN_ALIGNOF(slc_committer_batch_item_t));
+    printf("PASS: all 24 SLUICE_1.0..1.9 ABI layout golden assertions matched.\n");
     return 0;
 }

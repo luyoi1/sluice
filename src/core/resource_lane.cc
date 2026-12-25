@@ -42,7 +42,9 @@ constexpr size_t kLaneOptsBoundaries[] = {
     offsetof(slc_lane_options_t, max_waiters_total) + sizeof(uint32_t),
     offsetof(slc_lane_options_t, max_waiters_slow) + sizeof(uint32_t),
     offsetof(slc_lane_options_t, deadline_mode) + sizeof(uint32_t),
-    sizeof(slc_lane_options_t),
+    offsetof(slc_lane_options_t, flags) + sizeof(uint32_t),                 /* 40B/36B (SLUICE_1.3) */
+    offsetof(slc_lane_options_t, max_cancel_groups) + sizeof(uint32_t),     /* 44B/40B */
+    sizeof(slc_lane_options_t),                                             /* 48B/44B (SLUICE_1.9) */
 };
 
 constexpr uint32_t kMaxTokenCapacityK = kTokenMaxSlots;
@@ -179,7 +181,9 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
         local_opts.fast_reserve_k > local_opts.capacity_k ||
         (local_opts.max_waiters_total > 0u && local_opts.max_waiters_slow > local_opts.max_waiters_total) ||
         local_opts.deadline_mode > SLC_DEADLINE_MODE_ACTIVE ||
-        (local_opts.flags & ~kAllowedFlags) != 0u) {
+        (local_opts.flags & ~kAllowedFlags) != 0u ||
+        local_opts.reserved0 != 0u ||
+        local_opts.max_cancel_groups > (1u << 20)) {
         return SLC_ERR_INVALID_ARG;
     }
 
@@ -236,9 +240,11 @@ slc_err_t ResourceLaneCore::create_ex(EngineCore* engine, const slc_lane_options
     }
     lane->free_head_ = 0u;
 
-    const size_t prealloc_groups = (local_opts.max_waiters_total > 0u)
-        ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
-        : 32u;
+    const size_t prealloc_groups = (local_opts.max_cancel_groups > 0u)
+        ? static_cast<size_t>(local_opts.max_cancel_groups)
+        : ((local_opts.max_waiters_total > 0u)
+               ? std::min<size_t>(static_cast<size_t>(local_opts.max_waiters_total), 4096u)
+               : 32u);
     if (!lane->cancel_table_.ensure_capacity_for_locked(prealloc_groups)) {
         if (reserved_timer_slot) {
             engine->timer_heap().release_slot();

@@ -103,6 +103,7 @@ public:
     size_t    drain(slc_cq_event_t* out_events, size_t max_events, uint32_t* out_flags) noexcept;
     slc_err_t get_stats(slc_cq_stats_t& out) const noexcept;
     slc_err_t close() noexcept;
+    slc_err_t close_and_quiesce(uint64_t* out_active_bindings) noexcept;
     slc_err_t destroy() noexcept;
 
 private:

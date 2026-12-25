@@ -44,6 +44,7 @@ FORBIDDEN_HEADERS_EXACT = {
     "sstream",
     "memory",
     "new",
+    "random",
 }
 
 FORBIDDEN_PREFIXES = (
@@ -55,6 +56,7 @@ FORBIDDEN_PREFIXES = (
     "sluice/net",
     "sluice/telemetry",
     "sluice/coro_ext",
+    "sluice/ipc",
 )
 
 ALLOWED_HEADERS = {

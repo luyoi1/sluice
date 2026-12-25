@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice_python VERSION 1.0.0 LANGUAGES C)
+project(sluice_python VERSION 1.1.0 LANGUAGES C)
 
 # Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
 set(Python3_FIND_FRAMEWORK LAST)
@@ -235,6 +235,96 @@ if(WIN32 AND _slc_runtime_dll)
     )
 endif()
 
+# Optional C++17 extension submodules (OFF by default; zero core ABI drift, Py_MOD_GIL_NOT_USED).
+option(SLUICE_BUILD_PYTHON_CONTROL
+    "Build optional C++17 sluice._control_ext (requires Sluice::control)" OFF)
+option(SLUICE_BUILD_PYTHON_TELEMETRY
+    "Build optional C++17 sluice._telemetry_ext (requires Sluice::telemetry)" OFF)
+
+function(_sluice_py_configure_cxx_ext tgt stub_file)
+    if(WIN32 AND _slc_py_gil_disabled STREQUAL "1")
+        target_compile_definitions(${tgt} PRIVATE Py_GIL_DISABLED=1)
+    endif()
+    target_include_directories(${tgt} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    set_target_properties(${tgt} PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        LIBRARY_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${_py_pkg_dir}>"
+    )
+    if(APPLE)
+        set_target_properties(${tgt} PROPERTIES
+            BUILD_RPATH "${_slc_build_rpath}"
+            INSTALL_RPATH "@loader_path;@loader_path/.."
+        )
+    elseif(UNIX)
+        set_target_properties(${tgt} PROPERTIES
+            BUILD_RPATH "${_slc_build_rpath}"
+            INSTALL_RPATH "$ORIGIN:$ORIGIN/.."
+        )
+    endif()
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE /EHs-c- /GR- /W4 /WX /wd4100 /wd4324 /utf-8 /D_HAS_EXCEPTIONS=0)
+    else()
+        target_compile_options(${tgt} PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wno-unused-parameter)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${tgt} PRIVATE -Wno-cast-function-type)
+        endif()
+    endif()
+    add_custom_command(TARGET ${tgt} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/sluice/${stub_file}"
+            "${_py_pkg_dir}/${stub_file}"
+    )
+    install(TARGETS ${tgt}
+        LIBRARY DESTINATION sluice
+        RUNTIME DESTINATION sluice
+    )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/sluice/${stub_file}"
+        DESTINATION sluice
+    )
+endfunction()
+
+if(SLUICE_BUILD_PYTHON_CONTROL OR SLUICE_BUILD_PYTHON_TELEMETRY)
+    enable_language(CXX)
+endif()
+
+if(SLUICE_BUILD_PYTHON_CONTROL)
+    Python3_add_library(_control_ext MODULE WITH_SOABI src/_control_ext.cc)
+    if(TARGET Sluice::control)
+        target_link_libraries(_control_ext PRIVATE Sluice::control)
+    elseif(EXISTS "${_slc_repo_root}/modules/control/include/sluice/control.hpp")
+        target_include_directories(_control_ext PRIVATE
+            "${_slc_repo_root}/modules/control/include"
+            "${_slc_repo_root}/include"
+        )
+        target_link_libraries(_control_ext PRIVATE "${_slc_link_target}")
+    else()
+        message(FATAL_ERROR "SLUICE_BUILD_PYTHON_CONTROL=ON requires SLUICE_BUILD_MODULE_CONTROL=ON (Sluice::control)")
+    endif()
+    _sluice_py_configure_cxx_ext(_control_ext _control_ext.pyi)
+endif()
+
+if(SLUICE_BUILD_PYTHON_TELEMETRY)
+    Python3_add_library(_telemetry_ext MODULE WITH_SOABI src/_telemetry_ext.cc)
+    if(TARGET Sluice::telemetry)
+        target_link_libraries(_telemetry_ext PRIVATE Sluice::telemetry)
+    elseif(EXISTS "${_slc_repo_root}/modules/telemetry/include/sluice/telemetry.hpp")
+        target_include_directories(_telemetry_ext PRIVATE
+            "${_slc_repo_root}/modules/telemetry/include"
+            "${_slc_repo_root}/include"
+        )
+        target_link_libraries(_telemetry_ext PRIVATE "${_slc_link_target}")
+    else()
+        message(FATAL_ERROR "SLUICE_BUILD_PYTHON_TELEMETRY=ON requires SLUICE_BUILD_MODULE_TELEMETRY=ON (Sluice::telemetry)")
+    endif()
+    _sluice_py_configure_cxx_ext(_telemetry_ext _telemetry_ext.pyi)
+endif()
+
 # Install rules for CMake install & scikit-build-core wheel builds.
 install(TARGETS _sluice_ext
     LIBRARY DESTINATION sluice
@@ -284,6 +374,12 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "SLUICE_REPO_ROOT=${_slc_repo_root}"
         "PYTHONDONTWRITEBYTECODE=1"
     )
+    if(SLUICE_BUILD_PYTHON_CONTROL)
+        list(APPEND _sluice_py_env "SLUICE_EXPECT_CONTROL_EXT=1")
+    endif()
+    if(SLUICE_BUILD_PYTHON_TELEMETRY)
+        list(APPEND _sluice_py_env "SLUICE_EXPECT_TELEMETRY_EXT=1")
+    endif()
     set(_sluice_py_env_mod "")
     if(WIN32)
         set(_slc_dll_search_dirs "${_py_pkg_dir}")
@@ -306,22 +402,25 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         endif()
     endif()
     set(_sluice_py_suites
-        "test_python_core_sync:TestCoreSync"
-        "test_python_committer:TestOrderedCommitter"
-        "test_python_asyncio_cq:TestAsyncioCQ"
-        "test_python_mt_stress:TestMTStressAndFork"
-        "test_python_trace_e2e:TestTraceE2E"
-        "test_python_lifetime_hardening:TestLifetimeAndHardening"
-        "test_python_task_group:TestTaskGroupAndTyping"
+        "test_python_core_sync:test_sluice_py.TestCoreSync"
+        "test_python_committer:test_sluice_py.TestOrderedCommitter"
+        "test_python_asyncio_cq:test_sluice_py.TestAsyncioCQ"
+        "test_python_mt_stress:test_sluice_py.TestMTStressAndFork"
+        "test_python_trace_e2e:test_sluice_py.TestTraceE2E"
+        "test_python_lifetime_hardening:test_sluice_py.TestLifetimeAndHardening"
+        "test_python_task_group:test_sluice_py.TestTaskGroupAndTyping"
+        "test_python_wave2c_sluice19:test_wave2c.TestWave2C_SLUICE19"
+        "test_python_wave2c_control:test_wave2c.TestWave2C_ControlExt"
+        "test_python_wave2c_telemetry:test_wave2c.TestWave2C_TelemetryExt"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")
         list(GET _parts 0 _test_name)
-        list(GET _parts 1 _test_cls)
+        list(GET _parts 1 _test_target)
         add_test(
             NAME "${_test_name}"
             COMMAND "${Python3_EXECUTABLE}" -m unittest
-                "test_sluice_py.${_test_cls}" -v
+                "${_test_target}" -v
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests"
         )
         set_tests_properties("${_test_name}" PROPERTIES

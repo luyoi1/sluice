@@ -1,4 +1,4 @@
-//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.8`).
+//! Zero-dependency raw C99 FFI bindings for Sluice (`SLUICE_1.0..1.9`).
 
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
@@ -19,6 +19,7 @@ pub const SLC_ABI_VERSION_1_5: u32 = 0x0001_0500;
 pub const SLC_ABI_VERSION_1_6: u32 = 0x0001_0600;
 pub const SLC_ABI_VERSION_1_7: u32 = 0x0001_0700;
 pub const SLC_ABI_VERSION_1_8: u32 = 0x0001_0800;
+pub const SLC_ABI_VERSION_1_9: u32 = 0x0001_0900;
 
 pub const SLC_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
 pub const SLC_ENGINE_STATS_ABI_VERSION: u32 = SLC_ABI_VERSION_1_1;
@@ -68,6 +69,9 @@ pub type slc_priority_t = u8;
 pub type slc_lane_class_t = u8;
 pub type slc_lease_token_t = u64;
 pub type slc_permit_token_t = u64;
+pub type slc_window_watch_token_t = u64;
+
+pub const SLC_COMMITTER_WATCH_NEXT_ADVANCE: u64 = u64::MAX;
 
 pub const SLC_OK: slc_err_t = 0;
 pub const SLC_PENDING: slc_err_t = 1;
@@ -324,6 +328,8 @@ pub struct slc_gate_options_t {
     pub reserved0: u32,
     pub prealloc_lease_slots: u32,
     pub reserved1: u32,
+    pub max_cancel_groups: u32,
+    pub reserved2: u32,
 }
 
 #[repr(C)]
@@ -383,6 +389,8 @@ pub struct slc_lane_options_t {
     pub max_waiters_slow: u32,
     pub deadline_mode: u32,
     pub flags: u32,
+    pub max_cancel_groups: u32,
+    pub reserved0: u32,
 }
 
 #[repr(C)]
@@ -544,6 +552,8 @@ pub struct slc_committer_options_t {
     pub ready_user_tag: u64,
     pub flags: u32,
     pub reserved0: u32,
+    pub max_window_watches: u32,
+    pub reserved1: u32,
 }
 
 #[repr(C)]
@@ -595,6 +605,25 @@ pub struct slc_cq_stats_t {
     pub transient_empty_count: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct slc_engine_batch_item_t {
+    pub node_or_null: *mut slc_task_node_t,
+    pub fn_: slc_work_fn_t,
+    pub task_ctx: *mut c_void,
+    pub destroy_ctx: slc_destroy_ctx_fn_t,
+    pub prio: slc_priority_t,
+    pub lane_cls: slc_lane_class_t,
+    pub reserved: [u8; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct slc_committer_batch_item_t {
+    pub ordinal: u64,
+    pub artifact: *mut c_void,
+}
+
 /* --------------------------------------------------------------------------
  * Zero-symbol inline helper translated from sluice_c.h
  * -------------------------------------------------------------------------- */
@@ -638,6 +667,7 @@ const _: () = {
     assert!(size_of::<slc_err_t>() == 4);
     assert!(size_of::<slc_lease_token_t>() == 8);
     assert!(size_of::<slc_permit_token_t>() == 8);
+    assert!(size_of::<slc_window_watch_token_t>() == 8);
 
     assert!(size_of::<slc_op_storage_t>() == 256);
     assert!(align_of::<slc_op_storage_t>() == 8);
@@ -650,7 +680,7 @@ const _: () = {
     assert!(offset_of!(slc_task_node_t, opaque_init_tag) == 0);
     assert!(offset_of!(slc_task_node_t, opaque_storage) == 8);
 
-    assert!(size_of::<slc_gate_options_t>() == 64);
+    assert!(size_of::<slc_gate_options_t>() == 72);
     assert!(offset_of!(slc_gate_options_t, total_bytes) == 8);
     assert!(offset_of!(slc_gate_options_t, fast_reserve_bytes) == 16);
     assert!(offset_of!(slc_gate_options_t, clamp_oversized) == 24);
@@ -661,6 +691,8 @@ const _: () = {
     assert!(offset_of!(slc_gate_options_t, flags) == 48);
     assert!(offset_of!(slc_gate_options_t, prealloc_lease_slots) == 56);
     assert!(offset_of!(slc_gate_options_t, reserved1) == 60);
+    assert!(offset_of!(slc_gate_options_t, max_cancel_groups) == 64);
+    assert!(offset_of!(slc_gate_options_t, reserved2) == 68);
 
     assert!(size_of::<slc_latency_hist_t>() == 224);
     assert!(offset_of!(slc_latency_hist_t, total_samples) == 8);
@@ -808,13 +840,15 @@ const _: () = {
     assert!(offset_of!(slc_lane_ops_t, init_permit) == 24);
     assert!(offset_of!(slc_lane_ops_t, destroy_permit) == 32);
 
-    assert!(size_of::<slc_lane_options_t>() == 40);
+    assert!(size_of::<slc_lane_options_t>() == 48);
     assert!(align_of::<slc_lane_options_t>() == 8);
     assert!(offset_of!(slc_lane_options_t, ops) == 16);
     assert!(offset_of!(slc_lane_options_t, max_waiters_total) == 24);
     assert!(offset_of!(slc_lane_options_t, max_waiters_slow) == 28);
     assert!(offset_of!(slc_lane_options_t, deadline_mode) == 32);
     assert!(offset_of!(slc_lane_options_t, flags) == 36);
+    assert!(offset_of!(slc_lane_options_t, max_cancel_groups) == 40);
+    assert!(offset_of!(slc_lane_options_t, reserved0) == 44);
 
     assert!(size_of::<slc_engine_options_t>() == 80);
     assert!(align_of::<slc_engine_options_t>() == 8);
@@ -832,7 +866,7 @@ const _: () = {
     assert!(offset_of!(slc_lane_permit_t, permit_id) == 8);
     assert!(offset_of!(slc_lane_permit_t, permit_ctx) == 16);
 
-    assert!(size_of::<slc_committer_options_t>() == 88);
+    assert!(size_of::<slc_committer_options_t>() == 96);
     assert!(align_of::<slc_committer_options_t>() == 8);
     assert!(offset_of!(slc_committer_options_t, total_items) == 8);
     assert!(offset_of!(slc_committer_options_t, max_reorder_window) == 16);
@@ -846,6 +880,8 @@ const _: () = {
     assert!(offset_of!(slc_committer_options_t, ready_user_tag) == 72);
     assert!(offset_of!(slc_committer_options_t, flags) == 80);
     assert!(offset_of!(slc_committer_options_t, reserved0) == 84);
+    assert!(offset_of!(slc_committer_options_t, max_window_watches) == 88);
+    assert!(offset_of!(slc_committer_options_t, reserved1) == 92);
 
     assert!(size_of::<slc_timer_options_t>() == 32);
     assert!(align_of::<slc_timer_options_t>() == 8);
@@ -853,10 +889,41 @@ const _: () = {
     assert!(offset_of!(slc_timer_options_t, cq_or_null) == 16);
     assert!(offset_of!(slc_timer_options_t, flags) == 24);
     assert!(offset_of!(slc_timer_options_t, reserved0) == 28);
+
+    assert!(size_of::<slc_engine_batch_item_t>() == 40);
+    assert!(align_of::<slc_engine_batch_item_t>() == 8);
+    assert!(offset_of!(slc_engine_batch_item_t, node_or_null) == 0);
+    assert!(offset_of!(slc_engine_batch_item_t, fn_) == 8);
+    assert!(offset_of!(slc_engine_batch_item_t, task_ctx) == 16);
+    assert!(offset_of!(slc_engine_batch_item_t, destroy_ctx) == 24);
+    assert!(offset_of!(slc_engine_batch_item_t, prio) == 32);
+    assert!(offset_of!(slc_engine_batch_item_t, lane_cls) == 33);
+    assert!(offset_of!(slc_engine_batch_item_t, reserved) == 34);
+
+    assert!(size_of::<slc_committer_batch_item_t>() == 16);
+    assert!(align_of::<slc_committer_batch_item_t>() == 8);
+    assert!(offset_of!(slc_committer_batch_item_t, ordinal) == 0);
+    assert!(offset_of!(slc_committer_batch_item_t, artifact) == 8);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<slc_lane_options_t>() == 44);
+    assert!(offset_of!(slc_lane_options_t, max_cancel_groups) == 36);
+    assert!(offset_of!(slc_lane_options_t, reserved0) == 40);
+
+    assert!(size_of::<slc_committer_options_t>() == 72);
+    assert!(offset_of!(slc_committer_options_t, max_window_watches) == 64);
+    assert!(offset_of!(slc_committer_options_t, reserved1) == 68);
+
+    assert!(size_of::<slc_engine_batch_item_t>() == 24);
+    assert!(offset_of!(slc_engine_batch_item_t, prio) == 16);
+    assert!(offset_of!(slc_engine_batch_item_t, lane_cls) == 17);
+    assert!(offset_of!(slc_engine_batch_item_t, reserved) == 18);
 };
 
 /* --------------------------------------------------------------------------
- * All 95 SLUICE_1.0..1.8 extern "C" Functions
+ * All 100 SLUICE_1.0..1.9 extern "C" Functions
  * -------------------------------------------------------------------------- */
 extern "C" {
     // Version & diagnostics (2)
@@ -910,6 +977,12 @@ extern "C" {
         fn_: slc_work_fn_t,
         task_ctx: *mut c_void,
         destroy_ctx: slc_destroy_ctx_fn_t,
+    ) -> slc_err_t;
+    pub fn slc_engine_post_batch(
+        engine: slc_engine_t,
+        items: *const slc_engine_batch_item_t,
+        count: usize,
+        out_submitted: *mut usize,
     ) -> slc_err_t;
 
     // WorkerSlot borrow (2)
@@ -1146,6 +1219,26 @@ extern "C" {
         committer: slc_committer_t,
         out_disarmed: *mut bool,
     ) -> slc_err_t;
+    pub fn slc_committer_watch_window_ex(
+        committer: slc_committer_t,
+        target_ordinal: u64,
+        cq: slc_cq_t,
+        node: *mut slc_cq_node_t,
+        user_ctx: *mut c_void,
+        user_tag: u64,
+        out_token: *mut slc_window_watch_token_t,
+    ) -> slc_err_t;
+    pub fn slc_committer_cancel_window_watch(
+        committer: slc_committer_t,
+        token: slc_window_watch_token_t,
+        out_cancelled: *mut bool,
+    ) -> slc_err_t;
+    pub fn slc_committer_complete_batch(
+        committer: slc_committer_t,
+        items: *const slc_committer_batch_item_t,
+        count: usize,
+        out_submitted: *mut usize,
+    ) -> slc_err_t;
     pub fn slc_committer_wait_all(
         committer: slc_committer_t,
         out_err_ord: *mut u32,
@@ -1253,6 +1346,10 @@ extern "C" {
         out_flags: *mut u32,
     ) -> usize;
     pub fn slc_cq_close(cq: slc_cq_t) -> slc_err_t;
+    pub fn slc_cq_close_and_quiesce(
+        cq: slc_cq_t,
+        out_active_bindings: *mut u64,
+    ) -> slc_err_t;
     pub fn slc_cq_destroy(cq: slc_cq_t) -> slc_err_t;
 
     // Thread context, TraceRing & Monotonic Clock (5)

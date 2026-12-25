@@ -46,10 +46,10 @@ def parse_whitelist(wl_path: Path):
             if sym in buckets:
                 raise ValueError(f"Duplicate whitelist symbol at line {lineno}: {sym}")
             buckets[sym] = m.group(1)
-    if len(buckets) != 95:
-        raise ValueError(f"Expected 95 frozen symbols in whitelist, got {len(buckets)}")
-    if not any(v == "SLUICE_1.8" for v in buckets.values()):
-        raise ValueError("Expected SLUICE_1.8 version bucket in whitelist")
+    if len(buckets) != 100:
+        raise ValueError(f"Expected 100 frozen symbols in whitelist, got {len(buckets)}")
+    if not any(v == "SLUICE_1.9" for v in buckets.values()):
+        raise ValueError("Expected SLUICE_1.9 version bucket in whitelist")
     return buckets
 
 

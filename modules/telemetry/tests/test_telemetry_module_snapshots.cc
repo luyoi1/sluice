@@ -5,6 +5,9 @@
 #include <sluice/control/gcra.hpp>
 #include <sluice/control/retry_budget.hpp>
 #endif
+#if defined(SLUICE_TELEMETRY_TEST_HAS_IPC)
+#include <sluice/ipc/config.hpp>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -110,6 +113,39 @@ struct DuckAdaptiveGateStep {
     uint64_t delta_samples = 64u;
     uint64_t delta_overloaded = 0u;
     uint64_t delta_deadline_expired = 0u;
+};
+
+struct DuckCodelStats {
+    bool dropping = true;
+    uint32_t drop_count = 4u;
+    uint64_t min_sojourn_ns = 7500000u;
+    uint64_t total_dequeued = 100u;
+    uint64_t total_accepted = 92u;
+    uint64_t total_shed = 8u;
+    uint64_t total_lifo_preferred = 5u;
+    uint64_t drop_transitions = 2u;
+};
+
+struct DuckHedgeStats {
+    uint64_t primary_recorded = 400u;
+    uint64_t hedges_allowed = 18u;
+    uint64_t hedges_rejected = 3u;
+    uint64_t tokens_available = 12u;
+    uint64_t active_window_hedges = 5u;
+};
+
+struct DuckIpcRingStats {
+    uint64_t data_capacity = 65536u;
+    uint64_t write_pos = 4096u;
+    uint64_t read_pos = 2048u;
+    uint64_t used_bytes = 2048u;
+    uint64_t frames_committed = 32u;
+    uint64_t bytes_committed = 3840u;
+    uint64_t frames_consumed = 16u;
+    uint64_t bytes_consumed = 1920u;
+    uint64_t epoch = 1u;
+    bool producer_closed = false;
+    bool consumer_closed = false;
 };
 
 } // namespace
@@ -367,6 +403,116 @@ int main() {
         check(ac_s.current_limit == 64u && ac_s.prev_limit == 32u && ac_s.fast_reserve == 16u &&
                   ac_s.total_steps == 10u && ac_s.total_applied == 4u && ac_s.total_throttled == 6u,
               "real AdaptiveControllerStats SFINAE parity");
+    }
+#endif
+
+    // 6. Wave 4C zero-coupling control/ipc snapshots (from_stats + Prometheus + OTLP)
+    {
+        const auto codel_s = CodelShedderSnapshot::from_stats(DuckCodelStats{});
+        check(codel_s.dropping && codel_s.drop_count == 4u && codel_s.total_shed == 8u &&
+                  codel_s.min_sojourn_ns == 7500000u && codel_s.total_lifo_preferred == 5u,
+              "CodelShedderSnapshot::from_stats parity");
+
+        const auto hedge_s = HedgeControllerSnapshot::from_stats(DuckHedgeStats{});
+        check(hedge_s.primary_recorded == 400u && hedge_s.hedges_allowed == 18u &&
+                  hedge_s.hedges_rejected == 3u && hedge_s.tokens_available == 12u,
+              "HedgeControllerSnapshot::from_stats parity");
+
+        // Exact Wave 4A sluice::control::{CodelStats,HedgeStats} field-name parity (zero header coupling)
+        struct ControlV11CodelStats {
+            bool dropping = true;
+            uint32_t drop_count = 7u;
+            uint32_t last_count = 3u;
+            uint64_t min_sojourn_ns = 6100000u;
+            uint64_t total_dequeued = 200u;
+            uint64_t total_accepted = 180u;
+            uint64_t total_shed = 20u;
+            uint64_t total_prefer_lifo = 11u;
+            uint64_t drop_state_entries = 4u;
+            uint64_t drop_state_exits = 3u;
+        };
+        const auto codel_v11 = CodelShedderSnapshot::from_stats(ControlV11CodelStats{});
+        check(codel_v11.dropping && codel_v11.drop_count == 7u && codel_v11.min_sojourn_ns == 6100000u &&
+                  codel_v11.total_dequeued == 200u && codel_v11.total_accepted == 180u &&
+                  codel_v11.total_shed == 20u && codel_v11.total_lifo_preferred == 11u &&
+                  codel_v11.drop_transitions == 4u,
+              "ControlV11CodelStats exact field parity");
+
+        struct ControlV11HedgeStats {
+            uint64_t primary_recorded = 1000u;
+            uint64_t hedges_allowed_budget = 35u;
+            uint64_t hedges_allowed_floor = 6u;
+            uint64_t hedges_rejected = 9u;
+            uint64_t current_tokens = 24u;
+            uint64_t hedge_delay_ns = 10000000u;
+            uint32_t max_hedges_per_req = 1u;
+        };
+        const auto hedge_v11 = HedgeControllerSnapshot::from_stats(ControlV11HedgeStats{});
+        check(hedge_v11.primary_recorded == 1000u && hedge_v11.hedges_allowed == 41u &&
+                  hedge_v11.hedges_rejected == 9u && hedge_v11.tokens_available == 24u,
+              "ControlV11HedgeStats exact field parity");
+
+        const auto ipc_s = IpcRingSnapshot::from_stats(DuckIpcRingStats{});
+        check(ipc_s.data_capacity == 65536u && ipc_s.used_bytes == 2048u &&
+                  ipc_s.frames_committed == 32u && ipc_s.bytes_consumed == 1920u &&
+                  !ipc_s.producer_closed && !ipc_s.consumer_closed,
+              "IpcRingSnapshot::from_stats parity");
+
+        TelemetrySnapshot w4_snap;
+        w4_snap.add_codel_shedder("ingress_a", DuckCodelStats{});
+        w4_snap.add_codel_shedder("ingress_b", codel_s);
+        w4_snap.add_hedge_controller("rpc_a", DuckHedgeStats{});
+        w4_snap.add_hedge_controller("rpc_b", hedge_s);
+        w4_snap.add_ipc_ring("shm_req", DuckIpcRingStats{});
+        w4_snap.add_ipc_ring("shm_resp", ipc_s);
+
+        const std::string w4_prom = format_prometheus(w4_snap);
+        check(count_occurrences(w4_prom, "# HELP sluice_control_codel_shed_total ") == 1u,
+              "single # HELP for codel shed_total");
+        check(count_occurrences(w4_prom, "# HELP sluice_control_hedge_allowed_total ") == 1u,
+              "single # HELP for hedge allowed_total");
+        check(count_occurrences(w4_prom, "# HELP sluice_ipc_ring_frames_committed_total ") == 1u,
+              "single # HELP for ipc ring frames_committed_total");
+        check(w4_prom.find("sluice_control_codel_shed_total{shedder=\"ingress_b\"} 8") != std::string::npos,
+              "codel shed sample present");
+        check(w4_prom.find("sluice_control_hedge_allowed_total{hedge=\"rpc_b\"} 18") != std::string::npos,
+              "hedge allowed sample present");
+        check(w4_prom.find("sluice_ipc_ring_used_bytes{ring=\"shm_resp\"} 2048") != std::string::npos,
+              "ipc ring used_bytes sample present");
+
+        const std::string w4_json = format_otlp_metrics_json(w4_snap);
+        check(w4_json.find("sluice.control.codel.shed") != std::string::npos,
+              "OTLP JSON codel.shed");
+        check(w4_json.find("sluice.control.hedge.allowed") != std::string::npos,
+              "OTLP JSON hedge.allowed");
+        check(w4_json.find("sluice.ipc.ring.frames_committed") != std::string::npos,
+              "OTLP JSON ipc.ring.frames_committed");
+
+        const std::string w4_pb = encode_otlp_metrics_protobuf(w4_snap);
+        check(w4_pb.find("sluice.control.codel.dropping") != std::string::npos,
+              "OTLP protobuf codel.dropping");
+        check(w4_pb.find("sluice.control.hedge.primary_recorded") != std::string::npos,
+              "OTLP protobuf hedge.primary_recorded");
+        check(w4_pb.find("sluice.ipc.ring.bytes_consumed") != std::string::npos,
+              "OTLP protobuf ipc.ring.bytes_consumed");
+    }
+
+#if defined(SLUICE_TELEMETRY_TEST_HAS_IPC)
+    {
+        sluice::ipc::IpcStats real_ipc{};
+        real_ipc.data_capacity = 32768u;
+        real_ipc.used_bytes = 512u;
+        real_ipc.frames_committed = 10u;
+        real_ipc.bytes_committed = 1024u;
+        real_ipc.frames_consumed = 8u;
+        real_ipc.bytes_consumed = 512u;
+        real_ipc.epoch = 2u;
+        real_ipc.producer_closed = true;
+        const IpcRingSnapshot is = IpcRingSnapshot::from_stats(real_ipc);
+        check(is.data_capacity == 32768u && is.used_bytes == 512u &&
+                  is.frames_committed == 10u && is.frames_consumed == 8u &&
+                  is.epoch == 2u && is.producer_closed && !is.consumer_closed,
+              "real sluice::ipc::IpcStats SFINAE parity");
     }
 #endif
 

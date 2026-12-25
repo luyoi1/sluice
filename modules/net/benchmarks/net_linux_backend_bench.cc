@@ -16,6 +16,9 @@ using BenchPbufRing = ProvidedBufRing<16384u, 32u>;
 struct BenchArgs {
     bool smoke = false;
     bool use_zc = false;
+    bool use_pbuf_ring = false;
+    bool force_legacy = false;
+    bool disable_multishot = false;
     int messages = 5000;
     std::size_t msg_bytes = 4096u;
 };
@@ -29,9 +32,17 @@ BenchArgs parse_args(int argc, char** argv) {
             args.msg_bytes = 1024u;
         } else if (std::strcmp(argv[i], "--zc") == 0) {
             args.use_zc = true;
+        } else if (std::strcmp(argv[i], "--pbuf-ring") == 0) {
+            args.use_pbuf_ring = true;
+        } else if (std::strcmp(argv[i], "--legacy") == 0) {
+            args.force_legacy = true;
+        } else if (std::strcmp(argv[i], "--no-multishot") == 0) {
+            args.disable_multishot = true;
         } else if (std::strcmp(argv[i], "--messages") == 0 && (i + 1) < argc) {
             args.messages = std::max(1, std::atoi(argv[++i]));
-        } else if (std::strcmp(argv[i], "--bytes") == 0 && (i + 1) < argc) {
+        } else if ((std::strcmp(argv[i], "--bytes") == 0 ||
+                    std::strcmp(argv[i], "--payload-bytes") == 0) &&
+                   (i + 1) < argc) {
             args.msg_bytes = static_cast<std::size_t>(std::max(64, std::atoi(argv[++i])));
         }
     }
@@ -51,14 +62,15 @@ cxx::coro::StatusTask server_echo(
     bool use_zc, BenchPbufRing* ring) noexcept {
     for (int i = 0; i < count; ++i) {
         std::size_t got = 0u;
-        if (use_zc && ring != nullptr && ring->is_registered()) {
+        if (ring != nullptr && ring->is_registered()) {
             while (got < msg_bytes) {
-                auto pr = co_await PbufReadAwaiter(s, ring->bgid(), msg_bytes - got);
+                auto pr = co_await PbufReadAwaiter(s, ring->bgid(), BenchPbufRing::slab_bytes());
                 if (!pr || pr->bytes == 0u) {
                     co_return pr ? cxx::Error::cancelled : pr.error();
                 }
-                std::memcpy(buf + got, ring->buffer_ptr(pr->bid), pr->bytes);
-                got += pr->bytes;
+                const std::size_t to_copy = std::min(pr->bytes, msg_bytes - got);
+                std::memcpy(buf + got, ring->buffer_ptr(pr->bid), to_copy);
+                got += to_copy;
                 ring->release_raw(pr->bid);
             }
         } else {
@@ -123,17 +135,36 @@ cxx::coro::StatusTask client_ping(
 int main(int argc, char** argv) {
     const BenchArgs args = parse_args(argc, argv);
 
+    NetLoopConfig cfg{};
+    if (args.force_legacy) {
+        cfg.uring_tuning.enable_single_issuer_defer = false;
+        cfg.uring_tuning.enable_msg_ring_wake = false;
+        cfg.uring_tuning.enable_fixed_files = false;
+        cfg.uring_tuning.enable_accept_multishot = false;
+        cfg.uring_tuning.enable_recv_multishot = false;
+    }
+    if (args.disable_multishot) {
+        cfg.uring_tuning.enable_accept_multishot = false;
+        cfg.uring_tuning.enable_recv_multishot = false;
+    }
+
     NetLoop loop;
-    if (!loop.init()) {
+    if (!loop.init(cfg)) {
         std::fprintf(stderr, "NetLoop::init failed\n");
+        return 1;
+    }
+    // Trigger deferred R_DISABLED ring enable & msg_ring probe on T_reactor before reading caps.
+    if (!loop.poll_once(0)) {
+        std::fprintf(stderr, "NetLoop initial poll_once failed\n");
         return 1;
     }
 
     const UringCapabilities caps = loop.reactor().uring_capabilities();
     const bool zc_active = args.use_zc && caps.is_io_uring;
+    const bool pbuf_active = args.use_pbuf_ring && caps.is_io_uring && caps.has_pbuf_ring;
 
     static BenchPbufRing pbuf_ring;
-    if (zc_active && caps.has_pbuf_ring) {
+    if (pbuf_active) {
         if (!pbuf_ring.register_with(loop.reactor(), 1u)) {
             std::fprintf(stderr, "register_pbuf_ring failed\n");
             return 1;
@@ -226,12 +257,35 @@ int main(int argc, char** argv) {
     const double msg_s = (elapsed_s > 0.0) ? (static_cast<double>(args.messages) / elapsed_s) : 0.0;
     const double p50_us = static_cast<double>(lats[lats.size() / 2u]) / 1000.0;
     const double p99_us = static_cast<double>(lats[(lats.size() * 99u) / 100u]) / 1000.0;
+    const ZeroCopyStats zst = loop.reactor().zero_copy_stats();
 
-    const char* mode_name = !caps.is_io_uring
-        ? "epoll"
-        : (zc_active ? "io_uring+zc" : "io_uring");
-    std::printf("BENCH mode=%s msgs=%d bytes=%zu elapsed_ms=%.2f msg_per_s=%.0f mb_per_s=%.2f p50_us=%.2f p99_us=%.2f\n",
-                mode_name, args.messages, args.msg_bytes, elapsed_s * 1000.0, msg_s, mb_s, p50_us, p99_us);
+    const bool is_modern = caps.has_single_issuer_defer || caps.has_msg_ring_wake || caps.has_fixed_files;
+    char mode_buf[80]{};
+    if (!caps.is_io_uring) {
+        std::snprintf(mode_buf, sizeof(mode_buf), "epoll");
+    } else {
+        std::snprintf(mode_buf, sizeof(mode_buf), "io_uring(%s)%s%s%s",
+                      is_modern ? "modern" : "legacy",
+                      zc_active ? "+zc" : "",
+                      pbuf_active ? "+pbuf" : "",
+                      (caps.has_accept_multishot || caps.has_recv_multishot) ? "+mshot" : "");
+    }
+    std::printf(
+        "BENCH mode=%s msgs=%d bytes=%zu elapsed_ms=%.2f msg_per_s=%.0f mb_per_s=%.2f p50_us=%.2f p99_us=%.2f "
+        "caps(defer=%d msg_ring=%d fixed=%d/%u pbuf=%d send_zc=%d acc_ms=%d rcv_ms=%d) "
+        "mshot(acc=%llu rcv=%llu enobufs=%llu)\n",
+        mode_buf, args.messages, args.msg_bytes, elapsed_s * 1000.0, msg_s, mb_s, p50_us, p99_us,
+        caps.has_single_issuer_defer ? 1 : 0,
+        caps.has_msg_ring_wake ? 1 : 0,
+        caps.has_fixed_files ? 1 : 0,
+        caps.fixed_file_capacity,
+        caps.has_pbuf_ring ? 1 : 0,
+        caps.has_send_zc ? 1 : 0,
+        caps.has_accept_multishot ? 1 : 0,
+        caps.has_recv_multishot ? 1 : 0,
+        static_cast<unsigned long long>(zst.multishot_accepts),
+        static_cast<unsigned long long>(zst.multishot_recvs),
+        static_cast<unsigned long long>(zst.pbuf_enobufs_rearms));
 
     if (pbuf_ring.is_registered()) {
         pbuf_ring.unregister();

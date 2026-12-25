@@ -24,13 +24,14 @@ uint32_t pick_abi_version(FuzzCursor& cursor) noexcept {
         SLC_ABI_VERSION_1_6,
         SLC_ABI_VERSION_1_7,
         SLC_ABI_VERSION_1_8,
-        0x00010900u, /* future minor within major 1 */
+        SLC_ABI_VERSION_1_9,
+        0x00010A00u, /* future minor within major 1 */
         0x00020000u, /* wrong major 2 */
         0x00000700u, /* wrong major 0 */
         0xFFFFFFFFu,
     };
-    const uint32_t roll = cursor.range_u32(0u, 16u);
-    if (roll < 14u) {
+    const uint32_t roll = cursor.range_u32(0u, 17u);
+    if (roll < 15u) {
         return kKnownVersions[roll];
     }
     return cursor.next_u32();

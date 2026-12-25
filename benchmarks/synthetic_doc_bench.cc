@@ -25,6 +25,15 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace {
@@ -105,6 +114,13 @@ uint64_t read_proc_rss_bytes() noexcept {
         return 0ULL;
     }
     return static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(page_sz);
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = static_cast<DWORD>(sizeof(pmc));
+    if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, pmc.cb) != 0) {
+        return static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+    return 0ULL;
 #else
     return 0ULL;
 #endif
@@ -127,6 +143,13 @@ uint64_t read_proc_vmhwm_bytes() noexcept {
     }
     std::fclose(fp);
     return hwm_kb * 1024ULL;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = static_cast<DWORD>(sizeof(pmc));
+    if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, pmc.cb) != 0) {
+        return static_cast<uint64_t>(pmc.PeakWorkingSetSize);
+    }
+    return 0ULL;
 #else
     return 0ULL;
 #endif

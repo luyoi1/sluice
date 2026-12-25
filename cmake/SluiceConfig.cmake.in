@@ -22,7 +22,7 @@ function(_sluice_cfg_resolve_components)
         endif()
     endforeach()
 
-    set(_known_optional_mods telemetry micro net coro_ext control)
+    set(_known_optional_mods telemetry micro net coro_ext control ipc)
     set(_nfm "${Sluice_NOT_FOUND_MESSAGE}")
 
     foreach(_mod IN LISTS _known_optional_mods)

@@ -79,6 +79,7 @@ private:
     void remove_at_locked(size_t idx) noexcept;
     bool ensure_capacity_locked(size_t needed) noexcept;
     slc_err_t ensure_thread_started_locked() noexcept;
+    void notify_timer_thread_locked(bool notify_all = false) noexcept;
 
     mutable Mutex  mu_;
     CondVar        wake_cv_;
@@ -97,6 +98,11 @@ private:
     size_t         cap_ = 0;
     size_t         group_entries_ = 0;
     size_t         reserved_slots_ = 0;
+#if defined(_WIN32)
+    void*          win_hi_timer_ = nullptr;
+    void*          win_wake_event_ = nullptr;
+    bool           win_wake_pending_ = false;
+#endif
 };
 
 } // namespace core

@@ -1,4 +1,5 @@
 #include "_sluice_internal.h"
+#include "_sluice_capi_bridge.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -776,6 +777,230 @@ static int add_type(PyObject *mod, PyTypeObject **slot, PyType_Spec *spec, const
     return 0;
 }
 
+/* --------------------------------------------------------------------------
+ * Guarded lock-free snapshot bridge for optional C++17 extensions (_C_API)
+ * -------------------------------------------------------------------------- */
+static struct PyModuleDef sluice_module_def;
+
+static sluice_mod_state_t *slc_py_checked_state(PyObject *obj, const char *expected_tp_name) {
+    if (obj == NULL || Py_TYPE(obj) == NULL || Py_TYPE(obj)->tp_name == NULL ||
+        strcmp(Py_TYPE(obj)->tp_name, expected_tp_name) != 0) {
+        return NULL;
+    }
+    PyObject *mod = PyType_GetModule(Py_TYPE(obj));
+    if (mod == NULL || PyModule_GetDef(mod) != &sluice_module_def) {
+        PyErr_Clear();
+        return NULL;
+    }
+    return (sluice_mod_state_t *)PyModule_GetState(mod);
+}
+
+static int capi_snapshot_engine(PyObject *eng_obj,
+                                slc_engine_stats_t *out_stats,
+                                slc_latency_hist_t *out_qwait,
+                                slc_latency_hist_t *out_exec,
+                                int *out_has_latency,
+                                uint64_t *out_trace_dropped,
+                                int *out_has_trace_dropped) {
+    sluice_mod_state_t *st = slc_py_checked_state(eng_obj, "sluice._sluice_ext.Engine");
+    if (st == NULL || !PyObject_TypeCheck(eng_obj, st->engine_type)) {
+        PyErr_SetString(PyExc_TypeError, "engine must be a sluice.Engine");
+        return -1;
+    }
+    PySluiceEngine *self = (PySluiceEngine *)eng_obj;
+    py_engine_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        slc_py_set_closed_err(st, "Engine is closed");
+        return -1;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->abi_version = SLC_ENGINE_STATS_ABI_VERSION;
+    slc_err_t rc = slc_engine_get_stats(ctrl->engine, out_stats);
+    if (rc == SLC_OK) {
+        if (out_has_latency != NULL) {
+            *out_has_latency = 0;
+        }
+        if (out_qwait != NULL && out_exec != NULL) {
+            memset(out_qwait, 0, sizeof(*out_qwait));
+            memset(out_exec, 0, sizeof(*out_exec));
+            out_qwait->struct_size = (uint32_t)sizeof(*out_qwait);
+            out_qwait->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+            out_exec->struct_size = (uint32_t)sizeof(*out_exec);
+            out_exec->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+            if (slc_engine_get_latency(ctrl->engine, out_qwait, out_exec) == SLC_OK &&
+                out_has_latency != NULL) {
+                *out_has_latency = 1;
+            }
+        }
+        if (out_has_trace_dropped != NULL) {
+            *out_has_trace_dropped = 0;
+        }
+        if (out_trace_dropped != NULL) {
+            size_t cnt = 0u;
+            uint64_t dropped = 0u;
+            uint32_t flags = 0u;
+            if (slc_engine_drain_trace(ctrl->engine, NULL, 0u, &cnt, &dropped, &flags) == SLC_OK) {
+                *out_trace_dropped = dropped;
+                if (out_has_trace_dropped != NULL) {
+                    *out_has_trace_dropped = 1;
+                }
+            }
+        }
+    }
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_engine_get_stats");
+        return -1;
+    }
+    return 0;
+}
+
+static int capi_snapshot_gate(PyObject *gate_obj,
+                              slc_gate_stats_t *out_stats,
+                              slc_latency_hist_t *out_wait,
+                              int *out_has_latency) {
+    sluice_mod_state_t *st = slc_py_checked_state(gate_obj, "sluice._sluice_ext.ByteGate");
+    if (st == NULL || !PyObject_TypeCheck(gate_obj, st->gate_type)) {
+        PyErr_SetString(PyExc_TypeError, "gate must be a sluice.ByteGate");
+        return -1;
+    }
+    PySluiceGate *self = (PySluiceGate *)gate_obj;
+    py_gate_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        slc_py_set_closed_err(st, "ByteGate is closed");
+        return -1;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->abi_version = SLC_GATE_STATS_ABI_VERSION;
+    slc_err_t rc = slc_gate_get_stats(ctrl->gate, out_stats);
+    if (rc == SLC_OK) {
+        if (out_has_latency != NULL) {
+            *out_has_latency = 0;
+        }
+        if (out_wait != NULL) {
+            memset(out_wait, 0, sizeof(*out_wait));
+            out_wait->struct_size = (uint32_t)sizeof(*out_wait);
+            out_wait->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+            if (slc_gate_get_latency(ctrl->gate, out_wait) == SLC_OK &&
+                out_has_latency != NULL) {
+                *out_has_latency = 1;
+            }
+        }
+    }
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_gate_get_stats");
+        return -1;
+    }
+    return 0;
+}
+
+static int capi_snapshot_lane(PyObject *lane_obj,
+                              slc_lane_stats_t *out_stats,
+                              slc_latency_hist_t *out_wait,
+                              slc_latency_hist_t *out_exec,
+                              int *out_has_latency) {
+    sluice_mod_state_t *st = slc_py_checked_state(lane_obj, "sluice._sluice_ext.ResourceLane");
+    if (st == NULL || !PyObject_TypeCheck(lane_obj, st->lane_type)) {
+        PyErr_SetString(PyExc_TypeError, "lane must be a sluice.ResourceLane");
+        return -1;
+    }
+    PySluiceLane *self = (PySluiceLane *)lane_obj;
+    py_lane_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        slc_py_set_closed_err(st, "ResourceLane is closed");
+        return -1;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->abi_version = SLC_LANE_STATS_ABI_VERSION;
+    slc_err_t rc = slc_lane_get_stats(ctrl->lane, out_stats);
+    if (rc == SLC_OK) {
+        if (out_has_latency != NULL) {
+            *out_has_latency = 0;
+        }
+        if (out_wait != NULL && out_exec != NULL) {
+            memset(out_wait, 0, sizeof(*out_wait));
+            memset(out_exec, 0, sizeof(*out_exec));
+            out_wait->struct_size = (uint32_t)sizeof(*out_wait);
+            out_wait->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+            out_exec->struct_size = (uint32_t)sizeof(*out_exec);
+            out_exec->abi_version = SLC_LATENCY_HIST_ABI_VERSION;
+            if (slc_lane_get_latency(ctrl->lane, out_wait, out_exec) == SLC_OK &&
+                out_has_latency != NULL) {
+                *out_has_latency = 1;
+            }
+        }
+    }
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_lane_get_stats");
+        return -1;
+    }
+    return 0;
+}
+
+static int capi_snapshot_committer(PyObject *comm_obj,
+                                   slc_committer_stats_t *out_stats) {
+    sluice_mod_state_t *st = slc_py_checked_state(comm_obj, "sluice._sluice_ext.OrderedCommitter");
+    if (st == NULL || !PyObject_TypeCheck(comm_obj, st->committer_type)) {
+        PyErr_SetString(PyExc_TypeError, "committer must be a sluice.OrderedCommitter");
+        return -1;
+    }
+    PySluiceCommitter *self = (PySluiceCommitter *)comm_obj;
+    py_committer_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        slc_py_set_closed_err(st, "OrderedCommitter is closed");
+        return -1;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->abi_version = SLC_COMMITTER_STATS_ABI_VERSION;
+    slc_err_t rc = slc_committer_get_stats(ctrl->comm, out_stats);
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_committer_get_stats");
+        return -1;
+    }
+    return 0;
+}
+
+static int capi_snapshot_cq(PyObject *cq_obj,
+                            slc_cq_stats_t *out_stats) {
+    sluice_mod_state_t *st = slc_py_checked_state(cq_obj, "sluice._sluice_ext.CompletionQueue");
+    if (st == NULL || !PyObject_TypeCheck(cq_obj, st->cq_type)) {
+        PyErr_SetString(PyExc_TypeError, "cq must be a sluice.CompletionQueue");
+        return -1;
+    }
+    PySluiceCQ *self = (PySluiceCQ *)cq_obj;
+    py_cq_ctrl_t *ctrl = self->ctrl;
+    if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
+        slc_py_set_closed_err(st, "CompletionQueue is closed");
+        return -1;
+    }
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->abi_version = SLC_CQ_STATS_ABI_VERSION;
+    slc_err_t rc = slc_cq_get_stats(ctrl->cq, out_stats);
+    slc_py_guard_leave(&ctrl->guard);
+    if (rc != SLC_OK) {
+        slc_py_set_err(st, rc, "slc_cq_get_stats");
+        return -1;
+    }
+    return 0;
+}
+
+static const slc_py_c_api_t k_slc_py_c_api = {
+    .version = SLC_PY_C_API_VERSION,
+    .snapshot_engine = capi_snapshot_engine,
+    .snapshot_gate = capi_snapshot_gate,
+    .snapshot_lane = capi_snapshot_lane,
+    .snapshot_committer = capi_snapshot_committer,
+    .snapshot_cq = capi_snapshot_cq,
+};
+
 static int sluice_mod_exec(PyObject *mod) {
     sluice_mod_state_t *st = (sluice_mod_state_t *)PyModule_GetState(mod);
     if (st == NULL) {
@@ -833,6 +1058,24 @@ static int sluice_mod_exec(PyObject *mod) {
     }
     if (PyModule_AddObject(mod, "SLC_LANE_PRIO_DEFAULT", prio_def) < 0) {
         Py_DECREF(prio_def);
+        return -1;
+    }
+
+    PyObject *watch_next = PyLong_FromUnsignedLongLong(SLC_COMMITTER_WATCH_NEXT_ADVANCE);
+    if (watch_next == NULL) {
+        return -1;
+    }
+    if (PyModule_AddObject(mod, "SLC_COMMITTER_WATCH_NEXT_ADVANCE", watch_next) < 0) {
+        Py_DECREF(watch_next);
+        return -1;
+    }
+
+    PyObject *c_api = PyCapsule_New((void *)&k_slc_py_c_api, SLC_PY_C_API_CAPSULE_NAME, NULL);
+    if (c_api == NULL) {
+        return -1;
+    }
+    if (PyModule_AddObject(mod, "_C_API", c_api) < 0) {
+        Py_DECREF(c_api);
         return -1;
     }
 
@@ -922,7 +1165,7 @@ static PyModuleDef_Slot sluice_mod_slots[] = {
 static struct PyModuleDef sluice_module_def = {
     .m_base = PyModuleDef_HEAD_INIT,
     .m_name = "sluice._sluice_ext",
-    .m_doc = "Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.8).",
+    .m_doc = "Zero-dependency pure C11 CPython C-API extension for Sluice (SLUICE_1.0..1.9).",
     .m_size = sizeof(sluice_mod_state_t),
     .m_methods = module_methods,
     .m_slots = sluice_mod_slots,

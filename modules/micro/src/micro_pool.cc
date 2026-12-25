@@ -377,6 +377,22 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         return c % worker_count;
     }
 
+    // O(1) Idle-First hint: returns the first parked worker index in [0, worker_count),
+    // or worker_count if no worker is currently parked.
+    uint32_t find_parked_worker() const noexcept {
+        const uint32_t nwords = (worker_count + 63u) >> 6;
+        for (uint32_t wi = 0u; wi < nwords; ++wi) {
+            const uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
+            if (m != 0u) {
+                const uint32_t w = (wi << 6) + ctz64_nz(m);
+                if (w < worker_count) {
+                    return w;
+                }
+            }
+        }
+        return worker_count;
+    }
+
     bool all_queues_empty_acquire() const noexcept {
         for (uint32_t i = 0u; i < worker_count; ++i) {
             if (workers[i].bounded_inbox.has_pending_acquire() ||
@@ -408,14 +424,14 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             idx = 1u;
             if (n > 1u) {
                 const std::size_t pushed = me.deque.try_push_batch(&buf[idx], n - idx);
+                if (pushed > 0u) {
+                    notify_worker(w);
+                }
                 if (pushed < (n - idx)) {
-                    // Deque full: execute extras inline or leave? Push extras into own deque is best-effort.
-                    // Wait: we must NEVER drop drained items! Push to sibling inbox or run inline.
+                    // Deque full: execute extras inline so drained items are never dropped.
                     for (std::size_t k = idx + pushed; k < n; ++k) {
                         execute_task(w, buf[k]);
                     }
-                } else if (pushed > 0u) {
-                    notify_worker(w);
                 }
             }
         }
@@ -424,6 +440,29 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         if (!out_has_first) {
             if (me.intrusive_inbox.pop(out_first, gap_i)) {
                 out_has_first = true;
+                // Spill a bounded batch of queued intrusive tasks into the stealable deque
+                // so idle sibling workers can steal them while we execute out_first.
+                MicroTask spill[15]{};
+                std::size_t n_spill = 0u;
+                while (n_spill < 15u) {
+                    bool gap_next = false;
+                    if (!me.intrusive_inbox.pop(spill[n_spill], gap_next)) {
+                        gap_i = gap_i || gap_next;
+                        break;
+                    }
+                    ++n_spill;
+                }
+                if (n_spill > 0u) {
+                    const std::size_t pushed = me.deque.try_push_batch(spill, n_spill);
+                    if (pushed > 0u) {
+                        notify_worker(w);
+                    }
+                    if (pushed < n_spill) {
+                        for (std::size_t k = pushed; k < n_spill; ++k) {
+                            execute_task(w, spill[k]);
+                        }
+                    }
+                }
             }
         } else {
             // Pull one intrusive task into deque if space permits (fairness against bounded starvation)
@@ -630,7 +669,19 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
                 }
                 if (!found_work && !transient_gap &&
                     (ec_state.load(std::memory_order_acquire) & kStopBit) == 0u) {
-                    for (uint32_t i = 0u; i < yield_iters; ++i) {
+#if defined(__linux__)
+                    // On Linux CFS (especially oversubscribed containers), repeated sched_yield()
+                    // keeps idle searchers TASK_RUNNING and preempts busy workers/producers.
+                    // When other workers already have in-flight work, skip yield and enter Dekker
+                    // futex park immediately so parked_mask exposes this idle worker to Idle-First.
+                    const uint32_t eff_yields =
+                        (in_flight_tasks.load(std::memory_order_relaxed) > 0u)
+                            ? 0u
+                            : ((yield_iters > 1u) ? 1u : yield_iters);
+#else
+                    const uint32_t eff_yields = yield_iters;
+#endif
+                    for (uint32_t i = 0u; i < eff_yields; ++i) {
                         micro_thread_yield();
                         bool gap = false;
                         if (try_poll_own(w, task, gap) ||
@@ -822,6 +873,12 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             return cxx::Error::engine_closing;
         }
         in_flight_tasks.fetch_add(1u, std::memory_order_acq_rel);
+        const uint32_t idle_w = find_parked_worker();
+        if (idle_w < worker_count && workers[idle_w].bounded_inbox.try_push(task)) {
+            workers[idle_w].stat_inbox_pushes.fetch_add(1u, std::memory_order_relaxed);
+            notify_worker_inbox(idle_w);
+            return cxx::Status::ok();
+        }
         const uint32_t start = next_rr_worker();
         for (uint32_t off = 0u; off < worker_count; ++off) {
             const uint32_t w = (start + off) % worker_count;
@@ -887,7 +944,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
 
         // Partition remainder across workers (chunk >= 16 when possible, 1 CAS + 1 wake per worker).
-        const uint32_t start = next_rr_worker();
+        // Prefer starting at a parked idle worker so small batches do not pile onto a busy worker.
+        const uint32_t idle_w = find_parked_worker();
+        const uint32_t start = (idle_w < worker_count) ? idle_w : next_rr_worker();
         std::size_t chunk_target = (remaining + worker_count - 1u) / worker_count;
         if (chunk_target < 16u) {
             chunk_target = 16u;
@@ -945,7 +1004,8 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             return cxx::Error::engine_closing;
         }
         in_flight_tasks.fetch_add(1u, std::memory_order_acq_rel);
-        const uint32_t w = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker();
+        const uint32_t w = (idle_w < worker_count) ? idle_w : next_rr_worker();
         if (!workers[w].intrusive_inbox.push_node(&node)) {
             on_tasks_finished(1u);
             return cxx::Error::busy;
@@ -1010,7 +1070,8 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         (void)prev;
 
         in_flight_tasks.fetch_add(static_cast<uint64_t>(count), std::memory_order_acq_rel);
-        const uint32_t w = next_rr_worker();
+        const uint32_t idle_w = find_parked_worker();
+        const uint32_t w = (idle_w < worker_count) ? idle_w : next_rr_worker();
         workers[w].intrusive_inbox.push_armed_chain(first, last, count);
         workers[w].stat_inbox_pushes.fetch_add(count, std::memory_order_relaxed);
         workers[w].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);

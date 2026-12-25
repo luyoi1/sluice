@@ -5467,7 +5467,7 @@ public:
         // Integ-R3-B01: Do NOT call stop_accepting() before initiation actually starts
         // and pre-allocates CloseCompletionState (discarding an un-awaited awaitable or
         // hitting an initiation OOM must leave phase_ == kOpen).
-        return async_close_and_quiesce_impl(/*do_finalize=*/false, std::forward<CompletionToken>(token));
+        return async_close_and_quiesce_impl<false>(std::forward<CompletionToken>(token));
     }
 
     static ::sluice::cxx::Status finalize_destroy_state(const std::shared_ptr<BridgeState>& keep,
@@ -5569,7 +5569,7 @@ public:
     auto async_shutdown(CompletionToken&& token) {
         // Integ-R3-B01: phase transition kOpen -> kDraining happens inside run_close_and_quiesce
         // only after CloseCompletionState allocation & strand post succeed.
-        return async_close_and_quiesce_impl(/*do_finalize=*/true, std::forward<CompletionToken>(token));
+        return async_close_and_quiesce_impl<true>(std::forward<CompletionToken>(token));
     }
 
     [[nodiscard]] ::sluice::cxx::Status shutdown() noexcept {
@@ -5621,7 +5621,7 @@ public:
                     }
                 };
                 auto pg = std::make_shared<PromiseGuard>(prom);
-                async_close_and_quiesce_impl(/*do_finalize=*/true,
+                async_close_and_quiesce_impl<true>(
                     [pg = std::move(pg)](std::error_code ec) mutable {
                         pg->fulfill(ec);
                     });
@@ -6112,12 +6112,12 @@ private:
 #endif
     }
 
-    template <typename Handler, typename TrackedEx>
+    template <bool DoFinalize, typename Handler, typename TrackedEx>
     static void run_close_and_quiesce(std::shared_ptr<BridgeState> st,
-                                      bool do_finalize,
                                       Handler&& handler,
                                       TrackedEx tracked_ex,
                                       detail::TrackedOpGuard op_guard) {
+        constexpr bool do_finalize = DoFinalize;
         using HandlerT = std::decay_t<Handler>;
         using HandlerAlloc = ::asio::associated_allocator_t<HandlerT>;
         auto h_alloc = ::asio::get_associated_allocator(handler);
@@ -6323,7 +6323,7 @@ private:
 
         // P2-B02 + integ-B3: capture std::shared_ptr<BridgeState> st by value, NEVER raw `this`,
         // and guard first-hop strand post against silent execute() rejection.
-        auto close_body = [st, do_finalize, deliver = std::move(deliver_err)]() mutable {
+        auto close_body = [st, deliver = std::move(deliver_err)]() mutable {
             st->ever_armed_or_posted_.store(true, std::memory_order_seq_cst);
             // Integ-R3-B01: commit kOpen -> kDraining once close is actually accepted on strand.
             (void)st->transition_open_to_draining();
@@ -6356,14 +6356,14 @@ private:
                 if (st->pending_batch_waiter_.has_value()) {
                     st->drain_on_strand();
                 }
-                // p1b-R4-02 + integ-I-B03:
+                // p1b-R4-02 + SLUICE_1.9 exact quiesce:
                 // - Always honor undelivered_count_.
-                // - For non-finalizing quiesce (!do_finalize), check pending_more_, cq_wake_dirty_
-                //   (never pre-cleared before slc_cq_drain), AND native_cq_exposed bit.
+                // - For non-finalizing quiesce (!do_finalize), check pending_more_ and cq_wake_dirty_
+                //   (never pre-cleared before slc_cq_drain). External L0 bindings attached via native_cq()
+                //   are verified exactly by slc_cq_close_and_quiesce() in Step 5.
                 if (st->undelivered_count_.load(std::memory_order_seq_cst) > 0u ||
                     (!do_finalize && (st->pending_more_ ||
-                                      st->cq_wake_dirty_.load(std::memory_order_seq_cst) ||
-                                      st->is_native_cq_exposed(std::memory_order_seq_cst)))) {
+                                      st->cq_wake_dirty_.load(std::memory_order_seq_cst)))) {
                     deliver(::sluice::asio::make_error_code(SLC_ERR_BUSY));
                     return;
                 }
@@ -6414,8 +6414,22 @@ private:
                 }
             }
 
-            // Step 5: slc_cq_close.
-            const slc_err_t close_rc = slc_cq_close(cq_h);
+            // Step 5: slc_cq_close (or SLUICE_1.9 exact slc_cq_close_and_quiesce when native_cq exposed).
+            const bool native_exposed = st->is_native_cq_exposed(std::memory_order_seq_cst);
+            slc_err_t close_rc = SLC_OK;
+            if constexpr (!DoFinalize) {
+#if defined(SLC_ABI_VERSION_1_9)
+                close_rc = native_exposed
+                    ? slc_cq_close_and_quiesce(cq_h, nullptr)
+                    : slc_cq_close(cq_h);
+#else
+                close_rc = native_exposed
+                    ? SLC_ERR_BUSY
+                    : slc_cq_close(cq_h);
+#endif
+            } else {
+                close_rc = slc_cq_close(cq_h);
+            }
             if (close_rc != SLC_OK) {
                 deliver(::sluice::asio::make_error_code(close_rc));
                 return;
@@ -6429,8 +6443,7 @@ private:
                     return;
                 }
             } else if (!do_finalize && (st->pending_more_ ||
-                                        st->cq_wake_dirty_.load(std::memory_order_seq_cst) ||
-                                        st->is_native_cq_exposed(std::memory_order_seq_cst))) {
+                                        st->cq_wake_dirty_.load(std::memory_order_seq_cst))) {
                 deliver(::sluice::asio::make_error_code(SLC_ERR_BUSY));
                 return;
             }
@@ -6438,8 +6451,8 @@ private:
             // Step 7:
             // - Finalizing close (do_finalize): NEVER publish kStopped before slc_cq_destroy()
             //   succeeds (integ-B2). Transition kDraining -> kDestroying -> (kDestroyed | kDraining).
-            // - Non-finalizing close (!do_finalize): linearize kDraining & !exposed -> kStopped
-            //   in a SINGLE atomic CAS on phase_word_ (integ-B1).
+            // - Non-finalizing close (!do_finalize): linearize kDraining -> kStopped in a SINGLE
+            //   atomic CAS on phase_word_ (preserving kExposedBit if exact quiesce succeeded above).
             if (do_finalize) {
                 auto fst = finalize_destroy_state(st, /*allow_from_draining=*/true);
                 deliver(fst.has_value() ? std::error_code{}
@@ -6453,8 +6466,8 @@ private:
                 hook();
             }
 #endif
-            uint8_t exp_stop = BridgeState::pack_phase(BridgePhase::kDraining, /*exposed=*/false);
-            const uint8_t dst_stop = BridgeState::pack_phase(BridgePhase::kStopped, /*exposed=*/false);
+            uint8_t exp_stop = BridgeState::pack_phase(BridgePhase::kDraining, native_exposed);
+            const uint8_t dst_stop = BridgeState::pack_phase(BridgePhase::kStopped, native_exposed);
             if (!st->phase_word_.compare_exchange_strong(
                     exp_stop, dst_stop, std::memory_order_seq_cst)) {
                 const BridgePhase actual = BridgeState::phase_of(exp_stop);
@@ -6521,9 +6534,9 @@ private:
         (void)st->transition_open_to_draining();
     }
 
+    template <bool DoFinalize>
     struct CloseQuiesceInitiation {
         std::shared_ptr<BridgeState> st;
-        bool do_finalize;
 
         template <typename Handler>
         void operator()(Handler&& handler) const {
@@ -6556,8 +6569,8 @@ private:
                             throw ::asio::system_error(::sluice::asio::make_error_code(SLC_ERR_ENGINE_CLOSING),
                                                        "sluice::asio: tracked work clone failed");
                         }
-                        run_close_and_quiesce(
-                            st, do_finalize, std::forward<Handler>(handler), std::move(tex), std::move(guard));
+                        run_close_and_quiesce<DoFinalize>(
+                            st, std::forward<Handler>(handler), std::move(tex), std::move(guard));
                     }
                 } else {
                     using VerifiedEx = std::decay_t<decltype(::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex)))>;
@@ -6567,8 +6580,8 @@ private:
                                                    "sluice::asio: executor must be nothrow movable");
                     } else {
                         VerifiedEx tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(assoc_ex));
-                        run_close_and_quiesce(
-                            st, do_finalize, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
+                        run_close_and_quiesce<DoFinalize>(
+                            st, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
                     }
                 }
             } else {
@@ -6587,25 +6600,22 @@ private:
                         "sluice::asio::basic_cq_asio_bridge: async_close_and_quiesce/async_shutdown on destroyed bridge requires a bound executor");
                 }
                 auto tex = ::sluice::asio::detail::prefer_tracked_or_identity(std::move(*ex_opt));
-                run_close_and_quiesce(
-                    st, do_finalize, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
+                run_close_and_quiesce<DoFinalize>(
+                    st, std::forward<Handler>(handler), std::move(tex), detail::TrackedOpGuard{});
             }
         }
     };
 
-    template <typename VerifiedEx>
+    template <bool DoFinalize, typename VerifiedEx>
     struct OneShotBridgeCloseInitiation {
         std::shared_ptr<BridgeState> st;
-        bool do_finalize;
         detail::TrackedOpGuard pre_guard;
         VerifiedEx pre_tracked_ex;
 
         OneShotBridgeCloseInitiation(std::shared_ptr<BridgeState> s,
-                                     bool fin,
                                      detail::TrackedOpGuard g,
                                      VerifiedEx tex)
             : st(std::move(s)),
-              do_finalize(fin),
               pre_guard(std::move(g)),
               pre_tracked_ex(std::move(tex)) {}
 
@@ -6616,24 +6626,24 @@ private:
 
         template <typename Handler>
         void operator()(Handler&& handler) && {
-            run_close_and_quiesce(
-                std::move(st), do_finalize, std::forward<Handler>(handler),
+            run_close_and_quiesce<DoFinalize>(
+                std::move(st), std::forward<Handler>(handler),
                 std::move(pre_tracked_ex), std::move(pre_guard));
         }
     };
 
-    template <typename CompletionToken>
-    auto async_close_and_quiesce_impl(bool do_finalize, CompletionToken&& token) {
+    template <bool DoFinalize, typename CompletionToken>
+    auto async_close_and_quiesce_impl(CompletionToken&& token) {
         using Sig = void(std::error_code);
 #if defined(ASIO_HAS_CO_AWAIT)
         using InitRet = decltype(::asio::async_initiate<CompletionToken, Sig>(
-            std::declval<CloseQuiesceInitiation>(), token));
+            std::declval<CloseQuiesceInitiation<DoFinalize>>(), token));
         if constexpr (detail::is_asio_awaitable<InitRet>::value) {
             auto st = state_;
-            auto make_os = [st = std::move(st), do_finalize](detail::TrackedOpGuard g, auto tex) {
+            auto make_os = [st = std::move(st)](detail::TrackedOpGuard g, auto tex) {
                 using VEx = std::decay_t<decltype(tex)>;
-                return OneShotBridgeCloseInitiation<VEx>(
-                    st, do_finalize, std::move(g), std::move(tex));
+                return OneShotBridgeCloseInitiation<DoFinalize, VEx>(
+                    st, std::move(g), std::move(tex));
             };
             // P2-B02, P2-B05, P2-B06: pass shared_ptr<BridgeState> + NoBoundExecutorTag.
             return detail::awaitable_ex_coro<InitRet, Sig>(
@@ -6641,11 +6651,11 @@ private:
                 std::move(make_os), std::forward<CompletionToken>(token));
         } else {
             return ::asio::async_initiate<CompletionToken, Sig>(
-                CloseQuiesceInitiation{state_, do_finalize}, token);
+                CloseQuiesceInitiation<DoFinalize>{state_}, token);
         }
 #else
         return ::asio::async_initiate<CompletionToken, Sig>(
-            CloseQuiesceInitiation{state_, do_finalize}, token);
+            CloseQuiesceInitiation<DoFinalize>{state_}, token);
 #endif
     }
 };

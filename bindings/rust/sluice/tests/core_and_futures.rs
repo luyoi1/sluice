@@ -31,7 +31,7 @@ fn test_engine_gate_lane_raii_and_child_drop_order() {
     assert!(!eng.in_worker_thread());
     assert_eq!(thread_context_flags(), 0);
     assert!(monotonic_now_ns() > 0);
-    assert_eq!(abi_version(), SLC_ABI_VERSION_1_8);
+    assert_eq!(abi_version(), SLC_ABI_VERSION_1_9);
 
     let gate = ByteGate::new(
         &eng,
@@ -631,5 +631,190 @@ fn test_engine_explicit_close_and_timeout_config() {
     foreign_eng.close(2_000).expect("foreign engine closes cleanly on host thread");
     drop(lane);
     host_eng.close(2_000).expect("host engine closes cleanly");
+}
+
+#[test]
+fn test_sluice_1_9_options_watch_ex_batch_and_cq_quiesce() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. SLUICE_1.9 options tail fields (max_cancel_groups / max_window_watches).
+    let gate = ByteGate::new(
+        &eng,
+        GateOptions {
+            total_bytes: 256,
+            max_cancel_groups: 128,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let t_lane = TokenLane::with_options(
+        &eng,
+        LaneOptions {
+            capacity_k: 4,
+            fast_reserve_k: 1,
+            max_cancel_groups: 64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_lane = ResourceLane::with_options(
+        &eng,
+        LaneOptions {
+            capacity_k: 2,
+            max_cancel_groups: 64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(gate.stats().unwrap().total_bytes, 256);
+    assert_eq!(t_lane.stats().unwrap().capacity_k, 4);
+    assert_eq!(r_lane.stats().unwrap().capacity_k, 2);
+
+    // 2. Multi-slot watch_window_ex + cancel_window_watch + complete_batch.
+    let (cq_h, mut cq_c) = CompletionQueue::new_split().unwrap();
+    let mut comm = OrderedCommitter::<String>::new_manual_pull_with_options(
+        &eng,
+        CommitterOptions {
+            total_items: 10,
+            max_reorder_window: 2,
+            max_window_watches: 32,
+        },
+    )
+    .unwrap();
+
+    // Already in window [0, 2) -> Ok(None).
+    assert!(comm.watch_window_ex(1, &cq_h, 100).unwrap().is_none());
+
+    // Arm 3 concurrent watches: ordinal 3, ordinal 4, and WATCH_NEXT_ADVANCE.
+    let tok3 = comm.watch_window_ex(3, &cq_h, 303).unwrap().expect("tok3");
+    let tok4 = comm.watch_window_ex(4, &cq_h, 404).unwrap().expect("tok4");
+    let tok_next = comm
+        .watch_window_ex(SLC_COMMITTER_WATCH_NEXT_ADVANCE, &cq_h, 999)
+        .unwrap()
+        .expect("tok_next");
+    assert!(tok3.is_valid());
+    assert!(tok4.is_valid());
+    assert!(tok_next.is_valid());
+    assert_ne!(tok3, tok4);
+
+    // Cancel tok4 specifically: returns true, idempotent second cancel returns false.
+    assert!(comm.cancel_window_watch(tok4).unwrap());
+    assert!(!comm.cancel_window_watch(tok4).unwrap());
+
+    // Batch submit 3 items with window=2 -> prefix 2 accepted, suffix 1 returned in Vec!
+    let mut batch = vec![
+        (0u64, Box::new("zero".to_string())),
+        (1u64, Box::new("one".to_string())),
+        (2u64, Box::new("two".to_string())),
+    ];
+    let (submitted, res) = comm.complete_batch(&mut batch);
+    assert_eq!(submitted, 2);
+    assert!(res.unwrap_err().is_busy());
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].0, 2);
+    assert_eq!(*batch[0].1, "two");
+
+    // Drain 2 items -> advances next_commit_ord to 2 -> both tok_next and tok3 fire!
+    let pulled = comm.drain_ready(4).unwrap();
+    assert_eq!(pulled.len(), 2);
+    assert_eq!(*pulled[0].1, "zero");
+    assert_eq!(*pulled[1].1, "one");
+
+    let mut evs = [CqEvent {
+        kind: 0,
+        op_ec: 0,
+        leaf_rc: 0,
+        reserved: 0,
+        lease: 0,
+        user_ctx: core::ptr::null_mut(),
+        user_tag: 0,
+    }; 8];
+    let (n, _) = cq_c.drain(&mut evs);
+    assert_eq!(n, 2);
+    let mut tags: Vec<u64> = evs[..n].iter().map(|e| e.user_tag).collect();
+    tags.sort_unstable();
+    assert_eq!(tags, vec![303, 999]);
+
+    // Resubmit remaining item in batch -> succeeds completely.
+    let (submitted2, res2) = comm.complete_batch(&mut batch);
+    assert_eq!(submitted2, 1);
+    res2.unwrap();
+    assert!(batch.is_empty());
+
+    // 3. CompletionQueue close_and_quiesce_with_count.
+    let tok5 = comm.watch_window_ex(6, &cq_h, 606).unwrap().expect("tok5");
+    let (q_res, active) = cq_h.close_and_quiesce_with_count();
+    assert!(q_res.unwrap_err().is_busy());
+    assert_eq!(active, 1);
+
+    assert!(comm.cancel_window_watch(tok5).unwrap());
+    let (q_res2, active2) = cq_c.close_and_quiesce_with_count();
+    q_res2.unwrap();
+    assert_eq!(active2, 0);
+    cq_h.close_and_quiesce().unwrap();
+
+    // 4. Engine::post & Engine::post_batch (including invalid-item rollback with 0 leaks).
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let c = Arc::clone(&ran);
+        tasks.push((Priority::P1Compute, LaneClass::Fast, move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+    let (post_sub, post_res) = eng.post_batch(tasks);
+    post_res.unwrap();
+    assert_eq!(post_sub, 32);
+
+    let c = Arc::clone(&ran);
+    eng.post(Priority::P0Egress, LaneClass::Fast, move || {
+        c.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+
+    // Invalid LaneClass::Keep in batch -> 0 submitted, SLC_ERR_INVALID_ARG, all closures dropped.
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut bad_batch = Vec::new();
+    for i in 0..4 {
+        let dc = DropCounter(Arc::clone(&drop_count));
+        let cls = if i == 2 {
+            LaneClass::Keep
+        } else {
+            LaneClass::Fast
+        };
+        bad_batch.push((Priority::P1Compute, cls, move || {
+            let _ = dc;
+        }));
+    }
+    let (bad_sub, bad_res) = eng.post_batch(bad_batch);
+    assert_eq!(bad_sub, 0);
+    assert_eq!(bad_res.unwrap_err().code, sluice_sys::SLC_ERR_INVALID_ARG);
+    assert_eq!(drop_count.load(Ordering::Relaxed), 4);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ran.load(Ordering::Relaxed) < 33 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ran.load(Ordering::Relaxed), 33);
+
+    drop(comm);
+    drop(cq_c);
+    drop(cq_h);
+    drop(r_lane);
+    drop(t_lane);
+    drop(gate);
+    eng.close(2_000).unwrap();
 }
 

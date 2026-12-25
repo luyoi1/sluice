@@ -200,6 +200,9 @@ public:
                         slc_work_fn_t fn, void* task_ctx,
                         void (*destroy_ctx)(void*)) noexcept;
 
+    slc_err_t post_batch(const slc_engine_batch_item_t* items, size_t count,
+                         size_t* out_submitted) noexcept;
+
     slc_err_t slot_borrow(uint64_t expected_type_tag, uint32_t* out_slot_id, void** out_ws) noexcept;
     slc_err_t slot_unborrow() noexcept;
 
@@ -348,10 +351,14 @@ private:
 
     static void worker_entry(void* raw) noexcept;
     void worker_loop(uint32_t slot_id) noexcept;
+    void enqueue_task_no_wake_locked(TaskNode* node,
+                                     slc_priority_t prio,
+                                     slc_lane_class_t lane_cls) noexcept;
     bool enqueue_task_locked(TaskNode* node,
                              slc_priority_t prio,
                              slc_lane_class_t lane_cls) noexcept;
     void finish_notify_offlock() noexcept;
+    void finish_notify_batch_offlock(uint32_t to_wake, bool notify_all_hint) noexcept;
     TaskNode* pop_next_locked() noexcept;
     TaskNode* pop_fast_slow_locked(IntrusiveTaskQueue& q_fast,
                                    IntrusiveTaskQueue& q_slow,

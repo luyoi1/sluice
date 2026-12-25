@@ -6,6 +6,7 @@ option(SLUICE_BUILD_MODULE_MICRO "Build opt-in Sluice::micro module" OFF)
 option(SLUICE_BUILD_MODULE_NET "Build opt-in Sluice::net module" OFF)
 option(SLUICE_BUILD_MODULE_CORO_EXT "Build opt-in Sluice::coro_ext module" OFF)
 option(SLUICE_BUILD_MODULE_CONTROL "Build opt-in Sluice::control module" OFF)
+option(SLUICE_BUILD_MODULE_IPC "Build opt-in Sluice::ipc module (shared-memory zero-copy ring & ByteGate/Committer bridge)" OFF)
 
 set(_sluice_enabled_modules "")
 foreach(_mod_spec IN ITEMS
@@ -13,7 +14,8 @@ foreach(_mod_spec IN ITEMS
     "micro:MICRO"
     "net:NET"
     "coro_ext:CORO_EXT"
-    "control:CONTROL")
+    "control:CONTROL"
+    "ipc:IPC")
     string(REPLACE ":" ";" _parts "${_mod_spec}")
     list(GET _parts 0 _mod_name)
     list(GET _parts 1 _mod_upper)

@@ -614,6 +614,371 @@ def run_iocp_proactor_bfs(mutation: str = "none") -> tuple[bool, Optional[str], 
     return True, None, len(visited), transitions
 
 
+@dataclass(frozen=True)
+class UringModernWakeState:
+    ring_enabled: bool = False
+    msg_ring_active: bool = False
+    efd_drained_after_enable: bool = False
+    wake_pending: bool = False
+    efd_latched: bool = False
+    msg_ring_cqe_queued: bool = False
+    pre_enable_wake_seen: bool = False
+    waker_step: int = 0  # 0=idle, 1=read_flag_false, 2=wrote_efd, 3=done
+    work_queued: bool = False
+    poll_sleeping: bool = False
+
+
+def run_uring_modern_wake_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for io_uring SINGLE_ISSUER|DEFER_TASKRUN|R_DISABLED
+    deferred enable + IORING_REGISTER_SEND_MSG_RING Dekker wake handoff."""
+    init = UringModernWakeState()
+    q: collections.deque[UringModernWakeState] = collections.deque([init])
+    visited: set[UringModernWakeState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant: UringNoLostWakeOnDeferEnable
+        if s.poll_sleeping and s.work_queued and not s.msg_ring_cqe_queued and s.waker_step == 3:
+            return False, "UringNoLostWakeOnDeferEnable", len(visited), transitions
+
+        next_states: list[UringModernWakeState] = []
+
+        # Transition 1: External thread queues work and calls notify_wake()
+        if s.waker_step == 0:
+            if s.msg_ring_active:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "wake_pending": True,
+                    "work_queued": True,
+                    "msg_ring_cqe_queued": True,
+                    "waker_step": 3,
+                }))
+            else:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "wake_pending": True,
+                    "work_queued": True,
+                    "waker_step": 1,
+                }))
+
+        # Transition 2: External thread in legacy/pre-enable branch writes eventfd
+        if s.waker_step == 1:
+            next_states.append(UringModernWakeState(**{
+                **s.__dict__,
+                "efd_latched": True,
+                "waker_step": 2,
+            }))
+
+        # Transition 3: External thread performs Dekker seq_cst recheck of atomic_msg_ring_wake
+        if s.waker_step == 2:
+            if s.msg_ring_active and mutation != "uring_skip_msg_ring_dekker_recheck":
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "msg_ring_cqe_queued": True,
+                    "waker_step": 3,
+                }))
+            else:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "waker_step": 3,
+                }))
+
+        # Transition 4: T_reactor executes IORING_REGISTER_ENABLE_RINGS + probes msg_ring + publishes atomic_msg_ring_wake
+        if not s.ring_enabled:
+            seen_pre = s.pre_enable_wake_seen or (
+                s.wake_pending and mutation != "uring_drop_pre_enable_wake"
+            )
+            next_states.append(UringModernWakeState(**{
+                **s.__dict__,
+                "ring_enabled": True,
+                "msg_ring_active": True,
+                "pre_enable_wake_seen": seen_pre,
+            }))
+
+        # Transition 5: T_reactor drains wake_efd after publishing atomic_msg_ring_wake (seq_cst)
+        if s.ring_enabled and s.msg_ring_active and not s.efd_drained_after_enable:
+            seen_pre = s.pre_enable_wake_seen or (
+                s.efd_latched and mutation != "uring_drop_pre_enable_wake"
+            )
+            next_states.append(UringModernWakeState(**{
+                **s.__dict__,
+                "efd_drained_after_enable": True,
+                "efd_latched": False,
+                "pre_enable_wake_seen": seen_pre,
+            }))
+
+        # Transition 6: T_reactor clears wake_pending_ (NetLoop::poll_once Step 0.5) before wait_and_dispatch
+        if s.wake_pending and not s.poll_sleeping and not s.ring_enabled:
+            next_states.append(UringModernWakeState(**{
+                **s.__dict__,
+                "wake_pending": False,
+            }))
+
+        # Transition 7: T_reactor enters wait_and_dispatch(-1)
+        if s.ring_enabled and s.efd_drained_after_enable and not s.poll_sleeping:
+            if s.pre_enable_wake_seen:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "pre_enable_wake_seen": False,
+                    "work_queued": False,
+                }))
+            elif s.msg_ring_cqe_queued:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "msg_ring_cqe_queued": False,
+                    "work_queued": False,
+                }))
+            else:
+                next_states.append(UringModernWakeState(**{
+                    **s.__dict__,
+                    "poll_sleeping": True,
+                }))
+
+        # Transition 8: Sleeping T_reactor wakes on msg_ring CQE
+        if s.poll_sleeping and s.msg_ring_cqe_queued:
+            next_states.append(UringModernWakeState(**{
+                **s.__dict__,
+                "poll_sleeping": False,
+                "msg_ring_cqe_queued": False,
+                "work_queued": False,
+            }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
+@dataclass(frozen=True)
+class UringFixedFileState:
+    slot_owner_fd: int = 0          # 0=free, 1=fd1, 2=fd2
+    slot_fixed_flag: bool = False   # FdSlot::reserved[0] & kSlotAuxFixedRegistered
+    kernel_fixed_table_fd: int = 0  # 0=-1 (empty), 1=fd1, 2=fd2
+    sqe_inflight_fd: int = 0        # 0=none, 1=fd1, 2=fd2
+    closing_phase: int = 0          # 0=idle, 1=reaping_sqe, 2=clearing_fixed, 3=closing_os_fd
+    fd1_done: bool = False
+    fd2_done: bool = False
+    cross_slot_bug: bool = False
+
+
+def run_uring_fixed_file_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for IORING_REGISTER_FILES 1:1 slot update/clear lifecycle."""
+    init = UringFixedFileState()
+    q: collections.deque[UringFixedFileState] = collections.deque([init])
+    visited: set[UringFixedFileState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant: UringFixedFileNoCrossSlot
+        if s.cross_slot_bug:
+            return False, "UringFixedFileNoCrossSlot", len(visited), transitions
+        if s.slot_owner_fd == 0 and s.closing_phase == 0 and s.kernel_fixed_table_fd != 0:
+            return False, "UringFixedFileNoCrossSlot", len(visited), transitions
+
+        next_states: list[UringFixedFileState] = []
+
+        # Transition 1: register_fd(fd1) or register_fd(fd2) on free slot
+        if s.slot_owner_fd == 0 and s.closing_phase == 0:
+            target_fd = 1 if not s.fd1_done else (2 if not s.fd2_done else 0)
+            if target_fd != 0:
+                # Case A: fixed file update succeeds
+                next_states.append(UringFixedFileState(**{
+                    **s.__dict__,
+                    "slot_owner_fd": target_fd,
+                    "slot_fixed_flag": True,
+                    "kernel_fixed_table_fd": target_fd,
+                }))
+                # Case B: fixed file update fails (e.g. EMFILE fallback to raw fd)
+                next_states.append(UringFixedFileState(**{
+                    **s.__dict__,
+                    "slot_owner_fd": target_fd,
+                    "slot_fixed_flag": False,
+                }))
+
+        # Transition 2: arm_op submits SQE (uses IOSQE_FIXED_FILE iff slot_fixed_flag)
+        if s.slot_owner_fd != 0 and s.closing_phase == 0 and s.sqe_inflight_fd == 0:
+            bad = s.slot_fixed_flag and (s.kernel_fixed_table_fd != s.slot_owner_fd)
+            next_states.append(UringFixedFileState(**{
+                **s.__dict__,
+                "sqe_inflight_fd": s.slot_owner_fd,
+                "cross_slot_bug": s.cross_slot_bug or bad,
+            }))
+
+        # Transition 3: in-flight SQE completes normally
+        if s.sqe_inflight_fd != 0 and s.closing_phase == 0:
+            next_states.append(UringFixedFileState(**{
+                **s.__dict__,
+                "sqe_inflight_fd": 0,
+            }))
+
+        # Transition 4: close_fd starts -> cancel & reap in-flight SQE
+        if s.slot_owner_fd != 0 and s.closing_phase == 0:
+            next_states.append(UringFixedFileState(**{
+                **s.__dict__,
+                "closing_phase": 1,
+            }))
+
+        # Transition 5: cancel_and_reap completes -> move to fixed-slot clear
+        if s.closing_phase == 1:
+            next_states.append(UringFixedFileState(**{
+                **s.__dict__,
+                "sqe_inflight_fd": 0,
+                "closing_phase": 2,
+            }))
+
+        # Transition 6: synchronous IORING_REGISTER_FILES_UPDATE(-1) before close_raw
+        if s.closing_phase == 2:
+            if mutation == "uring_skip_fixed_file_clear_on_close":
+                next_states.append(UringFixedFileState(**{
+                    **s.__dict__,
+                    "slot_fixed_flag": False,
+                    "closing_phase": 3,
+                }))
+            else:
+                next_states.append(UringFixedFileState(**{
+                    **s.__dict__,
+                    "slot_fixed_flag": False,
+                    "kernel_fixed_table_fd": 0 if s.slot_fixed_flag else s.kernel_fixed_table_fd,
+                    "closing_phase": 3,
+                }))
+
+        # Transition 7: close_raw(fd) + recycle slot_idx to free_head_
+        if s.closing_phase == 3:
+            next_states.append(UringFixedFileState(**{
+                **s.__dict__,
+                "fd1_done": s.fd1_done or (s.slot_owner_fd == 1),
+                "fd2_done": s.fd2_done or (s.slot_owner_fd == 2),
+                "slot_owner_fd": 0,
+                "closing_phase": 0,
+            }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
+@dataclass(frozen=True)
+class UringMultishotState:
+    sqe_active: bool = True         # Multishot SQE in-flight (F_MORE active)
+    req_freed: bool = False         # InFlightReq freed back to pool
+    closing: bool = False           # FdSlot close_fd() started
+    cancel_sent: bool = False       # IORING_OP_ASYNC_CANCEL submitted
+    fd_closed: bool = False         # SocketApi::close_raw() executed
+    pbuf_available: bool = True     # PBUF_RING has free buffers
+    need_enobufs_rearm: bool = False
+    op_failed_on_enobufs: bool = False
+    cqe_count: int = 0              # Bounded normal CQE count (<= 2)
+    rearmed_once: bool = False
+
+
+def run_uring_multishot_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for io_uring IORING_ACCEPT_MULTISHOT / IORING_RECV_MULTISHOT:
+    F_MORE termination, -ENOBUFS auto-rearm on replenish_pbuf, and ASYNC_CANCEL close quiesce."""
+    init = UringMultishotState()
+    q: collections.deque[UringMultishotState] = collections.deque([init])
+    visited: set[UringMultishotState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.req_freed and s.sqe_active:
+            return False, "UringMultishotNoFreeWhileMore", len(visited), transitions
+        if s.fd_closed and s.sqe_active:
+            return False, "UringMultishotCloseQuiesce", len(visited), transitions
+        if s.op_failed_on_enobufs:
+            return False, "UringMultishotNoFailOnEnobufs", len(visited), transitions
+
+        next_states: list[UringMultishotState] = []
+
+        # Transition 1: Multishot CQE arrives WITH IORING_CQE_F_MORE (more CQEs coming)
+        if s.sqe_active and not s.req_freed and s.cqe_count < 2 and s.pbuf_available:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "cqe_count": s.cqe_count + 1,
+                "req_freed": True if mutation == "uring_mshot_free_req_while_more" else s.req_freed,
+            }))
+
+        # Transition 2: -ENOBUFS CQE arrives WITHOUT F_MORE (PBUF_RING exhausted)
+        if s.sqe_active and not s.closing and not s.rearmed_once:
+            if mutation == "uring_mshot_fail_op_on_enobufs":
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "sqe_active": False,
+                    "req_freed": True,
+                    "pbuf_available": False,
+                    "op_failed_on_enobufs": True,
+                }))
+            else:
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "sqe_active": False,
+                    "req_freed": True,
+                    "pbuf_available": False,
+                    "need_enobufs_rearm": True,
+                }))
+
+        # Transition 3: Upper layer calls replenish_pbuf() -> auto-rearms multishot SQE
+        if s.need_enobufs_rearm and not s.closing and not s.sqe_active:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "pbuf_available": True,
+                "need_enobufs_rearm": False,
+                "sqe_active": True,
+                "req_freed": False,
+                "rearmed_once": True,
+            }))
+
+        # Transition 4: close_fd() starts on T_reactor -> sets closing + submits ASYNC_CANCEL
+        if not s.closing and not s.fd_closed:
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "closing": True,
+                "cancel_sent": s.sqe_active,
+            }))
+
+        # Transition 5: Terminal CQE arrives WITHOUT IORING_CQE_F_MORE (after cancel or EOF)
+        if s.sqe_active and (s.cancel_sent or s.cqe_count >= 1):
+            next_states.append(UringMultishotState(**{
+                **s.__dict__,
+                "sqe_active": False,
+                "cancel_sent": False,
+                "req_freed": True,
+            }))
+
+        # Transition 6: close_fd() closes raw OS fd
+        if s.closing and not s.fd_closed:
+            if mutation == "uring_mshot_close_before_terminal_cqe":
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+            elif not s.sqe_active:
+                next_states.append(UringMultishotState(**{
+                    **s.__dict__,
+                    "fd_closed": True,
+                }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -635,10 +1000,25 @@ IOCP_MUTATIONS = [
     ("iocp_leak_accept_sock", "IocpNoLeakedAcceptSock"),
 ]
 
+URING_WAKE_MUTATIONS = [
+    ("uring_drop_pre_enable_wake", "UringNoLostWakeOnDeferEnable"),
+    ("uring_skip_msg_ring_dekker_recheck", "UringNoLostWakeOnDeferEnable"),
+]
+
+URING_FIXED_FILE_MUTATIONS = [
+    ("uring_skip_fixed_file_clear_on_close", "UringFixedFileNoCrossSlot"),
+]
+
+URING_MULTISHOT_MUTATIONS = [
+    ("uring_mshot_free_req_while_more", "UringMultishotNoFreeWhileMore"),
+    ("uring_mshot_close_before_terminal_cqe", "UringMultishotCloseQuiesce"),
+    ("uring_mshot_fail_op_on_enobufs", "UringMultishotNoFailOnEnobufs"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 12 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 18 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -663,13 +1043,34 @@ def main() -> int:
     iok, itag, istates, itrans = run_iocp_proactor_bfs("none")
     total_states += istates
     total_trans += itrans
-    dt = time.monotonic() - t0
     if not iok:
         print(f"FAIL: iocp baseline violated {itag} (states={istates}, transitions={itrans})", file=sys.stderr)
         return 1
 
+    uwok, uwtag, uwstates, uwtrans = run_uring_modern_wake_bfs("none")
+    total_states += uwstates
+    total_trans += uwtrans
+    if not uwok:
+        print(f"FAIL: uring_modern_wake baseline violated {uwtag} (states={uwstates}, transitions={uwtrans})", file=sys.stderr)
+        return 1
+
+    ufok, uftag, ufstates, uftrans = run_uring_fixed_file_bfs("none")
+    total_states += ufstates
+    total_trans += uftrans
+    if not ufok:
+        print(f"FAIL: uring_fixed_file baseline violated {uftag} (states={ufstates}, transitions={uftrans})", file=sys.stderr)
+        return 1
+
+    umok, umtag, umstates, umtrans = run_uring_multishot_bfs("none")
+    total_states += umstates
+    total_trans += umtrans
+    dt = time.monotonic() - t0
+    if not umok:
+        print(f"FAIL: uring_multishot baseline violated {umtag} (states={umstates}, transitions={umtrans})", file=sys.stderr)
+        return 1
+
     print(
-        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp: "
+        f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+uring_multishot: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -703,6 +1104,45 @@ def main() -> int:
         for mut, expected_tag in IOCP_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_iocp_proactor_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_WAKE_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_modern_wake_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_FIXED_FILE_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_fixed_file_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_MULTISHOT_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_multishot_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

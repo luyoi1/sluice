@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <linux/io_uring.h>
@@ -28,6 +29,65 @@
 #define __NR_io_uring_register 427
 #endif
 
+// Local fallbacks for modern io_uring constants (zero liburing or high-version header dependency).
+#ifndef IOSQE_FIXED_FILE
+#define IOSQE_FIXED_FILE (1U << 0)
+#endif
+#ifndef IORING_SETUP_R_DISABLED
+#define IORING_SETUP_R_DISABLED (1U << 6)
+#endif
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+#ifndef IORING_SQ_TASKRUN
+#define IORING_SQ_TASKRUN (1U << 2)
+#endif
+#ifndef IORING_ENTER_EXT_ARG
+#define IORING_ENTER_EXT_ARG (1U << 3)
+#endif
+#ifndef IORING_FEAT_EXT_ARG
+#define IORING_FEAT_EXT_ARG (1U << 8)
+#endif
+#ifndef IORING_REGISTER_FILES
+#define IORING_REGISTER_FILES 2U
+#endif
+#ifndef IORING_UNREGISTER_FILES
+#define IORING_UNREGISTER_FILES 3U
+#endif
+#ifndef IORING_REGISTER_FILES_UPDATE
+#define IORING_REGISTER_FILES_UPDATE 6U
+#endif
+#ifndef IORING_REGISTER_ENABLE_RINGS
+#define IORING_REGISTER_ENABLE_RINGS 12U
+#endif
+#ifndef IORING_REGISTER_SEND_MSG_RING
+#define IORING_REGISTER_SEND_MSG_RING 31U
+#endif
+#ifndef IORING_OP_MSG_RING
+#define IORING_OP_MSG_RING 40U
+#endif
+#ifndef IOSQE_BUFFER_SELECT
+#define IOSQE_BUFFER_SELECT (1U << 5)
+#endif
+#ifndef IORING_ACCEPT_MULTISHOT
+#define IORING_ACCEPT_MULTISHOT (1U << 0)
+#endif
+#ifndef IORING_RECV_MULTISHOT
+#define IORING_RECV_MULTISHOT (1U << 1)
+#endif
+#ifndef IORING_CQE_F_BUFFER
+#define IORING_CQE_F_BUFFER (1U << 0)
+#endif
+#ifndef IORING_CQE_F_MORE
+#define IORING_CQE_F_MORE (1U << 1)
+#endif
+#ifndef IORING_CQE_BUFFER_SHIFT
+#define IORING_CQE_BUFFER_SHIFT 16
+#endif
+
 namespace sluice {
 namespace net {
 namespace {
@@ -38,6 +98,35 @@ static_assert(kInvalidReq == kInvalidSlot, "kInvalidReq must match kInvalidSlot"
 constexpr uint32_t kMaxPbufGroups = 4u;
 constexpr uint32_t kDefaultSqEntries = 256u;
 constexpr uint32_t kReqGenMask = 0x3FFFFFFFu; // Top 2 bits reserved (wake & cancel tag)
+constexpr uint8_t  kSlotAuxFixedRegistered = 1u << 0; // Stored in FdSlot::reserved[0]
+constexpr uint32_t kMaxMultishotSlots = 128u;         // Indexed by FdSlot::reserved[1] (1..128)
+constexpr uint16_t kMshotQueueCap     = 32u;          // Bounded per-slot multishot CQE ring
+
+struct SluiceUringFilesUpdate {
+    uint32_t offset;
+    uint32_t resv;
+    uint64_t fds;
+};
+static_assert(sizeof(SluiceUringFilesUpdate) == 16u, "SluiceUringFilesUpdate ABI");
+
+struct SluiceKernelTimespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+static_assert(sizeof(SluiceKernelTimespec) == 16u, "SluiceKernelTimespec ABI");
+
+struct SluiceUringGeteventsArg {
+    uint64_t sigmask;
+    uint32_t sigmask_sz;
+    uint32_t pad;
+    uint64_t ts;
+};
+static_assert(sizeof(SluiceUringGeteventsArg) == 24u, "SluiceUringGeteventsArg ABI");
+
+inline bool env_flag_enabled(const char* name) noexcept {
+    const char* val = std::getenv(name);
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+}
 
 inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* params) noexcept {
     return static_cast<int>(::syscall(__NR_io_uring_setup, entries, params));
@@ -50,6 +139,18 @@ inline int sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete,
 
 inline int sys_io_uring_register(int fd, uint32_t opcode, void* arg, uint32_t nr_args) noexcept {
     return static_cast<int>(::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
+}
+
+inline bool send_msg_ring_wake(int ring_fd) noexcept {
+    if (ring_fd < 0) {
+        return false;
+    }
+    struct io_uring_sqe msg{};
+    msg.opcode = IORING_OP_MSG_RING;
+    msg.fd = ring_fd;
+    msg.len = 0u;
+    msg.off = Reactor::kWakeUdata;
+    return sys_io_uring_register(-1, IORING_REGISTER_SEND_MSG_RING, &msg, 1u) == 0;
 }
 
 inline void write_eventfd_raw(int wake_efd) noexcept {
@@ -69,21 +170,27 @@ inline void write_eventfd_raw(int wake_efd) noexcept {
     }
 }
 
-inline void drain_eventfd_raw(int wake_efd) noexcept {
+inline bool drain_eventfd_check(int wake_efd) noexcept {
     if (wake_efd < 0) {
-        return;
+        return false;
     }
+    bool drained = false;
     uint64_t val = 0u;
     for (;;) {
         const ssize_t n = ::read(wake_efd, &val, sizeof(val));
         if (n > 0) {
+            drained = true;
             continue;
         }
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        return;
+        return drained;
     }
+}
+
+inline void drain_eventfd_raw(int wake_efd) noexcept {
+    (void)drain_eventfd_check(wake_efd);
 }
 
 inline uint32_t next_slot_generation(uint32_t g) noexcept {
@@ -154,6 +261,8 @@ struct InFlightReq {
     uint64_t                user_data = 0u;
     bool                    in_use = false;
     bool                    is_read = false;
+    bool                    is_multishot = false;
+    uint32_t                mshot_idx = kInvalidReq;
     bool                    cancel_submitted = false;
     bool                    cancel_retry_counted = false;
     bool                    cancel_unlinked = false;
@@ -163,6 +272,7 @@ struct InFlightReq {
     bool                    rearm_after_suspend_cancel = false;
     bool                    suspended_cqe_held = false;
     bool                    used_send_zc = false;
+    bool                    used_pbuf_ring = false;
     bool                    awaiting_notif = false;
     bool                    notif_done = false;
     bool                    primary_done = false;
@@ -178,6 +288,32 @@ struct InFlightReq {
     socklen_t               addr_len = 0u;
     struct iovec            iov{};
     struct msghdr           msg{};
+};
+
+struct MshotEvent {
+    int32_t  res = 0;     // accepted_fd (accept) or bytes / -errno (recv)
+    uint16_t bid = 0u;    // PBUF_RING buffer id (recv)
+    uint16_t flags = 0u;  // kIoResultFlagBufSelected etc.
+};
+
+struct MultishotSlot {
+    bool        in_use = false;
+    bool        is_accept = false;
+    bool        sqe_active = false;
+    bool        cancel_submitted = false;
+    bool        closing = false;
+    bool        need_enobufs_rearm = false;
+    bool        overflow_err = false;
+    uint16_t    enobufs_seen_tail = 0u;
+    uint16_t    pbuf_bgid = 0u;
+    uint32_t    slot_idx = kInvalidSlot;
+    uint32_t    slot_gen = 0u;
+    uint32_t    req_idx = kInvalidReq;
+    uint32_t    next_free = kInvalidReq;
+    uint16_t    q_head = 0u;
+    uint16_t    q_tail = 0u;
+    uint16_t    q_count = 0u;
+    MshotEvent  queue[kMshotQueueCap]{};
 };
 
 struct PbufRingSlot {
@@ -222,6 +358,14 @@ struct UringState {
     ZeroCopyStats           zc_stats{};
     bool                    wake_armed = false;
     bool                    wake_multishot = false;
+    bool                    has_ext_arg = false;
+    bool                    ring_needs_enable = false;
+    bool                    want_msg_ring_wake = false;
+    bool                    pre_enable_wake_seen = false;
+    int32_t                 wake_efd_ref = -1;
+    std::atomic<bool>*      wake_pending_ptr = nullptr;
+    std::atomic<bool>       atomic_msg_ring_wake{false};
+    std::atomic<bool>       msg_ring_fallback_requested{false};
 
     InFlightReq*            reqs = nullptr;
     uint32_t                req_cap = 0u;
@@ -232,6 +376,9 @@ struct UringState {
     uint32_t                cancel_retry_tail = kInvalidReq;
 
     PbufRingSlot            pbufs[kMaxPbufGroups]{};
+    MultishotSlot           mshots[kMaxMultishotSlots]{};
+    uint32_t                mshot_free_head = kInvalidReq;
+    uint32_t                pending_enobufs_rearms = 0u;
 
     struct io_uring_sqe* get_sqe() noexcept {
         const uint32_t mask = *sq_kring_mask;
@@ -259,9 +406,99 @@ struct UringState {
                (__atomic_load_n(sq_kflags, __ATOMIC_RELAXED) & IORING_SQ_CQ_OVERFLOW) != 0u;
     }
 
+    bool needs_taskrun_enter() const noexcept {
+        return sq_kflags != nullptr &&
+               (__atomic_load_n(sq_kflags, __ATOMIC_RELAXED) &
+                (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0u;
+    }
+
+    bool update_fixed_file(int ring_fd, uint32_t slot_idx, int32_t fd) noexcept {
+        if (ring_fd < 0 || !caps.has_fixed_files || slot_idx >= caps.fixed_file_capacity) {
+            return false;
+        }
+        int32_t fds[1] = {fd};
+        SluiceUringFilesUpdate upd{};
+        upd.offset = slot_idx;
+        upd.resv = 0u;
+        upd.fds = reinterpret_cast<uint64_t>(&fds[0]);
+        return sys_io_uring_register(ring_fd, IORING_REGISTER_FILES_UPDATE, &upd, 1u) == 1;
+    }
+
+    bool probe_msg_ring_self(int ring_fd) noexcept {
+        if (!send_msg_ring_wake(ring_fd)) {
+            return false;
+        }
+        // In DEFER_TASKRUN mode, flush deferred task_work without submitting pending SQEs or blocking.
+        (void)sys_io_uring_enter(ring_fd, 0u, 0u, IORING_ENTER_GETEVENTS, nullptr, 0u);
+
+        const uint32_t mask = *cq_kring_mask;
+        uint32_t head = *cq_khead;
+        uint32_t tail = __atomic_load_n(cq_ktail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            (void)sys_io_uring_enter(ring_fd, 0u, 0u, IORING_ENTER_GETEVENTS, nullptr, 0u);
+            tail = __atomic_load_n(cq_ktail, __ATOMIC_ACQUIRE);
+        }
+        if (head != tail) {
+            const struct io_uring_cqe& first = cqes[head & mask];
+            if (first.user_data == Reactor::kWakeUdata && first.res >= 0) {
+                __atomic_store_n(cq_khead, head + 1u, __ATOMIC_RELEASE);
+                return true;
+            }
+            for (uint32_t cur = head; cur != tail; ++cur) {
+                const struct io_uring_cqe& cqe = cqes[cur & mask];
+                if (cqe.user_data == Reactor::kWakeUdata && cqe.res >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    int ensure_ring_enabled(int ring_fd) noexcept {
+        if (!ring_needs_enable) {
+            return 0;
+        }
+        if (ring_fd < 0) {
+            return -EBADF;
+        }
+        if (sys_io_uring_register(ring_fd, IORING_REGISTER_ENABLE_RINGS, nullptr, 0u) < 0) {
+            return -errno;
+        }
+        ring_needs_enable = false;
+
+        if (wake_pending_ptr != nullptr &&
+            wake_pending_ptr->load(std::memory_order_seq_cst)) {
+            pre_enable_wake_seen = true;
+        }
+
+        if (want_msg_ring_wake) {
+            if (probe_msg_ring_self(ring_fd)) {
+                caps.has_msg_ring_wake = true;
+                // Dekker publish: publish atomic_msg_ring_wake = true (seq_cst) BEFORE draining wake_efd.
+                atomic_msg_ring_wake.store(true, std::memory_order_seq_cst);
+                if (drain_eventfd_check(wake_efd_ref)) {
+                    pre_enable_wake_seen = true;
+                }
+            } else {
+                caps.has_msg_ring_wake = false;
+                atomic_msg_ring_wake.store(false, std::memory_order_release);
+                arm_wake_poll(wake_efd_ref);
+            }
+        } else {
+            arm_wake_poll(wake_efd_ref);
+        }
+        return 0;
+    }
+
     int flush_sq(int ring_fd, uint32_t min_complete = 0u, uint32_t enter_flags = 0u) noexcept {
         if (ring_fd < 0) {
             return -EBADF;
+        }
+        if (ring_needs_enable) {
+            const int erc = ensure_ring_enabled(ring_fd);
+            if (erc < 0) {
+                return erc;
+            }
         }
         const uint32_t to_submit = sq_unsubmitted;
         if (to_submit == 0u && min_complete == 0u && enter_flags == 0u) {
@@ -292,6 +529,39 @@ struct UringState {
         }
     }
 
+    int flush_sq_timed(int ring_fd, uint64_t timeout_ms) noexcept {
+        if (ring_fd < 0) {
+            return -EBADF;
+        }
+        if (ring_needs_enable) {
+            const int erc = ensure_ring_enabled(ring_fd);
+            if (erc < 0) {
+                return erc;
+            }
+        }
+        const uint32_t to_submit = sq_unsubmitted;
+        if (to_submit > 0u) {
+            __atomic_store_n(sq_ktail, sq_pending_tail, __ATOMIC_RELEASE);
+            sq_unsubmitted = 0u;
+        }
+        SluiceKernelTimespec ts{};
+        ts.tv_sec = static_cast<int64_t>(timeout_ms / 1000u);
+        ts.tv_nsec = static_cast<int64_t>((timeout_ms % 1000u) * 1000000u);
+        SluiceUringGeteventsArg arg{};
+        arg.sigmask = 0u;
+        arg.sigmask_sz = 0u;
+        arg.pad = 0u;
+        arg.ts = reinterpret_cast<uint64_t>(&ts);
+        const int rc = sys_io_uring_enter(
+            ring_fd, to_submit, 1u,
+            IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+            &arg, sizeof(arg));
+        if (rc >= 0) {
+            return rc;
+        }
+        return -errno;
+    }
+
     uint32_t alloc_req() noexcept {
         if (req_free_head == kInvalidReq) {
             return kInvalidReq;
@@ -307,6 +577,8 @@ struct UringState {
         r.op = nullptr;
         r.in_use = true;
         r.is_read = false;
+        r.is_multishot = false;
+        r.mshot_idx = kInvalidReq;
         r.cancel_submitted = false;
         r.cancel_retry_counted = false;
         r.cancel_unlinked = false;
@@ -316,6 +588,7 @@ struct UringState {
         r.rearm_after_suspend_cancel = false;
         r.suspended_cqe_held = false;
         r.used_send_zc = false;
+        r.used_pbuf_ring = false;
         r.awaiting_notif = false;
         r.notif_done = false;
         r.primary_done = false;
@@ -391,6 +664,8 @@ struct UringState {
             r.op->req_idx = kInvalidReq;
         }
         r.in_use = false;
+        r.is_multishot = false;
+        r.mshot_idx = kInvalidReq;
         r.op = nullptr;
         r.cancel_submitted = false;
         r.cancel_unlinked = false;
@@ -399,6 +674,7 @@ struct UringState {
         r.suspend_cancelling = false;
         r.rearm_after_suspend_cancel = false;
         r.suspended_cqe_held = false;
+        r.used_pbuf_ring = false;
         r.awaiting_notif = false;
         r.notif_done = false;
         r.primary_done = false;
@@ -407,6 +683,196 @@ struct UringState {
         r.next_free = req_free_head;
         req_free_head = idx;
         --req_in_use;
+    }
+
+    void init_mshot_pool() noexcept {
+        mshot_free_head = kInvalidReq;
+        pending_enobufs_rearms = 0u;
+        for (uint32_t i = kMaxMultishotSlots; i > 0u; --i) {
+            const uint32_t idx = i - 1u;
+            mshots[idx] = MultishotSlot{};
+            mshots[idx].next_free = mshot_free_head;
+            mshot_free_head = idx;
+        }
+    }
+
+    uint32_t alloc_mshot() noexcept {
+        if (mshot_free_head == kInvalidReq) {
+            return kInvalidReq;
+        }
+        const uint32_t idx = mshot_free_head;
+        MultishotSlot& ms = mshots[idx];
+        mshot_free_head = ms.next_free;
+        ms = MultishotSlot{};
+        ms.in_use = true;
+        ms.next_free = kInvalidReq;
+        return idx;
+    }
+
+    void drain_cleanup_mshot_queue(MultishotSlot& ms) noexcept {
+        while (ms.q_count > 0u) {
+            const MshotEvent ev = ms.queue[ms.q_head];
+            ms.q_head = static_cast<uint16_t>((ms.q_head + 1u) % kMshotQueueCap);
+            --ms.q_count;
+            if (ms.is_accept) {
+                if (ev.res >= 0) {
+                    int32_t ce = 0;
+                    (void)SocketApi::close_raw(ev.res, ce);
+                }
+            } else if ((ev.flags & kIoResultFlagBufSelected) != 0u) {
+                replenish_orphan_pbuf(ms.pbuf_bgid, ev.bid);
+            }
+        }
+        ms.q_head = 0u;
+        ms.q_tail = 0u;
+    }
+
+    void free_mshot(uint32_t ms_idx) noexcept {
+        if (ms_idx >= kMaxMultishotSlots || !mshots[ms_idx].in_use) {
+            return;
+        }
+        MultishotSlot& ms = mshots[ms_idx];
+        drain_cleanup_mshot_queue(ms);
+        if (ms.need_enobufs_rearm && pending_enobufs_rearms > 0u) {
+            --pending_enobufs_rearms;
+        }
+        ms = MultishotSlot{};
+        ms.next_free = mshot_free_head;
+        mshot_free_head = ms_idx;
+    }
+
+    MultishotSlot* get_mshot_for_slot(const FdSlot& slot, uint32_t* out_idx = nullptr) noexcept {
+        const uint8_t tag = slot.reserved[1];
+        if (tag == 0u) {
+            return nullptr;
+        }
+        const uint32_t idx = static_cast<uint32_t>(tag - 1u);
+        if (idx >= kMaxMultishotSlots || !mshots[idx].in_use || mshots[idx].closing) {
+            return nullptr;
+        }
+        if (out_idx != nullptr) {
+            *out_idx = idx;
+        }
+        return &mshots[idx];
+    }
+
+    bool push_mshot_event(MultishotSlot& ms, const MshotEvent& ev) noexcept {
+        if (ms.q_count >= kMshotQueueCap) {
+            return false;
+        }
+        ms.queue[ms.q_tail] = ev;
+        ms.q_tail = static_cast<uint16_t>((ms.q_tail + 1u) % kMshotQueueCap);
+        ++ms.q_count;
+        return true;
+    }
+
+    bool pop_mshot_event(MultishotSlot& ms, MshotEvent& out) noexcept {
+        if (ms.q_count == 0u) {
+            return false;
+        }
+        out = ms.queue[ms.q_head];
+        ms.q_head = static_cast<uint16_t>((ms.q_head + 1u) % kMshotQueueCap);
+        --ms.q_count;
+        return true;
+    }
+
+    bool submit_mshot_sqe(int ring_fd, FdSlot& slot, uint32_t ms_idx) noexcept {
+        if (ms_idx >= kMaxMultishotSlots || !mshots[ms_idx].in_use || mshots[ms_idx].closing) {
+            return false;
+        }
+        MultishotSlot& ms = mshots[ms_idx];
+        if (ms.sqe_active) {
+            return true;
+        }
+        const uint32_t ridx = alloc_req();
+        if (ridx == kInvalidReq) {
+            return false;
+        }
+        struct io_uring_sqe* sqe = get_sqe();
+        if (sqe == nullptr) {
+            (void)flush_sq(ring_fd);
+            sqe = get_sqe();
+            if (sqe == nullptr) {
+                free_req(ridx);
+                return false;
+            }
+        }
+        InFlightReq& r = reqs[ridx];
+        r.slot_idx = ms.slot_idx;
+        r.slot_gen = ms.slot_gen;
+        r.op = nullptr;
+        r.is_read = true;
+        r.is_multishot = true;
+        r.mshot_idx = ms_idx;
+        r.pbuf_bgid = ms.pbuf_bgid;
+
+        sqe->user_data = r.user_data;
+        if (caps.has_fixed_files &&
+            (slot.reserved[0] & kSlotAuxFixedRegistered) != 0u &&
+            ms.slot_idx < caps.fixed_file_capacity) {
+            sqe->flags |= IOSQE_FIXED_FILE;
+            sqe->fd = static_cast<int32_t>(ms.slot_idx);
+        } else {
+            sqe->fd = slot.fd;
+        }
+
+        if (ms.is_accept) {
+            sqe->opcode = IORING_OP_ACCEPT;
+            sqe->ioprio = IORING_ACCEPT_MULTISHOT;
+            sqe->addr = 0u;
+            sqe->addr2 = 0u;
+            sqe->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+        } else {
+            sqe->opcode = IORING_OP_RECV;
+            sqe->ioprio = IORING_RECV_MULTISHOT;
+            sqe->flags |= IOSQE_BUFFER_SELECT;
+            sqe->buf_group = ms.pbuf_bgid;
+            sqe->addr = 0u;
+            sqe->len = 0u;
+            sqe->msg_flags = 0u;
+        }
+
+        ms.sqe_active = true;
+        ms.cancel_submitted = false;
+        ms.req_idx = ridx;
+        publish_sq_tail();
+        return true;
+    }
+
+    void rearm_enobufs_mshots_for_bgid(
+        int ring_fd, FdSlot* slots, uint32_t slot_cap, uint16_t bgid) noexcept {
+        if (pending_enobufs_rearms == 0u || slots == nullptr) {
+            return;
+        }
+        for (uint32_t i = 0u; i < kMaxMultishotSlots && pending_enobufs_rearms > 0u; ++i) {
+            MultishotSlot& ms = mshots[i];
+            if (!ms.in_use || ms.is_accept || ms.closing || ms.overflow_err ||
+                !ms.need_enobufs_rearm || ms.sqe_active) {
+                continue;
+            }
+            if (bgid != 0xFFFFu && ms.pbuf_bgid != bgid) {
+                continue;
+            }
+            if (ms.slot_idx >= slot_cap || ms.q_count >= kMshotQueueCap) {
+                continue;
+            }
+            FdSlot& slot = slots[ms.slot_idx];
+            if ((slot.flags & kSlotInUse) == 0u ||
+                slot.generation != ms.slot_gen ||
+                (slot.flags & kSlotReadSuspended) != 0u) {
+                continue;
+            }
+            const PbufRingSlot* ps = find_pbuf(ms.pbuf_bgid);
+            // Only rearm after at least one buffer has actually been replenished to PBUF_RING
+            // since -ENOBUFS was observed (prevents 100% CPU spin livelock when ring stays empty).
+            if (ps == nullptr || ps->tail == ms.enobufs_seen_tail) {
+                continue;
+            }
+            if (submit_mshot_sqe(ring_fd, slot, i)) {
+                ms.need_enobufs_rearm = false;
+                --pending_enobufs_rearms;
+            }
+        }
     }
 
     void replenish_orphan_pbuf(uint16_t bgid, uint16_t bid) noexcept {
@@ -517,12 +983,16 @@ struct UringState {
         return any;
     }
 
-    void probe_capabilities(int ring_fd) noexcept {
+    void probe_capabilities(int ring_fd, bool want_accept_multishot, bool want_recv_multishot) noexcept {
         caps.is_io_uring = true;
         caps.has_pbuf_ring = false;
         caps.has_send_zc = false;
         caps.has_poll_multi = false;
+        caps.has_accept_multishot = false;
+        caps.has_recv_multishot = false;
 
+        bool has_accept_op = false;
+        bool has_recv_op = false;
         constexpr uint32_t kProbeOps = 64u;
         alignas(8) uint8_t probe_buf[sizeof(struct io_uring_probe) +
                                      kProbeOps * sizeof(struct io_uring_probe_op)]{};
@@ -536,6 +1006,8 @@ struct UringState {
             };
             caps.has_send_zc = has_op(IORING_OP_SEND_ZC);
             caps.has_poll_multi = has_op(IORING_OP_POLL_ADD);
+            has_accept_op = has_op(IORING_OP_ACCEPT);
+            has_recv_op = has_op(IORING_OP_RECV);
         }
 
         // Probe IORING_REGISTER_PBUF_RING support with a tiny dummy check:
@@ -547,6 +1019,13 @@ struct UringState {
         if (rc == 0 || (rc < 0 && errno == ENOENT)) {
             caps.has_pbuf_ring = true;
         }
+
+        // IORING_ACCEPT_MULTISHOT landed in Linux 5.19 alongside PBUF_RING;
+        // IORING_RECV_MULTISHOT landed in Linux 6.0 alongside SEND_ZC.
+        // Runtime -EINVAL/-EOPNOTSUPP on first multishot CQE also auto-downgrades cleanly.
+        caps.has_accept_multishot = want_accept_multishot && has_accept_op && caps.has_pbuf_ring;
+        caps.has_recv_multishot =
+            want_recv_multishot && has_recv_op && caps.has_pbuf_ring && caps.has_send_zc;
     }
 
     void unmap_rings() noexcept {
@@ -614,7 +1093,14 @@ inline bool prepare_sqe_for_op(
     }
 
     sqe->user_data = req.user_data;
-    sqe->fd = slot.fd;
+    if (st.caps.has_fixed_files &&
+        (slot.reserved[0] & kSlotAuxFixedRegistered) != 0u &&
+        req.slot_idx < st.caps.fixed_file_capacity) {
+        sqe->flags |= IOSQE_FIXED_FILE;
+        sqe->fd = static_cast<int32_t>(req.slot_idx);
+    } else {
+        sqe->fd = slot.fd;
+    }
 
     switch (op.kind) {
     case IoOpKind::wait_readable:
@@ -641,6 +1127,7 @@ inline bool prepare_sqe_for_op(
         if ((op.flags & kIoOpFlagUsePbufRing) != 0u && st.caps.has_pbuf_ring) {
             const PbufRingSlot* ps = st.find_pbuf(op.pbuf_bgid);
             if (ps != nullptr) {
+                req.used_pbuf_ring = true;
                 req.pbuf_bgid = op.pbuf_bgid;
                 sqe->opcode = IORING_OP_RECV;
                 sqe->flags |= IOSQE_BUFFER_SELECT;
@@ -732,6 +1219,80 @@ inline bool prepare_sqe_for_op(
     }
 }
 
+inline void apply_mshot_event_to_op(IoOpNode* op, bool is_accept, const MshotEvent& ev) noexcept {
+    if (is_accept) {
+        if (ev.res < 0) {
+            op->has_error = true;
+            op->result_os_err = -ev.res;
+            op->result_err = detail::map_posix_errno(op->result_os_err);
+            op->accepted_fd = -1;
+        } else {
+            op->has_error = false;
+            op->accepted_fd = ev.res;
+            if ((op->flags & 1u) != 0u) {
+                int32_t nd_err = 0;
+                (void)SocketApi::set_nodelay(op->accepted_fd, true, nd_err);
+            }
+            if (op->buf_ptr != nullptr) {
+                int32_t pe_err = 0;
+                auto peer = SocketApi::peer_endpoint(op->accepted_fd, pe_err);
+                if (peer.has_value()) {
+                    *static_cast<Endpoint*>(op->buf_ptr) = *peer;
+                }
+            }
+        }
+    } else {
+        if (ev.res < 0) {
+            op->has_error = true;
+            op->result_os_err = -ev.res;
+            op->result_err = detail::map_posix_errno(op->result_os_err);
+            op->result_bytes = 0u;
+        } else {
+            op->has_error = false;
+            op->result_bytes = static_cast<std::size_t>(ev.res);
+            op->result_flags = ev.flags;
+            op->result_buf_id = ev.bid;
+        }
+    }
+}
+
+inline bool should_defer_mshot_cqe(
+    const UringState& st,
+    const FdSlot* slots,
+    uint32_t slot_cap,
+    const struct io_uring_cqe& cqe) noexcept {
+    const uint64_t udata = cqe.user_data;
+    if (udata == Reactor::kWakeUdata || (udata & kCancelTagBit) != 0u) {
+        return false;
+    }
+    const uint32_t req_idx = decode_req_idx(udata);
+    const uint32_t req_gen = decode_req_gen(udata);
+    if (req_idx >= st.req_cap || !st.reqs[req_idx].in_use ||
+        st.reqs[req_idx].gen != req_gen || !st.reqs[req_idx].is_multishot) {
+        return false;
+    }
+    const InFlightReq& req = st.reqs[req_idx];
+    if (req.mshot_idx >= kMaxMultishotSlots) {
+        return false;
+    }
+    const MultishotSlot& ms = st.mshots[req.mshot_idx];
+    if (!ms.in_use || ms.closing || ms.overflow_err || ms.is_accept) {
+        return false;
+    }
+    if (ms.q_count < kMshotQueueCap) {
+        return false;
+    }
+    // Always consume pure control CQEs (-ENOBUFS / self-cancel -ECANCELED) without stalling.
+    const bool has_more = (cqe.flags & IORING_CQE_F_MORE) != 0u;
+    if (cqe.res == -ENOBUFS || (cqe.res == -ECANCELED && !has_more && ms.cancel_submitted)) {
+        return false;
+    }
+    // Pause CQ advancement so poll_once() Step 5 resumes coroutines to drain ms.queue first.
+    (void)slots;
+    (void)slot_cap;
+    return true;
+}
+
 void process_single_cqe(
     Reactor& reactor,
     UringState& st,
@@ -744,13 +1305,15 @@ void process_single_cqe(
     const struct io_uring_cqe& cqe) noexcept {
     const uint64_t udata = cqe.user_data;
 
-    // 1. eventfd wake CQE
+    // 1. Wake CQE (IORING_REGISTER_SEND_MSG_RING or eventfd POLL_ADD)
     if (udata == Reactor::kWakeUdata) {
-        drain_eventfd_raw(reactor.native_wake_fd());
-        reactor_add(wake_events_received, uint64_t{1u});
-        if ((cqe.flags & IORING_CQE_F_MORE) == 0u) {
-            st.wake_armed = false;
+        if (!st.caps.has_msg_ring_wake) {
+            drain_eventfd_raw(reactor.native_wake_fd());
+            if ((cqe.flags & IORING_CQE_F_MORE) == 0u) {
+                st.wake_armed = false;
+            }
         }
+        reactor_add(wake_events_received, uint64_t{1u});
         return;
     }
 
@@ -759,7 +1322,7 @@ void process_single_cqe(
         return;
     }
 
-    // 3. Normal op CQE (or SEND_ZC secondary IORING_CQE_F_NOTIF CQE)
+    // 3. Normal op CQE (or SEND_ZC secondary IORING_CQE_F_NOTIF CQE, or multishot CQE)
     const uint32_t req_idx = decode_req_idx(udata);
     const uint32_t req_gen = decode_req_gen(udata);
     if (req_idx >= st.req_cap || !st.reqs[req_idx].in_use || st.reqs[req_idx].gen != req_gen) {
@@ -768,6 +1331,273 @@ void process_single_cqe(
     }
 
     InFlightReq& req = st.reqs[req_idx];
+
+    // 3a. Multishot ACCEPT / RECV CQE path (IORING_ACCEPT_MULTISHOT / IORING_RECV_MULTISHOT)
+    if (req.is_multishot) {
+        const bool has_more = (cqe.flags & IORING_CQE_F_MORE) != 0u;
+        const uint32_t ms_idx = req.mshot_idx;
+        const uint32_t slot_idx = req.slot_idx;
+        const uint32_t slot_gen = req.slot_gen;
+        const int32_t res = cqe.res;
+        const bool has_buf = (cqe.flags & IORING_CQE_F_BUFFER) != 0u;
+        const uint16_t bid = has_buf
+            ? static_cast<uint16_t>(cqe.flags >> IORING_CQE_BUFFER_SHIFT)
+            : 0u;
+
+        if (ms_idx >= kMaxMultishotSlots || !st.mshots[ms_idx].in_use) {
+            if (!has_more) {
+                st.free_req(req_idx);
+            }
+            return;
+        }
+
+        MultishotSlot& ms = st.mshots[ms_idx];
+        const bool is_accept = ms.is_accept;
+        const uint16_t bgid = ms.pbuf_bgid;
+        // RB-3: Capture whether an internal ASYNC_CANCEL (suspend_read / queue backpressure / close)
+        // was submitted BEFORE clearing ms.cancel_submitted on !has_more.
+        const bool was_self_cancelled = ms.cancel_submitted;
+
+        if (!has_more) {
+            ms.sqe_active = false;
+            ms.cancel_submitted = false;
+            ms.req_idx = kInvalidReq;
+            st.free_req(req_idx);
+        }
+
+        // Closing slot: discard/cleanup CQE resource and free MultishotSlot once !F_MORE arrives.
+        if (ms.closing) {
+            if (is_accept) {
+                if (res >= 0) {
+                    int32_t ce = 0;
+                    (void)SocketApi::close_raw(res, ce);
+                }
+            } else if (has_buf) {
+                st.replenish_orphan_pbuf(bgid, bid);
+            }
+            if (!has_more) {
+                st.free_mshot(ms_idx);
+            }
+            return;
+        }
+
+        // RB-2 fail-closed: once a stream overflow error is latched, discard subsequent CQEs
+        // until !has_more rather than silently stitching across a dropped TCP gap.
+        if (ms.overflow_err) {
+            if (is_accept) {
+                if (res >= 0) {
+                    int32_t ce = 0;
+                    (void)SocketApi::close_raw(res, ce);
+                }
+            } else if (has_buf) {
+                st.replenish_orphan_pbuf(bgid, bid);
+            }
+            return;
+        }
+
+        // RB-4: -ENOBUFS on RECV_MULTISHOT -> snapshot PBUF_RING tail so we only rearm after
+        // at least one buffer is replenished (preventing 100% CPU spin livelock).
+        if (!is_accept && res == -ENOBUFS) {
+            if (has_buf) {
+                st.replenish_orphan_pbuf(bgid, bid);
+            }
+            st.zc_stats.pbuf_enobufs_rearms += 1u;
+            const PbufRingSlot* ps = st.find_pbuf(bgid);
+            ms.enobufs_seen_tail = (ps != nullptr) ? ps->tail : 0u;
+            if (!ms.need_enobufs_rearm) {
+                ms.need_enobufs_rearm = true;
+                ++st.pending_enobufs_rearms;
+            }
+            return;
+        }
+
+        // Runtime kernel rejection (-EINVAL / -EOPNOTSUPP): auto-downgrade to single-shot seamlessly.
+        if ((res == -EINVAL || res == -EOPNOTSUPP) && !has_more) {
+            if (is_accept) {
+                st.caps.has_accept_multishot = false;
+            } else {
+                st.caps.has_recv_multishot = false;
+            }
+            if (slots != nullptr && slot_idx < slot_cap) {
+                FdSlot& slot = slots[slot_idx];
+                if ((slot.flags & kSlotInUse) != 0u && slot.generation == slot_gen) {
+                    slot.reserved[1] = 0u;
+                    IoOpNode* const armed_op = slot.read_op;
+                    st.free_mshot(ms_idx);
+                    if (armed_op != nullptr &&
+                        armed_op->req_idx == kInvalidReq &&
+                        armed_op->state.load(std::memory_order_acquire) ==
+                            static_cast<uint8_t>(IoOpState::armed)) {
+                        const uint32_t nidx = st.alloc_req();
+                        if (nidx != kInvalidReq) {
+                            InFlightReq& nreq = st.reqs[nidx];
+                            nreq.slot_idx = slot_idx;
+                            nreq.slot_gen = slot_gen;
+                            nreq.op = armed_op;
+                            nreq.is_read = true;
+                            armed_op->req_idx = nidx;
+                            if (prepare_sqe_for_op(st, reactor.native_kq_fd(), slot, nreq, *armed_op)) {
+                                st.publish_sq_tail();
+                                return;
+                            }
+                            st.free_req(nidx);
+                        }
+                        // NB-5a: Never orphan armed_op if single-shot fallback fails.
+                        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                        if (armed_op->state.compare_exchange_strong(
+                                expected, static_cast<uint8_t>(IoOpState::completed),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            slot.read_op = nullptr;
+                            slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                            armed_op->cancel_reg.unregister();
+                            armed_op->has_error = true;
+                            armed_op->result_err = cxx::Error::no_mem;
+                            armed_op->result_os_err = ENOMEM;
+                            armed_op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                                  std::memory_order_release);
+                            reactor_sub(active_ops, uint32_t{1u});
+                            reactor.enqueue_local_ready(armed_op);
+                        }
+                    }
+                    return;
+                }
+            }
+            st.free_mshot(ms_idx);
+            return;
+        }
+
+        // RB-3: Swallow internal self-cancel -ECANCELED unconditionally (never poison healthy read_op
+        // or ms.queue), and immediately deliver buffered data or re-arm if an active read_op is waiting.
+        if (res == -ECANCELED && !has_more && was_self_cancelled) {
+            if (has_buf) {
+                st.replenish_orphan_pbuf(bgid, bid);
+            }
+            if (slots != nullptr && slot_idx < slot_cap) {
+                FdSlot& slot = slots[slot_idx];
+                if ((slot.flags & kSlotInUse) != 0u &&
+                    slot.generation == slot_gen &&
+                    (slot.flags & kSlotReadSuspended) == 0u &&
+                    slot.read_op != nullptr &&
+                    slot.read_op->req_idx == kInvalidReq) {
+                    IoOpNode* const op = slot.read_op;
+                    if (ms.q_count > 0u) {
+                        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                        if (op->state.compare_exchange_strong(
+                                expected, static_cast<uint8_t>(IoOpState::completed),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            MshotEvent qev{};
+                            (void)st.pop_mshot_event(ms, qev);
+                            slot.read_op = nullptr;
+                            slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                            op->cancel_reg.unregister();
+                            apply_mshot_event_to_op(op, is_accept, qev);
+                            op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                            std::memory_order_release);
+                            reactor_sub(active_ops, uint32_t{1u});
+                            reactor.enqueue_local_ready(op);
+                        }
+                    } else if (!ms.need_enobufs_rearm) {
+                        if (!st.submit_mshot_sqe(reactor.native_kq_fd(), slot, ms_idx)) {
+                            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                            if (op->state.compare_exchange_strong(
+                                    expected, static_cast<uint8_t>(IoOpState::completed),
+                                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                slot.read_op = nullptr;
+                                slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                                op->cancel_reg.unregister();
+                                op->has_error = true;
+                                op->result_err = cxx::Error::no_mem;
+                                op->result_os_err = ENOMEM;
+                                op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                                std::memory_order_release);
+                                reactor_sub(active_ops, uint32_t{1u});
+                                reactor.enqueue_local_ready(op);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        MshotEvent ev{};
+        ev.res = res;
+        ev.bid = bid;
+        ev.flags = (!is_accept && has_buf) ? kIoResultFlagBufSelected : 0u;
+
+        if (is_accept && res >= 0) {
+            st.zc_stats.multishot_accepts += 1u;
+        } else if (!is_accept && res >= 0) {
+            st.zc_stats.multishot_recvs += 1u;
+            if (has_buf) {
+                st.zc_stats.pbuf_recvs += 1u;
+            }
+            if (res > 0) {
+                reactor.record_bytes_read(static_cast<std::size_t>(res));
+            }
+        }
+
+        // RB-1: Fast delivery ONLY to an armed multishot-owned IoOpNode (req_idx == kInvalidReq).
+        if (slots != nullptr && slot_idx < slot_cap) {
+            FdSlot& slot = slots[slot_idx];
+            if ((slot.flags & kSlotInUse) != 0u &&
+                slot.generation == slot_gen &&
+                (slot.flags & kSlotReadSuspended) == 0u &&
+                slot.read_op != nullptr &&
+                slot.read_op->req_idx == kInvalidReq &&
+                ms.q_count == 0u) {
+                IoOpNode* const op = slot.read_op;
+                uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                if (op->state.compare_exchange_strong(
+                        expected, static_cast<uint8_t>(IoOpState::completed),
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    slot.read_op = nullptr;
+                    slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                    op->cancel_reg.unregister();
+                    apply_mshot_event_to_op(op, is_accept, ev);
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    reactor_sub(active_ops, uint32_t{1u});
+                    reactor.enqueue_local_ready(op);
+                    return;
+                }
+            }
+        }
+
+        // Otherwise buffer into MultishotSlot's bounded inline ring.
+        if (!st.push_mshot_event(ms, ev)) {
+            if (is_accept) {
+                if (res >= 0) {
+                    int32_t ce = 0;
+                    (void)SocketApi::close_raw(res, ce);
+                }
+            } else {
+                if (has_buf) {
+                    st.replenish_orphan_pbuf(bgid, bid);
+                }
+                // RB-2 fail-closed: never silently drop TCP stream data/EOF; latch sticky error & cancel.
+                ms.overflow_err = true;
+                if (has_more && !ms.cancel_submitted && ms.req_idx != kInvalidReq) {
+                    if (st.submit_async_cancel(
+                            reactor.native_kq_fd(), st.reqs[ms.req_idx].user_data, ms.req_idx)) {
+                        ms.cancel_submitted = true;
+                        st.publish_sq_tail();
+                    }
+                }
+            }
+            return;
+        }
+        // RB-2: Apply backpressure early at half queue capacity while multishot SQE is active.
+        if (has_more && ms.q_count >= (kMshotQueueCap / 2u) && !ms.cancel_submitted &&
+            ms.req_idx != kInvalidReq) {
+            if (st.submit_async_cancel(reactor.native_kq_fd(), st.reqs[ms.req_idx].user_data, ms.req_idx)) {
+                ms.cancel_submitted = true;
+                st.publish_sq_tail();
+            }
+        }
+        return;
+    }
+
     IoOpNode* const op = req.op;
 
     auto retire_terminal_req = [&]() noexcept {
@@ -1126,10 +1956,45 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         }
     }
 
+    const bool force_legacy = env_flag_enabled("SLUICE_NET_URING_FORCE_LEGACY");
+    const bool want_defer =
+        !force_legacy &&
+        cfg.uring_tuning.enable_single_issuer_defer &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_DEFER");
+    const bool want_msg_ring =
+        !force_legacy &&
+        cfg.uring_tuning.enable_msg_ring_wake &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_MSG_RING");
+    const bool want_fixed_files =
+        !force_legacy &&
+        cfg.uring_tuning.enable_fixed_files &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_FIXED_FILES");
+    const bool disable_multishot =
+        force_legacy || env_flag_enabled("SLUICE_NET_URING_DISABLE_MULTISHOT");
+    const bool want_accept_multishot =
+        !disable_multishot && cfg.uring_tuning.enable_accept_multishot;
+    const bool want_recv_multishot =
+        !disable_multishot && cfg.uring_tuning.enable_recv_multishot;
+
     struct io_uring_params params{};
-    params.flags = IORING_SETUP_CLAMP;
     const uint32_t req_sq = (cap < kDefaultSqEntries) ? kDefaultSqEntries : cap;
-    const int ring_fd = sys_io_uring_setup(req_sq, &params);
+    int ring_fd = -1;
+    bool using_single_issuer_defer = false;
+    if (want_defer) {
+        params.flags = IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER |
+                       IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED;
+        ring_fd = sys_io_uring_setup(req_sq, &params);
+        if (ring_fd >= 0) {
+            using_single_issuer_defer = true;
+        } else {
+            std::memset(&params, 0, sizeof(params));
+            params.flags = IORING_SETUP_CLAMP;
+            ring_fd = sys_io_uring_setup(req_sq, &params);
+        }
+    } else {
+        params.flags = IORING_SETUP_CLAMP;
+        ring_fd = sys_io_uring_setup(req_sq, &params);
+    }
     if (ring_fd < 0) {
         return detail::map_posix_errno(errno);
     }
@@ -1241,8 +2106,35 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         st->reqs[idx].next_free = st->req_free_head;
         st->req_free_head = idx;
     }
+    st->init_mshot_pool();
 
-    st->probe_capabilities(ring_fd);
+    st->probe_capabilities(ring_fd, want_accept_multishot, want_recv_multishot);
+    st->has_ext_arg = (params.features & IORING_FEAT_EXT_ARG) != 0u;
+    st->caps.has_single_issuer_defer = using_single_issuer_defer;
+    st->ring_needs_enable = using_single_issuer_defer;
+    st->want_msg_ring_wake = want_msg_ring;
+    st->wake_efd_ref = static_cast<int32_t>(efd);
+    st->wake_pending_ptr = &wake_pending_;
+
+    // Register fixed file table (legal while ring is R_DISABLED; silent fallback on failure).
+    if (want_fixed_files && cap > 0u) {
+        const uint32_t target_fixed =
+            (cfg.uring_tuning.fixed_file_table_size != 0u)
+                ? cfg.uring_tuning.fixed_file_table_size
+                : 4096u;
+        const uint32_t fixed_n = (cap < target_fixed) ? cap : target_fixed;
+        auto* init_fds = new (std::nothrow) int32_t[fixed_n];
+        if (init_fds != nullptr) {
+            for (uint32_t i = 0u; i < fixed_n; ++i) {
+                init_fds[i] = -1;
+            }
+            if (sys_io_uring_register(ring_fd, IORING_REGISTER_FILES, init_fds, fixed_n) == 0) {
+                st->caps.has_fixed_files = true;
+                st->caps.fixed_file_capacity = fixed_n;
+            }
+            delete[] init_fds;
+        }
+    }
 
     if (!cfg.external_slots.empty()) {
         slots_ = cfg.external_slots.data();
@@ -1250,6 +2142,9 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     } else {
         slots_ = new (std::nothrow) FdSlot[cap]{};
         if (slots_ == nullptr) {
+            if (st->caps.has_fixed_files) {
+                (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0u);
+            }
             delete[] st->reqs;
             st->unmap_rings();
             delete st;
@@ -1306,11 +2201,21 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     resume_nodes_drained_.store(0u, std::memory_order_relaxed);
     in_poll_ = false;
     closing_.store(false, std::memory_order_relaxed);
-    closed_.store(false, std::memory_order_release);
 
-    // Arm eventfd wake poll SQE immediately.
-    st->arm_wake_poll(wake_efd_.load(std::memory_order_relaxed));
-    (void)st->flush_sq(kq_fd_.load(std::memory_order_relaxed));
+    // For legacy (non-R_DISABLED) rings, probe msg_ring or arm eventfd wake poll immediately.
+    // For SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED rings, NEVER call io_uring_enter in init()
+    // so T_reactor can safely bind as the sole issuer on its first wait_and_dispatch() / flush_sq().
+    if (!st->ring_needs_enable) {
+        if (st->want_msg_ring_wake && st->probe_msg_ring_self(ring_fd)) {
+            st->caps.has_msg_ring_wake = true;
+            st->atomic_msg_ring_wake.store(true, std::memory_order_release);
+        } else {
+            st->arm_wake_poll(efd);
+            (void)st->flush_sq(ring_fd);
+        }
+    }
+
+    closed_.store(false, std::memory_order_release);
     return cxx::Status::ok();
 }
 
@@ -1351,7 +2256,9 @@ UringCapabilities Reactor::uring_capabilities() const noexcept {
     if (st == nullptr) {
         return UringCapabilities{};
     }
-    return st->caps;
+    UringCapabilities out = st->caps;
+    out.has_msg_ring_wake = st->atomic_msg_ring_wake.load(std::memory_order_acquire);
+    return out;
 }
 
 cxx::Status Reactor::configure_zero_copy(const ZeroCopyConfig& cfg) noexcept {
@@ -1465,6 +2372,161 @@ void Reactor::unregister_pbuf_ring(uint16_t bgid) noexcept {
         return;
     }
     const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+    const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
+    // RB-5: Quiesce any active RECV_MULTISHOT slots bound to this bgid AND retire orphaned read_ops.
+    for (uint32_t i = 0u; i < kMaxMultishotSlots; ++i) {
+        MultishotSlot& ms = st->mshots[i];
+        if (!ms.in_use || ms.is_accept || ms.pbuf_bgid != bgid) {
+            continue;
+        }
+        const uint32_t s_idx = ms.slot_idx;
+        const uint32_t s_gen = ms.slot_gen;
+        if (slots_ != nullptr && s_idx < cap &&
+            slots_[s_idx].reserved[1] == static_cast<uint8_t>(i + 1u)) {
+            slots_[s_idx].reserved[1] = 0u;
+        }
+        ms.closing = true;
+        st->drain_cleanup_mshot_queue(ms);
+        while (ms.in_use && ms.sqe_active && ring_fd >= 0) {
+            if (!ms.cancel_submitted && ms.req_idx != kInvalidReq) {
+                if (st->submit_async_cancel(ring_fd, st->reqs[ms.req_idx].user_data, ms.req_idx)) {
+                    ms.cancel_submitted = true;
+                }
+            }
+            const int frc = st->flush_sq(
+                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+            if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
+                break;
+            }
+            uint32_t cq_head = *st->cq_khead;
+            const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
+            if (cq_head == cq_tail) {
+                const int wrc = st->flush_sq(ring_fd, 1u);
+                if (wrc < 0 && wrc != -EINTR && wrc != -EBUSY) {
+                    break;
+                }
+                continue;
+            }
+            const uint32_t mask = *st->cq_kring_mask;
+            while (cq_head != cq_tail) {
+                const struct io_uring_cqe cqe = st->cqes[cq_head & mask];
+                ++cq_head;
+                __atomic_store_n(st->cq_khead, cq_head, __ATOMIC_RELEASE);
+                process_single_cqe(
+                    *this, *st, slots_, cap,
+                    active_ops_, ops_cancelled_, wake_events_received_, stale_event_drops_, cqe);
+            }
+        }
+        if (ms.in_use && !ms.sqe_active) {
+            st->free_mshot(i);
+        }
+        // Retire any armed multishot-owned read_op on this slot so it cannot hang or leak active_ops_.
+        if (slots_ != nullptr && s_idx < cap) {
+            FdSlot& slot = slots_[s_idx];
+            if ((slot.flags & kSlotInUse) != 0u &&
+                slot.generation == s_gen &&
+                slot.read_op != nullptr &&
+                slot.read_op->req_idx == kInvalidReq) {
+                IoOpNode* const op = slot.read_op;
+                uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                if (op->state.compare_exchange_strong(
+                        expected, static_cast<uint8_t>(IoOpState::completed),
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    slot.read_op = nullptr;
+                    slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                    op->cancel_reg.unregister();
+                    op->has_error = true;
+                    op->result_err = cxx::Error::cancelled;
+                    op->result_os_err = ECANCELED;
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    reactor_sub(active_ops_, uint32_t{1u});
+                    enqueue_local_ready(op);
+                }
+            }
+        }
+    }
+    // RB-5: Also quiesce any in-flight or suspended-held single-shot pbuf reads referencing this bgid
+    // before IORING_UNREGISTER_PBUF_RING + munmap. Guard with `used_pbuf_ring` so bgid == 0 never
+    // matches unrelated non-pbuf single-shot ops!
+    for (uint32_t ridx = 0u; ridx < st->req_cap && ring_fd >= 0; ++ridx) {
+        if (!st->reqs[ridx].in_use || st->reqs[ridx].is_multishot ||
+            !st->reqs[ridx].used_pbuf_ring || st->reqs[ridx].pbuf_bgid != bgid) {
+            continue;
+        }
+        const uint32_t rgen = st->reqs[ridx].gen;
+        InFlightReq& init_req = st->reqs[ridx];
+        IoOpNode* const op = init_req.op;
+        if (op != nullptr) {
+            uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+            const bool won_cas = op->state.compare_exchange_strong(
+                expected, static_cast<uint8_t>(IoOpState::completed),
+                std::memory_order_acq_rel, std::memory_order_acquire);
+            if (won_cas) {
+                init_req.closed_by_fd = true;
+                if (init_req.cqe_done) {
+                    // Already completed while suspended (e.g., suspended_cqe_held): unlink slot,
+                    // replenish pbuf, retire op with Error::cancelled, and free req immediately.
+                    if (slots_ != nullptr && init_req.slot_idx < cap) {
+                        FdSlot& slot = slots_[init_req.slot_idx];
+                        if ((slot.flags & kSlotInUse) != 0u &&
+                            slot.generation == init_req.slot_gen &&
+                            slot.read_op == op) {
+                            slot.read_op = nullptr;
+                            slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                        }
+                    }
+                    if ((init_req.primary_flags & kIoResultFlagBufSelected) != 0u) {
+                        st->replenish_orphan_pbuf(init_req.pbuf_bgid, init_req.primary_bid);
+                    }
+                    op->cancel_reg.unregister();
+                    op->has_error = true;
+                    op->result_err = cxx::Error::cancelled;
+                    op->result_os_err = ECANCELED;
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    reactor_sub(active_ops_, uint32_t{1u});
+                    st->free_req(ridx);
+                    enqueue_local_ready(op);
+                    continue;
+                }
+            }
+        }
+        while (st->reqs[ridx].in_use &&
+               st->reqs[ridx].gen == rgen &&
+               !st->reqs[ridx].cqe_done) {
+            InFlightReq& req = st->reqs[ridx];
+            if (!req.cancel_submitted && !req.primary_done) {
+                if (st->submit_async_cancel(ring_fd, req.user_data, ridx)) {
+                    req.cancel_submitted = true;
+                    st->unlink_cancel_retry(ridx);
+                }
+            }
+            const int frc = st->flush_sq(
+                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+            if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
+                break;
+            }
+            uint32_t cq_head = *st->cq_khead;
+            const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
+            if (cq_head == cq_tail) {
+                const int wrc = st->flush_sq(ring_fd, 1u);
+                if (wrc < 0 && wrc != -EINTR && wrc != -EBUSY) {
+                    break;
+                }
+                continue;
+            }
+            const uint32_t mask = *st->cq_kring_mask;
+            while (cq_head != cq_tail) {
+                const struct io_uring_cqe cqe = st->cqes[cq_head & mask];
+                ++cq_head;
+                __atomic_store_n(st->cq_khead, cq_head, __ATOMIC_RELEASE);
+                process_single_cqe(
+                    *this, *st, slots_, cap,
+                    active_ops_, ops_cancelled_, wake_events_received_, stale_event_drops_, cqe);
+            }
+        }
+    }
     if (ring_fd >= 0) {
         struct io_uring_buf_reg reg{};
         reg.bgid = bgid;
@@ -1495,6 +2557,14 @@ void Reactor::replenish_pbuf(uint16_t bgid, uint16_t bid, std::byte* addr, uint3
     ps->tail = static_cast<uint16_t>(ps->tail + 1u);
     __atomic_store_n(br_tail, ps->tail, __ATOMIC_RELEASE);
     st->zc_stats.pbuf_replenishes += 1u;
+
+    if (st->pending_enobufs_rearms > 0u) {
+        st->rearm_enobufs_mshots_for_bgid(
+            kq_fd_.load(std::memory_order_relaxed),
+            slots_,
+            slot_cap_.load(std::memory_order_relaxed),
+            bgid);
+    }
 }
 
 cxx::Status Reactor::shutdown() noexcept {
@@ -1546,8 +2616,22 @@ void Reactor::notify_wake() noexcept {
     // Coalesce redundant wakeups; seq_cst pairs with poll_once()'s Dekker store(false).
     if (!wake_pending_.exchange(true, std::memory_order_seq_cst)) {
         wake_triggers_.fetch_add(1u, std::memory_order_relaxed);
-        // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
-        write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+        auto* st = static_cast<UringState*>(backend_state_);
+        if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_acquire)) {
+            const int32_t ring_fd = kq_fd_.load(std::memory_order_acquire);
+            if (!send_msg_ring_wake(ring_fd)) {
+                st->msg_ring_fallback_requested.store(true, std::memory_order_release);
+                write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+            }
+        } else {
+            // Single non-blocking eventfd write (0 locks, 0 allocs, 0 slc_* calls).
+            write_eventfd_raw(wake_efd_.load(std::memory_order_acquire));
+            // Dekker check: if T_reactor enabled msg_ring and drained wake_efd right before
+            // our write_eventfd_raw(), also inject a msg_ring wake so it is never lost.
+            if (st != nullptr && st->atomic_msg_ring_wake.load(std::memory_order_seq_cst)) {
+                (void)send_msg_ring_wake(kq_fd_.load(std::memory_order_acquire));
+            }
+        }
     }
     inflight_api_refs_.fetch_sub(1u, std::memory_order_release);
 }
@@ -1601,6 +2685,12 @@ cxx::Expected<uint32_t, cxx::Error> Reactor::register_fd(
     slot.reserved[0] = 0u;
     slot.reserved[1] = 0u;
     slot.reserved[2] = 0u;
+    auto* st = static_cast<UringState*>(backend_state_);
+    if (st != nullptr && st->caps.has_fixed_files && idx < st->caps.fixed_file_capacity) {
+        if (st->update_fixed_file(kq_fd_.load(std::memory_order_relaxed), idx, fd)) {
+            slot.reserved[0] = kSlotAuxFixedRegistered;
+        }
+    }
     out_gen = slot.generation;
     reactor_add(active_fds_, uint32_t{1u});
     return idx;
@@ -1615,6 +2705,8 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
         return cxx::Error::invalid_arg;
     }
     const int32_t fd = slot->fd;
+    const bool was_fixed = (slot->reserved[0] & kSlotAuxFixedRegistered) != 0u;
+    const uint8_t mshot_tag = slot->reserved[1];
     IoOpNode* const r_op = slot->read_op;
     IoOpNode* const w_op = slot->write_op;
     slot->read_op = nullptr;
@@ -1628,6 +2720,52 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
     reactor_sub(active_fds_, uint32_t{1u});
 
     auto* st = static_cast<UringState*>(backend_state_);
+
+    // Quiesce any active multishot ACCEPT/RECV SQE on this FdSlot BEFORE closing the fd:
+    // submit IORING_OP_ASYNC_CANCEL and wait until the terminal CQE without IORING_CQE_F_MORE arrives!
+    if (mshot_tag != 0u && st != nullptr) {
+        const uint32_t ms_idx = static_cast<uint32_t>(mshot_tag - 1u);
+        if (ms_idx < kMaxMultishotSlots && st->mshots[ms_idx].in_use) {
+            MultishotSlot& ms = st->mshots[ms_idx];
+            ms.closing = true;
+            st->drain_cleanup_mshot_queue(ms);
+            const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+            const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
+            while (ms.in_use && ms.sqe_active && ring_fd >= 0) {
+                if (!ms.cancel_submitted && ms.req_idx != kInvalidReq) {
+                    if (st->submit_async_cancel(ring_fd, st->reqs[ms.req_idx].user_data, ms.req_idx)) {
+                        ms.cancel_submitted = true;
+                    }
+                }
+                const int frc = st->flush_sq(
+                    ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
+                    break;
+                }
+                uint32_t cq_head = *st->cq_khead;
+                const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
+                if (cq_head == cq_tail) {
+                    const int wrc = st->flush_sq(ring_fd, 1u);
+                    if (wrc < 0 && wrc != -EINTR && wrc != -EBUSY) {
+                        break;
+                    }
+                    continue;
+                }
+                const uint32_t mask = *st->cq_kring_mask;
+                while (cq_head != cq_tail) {
+                    const struct io_uring_cqe cqe = st->cqes[cq_head & mask];
+                    ++cq_head;
+                    __atomic_store_n(st->cq_khead, cq_head, __ATOMIC_RELEASE);
+                    process_single_cqe(
+                        *this, *st, slots_, cap,
+                        active_ops_, ops_cancelled_, wake_events_received_, stale_event_drops_, cqe);
+                }
+            }
+            if (ms.in_use && !ms.sqe_active) {
+                st->free_mshot(ms_idx);
+            }
+        }
+    }
 
     // Submit ASYNC_CANCEL for any in-flight kernel SQE on this fd and wait for its terminal CQE
     // BEFORE closing the fd or allowing caller coroutine frames to unwind (Zero-UAF guarantee).
@@ -1707,11 +2845,18 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
                     st->unlink_cancel_retry(req_idx);
                 }
             }
-            (void)st->flush_sq(ring_fd);
+            const int frc = st->flush_sq(
+                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+            if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
+                break;
+            }
             uint32_t cq_head = *st->cq_khead;
             const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
             if (cq_head == cq_tail) {
-                (void)st->flush_sq(ring_fd, 1u);
+                const int wrc = st->flush_sq(ring_fd, 1u);
+                if (wrc < 0 && wrc != -EINTR && wrc != -EBUSY) {
+                    break;
+                }
                 continue;
             }
             const uint32_t mask = *st->cq_kring_mask;
@@ -1728,6 +2873,12 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
 
     cancel_and_reap(r_op);
     cancel_and_reap(w_op);
+
+    // Synchronously clear fixed file slot BEFORE closing the OS fd or recycling slot_idx,
+    // releasing the kernel's struct file reference and preventing fd reuse cross-slot bugs.
+    if (was_fixed && st != nullptr) {
+        (void)st->update_fixed_file(kq_fd_.load(std::memory_order_relaxed), slot_idx, -1);
+    }
 
     int32_t close_err = 0;
     const cxx::Status cst = SocketApi::close_raw(fd, close_err);
@@ -1777,6 +2928,18 @@ cxx::Status Reactor::suspend_read(uint32_t slot_idx, uint32_t gen) noexcept {
     }
     slot->flags = static_cast<uint8_t>(slot->flags | kSlotReadSuspended);
     auto* st = static_cast<UringState*>(backend_state_);
+    if (st != nullptr) {
+        MultishotSlot* ms = st->get_mshot_for_slot(*slot);
+        if (ms != nullptr && ms->sqe_active && !ms->cancel_submitted && ms->req_idx != kInvalidReq) {
+            if (st->submit_async_cancel(
+                    kq_fd_.load(std::memory_order_relaxed),
+                    st->reqs[ms->req_idx].user_data,
+                    ms->req_idx)) {
+                ms->cancel_submitted = true;
+                st->publish_sq_tail();
+            }
+        }
+    }
     if (st != nullptr && slot->read_op != nullptr) {
         const uint32_t req_idx = st->find_req_for_op(slot->read_op);
         if (req_idx != kInvalidReq) {
@@ -1810,6 +2973,70 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
 
     auto* st = static_cast<UringState*>(backend_state_);
     IoOpNode* const op = slot->read_op;
+    if (st != nullptr) {
+        uint32_t ms_idx = kInvalidReq;
+        MultishotSlot* ms = st->get_mshot_for_slot(*slot, &ms_idx);
+        if (ms != nullptr) {
+            if (op != nullptr && op->req_idx == kInvalidReq &&
+                op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
+                if (ms->q_count > 0u) {
+                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                    if (op->state.compare_exchange_strong(
+                            expected, static_cast<uint8_t>(IoOpState::completed),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        MshotEvent ev{};
+                        (void)st->pop_mshot_event(*ms, ev);
+                        slot->read_op = nullptr;
+                        slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
+                        op->cancel_reg.unregister();
+                        apply_mshot_event_to_op(op, ms->is_accept, ev);
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                        std::memory_order_release);
+                        reactor_sub(active_ops_, uint32_t{1u});
+                        enqueue_local_ready(op);
+                    }
+                } else if (ms->overflow_err) {
+                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                    if (op->state.compare_exchange_strong(
+                            expected, static_cast<uint8_t>(IoOpState::completed),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        slot->read_op = nullptr;
+                        slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
+                        op->cancel_reg.unregister();
+                        op->has_error = true;
+                        op->result_err = cxx::Error::overloaded;
+                        op->result_os_err = ENOBUFS;
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                        std::memory_order_release);
+                        reactor_sub(active_ops_, uint32_t{1u});
+                        enqueue_local_ready(op);
+                    }
+                } else if (!ms->sqe_active && !ms->need_enobufs_rearm) {
+                    if (!st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx)) {
+                        uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                        if (op->state.compare_exchange_strong(
+                                expected, static_cast<uint8_t>(IoOpState::completed),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            slot->read_op = nullptr;
+                            slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
+                            op->cancel_reg.unregister();
+                            op->has_error = true;
+                            op->result_err = cxx::Error::no_mem;
+                            op->result_os_err = ENOMEM;
+                            op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                            std::memory_order_release);
+                            reactor_sub(active_ops_, uint32_t{1u});
+                            enqueue_local_ready(op);
+                        }
+                    }
+                }
+            } else if (!ms->sqe_active && !ms->need_enobufs_rearm && !ms->overflow_err &&
+                       ms->q_count < (kMshotQueueCap / 2u)) {
+                (void)st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx);
+            }
+            return cxx::Status::ok();
+        }
+    }
     if (st != nullptr && op != nullptr &&
         op->state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::armed)) {
         const uint32_t req_idx = st->find_req_for_op(op);
@@ -1906,6 +3133,206 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
         op->result_err = cxx::Error::busy;
         op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
         return false;
+    }
+
+    // Wave 4E: Multishot ACCEPT / Multishot RECV + PBUF_RING fast path (with seamless single-shot fallback).
+    const bool want_mshot_accept =
+        (op->kind == IoOpKind::accept) && st->caps.has_accept_multishot;
+    bool want_mshot_recv = false;
+    if (op->kind == IoOpKind::read &&
+        (op->flags & kIoOpFlagUsePbufRing) != 0u &&
+        st->caps.has_recv_multishot &&
+        st->caps.has_pbuf_ring) {
+        const PbufRingSlot* ps = st->find_pbuf(op->pbuf_bgid);
+        // Only enable IORING_RECV_MULTISHOT (sqe->len == 0) when caller can accept a full pbuf slab.
+        if (ps != nullptr && (op->buf_len == 0u || op->buf_len >= ps->buf_bytes)) {
+            want_mshot_recv = true;
+        }
+    }
+
+    if (want_mshot_accept || want_mshot_recv) {
+        if (op->cancel_token.valid() && op->cancel_token.is_cancelled()) {
+            op->has_error = true;
+            op->result_err = op->cancel_token.reason();
+            op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+            return false;
+        }
+
+        uint32_t ms_idx = kInvalidReq;
+        MultishotSlot* ms = st->get_mshot_for_slot(*slot, &ms_idx);
+        const bool compatible =
+            (ms != nullptr) &&
+            (ms->is_accept == want_mshot_accept) &&
+            (want_mshot_accept || ms->pbuf_bgid == op->pbuf_bgid);
+
+        if (ms == nullptr) {
+            ms_idx = st->alloc_mshot();
+            if (ms_idx != kInvalidReq) {
+                ms = &st->mshots[ms_idx];
+                ms->is_accept = want_mshot_accept;
+                ms->pbuf_bgid = want_mshot_accept ? 0u : op->pbuf_bgid;
+                ms->slot_idx = slot_idx;
+                ms->slot_gen = gen;
+                if (st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx)) {
+                    slot->reserved[1] = static_cast<uint8_t>(ms_idx + 1u);
+                } else {
+                    st->free_mshot(ms_idx);
+                    ms = nullptr;
+                    ms_idx = kInvalidReq;
+                }
+            }
+        } else if (!compatible) {
+            ms = nullptr;
+        }
+
+        if (ms != nullptr) {
+            // Fast inline delivery if a multishot CQE is already buffered in ms->queue!
+            if (ms->q_count > 0u) {
+                MshotEvent ev{};
+                (void)st->pop_mshot_event(*ms, ev);
+                apply_mshot_event_to_op(op, ms->is_accept, ev);
+                slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadSuspended);
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                // Re-arm multishot SQE if it was cancelled due to queue backpressure and queue drained.
+                if (!ms->sqe_active && !ms->need_enobufs_rearm && !ms->overflow_err &&
+                    ms->q_count < (kMshotQueueCap / 2u)) {
+                    (void)st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx);
+                }
+                return false;
+            }
+
+            // RB-2 fail-closed: once buffered queue is drained, report latched stream overflow error.
+            if (ms->overflow_err) {
+                op->has_error = true;
+                op->result_err = cxx::Error::overloaded;
+                op->result_os_err = ENOBUFS;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+
+            // Ensure multishot SQE is active (unless waiting for -ENOBUFS replenish).
+            if (!ms->sqe_active && !ms->need_enobufs_rearm) {
+                if (!st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx)) {
+                    // RB-1: Detach & free ms cleanly before falling back to single-shot.
+                    slot->reserved[1] = 0u;
+                    st->free_mshot(ms_idx);
+                    ms = nullptr;
+                }
+            }
+
+            if (ms != nullptr) {
+                op->reactor = this;
+                op->slot_idx = slot_idx;
+                op->slot_gen = gen;
+                op->req_idx = kInvalidReq; // Persistent kernel SQE is owned by MultishotSlot
+                op->state.store(static_cast<uint8_t>(IoOpState::armed), std::memory_order_release);
+                *slot_op = op;
+                reactor_add(active_ops_, uint32_t{1u});
+
+                if (op->cancel_token.valid()) {
+                    if (!op->cancel_reg.try_register(
+                            op->cancel_token, &Reactor::on_op_cancel_trampoline, op)) {
+                        *slot_op = nullptr;
+                        reactor_sub(active_ops_, uint32_t{1u});
+                        op->has_error = true;
+                        op->result_err = op->cancel_token.reason();
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                        std::memory_order_release);
+                        return false;
+                    }
+                }
+                slot->flags = static_cast<uint8_t>((slot->flags | kSlotReadRegistered | kSlotReadInKq) &
+                                                   ~kSlotReadSuspended);
+                return true;
+            }
+        }
+    }
+
+    // RB-1: Before falling back to a single-shot read on a slot that has an active MultishotSlot
+    // (e.g., short PbufReadAwaiter max_bytes < slab_bytes, regular async_read, or bgid switch),
+    // NEVER allow concurrent multishot + single-shot RECV on the same TCP stream or bypass ms->queue!
+    if (is_read && slot->reserved[1] != 0u) {
+        uint32_t ms_idx = kInvalidReq;
+        MultishotSlot* ms = st->get_mshot_for_slot(*slot, &ms_idx);
+        if (ms != nullptr) {
+            if (ms->q_count > 0u) {
+                op->has_error = true;
+                op->result_err = cxx::Error::busy;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+            if (ms->overflow_err) {
+                op->has_error = true;
+                op->result_err = cxx::Error::overloaded;
+                op->result_os_err = ENOBUFS;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+            // Synchronously cancel + quiesce (!IORING_CQE_F_MORE) before switching to single-shot.
+            // Keep ms->closing = false so any data CQE racing with ASYNC_CANCEL is buffered into
+            // ms->queue (never silently discarded!).
+            const int32_t ring_fd = kq_fd_.load(std::memory_order_relaxed);
+            const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
+            while (ms->in_use && ms->sqe_active && ring_fd >= 0) {
+                if (!ms->cancel_submitted && ms->req_idx != kInvalidReq) {
+                    if (st->submit_async_cancel(
+                            ring_fd, st->reqs[ms->req_idx].user_data, ms->req_idx)) {
+                        ms->cancel_submitted = true;
+                    }
+                }
+                const int frc = st->flush_sq(
+                    ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
+                    op->has_error = true;
+                    op->result_err = detail::map_posix_errno(-frc);
+                    op->result_os_err = -frc;
+                    op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                    std::memory_order_release);
+                    return false;
+                }
+                uint32_t cq_head = *st->cq_khead;
+                const uint32_t cq_tail = __atomic_load_n(st->cq_ktail, __ATOMIC_ACQUIRE);
+                if (cq_head == cq_tail) {
+                    const int wrc = st->flush_sq(ring_fd, 1u);
+                    if (wrc < 0 && wrc != -EINTR && wrc != -EBUSY) {
+                        op->has_error = true;
+                        op->result_err = detail::map_posix_errno(-wrc);
+                        op->result_os_err = -wrc;
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                        std::memory_order_release);
+                        return false;
+                    }
+                    continue;
+                }
+                const uint32_t mask = *st->cq_kring_mask;
+                while (cq_head != cq_tail) {
+                    const struct io_uring_cqe cqe = st->cqes[cq_head & mask];
+                    ++cq_head;
+                    __atomic_store_n(st->cq_khead, cq_head, __ATOMIC_RELEASE);
+                    process_single_cqe(
+                        *this, *st, slots_, cap,
+                        active_ops_, ops_cancelled_, wake_events_received_, stale_event_drops_, cqe);
+                }
+            }
+            if (ms->q_count > 0u) {
+                // Data arrived racing with ASYNC_CANCEL: keep ms attached so caller drains it first.
+                op->has_error = true;
+                op->result_err = cxx::Error::busy;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+            if (ms->overflow_err) {
+                op->has_error = true;
+                op->result_err = cxx::Error::overloaded;
+                op->result_os_err = ENOBUFS;
+                op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
+                return false;
+            }
+            if (ms->in_use && !ms->sqe_active) {
+                slot->reserved[1] = 0u;
+                st->free_mshot(ms_idx);
+            }
+        }
     }
 
     const uint32_t req_idx = st->alloc_req();
@@ -2145,14 +3572,38 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
     const int32_t wake_fd = wake_efd_.load(std::memory_order_relaxed);
     const uint32_t cap = slot_cap_.load(std::memory_order_relaxed);
 
+    if (st->ring_needs_enable) {
+        const int erc = st->ensure_ring_enabled(ring_fd);
+        if (erc < 0) {
+            return detail::map_posix_errno(-erc);
+        }
+    }
+
+    if (st->msg_ring_fallback_requested.load(std::memory_order_acquire)) {
+        st->atomic_msg_ring_wake.store(false, std::memory_order_seq_cst);
+        st->caps.has_msg_ring_wake = false;
+        st->msg_ring_fallback_requested.store(false, std::memory_order_relaxed);
+    }
+
+    if (st->pre_enable_wake_seen) {
+        st->pre_enable_wake_seen = false;
+        reactor_add(wake_events_received_, uint64_t{1u});
+        timeout_ms = 0;
+    }
+
     if (st->pending_cancel_retries > 0u) {
         (void)st->retry_pending_cancels(ring_fd);
     }
+    if (st->pending_enobufs_rearms > 0u) {
+        st->rearm_enobufs_mshots_for_bgid(ring_fd, slots_, cap, 0xFFFFu);
+    }
 
-    // Ensure eventfd wake poll is armed before potentially blocking.
-    st->arm_wake_poll(wake_fd);
+    // Ensure eventfd wake poll is armed before potentially blocking (only when msg_ring is inactive).
+    if (!st->caps.has_msg_ring_wake) {
+        st->arm_wake_poll(wake_fd);
+    }
 
-    if (st->cq_overflow()) {
+    if (st->needs_taskrun_enter()) {
         const int frc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
         if (frc < 0 && frc != -EINTR) {
             return detail::map_posix_errno(-frc);
@@ -2168,10 +3619,18 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             if (rc < 0 && rc != -EINTR) {
                 return detail::map_posix_errno(-rc);
             }
+        } else if (st->has_ext_arg) {
+            constexpr uint64_t kMaxExtMs =
+                static_cast<uint64_t>(std::numeric_limits<int>::max());
+            const uint64_t req_ms = static_cast<uint64_t>(timeout_ms);
+            const uint64_t clamped_ms = (req_ms > kMaxExtMs) ? kMaxExtMs : req_ms;
+            const int rc = st->flush_sq_timed(ring_fd, clamped_ms);
+            if (rc < 0 && rc != -EINTR && rc != -ETIME) {
+                return detail::map_posix_errno(-rc);
+            }
         } else {
-            // Bounded wait using poll() on ring_fd after flushing pending SQEs.
-            // Works on every kernel version without needing IORING_OP_TIMEOUT cleanup SQEs.
-            const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+            // Bounded wait fallback using poll() on ring_fd for older kernels without IORING_FEAT_EXT_ARG.
+            const uint32_t enter_flags = st->needs_taskrun_enter() ? IORING_ENTER_GETEVENTS : 0u;
             const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
             if (frc < 0 && frc != -EINTR) {
                 return detail::map_posix_errno(-frc);
@@ -2213,7 +3672,7 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
                         break;
                     }
                 }
-                if (st->cq_overflow()) {
+                if (st->needs_taskrun_enter()) {
                     const int ofrc = st->flush_sq(ring_fd, 0u, IORING_ENTER_GETEVENTS);
                     if (ofrc < 0 && ofrc != -EINTR) {
                         return detail::map_posix_errno(-ofrc);
@@ -2222,7 +3681,11 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
             }
         }
     } else {
-        const uint32_t enter_flags = st->cq_overflow() ? IORING_ENTER_GETEVENTS : 0u;
+        const uint32_t enter_flags =
+            (st->needs_taskrun_enter() ||
+             (st->caps.has_single_issuer_defer && st->sq_unsubmitted > 0u))
+                ? IORING_ENTER_GETEVENTS
+                : 0u;
         const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
         if (frc < 0 && frc != -EINTR) {
             return detail::map_posix_errno(-frc);
@@ -2238,6 +3701,13 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
 
     while (cq_head != cq_tail && dispatched < kPollEventBatchSize) {
         const struct io_uring_cqe cqe = st->cqes[cq_head & mask];
+        // RB-2: Leave RECV_MULTISHOT CQE in kernel CQ ring if its per-slot queue is full and
+        // coroutines are ready to drain ms.queue in poll_once() Step 5; if nothing is ready to
+        // drain, fall through to fail-closed overflow_err latching to prevent CQ head-of-line stall.
+        if ((dispatched > 0u || has_local_ready()) &&
+            should_defer_mshot_cqe(*st, slots_, cap, cqe)) {
+            break;
+        }
         ++cq_head;
         __atomic_store_n(st->cq_khead, cq_head, __ATOMIC_RELEASE);
         process_single_cqe(
@@ -2280,6 +3750,9 @@ void Reactor::finalize_close_kq() noexcept {
     const int32_t efd = wake_efd_.exchange(-1, std::memory_order_acq_rel);
     auto* st = static_cast<UringState*>(backend_state_);
     if (st != nullptr) {
+        if (st->caps.has_fixed_files && ring_fd >= 0) {
+            (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0u);
+        }
         st->free_pbuf_rings(ring_fd, /*unregister_kernel=*/true);
         delete[] st->reqs;
         st->reqs = nullptr;

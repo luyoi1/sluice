@@ -604,3 +604,269 @@ async fn test_tokio_cancelled_raced_release_cascades_to_next_waiter() {
     assert_eq!(lane.stats().unwrap().active_permits, 0);
     Arc::try_unwrap(driver).ok().unwrap().close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_committer_watch_window_multi_slot_and_drop_cancel() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let driver = TokioCqDriver::new(64).unwrap();
+    let mut comm = OrderedCommitter::<u64>::new_manual_pull_with_options(
+        &eng,
+        CommitterOptions {
+            total_items: 16,
+            max_reorder_window: 2,
+            max_window_watches: 32,
+        },
+    )
+    .unwrap();
+
+    // 1. Already inside window [0, 2) -> completes immediately with 0 CQ events.
+    driver.watch_window(&comm, 1).await.unwrap();
+    assert_eq!(driver.free_slots(), 64);
+
+    // 2. Multiple concurrent watchers on the same committer (target_ordinal + WATCH_NEXT_ADVANCE).
+    let w_ord3 = tokio::spawn(driver.watch_window(&comm, 3));
+    let w_ord4 = tokio::spawn(driver.watch_window(&comm, 4));
+    let w_next = tokio::spawn(driver.watch_window(&comm, SLC_COMMITTER_WATCH_NEXT_ADVANCE));
+
+    // Wait until all 3 watches are armed in the slab.
+    for _ in 0..50 {
+        if driver.free_slots() <= 61 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Submit & drain ordinal 0 -> advances next_commit_ord to 1: w_next wakes!
+    comm.try_submit(0, Box::new(100)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_next)
+        .await
+        .expect("w_next timed out")
+        .unwrap()
+        .unwrap();
+
+    // Submit & drain ordinal 1 -> window becomes [2, 4): w_ord3 wakes!
+    comm.try_submit(1, Box::new(101)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_ord3)
+        .await
+        .expect("w_ord3 timed out")
+        .unwrap()
+        .unwrap();
+
+    // Submit & drain ordinal 2 -> window becomes [3, 5): w_ord4 wakes!
+    comm.try_submit(2, Box::new(102)).unwrap();
+    assert_eq!(comm.drain_ready(4).unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), w_ord4)
+        .await
+        .expect("w_ord4 timed out")
+        .unwrap()
+        .unwrap();
+
+    // 3. Cancellation via tokio::time::timeout (Drop calls slc_committer_cancel_window_watch).
+    for _ in 0..64 {
+        let fut = driver.watch_window(&comm, 10);
+        let res = tokio::time::timeout(Duration::from_millis(1), fut).await;
+        assert!(res.is_err(), "watch for ordinal 10 should time out");
+    }
+
+    for _ in 0..50 {
+        if driver.free_slots() == 64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(driver.free_slots(), 64, "slab slots leaked after watch_window cancels");
+
+    drop(comm);
+    driver.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_group_drained_and_drop_safety() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let driver = TokioCqDriver::new(32).unwrap();
+
+    // 1. Normal completion: submit tasks, arm group_drained, seal, await completion.
+    let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+    let done_count = Arc::new(AtomicUsize::new(0));
+    for i in 0..8u32 {
+        let c = Arc::clone(&done_count);
+        grp.submit(i, Priority::P1Compute, move || {
+            std::thread::sleep(Duration::from_millis(2));
+            c.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    }
+    let drained_fut = driver.group_drained(&grp);
+    grp.seal().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), drained_fut)
+        .await
+        .expect("group_drained timed out")
+        .unwrap();
+    assert_eq!(done_count.load(Ordering::Relaxed), 8);
+    assert_eq!(driver.free_slots(), 32);
+
+    // 2. Drop-while-pending safety: drop future before group drains, then seal group;
+    //    drain_task must reclaim the abandoned OpSlot with zero leaks or UAF.
+    let grp2 = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+    grp2.submit(0, Priority::P1Compute, || {
+        std::thread::sleep(Duration::from_millis(5));
+    })
+    .unwrap();
+    let timed_out = tokio::time::timeout(Duration::from_millis(1), driver.group_drained(&grp2)).await;
+    assert!(timed_out.is_err());
+    grp2.seal().unwrap();
+
+    for _ in 0..100 {
+        if driver.free_slots() == 32 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(driver.free_slots(), 32, "slab slot leaked after abandoned group_drained");
+
+    drop(grp2);
+    drop(grp);
+    driver.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tokio_driver_close_wakes_all_active_awaiting_futures() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+    let comm = OrderedCommitter::<u64>::new_manual_pull(&eng, 16, 2).unwrap();
+    let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+
+    // Saturate gate and lane so gate/lane futures suspend on CQ.
+    let blocker_l = gate.acquire_sync(64, LaneClass::Fast, 0).unwrap();
+    let blocker_p = lane.try_acquire_permit(LaneClass::Fast, 0).unwrap().unwrap();
+
+    let driver = TokioCqDriver::new(64).unwrap();
+    // Hold an unpolled future so CqSlabInner::drop runs strictly after grp.seal()+wait_sync().
+    let keep_cq_alive = driver.sleep_ms(&eng, 1);
+    let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, 1);
+    let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, 2);
+    let s_fut = driver.sleep_ms(&eng, 60_000);
+    let w_fut = driver.watch_window(&comm, 10);
+    let d_fut = driver.group_drained(&grp);
+
+    let close_task = async move {
+        // Wait until all 5 futures have polled and armed their slab slots.
+        while driver.free_slots() > 59 {
+            tokio::task::yield_now().await;
+        }
+        driver.close().await.unwrap();
+    };
+
+    let (g_res, l_res, s_res, w_res, d_res, ()) = tokio::time::timeout(
+        Duration::from_secs(5),
+        async { tokio::join!(g_fut, l_fut, s_fut, w_fut, d_fut, close_task) },
+    )
+    .await
+    .expect("active awaiting futures deadlocked on TokioCqDriver::close()");
+
+    let g_err = g_res.err().expect("gate future must fail on close");
+    let l_err = l_res.err().expect("lane future must fail on close");
+    let s_err = s_res.expect_err("sleep future must fail on close");
+    let w_err = w_res.expect_err("watch_window future must fail on close");
+    let d_err = d_res.expect_err("group_drained future must fail on close");
+
+    for (name, err) in [
+        ("gate", g_err),
+        ("lane", l_err),
+        ("sleep", s_err),
+        ("watch_window", w_err),
+        ("group_drained", d_err),
+    ] {
+        assert!(
+            err.is_engine_closing() || err.is_cancelled(),
+            "unexpected error for {name} after close: {err}"
+        );
+    }
+
+    // Seal & drain group before releasing the last CqSlabInner ref so slc_cq_destroy succeeds immediately.
+    grp.seal().unwrap();
+    grp.wait_sync().unwrap();
+    drop(keep_cq_alive);
+    drop(blocker_p);
+    drop(blocker_l);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_tokio_driver_concurrent_poll_vs_close_stress() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = ByteGate::new(&eng, GateOptions::new(64)).unwrap();
+    let lane = TokenLane::new(&eng, 1, 0, DeadlineMode::Active, false).unwrap();
+    let comm = OrderedCommitter::<u64>::new_manual_pull(&eng, 16, 2).unwrap();
+
+    let blocker_l = gate.acquire_sync(64, LaneClass::Fast, 0).unwrap();
+    let blocker_p = lane.try_acquire_permit(LaneClass::Fast, 0).unwrap().unwrap();
+
+    // Race initial poll() against concurrent close() and drop() across all 5 future types.
+    for iter in 0..40u32 {
+        let grp = TaskGroup::new(&eng, LaneClass::Fast, 0).unwrap();
+        let driver = TokioCqDriver::new(16).unwrap();
+        let keep_cq_alive = driver.sleep_ms(&eng, 1);
+
+        let g_fut = driver.acquire_lease(&gate, 32, LaneClass::Fast, iter);
+        let l_fut = driver.acquire_permit(&lane, LaneClass::Fast, iter);
+        let s_fut = driver.sleep_ms(&eng, 30_000);
+        let w_fut = driver.watch_window(&comm, 10);
+        let d_fut = driver.group_drained(&grp);
+
+        let closer = tokio::spawn(async move {
+            if iter % 2 == 0 {
+                driver.close().await.unwrap();
+            } else {
+                drop(driver);
+            }
+        });
+
+        let (g_res, l_res, s_res, w_res, d_res) = tokio::time::timeout(
+            Duration::from_secs(5),
+            async { tokio::join!(g_fut, l_fut, s_fut, w_fut, d_fut) },
+        )
+        .await
+        .expect("poll-vs-close race deadlocked");
+
+        closer.await.unwrap();
+        assert!(g_res.is_err());
+        assert!(l_res.is_err());
+        assert!(s_res.is_err());
+        assert!(w_res.is_err());
+        assert!(d_res.is_err());
+        grp.seal().unwrap();
+        grp.wait_sync().unwrap();
+        drop(keep_cq_alive);
+    }
+
+    drop(blocker_p);
+    drop(blocker_l);
+    assert_eq!(gate.stats().unwrap().used_bytes, 0);
+    assert_eq!(gate.stats().unwrap().active_leases, 0);
+    assert_eq!(lane.stats().unwrap().active_permits, 0);
+}

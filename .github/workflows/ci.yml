@@ -486,7 +486,7 @@ jobs:
           bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_139_prefix"
 
   linux-abi-compat:
-    name: Linux ABI Drop-In Compat (SLUICE_1.0..1.8 & abidiff Gate)
+    name: Linux ABI Drop-In Compat (SLUICE_1.0..1.9 & abidiff Gate)
     # Runs standard ELF symbol, drop-in compat, and libabigail structural ABI checks on ubuntu-24.04;
     # --release-profile bullseye ceiling verification requires a Debian Bullseye / <= GLIBC_2.31 sysroot.
     runs-on: ubuntu-24.04
@@ -520,16 +520,18 @@ jobs:
           bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.1 cmake/exports_whitelist.txt
           bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.1
 
-      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA exact)
+      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA baseline, additive SLUICE_1.9)
         run: |
-          # Exact unfiltered comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8, must exit 0).
-          bash tests/scripts/check_abidiff.sh \
-            tests/abi/baseline/libsluice_1_0_ga_x86_64.xml \
-            build-abi-dbg/libsluice.so.1
-          echo "PASS: v1.0.0 GA structural ABI exact match (rc=0)"
+          # Backward-compatible additive comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8 -> SLUICE_1.9);
+          # --no-added-syms allows strictly additive SLUICE_1.9 exports while failing on any broken/changed v1.0.0 ABI.
+          SLUICE_ABIDIFF_EXTRA_ARGS="--no-added-syms" \
+            bash tests/scripts/check_abidiff.sh \
+              tests/abi/baseline/libsluice_1_0_ga_x86_64.xml \
+              build-abi-dbg/libsluice.so.1
+          echo "PASS: v1.0.0 GA structural ABI backward-compat check (rc=0, --no-added-syms)"
 
   formal-and-hygiene:
-    name: Formal BFS Model Checkers (15) & Repo Hygiene
+    name: Formal BFS Model Checkers (17) & Repo Hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -553,7 +555,7 @@ jobs:
             python3 "$checker" --self-test
           done
 
-      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (6)
+      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (8)
         run: |
           for checker in \
             modules/micro/formal/check_micro_deque.py \
@@ -561,7 +563,9 @@ jobs:
             modules/net/formal/check_net_op_lifecycle.py \
             modules/coro_ext/formal/check_coro_select_lifecycle.py \
             modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py \
-            modules/control/formal/check_control_fsm.py; do
+            modules/coro_ext/formal/check_coro_scope_lifecycle.py \
+            modules/control/formal/check_control_fsm.py \
+            modules/ipc/formal/check_ipc_ring.py; do
             echo "=== Running $checker ==="
             python3 "$checker"
             python3 "$checker" --self-test
@@ -618,12 +622,12 @@ jobs:
           DYLIB="$(pwd)/build-rel/libsluice.1.dylib"
           test -f "$DYLIB"
 
-          # 1. Verify exact 95 exported _slc_* symbols matching cmake/exports_whitelist.txt
+          # 1. Verify exact 100 exported _slc_* symbols matching cmake/exports_whitelist.txt
           awk 'NF >= 1 { print "_" $1 }' cmake/exports_whitelist.txt | sort -u > /tmp/expected_mac_exports.txt
           nm -gU "$DYLIB" | awk '{print $NF}' | sort -u > /tmp/actual_mac_exports.txt
           exp_count="$(wc -l < /tmp/actual_mac_exports.txt | tr -d ' ')"
           echo "Exported Mach-O symbols: $exp_count"
-          test "$exp_count" -eq 95
+          test "$exp_count" -eq 100
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_exports.txt
 
           # 2. Verify zero undefined _sluice_test_* hook symbols in Release dylib
@@ -643,7 +647,7 @@ jobs:
           self_line="$(printf '%s\n' "$otool_l_out" | grep '@rpath/libsluice.1.dylib' | head -n 1)"
           echo "otool -L self: $self_line"
           printf '%s\n' "$self_line" | grep -q 'compatibility version 1.0.0'
-          printf '%s\n' "$self_line" | grep -q 'current version 1.8.0'
+          printf '%s\n' "$self_line" | grep -q 'current version 1.9.0'
           deps_list="$(printf '%s\n' "$otool_l_out" | tail -n +2 | awk '{print $1}')"
           test -n "$deps_list"
           bad_deps=""
@@ -680,8 +684,8 @@ jobs:
                   return 1;
               }
               uint32_t ver = fn();
-              if (ver != 0x00010800u) {
-                  fprintf(stderr, "unexpected abi version: 0x%08x (expected 0x00010800)\n", ver);
+              if (ver != 0x00010900u) {
+                  fprintf(stderr, "unexpected abi version: 0x%08x (expected 0x00010900)\n", ver);
                   return 1;
               }
               if (dlclose(h) != 0) {
@@ -710,7 +714,7 @@ jobs:
           done
           ctest --test-dir build-hooks --no-tests=error --timeout 120 --output-on-failure
 
-          # Export list must remain exact 95 _slc_* symbols even with TEST_HOOKS=ON
+          # Export list must remain exact 100 _slc_* symbols even with TEST_HOOKS=ON
           nm -gU build-hooks/libsluice.1.dylib | awk '{print $NF}' | sort -u > /tmp/actual_mac_hooks_exports.txt
           diff -u /tmp/expected_mac_exports.txt /tmp/actual_mac_hooks_exports.txt
 
@@ -761,7 +765,7 @@ jobs:
           & ctest --test-dir build-rel -C Release --no-tests=error --timeout 120 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Audit Release DLL Exports (95 symbols) & LoadLibraryW Smoke
+      - name: Audit Release DLL Exports (100 symbols) & LoadLibraryW Smoke
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -840,7 +844,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_8) {
+              if (ver != SLC_ABI_VERSION_1_9) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -859,7 +863,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_8 || error_string(Error::busy) == nullptr) {
+              if (abi_version() != SLC_ABI_VERSION_1_9 || error_string(Error::busy) == nullptr) {
                   return 1;
               }
               auto eng_r = Engine::create(EngineConfig{});
@@ -889,7 +893,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_8) {
+              if (ver != SLC_ABI_VERSION_1_9) {
                   fprintf(stderr, "unexpected abi: 0x%08x\n", (unsigned)ver);
                   return 1;
               }
@@ -1024,7 +1028,7 @@ jobs:
           }
           Invoke-Native ctest --test-dir build-hooks -C RelWithDebInfo --no-tests=error --timeout 120 --output-on-failure
 
-      - name: Audit Hooks DLL Exports (still exact 95 symbols)
+      - name: Audit Hooks DLL Exports (still exact 100 symbols)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -1078,7 +1082,7 @@ jobs:
           ctest --test-dir build-mingw --no-tests=error --timeout 120 --output-on-failure
           cmake --install build-mingw --prefix install-mingw-shared
 
-      - name: Audit MinGW DLL Exports (95 symbols, EAT + Name Table) & LoadLibraryW Smoke
+      - name: Audit MinGW DLL Exports (100 symbols, EAT + Name Table) & LoadLibraryW Smoke
         run: |
           objdump -p build-mingw/libsluice.dll > build-mingw/exports_mingw.txt
           python3 tests/scripts/audit_win32_exports.py --format objdump build-mingw/exports_mingw.txt cmake/exports_whitelist.txt
@@ -1127,7 +1131,7 @@ jobs:
           #endif
           int main(void) {
               uint32_t ver = slc_abi_version();
-              if (ver != SLC_ABI_VERSION_1_8) return 1;
+              if (ver != SLC_ABI_VERSION_1_9) return 1;
               printf("MinGW Sluice::c consumer passed: abi=0x%08x\n", (unsigned)ver);
               return 0;
           }
@@ -1142,7 +1146,7 @@ jobs:
           #endif
           int main() {
               using namespace sluice::cxx;
-              if (abi_version() != SLC_ABI_VERSION_1_8) return 1;
+              if (abi_version() != SLC_ABI_VERSION_1_9) return 1;
               auto eng_r = Engine::create(EngineConfig{});
               if (!eng_r.has_value() || !eng_r->close().has_value()) return 2;
               std::printf("MinGW Sluice::cxx consumer passed: abi=0x%08x\n",

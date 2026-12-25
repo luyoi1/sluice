@@ -17,16 +17,17 @@ pub use sluice_sys::{
     slc_committer_stats_t as CommitterStats, slc_cq_event_t as CqEvent,
     slc_cq_stats_t as CqStats, slc_engine_stats_t as EngineStats, slc_gate_stats_t as GateStats,
     slc_group_stats_t as GroupStats, slc_lane_stats_t as LaneStats,
-    slc_latency_hist_t as LatencyHist, slc_trace_event_t as TraceEvent, SLC_ABI_VERSION_1_7,
-    SLC_ABI_VERSION_1_8, SLC_CQ_EVENT_COMMITTER_WINDOW, SLC_LANE_PRIO_DEFAULT,
-    SLC_TRACE_DRAIN_FLAG_MORE, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP, SLC_TRACE_MASK_ALL,
-    SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
+    slc_latency_hist_t as LatencyHist, slc_trace_event_t as TraceEvent, slc_window_watch_token_t,
+    SLC_ABI_VERSION_1_7, SLC_ABI_VERSION_1_8, SLC_ABI_VERSION_1_9,
+    SLC_COMMITTER_WATCH_NEXT_ADVANCE, SLC_CQ_EVENT_COMMITTER_WINDOW, SLC_CQ_EVENT_GROUP_DRAINED,
+    SLC_LANE_PRIO_DEFAULT, SLC_TRACE_DRAIN_FLAG_MORE, SLC_TRACE_DRAIN_FLAG_TRANSIENT_GAP,
+    SLC_TRACE_MASK_ALL, SLC_TRACE_MASK_CANCEL, SLC_TRACE_MASK_COMMITTER, SLC_TRACE_MASK_ENGINE,
     SLC_TRACE_MASK_FAST_PATH, SLC_TRACE_MASK_GATE, SLC_TRACE_MASK_LANE, SLC_TRACE_MASK_NONE,
     SLC_TRACE_MASK_WAIT_DIAG,
 };
 use sluice_sys::*;
 
-/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_8`).
+/// Returns the loaded C library ABI version (`SLC_ABI_VERSION_1_9`).
 #[inline]
 pub fn abi_version() -> u32 {
     unsafe { slc_abi_version() }
@@ -330,6 +331,111 @@ impl Engine {
     pub fn sleep_ms(&self, delay_ms: u64) -> TimerSleepFuture<'_> {
         TimerSleepFuture::new(self, delay_ms, SLC_TIMER_ARM_RELATIVE_MS)
     }
+
+    unsafe extern "C" fn work_trampoline<F: FnOnce() + Send + 'static>(
+        _slot_id: u32,
+        _slot_ws: *mut c_void,
+        task_ctx: *mut c_void,
+    ) {
+        if task_ctx.is_null() {
+            return;
+        }
+        // Sluice C ABI always invokes `destroy_ctx` once after `fn` returns (and
+        // also on cancellation/teardown). Take the closure out of `Option<F>` here
+        // and let `destroy_task_trampoline` perform the single `Box::from_raw` free.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let slot = &mut *task_ctx.cast::<Option<F>>();
+            if let Some(f) = slot.take() {
+                f();
+            }
+        }));
+        if res.is_err() {
+            std::process::abort();
+        }
+    }
+
+    unsafe extern "C" fn destroy_task_trampoline<F: FnOnce() + Send + 'static>(ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Box::from_raw(ctx.cast::<Option<F>>()));
+        }));
+        if res.is_err() {
+            std::process::abort();
+        }
+    }
+
+    /// Posts a single task closure onto the engine's priority queues.
+    pub fn post<F>(&self, prio: Priority, lane_cls: LaneClass, f: F) -> Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let raw_ctx = Box::into_raw(Box::new(Some(f))).cast::<c_void>();
+        let rc = unsafe {
+            slc_engine_post(
+                self.inner.raw,
+                prio as slc_priority_t,
+                lane_cls as slc_lane_class_t,
+                Some(Self::work_trampoline::<F>),
+                raw_ctx,
+                Some(Self::destroy_task_trampoline::<F>),
+            )
+        };
+        if rc == SLC_OK {
+            Ok(())
+        } else {
+            unsafe {
+                drop(Box::from_raw(raw_ctx.cast::<Option<F>>()));
+            }
+            Err(SluiceError::new(rc))
+        }
+    }
+
+    /// Submits a batch of task closures onto the engine under amortized locking
+    /// and worker wakeup (`slc_engine_post_batch`, `SLUICE_1.9`).
+    ///
+    /// Returns `(submitted_count, result)`. Any unsubmitted suffix items
+    /// (`[submitted_count..]`) are safely reclaimed without leaking.
+    pub fn post_batch<F>(&self, items: Vec<(Priority, LaneClass, F)>) -> (usize, Result<()>)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if items.is_empty() {
+            return (0, Ok(()));
+        }
+        let mut raw_items: Vec<slc_engine_batch_item_t> = Vec::with_capacity(items.len());
+        for (prio, lane_cls, f) in items {
+            let raw_ctx = Box::into_raw(Box::new(Some(f))).cast::<c_void>();
+            raw_items.push(slc_engine_batch_item_t {
+                node_or_null: ptr::null_mut(),
+                fn_: Some(Self::work_trampoline::<F>),
+                task_ctx: raw_ctx,
+                destroy_ctx: Some(Self::destroy_task_trampoline::<F>),
+                prio: prio as slc_priority_t,
+                lane_cls: lane_cls as slc_lane_class_t,
+                reserved: [0u8; 6],
+            });
+        }
+        let mut submitted: usize = 0;
+        let rc = unsafe {
+            slc_engine_post_batch(
+                self.inner.raw,
+                raw_items.as_ptr(),
+                raw_items.len(),
+                &mut submitted,
+            )
+        };
+        // Reclaim any items not accepted by the engine.
+        for item in &raw_items[submitted..] {
+            if !item.task_ctx.is_null() {
+                unsafe {
+                    drop(Box::from_raw(item.task_ctx.cast::<Option<F>>()));
+                }
+            }
+        }
+        (submitted, error::check(rc))
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -367,6 +473,9 @@ pub struct GateOptions {
     pub deadline_mode: DeadlineMode,
     pub max_queued_bytes: i64,
     pub enable_latency_hist: bool,
+    /// `SLUICE_1.9`: exact preallocation count for concurrent cancel groups
+    /// (`0` = default, `[1, 1 << 20]` exact preallocation).
+    pub max_cancel_groups: u32,
 }
 
 impl GateOptions {
@@ -380,6 +489,7 @@ impl GateOptions {
             deadline_mode: DeadlineMode::Lazy,
             max_queued_bytes: 0,
             enable_latency_hist: false,
+            max_cancel_groups: 0,
         }
     }
 }
@@ -412,6 +522,7 @@ impl ByteGate {
         if opts.enable_latency_hist {
             raw_opts.flags |= SLC_FLAG_LATENCY_HIST;
         }
+        raw_opts.max_cancel_groups = opts.max_cancel_groups;
         let mut raw: slc_gate_t = ptr::null_mut();
         error::check(unsafe { slc_gate_create_ex(engine.raw(), &raw_opts, &mut raw) })?;
         Ok(Self {
@@ -600,6 +711,40 @@ impl Drop for LaneInner {
     }
 }
 
+/// Builder options for [`TokenLane`] and [`ResourceLane`].
+#[derive(Clone, Debug)]
+pub struct LaneOptions {
+    pub capacity_k: u32,
+    pub fast_reserve_k: u32,
+    pub max_waiters_total: u32,
+    pub max_waiters_slow: u32,
+    pub deadline_mode: DeadlineMode,
+    pub enable_latency_hist: bool,
+    /// `SLUICE_1.9`: exact preallocation count for concurrent cancel groups
+    /// (`0` = default, `[1, 1 << 20]` exact preallocation).
+    pub max_cancel_groups: u32,
+}
+
+impl LaneOptions {
+    pub fn new(capacity_k: u32) -> Self {
+        Self {
+            capacity_k,
+            fast_reserve_k: 0,
+            max_waiters_total: 0,
+            max_waiters_slow: 0,
+            deadline_mode: DeadlineMode::Lazy,
+            enable_latency_hist: false,
+            max_cancel_groups: 0,
+        }
+    }
+}
+
+impl Default for LaneOptions {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 /// Dedicated Token-Mode `ResourceLane(0..K-1)` keeping its parent `Engine` alive.
 #[derive(Clone)]
 pub struct TokenLane {
@@ -614,17 +759,35 @@ impl TokenLane {
         deadline_mode: DeadlineMode,
         enable_latency_hist: bool,
     ) -> Result<Self> {
-        let mut opts = unsafe { core::mem::zeroed::<slc_lane_options_t>() };
-        error::check(unsafe { slc_lane_options_init(&mut opts, core::mem::size_of_val(&opts)) })?;
-        opts.capacity_k = capacity_k;
-        opts.fast_reserve_k = fast_reserve_k;
-        opts.deadline_mode = deadline_mode as u32;
-        opts.flags = SLC_LANE_FLAG_PERMIT_TOKEN;
-        if enable_latency_hist {
-            opts.flags |= SLC_FLAG_LATENCY_HIST;
+        Self::with_options(
+            engine,
+            LaneOptions {
+                capacity_k,
+                fast_reserve_k,
+                deadline_mode,
+                enable_latency_hist,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_options(engine: &Engine, opts: LaneOptions) -> Result<Self> {
+        let mut raw_opts = unsafe { core::mem::zeroed::<slc_lane_options_t>() };
+        error::check(unsafe {
+            slc_lane_options_init(&mut raw_opts, core::mem::size_of_val(&raw_opts))
+        })?;
+        raw_opts.capacity_k = opts.capacity_k;
+        raw_opts.fast_reserve_k = opts.fast_reserve_k;
+        raw_opts.max_waiters_total = opts.max_waiters_total;
+        raw_opts.max_waiters_slow = opts.max_waiters_slow;
+        raw_opts.deadline_mode = opts.deadline_mode as u32;
+        raw_opts.flags = SLC_LANE_FLAG_PERMIT_TOKEN;
+        if opts.enable_latency_hist {
+            raw_opts.flags |= SLC_FLAG_LATENCY_HIST;
         }
+        raw_opts.max_cancel_groups = opts.max_cancel_groups;
         let mut raw: slc_lane_t = ptr::null_mut();
-        error::check(unsafe { slc_lane_create_ex(engine.raw(), &opts, &mut raw) })?;
+        error::check(unsafe { slc_lane_create_ex(engine.raw(), &raw_opts, &mut raw) })?;
         Ok(Self {
             inner: Arc::new(LaneInner {
                 raw,
@@ -768,17 +931,35 @@ impl ResourceLane {
         deadline_mode: DeadlineMode,
         enable_latency_hist: bool,
     ) -> Result<Self> {
-        let mut opts = unsafe { core::mem::zeroed::<slc_lane_options_t>() };
-        error::check(unsafe { slc_lane_options_init(&mut opts, core::mem::size_of_val(&opts)) })?;
-        opts.capacity_k = capacity_k;
-        opts.fast_reserve_k = fast_reserve_k;
-        opts.deadline_mode = deadline_mode as u32;
-        opts.flags = 0;
-        if enable_latency_hist {
-            opts.flags |= SLC_FLAG_LATENCY_HIST;
+        Self::with_options(
+            engine,
+            LaneOptions {
+                capacity_k,
+                fast_reserve_k,
+                deadline_mode,
+                enable_latency_hist,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_options(engine: &Engine, opts: LaneOptions) -> Result<Self> {
+        let mut raw_opts = unsafe { core::mem::zeroed::<slc_lane_options_t>() };
+        error::check(unsafe {
+            slc_lane_options_init(&mut raw_opts, core::mem::size_of_val(&raw_opts))
+        })?;
+        raw_opts.capacity_k = opts.capacity_k;
+        raw_opts.fast_reserve_k = opts.fast_reserve_k;
+        raw_opts.max_waiters_total = opts.max_waiters_total;
+        raw_opts.max_waiters_slow = opts.max_waiters_slow;
+        raw_opts.deadline_mode = opts.deadline_mode as u32;
+        raw_opts.flags = 0;
+        if opts.enable_latency_hist {
+            raw_opts.flags |= SLC_FLAG_LATENCY_HIST;
         }
+        raw_opts.max_cancel_groups = opts.max_cancel_groups;
         let mut raw: slc_lane_t = ptr::null_mut();
-        error::check(unsafe { slc_lane_create_ex(engine.raw(), &opts, &mut raw) })?;
+        error::check(unsafe { slc_lane_create_ex(engine.raw(), &raw_opts, &mut raw) })?;
         Ok(Self {
             inner: Arc::new(LaneInner {
                 raw,
@@ -836,22 +1017,120 @@ impl ResourceLane {
 /* --------------------------------------------------------------------------
  * OrderedCommitter<T> (MANUAL_PULL zero-copy ownership transfer)
  * -------------------------------------------------------------------------- */
-pub struct OrderedCommitter<T> {
-    raw: slc_committer_t,
+/// Generational token identifying an armed `SLUICE_1.9` multi-slot window watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowWatchToken(pub slc_window_watch_token_t);
+
+impl WindowWatchToken {
+    #[inline]
+    pub const fn raw(self) -> slc_window_watch_token_t {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Builder options for [`OrderedCommitter`].
+#[derive(Clone, Debug, Default)]
+pub struct CommitterOptions {
+    /// Total expected items (`0` = unbounded stream until [`OrderedCommitter::finish`]).
+    pub total_items: u64,
+    /// Maximum logical reorder window (must be >= 1).
+    pub max_reorder_window: u32,
+    /// `SLUICE_1.9`: concurrent multi-slot window watch capacity
+    /// (`0` = default 16 inline slots, `[1, 4096]` preallocated at creation).
+    pub max_window_watches: u32,
+}
+
+impl CommitterOptions {
+    pub fn new(total_items: u64, max_reorder_window: u32) -> Self {
+        Self {
+            total_items,
+            max_reorder_window,
+            max_window_watches: 0,
+        }
+    }
+}
+
+pub(crate) struct CommitterInner {
+    pub(crate) raw: slc_committer_t,
     _engine: Arc<EngineInner>,
     // Raw pointer allocated via Box::into_raw to avoid Box `noalias` UB while
     // C holds `sink_ctx`, freed in Drop strictly after slc_committer_destroy.
-    drain_out: *mut Vec<(u64, Box<T>)>,
-    // Active SLUICE_1.8 window-watch binding; Arc<CqInner> ensures CQ outlives
+    drain_out: *mut c_void,
+    drop_drain_out: unsafe fn(*mut c_void),
+    // Active SLUICE_1.8 single-slot window-watch binding; Arc<CqInner> ensures CQ outlives
     // slc_committer_destroy() so any terminal cancel event is safely delivered
     // and its heap-pinned slc_cq_node_t is reclaimed in CqConsumer::drain() or CqInner::drop().
     watch_state: Mutex<Option<(Arc<CqInner>, usize)>>,
+    // Active SLUICE_1.9 multi-slot window-watch bindings keyed by generational token.
+    ex_watches: Mutex<Vec<(slc_window_watch_token_t, Arc<CqInner>, usize)>>,
+}
+
+unsafe impl Send for CommitterInner {}
+unsafe impl Sync for CommitterInner {}
+
+impl Drop for CommitterInner {
+    fn drop(&mut self) {
+        let destroyed = if !self.raw.is_null() {
+            let rc = unsafe { slc_committer_destroy(self.raw) };
+            if rc == SLC_OK || rc == SLC_ERR_FORK_POISONED {
+                self.raw = ptr::null_mut();
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if destroyed {
+            if let Ok(mut ws) = self.watch_state.lock() {
+                ws.take();
+            }
+            if let Ok(mut ew) = self.ex_watches.lock() {
+                ew.clear();
+            }
+            if !self.drain_out.is_null() {
+                let p = self.drain_out;
+                self.drain_out = ptr::null_mut();
+                unsafe {
+                    (self.drop_drain_out)(p);
+                }
+            }
+        } else {
+            // C committer could not be destroyed (e.g. SLC_ERR_WOULD_DEADLOCK when dropped
+            // inside a Sluice worker callback). Intentionally leak Arc<CqInner>s,
+            // parent Arc<EngineInner>, and drain_out (`sink_ctx`) rather than risking Heap UAF.
+            core::mem::forget(Arc::clone(&self._engine));
+            if let Ok(mut ws) = self.watch_state.lock() {
+                if let Some((cq_inner, _)) = ws.take() {
+                    core::mem::forget(cq_inner);
+                }
+            }
+            if let Ok(mut ew) = self.ex_watches.lock() {
+                for (_, cq_inner, _) in ew.drain(..) {
+                    core::mem::forget(cq_inner);
+                }
+            }
+        }
+    }
+}
+
+pub struct OrderedCommitter<T> {
+    inner: Arc<CommitterInner>,
     _marker: PhantomData<T>,
 }
 
 unsafe impl<T: Send> Send for OrderedCommitter<T> {}
 
 impl<T: Send> OrderedCommitter<T> {
+    unsafe fn drop_drain_out_typed(ptr: *mut c_void) {
+        drop(Box::from_raw(ptr as *mut Vec<(u64, Box<T>)>));
+    }
+
     unsafe extern "C" fn destroy_artifact_trampoline(ptr: *mut c_void) {
         if ptr.is_null() {
             return;
@@ -885,26 +1164,34 @@ impl<T: Send> OrderedCommitter<T> {
         total_items: u64,
         max_reorder_window: u32,
     ) -> Result<Self> {
+        Self::new_manual_pull_with_options(
+            engine,
+            CommitterOptions::new(total_items, max_reorder_window),
+        )
+    }
+
+    pub fn new_manual_pull_with_options(engine: &Engine, opts: CommitterOptions) -> Result<Self> {
         let drain_out = Box::into_raw(Box::new(Vec::<(u64, Box<T>)>::new()));
-        let mut opts = unsafe { core::mem::zeroed::<slc_committer_options_t>() };
+        let mut raw_opts = unsafe { core::mem::zeroed::<slc_committer_options_t>() };
         if let Err(e) = error::check(unsafe {
-            slc_committer_options_init(&mut opts, core::mem::size_of_val(&opts))
+            slc_committer_options_init(&mut raw_opts, core::mem::size_of_val(&raw_opts))
         }) {
             unsafe {
                 drop(Box::from_raw(drain_out));
             }
             return Err(e);
         }
-        opts.total_items = total_items;
-        opts.max_reorder_window = max_reorder_window;
-        opts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
-        opts.sink_fn = Some(Self::sink_trampoline);
-        opts.destroy_artifact = Some(Self::destroy_artifact_trampoline);
-        opts.sink_ctx = drain_out.cast::<c_void>();
+        raw_opts.total_items = opts.total_items;
+        raw_opts.max_reorder_window = opts.max_reorder_window;
+        raw_opts.drain_mode = SLC_COMMITTER_DRAIN_MANUAL_PULL;
+        raw_opts.sink_fn = Some(Self::sink_trampoline);
+        raw_opts.destroy_artifact = Some(Self::destroy_artifact_trampoline);
+        raw_opts.sink_ctx = drain_out.cast::<c_void>();
+        raw_opts.max_window_watches = opts.max_window_watches;
 
         let mut raw: slc_committer_t = ptr::null_mut();
         if let Err(e) =
-            error::check(unsafe { slc_committer_create_ex(engine.raw(), &opts, &mut raw) })
+            error::check(unsafe { slc_committer_create_ex(engine.raw(), &raw_opts, &mut raw) })
         {
             unsafe {
                 drop(Box::from_raw(drain_out));
@@ -912,12 +1199,27 @@ impl<T: Send> OrderedCommitter<T> {
             return Err(e);
         }
         Ok(Self {
-            raw,
-            _engine: Arc::clone(&engine.inner),
-            drain_out,
-            watch_state: Mutex::new(None),
+            inner: Arc::new(CommitterInner {
+                raw,
+                _engine: Arc::clone(&engine.inner),
+                drain_out: drain_out.cast::<c_void>(),
+                drop_drain_out: Self::drop_drain_out_typed,
+                watch_state: Mutex::new(None),
+                ex_watches: Mutex::new(Vec::new()),
+            }),
             _marker: PhantomData,
         })
+    }
+
+    #[inline]
+    pub fn raw(&self) -> slc_committer_t {
+        self.inner.raw
+    }
+
+    #[cfg(feature = "tokio")]
+    #[inline]
+    pub(crate) fn inner(&self) -> &Arc<CommitterInner> {
+        &self.inner
     }
 
     /// Submits `value` at `ordinal`. On `< 0` (`SLC_ERR_BUSY`, etc.), ownership
@@ -928,7 +1230,7 @@ impl<T: Send> OrderedCommitter<T> {
         value: Box<T>,
     ) -> core::result::Result<(), SubmitError<T>> {
         let ptr = Box::into_raw(value).cast::<c_void>();
-        let rc = unsafe { slc_committer_try_submit(self.raw, ordinal, ptr) };
+        let rc = unsafe { slc_committer_try_submit(self.inner.raw, ordinal, ptr) };
         if rc == SLC_OK {
             Ok(())
         } else {
@@ -940,18 +1242,53 @@ impl<T: Send> OrderedCommitter<T> {
         }
     }
 
+    /// Batched non-blocking 64-bit submission under a single mutex acquisition
+    /// (`slc_committer_complete_batch`, `SLUICE_1.9`).
+    ///
+    /// Submitted prefix items `[0..submitted]` transfer ownership to the committer
+    /// and are removed from `items`. Any unsubmitted suffix items `[submitted..]`
+    /// remain in `items` with caller ownership intact for retry or inspection.
+    pub fn complete_batch(&self, items: &mut Vec<(u64, Box<T>)>) -> (usize, Result<()>) {
+        if items.is_empty() {
+            return (0, Ok(()));
+        }
+        let mut raw_items: Vec<slc_committer_batch_item_t> = Vec::with_capacity(items.len());
+        for (ordinal, value) in items.drain(..) {
+            raw_items.push(slc_committer_batch_item_t {
+                ordinal,
+                artifact: Box::into_raw(value).cast::<c_void>(),
+            });
+        }
+        let mut submitted: usize = 0;
+        let rc = unsafe {
+            slc_committer_complete_batch(
+                self.inner.raw,
+                raw_items.as_ptr(),
+                raw_items.len(),
+                &mut submitted,
+            )
+        };
+        // Restore unsubmitted suffix back into `items`.
+        for item in &raw_items[submitted..] {
+            let boxed = unsafe { Box::from_raw(item.artifact.cast::<T>()) };
+            items.push((item.ordinal, boxed));
+        }
+        (submitted, error::check(rc))
+    }
+
     pub fn finish(&self, final_total_items: u64) -> Result<()> {
-        error::check(unsafe { slc_committer_finish(self.raw, final_total_items) })
+        error::check(unsafe { slc_committer_finish(self.inner.raw, final_total_items) })
     }
 
     /// Pulls up to `max_items` contiguous ready `(ordinal, Box<T>)` items with zero copies.
     pub fn drain_ready(&mut self, max_items: u32) -> Result<Vec<(u64, Box<T>)>> {
+        let out_ptr = self.inner.drain_out as *mut Vec<(u64, Box<T>)>;
         unsafe {
-            (*self.drain_out).clear();
+            (*out_ptr).clear();
         }
         let mut drained = 0u32;
-        let rc = unsafe { slc_committer_drain_ready(self.raw, max_items, &mut drained) };
-        let items = unsafe { core::mem::take(&mut *self.drain_out) };
+        let rc = unsafe { slc_committer_drain_ready(self.inner.raw, max_items, &mut drained) };
+        let items = unsafe { core::mem::take(&mut *out_ptr) };
         if rc == SLC_OK {
             Ok(items)
         } else {
@@ -970,6 +1307,7 @@ impl<T: Send> OrderedCommitter<T> {
         user_tag: u64,
     ) -> Result<bool> {
         let mut ws = self
+            .inner
             .watch_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -985,7 +1323,7 @@ impl<T: Send> OrderedCommitter<T> {
         cq.inner.register_owned_node(addr);
         let rc = unsafe {
             slc_committer_watch_window(
-                self.raw,
+                self.inner.raw,
                 target_ordinal,
                 cq.raw(),
                 node_ptr,
@@ -1015,11 +1353,12 @@ impl<T: Send> OrderedCommitter<T> {
     /// or `Ok(false)` if no watch was armed or the event was already posted.
     pub fn disarm_window_watch(&self) -> Result<bool> {
         let mut ws = self
+            .inner
             .watch_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut disarmed = false;
-        let rc = unsafe { slc_committer_disarm_window_watch(self.raw, &mut disarmed) };
+        let rc = unsafe { slc_committer_disarm_window_watch(self.inner.raw, &mut disarmed) };
         if rc != SLC_OK {
             return Err(SluiceError::new(rc));
         }
@@ -1036,64 +1375,135 @@ impl<T: Send> OrderedCommitter<T> {
         Ok(disarmed)
     }
 
+    /// Arms a `SLUICE_1.9` multi-slot generational-token window watch on `cq`.
+    ///
+    /// `target_ordinal` may be a specific ordinal or [`SLC_COMMITTER_WATCH_NEXT_ADVANCE`].
+    /// Returns `Ok(Some(token))` if armed (`SLC_CQ_EVENT_COMMITTER_WINDOW` will be posted to `cq`),
+    /// or `Ok(None)` if `target_ordinal` is already inside the active window (or stream is done
+    /// when watching `SLC_COMMITTER_WATCH_NEXT_ADVANCE`).
+    pub fn watch_window_ex(
+        &self,
+        target_ordinal: u64,
+        cq: &CqHandle,
+        user_tag: u64,
+    ) -> Result<Option<WindowWatchToken>> {
+        let node_ptr = Box::into_raw(Box::new(unsafe { core::mem::zeroed::<slc_cq_node_t>() }));
+        let init_rc = unsafe { slc_cq_node_init(node_ptr, core::mem::size_of::<slc_cq_node_t>()) };
+        if init_rc != SLC_OK {
+            unsafe {
+                drop(Box::from_raw(node_ptr));
+            }
+            return Err(SluiceError::new(init_rc));
+        }
+        let addr = node_ptr as usize;
+        cq.inner.register_owned_node(addr);
+        let mut token: slc_window_watch_token_t = 0;
+        let rc = unsafe {
+            slc_committer_watch_window_ex(
+                self.inner.raw,
+                target_ordinal,
+                cq.raw(),
+                node_ptr,
+                node_ptr.cast::<c_void>(),
+                user_tag,
+                &mut token,
+            )
+        };
+        if rc == SLC_PENDING {
+            let mut ew = self
+                .inner
+                .ex_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ew.retain(|(_, cq_i, a)| cq_i.has_owned_node(*a));
+            if cq.inner.has_owned_node(addr) {
+                ew.push((token, Arc::clone(&cq.inner), addr));
+            }
+            return Ok(Some(WindowWatchToken(token)));
+        }
+        if cq.inner.take_owned_node(addr) {
+            unsafe {
+                drop(Box::from_raw(node_ptr));
+            }
+        }
+        if rc == SLC_OK {
+            Ok(None)
+        } else {
+            Err(SluiceError::new(rc))
+        }
+    }
+
+    /// Cancels a specific `SLUICE_1.9` multi-slot window watch by its generational token.
+    ///
+    /// Returns `Ok(true)` if disarmed before firing, or `Ok(false)` if already fired/cancelled.
+    pub fn cancel_window_watch(&self, token: WindowWatchToken) -> Result<bool> {
+        let mut cancelled = false;
+        let rc =
+            unsafe { slc_committer_cancel_window_watch(self.inner.raw, token.0, &mut cancelled) };
+        if rc != SLC_OK {
+            return Err(SluiceError::new(rc));
+        }
+        let removed = {
+            let mut ew = self
+                .inner
+                .ex_watches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ew.iter()
+                .position(|(t, _, _)| *t == token.0)
+                .map(|pos| ew.swap_remove(pos))
+        };
+        if cancelled {
+            if let Some((_, cq_inner, addr)) = removed {
+                if cq_inner.take_owned_node(addr) {
+                    unsafe {
+                        drop(Box::from_raw(addr as *mut slc_cq_node_t));
+                    }
+                }
+            }
+        }
+        Ok(cancelled)
+    }
+
     pub fn stats(&self) -> Result<CommitterStats> {
         let mut s = CommitterStats {
             struct_size: core::mem::size_of::<CommitterStats>() as u32,
             abi_version: SLC_COMMITTER_STATS_ABI_VERSION,
             ..Default::default()
         };
-        error::check(unsafe { slc_committer_get_stats(self.raw, &mut s) })?;
+        error::check(unsafe { slc_committer_get_stats(self.inner.raw, &mut s) })?;
         Ok(s)
-    }
-}
-
-impl<T> Drop for OrderedCommitter<T> {
-    fn drop(&mut self) {
-        let destroyed = if !self.raw.is_null() {
-            let rc = unsafe { slc_committer_destroy(self.raw) };
-            if rc == SLC_OK || rc == SLC_ERR_FORK_POISONED {
-                self.raw = ptr::null_mut();
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
-        if destroyed {
-            if let Ok(mut ws) = self.watch_state.lock() {
-                ws.take();
-            }
-            if !self.drain_out.is_null() {
-                unsafe {
-                    drop(Box::from_raw(self.drain_out));
-                }
-                self.drain_out = ptr::null_mut();
-            }
-        } else {
-            // C committer could not be destroyed (e.g. SLC_ERR_WOULD_DEADLOCK when dropped
-            // inside a Sluice worker callback). Intentionally leak watch_state's Arc<CqInner>,
-            // parent Arc<EngineInner>, and drain_out (`sink_ctx`) rather than risking Heap UAF.
-            core::mem::forget(Arc::clone(&self._engine));
-            if let Ok(mut ws) = self.watch_state.lock() {
-                if let Some((cq_inner, _)) = ws.take() {
-                    core::mem::forget(cq_inner);
-                }
-            }
-        }
     }
 }
 
 /* --------------------------------------------------------------------------
  * TaskGroup
  * -------------------------------------------------------------------------- */
-pub struct TaskGroup {
-    raw: slc_group_t,
+pub(crate) struct GroupInner {
+    pub(crate) raw: slc_group_t,
     _engine: Arc<EngineInner>,
 }
 
-unsafe impl Send for TaskGroup {}
-unsafe impl Sync for TaskGroup {}
+unsafe impl Send for GroupInner {}
+unsafe impl Sync for GroupInner {}
+
+impl Drop for GroupInner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let rc = slc_group_destroy(self.raw);
+                if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
+                    core::mem::forget(Arc::clone(&self._engine));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TaskGroup {
+    inner: Arc<GroupInner>,
+}
 
 impl TaskGroup {
     pub fn new(engine: &Engine, cls: LaneClass, soft_deadline_ms: u64) -> Result<Self> {
@@ -1107,21 +1517,62 @@ impl TaskGroup {
             )
         })?;
         Ok(Self {
-            raw,
-            _engine: Arc::clone(&engine.inner),
+            inner: Arc::new(GroupInner {
+                raw,
+                _engine: Arc::clone(&engine.inner),
+            }),
         })
     }
 
+    #[inline]
+    pub fn raw(&self) -> slc_group_t {
+        self.inner.raw
+    }
+
+    #[cfg(feature = "tokio")]
+    #[inline]
+    pub(crate) fn inner(&self) -> &Arc<GroupInner> {
+        &self.inner
+    }
+
+    /// Submits a closure task into this group at `ordinal` and `prio`.
+    pub fn submit<F>(&self, ordinal: u32, prio: Priority, f: F) -> Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let raw_ctx = Box::into_raw(Box::new(Some(f))).cast::<c_void>();
+        let rc = unsafe {
+            slc_group_submit(
+                self.inner.raw,
+                ordinal,
+                prio as slc_priority_t,
+                ptr::null_mut(),
+                0,
+                Some(Engine::work_trampoline::<F>),
+                raw_ctx,
+                Some(Engine::destroy_task_trampoline::<F>),
+            )
+        };
+        if rc == SLC_OK {
+            Ok(())
+        } else {
+            unsafe {
+                drop(Box::from_raw(raw_ctx.cast::<Option<F>>()));
+            }
+            Err(SluiceError::new(rc))
+        }
+    }
+
     pub fn seal(&self) -> Result<()> {
-        error::check(unsafe { slc_group_seal(self.raw) })
+        error::check(unsafe { slc_group_seal(self.inner.raw) })
     }
 
     pub fn wait_sync(&self) -> Result<()> {
-        error::check(unsafe { slc_group_wait_sync(self.raw, None, ptr::null_mut()) })
+        error::check(unsafe { slc_group_wait_sync(self.inner.raw, None, ptr::null_mut()) })
     }
 
     pub fn request_cancel(&self, from_ordinal: u32, reason: SluiceError) -> Result<()> {
-        error::check(unsafe { slc_group_request_cancel(self.raw, from_ordinal, reason.code) })
+        error::check(unsafe { slc_group_request_cancel(self.inner.raw, from_ordinal, reason.code) })
     }
 
     pub fn stats(&self) -> Result<GroupStats> {
@@ -1130,21 +1581,8 @@ impl TaskGroup {
             abi_version: SLC_GROUP_STATS_ABI_VERSION,
             ..Default::default()
         };
-        error::check(unsafe { slc_group_get_stats(self.raw, &mut s) })?;
+        error::check(unsafe { slc_group_get_stats(self.inner.raw, &mut s) })?;
         Ok(s)
-    }
-}
-
-impl Drop for TaskGroup {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                let rc = slc_group_destroy(self.raw);
-                if rc != SLC_OK && rc != SLC_ERR_FORK_POISONED {
-                    core::mem::forget(Arc::clone(&self._engine));
-                }
-            }
-        }
     }
 }
 
@@ -1223,6 +1661,13 @@ impl CqInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(addr);
+    }
+
+    fn has_owned_node(&self, addr: usize) -> bool {
+        self.owned_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&addr)
     }
 
     fn take_owned_node(&self, addr: usize) -> bool {
@@ -1313,6 +1758,22 @@ impl CqHandle {
         error::check(unsafe { slc_cq_close(self.inner.raw.as_ptr()) })
     }
 
+    /// Atomically closes the CQ and performs a non-blocking exact quiesce check
+    /// (`slc_cq_close_and_quiesce`, `SLUICE_1.9`).
+    pub fn close_and_quiesce(&self) -> Result<()> {
+        error::check(unsafe {
+            slc_cq_close_and_quiesce(self.inner.raw.as_ptr(), ptr::null_mut())
+        })
+    }
+
+    /// Atomically closes the CQ and returns `(result, active_bindings_observed)`
+    /// (`slc_cq_close_and_quiesce`, `SLUICE_1.9`).
+    pub fn close_and_quiesce_with_count(&self) -> (Result<()>, u64) {
+        let mut active: u64 = 0;
+        let rc = unsafe { slc_cq_close_and_quiesce(self.inner.raw.as_ptr(), &mut active) };
+        (error::check(rc), active)
+    }
+
     pub fn stats(&self) -> Result<CqStats> {
         let mut s = CqStats {
             struct_size: core::mem::size_of::<CqStats>() as u32,
@@ -1355,6 +1816,22 @@ impl CqConsumer {
             }
         }
         (n, flags)
+    }
+
+    /// Atomically closes the CQ and performs a non-blocking exact quiesce check
+    /// (`slc_cq_close_and_quiesce`, `SLUICE_1.9`).
+    pub fn close_and_quiesce(&self) -> Result<()> {
+        error::check(unsafe {
+            slc_cq_close_and_quiesce(self.inner.raw.as_ptr(), ptr::null_mut())
+        })
+    }
+
+    /// Atomically closes the CQ and returns `(result, active_bindings_observed)`
+    /// (`slc_cq_close_and_quiesce`, `SLUICE_1.9`).
+    pub fn close_and_quiesce_with_count(&self) -> (Result<()>, u64) {
+        let mut active: u64 = 0;
+        let rc = unsafe { slc_cq_close_and_quiesce(self.inner.raw.as_ptr(), &mut active) };
+        (error::check(rc), active)
     }
 
     pub fn stats(&self) -> Result<CqStats> {

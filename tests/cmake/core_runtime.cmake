@@ -298,3 +298,20 @@ set_target_properties(test_v013_committer_window_watch PROPERTIES
 target_compile_options(test_v013_committer_window_watch PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
 add_test(NAME test_v013_committer_window_watch COMMAND test_v013_committer_window_watch)
 set_tests_properties(test_v013_committer_window_watch PROPERTIES TIMEOUT 90)
+
+# SLUICE_1.9 (v1.1.0) multi-slot window watch, exact CQ quiesce, max_cancel_groups, batch primitives
+add_executable(test_v110_cxx_sluice_1_9
+    "${PROJECT_SOURCE_DIR}/tests/test_v110_cxx_sluice_1_9.cc"
+    "${PROJECT_SOURCE_DIR}/tests/test_v02_alloc_interpose.cc"
+)
+target_link_libraries(test_v110_cxx_sluice_1_9 PRIVATE Sluice::cxx Threads::Threads ${CMAKE_DL_LIBS})
+target_compile_definitions(test_v110_cxx_sluice_1_9 PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+set_target_properties(test_v110_cxx_sluice_1_9 PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    ENABLE_EXPORTS ON
+)
+target_compile_options(test_v110_cxx_sluice_1_9 PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+add_test(NAME test_v110_cxx_sluice_1_9 COMMAND test_v110_cxx_sluice_1_9)
+set_tests_properties(test_v110_cxx_sluice_1_9 PROPERTIES TIMEOUT 90)

@@ -312,6 +312,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
         "max_queued_bytes",
         "enable_latency_hist",
         "prealloc_lease_slots",
+        "max_cancel_groups",
         NULL
     };
     PyObject *eng_obj = NULL;
@@ -324,6 +325,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     long long max_queued_bytes = 0;
     int enable_latency = 0;
     unsigned int prealloc_lease_slots = 0u;
+    unsigned int max_cancel_groups = 0u;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     if (self->ctrl != NULL) {
@@ -331,7 +333,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
         return -1;
     }
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "OL|LpIIILpI:ByteGate", kwlist,
+            args, kwds, "OL|LpIIILpII:ByteGate", kwlist,
             &eng_obj,
             &total_bytes,
             &fast_reserve_bytes,
@@ -341,7 +343,8 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
             &deadline_mode,
             &max_queued_bytes,
             &enable_latency,
-            &prealloc_lease_slots)) {
+            &prealloc_lease_slots,
+            &max_cancel_groups)) {
         return -1;
     }
     if (!PyObject_TypeCheck(eng_obj, st->engine_type)) {
@@ -383,6 +386,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     opts.max_queued_bytes = (int64_t)max_queued_bytes;
     opts.flags = enable_latency ? SLC_FLAG_LATENCY_HIST : 0u;
     opts.prealloc_lease_slots = prealloc_lease_slots;
+    opts.max_cancel_groups = max_cancel_groups;
 
     slc_gate_t g = NULL;
     rc = slc_gate_create_ex(eng_ctrl->engine, &opts, &g);
@@ -1114,6 +1118,7 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
         "max_waiters_slow",
         "deadline_mode",
         "enable_latency_hist",
+        "max_cancel_groups",
         NULL
     };
     PyObject *eng_obj = NULL;
@@ -1123,6 +1128,7 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     unsigned int max_waiters_slow = 0u;
     unsigned int deadline_mode = SLC_DEADLINE_MODE_LAZY;
     int enable_latency = 0;
+    unsigned int max_cancel_groups = 0u;
 
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     if (self->ctrl != NULL) {
@@ -1130,10 +1136,10 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
         return -1;
     }
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "OI|IIIIp:ResourceLane", kwlist,
+            args, kwds, "OI|IIIIpI:ResourceLane", kwlist,
             &eng_obj, &capacity_k, &fast_reserve_k,
             &max_waiters_total, &max_waiters_slow,
-            &deadline_mode, &enable_latency)) {
+            &deadline_mode, &enable_latency, &max_cancel_groups)) {
         return -1;
     }
     if (!PyObject_TypeCheck(eng_obj, st->engine_type)) {
@@ -1173,6 +1179,7 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     opts.max_waiters_slow = max_waiters_slow;
     opts.deadline_mode = deadline_mode;
     opts.flags = SLC_LANE_FLAG_PERMIT_TOKEN | (enable_latency ? SLC_FLAG_LATENCY_HIST : 0u);
+    opts.max_cancel_groups = max_cancel_groups;
 
     slc_lane_t ln = NULL;
     rc = slc_lane_create_ex(eng_ctrl->engine, &opts, &ln);

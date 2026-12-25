@@ -1327,8 +1327,209 @@ MUTATIONS: Tuple[Tuple[str, str, int], ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# SLUICE_1.9 Multi-Slot Generational-Token Window Watch BFS Model
+# ---------------------------------------------------------------------------
+# Models 2 WatchSlots (cap=2) with 2 concurrent producers:
+#   - P0 watches specific target_ordinal (W=1, target=1 -> fires when next_commit_ord >= 1)
+#   - P1 watches WATCH_NEXT_ADVANCE (snapshots target_ord = next_commit_ord_, fires when next_commit_ord_ > target_ord)
+# Interleaved with cancel_window_watch(token), stale-token ABA cancel attempts, window advance
+# (submit + drain_ready), finish(N), and destroy().
+# Invariants:
+#   - [ERR_COMMITTER_WATCH_EX_BINDING_LEAK]: cq_bindings == active_watch_count + pending_cq_count;
+#     and at done/destroyed, active_watch_count == 0.
+#   - [ERR_COMMITTER_WATCH_EX_ABA_CANCEL]: a stale token from a prior generation must NEVER cancel
+#     a newly re-armed watch in the same slot.
+#   - [ERR_COMMITTER_WATCH_EX_NODE_NOT_IDLE]: cancelled node must return to Idle immediately.
+#   - [ERR_COMMITTER_WATCH_EX_STRANDED]: armed watch must not remain armed after its trigger
+#     condition or terminal state is reached.
+
+def verify_multislot_watch_ex(mut: Optional[str] = None) -> Tuple[Optional[str], int, Dict[str, int]]:
+    # State tuple:
+    # (next_commit, slot0_present, done, destroyed,
+    #  slots: ((active, next_adv, gen, target_ord, node_id), ...),
+    #  nodes: ("Idle"|"Armed"|"PendingCq", ...), # 2 caller nodes (0, 1)
+    #  stale_tok: Optional[(slot_idx, gen)],
+    #  cq_bindings: int)
+    init = (
+        0,       # next_commit (W=1, max_ord=2)
+        False,   # head slot present
+        False,   # done
+        False,   # destroyed
+        ((False, False, 1, 0, -1), (False, False, 1, 0, -1)),
+        ("Idle", "Idle"),
+        None,    # stale token captured for ABA test
+        0,       # cq_bindings
+    )
+    visited = {init}
+    q = deque([init])
+    req_wits = (
+        "ex_both_slots_concurrent",
+        "ex_next_advance_fired",
+        "ex_target_ord_fired",
+        "ex_cancel_returned_idle",
+        "ex_stale_token_aba_safe",
+        "ex_destroy_drained_all",
+    )
+    witnesses: Dict[str, int] = {w: 0 for w in req_wits}
+
+    def check_ex(st) -> Optional[str]:
+        next_c, _pres, done, destroyed, slots, nodes, _stale, cq_b = st
+        active_cnt = sum(1 for sl in slots if sl[0])
+        pending_cnt = sum(1 for nd in nodes if nd == "PendingCq")
+        armed_nodes = sum(1 for nd in nodes if nd == "Armed")
+        if cq_b != active_cnt + pending_cnt:
+            return f"[ERR_COMMITTER_WATCH_EX_BINDING_LEAK] cq_bindings={cq_b} != active({active_cnt})+pending({pending_cnt})"
+        if armed_nodes != active_cnt:
+            return f"[ERR_COMMITTER_WATCH_EX_NODE_NOT_IDLE] armed_nodes={armed_nodes} != active={active_cnt}"
+        if (done or destroyed) and active_cnt != 0:
+            return f"[ERR_COMMITTER_WATCH_EX_BINDING_LEAK] terminal done={done}/destroyed={destroyed} with active={active_cnt}"
+        for sl in slots:
+            active, next_adv, _gen, t_ord, _nid = sl
+            if active:
+                if next_adv and next_c > t_ord:
+                    return f"[ERR_COMMITTER_WATCH_EX_STRANDED] next_adv active with next_c={next_c} > snap={t_ord}"
+                if (not next_adv) and (t_ord < next_c or (t_ord - next_c) < 1):
+                    return f"[ERR_COMMITTER_WATCH_EX_STRANDED] target_ord={t_ord} already in window next_c={next_c}"
+        return None
+
+    def push(ns) -> Optional[str]:
+        err = check_ex(ns)
+        if err is not None:
+            return err
+        if ns not in visited:
+            visited.add(ns)
+            q.append(ns)
+        return None
+
+    def fire_triggered(next_c, slots, nodes, terminal):
+        new_slots = list(slots)
+        new_nodes = list(nodes)
+        for i in range(2):
+            active, next_adv, gen, t_ord, nid = new_slots[i]
+            if not active:
+                continue
+            hit = terminal or (next_adv and next_c > t_ord) or ((not next_adv) and (t_ord < next_c or (t_ord - next_c) < 1))
+            if hit:
+                if not terminal:
+                    if next_adv:
+                        witnesses["ex_next_advance_fired"] += 1
+                    else:
+                        witnesses["ex_target_ord_fired"] += 1
+                new_nodes[nid] = "PendingCq"
+                next_gen = gen if mut == "mut_ex_watch_no_gen_bump_aba" else ((gen % 3) + 1)
+                new_slots[i] = (False, False, next_gen, 0, -1)
+        return tuple(new_slots), tuple(new_nodes)
+
+    while q:
+        st = q.popleft()
+        next_c, pres, done, destroyed, slots, nodes, stale, cq_b = st
+
+        if sum(1 for sl in slots if sl[0]) == 2:
+            witnesses["ex_both_slots_concurrent"] += 1
+
+        # 1. WatchWindowEx for node 0 (specific target_ord=1) or node 1 (WATCH_NEXT_ADVANCE)
+        if not done and not destroyed:
+            for nid, is_next_adv in ((0, False), (1, True)):
+                if nodes[nid] != "Idle":
+                    continue
+                if not is_next_adv and (1 < next_c or (1 - next_c) < 1):
+                    # Already in window -> SLC_OK immediate
+                    continue
+                free_i = next((i for i in range(2) if not slots[i][0]), None)
+                if free_i is None:
+                    continue
+                new_slots = list(slots)
+                _act, _na, gen, _to, _onid = new_slots[free_i]
+                t_ord = next_c if is_next_adv else 1
+                new_slots[free_i] = (True, is_next_adv, gen, t_ord, nid)
+                new_nodes = list(nodes)
+                new_nodes[nid] = "Armed"
+                err = push((next_c, pres, done, destroyed, tuple(new_slots), tuple(new_nodes), stale, cq_b + 1))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 2. CancelWindowWatch(valid active token) -> capture stale token for ABA check
+        if not destroyed:
+            for i in range(2):
+                active, next_adv, gen, t_ord, nid = slots[i]
+                if not active:
+                    continue
+                new_slots = list(slots)
+                next_gen = gen if mut == "mut_ex_watch_no_gen_bump_aba" else ((gen % 3) + 1)
+                new_slots[i] = (False, False, next_gen, 0, -1)
+                new_nodes = list(nodes)
+                new_nodes[nid] = "Idle"
+                witnesses["ex_cancel_returned_idle"] += 1
+                err = push((next_c, pres, done, destroyed, tuple(new_slots), tuple(new_nodes), (i, gen), cq_b - 1))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 3. Attempt CancelWindowWatch(stale_tok) -> must be idempotent no-op (never cancel new occupant!)
+        if not destroyed and stale is not None:
+            si, sgen = stale
+            active, _na, cur_gen, _to, cur_nid = slots[si]
+            if active:
+                if cur_gen == sgen:
+                    # ABA bug! Stale token matched a newly re-armed slot!
+                    return (
+                        f"[ERR_COMMITTER_WATCH_EX_ABA_CANCEL] stale token (slot={si}, gen={sgen}) cancelled active re-armed slot!",
+                        len(visited),
+                        witnesses,
+                    )
+                else:
+                    witnesses["ex_stale_token_aba_safe"] += 1
+
+        # 4. Pop PendingCq event -> node returns to Idle, cq_bindings -= 1
+        for nid in range(2):
+            if nodes[nid] == "PendingCq":
+                new_nodes = list(nodes)
+                new_nodes[nid] = "Idle"
+                err = push((next_c, pres, done, destroyed, slots, tuple(new_nodes), stale, cq_b - 1))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 5. Submit head item & DrainReady advance (next_commit: 0 -> 1 -> 2)
+        if not done and not destroyed and next_c < 2:
+            if not pres:
+                err = push((next_c, True, done, destroyed, slots, nodes, stale, cq_b))
+                if err:
+                    return err, len(visited), witnesses
+            else:
+                nc2 = next_c + 1
+                done2 = (nc2 >= 2)
+                nslots, nnodes = fire_triggered(nc2, slots, nodes, done2)
+                err = push((nc2, False, done2, destroyed, nslots, nnodes, stale, cq_b))
+                if err:
+                    return err, len(visited), witnesses
+
+        # 6. Destroy()
+        if not destroyed:
+            if not done:
+                if any(sl[0] for sl in slots):
+                    witnesses["ex_destroy_drained_all"] += 1
+                if mut == "mut_ex_watch_destroy_leaks_binding":
+                    nslots, nnodes = slots, nodes
+                else:
+                    nslots, nnodes = fire_triggered(next_c, slots, nodes, True)
+                err = push((next_c, False, True, True, nslots, nnodes, stale, cq_b))
+            else:
+                err = push((next_c, False, True, True, slots, nodes, stale, cq_b))
+            if err:
+                return err, len(visited), witnesses
+
+    return None, len(visited), witnesses
+
+
+EX_MUTATIONS: Tuple[Tuple[str, str], ...] = (
+    ("mut_ex_watch_no_gen_bump_aba", "[ERR_COMMITTER_WATCH_EX_ABA_CANCEL]"),
+    ("mut_ex_watch_destroy_leaks_binding", "[ERR_COMMITTER_WATCH_EX_BINDING_LEAK]"),
+)
+
+
 def run_self_test() -> int:
-    print(f"=== check_committer_lifecycle.py --self-test ({len(MUTATIONS)} mutations) ===")
+    total_muts = len(MUTATIONS) + len(EX_MUTATIONS)
+    print(f"=== check_committer_lifecycle.py --self-test ({total_muts} mutations) ===")
     all_ok = True
     for mut_name, expected_tag, scen_idx in MUTATIONS:
         cfg = SCENARIOS[scen_idx]
@@ -1377,11 +1578,21 @@ def run_self_test() -> int:
                 f"  [FAIL] {mut_name:36s} expected {expected_tag}, got: {err} (states={states})"
             )
             all_ok = False
+
+    for mut_name, expected_tag in EX_MUTATIONS:
+        err, states, _w = verify_multislot_watch_ex(mut=mut_name)
+        if err is not None and expected_tag in err:
+            print(f"  [PASS] {mut_name:36s} -> {expected_tag} (states={states})")
+        else:
+            print(
+                f"  [FAIL] {mut_name:36s} expected {expected_tag}, got: {err} (states={states})"
+            )
+            all_ok = False
     return 0 if all_ok else 1
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SLUICE_1.5/1.8 OrderedCommitter BFS model checker")
+    parser = argparse.ArgumentParser(description="SLUICE_1.5/1.8/1.9 OrderedCommitter BFS model checker")
     parser.add_argument("--self-test", action="store_true", help="Run mandatory mutation probes")
     args = parser.parse_args()
 
@@ -1391,7 +1602,7 @@ def main() -> int:
     t0 = time.monotonic()
     total_states = 0
     all_ok = True
-    print(f"=== check_committer_lifecycle.py ({len(SCENARIOS)} scenarios, 13 invariants) ===")
+    print(f"=== check_committer_lifecycle.py ({len(SCENARIOS) + 1} scenarios, 17 invariants) ===")
     for cfg in SCENARIOS:
         ts = time.monotonic()
         err, states, witnesses = verify_scenario(cfg, mut=None)
@@ -1408,6 +1619,21 @@ def main() -> int:
             print(
                 f"  [PASS] {cfg.name}: states={states}, witnesses={len(witnesses)}/{len(witnesses)}, {dt:.2f}s"
             )
+    ts = time.monotonic()
+    err_ex, states_ex, wits_ex = verify_multislot_watch_ex(mut=None)
+    dt_ex = time.monotonic() - ts
+    total_states += states_ex
+    missing_ex = [w for w, c in wits_ex.items() if c == 0]
+    if err_ex is not None:
+        print(f"  [FAIL] multislot_watch_window_ex_aba: {err_ex} (states={states_ex}, {dt_ex:.2f}s)")
+        all_ok = False
+    elif missing_ex:
+        print(f"  [FAIL] multislot_watch_window_ex_aba: missing witnesses {missing_ex} (states={states_ex}, {dt_ex:.2f}s)")
+        all_ok = False
+    else:
+        print(
+            f"  [PASS] multislot_watch_window_ex_aba: states={states_ex}, witnesses={len(wits_ex)}/{len(wits_ex)}, {dt_ex:.2f}s"
+        )
     dt_total = time.monotonic() - t0
     print(f"Total states: {total_states} (budget < 1,500,000), elapsed: {dt_total:.2f}s")
     if total_states >= 1_500_000:

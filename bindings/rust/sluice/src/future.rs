@@ -19,7 +19,7 @@ const STATE_UNINIT: u8 = 0;
 const STATE_ARMED: u8 = 1;
 const STATE_DONE: u8 = 2;
 
-enum SlotState {
+pub(crate) enum SlotState {
     Empty,
     Waker(Waker),
     DropWaiter(std::thread::Thread),
@@ -30,7 +30,7 @@ enum SlotState {
 /// `DropWaiter`) without allocating on the hot path. Prevents lost wakeups
 /// when `poll()` or `Drop::drop()` races with completion, and keeps all
 /// `Waker` cloning/dropping strictly outside the spinlock.
-struct WakerSlot {
+pub(crate) struct WakerSlot {
     locked: AtomicBool,
     state: UnsafeCell<SlotState>,
 }
@@ -39,7 +39,7 @@ unsafe impl Send for WakerSlot {}
 unsafe impl Sync for WakerSlot {}
 
 impl WakerSlot {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
             state: UnsafeCell::new(SlotState::Empty),
@@ -63,7 +63,7 @@ impl WakerSlot {
     /// Registers `waker` unless completion has already been published inside
     /// `WakerSlot`. Returns `false` if already completed (caller must spin
     /// briefly until `state == STATE_DONE` and return `Poll::Ready`).
-    fn try_set(&self, waker: &Waker) -> bool {
+    pub(crate) fn try_set(&self, waker: &Waker) -> bool {
         let mut pending = Some(waker.clone());
         let mut displaced = SlotState::Empty;
         let registered;
@@ -112,7 +112,7 @@ impl WakerSlot {
     /// `DropWaiter`) while holding the lock. Caller MUST store `STATE_DONE`
     /// (`Ordering::Release`) as the very last access to `self` before calling
     /// `notify_after_done` on the returned state.
-    fn complete_and_take(&self) -> SlotState {
+    pub(crate) fn complete_and_take(&self) -> SlotState {
         self.lock();
         let prev = unsafe { core::mem::replace(&mut *self.state.get(), SlotState::Completed) };
         self.unlock();
@@ -124,7 +124,7 @@ impl WakerSlot {
 /// `WakerSlot` already observed `SlotState::Completed`, when the completion
 /// trampoline is immediately executing `state.store(STATE_DONE, Release)`.
 #[inline]
-fn wait_for_done(state: &AtomicU8) {
+pub(crate) fn wait_for_done(state: &AtomicU8) {
     while state.load(Ordering::Acquire) != STATE_DONE {
         core::hint::spin_loop();
     }
@@ -135,7 +135,7 @@ fn wait_for_done(state: &AtomicU8) {
 /// Uses a short bounded `spin_loop()` fast path for immediate races, then
 /// registers `std::thread::current()` in `WakerSlot` and parks until the
 /// completion trampoline stores `STATE_DONE` and calls `Thread::unpark()`.
-fn wait_for_drop_done(state: &AtomicU8, slot: &WakerSlot) {
+pub(crate) fn wait_for_drop_done(state: &AtomicU8, slot: &WakerSlot) {
     if state.load(Ordering::Acquire) == STATE_DONE {
         return;
     }
@@ -159,7 +159,7 @@ fn wait_for_drop_done(state: &AtomicU8, slot: &WakerSlot) {
 /// `state.store(STATE_DONE, Ordering::Release)` so the future is never touched
 /// again once `STATE_DONE` is visible.
 #[inline]
-fn notify_after_done(waiter: SlotState) {
+pub(crate) fn notify_after_done(waiter: SlotState) {
     match waiter {
         SlotState::Waker(w) => {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.wake())).is_err() {

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "sluice-sys",
     "sluice",
+    "sluice-ipc",
 ]
 
 [workspace.package]

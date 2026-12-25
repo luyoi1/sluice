@@ -120,40 +120,40 @@ Compile-time selection on Linux: `-DSLUICE_NET_LINUX_BACKEND=EPOLL` (default) vs
 - **Small-message RPC (`<= 16 KiB`)**: Keep `UringTuningConfig::enable_single_issuer_defer = true` (default) — delivers **`+44.4%`** at `C=8` (`60,195` vs `41,688 msg/s`) and **`+27.5%`** at `C=1,000` (`35,290` vs `27,688 msg/s`) with `IORING_REGISTER_RING_FDS` and multishot scaling up to `65,535` concurrent slots.
 - **Large-payload bulk streaming (`>= 64 KiB`, multi-connection)**: Set `cfg.uring_tuning.enable_single_issuer_defer = false` (or `SLUICE_NET_URING_DISABLE_DEFER=1`) — delivers **`+27.1%`** at `C=32` and **`+41.6%`** at `C=256` (`7,039` vs `4,971 msg/s`, `-29.1%` P99) while keeping `FIXED_FILES`, `MSG_RING`, `MULTISHOT`, and `REGISTER_RING_FDS` active.
 
-**When to choose `SEND_ZC` (`IORING_OP_SEND_ZC`):**
+**When to choose `FIXED_BUF + SEND_ZC` (`register_fixed_buffers` + `IORING_OP_SEND_ZC`):**
 - **Do NOT use** for small frames (`4 KiB`) or single-connection ping-pong loopback: the mandatory second `IORING_CQE_F_NOTIF` page-unpin completion dominates round-trip cost.
-- **DO use** for large outbound transfers (`>= 64 KiB`) on real NICs with DMA and high-concurrency streaming where avoiding kernel-copy CPU outweighs the extra CQE notification.
+- **DO use** `FIXED_BUF + SEND_ZC` for large outbound streaming (`>= 64–256 KiB`) across concurrent connections: pre-registering fixed buffers eliminates per-op `pin_user_pages`, delivering **`2.041 GiB/s`** (**`1.133×`** vs plain `SEND`, **`1.148×`** vs unregistered `SEND_ZC`) and **`-21.26%`** total CPU/GiB (`430.400` vs `546.610 ms/GiB`, [`v140_linux_soak_and_perf.md`](../benchmarks/v140_linux_soak_and_perf.md) §5).
+
+**TLS Memory-BIO Seam (`AsyncByteStream` + `BioTransportAdapter`):**
+- `Sluice::net` intentionally bundles **zero** TLS/crypto libraries (no OpenSSL/BoringSSL/rustls). Instead, `FramedStream<Stream>`, `OrderedFrameWriter<Stream>`, and `HttpEndpointServer<Stream>` accept any C++20 `AsyncByteStream` (defaulting to `StreamSocket` with zero overhead). Wrap an external Memory-BIO TLS engine in `BioTransportAdapter` (`<sluice/net/bio_transport.hpp>`), which stages partial ciphertext writes in `tx_stage_` so `EAGAIN`/short writes never drop TLS records or `close_notify`.
 
 **When to stay on `epoll`:**
-- Container sandboxes whose `seccomp` policy blocks `io_uring_setup(2)` (e.g. default Docker profiles without an `io_uring` allowlist) or kernels `< 5.10`. Both `epoll` (persistent `EPOLLONESHOT`) and `io_uring` (`IoOpNode::req_idx`) are `O(1)` across `1,024 -> 65,536` FDs ([`v100`](../benchmarks/v100_linux_benchmark.md) §4.2).
+- Container sandboxes whose `seccomp` policy blocks `io_uring_setup(2)` (e.g. default Docker profiles without an `io_uring` allowlist) or kernels `< 5.10`. Since `v1.4.0`, the `epoll` backend uses **persistent `EPOLLET | EPOLLRDHUP`**, eliminating **`100.000%`** of steady-state `epoll_ctl` syscalls (`66` total vs `32,066` legacy `EPOLLONESHOT`, **`-99.794%`**, [`v140_linux_soak_and_perf.md`](../benchmarks/v140_linux_soak_and_perf.md) §2), and both `epoll` and `io_uring` remain `O(1)` across `1,024 -> 65,536` FDs.
 
 ---
 
 ## 6. Cross-Process Zero-Copy IPC (`Sluice::ipc` / Python `sluice.ipc` / Rust `sluice-ipc`)
 
-`Sluice::ipc` (`-DSLUICE_BUILD_MODULE_IPC=ON`) provides a zero-dependency, lock-free SPSC shared-memory ring (`ShmRing`, 256 B cache-line-isolated header with Line 3 peer liveness metadata) plus an isolated 29-symbol C99 facade (`libsluice_ipc` / `<sluice/ipc/ipc_c.h>`), 48-byte `SCM_RIGHTS` UDS handshake (`ShmHandshakeMsg`), zero-thread OS crash detection (`PeerLivenessProbe`), `IpcWakeChannel`, `IpcGateBridge`, and `AntiHolCommitterPump` / `IpcCommitterPump`. The wire protocol interoperates zero-copy across **C++ (`Sluice::ipc`)**, **Python (`sluice.ipc` with Arrow PyCapsule `__arrow_c_array__` & DLPack `__dlpack__`)**, and **pure Rust (`sluice-ipc` crate, zero C++ deps)**.
+`Sluice::ipc` (`-DSLUICE_BUILD_MODULE_IPC=ON`) provides zero-dependency cross-process shared-memory primitives and an isolated **39-symbol** C99 facade (`libsluice_ipc 1.1` / `<sluice/ipc/ipc_c.h>`, `SLC_IPC_ABI_VERSION_1_1`), wire-compatible across **C++ (`Sluice::ipc`)**, **Python (`sluice.ipc` with `memoryview`/Arrow `__arrow_c_array__`/DLPack `__dlpack__` & PEP 734 subinterpreters)**, and **pure Rust (`sluice-ipc` crate, zero C++ deps)**:
 
-**Measured cross-process Linux performance ([`v120_linux_benchmark.md`](../benchmarks/v120_linux_benchmark.md) §3, two OS processes):**
-- **64 KiB Streaming**: C++ **`190.40 GiB/s`** (`3.12 Mops/s`), pure Rust **`82.95 GiB/s`** (`1.36 Mops/s`), Python **`26.64 GiB/s`** (`0.44 Mops/s`) — vs POSIX `pipe` (`0.66 GiB/s`) and `AF_UNIX` UDS (`0.25 GiB/s`).
-- **64 B Ping-Pong RTT (P50)**: C++ **`492 ns`**, Rust **`664 ns`**, Python **`1,462 ns`**.
-
-**Use `Sluice::ipc` when:**
-- Two co-located processes (C++/C++, C++/Python, C++/Rust, or Python/Rust) need sub-microsecond latency or multi-GiB/s zero-copy framing (e.g. sidecar/worker isolation, AI/ML Arrow/DLPack tensor pipelines, sandboxed parsers).
-- You want `ByteGate` memory-budget enforcement (`IpcGateBridge`) or anti-HOL ordinal reordering (`AntiHolCommitterPump` / `IpcCommitterPump`) across process boundaries.
+- **`ShmRing` (small-to-medium streaming frames)**: Lock-free SPSC ring (256 B header with Line 3 peer liveness metadata) — up to **`190.40 GiB/s`** (C++ 64 KiB) / **`492 ns`** 64 B RTT ([`v120_linux_benchmark.md`](../benchmarks/v120_linux_benchmark.md) §3).
+- **`ShmSlabPool` + 24 B `ShmBufDesc` + `ShmCreditLedger` (MB-scale payloads / AI Tensors)**: Fixed-slot shared slab passing only a **24-byte `ShmBufDesc`** through `ShmRing`, with multi-ref credit conservation (`ShmCreditLedger` releases `ByteGate` leases only on `refcount 1 -> 0`) and `reclaim_dead_peer_slots()` after peer `SIGKILL`. Measured 16 MiB cross-process handoff: one-way **P50 = `0.532 µs`**, mean = **`0.654 µs`**, **`14,867.55 GiB/s`** effective (**`12,502.97×`** vs `memcpy` P50; 4-vCPU VM tail P99 = `6.031 µs`, [`v140_linux_soak_and_perf.md`](../benchmarks/v140_linux_soak_and_perf.md) §3).
+- **`ShmShardedChannel<N>` (multi-writer isolation)**: Aggregates `N` fault-isolated SPSC `ShmRing` shards via an atomic active bitmap — intentionally avoiding fragile single-ring cross-process MPSC.
+- **`ShmRingNetBridge` (`IORING_OP_FUTEX_WAIT`, Linux `>= 6.7`)**: Multiplexes 64+ `ShmRing`s directly inside a single-threaded `io_uring` `NetLoop` with **`0` blocking helper threads and `0` `eventfd` descriptors**, outperforming 64-`eventfd` on every percentile (P50 **`24.214 µs`** vs `25.528 µs`, P99 **`82.728 µs`** vs `87.365 µs`, [`v140_linux_soak_and_perf.md`](../benchmarks/v140_linux_soak_and_perf.md) §4) and transparently falling back to `eventfd`/pipe on kernels `< 6.7`.
 
 **Do NOT use `Sluice::ipc` directly when (see [`modules/ipc/KNOWN_LIMITATIONS.md`](../../modules/ipc/KNOWN_LIMITATIONS.md)):**
-- **Multiple concurrent producers or consumers share one ring**: `ShmRing` is strictly **SPSC**; allocate one ring pair per worker or serialize externally.
-- **Frames exceed `data_capacity / 2 - 8` bytes**: Contiguous wraparound (`kFrameFlagSkipWrap`) caps single-frame payload at half the ring data capacity minus the 8 B header.
+- **Multiple concurrent producers or consumers must write into one single ring**: `ShmRing` is strictly **SPSC**; use **`ShmShardedChannel<N>`** for fault-isolated multi-writer fan-in.
+- **Inline `ShmRing` frames exceed `data_capacity / 2 - 8` bytes**: Move large payloads (tensors, images, chunks) into **`ShmSlabPool`** and send the 24 B `ShmBufDesc` over `ShmRing`.
 - **Untrusted peers must not cause payload TOCTOU**: Header tampering is validated fail-closed (`Error::internal`, zero OOB/UB), but a peer can still mutate payload bytes after publishing; copy and validate untrusted payloads before use.
-- **Orphaned peer recovery without supervision**: `Sluice::ipc` spawns zero watchdog threads; pair `PeerLivenessProbe` (`pidfd_open`/`EVFILT_PROC`/`OpenProcess`, attachable to `NetLoop` via `native_fd()`) or bounded `wait_readable`/`wait_writable` with `reset_epoch()` after confirming quiescence.
-- **Non-Linux blocking wakeups**: macOS and Windows fall back from `SYS_futex` to bounded yield + short sleep polling (or use `IpcWakeChannel` / `AsyncShmRing` with `eventfd`/`pipe` for event-loop integration).
+- **Orphaned peer recovery without supervision**: `Sluice::ipc` spawns zero watchdog threads; pair `PeerLivenessProbe` (`pidfd_open`/`EVFILT_PROC`/`OpenProcess`, attachable to `NetLoop` via `native_fd()`) with `ShmSlabPool::reclaim_dead_peer_slots()` and `ShmRing::reset_epoch()` after confirming quiescence.
 
 ---
 
-## 7. Quick Reference: Supporting Opt-in Modules
+## 7. Quick Reference: Supporting Opt-in Modules & Runtime Traits
 
-| Module | CMake Flag (default `OFF`) | When to Enable |
+| Module / Binding | Flag / Feature | When to Enable |
 | :--- | :--- | :--- |
-| **`Sluice::control`** | `-DSLUICE_BUILD_MODULE_CONTROL=ON` | Need zero-alloc `GcraRateLimiter`, `CodelShedder`, `CircuitBreaker`, `RetryBudget`, `WeightedFairQuota`, or AIMD/Gradient adaptive concurrency driving `ByteGate::set_budget` / `ResourceLane::set_limit`. |
-| **`Sluice::telemetry`** | `-DSLUICE_BUILD_MODULE_TELEMETRY=ON` | Need zero-dep Prometheus text exposition, OTLP JSON/Protobuf (`ExponentialHistogram`, traces), `HdrHistogram`, or native C++ Perfetto `.pftrace` export (`PftraceBuilder` / `PftraceStreamWriter`). |
-| **`Sluice::coro_ext`** | `-DSLUICE_BUILD_MODULE_CORO_EXT=ON` | Need zero-alloc C++20 `AsyncChannel`, `AsyncScope`, `AsyncGenerator`, `select`, `Watch<T>`, `with_timeout`, `when_any`, or `stream_ops` (`take`/`transform`/`filter`/`batch`). |
+| **`Sluice::control`** | `-DSLUICE_BUILD_MODULE_CONTROL=ON` | Zero-alloc `GcraRateLimiter`, `CodelShedder`, `CircuitBreaker` (with slow-call threshold & HalfOpen warmup ramp), `RetryBudget`, `WeightedFairQuota`, `PidPolicy`, `CommitterIngressController`, or AIMD/Gradient adaptive concurrency. |
+| **`Sluice::telemetry`** | `-DSLUICE_BUILD_MODULE_TELEMETRY=ON` | Zero-dep `LiveTraceAnalyzer<1024>`, Prometheus text exposition, OTLP JSON/Protobuf (`ExponentialHistogram`, traces), `HdrHistogram`, native C++ Perfetto `.pftrace` export (`PftraceBuilder` / `PftraceStreamWriter`), and opt-in module USDT (`module_usdt.hpp`) + `tools/ebpf/*.bt`. |
+| **`Sluice::coro_ext`** | `-DSLUICE_BUILD_MODULE_CORO_EXT=ON` | Zero-alloc C++20 `AsyncChannel`, `AsyncScope` / `AsyncErrScope` / `BoundedAsyncScope<MaxInflight>`, lossless 1-to-N `BroadcastChannel<T, Cap>`, `Oneshot<T>`, `AsyncGenerator`, `select` + `SelectBranchTraits`, `Watch<T>`, `buffered_ordered`, `hedged`, `with_timeout`, `when_any`, or `stream_ops`. |
+| **Rust `CqReactor` (`sluice`)** | `default` (`tokio`) or custom `CqReactor` impl | Drive Sluice `CompletionQueue` on Tokio (`TokioCqDriver`) or plug into alternative Rust async runtimes (`async-io`, `compio`) via the runtime-agnostic `CqReactor` trait. |

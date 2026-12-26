@@ -42,3 +42,15 @@
     - `take` and `transform` allocate zero coroutine frames; `filter` and `batch` use an inline `8 KiB` 64-byte-aligned driver buffer (`alignas(64)`) with zero heap allocation (fully compatible with `-DSLUICE_CXX_FORBID_HEAP_ALLOC=1`).
     - All stream adapters are single-consumer and non-thread-safe across concurrent `next()` calls, matching `AsyncGenerator<T>`.
 
+## `v1.6.0` Additions (`BoundedAsyncErrScope`, Rvalue-Safe Stream `operator|`)
+
+14. **`BoundedAsyncErrScope<MaxInflight>` (`scoped_ext.hpp`)**:
+    - `MaxInflight` must be in `[1, 1024]`; uses an inline `AsyncChannel<uint8_t, MaxInflight>` permit pool with zero heap allocations.
+    - When the first child fails with a non-OK `Status` (or `request_stop()` is called), `BoundedAsyncErrScope` atomically captures `first_error()`, requests stop on `scope_.token()`, and closes `permits_` so any `spawn_bounded()` / `spawn_bounded_on()` currently awaiting a permit wakes immediately with the error instead of deadlocking.
+    - Callers must still `co_await scope.join()` after all `spawn_bounded()` calls have returned and before destroying `BoundedAsyncErrScope`.
+15. **Rvalue-Safe Stream `operator|` (`stream_ops.hpp`)**:
+    - Chained rvalue pipelines (e.g., `gen | pipe::filter(...) | pipe::transform(...) | pipe::take(...)`) store rvalue upstream adapters by value inside `detail::UpstreamHolder<detail::OwnedUpstream<Stream>>` (0 heap allocations, 0 dangling references), while lvalue roots continue to be borrowed by pointer.
+    - **Idle-state move constraint**: `FilterStream`, `BatchStream`, and `BufferedPoolStream` support move construction **strictly while idle** (no active `InlinePullDriver` handle and no in-flight buffered slots). Moving an adapter while a pull is suspended or slots are in-flight invokes `fatal_dtor_error(..., Error::busy)`. Move assignment remains deleted on inline-driver adapters.
+    - **Coroutine frame sizing**: Because rvalue pipelines own intermediate `FilterStream` / `BatchStream` stages inline by value, each inline-driver stage contributes `DriverFrameBytes` (default `8 KiB`) to the composed stream object size. Size `CoroFramePool` slots accordingly (or tune `DriverFrameBytes`) when chaining multiple `filter`/`batch` stages inside a single coroutine frame.
+
+

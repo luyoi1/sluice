@@ -28,7 +28,8 @@ enum class HttpMethod : uint8_t {
     unknown = 0u,
     get     = 1u,
     head    = 2u,
-    other   = 3u, // Valid HTTP token method (POST/PUT/DELETE/...) -> 405 Method Not Allowed
+    other   = 3u, // Valid HTTP token method (PUT/DELETE/...) -> 405 Method Not Allowed
+    post    = 4u,
 };
 
 enum class HttpParseStatus : uint8_t {
@@ -37,21 +38,25 @@ enum class HttpParseStatus : uint8_t {
     bad_request         = 2u, // 400 Bad Request
     headers_too_large   = 3u, // 431 Request Header Fields Too Large
     version_unsupported = 4u, // 505 HTTP Version Not Supported
+    payload_too_large   = 5u, // 413 Payload Too Large
 };
 
 struct HttpRequestView {
-    HttpMethod  method = HttpMethod::unknown;
-    uint8_t     http_minor = 1u;     // 0 = HTTP/1.0, 1 = HTTP/1.1
-    bool        keep_alive = false;
-    bool        has_host = false;
-    bool        has_body_hdr = false;
-    uint32_t    conn_slot = 0u;      // 0 .. max_concurrent_conns - 1
-    std::size_t header_bytes = 0u;   // Exact offset past "\r\n\r\n"
-    TextView    raw_method{};
-    TextView    target{};
-    TextView    path{};
-    TextView    query{};
-    TextView    host{};
+    HttpMethod                 method = HttpMethod::unknown;
+    uint8_t                    http_minor = 1u;     // 0 = HTTP/1.0, 1 = HTTP/1.1
+    bool                       keep_alive = false;
+    bool                       has_host = false;
+    bool                       has_body_hdr = false;
+    uint32_t                   conn_slot = 0u;      // 0 .. max_concurrent_conns - 1
+    std::size_t                header_bytes = 0u;   // Exact offset past "\r\n\r\n"
+    TextView                   raw_method{};
+    TextView                   target{};
+    TextView                   path{};
+    TextView                   query{};
+    TextView                   host{};
+    bool                       has_content_length = false;
+    std::size_t                content_length = 0u;
+    cxx::Span<const std::byte> body{};
 };
 
 namespace http_detail {
@@ -267,6 +272,7 @@ namespace http_detail {
     case 400u: return TextView::literal("Bad Request");
     case 404u: return TextView::literal("Not Found");
     case 405u: return TextView::literal("Method Not Allowed");
+    case 413u: return TextView::literal("Payload Too Large");
     case 431u: return TextView::literal("Request Header Fields Too Large");
     case 500u: return TextView::literal("Internal Server Error");
     case 503u: return TextView::literal("Service Unavailable");
@@ -316,7 +322,8 @@ inline void scan_connection_tokens(TextView val, bool& saw_close, bool& saw_keep
     cxx::Span<const std::byte> buf,
     std::size_t max_header_bytes,
     bool allow_keep_alive,
-    HttpRequestView& out_req) noexcept {
+    HttpRequestView& out_req,
+    std::size_t max_body_bytes = 0u) noexcept {
     out_req = HttpRequestView{};
     if (max_header_bytes < 16u) {
         return HttpParseStatus::bad_request;
@@ -379,6 +386,8 @@ inline void scan_connection_tokens(TextView val, bool& saw_close, bool& saw_keep
         out_req.method = HttpMethod::get;
     } else if (out_req.raw_method.equals(TextView::literal("HEAD"))) {
         out_req.method = HttpMethod::head;
+    } else if (out_req.raw_method.equals(TextView::literal("POST"))) {
+        out_req.method = HttpMethod::post;
     } else {
         out_req.method = HttpMethod::other;
     }
@@ -468,17 +477,44 @@ inline void scan_connection_tokens(TextView val, bool& saw_close, bool& saw_keep
             // Anti-smuggling: reject Transfer-Encoding outright.
             out_req.has_body_hdr = true;
             return HttpParseStatus::bad_request;
+        } else if (name.iequals_ascii(TextView::literal("Expect"))) {
+            // Anti-smuggling / anti-half-open-deadlock: reject Expect (incl. 100-continue).
+            return HttpParseStatus::bad_request;
         } else if (name.iequals_ascii(TextView::literal("Content-Length"))) {
-            uint64_t cl = 0u;
-            if (!http_detail::parse_decimal_u64(val, cl) || cl > 0u) {
+            // Anti-smuggling: reject duplicate Content-Length (even if equal or 0).
+            if (out_req.has_content_length) {
                 out_req.has_body_hdr = true;
                 return HttpParseStatus::bad_request;
+            }
+            uint64_t cl = 0u;
+            if (!http_detail::parse_decimal_u64(val, cl) ||
+                cl > static_cast<uint64_t>(~static_cast<std::size_t>(0u))) {
+                out_req.has_body_hdr = true;
+                return HttpParseStatus::bad_request;
+            }
+            out_req.has_content_length = true;
+            out_req.content_length = static_cast<std::size_t>(cl);
+            if (cl > 0u) {
+                out_req.has_body_hdr = true;
             }
         }
     }
 
     if (out_req.http_minor == 1u && !out_req.has_host) {
         return HttpParseStatus::bad_request;
+    }
+
+    // Validate bounded body policy after all headers pass anti-smuggling checks.
+    if (out_req.content_length > 0u) {
+        if (out_req.method == HttpMethod::get || out_req.method == HttpMethod::head) {
+            return HttpParseStatus::bad_request;
+        }
+        if (max_body_bytes == 0u) {
+            return HttpParseStatus::bad_request;
+        }
+        if (out_req.content_length > max_body_bytes) {
+            return HttpParseStatus::payload_too_large;
+        }
     }
 
     out_req.header_bytes = hdr_end;
@@ -655,6 +691,8 @@ struct HttpServerConfig {
     uint64_t       keepalive_idle_ms = 10000u;
     bool           enable_keep_alive = true;
     cxx::LaneClass gate_lane = cxx::LaneClass::fast;
+    std::size_t    max_body_bytes = 0u;     // Default 0 = fail-closed (GET/HEAD bodyless mode)
+    uint64_t       body_timeout_ms = 5000u; // Total budget for reading request body (Slowloris defense)
 };
 
 using HttpHandlerFn = void (*)(const HttpRequestView& req,
@@ -678,7 +716,7 @@ struct MetricsHealthRouter {
                        HttpResponseWriter& res,
                        void* ctx) noexcept {
         auto* self = static_cast<MetricsHealthRouter*>(ctx);
-        if (req.method == HttpMethod::other) {
+        if (req.method != HttpMethod::get && req.method != HttpMethod::head) {
             res.set_status(405u, TextView::literal("Method Not Allowed"));
             res.set_extra_header(TextView::literal("Allow: GET, HEAD"));
             res.set_content_type(TextView::literal("text/plain; charset=utf-8"));
@@ -749,6 +787,14 @@ inline cxx::Span<const std::byte> static_error_response(uint16_t code) noexcept 
                    "Connection: close\r\n\r\n"
                    "bad request\n")
             .as_bytes();
+    case 413u:
+        return TextView::literal(
+                   "HTTP/1.1 413 Payload Too Large\r\n"
+                   "Content-Type: text/plain; charset=utf-8\r\n"
+                   "Content-Length: 18\r\n"
+                   "Connection: close\r\n\r\n"
+                   "payload too large\n")
+            .as_bytes();
     case 431u:
         return TextView::literal(
                    "HTTP/1.1 431 Request Header Fields Too Large\r\n"
@@ -791,13 +837,15 @@ template <AsyncByteStream Stream>
     std::size_t cap,
     std::size_t initial_len,
     bool allow_keep_alive,
+    std::size_t max_body_bytes,
     cxx::coro::CancelToken cancel) noexcept {
     ParsedHeaderOutcome out{};
     std::size_t have = initial_len;
     for (;;) {
         if (have > 0u) {
             const HttpParseStatus ps = parse_http1_request(
-                cxx::Span<const std::byte>(dst_base, have), cap, allow_keep_alive, out.req);
+                cxx::Span<const std::byte>(dst_base, have), cap, allow_keep_alive,
+                out.req, max_body_bytes);
             if (ps != HttpParseStatus::incomplete) {
                 out.status = ps;
                 out.bytes_in_buf = have;
@@ -841,13 +889,15 @@ template <typename Arena, AsyncByteStream Stream>
     std::size_t cap,
     std::size_t initial_len,
     bool allow_keep_alive,
+    std::size_t max_body_bytes,
     cxx::coro::CancelToken cancel) noexcept {
     ParsedHeaderOutcome out{};
     std::size_t have = initial_len;
     for (;;) {
         if (have > 0u) {
             const HttpParseStatus ps = parse_http1_request(
-                cxx::Span<const std::byte>(dst_base, have), cap, allow_keep_alive, out.req);
+                cxx::Span<const std::byte>(dst_base, have), cap, allow_keep_alive,
+                out.req, max_body_bytes);
             if (ps != HttpParseStatus::incomplete) {
                 out.status = ps;
                 out.bytes_in_buf = have;
@@ -973,7 +1023,9 @@ public:
     const std::size_t hdr_cap =                                                                     \
         (cfg_.max_header_bytes < HeaderSlabBytes) ? cfg_.max_header_bytes : HeaderSlabBytes;        \
     if (hdr_cap < 16u || handler_ == nullptr ||                                                     \
-        cfg_.max_concurrent_conns == 0u || conn_slot >= cfg_.max_concurrent_conns) {                \
+        cfg_.max_concurrent_conns == 0u || conn_slot >= cfg_.max_concurrent_conns ||                \
+        (cfg_.max_body_bytes > 0u &&                                                                \
+         (body_slot.data() == nullptr || body_slot.size() < cfg_.max_body_bytes))) {                \
         (void)stream.close();                                                                       \
         co_return cxx::Error::invalid_arg;                                                          \
     }                                                                                               \
@@ -1115,6 +1167,7 @@ public:
         if (pr.status != HttpParseStatus::ok) {                                                     \
             hdr_buf.reset();                                                                        \
             const uint16_t err_code = (pr.status == HttpParseStatus::headers_too_large) ? 431u      \
+                                    : (pr.status == HttpParseStatus::payload_too_large) ? 413u      \
                                     : (pr.status == HttpParseStatus::version_unsupported) ? 505u    \
                                                                                           : 400u;   \
             const cxx::Span<const std::byte> ebuf = http_detail::static_error_response(err_code);   \
@@ -1128,13 +1181,73 @@ public:
         }                                                                                           \
         HttpRequestView req = pr.req;                                                               \
         req.conn_slot = conn_slot;                                                                  \
+        if (req.content_length > 0u) {                                                              \
+            if (req.content_length > body_slot.size() || body_slot.data() == nullptr) {             \
+                hdr_buf.reset();                                                                    \
+                break;                                                                              \
+            }                                                                                       \
+            const std::size_t avail_in_hdr =                                                        \
+                (pr.bytes_in_buf > req.header_bytes) ? (pr.bytes_in_buf - req.header_bytes) : 0u;   \
+            const std::size_t pre_body =                                                            \
+                (avail_in_hdr < req.content_length) ? avail_in_hdr : req.content_length;            \
+            if (pre_body > 0u) {                                                                    \
+                std::memcpy(body_slot.data(), slab + req.header_bytes, pre_body);                   \
+            }                                                                                       \
+            std::size_t body_have = pre_body;                                                       \
+            bool body_ok = true;                                                                    \
+            if (body_have < req.content_length) {                                                   \
+                const uint64_t body_deadline_ns = http_detail::deadline_after_ms_ns(                \
+                    cxx::monotonic_now_ns(), cfg_.body_timeout_ms);                                 \
+                while (body_have < req.content_length) {                                            \
+                    if (stop_tok.valid() && stop_tok.is_cancelled()) {                              \
+                        body_ok = false;                                                            \
+                        break;                                                                      \
+                    }                                                                               \
+                    const uint64_t body_rem_ms = http_detail::remaining_ms_until(body_deadline_ns); \
+                    if (body_rem_ms == 0u) {                                                        \
+                        body_ok = false;                                                            \
+                        break;                                                                      \
+                    }                                                                               \
+                    auto bdst = cxx::Span<std::byte>(                                               \
+                        body_slot.data() + body_have, req.content_length - body_have);              \
+                    auto btr = stream.try_read(bdst);                                               \
+                    std::size_t br = 0u;                                                            \
+                    if (btr.has_value()) {                                                          \
+                        br = *btr;                                                                  \
+                    } else if (btr.error() == cxx::Error::busy) {                                   \
+                        auto bar = co_await net::with_timeout(                                      \
+                            loop, timer_backend, cxx::coro::DurationMs::from_ms(body_rem_ms),       \
+                            stream.async_read(bdst, cxx::coro::CancelToken{}), stop_tok);           \
+                        if (!bar.has_value()) {                                                     \
+                            body_ok = false;                                                        \
+                            break;                                                                  \
+                        }                                                                           \
+                        br = *bar;                                                                  \
+                    } else {                                                                        \
+                        body_ok = false;                                                            \
+                        break;                                                                      \
+                    }                                                                               \
+                    if (br == 0u) {                                                                 \
+                        body_ok = false;                                                            \
+                        break;                                                                      \
+                    }                                                                               \
+                    body_have += br;                                                                \
+                }                                                                                   \
+            }                                                                                       \
+            if (!body_ok) {                                                                         \
+                hdr_buf.reset();                                                                    \
+                break;                                                                              \
+            }                                                                                       \
+            req.body = cxx::Span<const std::byte>(body_slot.data(), req.content_length);            \
+        }                                                                                           \
         HttpResponseWriter writer(inline_response_buf, cfg_.max_response_bytes);                    \
         handler_(req, writer, handler_ctx_);                                                        \
-        const std::size_t extra = (pr.bytes_in_buf > req.header_bytes)                              \
-                                      ? (pr.bytes_in_buf - req.header_bytes)                        \
-                                      : 0u;                                                         \
+        const std::size_t avail_after_hdr =                                                         \
+            (pr.bytes_in_buf > req.header_bytes) ? (pr.bytes_in_buf - req.header_bytes) : 0u;       \
+        const std::size_t extra =                                                                   \
+            (avail_after_hdr > req.content_length) ? (avail_after_hdr - req.content_length) : 0u;   \
         if (extra > 0u && extra <= sizeof(tail_buf) && req.keep_alive && !drain_ref.is_draining()) {\
-            std::memcpy(tail_buf, slab + req.header_bytes, extra);                                  \
+            std::memcpy(tail_buf, slab + req.header_bytes + req.content_length, extra);             \
             tail_len = extra;                                                                       \
         } else {                                                                                    \
             tail_len = 0u;                                                                          \
@@ -1199,7 +1312,8 @@ public:
         TimerBackendT& timer_backend,
         cxx::Span<std::byte> inline_response_buf,
         uint32_t conn_slot = 0u,
-        cxx::coro::CancelToken stop_tok = {}) const noexcept {
+        cxx::coro::CancelToken stop_tok = {},
+        cxx::Span<std::byte> body_slot = {}) const noexcept {
         SLUICE_NET_HTTP_SERVE_BODY(
             stream.async_writev_all(
                 std::allocator_arg, arena, cxx::Span<const IoVec>(iovs, iov_n),
@@ -1207,7 +1321,7 @@ public:
             stream.async_write_all(std::allocator_arg, arena, ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf(
                 std::allocator_arg, arena, stream, slab, hdr_cap, tail_len, allow_ka,
-                cxx::coro::CancelToken{}),
+                cfg_.max_body_bytes, cxx::coro::CancelToken{}),
             http_detail::acquire_header_lease<Arena>(
                 std::allocator_arg, arena, gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap),
                 loop, acq_attrs))
@@ -1225,13 +1339,15 @@ public:
         TimerBackendT& timer_backend,
         cxx::Span<std::byte> inline_response_buf,
         uint32_t conn_slot = 0u,
-        cxx::coro::CancelToken stop_tok = {}) const noexcept {
+        cxx::coro::CancelToken stop_tok = {},
+        cxx::Span<std::byte> body_slot = {}) const noexcept {
         SLUICE_NET_HTTP_SERVE_BODY(
             stream.async_writev_all(
                 cxx::Span<const IoVec>(iovs, iov_n), cxx::coro::CancelToken{}),
             stream.async_write_all(ebuf, cxx::coro::CancelToken{}),
             http_detail::read_headers_into_buf<ConnStream>(
-                stream, slab, hdr_cap, tail_len, allow_ka, cxx::coro::CancelToken{}),
+                stream, slab, hdr_cap, tail_len, allow_ka, cfg_.max_body_bytes,
+                cxx::coro::CancelToken{}),
             http_detail::acquire_header_lease(
                 gate, cfg_.gate_lane, static_cast<int64_t>(hdr_cap), loop, acq_attrs))
     }

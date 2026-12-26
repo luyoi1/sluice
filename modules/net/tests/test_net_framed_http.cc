@@ -1082,6 +1082,449 @@ void test_graceful_drain(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
     }
 }
 
+void test_http_bounded_post_and_anti_smuggling(cxx::Engine& eng, cxx::ByteGate& gate) noexcept {
+    // 1. Unit tests: parse_http1_request bounded POST, fail-closed default, and anti-smuggling rules.
+    {
+        auto parse_mb = [](const char* s, std::size_t max_body, HttpRequestView& req) noexcept {
+            return parse_http1_request(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(s), std::strlen(s)),
+                512u, true, req, max_body);
+        };
+        auto parse_default = [](const char* s, HttpRequestView& req) noexcept {
+            return parse_http1_request(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(s), std::strlen(s)),
+                512u, true, req);
+        };
+
+        HttpRequestView req{};
+        // Default 4-arg overload (max_body_bytes = 0): fail-closed on Content-Length > 0.
+        NET_TEST_CHECK(parse_default(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n", req) ==
+            HttpParseStatus::bad_request);
+        // Zero-length POST is allowed even with max_body_bytes = 0.
+        NET_TEST_CHECK(parse_default(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", req) ==
+            HttpParseStatus::ok);
+        NET_TEST_CHECK(req.method == HttpMethod::post && req.has_content_length &&
+                       req.content_length == 0u);
+
+        // Exact boundary cl == max_body_bytes (64) -> ok; cl == 65 -> 413 payload_too_large.
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n", 64u, req) ==
+            HttpParseStatus::ok);
+        NET_TEST_CHECK(req.method == HttpMethod::post && req.has_content_length &&
+                       req.content_length == 64u);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65\r\n\r\n", 64u, req) ==
+            HttpParseStatus::payload_too_large);
+
+        // Hard reject duplicate Content-Length (including 0+0, equal, and unequal).
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 8\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+
+        // Hard reject Transfer-Encoding (chunked, identity, mixed case, and CL+TE where 400 beats 413).
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\ntransfer-encoding: identity\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+
+        // Hard reject Expect (including Expect: 100-continue).
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nexpect: 100-continue\r\nContent-Length: 999\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+
+        // Strict decimal Content-Length validation.
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5, 5\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1 2\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: \r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "POST /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+
+        // GET and HEAD with Content-Length > 0 rejected even when max_body_bytes > 0.
+        NET_TEST_CHECK(parse_mb(
+            "GET /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+        NET_TEST_CHECK(parse_mb(
+            "HEAD /ingest HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+            64u, req) == HttpParseStatus::bad_request);
+
+        // MetricsHealthRouter still rejects HttpMethod::post with 405 Method Not Allowed.
+        MetricsHealthRouter router{};
+        std::byte rbuf[256]{};
+        HttpRequestView post_req{};
+        post_req.method = HttpMethod::post;
+        post_req.path = TextView::literal("/metrics");
+        HttpResponseWriter w(cxx::Span<std::byte>(rbuf, sizeof(rbuf)));
+        MetricsHealthRouter::handle(post_req, w, &router);
+        NET_TEST_CHECK(w.status_code() == 405u);
+    }
+
+    // 2. Live BasicHttpEndpointServer tests.
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    auto listener = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener.has_value());
+    cxx::EngineRef eng_ref = eng.ref();
+
+    struct EchoCtx {
+        std::atomic<int> calls{0};
+    } ectx{};
+
+    auto echo_handler = +[](const HttpRequestView& req, HttpResponseWriter& res, void* raw) noexcept {
+        auto* c = static_cast<EchoCtx*>(raw);
+        c->calls.fetch_add(1, std::memory_order_relaxed);
+        res.set_status(200u);
+        res.set_content_type(TextView::literal("text/plain"));
+        if (req.method == HttpMethod::post) {
+            (void)res.set_external_body(req.body);
+        } else {
+            (void)res.append_body(TextView::literal("pong"));
+        }
+    };
+
+    auto read_all_response = [&](TcpStream& cli, char* out, std::size_t out_cap) noexcept -> std::size_t {
+        std::size_t off = 0u;
+        while (off < out_cap - 1u) {
+            auto rr = drive_task(loop, tcp_read_some(
+                cli, reinterpret_cast<std::byte*>(out + off), out_cap - 1u - off, {}));
+            if (!rr.has_value() || *rr == 0u) {
+                break;
+            }
+            off += *rr;
+        }
+        out[off] = '\0';
+        return off;
+    };
+
+    // 2a. Default fail-closed (max_body_bytes = 0) rejects POST with Content-Length > 0 as 400.
+    {
+        HttpServerConfig hcfg{};
+        NET_TEST_CHECK(hcfg.max_body_bytes == 0u);
+        hcfg.max_header_bytes = 512u;
+        hcfg.max_response_bytes = 512u;
+        hcfg.header_timeout_ms = 500u;
+        hcfg.write_timeout_ms = 500u;
+        HttpEndpointServer server(hcfg, echo_handler, &ectx);
+
+        TcpStream srv, cli;
+        setup_tcp_pair(loop, *listener, srv, cli);
+        std::byte resp_buf[512]{};
+        ectx.calls.store(0, std::memory_order_relaxed);
+
+        TaskRunner<cxx::Status> srv_task;
+        srv_task.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+
+        const char req_str[] =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n"
+            "Connection: close\r\n\r\nhello";
+        NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_str), sizeof(req_str) - 1u))).has_value());
+
+        char out[512]{};
+        (void)read_all_response(cli, out, sizeof(out));
+        while (!srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        NET_TEST_CHECK(srv_task.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        NET_TEST_CHECK(std::strstr(out, "400 Bad Request") != nullptr);
+        NET_TEST_CHECK(std::strstr(out, "Connection: close") != nullptr);
+        NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 0);
+    }
+
+    // 2b. Bounded POST server (max_body_bytes = 64, body_timeout_ms = 500).
+    {
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 512u;
+        hcfg.max_response_bytes = 512u;
+        hcfg.max_concurrent_conns = 2u;
+        hcfg.max_requests_per_conn = 8u;
+        hcfg.header_timeout_ms = 500u;
+        hcfg.write_timeout_ms = 500u;
+        hcfg.keepalive_idle_ms = 500u;
+        hcfg.enable_keep_alive = true;
+        hcfg.max_body_bytes = 64u;
+        hcfg.body_timeout_ms = 500u;
+        HttpEndpointServer server(hcfg, echo_handler, &ectx);
+
+        std::byte resp_buf[512]{};
+        std::byte body_slot[64]{};
+
+        // Missing or undersized body_slot -> Error::invalid_arg immediately.
+        {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            auto r_empty = drive_task(loop, server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)), 0u));
+            NET_TEST_CHECK(!r_empty.has_value() && r_empty.error() == cxx::Error::invalid_arg);
+            NET_TEST_CHECK(cli.close().has_value());
+
+            setup_tcp_pair(loop, *listener, srv, cli);
+            std::byte small_slot[32]{};
+            auto r_small = drive_task(loop, server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(small_slot, sizeof(small_slot))));
+            NET_TEST_CHECK(!r_small.has_value() && r_small.error() == cxx::Error::invalid_arg);
+            NET_TEST_CHECK(cli.close().has_value());
+            NET_TEST_CHECK(server.active_connections() == 0u);
+        }
+
+        // Coalesced exact-boundary 64-byte POST body.
+        {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            ectx.calls.store(0, std::memory_order_relaxed);
+            TaskRunner<cxx::Status> srv_task;
+            srv_task.start(server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+            char payload64[65]{};
+            for (std::size_t i = 0u; i < 64u; ++i) {
+                payload64[i] = static_cast<char>('A' + (i % 26u));
+            }
+            payload64[64] = '\0';
+            char req_buf[256]{};
+            const int n = std::snprintf(
+                req_buf, sizeof(req_buf),
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n"
+                "Connection: close\r\n\r\n%s", payload64);
+            NET_TEST_CHECK(n > 0);
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_buf),
+                                           static_cast<std::size_t>(n)))).has_value());
+
+            char out[1024]{};
+            (void)read_all_response(cli, out, sizeof(out));
+            while (!srv_task.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            NET_TEST_CHECK(srv_task.take_result().has_value());
+            NET_TEST_CHECK(cli.close().has_value());
+            NET_TEST_CHECK(std::strstr(out, "200 OK") != nullptr);
+            NET_TEST_CHECK(std::strstr(out, payload64) != nullptr);
+            NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 1);
+        }
+
+        // Fragmented POST body across multiple TCP writes.
+        {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            ectx.calls.store(0, std::memory_order_relaxed);
+            TaskRunner<cxx::Status> srv_task;
+            srv_task.start(server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+            const char p1[] = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhel";
+            const char p2[] = "lo-w";
+            const char p3[] = "orld!";
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(p1), sizeof(p1) - 1u))).has_value());
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(p2), sizeof(p2) - 1u))).has_value());
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(p3), sizeof(p3) - 1u))).has_value());
+
+            char out[512]{};
+            (void)read_all_response(cli, out, sizeof(out));
+            while (!srv_task.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            NET_TEST_CHECK(srv_task.take_result().has_value());
+            NET_TEST_CHECK(cli.close().has_value());
+            NET_TEST_CHECK(std::strstr(out, "200 OK") != nullptr);
+            NET_TEST_CHECK(std::strstr(out, "\r\n\r\nhello-world!") != nullptr);
+            NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 1);
+        }
+
+        // Keep-Alive pipelined POST + GET coalesced in a single write (tail_buf split point).
+        {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            ectx.calls.store(0, std::memory_order_relaxed);
+            TaskRunner<cxx::Status> srv_task;
+            srv_task.start(server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+            const char pipe_reqs[] =
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello-pipe!"
+                "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(pipe_reqs), sizeof(pipe_reqs) - 1u))).has_value());
+
+            char out[1024]{};
+            (void)read_all_response(cli, out, sizeof(out));
+            while (!srv_task.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            NET_TEST_CHECK(srv_task.take_result().has_value());
+            NET_TEST_CHECK(cli.close().has_value());
+            const char* first_body = std::strstr(out, "hello-pipe!");
+            NET_TEST_CHECK(first_body != nullptr);
+            NET_TEST_CHECK(std::strstr(out, "Connection: keep-alive") != nullptr);
+            NET_TEST_CHECK(std::strstr(first_body, "Connection: close") != nullptr);
+            NET_TEST_CHECK(std::strstr(first_body, "\r\n\r\npong") != nullptr);
+            NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 2);
+        }
+
+        // 413 Payload Too Large & anti-smuggling over live socket (handler never called).
+        auto run_reject = [&](const char* req_str, const char* expect_status) {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            ectx.calls.store(0, std::memory_order_relaxed);
+            TaskRunner<cxx::Status> srv_task;
+            srv_task.start(server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(req_str),
+                                           std::strlen(req_str)))).has_value());
+            char out[512]{};
+            (void)read_all_response(cli, out, sizeof(out));
+            while (!srv_task.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            NET_TEST_CHECK(srv_task.take_result().has_value());
+            NET_TEST_CHECK(cli.close().has_value());
+            NET_TEST_CHECK(std::strstr(out, expect_status) != nullptr);
+            NET_TEST_CHECK(std::strstr(out, "Connection: close") != nullptr);
+            NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 0);
+        };
+
+        run_reject("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65\r\n\r\n",
+                   "413 Payload Too Large");
+        run_reject("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+                   "400 Bad Request");
+        run_reject("POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+                   "400 Bad Request");
+        run_reject("POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+                   "400 Bad Request");
+        run_reject("GET /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+                   "400 Bad Request");
+
+        // Premature EOF during body disconnects cleanly without calling handler.
+        {
+            TcpStream srv, cli;
+            setup_tcp_pair(loop, *listener, srv, cli);
+            ectx.calls.store(0, std::memory_order_relaxed);
+            TaskRunner<cxx::Status> srv_task;
+            srv_task.start(server.serve_connection(
+                std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+                g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+                0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+            const char trunc_req[] =
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\nshort";
+            NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+                cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(trunc_req),
+                                           sizeof(trunc_req) - 1u))).has_value());
+            NET_TEST_CHECK(cli.shutdown_write().has_value());
+            while (!srv_task.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            NET_TEST_CHECK(srv_task.take_result().has_value());
+            NET_TEST_CHECK(cli.close().has_value());
+            NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 0);
+        }
+    }
+
+    // 2c. Slowloris total body_timeout_ms budget: drip 1 byte every 35ms (never stalling 120ms on a
+    //     single read) -> server MUST disconnect once total budget (~120ms) expires!
+    {
+        HttpServerConfig hcfg{};
+        hcfg.max_header_bytes = 512u;
+        hcfg.max_response_bytes = 512u;
+        hcfg.max_concurrent_conns = 2u;
+        hcfg.header_timeout_ms = 500u;
+        hcfg.write_timeout_ms = 500u;
+        hcfg.max_body_bytes = 64u;
+        hcfg.body_timeout_ms = 120u;
+        HttpEndpointServer server(hcfg, echo_handler, &ectx);
+
+        TcpStream srv, cli;
+        setup_tcp_pair(loop, *listener, srv, cli);
+        std::byte resp_buf[512]{};
+        std::byte body_slot[64]{};
+        ectx.calls.store(0, std::memory_order_relaxed);
+
+        TaskRunner<cxx::Status> srv_task;
+        srv_task.start(server.serve_connection(
+            std::allocator_arg, g_frame_pool, std::move(srv), loop, gate.ref(),
+            g_slab_pool, eng_ref, cxx::Span<std::byte>(resp_buf, sizeof(resp_buf)),
+            0u, cxx::coro::CancelToken{}, cxx::Span<std::byte>(body_slot, sizeof(body_slot))));
+
+        const char hdr[] = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
+        NET_TEST_CHECK(drive_task(loop, cli.async_write_all(
+            cxx::Span<const std::byte>(reinterpret_cast<const std::byte*>(hdr), sizeof(hdr) - 1u))).has_value());
+
+        const uint64_t t0_ns = cxx::monotonic_now_ns();
+        uint64_t next_drip_ns = t0_ns + 35000000ULL;
+        int sent = 0;
+        while (!srv_task.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(10).has_value());
+            const uint64_t now_ns = cxx::monotonic_now_ns();
+            if (sent < 9 && now_ns >= next_drip_ns) {
+                const std::byte ch = std::byte{'x'};
+                (void)cli.try_write(cxx::Span<const std::byte>(&ch, 1u));
+                ++sent;
+                next_drip_ns = now_ns + 35000000ULL;
+            }
+        }
+        const uint64_t elapsed_ms = (cxx::monotonic_now_ns() - t0_ns) / 1000000ULL;
+        NET_TEST_CHECK(srv_task.take_result().has_value());
+        NET_TEST_CHECK(cli.close().has_value());
+        NET_TEST_CHECK(ectx.calls.load(std::memory_order_relaxed) == 0);
+        // Total budget is 120ms; dripping 9 bytes * 35ms would take >315ms if reset per read.
+        NET_TEST_CHECK(elapsed_ms >= 80u && elapsed_ms < 280u);
+        NET_TEST_CHECK(g_slab_pool.in_use() == 0u);
+        NET_TEST_CHECK(gate.stats()->used_bytes == 0);
+    }
+
+    (void)listener->close();
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -1166,6 +1609,11 @@ int main() {
     std::fprintf(stderr, "[framed_http] graceful drain\n");
     std::fflush(stderr);
     test_graceful_drain(*eng, *gate);
+
+    // Bounded POST, fail-closed default, anti-smuggling, 413, pipelining, Slowloris body_timeout_ms (v1.7.0)
+    std::fprintf(stderr, "[framed_http] bounded POST & anti-smuggling\n");
+    std::fflush(stderr);
+    test_http_bounded_post_and_anti_smuggling(*eng, *gate);
 
     std::printf("test_net_framed_http PASS\n");
     return 0;

@@ -336,6 +336,7 @@ struct NetLoopStats {
     uint64_t cq_events_drained = 0u;        // events drained from CoroCqDispatcher in poll_once()
     uint64_t resume_nodes_drained = 0u;     // cross-thread NetResumeNodes drained on T_reactor
     uint64_t epoll_ctl_calls = 0u;          // total epoll_ctl syscalls on Linux epoll backend
+    uint64_t kevent_changelist_ops = 0u;    // total kevent changelist operations on macOS/BSD kqueue backend
 };
 
 struct SocketResult {

@@ -940,6 +940,132 @@ void test_epoll_keeps_disarmed_slot_registered() noexcept {
 }
 #endif
 
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+void test_kqueue_persistent_ev_clear_and_eof_drain() noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    NET_TEST_CHECK(Reactor::backend_kind() == ReactorBackendKind::kqueue);
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    auto ep = lres->local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    // 1. 32 concurrent connections doing 16 request-response rounds each:
+    //    verify >=90% kevent_changelist_ops reduction (0 steady-state changelist ops!).
+    constexpr int kConns = 32;
+    constexpr int kRounds = 16;
+    TcpStream srvs[kConns]{};
+    TcpStream clis[kConns]{};
+    for (int i = 0; i < kConns; ++i) {
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+        acc_r.start(accept_one(*lres));
+        con_r.start(connect_one(loop, *ep));
+        while (!acc_r.is_done() || !con_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto sr = acc_r.take_result();
+        auto cr = con_r.take_result();
+        NET_TEST_CHECK(sr.has_value() && cr.has_value());
+        srvs[i] = std::move(*sr);
+        clis[i] = std::move(*cr);
+    }
+
+    // Warm up round 0 so lazy EV_ADD|EV_ENABLE|EV_CLEAR registration completes on all sockets.
+    for (int round = 0; round < kRounds; ++round) {
+        const uint64_t cl_before = loop.stats()->kevent_changelist_ops;
+        for (int i = 0; i < kConns; ++i) {
+            std::byte tx[16]{};
+            std::byte rx[16]{};
+            std::memset(tx, static_cast<int>((round * 31 + i) & 0xFF), sizeof(tx));
+            TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
+            rd_r.start(read_exact_coro(srvs[i], rx, sizeof(rx)));
+            auto wr = drive_task(loop, write_all_coro(clis[i], tx, sizeof(tx)));
+            NET_TEST_CHECK(wr.has_value() && *wr == sizeof(tx));
+            while (!rd_r.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            auto rr = rd_r.take_result();
+            NET_TEST_CHECK(rr.has_value() && *rr == sizeof(rx));
+            NET_TEST_CHECK(std::memcmp(tx, rx, sizeof(tx)) == 0);
+        }
+        if (round >= 1) {
+            // Steady-state I/O after lazy registration MUST emit 0 kevent changelist ops!
+            NET_TEST_CHECK(loop.stats()->kevent_changelist_ops == cl_before);
+        }
+    }
+
+    // Total changelist ops across 32 connections * 16 rounds = 512 round-trips must be
+    // reduced by >=90% compared to per-I/O EV_DISPATCH (>= 1024 ops).
+    const uint64_t total_cl_before_close = loop.stats()->kevent_changelist_ops;
+    NET_TEST_CHECK(total_cl_before_close <= static_cast<uint64_t>(kConns * 2 + 4));
+
+    // 2. EV_EOF drain-before-EOF: write 256 bytes + close peer, drain in 32-byte chunks before EOF.
+    {
+        std::byte payload[256]{};
+        for (std::size_t i = 0u; i < sizeof(payload); ++i) {
+            payload[i] = static_cast<std::byte>((i * 13u + 7u) & 0xFFu);
+        }
+        auto wr = drive_task(loop, write_all_coro(clis[0], payload, sizeof(payload)));
+        NET_TEST_CHECK(wr.has_value() && *wr == sizeof(payload));
+        NET_TEST_CHECK(clis[0].close().has_value());
+
+        std::byte got[256]{};
+        std::size_t off = 0u;
+        while (off < sizeof(got)) {
+            const std::size_t want = (sizeof(got) - off < 32u) ? (sizeof(got) - off) : 32u;
+            auto rr = drive_task(loop, read_some(srvs[0], got + off, want));
+            NET_TEST_CHECK(rr.has_value() && *rr > 0u);
+            off += *rr;
+        }
+        NET_TEST_CHECK(std::memcmp(got, payload, sizeof(payload)) == 0);
+        std::byte eof_buf[8]{};
+        auto eof = drive_task(loop, read_some(srvs[0], eof_buf, sizeof(eof_buf)));
+        NET_TEST_CHECK(eof.has_value() && *eof == 0u);
+    }
+
+    // 3. suspend_read / resume_read preserves cached EV_CLEAR edges with 0 changelist ops.
+    {
+        const uint64_t cl_susp = loop.stats()->kevent_changelist_ops;
+        std::byte rbuf[64]{};
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_r;
+        rd_r.start(read_some(srvs[1], rbuf, sizeof(rbuf)));
+        NET_TEST_CHECK(!rd_r.is_done());
+
+        NET_TEST_CHECK(loop.reactor().suspend_read(srvs[1].slot_index(), srvs[1].slot_generation()).has_value());
+        std::byte msg[64]{};
+        std::memset(msg, 0xA5, sizeof(msg));
+        auto wr = drive_task(loop, write_all_coro(clis[1], msg, sizeof(msg)));
+        NET_TEST_CHECK(wr.has_value() && *wr == sizeof(msg));
+        (void)loop.poll_once(5);
+        NET_TEST_CHECK(!rd_r.is_done());
+
+        NET_TEST_CHECK(loop.reactor().resume_read(srvs[1].slot_index(), srvs[1].slot_generation()).has_value());
+        while (!rd_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto rr = rd_r.take_result();
+        NET_TEST_CHECK(rr.has_value() && *rr == sizeof(msg));
+        NET_TEST_CHECK(std::memcmp(rbuf, msg, sizeof(msg)) == 0);
+        NET_TEST_CHECK(loop.stats()->kevent_changelist_ops == cl_susp);
+    }
+
+    for (int i = 0; i < kConns; ++i) {
+        if (clis[i].valid()) {
+            NET_TEST_CHECK(clis[i].close().has_value());
+        }
+        if (srvs[i].valid()) {
+            NET_TEST_CHECK(srvs[i].close().has_value());
+        }
+    }
+    NET_TEST_CHECK(lres->close().has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -977,6 +1103,9 @@ int main() {
 #if defined(__linux__)
     std::fprintf(stderr, "  [13/13] epoll_keeps_disarmed_slot_registered\n");
     test_epoll_keeps_disarmed_slot_registered();
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    std::fprintf(stderr, "  [13/13] kqueue_persistent_ev_clear_and_eof_drain\n");
+    test_kqueue_persistent_ev_clear_and_eof_drain();
 #endif
     std::printf("test_net_kqueue_unit PASS (%s)\n", Reactor::backend_name());
     return 0;

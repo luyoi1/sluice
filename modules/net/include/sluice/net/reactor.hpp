@@ -317,6 +317,7 @@ private:
     void strip_slot_changes(uint64_t target_udata) noexcept;
     void flush_changelist() noexcept;
     void dispatch_ready_event(uint32_t slot_idx, uint32_t gen, int32_t filter, uint32_t flags) noexcept;
+    void dispatch_kqueue_event(uint32_t slot_idx, uint32_t gen, int32_t filter, uint32_t flags, intptr_t data) noexcept;
     void handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept;
     void handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept;
     void complete_op_won_by_reactor(FdSlot& slot, IoOpNode* op, bool is_read,
@@ -372,6 +373,7 @@ private:
     std::atomic<uint64_t>    cq_events_drained_{0u};
     std::atomic<uint64_t>    resume_nodes_drained_{0u};
     std::atomic<uint64_t>    epoll_ctl_calls_{0u};
+    std::atomic<uint64_t>    kevent_changelist_ops_{0u};
 };
 
 } // namespace net

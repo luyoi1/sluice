@@ -68,6 +68,7 @@ struct IocpSlotState {
     uint8_t         inflight_mask = 0u;
     bool            closing = false;
     bool            wait_writable_armed = false;
+    uint32_t        wait_writable_pos = kInvalidSlot;
     SOCKET          closing_sock = INVALID_SOCKET;
 };
 
@@ -203,6 +204,7 @@ struct ReactorBackend {
     IocpSlotState*            slot_states = nullptr;
     uint32_t                  draining_slots = 0u;
     uint32_t                  wait_writable_count = 0u;
+    uint32_t*                 wait_writable_active = nullptr;
     WSAPOLLFD*                writable_pfds = nullptr;
     uint32_t*                 writable_slots = nullptr;
     OVERLAPPED_ENTRY          entries[kPollEventBatchSize]{};
@@ -954,31 +956,64 @@ void handle_iocp_entry(Reactor& r, ReactorBackend& b, const OVERLAPPED_ENTRY& en
     }
 }
 
+inline void add_wait_writable_slot(ReactorBackend& b, uint32_t slot_idx) noexcept {
+    IocpSlotState& islot = b.slot_states[slot_idx];
+    if (islot.wait_writable_armed) {
+        return;
+    }
+    const uint32_t pos = b.wait_writable_count;
+    b.wait_writable_active[pos] = slot_idx;
+    islot.wait_writable_pos = pos;
+    islot.wait_writable_armed = true;
+    b.wait_writable_count = pos + 1u;
+}
+
+inline void remove_wait_writable_slot(ReactorBackend& b, uint32_t slot_idx) noexcept {
+    IocpSlotState& islot = b.slot_states[slot_idx];
+    if (!islot.wait_writable_armed) {
+        islot.wait_writable_pos = kInvalidSlot;
+        return;
+    }
+    const uint32_t pos = islot.wait_writable_pos;
+    islot.wait_writable_armed = false;
+    islot.wait_writable_pos = kInvalidSlot;
+    if (b.wait_writable_count == 0u || pos >= b.wait_writable_count) {
+        return;
+    }
+    const uint32_t last_idx = b.wait_writable_count - 1u;
+    if (pos != last_idx) {
+        const uint32_t moved_slot = b.wait_writable_active[last_idx];
+        b.wait_writable_active[pos] = moved_slot;
+        b.slot_states[moved_slot].wait_writable_pos = pos;
+    }
+    b.wait_writable_count = last_idx;
+}
+
 std::size_t poll_wait_writable_nonblock(Reactor& r, ReactorBackend& b) noexcept {
     if (b.wait_writable_count == 0u) {
         return 0u;
     }
     FdSlot* const slots = ReactorAccess::slots(r);
     ULONG nfds = 0u;
-    for (uint32_t i = 0u; i < b.cap; ++i) {
-        IocpSlotState& islot = b.slot_states[i];
-        if (!islot.wait_writable_armed) {
-            continue;
-        }
-        FdSlot& slot = slots[i];
-        if ((slot.flags & kSlotInUse) == 0u || !is_valid_socket(slot.fd) || slot.write_op == nullptr) {
-            islot.wait_writable_armed = false;
-            if (b.wait_writable_count > 0u) {
-                --b.wait_writable_count;
-            }
+    uint32_t idx = 0u;
+    while (idx < b.wait_writable_count) {
+        const uint32_t sidx = b.wait_writable_active[idx];
+        IocpSlotState& islot = b.slot_states[sidx];
+        FdSlot& slot = slots[sidx];
+        if (!islot.wait_writable_armed ||
+            (slot.flags & kSlotInUse) == 0u ||
+            !is_valid_socket(slot.fd) ||
+            slot.write_op == nullptr) {
+            remove_wait_writable_slot(b, sidx);
             continue;
         }
         WSAPOLLFD& pfd = b.writable_pfds[nfds];
         pfd.fd = to_sock(slot.fd);
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        b.writable_slots[nfds] = i;
+        b.writable_slots[nfds] = sidx;
         ++nfds;
+        ++idx;
     }
     if (nfds == 0u) {
         return 0u;
@@ -1018,20 +1053,14 @@ std::size_t poll_wait_writable_nonblock(Reactor& r, ReactorBackend& b) noexcept 
         IocpOpContext& ctx = islot.write_ctx;
         IoOpNode* const op = ctx.op;
         if (op == nullptr) {
-            islot.wait_writable_armed = false;
-            if (b.wait_writable_count > 0u) {
-                --b.wait_writable_count;
-            }
+            remove_wait_writable_slot(b, sidx);
             continue;
         }
         uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
         if (op->state.compare_exchange_strong(
                 expected, static_cast<uint8_t>(IoOpState::completed),
                 std::memory_order_acq_rel, std::memory_order_acquire)) {
-            islot.wait_writable_armed = false;
-            if (b.wait_writable_count > 0u) {
-                --b.wait_writable_count;
-            }
+            remove_wait_writable_slot(b, sidx);
             unlink_slot_op_if_matching(r, sidx, ctx.op_gen, op);
             ctx.op = nullptr;
             op->cancel_reg.unregister();
@@ -1081,10 +1110,13 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
 
     b->cap = cap;
     b->slot_states = new (std::nothrow) IocpSlotState[cap]{};
+    b->wait_writable_active = new (std::nothrow) uint32_t[cap]{};
     b->writable_pfds = new (std::nothrow) WSAPOLLFD[cap]{};
     b->writable_slots = new (std::nothrow) uint32_t[cap]{};
-    if (b->slot_states == nullptr || b->writable_pfds == nullptr || b->writable_slots == nullptr) {
+    if (b->slot_states == nullptr || b->wait_writable_active == nullptr ||
+        b->writable_pfds == nullptr || b->writable_slots == nullptr) {
         delete[] b->slot_states;
+        delete[] b->wait_writable_active;
         delete[] b->writable_pfds;
         delete[] b->writable_slots;
         delete b;
@@ -1093,6 +1125,7 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
     }
 
     for (uint32_t i = 0u; i < cap; ++i) {
+        b->slot_states[i].wait_writable_pos = kInvalidSlot;
         b->slot_states[i].read_ctx.slot_idx = i;
         b->slot_states[i].read_ctx.dir = IocpDir::read;
         b->slot_states[i].read_ctx.accept_sock = INVALID_SOCKET;
@@ -1105,6 +1138,7 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
     if (!load_mswsock_extensions(b->fn_accept_ex, b->fn_connect_ex,
                                  b->fn_get_accept_ex_sockaddrs, ext_err)) {
         delete[] b->slot_states;
+        delete[] b->wait_writable_active;
         delete[] b->writable_pfds;
         delete[] b->writable_slots;
         delete b;
@@ -1116,6 +1150,7 @@ cxx::Status backend_init(Reactor& /*r*/, uint32_t cap,
     if (iocp == nullptr) {
         const DWORD err = ::GetLastError();
         delete[] b->slot_states;
+        delete[] b->wait_writable_active;
         delete[] b->writable_pfds;
         delete[] b->writable_slots;
         delete b;
@@ -1263,7 +1298,9 @@ void backend_destroy(Reactor& r, ReactorBackend* backend,
             backend->iocp = nullptr;
         }
         if (!leaked_for_inflight_irp) {
+            backend->wait_writable_count = 0u;
             delete[] backend->slot_states;
+            delete[] backend->wait_writable_active;
             delete[] backend->writable_pfds;
             delete[] backend->writable_slots;
             delete backend;
@@ -1293,9 +1330,9 @@ cxx::Status backend_on_register_fd(Reactor& /*r*/, ReactorBackend* b,
         return (err == ERROR_NOT_ENOUGH_MEMORY) ? cxx::Error::no_mem : cxx::Error::invalid_arg;
     }
     IocpSlotState& islot = b->slot_states[slot_idx];
+    remove_wait_writable_slot(*b, slot_idx);
     islot.inflight_mask = 0u;
     islot.closing = false;
-    islot.wait_writable_armed = false;
     islot.closing_sock = INVALID_SOCKET;
     islot.read_ctx.op = nullptr;
     islot.read_ctx.kernel_inflight = false;
@@ -1375,10 +1412,7 @@ cxx::Status backend_close_fd(Reactor& r, ReactorBackend* b, uint32_t slot_idx, u
     ReactorAccess::sub_active_fds(r, uint32_t{1u});
 
     if (islot.wait_writable_armed) {
-        islot.wait_writable_armed = false;
-        if (b->wait_writable_count > 0u) {
-            --b->wait_writable_count;
-        }
+        remove_wait_writable_slot(*b, slot_idx);
         islot.write_ctx.op = nullptr;
     }
 
@@ -1658,8 +1692,7 @@ bool backend_arm_op(Reactor& r, ReactorBackend* b,
                 return false;
             }
         }
-        islot.wait_writable_armed = true;
-        ++b->wait_writable_count;
+        add_wait_writable_slot(*b, slot_idx);
         return true;
     }
 
@@ -1727,10 +1760,7 @@ std::size_t backend_drain_cancel_list(Reactor& r, ReactorBackend* b, IoOpNode* f
 
         // Wait-writable has no kernel IRP in flight.
         if (op->kind == IoOpKind::wait_writable && islot.wait_writable_armed && ctx.op == op) {
-            islot.wait_writable_armed = false;
-            if (b->wait_writable_count > 0u) {
-                --b->wait_writable_count;
-            }
+            remove_wait_writable_slot(*b, op->slot_idx);
             ctx.op = nullptr;
             unlink_slot_op_if_matching(r, op->slot_idx, op->slot_gen, op);
             op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);

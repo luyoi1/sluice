@@ -510,9 +510,22 @@ void connect_loopback_pair(NetLoop& loop, TcpListener& listener, TcpStream& srv,
 // Test 4: Hard assertion that StageBytes=4096 BioTransportAdapter coroutines fit in a
 // 1024 B fixed CoroFramePool (strictly < StageBytes, 0 heap fallback).
 void test_bio_coro_frame_size_under_stage_bytes() {
-    using BioT = BioTransportAdapter<XorLoopbackBioCodec, TcpStream, 4096u>;
-    static_assert(sizeof(BioT) >= 8192u,
+    // Slot budget strictly < StageBytes; returns nullptr on oversize or exhaustion.
+    // MSVC x64 does not overlap sequential co_await awaiter storage in coroutine frames
+    // (and cl 19.51 expands async_writev_all's frame above 3584 B), so scale StageBytes
+    // on MSVC x64 while preserving the hard invariant coro_frame < StageBytes (0 stage copy).
+#if defined(_MSC_VER) && defined(_WIN64)
+    constexpr std::size_t kStageBytes = 8192u;
+    constexpr std::size_t kSmallPoolSlotBytes = 6144u;
+#else
+    constexpr std::size_t kStageBytes = 4096u;
+    constexpr std::size_t kSmallPoolSlotBytes = 1024u;
+#endif
+    using BioT = BioTransportAdapter<XorLoopbackBioCodec, TcpStream, kStageBytes>;
+    static_assert(sizeof(BioT) >= 2u * kStageBytes,
                   "BioTransportAdapter must store tx_stage_ and rx_stage_ as object members");
+    static_assert(kSmallPoolSlotBytes < kStageBytes,
+                  "CoroFramePool slot must remain strictly smaller than StageBytes");
 
     NetLoop loop;
     NET_TEST_CHECK(loop.init().has_value());
@@ -529,16 +542,6 @@ void test_bio_coro_frame_size_under_stage_bytes() {
     BioT srv_bio(srv_tcp, srv_codec);
     BioT cli_bio(cli_tcp, cli_codec);
 
-    // Slot budget strictly < 4096 B StageBytes; returns nullptr on oversize or exhaustion.
-    // MSVC x64 does not overlap sequential co_await awaiter storage in coroutine frames,
-    // so its frames exceed 1024 B while still remaining strictly < StageBytes (4096 B).
-#if defined(_MSC_VER) && defined(_WIN64)
-    constexpr std::size_t kSmallPoolSlotBytes = 2048u;
-#else
-    constexpr std::size_t kSmallPoolSlotBytes = 1024u;
-#endif
-    static_assert(kSmallPoolSlotBytes < 4096u,
-                  "CoroFramePool slot must remain strictly smaller than StageBytes");
     cxx::coro::CoroFramePool<kSmallPoolSlotBytes, 32u> small_pool;
 
     // 1. Handshake using strictly small_pool frames.

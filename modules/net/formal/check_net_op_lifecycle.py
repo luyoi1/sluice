@@ -1992,6 +1992,401 @@ def run_uring_futex_wait_bfs(mutation: str = "none") -> tuple[bool, Optional[str
     return True, None, len(visited), transitions
 
 
+# --- Model E1: macOS/BSD kqueue Persistent EV_CLEAR + EV_EOF drain + suspend/resume ---
+@dataclass(frozen=True)
+class KqueuePersistentEvClearState:
+    kq_registered: bool = False        # Lazy EV_ADD | EV_ENABLE | EV_CLEAR registered
+    kq_deleted: bool = False           # EV_DELETE emitted on close_fd
+    fd_closed: bool = False
+    kernel_buf: int = 0                # Unread chunks in socket receive buffer (0..2)
+    peer_eof: bool = False             # Peer sent FIN (EV_EOF)
+    edge_latched_read: bool = False    # Pending EVFILT_READ edge in kqueue
+    edge_latched_eof: bool = False     # Pending EV_EOF flag on EVFILT_READ
+    cached_read_ready: bool = False    # FdSlot::reserved[0] & kKqEdgeReadReady
+    cached_read_eof: bool = False      # FdSlot::reserved[0] & kKqEdgeReadEof
+    op_armed: bool = False
+    read_suspended: bool = False
+    did_suspend: bool = False
+    peer_sent: bool = False
+    poll_sleeping: bool = False
+    changelist_ops: int = 0            # Total kevent changelist ops emitted (steady-state must stay <= 1 before close)
+    # Violation latches
+    lost_partial_read: bool = False
+    lost_arm_cached_edge: bool = False
+    lost_suspend_edge: bool = False
+    lost_resume_edge: bool = False
+    dropped_data_on_eof: bool = False
+
+
+def run_kqueue_persistent_ev_clear_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for macOS/BSD kqueue lazy persistent EV_ADD|EV_ENABLE|EV_CLEAR,
+    FdSlot::reserved[0] edge caching, EV_EOF drain-before-EOF, suspend_read/resume_read,
+    close_fd EV_DELETE, and steady-state zero-changelist invariant."""
+    init = KqueuePersistentEvClearState()
+    q: collections.deque[KqueuePersistentEvClearState] = collections.deque([init])
+    visited: set[KqueuePersistentEvClearState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant 1: KqueueEvClearNoLostReadOnPartialDrain
+        if s.lost_partial_read or (
+            s.poll_sleeping and s.op_armed and not s.read_suspended and s.kernel_buf > 0 and not s.edge_latched_read
+        ):
+            return False, "KqueueEvClearNoLostReadOnPartialDrain", len(visited), transitions
+        # Invariant 2: KqueueEvClearArmUsesCachedEdge
+        if s.lost_arm_cached_edge:
+            return False, "KqueueEvClearArmUsesCachedEdge", len(visited), transitions
+        # Invariant 3: KqueueEvClearNoLostEdgeDuringSuspend
+        if s.lost_suspend_edge:
+            return False, "KqueueEvClearNoLostEdgeDuringSuspend", len(visited), transitions
+        # Invariant 4: KqueueEvClearResumeChecksCachedEdge
+        if s.lost_resume_edge:
+            return False, "KqueueEvClearResumeChecksCachedEdge", len(visited), transitions
+        # Invariant 5: KqueueEvClearDrainBeforeEof
+        if s.dropped_data_on_eof:
+            return False, "KqueueEvClearDrainBeforeEof", len(visited), transitions
+        # Invariant 6: KqueueEvClearDeleteOnClose
+        if s.fd_closed and s.kq_registered and not s.kq_deleted:
+            return False, "KqueueEvClearDeleteOnClose", len(visited), transitions
+        # Invariant 7: KqueueEvClearSteadyStateZeroChangelist
+        if not s.fd_closed and s.changelist_ops > 1:
+            return False, "KqueueEvClearSteadyStateZeroChangelist", len(visited), transitions
+
+        next_states: list[KqueuePersistentEvClearState] = []
+
+        # Transition 1: Peer sends 2 chunks of data (sets EVFILT_READ edge if registered)
+        if not s.fd_closed and not s.peer_sent and not s.peer_eof:
+            next_states.append(KqueuePersistentEvClearState(**{
+                **s.__dict__,
+                "kernel_buf": 2,
+                "peer_sent": True,
+                "edge_latched_read": s.kq_registered,
+            }))
+
+        # Transition 2: Peer closes write side (FIN -> EV_EOF with remaining kernel_buf as ev.data)
+        if not s.fd_closed and not s.peer_eof:
+            next_states.append(KqueuePersistentEvClearState(**{
+                **s.__dict__,
+                "peer_eof": True,
+                "edge_latched_read": s.edge_latched_read or (s.kq_registered and s.kernel_buf > 0),
+                "edge_latched_eof": s.kq_registered,
+            }))
+
+        # Transition 3: kevent() delivers EV_CLEAR event (resets kernel edge latch)
+        if not s.fd_closed and s.kq_registered and (s.edge_latched_read or s.edge_latched_eof):
+            ev_read = s.edge_latched_read
+            ev_eof = s.edge_latched_eof
+            ev_data = s.kernel_buf
+
+            new_cached_read = s.cached_read_ready
+            new_cached_eof = s.cached_read_eof
+            lost_susp = False
+
+            if ev_eof:
+                new_cached_eof = True
+                if ev_data > 0:
+                    if s.read_suspended and mutation == "kqueue_ev_clear_drop_edge_during_suspend":
+                        lost_susp = True
+                    else:
+                        new_cached_read = True
+            elif ev_read:
+                if s.read_suspended and mutation == "kqueue_ev_clear_drop_edge_during_suspend":
+                    lost_susp = True
+                else:
+                    new_cached_read = True
+
+            if s.op_armed and not s.read_suspended and (new_cached_read or new_cached_eof):
+                if ev_eof and s.kernel_buf > 0 and mutation == "kqueue_ev_clear_eof_drops_buffered_data":
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "edge_latched_read": False,
+                        "edge_latched_eof": False,
+                        "cached_read_ready": False,
+                        "cached_read_eof": True,
+                        "op_armed": False,
+                        "poll_sleeping": False,
+                        "dropped_data_on_eof": True,
+                    }))
+                elif s.kernel_buf > 0:
+                    rem = s.kernel_buf - 1
+                    if rem > 0 and mutation == "kqueue_ev_clear_clear_edge_on_partial_read":
+                        next_states.append(KqueuePersistentEvClearState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "edge_latched_read": False,
+                            "edge_latched_eof": False,
+                            "cached_read_ready": False,
+                            "cached_read_eof": new_cached_eof,
+                            "op_armed": False,
+                            "poll_sleeping": False,
+                            "lost_partial_read": True,
+                        }))
+                    else:
+                        next_states.append(KqueuePersistentEvClearState(**{
+                            **s.__dict__,
+                            "kernel_buf": rem,
+                            "edge_latched_read": False,
+                            "edge_latched_eof": False,
+                            "cached_read_ready": True if rem > 0 else False,
+                            "cached_read_eof": new_cached_eof,
+                            "op_armed": False,
+                            "poll_sleeping": False,
+                            "lost_suspend_edge": s.lost_suspend_edge or lost_susp,
+                        }))
+                elif new_cached_eof:
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "edge_latched_read": False,
+                        "edge_latched_eof": False,
+                        "cached_read_ready": False,
+                        "cached_read_eof": True,
+                        "op_armed": False,
+                        "poll_sleeping": False,
+                    }))
+                else:
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "edge_latched_read": False,
+                        "edge_latched_eof": False,
+                        "cached_read_ready": False,
+                        "cached_read_eof": new_cached_eof,
+                        "poll_sleeping": False,
+                    }))
+            else:
+                next_states.append(KqueuePersistentEvClearState(**{
+                    **s.__dict__,
+                    "edge_latched_read": False,
+                    "edge_latched_eof": False,
+                    "cached_read_ready": new_cached_read,
+                    "cached_read_eof": new_cached_eof,
+                    "poll_sleeping": False,
+                    "lost_suspend_edge": s.lost_suspend_edge or lost_susp,
+                }))
+
+        # Transition 4: arm_op() (lazy EV_ADD|EV_ENABLE|EV_CLEAR on first arm; 0 changelist ops thereafter)
+        if not s.fd_closed and not s.op_armed and not s.poll_sleeping:
+            if not s.kq_registered:
+                next_states.append(KqueuePersistentEvClearState(**{
+                    **s.__dict__,
+                    "kq_registered": True,
+                    "op_armed": True,
+                    "read_suspended": False,
+                    "edge_latched_read": s.kernel_buf > 0,
+                    "edge_latched_eof": s.peer_eof,
+                    "changelist_ops": s.changelist_ops + 1,
+                }))
+            else:
+                extra_cl = 1 if mutation == "kqueue_ev_clear_rearm_every_io" else 0
+                if s.cached_read_ready or s.cached_read_eof:
+                    if mutation == "kqueue_ev_clear_skip_edge_cache_on_arm":
+                        next_states.append(KqueuePersistentEvClearState(**{
+                            **s.__dict__,
+                            "op_armed": True,
+                            "read_suspended": False,
+                            "changelist_ops": s.changelist_ops + extra_cl,
+                            "lost_arm_cached_edge": True,
+                        }))
+                    elif s.kernel_buf > 0:
+                        rem = s.kernel_buf - 1
+                        if rem > 0 and mutation == "kqueue_ev_clear_clear_edge_on_partial_read":
+                            next_states.append(KqueuePersistentEvClearState(**{
+                                **s.__dict__,
+                                "kernel_buf": rem,
+                                "cached_read_ready": False,
+                                "read_suspended": False,
+                                "changelist_ops": s.changelist_ops + extra_cl,
+                                "lost_partial_read": True,
+                            }))
+                        else:
+                            next_states.append(KqueuePersistentEvClearState(**{
+                                **s.__dict__,
+                                "kernel_buf": rem,
+                                "cached_read_ready": True if rem > 0 else False,
+                                "read_suspended": False,
+                                "changelist_ops": s.changelist_ops + extra_cl,
+                            }))
+                    elif s.cached_read_eof:
+                        next_states.append(KqueuePersistentEvClearState(**{
+                            **s.__dict__,
+                            "read_suspended": False,
+                            "changelist_ops": s.changelist_ops + extra_cl,
+                        }))
+                    else:
+                        next_states.append(KqueuePersistentEvClearState(**{
+                            **s.__dict__,
+                            "cached_read_ready": False,
+                            "op_armed": True,
+                            "read_suspended": False,
+                            "changelist_ops": s.changelist_ops + extra_cl,
+                        }))
+                else:
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "op_armed": True,
+                        "read_suspended": False,
+                        "changelist_ops": s.changelist_ops + extra_cl,
+                    }))
+
+        # Transition 5: suspend_read() (0 changelist ops; keeps EV_CLEAR registered)
+        if not s.fd_closed and not s.read_suspended and not s.did_suspend and not s.poll_sleeping:
+            next_states.append(KqueuePersistentEvClearState(**{
+                **s.__dict__,
+                "read_suspended": True,
+                "did_suspend": True,
+            }))
+
+        # Transition 6: resume_read() checks cached edge bits
+        if not s.fd_closed and s.read_suspended and not s.poll_sleeping:
+            if s.op_armed and (s.cached_read_ready or s.cached_read_eof):
+                if mutation == "kqueue_ev_clear_no_dispatch_on_resume":
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "lost_resume_edge": True,
+                    }))
+                elif s.kernel_buf > 0:
+                    rem = s.kernel_buf - 1
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "kernel_buf": rem,
+                        "cached_read_ready": True if rem > 0 else False,
+                        "op_armed": False,
+                    }))
+                else:
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "read_suspended": False,
+                        "op_armed": False,
+                    }))
+            else:
+                next_states.append(KqueuePersistentEvClearState(**{
+                    **s.__dict__,
+                    "read_suspended": False,
+                }))
+
+        # Transition 7: Reactor sleeps in kevent() when armed and no cached/latched edge
+        if not s.fd_closed and s.kq_registered and s.op_armed and not s.poll_sleeping:
+            if not s.edge_latched_read and not s.edge_latched_eof:
+                if not s.read_suspended and not s.cached_read_ready and not s.cached_read_eof:
+                    next_states.append(KqueuePersistentEvClearState(**{
+                        **s.__dict__,
+                        "poll_sleeping": True,
+                    }))
+
+        # Transition 8: close_fd() emits EV_DELETE for registered filters and clears edge cache
+        if not s.fd_closed and not s.poll_sleeping and s.kq_registered:
+            do_del = (mutation != "kqueue_ev_clear_skip_delete_on_close")
+            next_states.append(KqueuePersistentEvClearState(**{
+                **s.__dict__,
+                "fd_closed": True,
+                "kq_deleted": do_del,
+                "op_armed": False,
+                "cached_read_ready": False,
+                "cached_read_eof": False,
+                "edge_latched_read": False,
+                "edge_latched_eof": False,
+                "changelist_ops": s.changelist_ops + (1 if do_del else 0),
+            }))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
+# --- Model E2: Win32 IOCP Preallocated Dense Swap-Remove wait_writable Active Table ---
+INVALID_POS = -1
+
+
+@dataclass(frozen=True)
+class IocpDenseTableState:
+    active: tuple[int, ...] = ()               # Dense active array of slot indices (subset of {0, 1, 2})
+    pos: tuple[int, int, int] = (INVALID_POS, INVALID_POS, INVALID_POS)
+    armed: tuple[bool, bool, bool] = (False, False, False)
+    ops_done: int = 0
+
+
+def run_iocp_dense_wait_writable_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS verifier for Win32 IOCP O(wait_writable_count) dense swap-remove table
+    across arbitrary arm / complete / cancel / close interleavings."""
+    init = IocpDenseTableState()
+    q: collections.deque[IocpDenseTableState] = collections.deque([init])
+    visited: set[IocpDenseTableState] = {init}
+    transitions = 0
+
+    while q:
+        s = q.popleft()
+
+        # Invariant: exact bijection between active[], pos[], and armed[]
+        if len(s.active) != sum(1 for a in s.armed if a):
+            return False, "IocpDenseTableBijection", len(visited), transitions
+        if len(set(s.active)) != len(s.active):
+            return False, "IocpDenseTableBijection", len(visited), transitions
+        for idx, sidx in enumerate(s.active):
+            if not s.armed[sidx] or s.pos[sidx] != idx:
+                return False, "IocpDenseTableBijection", len(visited), transitions
+        for sidx in range(3):
+            if not s.armed[sidx] and s.pos[sidx] != INVALID_POS:
+                return False, "IocpDenseTableBijection", len(visited), transitions
+
+        if s.ops_done >= 5:
+            continue
+
+        next_states: list[IocpDenseTableState] = []
+
+        # Arm wait_writable on any unarmed slot
+        for sidx in range(3):
+            if not s.armed[sidx]:
+                new_active = s.active + (sidx,)
+                new_pos = list(s.pos)
+                new_pos[sidx] = len(s.active)
+                new_armed = list(s.armed)
+                new_armed[sidx] = True
+                next_states.append(IocpDenseTableState(
+                    active=new_active,
+                    pos=(new_pos[0], new_pos[1], new_pos[2]),
+                    armed=(new_armed[0], new_armed[1], new_armed[2]),
+                    ops_done=s.ops_done + 1,
+                ))
+
+        # Remove wait_writable (complete / cancel / close) on any armed slot via swap-with-last
+        for sidx in range(3):
+            if s.armed[sidx]:
+                p = s.pos[sidx]
+                act = list(s.active)
+                new_pos = list(s.pos)
+                new_armed = list(s.armed)
+                new_armed[sidx] = False
+                new_pos[sidx] = INVALID_POS
+                last_idx = len(act) - 1
+                if p != last_idx:
+                    moved = act[last_idx]
+                    act[p] = moved
+                    if mutation != "iocp_dense_swap_missing_pos_update":
+                        new_pos[moved] = p
+                act.pop()
+                next_states.append(IocpDenseTableState(
+                    active=tuple(act),
+                    pos=(new_pos[0], new_pos[1], new_pos[2]),
+                    armed=(new_armed[0], new_armed[1], new_armed[2]),
+                    ops_done=s.ops_done + 1,
+                ))
+
+        for ns in next_states:
+            transitions += 1
+            if ns not in visited:
+                visited.add(ns)
+                q.append(ns)
+
+    return True, None, len(visited), transitions
+
+
 LIFECYCLE_MUTATIONS = [
     ("double_resume", "SingleResume"),
     ("skip_unreg_barrier", "NoUafAfterRetire"),
@@ -2064,10 +2459,24 @@ URING_FUTEX_WAIT_MUTATIONS = [
     ("uring_futex_double_resume_on_wake_cancel_race", "UringFutexSingleResume"),
 ]
 
+KQUEUE_EV_CLEAR_MUTATIONS = [
+    ("kqueue_ev_clear_clear_edge_on_partial_read", "KqueueEvClearNoLostReadOnPartialDrain"),
+    ("kqueue_ev_clear_skip_edge_cache_on_arm", "KqueueEvClearArmUsesCachedEdge"),
+    ("kqueue_ev_clear_drop_edge_during_suspend", "KqueueEvClearNoLostEdgeDuringSuspend"),
+    ("kqueue_ev_clear_no_dispatch_on_resume", "KqueueEvClearResumeChecksCachedEdge"),
+    ("kqueue_ev_clear_eof_drops_buffered_data", "KqueueEvClearDrainBeforeEof"),
+    ("kqueue_ev_clear_skip_delete_on_close", "KqueueEvClearDeleteOnClose"),
+    ("kqueue_ev_clear_rearm_every_io", "KqueueEvClearSteadyStateZeroChangelist"),
+]
+
+IOCP_DENSE_TABLE_MUTATIONS = [
+    ("iocp_dense_swap_missing_pos_update", "IocpDenseTableBijection"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 42 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 50 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -2141,14 +2550,29 @@ def main() -> int:
     fwok, fwtag, fwstates, fwtrans = run_uring_futex_wait_bfs("none")
     total_states += fwstates
     total_trans += fwtrans
-    dt = time.monotonic() - t0
     if not fwok:
         print(f"FAIL: uring_futex_wait baseline violated {fwtag} (states={fwstates}, transitions={fwtrans})", file=sys.stderr)
         return 1
 
+    kqok, kqtag, kqstates, kqtrans = run_kqueue_persistent_ev_clear_bfs("none")
+    total_states += kqstates
+    total_trans += kqtrans
+    if not kqok:
+        print(f"FAIL: kqueue_persistent_ev_clear baseline violated {kqtag} (states={kqstates}, transitions={kqtrans})", file=sys.stderr)
+        return 1
+
+    idok, idtag, idstates, idtrans = run_iocp_dense_wait_writable_bfs("none")
+    total_states += idstates
+    total_trans += idtrans
+    dt = time.monotonic() - t0
+    if not idok:
+        print(f"FAIL: iocp_dense_wait_writable baseline violated {idtag} (states={idstates}, transitions={idtrans})", file=sys.stderr)
+        return 1
+
     print(
         f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+"
-        f"uring_multishot+uring_multishot_pbuf+uring_send_zc+epoll_persistent_et+uring_futex_wait: "
+        f"uring_multishot+uring_multishot_pbuf+uring_send_zc+epoll_persistent_et+uring_futex_wait+"
+        f"kqueue_persistent_ev_clear+iocp_dense_wait_writable: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -2273,6 +2697,32 @@ def main() -> int:
         for mut, expected_tag in URING_FUTEX_WAIT_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_uring_futex_wait_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in KQUEUE_EV_CLEAR_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_kqueue_persistent_ev_clear_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in IOCP_DENSE_TABLE_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_iocp_dense_wait_writable_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

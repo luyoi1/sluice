@@ -206,6 +206,13 @@ endfunction()
 if(SLUICE_BUILD_EXAMPLES)
     add_executable(net_leased_echo_server examples/net_leased_echo_server.cc)
     _sluice_net_configure_exe(net_leased_echo_server)
+
+    find_package(OpenSSL QUIET)
+    if(OpenSSL_FOUND)
+        add_executable(net_openssl_bio_example examples/net_openssl_bio_example.cc)
+        _sluice_net_configure_exe(net_openssl_bio_example)
+        target_link_libraries(net_openssl_bio_example PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
 endif()
 
 if(SLUICE_BUILD_TESTS)

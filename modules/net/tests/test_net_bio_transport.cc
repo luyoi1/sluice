@@ -74,12 +74,26 @@ public:
         if (!hs_done_) {
             return cxx::Error::busy;
         }
-        for (std::size_t i = 0u; i < pt.size(); ++i) {
+        ++encrypt_write_calls_;
+        BioStepResult res{};
+        if (force_want_write_once_) {
+            force_want_write_once_ = false;
+            // Emit synthetic 0x02 control bytes so async_flush_pending() overwrites tx_stage_
+            // before the caller retries encrypt_write().
+            for (std::size_t i = 0u; i < 64u; ++i) {
+                out_ct_.push_back(std::byte{0x02});
+            }
+            res.bytes = 0u;
+            res.want_write = true;
+            return res;
+        }
+        const std::size_t take =
+            (max_encrypt_chunk_ > 0u && pt.size() > max_encrypt_chunk_) ? max_encrypt_chunk_ : pt.size();
+        for (std::size_t i = 0u; i < take; ++i) {
             out_ct_.push_back(std::byte{0x01}); // data tag
             out_ct_.push_back(static_cast<std::byte>(static_cast<uint8_t>(pt[i]) ^ key_));
         }
-        BioStepResult res{};
-        res.bytes = pt.size();
+        res.bytes = take;
         res.want_write = !out_ct_.empty();
         return res;
     }
@@ -97,6 +111,10 @@ public:
         std::size_t out_n = 0u;
         while (out_n < dst.size() && !in_ct_.empty()) {
             const uint8_t tag = static_cast<uint8_t>(in_ct_[0]);
+            if (tag == 0x02u) {
+                in_ct_.erase(in_ct_.begin());
+                continue;
+            }
             if (tag == 0xFFu) {
                 in_ct_.erase(in_ct_.begin());
                 peer_eof_ = true;
@@ -138,6 +156,10 @@ public:
     }
 
     [[nodiscard]] std::size_t pending_out_ct() const noexcept { return out_ct_.size(); }
+    [[nodiscard]] uint64_t encrypt_write_calls() const noexcept { return encrypt_write_calls_; }
+    void reset_encrypt_write_calls() noexcept { encrypt_write_calls_ = 0u; }
+    void set_max_encrypt_chunk(std::size_t max_chunk) noexcept { max_encrypt_chunk_ = max_chunk; }
+    void arm_force_want_write_once() noexcept { force_want_write_once_ = true; }
 
 private:
     bool                   is_server_ = false;
@@ -145,6 +167,9 @@ private:
     bool                   hs_sent_ = false;
     bool                   hs_done_ = false;
     bool                   peer_eof_ = false;
+    uint64_t               encrypt_write_calls_ = 0u;
+    std::size_t            max_encrypt_chunk_ = 0u;
+    bool                   force_want_write_once_ = false;
     std::vector<std::byte> in_ct_{};
     std::vector<std::byte> out_ct_{};
 };
@@ -459,6 +484,283 @@ void test_bio_handshake_cancel() {
     std::printf("  [PASS] test_bio_handshake_cancel\n");
 }
 
+void connect_loopback_pair(NetLoop& loop, TcpListener& listener, TcpStream& srv, TcpStream& cli) noexcept {
+    auto ep = listener.local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+    auto acc_fn = [&]() -> cxx::coro::ExpectedTask<TcpStream> {
+        co_return co_await listener.async_accept();
+    };
+    auto con_fn = [&]() -> cxx::coro::ExpectedTask<TcpStream> {
+        co_return co_await TcpStream::async_connect(loop, *ep);
+    };
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc;
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con;
+    acc.start(acc_fn());
+    con.start(con_fn());
+    while (!acc.is_done() || !con.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto sr = acc.take_result();
+    auto cr = con.take_result();
+    NET_TEST_CHECK(sr.has_value() && cr.has_value());
+    srv = std::move(*sr);
+    cli = std::move(*cr);
+}
+
+// Test 4: Hard assertion that StageBytes=4096 BioTransportAdapter coroutines fit in a
+// 1024 B fixed CoroFramePool (strictly < StageBytes, 0 heap fallback).
+void test_bio_coro_frame_size_under_stage_bytes() {
+    using BioT = BioTransportAdapter<XorLoopbackBioCodec, TcpStream, 4096u>;
+    static_assert(sizeof(BioT) >= 8192u,
+                  "BioTransportAdapter must store tx_stage_ and rx_stage_ as object members");
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    auto listener_exp = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener_exp.has_value());
+    TcpListener listener = std::move(*listener_exp);
+
+    TcpStream srv_tcp;
+    TcpStream cli_tcp;
+    connect_loopback_pair(loop, listener, srv_tcp, cli_tcp);
+
+    XorLoopbackBioCodec srv_codec(/*is_server=*/true, 0x6Du);
+    XorLoopbackBioCodec cli_codec(/*is_server=*/false, 0x6Du);
+    BioT srv_bio(srv_tcp, srv_codec);
+    BioT cli_bio(cli_tcp, cli_codec);
+
+    // 1024 B slots (strictly < 4096 B StageBytes); returns nullptr on oversize or exhaustion.
+    cxx::coro::CoroFramePool<1024u, 32u> small_pool;
+
+    // 1. Handshake using strictly small_pool frames.
+    {
+        auto srv_hs = srv_bio.async_handshake(std::allocator_arg, small_pool);
+        auto cli_hs = cli_bio.async_handshake(std::allocator_arg, small_pool);
+        NET_TEST_CHECK(srv_hs.valid());
+        NET_TEST_CHECK(cli_hs.valid());
+        TaskRunner<cxx::Expected<void, cxx::Error>> srv_r;
+        TaskRunner<cxx::Expected<void, cxx::Error>> cli_r;
+        srv_r.start(std::move(srv_hs));
+        cli_r.start(std::move(cli_hs));
+        while (!srv_r.is_done() || !cli_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        NET_TEST_CHECK(srv_r.take_result().has_value());
+        NET_TEST_CHECK(cli_r.take_result().has_value());
+        NET_TEST_CHECK(small_pool.in_use() == 0u);
+    }
+
+    // 2. async_writev_all + async_read using strictly small_pool frames.
+    std::vector<std::byte> expected(896u);
+    for (std::size_t i = 0u; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::byte>((i * 37u + 13u) & 0xFFu);
+    }
+    const IoVec iovs[3]{
+        IoVec{expected.data(), 128u},
+        IoVec{expected.data() + 128u, 256u},
+        IoVec{expected.data() + 384u, 512u},
+    };
+    cli_codec.reset_encrypt_write_calls();
+
+    auto wr_task = cli_bio.async_writev_all(
+        std::allocator_arg, small_pool, cxx::Span<const IoVec>(iovs, 3u));
+    NET_TEST_CHECK(wr_task.valid());
+    TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_runner;
+    wr_runner.start(std::move(wr_task));
+
+    std::vector<std::byte> got(896u);
+    std::size_t got_off = 0u;
+    while (got_off < got.size() || !wr_runner.is_done()) {
+        if (got_off < got.size()) {
+            auto rd_task = srv_bio.async_read(
+                std::allocator_arg, small_pool,
+                cxx::Span<std::byte>(got.data() + got_off, got.size() - got_off));
+            NET_TEST_CHECK(rd_task.valid());
+            TaskRunner<cxx::Expected<std::size_t, cxx::Error>> rd_runner;
+            rd_runner.start(std::move(rd_task));
+            while (!rd_runner.is_done()) {
+                NET_TEST_CHECK(loop.poll_once(5).has_value());
+            }
+            auto rr = rd_runner.take_result();
+            NET_TEST_CHECK(rr.has_value() && *rr > 0u);
+            got_off += *rr;
+        } else {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+    }
+    auto wr_res = wr_runner.take_result();
+    NET_TEST_CHECK(wr_res.has_value() && *wr_res == 896u);
+    NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 1u);
+    NET_TEST_CHECK(std::memcmp(got.data(), expected.data(), expected.size()) == 0);
+    NET_TEST_CHECK(small_pool.in_use() == 0u);
+
+    NET_TEST_CHECK(srv_tcp.close().has_value());
+    NET_TEST_CHECK(cli_tcp.close().has_value());
+    NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_bio_coro_frame_size_under_stage_bytes\n");
+}
+
+// Test 5: async_writev / async_writev_all zero-extra-memory TLS record coalescing,
+// partial cross-IoVec progress, want_write refill retry, and >=StageBytes zero-copy fast path.
+void test_bio_writev_coalescing() {
+    using BioT = BioTransportAdapter<XorLoopbackBioCodec, TcpStream, 4096u>;
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+    auto listener_exp = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener_exp.has_value());
+    TcpListener listener = std::move(*listener_exp);
+
+    TcpStream srv_tcp;
+    TcpStream cli_tcp;
+    connect_loopback_pair(loop, listener, srv_tcp, cli_tcp);
+
+    XorLoopbackBioCodec srv_codec(/*is_server=*/true, 0x93u);
+    XorLoopbackBioCodec cli_codec(/*is_server=*/false, 0x93u);
+    BioT srv_bio(srv_tcp, srv_codec);
+    BioT cli_bio(cli_tcp, cli_codec);
+
+    // Complete handshake first.
+    {
+        TaskRunner<cxx::Expected<void, cxx::Error>> sr;
+        TaskRunner<cxx::Expected<void, cxx::Error>> cr;
+        sr.start(srv_bio.async_handshake());
+        cr.start(cli_bio.async_handshake());
+        while (!sr.is_done() || !cr.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        NET_TEST_CHECK(sr.take_result().has_value());
+        NET_TEST_CHECK(cr.take_result().has_value());
+    }
+
+    auto read_exact_bio = [&](std::size_t n) -> std::vector<std::byte> {
+        std::vector<std::byte> out(n);
+        auto fn = [&]() -> cxx::coro::StatusTask {
+            std::size_t off = 0u;
+            while (off < n) {
+                auto rr = co_await srv_bio.async_read(
+                    cxx::Span<std::byte>(out.data() + off, n - off));
+                if (!rr || *rr == 0u) {
+                    co_return rr ? cxx::Error::cancelled : rr.error();
+                }
+                off += *rr;
+            }
+            co_return cxx::Status::ok();
+        };
+        NET_TEST_CHECK(drive_task(loop, fn()).has_value());
+        return out;
+    };
+
+    // Sub-case A: All-empty IoVecs return 0 with 0 encrypt_write calls.
+    {
+        cli_codec.reset_encrypt_write_calls();
+        const IoVec empty_iovs[2]{IoVec{nullptr, 0u}, IoVec{nullptr, 0u}};
+        auto wr = drive_task(loop, cli_bio.async_writev_all(cxx::Span<const IoVec>(empty_iovs, 2u)));
+        NET_TEST_CHECK(wr.has_value() && *wr == 0u);
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 0u);
+    }
+
+    // Prepare 896 B test pattern split into 3 small IoVecs (128 + 256 + 512) + interleaved 0-len IoVec.
+    std::vector<std::byte> small_pat(896u);
+    for (std::size_t i = 0u; i < small_pat.size(); ++i) {
+        small_pat[i] = static_cast<std::byte>((i * 53u + 7u) & 0xFFu);
+    }
+    const IoVec small_iovs[4]{
+        IoVec{small_pat.data(), 128u},
+        IoVec{nullptr, 0u},
+        IoVec{small_pat.data() + 128u, 256u},
+        IoVec{small_pat.data() + 384u, 512u},
+    };
+
+    // Sub-case B: 3 small IoVecs coalesce into EXACTLY 1 encrypt_write() call.
+    {
+        cli_codec.reset_encrypt_write_calls();
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+        wr_r.start(cli_bio.async_writev_all(cxx::Span<const IoVec>(small_iovs, 4u)));
+        std::vector<std::byte> got = read_exact_bio(small_pat.size());
+        while (!wr_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr = wr_r.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr == small_pat.size());
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 1u);
+        NET_TEST_CHECK(std::memcmp(got.data(), small_pat.data(), small_pat.size()) == 0);
+    }
+
+    // Sub-case C: Partial encryption across IoVec boundaries (max_encrypt_chunk = 200 B).
+    {
+        cli_codec.reset_encrypt_write_calls();
+        cli_codec.set_max_encrypt_chunk(200u);
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+        wr_r.start(cli_bio.async_writev_all(cxx::Span<const IoVec>(small_iovs, 4u)));
+        std::vector<std::byte> got = read_exact_bio(small_pat.size());
+        while (!wr_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr = wr_r.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr == small_pat.size());
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 5u);
+        NET_TEST_CHECK(std::memcmp(got.data(), small_pat.data(), small_pat.size()) == 0);
+
+        // Also verify single-shot async_writev returns partial encrypted count (200 B).
+        cli_codec.reset_encrypt_write_calls();
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr1_r;
+        wr1_r.start(cli_bio.async_writev(cxx::Span<const IoVec>(small_iovs, 4u)));
+        std::vector<std::byte> got200 = read_exact_bio(200u);
+        while (!wr1_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr1 = wr1_r.take_result();
+        NET_TEST_CHECK(wr1.has_value() && *wr1 == 200u);
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 1u);
+        NET_TEST_CHECK(std::memcmp(got200.data(), small_pat.data(), 200u) == 0);
+        cli_codec.set_max_encrypt_chunk(0u);
+    }
+
+    // Sub-case D: want_write one-shot retry must refill tx_stage_ from iovs (not use overwritten ciphertext).
+    {
+        cli_codec.reset_encrypt_write_calls();
+        cli_codec.arm_force_want_write_once();
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+        wr_r.start(cli_bio.async_writev_all(cxx::Span<const IoVec>(small_iovs, 4u)));
+        std::vector<std::byte> got = read_exact_bio(small_pat.size());
+        while (!wr_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr = wr_r.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr == small_pat.size());
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 2u);
+        NET_TEST_CHECK(std::memcmp(got.data(), small_pat.data(), small_pat.size()) == 0);
+    }
+
+    // Sub-case E: Single IoVec >= StageBytes (6144 B > 4096 B) takes zero-copy fast path in 1 call.
+    {
+        std::vector<std::byte> large_pat(6144u);
+        for (std::size_t i = 0u; i < large_pat.size(); ++i) {
+            large_pat[i] = static_cast<std::byte>((i * 19u + 101u) & 0xFFu);
+        }
+        const IoVec large_iov[1]{IoVec{large_pat.data(), large_pat.size()}};
+        cli_codec.reset_encrypt_write_calls();
+        TaskRunner<cxx::Expected<std::size_t, cxx::Error>> wr_r;
+        wr_r.start(cli_bio.async_writev_all(cxx::Span<const IoVec>(large_iov, 1u)));
+        std::vector<std::byte> got = read_exact_bio(large_pat.size());
+        while (!wr_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto wr = wr_r.take_result();
+        NET_TEST_CHECK(wr.has_value() && *wr == large_pat.size());
+        NET_TEST_CHECK(cli_codec.encrypt_write_calls() == 1u);
+        NET_TEST_CHECK(std::memcmp(got.data(), large_pat.data(), large_pat.size()) == 0);
+    }
+
+    NET_TEST_CHECK(srv_tcp.close().has_value());
+    NET_TEST_CHECK(cli_tcp.close().has_value());
+    NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_bio_writev_coalescing\n");
+}
+
 } // namespace
 
 int main() {
@@ -466,6 +768,8 @@ int main() {
     test_bio_zero_ciphertext_loss_under_eagain();
     test_bio_loopback_handshake_and_framed();
     test_bio_handshake_cancel();
+    test_bio_coro_frame_size_under_stage_bytes();
+    test_bio_writev_coalescing();
     std::printf("PASS: test_net_bio_transport\n");
     return 0;
 }

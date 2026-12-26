@@ -1183,62 +1183,143 @@ jobs:
           "$RUNNER_TEMP/mingw_cons_static/consumer_cxx.exe"
 
   cxx20-modules:
-    name: Linux C++20 Named Modules (Clang 18, All 6 Modules, Exceptions ON/OFF)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: C++20 Named Modules (${{ matrix.name }}, In-Tree + External find_package BMI)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux Clang 18
+            os: ubuntu-24.04
+            toolchain: clang-18
+          - name: Linux GCC 14
+            os: ubuntu-24.04
+            toolchain: gcc-14
+          - name: Windows MSVC
+            os: windows-latest
+            toolchain: msvc
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Clang 18, clang-scan-deps & Ninja
+      - name: Install Linux C++20 Module Toolchain
+        if: matrix.toolchain != 'msvc'
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 clang-tools-18 cmake ninja-build
+          if [[ "$TOOLCHAIN" == "clang-18" ]]; then
+            sudo apt-get install -y clang-18 clang-tools-18 cmake ninja-build
+          else
+            sudo apt-get install -y gcc-14 g++-14 cmake ninja-build
+          fi
 
-      - name: Build & Test C++20 Modules (NO_EXCEPTIONS=OFF)
+      - name: Build, Test & External find_package BMI Consumer (Linux, NO_EXCEPTIONS=OFF/ON)
+        if: matrix.toolchain != 'msvc'
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
-          cmake -S . -B build-cxxmod-off -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-18 \
-            -DCMAKE_CXX_COMPILER=clang++-18 \
-            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=/usr/bin/clang-scan-deps-18 \
-            -DSLUICE_BUILD_SHARED=ON \
-            -DSLUICE_BUILD_TESTS=ON \
-            -DSLUICE_BUILD_CXX_MODULES=ON \
-            -DSLUICE_CXX_MODULES_NO_EXCEPTIONS=OFF \
-            -DSLUICE_BUILD_MODULE_CONTROL=ON \
-            -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
-            -DSLUICE_BUILD_MODULE_IPC=ON \
-            -DSLUICE_BUILD_MODULE_MICRO=ON \
-            -DSLUICE_BUILD_MODULE_NET=ON \
-            -DSLUICE_BUILD_MODULE_TELEMETRY=ON
-          cmake --build build-cxxmod-off \
-            --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules \
-            -j "$(nproc)"
-          ctest --test-dir build-cxxmod-off \
-            -R '^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$' \
-            --no-tests=error --timeout 90 --output-on-failure
+          set -euo pipefail
+          if [[ "$TOOLCHAIN" == "clang-18" ]]; then
+            CC_BIN=clang-18
+            CXX_BIN=clang++-18
+            EXTRA_CMAKE_ARGS=("-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=/usr/bin/clang-scan-deps-18")
+          else
+            CC_BIN=gcc-14
+            CXX_BIN=g++-14
+            EXTRA_CMAKE_ARGS=()
+          fi
 
-      - name: Build & Test C++20 Modules (NO_EXCEPTIONS=ON)
+          for NO_EXC in OFF ON; do
+            echo "=== [${TOOLCHAIN}] C++20 Modules (NO_EXCEPTIONS=${NO_EXC}) ==="
+            BLD="build-cxxmod-${NO_EXC}"
+            PFX="$(pwd)/install-cxxmod-${NO_EXC}"
+            CONS_SRC="${{ runner.temp }}/cxxmod-ext-src-${NO_EXC}"
+            CONS_BLD="${{ runner.temp }}/cxxmod-ext-bld-${NO_EXC}"
+
+            cmake -S . -B "$BLD" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER="$CC_BIN" \
+              -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+              "${EXTRA_CMAKE_ARGS[@]}" \
+              -DSLUICE_BUILD_SHARED=ON \
+              -DSLUICE_BUILD_TESTS=ON \
+              -DSLUICE_INSTALL=ON \
+              -DSLUICE_BUILD_CXX_MODULES=ON \
+              -DSLUICE_CXX_MODULES_NO_EXCEPTIONS="$NO_EXC" \
+              -DSLUICE_BUILD_MODULE_CONTROL=ON \
+              -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
+              -DSLUICE_BUILD_MODULE_IPC=ON \
+              -DSLUICE_BUILD_MODULE_MICRO=ON \
+              -DSLUICE_BUILD_MODULE_NET=ON \
+              -DSLUICE_BUILD_MODULE_TELEMETRY=ON \
+              -DCMAKE_INSTALL_PREFIX="$PFX"
+            cmake --build "$BLD" \
+              --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules \
+              -j "$(nproc)"
+            ctest --test-dir "$BLD" \
+              -R '^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$' \
+              --no-tests=error --timeout 90 --output-on-failure
+            cmake --install "$BLD"
+
+            mkdir -p "$CONS_SRC"
+            cp tests/test_v150_cxx20_all_modules.cc "$CONS_SRC/main.cc"
+            cat > "$CONS_SRC/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(sluice_ext_cxxmod_ci LANGUAGES C CXX)
+          find_package(Sluice CONFIG REQUIRED COMPONENTS
+            module module_coro module_control module_coro_ext
+            module_ipc module_micro module_net module_telemetry)
+          add_executable(ext_cxxmod_all main.cc)
+          target_link_libraries(ext_cxxmod_all PRIVATE
+            Sluice::module Sluice::module_coro Sluice::module_control Sluice::module_coro_ext
+            Sluice::module_ipc Sluice::module_micro Sluice::module_net Sluice::module_telemetry)
+          target_compile_definitions(ext_cxxmod_all PRIVATE
+            SLUICE_MOD_HAS_CONTROL=1 SLUICE_MOD_HAS_CORO_EXT=1 SLUICE_MOD_HAS_IPC=1
+            SLUICE_MOD_HAS_MICRO=1 SLUICE_MOD_HAS_NET=1 SLUICE_MOD_HAS_TELEMETRY=1)
+          set_target_properties(ext_cxxmod_all PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON)
+          EOF
+            cmake -S "$CONS_SRC" -B "$CONS_BLD" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER="$CC_BIN" \
+              -DCMAKE_CXX_COMPILER="$CXX_BIN" \
+              "${EXTRA_CMAKE_ARGS[@]}" \
+              -DCMAKE_PREFIX_PATH="$PFX" \
+              -DCMAKE_BUILD_RPATH="$PFX/lib;$PFX/lib64"
+            cmake --build "$CONS_BLD" -j "$(nproc)"
+            LD_LIBRARY_PATH="$PFX/lib:$PFX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              "$CONS_BLD/ext_cxxmod_all"
+          done
+
+      - name: Build, Test & External find_package BMI Consumer (Windows MSVC, NO_EXCEPTIONS=OFF/ON)
+        if: matrix.toolchain == 'msvc'
+        shell: cmd
         run: |
-          cmake -S . -B build-cxxmod-on -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang-18 \
-            -DCMAKE_CXX_COMPILER=clang++-18 \
-            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=/usr/bin/clang-scan-deps-18 \
-            -DSLUICE_BUILD_SHARED=ON \
-            -DSLUICE_BUILD_TESTS=ON \
-            -DSLUICE_BUILD_CXX_MODULES=ON \
-            -DSLUICE_CXX_MODULES_NO_EXCEPTIONS=ON \
-            -DSLUICE_BUILD_MODULE_CONTROL=ON \
-            -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
-            -DSLUICE_BUILD_MODULE_IPC=ON \
-            -DSLUICE_BUILD_MODULE_MICRO=ON \
-            -DSLUICE_BUILD_MODULE_NET=ON \
-            -DSLUICE_BUILD_MODULE_TELEMETRY=ON
-          cmake --build build-cxxmod-on \
-            --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules \
-            -j "$(nproc)"
-          ctest --test-dir build-cxxmod-on \
-            -R '^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$' \
-            --no-tests=error --timeout 90 --output-on-failure
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          set "VSLANG=1033"
+          where ninja >nul 2>&1 || set "PATH=%VSINSTALL%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;%PATH%"
+          for %%E in (OFF ON) do (
+            echo === [MSVC] C++20 Modules NO_EXCEPTIONS=%%E ===
+            cmake -S . -B build-msvc-cxxmod-%%E -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_TESTS=ON -DSLUICE_INSTALL=ON -DSLUICE_BUILD_CXX_MODULES=ON -DSLUICE_CXX_MODULES_NO_EXCEPTIONS=%%E -DSLUICE_BUILD_MODULE_CONTROL=ON -DSLUICE_BUILD_MODULE_CORO_EXT=ON -DSLUICE_BUILD_MODULE_IPC=ON -DSLUICE_BUILD_MODULE_MICRO=ON -DSLUICE_BUILD_MODULE_NET=ON -DSLUICE_BUILD_MODULE_TELEMETRY=ON -DCMAKE_INSTALL_PREFIX=%CD%\install-msvc-cxxmod-%%E || exit /b 1
+            cmake --build build-msvc-cxxmod-%%E --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules -j || exit /b 1
+            ctest --test-dir build-msvc-cxxmod-%%E -R "^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$" --no-tests=error --timeout 90 --output-on-failure || exit /b 1
+            cmake --install build-msvc-cxxmod-%%E || exit /b 1
+            if not exist "%RUNNER_TEMP%\msvc-cxxmod-src-%%E" mkdir "%RUNNER_TEMP%\msvc-cxxmod-src-%%E"
+            copy /Y tests\test_v150_cxx20_all_modules.cc "%RUNNER_TEMP%\msvc-cxxmod-src-%%E\main.cc" >nul || exit /b 1
+            (
+              echo cmake_minimum_required^(VERSION 3.28^)
+              echo project^(sluice_ext_cxxmod_msvc LANGUAGES C CXX^)
+              echo find_package^(Sluice CONFIG REQUIRED COMPONENTS module module_coro module_control module_coro_ext module_ipc module_micro module_net module_telemetry^)
+              echo add_executable^(ext_cxxmod_all main.cc^)
+              echo target_link_libraries^(ext_cxxmod_all PRIVATE Sluice::module Sluice::module_coro Sluice::module_control Sluice::module_coro_ext Sluice::module_ipc Sluice::module_micro Sluice::module_net Sluice::module_telemetry^)
+              echo target_compile_definitions^(ext_cxxmod_all PRIVATE SLUICE_MOD_HAS_CONTROL=1 SLUICE_MOD_HAS_CORO_EXT=1 SLUICE_MOD_HAS_IPC=1 SLUICE_MOD_HAS_MICRO=1 SLUICE_MOD_HAS_NET=1 SLUICE_MOD_HAS_TELEMETRY=1^)
+              echo set_target_properties^(ext_cxxmod_all PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES ON^)
+            ) > "%RUNNER_TEMP%\msvc-cxxmod-src-%%E\CMakeLists.txt"
+            cmake -S "%RUNNER_TEMP%\msvc-cxxmod-src-%%E" -B "%RUNNER_TEMP%\msvc-cxxmod-bld-%%E" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_PREFIX_PATH=%CD%\install-msvc-cxxmod-%%E || exit /b 1
+            cmake --build "%RUNNER_TEMP%\msvc-cxxmod-bld-%%E" -j || exit /b 1
+            cmd /c "set PATH=%CD%\install-msvc-cxxmod-%%E\bin;%PATH% && %RUNNER_TEMP%\msvc-cxxmod-bld-%%E\ext_cxxmod_all.exe" || exit /b 1
+          )

@@ -135,10 +135,18 @@ jobs:
             -DSLUICE_BUILD_MODULE_IPC=ON
           cmake --build build-ipc-dbg -j "$(nproc)" --target sluice sluice_ipc
 
-      - name: Audit IPC C99 symbols (41) & structural libabigail ABI diff
+      - name: Audit IPC SONAME/symlink, C99 symbols (41) & structural libabigail ABI diff
         run: |
           set -euo pipefail
+          IPC_SO_1="build-ipc-dbg/modules/ipc/libsluice_ipc.so.1"
+          IPC_SO_LINK="build-ipc-dbg/modules/ipc/libsluice_ipc.so"
+          test -f "$IPC_SO_1"
+          test -L "$IPC_SO_LINK"
+          LINK_TARGET="$(readlink "$IPC_SO_LINK")"
+          echo "libsluice_ipc.so -> $LINK_TARGET"
+          test "$LINK_TARGET" = "libsluice_ipc.so.1"
+          readelf -d "$IPC_SO_1" | grep -E 'SONAME.*\[libsluice_ipc\.so\.1\]'
           python3 modules/ipc/tests/check_ipc_symbols.py \
-            --ipc-lib build-ipc-dbg/modules/ipc/libsluice_ipc.so \
+            --ipc-lib "$IPC_SO_1" \
             --core-lib build-ipc-dbg/libsluice.so.1
-          bash tests/scripts/check_abidiff.sh --ipc build-ipc-dbg/modules/ipc/libsluice_ipc.so
+          bash tests/scripts/check_abidiff.sh --ipc --require-baseline "$IPC_SO_1"

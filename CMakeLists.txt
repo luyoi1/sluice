@@ -279,10 +279,15 @@ if(SLUICE_INSTALL)
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
     install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    set(_sluice_cxx_modules_dir_args "")
+    if(SLUICE_BUILD_CXX_MODULES AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.28" AND TARGET sluice_module)
+        set(_sluice_cxx_modules_dir_args CXX_MODULES_DIRECTORY "cxx-modules/core")
+    endif()
     install(EXPORT SluiceTargets
         FILE SluiceTargets.cmake
         NAMESPACE Sluice::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Sluice
+        ${_sluice_cxx_modules_dir_args}
     )
     install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/SluiceConfig.cmake"
@@ -293,6 +298,7 @@ if(SLUICE_INSTALL)
     export(EXPORT SluiceTargets
         FILE "${CMAKE_CURRENT_BINARY_DIR}/SluiceTargets.cmake"
         NAMESPACE Sluice::
+        ${_sluice_cxx_modules_dir_args}
     )
 
     sluice_configure_core_pkgconfig()

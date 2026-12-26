@@ -3982,22 +3982,44 @@ static PyObject *hub_attach_subscriber(
         PyErr_SetString(PyExc_TypeError, "ring must be a sluice._ipc_ext.ShmRing");
         return NULL;
     }
+    PySluiceShmRing *new_ring = (PySluiceShmRing *)ring_obj;
     PySluiceShmRing *old = NULL;
     bool is_closed = false;
+    bool is_dup = false;
     Py_BEGIN_CRITICAL_SECTION(self);
     if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
         is_closed = true;
     } else {
-        old = self->subscribers[idx];
-        self->subscribers[idx] = (PySluiceShmRing *)Py_NewRef(ring_obj);
-        const uint64_t bit = UINT64_C(1) << (unsigned)idx;
-        atomic_fetch_and_explicit(&self->dead_mask, ~bit, memory_order_acq_rel);
-        atomic_fetch_or_explicit(&self->active_mask, bit, memory_order_release);
+        for (uint32_t i = 0u; i < self->subscriber_count; ++i) {
+            if (i == (uint32_t)idx) {
+                continue;
+            }
+            PySluiceShmRing *existing = self->subscribers[i];
+            if (existing != NULL &&
+                (existing == new_ring ||
+                 (new_ring->ctrl != NULL && existing->ctrl == new_ring->ctrl))) {
+                is_dup = true;
+                break;
+            }
+        }
+        if (!is_dup) {
+            old = self->subscribers[idx];
+            self->subscribers[idx] = (PySluiceShmRing *)Py_NewRef(ring_obj);
+            const uint64_t bit = UINT64_C(1) << (unsigned)idx;
+            atomic_fetch_and_explicit(&self->dead_mask, ~bit, memory_order_acq_rel);
+            atomic_fetch_or_explicit(&self->active_mask, bit, memory_order_release);
+        }
     }
     Py_END_CRITICAL_SECTION();
     Py_XDECREF((PyObject *)old);
     if (is_closed) {
         return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+    if (is_dup) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "ShmRing is already attached to another subscriber slot");
+        return NULL;
     }
     Py_RETURN_NONE;
 }
@@ -4170,6 +4192,7 @@ static PyObject *hub_broadcast(
 
     bool use_slab = false;
     py_ipc_slab_ctrl_t *slab_ctrl = NULL;
+    PySluiceSlabBuffer *pinned_sb = NULL;
     slc_ipc_buf_desc_t slab_desc;
     memset(&slab_desc, 0, sizeof(slab_desc));
     Py_buffer view;
@@ -4180,8 +4203,13 @@ static PyObject *hub_broadcast(
 
     if (PyObject_TypeCheck(payload_obj, st->slab_buf_type)) {
         PySluiceSlabBuffer *sb = (PySluiceSlabBuffer *)payload_obj;
-        if (sb->slab_ctrl == NULL ||
-            (atomic_load_explicit(&sb->view_state, memory_order_acquire) & IPC_VIEW_FINALIZED) != UINT64_C(0)) {
+        if (!ipc_view_try_acquire_export(&sb->view_state)) {
+            PyErr_SetString(PyExc_ValueError, "SlabBuffer has already been released");
+            return NULL;
+        }
+        pinned_sb = sb;
+        if (sb->slab_ctrl == NULL) {
+            ipc_view_release_export(&pinned_sb->view_state);
             PyErr_SetString(PyExc_ValueError, "SlabBuffer has already been released");
             return NULL;
         }
@@ -4189,17 +4217,20 @@ static PyObject *hub_broadcast(
         slab_desc = sb->desc;
         if (pool_obj != Py_None) {
             if (!PyObject_TypeCheck(pool_obj, st->slab_pool_type)) {
+                ipc_view_release_export(&pinned_sb->view_state);
                 PyErr_SetString(PyExc_TypeError, "pool must be a sluice._ipc_ext.ShmSlabPool");
                 return NULL;
             }
             PySluiceShmSlabPool *sp = (PySluiceShmSlabPool *)pool_obj;
             if (sp->ctrl == NULL || sp->ctrl->pool_id != slab_desc.pool_id) {
+                ipc_view_release_export(&pinned_sb->view_state);
                 PyErr_SetString(PyExc_ValueError, "SlabBuffer pool_id does not match pool");
                 return NULL;
             }
             slab_ctrl = sp->ctrl;
         }
         if (slab_desc.generation == 0u) {
+            ipc_view_release_export(&pinned_sb->view_state);
             PyErr_SetString(PyExc_ValueError, "invalid SlabBuffer descriptor generation");
             return NULL;
         }
@@ -4253,6 +4284,9 @@ static PyObject *hub_broadcast(
 
     if (use_slab) {
         if (!ipc_guard_enter(&slab_ctrl->guard)) {
+            if (pinned_sb != NULL) {
+                ipc_view_release_export(&pinned_sb->view_state);
+            }
             if (has_view) {
                 PyBuffer_Release(&view);
             }
@@ -4419,6 +4453,9 @@ static PyObject *hub_broadcast(
 
     if (use_slab) {
         ipc_guard_leave(&slab_ctrl->guard);
+    }
+    if (pinned_sb != NULL) {
+        ipc_view_release_export(&pinned_sb->view_state);
     }
     if (has_view) {
         PyBuffer_Release(&view);

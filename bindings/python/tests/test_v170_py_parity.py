@@ -6,6 +6,7 @@ import ast
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
 import unittest
 from typing import Any
 
@@ -263,6 +264,16 @@ class TestV170PyParity(unittest.TestCase):
                 self.assertEqual(hub.active_mask, 0b111)
                 self.assertIs(hub.subscriber(1), rings[1])
 
+                # Attaching the same ShmRing to a different slot must raise ValueError (BLOCK-2).
+                with self.assertRaises(ValueError):
+                    hub.attach_subscriber(1, rings[0])
+                self.assertIs(hub.subscriber(1), rings[1])
+                self.assertEqual(hub.active_mask, 0b111)
+
+                # Re-attaching the same ShmRing to the same slot remains valid.
+                hub.attach_subscriber(0, rings[0])
+                self.assertIs(hub.subscriber(0), rings[0])
+
                 # Normal fan-out to all 3 subscribers (bit 0 is reserved kFrameFlagSkipWrap).
                 res = hub.broadcast(b"msg-1", user_flags=6)
                 self.assertEqual(res["delivered_count"], 3)
@@ -363,6 +374,80 @@ class TestV170PyParity(unittest.TestCase):
 
                 # Strict refcount conservation: 0 leaked slots.
                 self.assertEqual(pool.stats()["active_slots"], 0)
+        finally:
+            for ring in rings:
+                ring.close()
+            pool.close()
+            for reg in regs:
+                reg.close()
+            reg_slab.close()
+
+    def test_shm_broadcast_hub_concurrent_slab_broadcast_vs_release(self) -> None:
+        ipc = self._require_ipc()
+
+        cap = 512
+        ring_req = ipc.required_bytes(cap)
+        slab_req = ipc.slab_required_bytes(128, 8)
+        reg_slab = ipc.ShmRegion.create_anonymous(slab_req)
+        regs = [ipc.ShmRegion.create_anonymous(ring_req) for _ in range(2)]
+        pool = ipc.ShmSlabPool.init(reg_slab, slot_bytes=128, slot_count=8, pool_id=77)
+        rings = [ipc.ShmRing.init(r, cap) for r in regs]
+        try:
+            with ipc.ShmBroadcastHub(2) as hub:
+                hub.attach_subscriber(0, rings[0])
+                hub.attach_subscriber(1, rings[1])
+
+                for _ in range(64):
+                    buf = pool.try_alloc(16)
+                    self.assertIsNotNone(buf)
+                    barrier = threading.Barrier(2)
+                    errors: list[BaseException] = []
+
+                    def _do_broadcast() -> None:
+                        try:
+                            barrier.wait()
+                            try:
+                                hub.broadcast(buf, policy="skip_busy")
+                            except ValueError:
+                                # Concurrent release won the race before export pin.
+                                pass
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    def _do_release() -> None:
+                        try:
+                            barrier.wait()
+                            try:
+                                buf.release()
+                            except BufferError:
+                                # Concurrent broadcast held the export pin; release after join.
+                                pass
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    t1 = threading.Thread(target=_do_broadcast)
+                    t2 = threading.Thread(target=_do_release)
+                    t1.start()
+                    t2.start()
+                    t1.join()
+                    t2.join()
+                    self.assertEqual(errors, [])
+
+                    if buf.active:
+                        buf.release()
+
+                    for ring in rings:
+                        while True:
+                            fv = ring.try_peek()
+                            if fv is None:
+                                break
+                            with fv:
+                                desc = bytes(memoryview(fv))
+                                fv.consume()
+                            sbuf = pool.resolve_desc(desc, readonly=True, take_ownership=True)
+                            sbuf.release()
+
+                    self.assertEqual(pool.stats()["active_slots"], 0)
         finally:
             for ring in rings:
                 ring.close()

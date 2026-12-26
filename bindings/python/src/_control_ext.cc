@@ -4196,32 +4196,39 @@ PyObject* adapt_lane_step(PyAdaptiveLaneController* self, PyObject* args, PyObje
         return nullptr;
     }
 
+    bool throttled = false;
+    uint32_t throttled_lim = 0u;
+    uint32_t throttled_res = 0u;
+    double throttled_obs = 0.0;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->has_stepped && st->min_interval_ns > 0u &&
             (now_ns < st->last_step_ns || (now_ns - st->last_step_ns) < st->min_interval_ns)) {
             ++st->stats.total_throttled;
-            const uint32_t cur_lim = static_cast<uint32_t>(st->stats.current_limit);
-            const uint32_t cur_res = static_cast<uint32_t>(st->stats.fast_reserve);
-            const double obs = st->stats.observed_latency_us;
-            PyObject* d = PyDict_New();
-            if (d == nullptr) {
-                return nullptr;
-            }
-            if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
-                ctrl_dict_set_bool(d, "throttled", true) < 0 ||
-                dict_set_u64(d, "prev_limit", cur_lim) < 0 ||
-                dict_set_u64(d, "new_limit", cur_lim) < 0 ||
-                dict_set_u64(d, "new_fast_reserve", cur_res) < 0 ||
-                ctrl_dict_set_double(d, "observed_latency_us", obs) < 0 ||
-                dict_set_u64(d, "delta_samples", 0u) < 0 ||
-                dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
-                dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
-                Py_DECREF(d);
-                return nullptr;
-            }
-            return d;
+            throttled = true;
+            throttled_lim = static_cast<uint32_t>(st->stats.current_limit);
+            throttled_res = static_cast<uint32_t>(st->stats.fast_reserve);
+            throttled_obs = st->stats.observed_latency_us;
         }
+    }
+    if (throttled) {
+        PyObject* d = PyDict_New();
+        if (d == nullptr) {
+            return nullptr;
+        }
+        if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
+            ctrl_dict_set_bool(d, "throttled", true) < 0 ||
+            dict_set_u64(d, "prev_limit", throttled_lim) < 0 ||
+            dict_set_u64(d, "new_limit", throttled_lim) < 0 ||
+            dict_set_u64(d, "new_fast_reserve", throttled_res) < 0 ||
+            ctrl_dict_set_double(d, "observed_latency_us", throttled_obs) < 0 ||
+            dict_set_u64(d, "delta_samples", 0u) < 0 ||
+            dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
+            dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
+            Py_DECREF(d);
+            return nullptr;
+        }
+        return d;
     }
 
     slc_lane_stats_t ls{};
@@ -4764,32 +4771,39 @@ PyObject* adapt_gate_step(PyAdaptiveGateController* self, PyObject* args, PyObje
         return nullptr;
     }
 
+    bool throttled = false;
+    int64_t throttled_bud = 0;
+    int64_t throttled_res = 0;
+    double throttled_obs = 0.0;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->has_stepped && st->min_interval_ns > 0u &&
             (now_ns < st->last_step_ns || (now_ns - st->last_step_ns) < st->min_interval_ns)) {
             ++st->stats.total_throttled;
-            const int64_t cur_bud = static_cast<int64_t>(st->stats.current_limit);
-            const int64_t cur_res = static_cast<int64_t>(st->stats.fast_reserve);
-            const double obs = st->stats.observed_latency_us;
-            PyObject* d = PyDict_New();
-            if (d == nullptr) {
-                return nullptr;
-            }
-            if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
-                ctrl_dict_set_bool(d, "throttled", true) < 0 ||
-                ctrl_dict_set_i64(d, "prev_budget_bytes", cur_bud) < 0 ||
-                ctrl_dict_set_i64(d, "new_budget_bytes", cur_bud) < 0 ||
-                ctrl_dict_set_i64(d, "new_fast_reserve_bytes", cur_res) < 0 ||
-                ctrl_dict_set_double(d, "observed_latency_us", obs) < 0 ||
-                dict_set_u64(d, "delta_samples", 0u) < 0 ||
-                dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
-                dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
-                Py_DECREF(d);
-                return nullptr;
-            }
-            return d;
+            throttled = true;
+            throttled_bud = static_cast<int64_t>(st->stats.current_limit);
+            throttled_res = static_cast<int64_t>(st->stats.fast_reserve);
+            throttled_obs = st->stats.observed_latency_us;
         }
+    }
+    if (throttled) {
+        PyObject* d = PyDict_New();
+        if (d == nullptr) {
+            return nullptr;
+        }
+        if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
+            ctrl_dict_set_bool(d, "throttled", true) < 0 ||
+            ctrl_dict_set_i64(d, "prev_budget_bytes", throttled_bud) < 0 ||
+            ctrl_dict_set_i64(d, "new_budget_bytes", throttled_bud) < 0 ||
+            ctrl_dict_set_i64(d, "new_fast_reserve_bytes", throttled_res) < 0 ||
+            ctrl_dict_set_double(d, "observed_latency_us", throttled_obs) < 0 ||
+            dict_set_u64(d, "delta_samples", 0u) < 0 ||
+            dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
+            dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
+            Py_DECREF(d);
+            return nullptr;
+        }
+        return d;
     }
 
     slc_gate_stats_t gs{};

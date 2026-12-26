@@ -236,3 +236,19 @@ if(SLUICE_BUILD_MODULE_NET AND SLUICE_BUILD_MODULE_IPC AND CMAKE_SYSTEM_NAME STR
         set_tests_properties(v140_soak_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
     endif()
 endif()
+
+# v1.7.0 W1-CORE-TIMER 10K active short-timeout benchmark
+add_executable(v170_timer_10k_bench
+    "${PROJECT_SOURCE_DIR}/benchmarks/v170_timer_10k_bench.cc"
+)
+target_link_libraries(v170_timer_10k_bench PRIVATE sluice Threads::Threads)
+set_target_properties(v170_timer_10k_bench PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(v170_timer_10k_bench PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+if(SLUICE_BUILD_TESTS)
+    add_test(NAME v170_timer_10k_bench_smoke COMMAND v170_timer_10k_bench --smoke --json)
+    set_tests_properties(v170_timer_10k_bench_smoke PROPERTIES LABELS "bench" TIMEOUT 60)
+endif()

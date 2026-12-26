@@ -98,6 +98,7 @@ private:
     size_t         cap_ = 0;
     size_t         group_entries_ = 0;
     size_t         reserved_slots_ = 0;
+    size_t         cancel_waiters_ = 0u;
 #if defined(_WIN32)
     void*          win_hi_timer_ = nullptr;
     void*          win_wake_event_ = nullptr;

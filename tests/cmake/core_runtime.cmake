@@ -371,3 +371,17 @@ set_target_properties(test_v130_abi_v19_compat PROPERTIES
 target_compile_options(test_v130_abi_v19_compat PRIVATE ${SLUICE_C99_STRICT_OPTIONS})
 add_test(NAME test_v130_abi_v19_compat COMMAND test_v130_abi_v19_compat)
 set_tests_properties(test_v130_abi_v19_compat PROPERTIES TIMEOUT 90)
+
+# v1.7.0 W1-CORE-TIMER (C6-Core) 0-ABI TimerHeap / timer_op_mu_ lock optimization tests
+add_executable(test_v170_timer_heap_opt
+    "${PROJECT_SOURCE_DIR}/tests/test_v170_timer_heap_opt.cc"
+)
+target_link_libraries(test_v170_timer_heap_opt PRIVATE Sluice::c Threads::Threads)
+set_target_properties(test_v170_timer_heap_opt PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v170_timer_heap_opt PRIVATE ${SLUICE_TEST_COMPILE_OPTIONS})
+add_test(NAME test_v170_timer_heap_opt COMMAND test_v170_timer_heap_opt)
+set_tests_properties(test_v170_timer_heap_opt PROPERTIES TIMEOUT 120)

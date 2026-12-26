@@ -632,10 +632,17 @@ slc_err_t EngineCore::timer_arm_op(uint64_t delay_ms_or_abs_ns,
         if (out_op != nullptr) {
             *out_op = reinterpret_cast<slc_op_t>(op);
         }
+        OpState* const prev_min = timer_op_tree_.min();
+        const uint64_t prev_min_dl =
+            (prev_min != nullptr) ? prev_min->payload.timer.deadline_ns : 0u;
         timer_op_tree_.insert(op);
-        timer_heap_.upsert_target_ns_nonblocking(
-            this, TimerTargetKind::UserTimerOp,
-            timer_op_tree_.min()->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+        OpState* const new_min = timer_op_tree_.min();
+        if (prev_min == nullptr ||
+            (new_min != prev_min && new_min->payload.timer.deadline_ns < prev_min_dl)) {
+            timer_heap_.upsert_target_ns_nonblocking(
+                this, TimerTargetKind::UserTimerOp,
+                new_min->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+        }
     }
 
     return SLC_PENDING;
@@ -667,13 +674,18 @@ bool EngineCore::cancel_timer_op_from_api(OpState* op) noexcept {
             }
             SLUICE_USDT_PROBE3(timer_cancelled, kEngineObjId, op->cq_user_tag,
                                SLC_CANCEL_SRC_OP_CANCEL_API);
+            const bool was_min = (timer_op_tree_.min() == op);
+            const uint64_t old_min_dl = op->payload.timer.deadline_ns;
             timer_op_tree_.erase(op);
             if (timer_op_tree_.empty()) {
                 timer_heap_.disarm_target(this, TimerTargetKind::UserTimerOp, &timer_op_heap_idx_);
-            } else {
-                timer_heap_.upsert_target_ns_nonblocking(
-                    this, TimerTargetKind::UserTimerOp,
-                    timer_op_tree_.min()->payload.timer.deadline_ns, 0u, &timer_op_heap_idx_);
+            } else if (was_min) {
+                const uint64_t new_min_dl = timer_op_tree_.min()->payload.timer.deadline_ns;
+                if (new_min_dl != old_min_dl) {
+                    timer_heap_.upsert_target_ns_nonblocking(
+                        this, TimerTargetKind::UserTimerOp,
+                        new_min_dl, 0u, &timer_op_heap_idx_);
+                }
             }
             cancelled = true;
         }

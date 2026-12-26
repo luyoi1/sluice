@@ -23,8 +23,12 @@ src/core/priority_pool.cc:440-782, src/core/op_state.cc:22-355):
   7. SLUICE_1.7 EngineCore::timer_arm_op (UserTimerOp): lazy slot reservation race,
      DeadlineRbTree min re-arm, cancel vs fire kCancelStep retirement fence,
      engine close broadcast, pending_timer_ops_ quiesce barrier, and shutdown
+  8. v1.7.0 TimerHeap/timer_op_mu_ 0-ABI lock optimization: prev_min!=new_min &
+     was_min upsert guards with equal-deadline ties (dl=10,10,20), slc-timer pop
+     vs concurrent arm/cancel race, unconditional on_timer_op_deadline() re-arm,
+     and cancel_waiters_ exact accounting on cancel_cv_.notify_all()
 
-7 mandatory scenarios, 10 invariants, 18 --self-test mutations.
+8 mandatory scenarios, 12 invariants, 23 --self-test mutations.
 Budget: MAX_STATES_PER_SCENARIO = 500_000.
 """
 
@@ -58,7 +62,7 @@ class Entry:
 @dataclass(**_DC_KW)
 class ScenarioConfig:
     name: str
-    kind: str  # "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7"
+    kind: str  # "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7" | "S8"
     num_targets: int
     required_witnesses: Tuple[str, ...]
 
@@ -160,6 +164,24 @@ SCENARIOS: Tuple[ScenarioConfig, ...] = (
             "engine_destroyed_cleanly",
         ),
     ),
+    ScenarioConfig(
+        name="S8_timer_op_min_guard_and_equal_dl",
+        kind="S8",
+        num_targets=3,
+        required_witnesses=(
+            "arm_inserted_empty_upserted",
+            "arm_earlier_min_upserted",
+            "arm_skipped_upsert_non_min",
+            "arm_skipped_upsert_equal_dl",
+            "cancel_skipped_upsert_non_min",
+            "cancel_skipped_upsert_equal_dl",
+            "cancel_min_shifted_upserted",
+            "cancel_last_disarmed",
+            "popped_race_concurrent_arm_or_cancel",
+            "on_deadline_unconditional_rearm",
+            "s8_all_ops_completed_cleanly",
+        ),
+    ),
 )
 
 
@@ -204,6 +226,7 @@ class TimerState:
     g_cancel_phase: Tuple[str, ...]  # "NONE" | "WAIT_CV" | "WOKEN" | "RECHECK" | "DONE"
     g_cancel_tid: Tuple[int, ...]
     did_begin_closing: bool
+    cancel_waiters: int
     # Fault latched on invariant-violating transition
     fault: Optional[str]
 
@@ -246,6 +269,7 @@ def _update_state(st: TimerState, **kw) -> TimerState:
         g_cancel_phase=kw.get("g_cancel_phase", st.g_cancel_phase),
         g_cancel_tid=kw.get("g_cancel_tid", st.g_cancel_tid),
         did_begin_closing=kw.get("did_begin_closing", st.did_begin_closing),
+        cancel_waiters=kw.get("cancel_waiters", st.cancel_waiters),
         fault=kw.get("fault", st.fault),
     )
 
@@ -420,7 +444,7 @@ def make_initial_state(cfg: ScenarioConfig) -> TimerState:
             d_phase="D_INIT", d_target=-1, d_tid=0, d_saw_busy=False, d_post_wait_done=False,
             s1_ops_left=4,
             g_scheduled_once=(), g_tid=(), g_cancel_phase=(), g_cancel_tid=(),
-            did_begin_closing=False, fault=None,
+            did_begin_closing=False, cancel_waiters=0, fault=None,
         )
 
     if cfg.kind in ("S2", "S3"):
@@ -435,7 +459,7 @@ def make_initial_state(cfg: ScenarioConfig) -> TimerState:
             d_phase="D_INIT", d_target=0, d_tid=0, d_saw_busy=False, d_post_wait_done=False,
             s1_ops_left=0,
             g_scheduled_once=(), g_tid=(), g_cancel_phase=(), g_cancel_tid=(),
-            did_begin_closing=False, fault=None,
+            did_begin_closing=False, cancel_waiters=0, fault=None,
         )
 
     # S4: 2 Group targets, initially unscheduled
@@ -449,7 +473,7 @@ def make_initial_state(cfg: ScenarioConfig) -> TimerState:
         s1_ops_left=0,
         g_scheduled_once=(False, False), g_tid=(0, 0),
         g_cancel_phase=("NONE", "NONE"), g_cancel_tid=(0, 0),
-        did_begin_closing=False, fault=None,
+        did_begin_closing=False, cancel_waiters=0, fault=None,
     )
 
 
@@ -559,6 +583,15 @@ def check_invariants(st: TimerState, cfg: ScenarioConfig) -> Optional[str]:
             f"on itself while firing_target={st.firing_target}"
         )
 
+    # INV11_CANCEL_WAITERS_BALANCE
+    if st.cancel_waiters < 0:
+        return f"[INV11_CANCEL_WAITERS_BALANCE] negative cancel_waiters={st.cancel_waiters}"
+    if _is_terminal(st, cfg) and st.cancel_waiters != 0:
+        return (
+            f"[INV11_CANCEL_WAITERS_BALANCE] terminal state with "
+            f"cancel_waiters={st.cancel_waiters} != 0"
+        )
+
     return None
 
 
@@ -651,9 +684,14 @@ def _step_s2(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
             ))
 
     elif st.t_phase == "T_CLEAR_FIRING":
-        # Acquire mu_, clear firing_id_/firing_target_, cancel_cv_.notify_all()
+        # Acquire mu_, clear firing_id_/firing_target_,
+        # if (cancel_waiters_ > 0u) cancel_cv_.notify_all()
         new_d = st.d_phase
-        if st.d_phase == "D_WAIT_CV" and mut != "M8_omit_cancel_cv_notify":
+        if (
+            st.d_phase == "D_WAIT_CV"
+            and st.cancel_waiters > 0
+            and mut != "M8_omit_cancel_cv_notify"
+        ):
             new_d = "D_WOKEN"
         out.append((
             _update_state(
@@ -686,11 +724,13 @@ def _step_s2(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
                 "destroy_completed_cleanly",
             ))
         elif ns.firing_target == 0:
+            inc = 0 if mut == "M22_cancel_waiters_forgot_increment_or_decrement" else 1
             out.append((
                 _update_state(
                     ns,
                     target_closing=(True,),
                     d_phase="D_WAIT_CV",
+                    cancel_waiters=ns.cancel_waiters + inc,
                 ),
                 "destroy_waited_cancel_cv",
             ))
@@ -719,12 +759,14 @@ def _step_s2(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
                     reserved_slots=max(0, st.reserved_slots - 1),
                     target_freed=(True,),
                     d_phase="D_FREED",
+                    cancel_waiters=st.cancel_waiters - 1,
                 ),
                 "destroy_completed_cleanly",
             ))
         else:
             # Second try_remove_locked() under the SAME mu_ acquisition
             ns, removed, _ = _try_remove_target(st, 0, KIND_GATE, mut)
+            dec = 0 if mut == "M23_cancel_waiters_forgot_decrement" else 1
             wit = "post_wait_recheck_removed_entry" if removed else "destroy_completed_cleanly"
             out.append((
                 _update_state(
@@ -733,6 +775,7 @@ def _step_s2(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
                     target_freed=(True,),
                     d_phase="D_FREED",
                     d_post_wait_done=True,
+                    cancel_waiters=ns.cancel_waiters - dec,
                 ),
                 wit,
             ))
@@ -806,8 +849,8 @@ def _step_s3(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
             # Bug: keeps firing_id_/firing_target_ held across dispatch_op_batch()!
             out.append((_update_state(st, t_phase="T_DISPATCH_RETIRE"), None))
         else:
-            # Real code (timer_heap.cc:436-440): clear firing_* & notify BEFORE dispatch_op_batch()
-            new_d = "D_WOKEN" if st.d_phase == "D_WAIT_CV" else st.d_phase
+            # Real code (timer_heap.cc:556-560): clear firing_* & notify if cancel_waiters_ > 0
+            new_d = "D_WOKEN" if (st.d_phase == "D_WAIT_CV" and st.cancel_waiters > 0) else st.d_phase
             out.append((
                 _update_state(
                     st,
@@ -846,7 +889,7 @@ def _step_s3(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
 
     elif st.t_phase == "T_POST_DISPATCH":
         # M5 only: clears firing_* after dispatch_op_batch() returns
-        new_d = "D_WOKEN" if st.d_phase == "D_WAIT_CV" else st.d_phase
+        new_d = "D_WOKEN" if (st.d_phase == "D_WAIT_CV" and st.cancel_waiters > 0) else st.d_phase
         out.append((
             _update_state(
                 st,
@@ -873,7 +916,12 @@ def _step_s3(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
             ns, _, _ = _try_remove_target(st, 0, KIND_GATE, mut)
             if ns.firing_target == 0:
                 out.append((
-                    _update_state(ns, target_closing=(True,), d_phase="D_WAIT_CV"),
+                    _update_state(
+                        ns,
+                        target_closing=(True,),
+                        d_phase="D_WAIT_CV",
+                        cancel_waiters=ns.cancel_waiters + 1,
+                    ),
                     None,
                 ))
             else:
@@ -912,6 +960,7 @@ def _step_s3(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
                     target_freed=(True,),
                     d_phase="D_FREED",
                     d_post_wait_done=True,
+                    cancel_waiters=ns.cancel_waiters - 1,
                 ),
                 wit,
             ))
@@ -950,11 +999,13 @@ def _step_s4(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
             tid = st.g_tid[g]
             ns, _, _ = _try_remove_target(st, g, KIND_GROUP, mut, timer_id=tid)
             if ns.firing_id == tid:
+                inc = 0 if mut == "M22_cancel_waiters_forgot_increment_or_decrement" else 1
                 out.append((
                     _update_state(
                         ns,
                         g_cancel_phase=_set_tuple(ns.g_cancel_phase, g, "WAIT_CV"),
                         g_cancel_tid=_set_tuple(ns.g_cancel_tid, g, tid),
+                        cancel_waiters=ns.cancel_waiters + inc,
                     ),
                     "group_cancel_waited_firing_id",
                 ))
@@ -976,8 +1027,13 @@ def _step_s4(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
                 ))
             else:
                 ns, _, _ = _try_remove_target(st, g, KIND_GROUP, mut, timer_id=tid)
+                dec = 0 if mut == "M23_cancel_waiters_forgot_decrement" else 1
                 out.append((
-                    _update_state(ns, g_cancel_phase=_set_tuple(ns.g_cancel_phase, g, "DONE")),
+                    _update_state(
+                        ns,
+                        g_cancel_phase=_set_tuple(ns.g_cancel_phase, g, "DONE"),
+                        cancel_waiters=ns.cancel_waiters - dec,
+                    ),
                     None,
                 ))
 
@@ -1011,9 +1067,10 @@ def _step_s4(st: TimerState, mut: Optional[str]) -> List[Tuple[TimerState, Optio
 
     elif st.t_phase == "T_CLEAR_FIRING":
         new_gcp = list(st.g_cancel_phase)
-        for g in (0, 1):
-            if new_gcp[g] == "WAIT_CV" and st.g_cancel_tid[g] == st.firing_id:
-                new_gcp[g] = "WOKEN"
+        if st.cancel_waiters > 0:
+            for g in (0, 1):
+                if new_gcp[g] == "WAIT_CV" and st.g_cancel_tid[g] == st.firing_id:
+                    new_gcp[g] = "WOKEN"
         out.append((
             _update_state(
                 st,
@@ -1142,7 +1199,24 @@ class UserTimerOpState:
     fault: Optional[str]
 
 
-AnyState = Union[TimerState, UserTimerCbState, UserTimerCqState, UserTimerOpState]
+@dataclass(**_DC_KW)
+class TimerOpMinGuardState:
+    # 3 ops with deadlines (10, 10, 20): op0 & op1 share equal deadline dl=10, op2 has dl=20.
+    op_state: Tuple[str, str, str]  # "UNARMED" | "QUEUED" | "DONE"
+    heap_dl: Optional[int]          # None if not in TimerHeap, else armed deadline_ns
+    t_phase: str                    # "T_IDLE" | "T_POPPED"
+    t_popped_dl: int                # deadline popped by slc-timer before acquiring timer_op_mu_
+    spurious_heap_ok: bool          # True iff heap_dl was armed during T_POPPED and tree later drained empty
+    fault: Optional[str]
+
+
+AnyState = Union[
+    TimerState,
+    UserTimerCbState,
+    UserTimerCqState,
+    UserTimerOpState,
+    TimerOpMinGuardState,
+]
 
 
 def _upd_s5(st: UserTimerCbState, **kw) -> UserTimerCbState:
@@ -2480,6 +2554,215 @@ def _step_s7(st: UserTimerOpState, mut: Optional[str]) -> List[Tuple[UserTimerOp
     return out
 
 
+_S8_DEADLINES: Tuple[int, int, int] = (10, 10, 20)
+
+
+def _s8_tree_min(op_state: Tuple[str, str, str]) -> Tuple[Optional[int], int]:
+    """Return (min_idx, min_dl) matching DeadlineRbTree::min() ordering (dl, idx)."""
+    best_idx: Optional[int] = None
+    best_dl = 0
+    for i in (0, 1, 2):
+        if op_state[i] == "QUEUED":
+            dl = _S8_DEADLINES[i]
+            if best_idx is None or dl < best_dl:
+                best_idx = i
+                best_dl = dl
+    return best_idx, best_dl
+
+
+def _make_initial_s8() -> TimerOpMinGuardState:
+    return TimerOpMinGuardState(
+        op_state=("UNARMED", "UNARMED", "UNARMED"),
+        heap_dl=None,
+        t_phase="T_IDLE",
+        t_popped_dl=0,
+        spurious_heap_ok=False,
+        fault=None,
+    )
+
+
+def _is_terminal_s8(st: TimerOpMinGuardState) -> bool:
+    return (
+        all(s == "DONE" for s in st.op_state)
+        and st.t_phase == "T_IDLE"
+        and st.heap_dl is None
+    )
+
+
+def _check_invariants_s8(st: TimerOpMinGuardState) -> Optional[str]:
+    if st.fault is not None:
+        return st.fault
+
+    # INV12_TIMER_OP_HEAP_TREE_SYNC:
+    # Whenever slc-timer is idle (not between root pop and on_timer_op_deadline):
+    # - If timer_op_tree_ is non-empty, TimerHeap MUST hold UserTimerOp with exact tree_min_dl.
+    # - If timer_op_tree_ is empty, TimerHeap MUST be disarmed unless a benign spurious
+    #   entry was left by a concurrent arm during T_POPPED (which drains on next pop).
+    if st.t_phase == "T_IDLE":
+        min_idx, min_dl = _s8_tree_min(st.op_state)
+        if min_idx is not None:
+            if st.heap_dl is None:
+                return (
+                    "[INV12_TIMER_OP_HEAP_TREE_SYNC] missed re-arm: tree non-empty "
+                    f"(min_dl={min_dl}, op_state={st.op_state}) but heap_dl is None while T_IDLE"
+                )
+            if st.heap_dl != min_dl:
+                return (
+                    "[INV12_TIMER_OP_HEAP_TREE_SYNC] heap-tree desync: "
+                    f"heap_dl={st.heap_dl} != tree_min_dl={min_dl} (op_state={st.op_state})"
+                )
+        else:
+            if st.heap_dl is not None and not st.spurious_heap_ok:
+                return (
+                    "[INV12_TIMER_OP_HEAP_TREE_SYNC] stale heap entry: tree empty "
+                    f"but heap_dl={st.heap_dl} (op_state={st.op_state})"
+                )
+    return None
+
+
+def _step_s8(
+    st: TimerOpMinGuardState, mut: Optional[str]
+) -> List[Tuple[TimerOpMinGuardState, Optional[str]]]:
+    out: List[Tuple[TimerOpMinGuardState, Optional[str]]] = []
+
+    # 1. EngineCore::timer_arm_op(i) under timer_op_mu_
+    for i in (0, 1, 2):
+        if st.op_state[i] == "UNARMED":
+            prev_min_idx, prev_min_dl = _s8_tree_min(st.op_state)
+            new_ops = _set_tuple(st.op_state, i, "QUEUED")
+            new_min_idx, new_min_dl = _s8_tree_min(new_ops)
+            assert new_min_idx is not None
+
+            need_upsert = (
+                prev_min_idx is None
+                or (new_min_idx != prev_min_idx and new_min_dl < prev_min_dl)
+            )
+            if (
+                mut == "M19_skip_upsert_when_new_min_earlier"
+                and prev_min_idx is not None
+                and new_min_dl < prev_min_dl
+            ):
+                need_upsert = False
+
+            new_heap_dl = new_min_dl if need_upsert else st.heap_dl
+            if st.t_phase == "T_POPPED":
+                wit = "popped_race_concurrent_arm_or_cancel"
+            elif prev_min_idx is None:
+                wit = "arm_inserted_empty_upserted"
+            elif new_min_dl < prev_min_dl:
+                wit = "arm_earlier_min_upserted"
+            elif _S8_DEADLINES[i] == prev_min_dl:
+                wit = "arm_skipped_upsert_equal_dl"
+            else:
+                wit = "arm_skipped_upsert_non_min"
+
+            out.append((
+                TimerOpMinGuardState(
+                    op_state=new_ops,
+                    heap_dl=new_heap_dl,
+                    t_phase=st.t_phase,
+                    t_popped_dl=st.t_popped_dl,
+                    spurious_heap_ok=False,
+                    fault=st.fault,
+                ),
+                wit,
+            ))
+
+    # 2. EngineCore::cancel_timer_op_from_api(i) under timer_op_mu_
+    for i in (0, 1, 2):
+        if st.op_state[i] == "QUEUED":
+            cur_min_idx, _ = _s8_tree_min(st.op_state)
+            was_min = (cur_min_idx == i)
+            old_min_dl = _S8_DEADLINES[i]
+            new_ops = _set_tuple(st.op_state, i, "DONE")
+            new_min_idx, new_min_dl = _s8_tree_min(new_ops)
+
+            new_heap_dl = st.heap_dl
+            wit: Optional[str] = None
+            if new_min_idx is None:
+                if mut != "M20_skip_upsert_when_was_min_cancelled":
+                    new_heap_dl = None
+                wit = "cancel_last_disarmed"
+            elif was_min:
+                if new_min_dl != old_min_dl:
+                    if mut != "M20_skip_upsert_when_was_min_cancelled":
+                        new_heap_dl = new_min_dl
+                    wit = "cancel_min_shifted_upserted"
+                else:
+                    wit = "cancel_skipped_upsert_equal_dl"
+            else:
+                wit = "cancel_skipped_upsert_non_min"
+
+            if st.t_phase == "T_POPPED":
+                wit = "popped_race_concurrent_arm_or_cancel"
+
+            out.append((
+                TimerOpMinGuardState(
+                    op_state=new_ops,
+                    heap_dl=new_heap_dl,
+                    t_phase=st.t_phase,
+                    t_popped_dl=st.t_popped_dl,
+                    spurious_heap_ok=False,
+                    fault=st.fault,
+                ),
+                wit,
+            ))
+
+    # 3. TimerHeap::run_loop() pop root & EngineCore::on_timer_op_deadline()
+    if st.t_phase == "T_IDLE":
+        if st.heap_dl is not None:
+            out.append((
+                TimerOpMinGuardState(
+                    op_state=st.op_state,
+                    heap_dl=None,
+                    t_phase="T_POPPED",
+                    t_popped_dl=st.heap_dl,
+                    spurious_heap_ok=False,
+                    fault=st.fault,
+                ),
+                None,
+            ))
+    elif st.t_phase == "T_POPPED":
+        # Acquire timer_op_mu_ in on_timer_op_deadline(): fire all ops with dl <= t_popped_dl
+        ops_list = list(st.op_state)
+        for i in (0, 1, 2):
+            if ops_list[i] == "QUEUED" and _S8_DEADLINES[i] <= st.t_popped_dl:
+                ops_list[i] = "DONE"
+        new_ops = (ops_list[0], ops_list[1], ops_list[2])
+        rem_min_idx, rem_min_dl = _s8_tree_min(new_ops)
+
+        if rem_min_idx is not None:
+            if mut == "M21_skip_rearm_in_on_timer_op_deadline":
+                # Bug: mistakenly applies skip guard and omits unconditional re-arm after root pop!
+                new_heap_dl = st.heap_dl
+            else:
+                new_heap_dl = rem_min_dl
+            wit = "on_deadline_unconditional_rearm"
+            spurious_ok = False
+        else:
+            # Tree drained empty; if a concurrent arm during T_POPPED armed heap_dl,
+            # it remains as a benign spurious wakeup until popped next cycle.
+            new_heap_dl = st.heap_dl
+            spurious_ok = (new_heap_dl is not None)
+            wit = "s8_all_ops_completed_cleanly" if (
+                all(s == "DONE" for s in new_ops) and new_heap_dl is None
+            ) else None
+
+        out.append((
+            TimerOpMinGuardState(
+                op_state=new_ops,
+                heap_dl=new_heap_dl,
+                t_phase="T_IDLE",
+                t_popped_dl=0,
+                spurious_heap_ok=spurious_ok,
+                fault=st.fault,
+            ),
+            wit,
+        ))
+
+    return out
+
+
 def make_scenario_initial_state(cfg: ScenarioConfig) -> AnyState:
     if cfg.kind == "S5":
         return _make_initial_s5()
@@ -2487,6 +2770,8 @@ def make_scenario_initial_state(cfg: ScenarioConfig) -> AnyState:
         return _make_initial_s6()
     if cfg.kind == "S7":
         return _make_initial_s7()
+    if cfg.kind == "S8":
+        return _make_initial_s8()
     return make_initial_state(cfg)
 
 
@@ -2500,6 +2785,9 @@ def check_scenario_invariants(st: AnyState, cfg: ScenarioConfig) -> Optional[str
     if cfg.kind == "S7":
         assert isinstance(st, UserTimerOpState)
         return _check_invariants_s7(st)
+    if cfg.kind == "S8":
+        assert isinstance(st, TimerOpMinGuardState)
+        return _check_invariants_s8(st)
     assert isinstance(st, TimerState)
     return check_invariants(st, cfg)
 
@@ -2514,6 +2802,9 @@ def is_scenario_terminal(st: AnyState, cfg: ScenarioConfig) -> bool:
     if cfg.kind == "S7":
         assert isinstance(st, UserTimerOpState)
         return _is_terminal_s7(st)
+    if cfg.kind == "S8":
+        assert isinstance(st, TimerOpMinGuardState)
+        return _is_terminal_s8(st)
     assert isinstance(st, TimerState)
     return _is_terminal(st, cfg)
 
@@ -2539,6 +2830,9 @@ def step_transitions(
     if cfg.kind == "S6":
         assert isinstance(st, UserTimerCqState)
         return _step_s6(st, mut)
+    if cfg.kind == "S8":
+        assert isinstance(st, TimerOpMinGuardState)
+        return _step_s8(st, mut)
     assert isinstance(st, UserTimerOpState)
     return _step_s7(st, mut)
 
@@ -2560,6 +2854,8 @@ def run_scenario(
         if is_scenario_terminal(st, cfg):
             if cfg.kind in ("S2", "S3") and isinstance(st, TimerState) and st.d_phase == "D_FREED":
                 witnesses.add("destroy_completed_cleanly")
+            if cfg.kind == "S8":
+                witnesses.add("s8_all_ops_completed_cleanly")
             continue
 
         transitions = step_transitions(st, cfg, mutation)
@@ -2613,6 +2909,11 @@ MUTATIONS: Tuple[Tuple[str, str, str], ...] = (
     ("M16_leak_extra_reserved_slot_on_race", "S7_user_timer_op_arm_cancel_fire_quiesce_destroy", "INV10_TIMER_OP_SLOT_RESERVATION_BOUNDED"),
     ("M17_retire_op_ignoring_cancel_refs", "S7_user_timer_op_arm_cancel_fire_quiesce_destroy", "INV9_TIMER_OP_SINGLE_COMPLETION_AND_QUIESCE"),
     ("M18_omit_cq_binding_release_on_cancel", "S6_user_timer_cq_mode_binding_close_destroy", "INV8_CHILD_HANDLE_AND_CQ_BINDING_BALANCE"),
+    ("M19_skip_upsert_when_new_min_earlier", "S8_timer_op_min_guard_and_equal_dl", "INV12_TIMER_OP_HEAP_TREE_SYNC"),
+    ("M20_skip_upsert_when_was_min_cancelled", "S8_timer_op_min_guard_and_equal_dl", "INV12_TIMER_OP_HEAP_TREE_SYNC"),
+    ("M21_skip_rearm_in_on_timer_op_deadline", "S8_timer_op_min_guard_and_equal_dl", "INV12_TIMER_OP_HEAP_TREE_SYNC"),
+    ("M22_cancel_waiters_forgot_increment_or_decrement", "S2_active_fire_vs_destroy_rearm_race", "INV6_NO_SELF_DEADLOCK_OR_STUCK_WAIT"),
+    ("M23_cancel_waiters_forgot_decrement", "S4_group_schedule_fire_cancel_and_shutdown", "INV11_CANCEL_WAITERS_BALANCE"),
 )
 
 
@@ -2629,7 +2930,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run mutation self-tests (assert all 18 injected bugs are caught)",
+        help="Run mutation self-tests (assert all 23 injected bugs are caught)",
     )
     args = parser.parse_args()
 

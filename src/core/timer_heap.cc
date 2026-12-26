@@ -300,8 +300,12 @@ void TimerHeap::cancel(uint64_t timer_id, size_t* back_idx) noexcept {
     const bool on_timer_thread =
         has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
-        while (firing_id_ == timer_id) {
-            cancel_cv_.wait(mu_);
+        if (firing_id_ == timer_id) {
+            ++cancel_waiters_;
+            while (firing_id_ == timer_id) {
+                cancel_cv_.wait(mu_);
+            }
+            --cancel_waiters_;
         }
         /* Re-check under mu_ after waiting for in-flight firing to exit. */
         try_remove_locked();
@@ -418,14 +422,18 @@ void TimerHeap::cancel_target_sync(void* target, TimerTargetKind kind,
     const bool on_timer_thread =
         has_timer_tid_ && platform_thread_id_equal(platform_current_thread_id(), timer_tid_);
     if (!on_timer_thread) {
-        while (firing_target_ == target) {
+        if (firing_target_ == target) {
+            ++cancel_waiters_;
+            while (firing_target_ == target) {
 #if defined(SLUICE_ENABLE_TEST_HOOKS)
-            if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_cancel_sync_wait);
-                fn != nullptr) {
-                fn(target);
-            }
+                if (auto fn = SLUICE_GET_TEST_HOOK(sluice_test_on_timer_cancel_sync_wait);
+                    fn != nullptr) {
+                    fn(target);
+                }
 #endif
-            cancel_cv_.wait(mu_);
+                cancel_cv_.wait(mu_);
+            }
+            --cancel_waiters_;
         }
         /* Re-check under mu_ after waiting for in-flight firing to exit: if the
          * exiting callback re-armed a new heap entry before seeing closing_, remove
@@ -556,7 +564,9 @@ void TimerHeap::run_loop() noexcept {
         mu_.lock();
         firing_id_ = 0u;
         firing_target_ = nullptr;
-        cancel_cv_.notify_all();
+        if (cancel_waiters_ > 0u) {
+            cancel_cv_.notify_all();
+        }
         mu_.unlock();
 
         if (user_fire.should_dispatch) {

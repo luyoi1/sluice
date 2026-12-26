@@ -12,7 +12,7 @@ use sluice::{ByteGate, OwnedLease, SluiceError, TaskGroup, TokioOwnedGateFuture}
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::{FixedClassifier, RequestClassifier};
+use crate::{FixedClassifier, MapReject, PropagateError, RequestClassifier};
 
 /// Error returned by [`ByteGateService`].
 #[derive(Debug)]
@@ -52,14 +52,15 @@ impl<E> From<SluiceError> for ByteGateError<E> {
 /// Tower [`Layer`] enforcing Sluice [`ByteGate`] bounded-memory admission with
 /// per-request Fast/Slow classification, priority queueing, and active deadlines.
 #[derive(Clone)]
-pub struct ByteGateLayer<C = FixedClassifier> {
-    driver: Arc<TokioCqDriver>,
-    gate: ByteGate,
-    classifier: C,
-    cancel_group: Option<TaskGroup>,
+pub struct ByteGateLayer<C = FixedClassifier, R = PropagateError> {
+    pub(crate) driver: Arc<TokioCqDriver>,
+    pub(crate) gate: ByteGate,
+    pub(crate) classifier: C,
+    pub(crate) cancel_group: Option<TaskGroup>,
+    pub(crate) reject: R,
 }
 
-impl<C> ByteGateLayer<C> {
+impl<C> ByteGateLayer<C, PropagateError> {
     /// Creates a new [`ByteGateLayer`] with a custom [`RequestClassifier`].
     #[inline]
     pub fn new(driver: Arc<TokioCqDriver>, gate: ByteGate, classifier: C) -> Self {
@@ -68,9 +69,12 @@ impl<C> ByteGateLayer<C> {
             gate,
             classifier,
             cancel_group: None,
+            reject: PropagateError,
         }
     }
+}
 
+impl<C, R> ByteGateLayer<C, R> {
     /// Binds all queued admissions from this layer to a [`TaskGroup`] so callers
     /// can bulk-cancel waiting requests on shutdown or overload.
     #[inline]
@@ -78,9 +82,36 @@ impl<C> ByteGateLayer<C> {
         self.cancel_group = Some(group);
         self
     }
+
+    /// Maps Sluice admission rejections into a normal response via `f` instead
+    /// of wrapping errors in [`ByteGateError`], keeping `Service::Error = S::Error`
+    /// (for example `Infallible` with `axum::Router::layer`).
+    #[inline]
+    pub fn on_reject<F, Res>(self, f: F) -> ByteGateLayer<C, MapReject<F>>
+    where
+        F: Fn(SluiceError) -> Res,
+    {
+        ByteGateLayer {
+            driver: self.driver,
+            gate: self.gate,
+            classifier: self.classifier,
+            cancel_group: self.cancel_group,
+            reject: MapReject(f),
+        }
+    }
+
+    /// Upgrades this layer to a [`crate::ByteGateBodyLayer`] that transfers the
+    /// acquired [`OwnedLease`] into the returned `http::Response` body
+    /// ([`crate::LeaseTrackedBody`]) so the byte budget stays held until the
+    /// streaming body finishes, errors, or is dropped.
+    #[cfg(feature = "http-body")]
+    #[inline]
+    pub fn track_response_body(self) -> crate::tracked_body::ByteGateBodyLayer<C, R> {
+        crate::tracked_body::ByteGateBodyLayer::from_layer(self)
+    }
 }
 
-impl ByteGateLayer<FixedClassifier> {
+impl ByteGateLayer<FixedClassifier, PropagateError> {
     /// Creates a uniform Fast-lane [`ByteGateLayer`] charging `est_bytes` per request.
     #[inline]
     pub fn uniform_fast(driver: Arc<TokioCqDriver>, gate: ByteGate, est_bytes: i64) -> Self {
@@ -88,8 +119,8 @@ impl ByteGateLayer<FixedClassifier> {
     }
 }
 
-impl<S, C: Clone> Layer<S> for ByteGateLayer<C> {
-    type Service = ByteGateService<S, C>;
+impl<S, C: Clone, R: Clone> Layer<S> for ByteGateLayer<C, R> {
+    type Service = ByteGateService<S, C, R>;
 
     fn layer(&self, inner: S) -> Self::Service {
         ByteGateService {
@@ -98,21 +129,23 @@ impl<S, C: Clone> Layer<S> for ByteGateLayer<C> {
             gate: self.gate.clone(),
             classifier: self.classifier.clone(),
             cancel_group: self.cancel_group.clone(),
+            reject: self.reject.clone(),
         }
     }
 }
 
 /// Tower [`Service`] wrapping `S` with Sluice [`ByteGate`] admission control.
 #[derive(Clone)]
-pub struct ByteGateService<S, C = FixedClassifier> {
+pub struct ByteGateService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
     driver: Arc<TokioCqDriver>,
     gate: ByteGate,
     classifier: C,
     cancel_group: Option<TaskGroup>,
+    reject: R,
 }
 
-impl<S, C> ByteGateService<S, C> {
+impl<S, C, R> ByteGateService<S, C, R> {
     #[inline]
     pub fn get_ref(&self) -> &S {
         &self.inner
@@ -134,11 +167,12 @@ impl<S, C> ByteGateService<S, C> {
     }
 }
 
-enum GateFutureState<S: Service<Req>, Req> {
+enum GateFutureState<S: Service<Req>, Req, R> {
     Acquiring {
         acquire: TokioOwnedGateFuture,
         service: S,
         req: Option<Req>,
+        reject: R,
     },
     Running {
         // Field order is load-bearing: Rust drops fields in declaration order,
@@ -153,17 +187,17 @@ enum GateFutureState<S: Service<Req>, Req> {
 ///
 /// Holds the [`OwnedLease`] for the exact lifetime of the inner service future
 /// and automatically releases it on completion or drop (cancellation).
-pub struct ByteGateFuture<S: Service<Req>, Req> {
-    state: GateFutureState<S, Req>,
+pub struct ByteGateFuture<S: Service<Req>, Req, R = PropagateError> {
+    state: GateFutureState<S, Req, R>,
 }
 
-impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req> {
+impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req, PropagateError> {
     type Output = Result<S::Response, ByteGateError<S::Error>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req` are
-        //   never structurally pinned, so transitioning to `Running` is sound.
+        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
+        //   are never structurally pinned, so transitioning to `Running` is sound.
         // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
         //   moved; setting `*state = Done` drops `inner` in place first.
         let this = unsafe { self.get_unchecked_mut() };
@@ -213,14 +247,77 @@ impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req> {
     }
 }
 
-impl<S, C, Req> Service<Req> for ByteGateService<S, C>
+impl<S, Req, F> Future for ByteGateFuture<S, Req, MapReject<F>>
+where
+    S: Service<Req>,
+    F: Fn(SluiceError) -> S::Response,
+{
+    type Output = Result<S::Response, S::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY:
+        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
+        //   are never structurally pinned, so transitioning to `Running` or `Done` is sound.
+        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
+        //   moved; setting `*state = Done` drops `inner` in place first.
+        let this = unsafe { self.get_unchecked_mut() };
+        loop {
+            match &mut this.state {
+                GateFutureState::Acquiring { acquire, .. } => {
+                    match Pin::new(acquire).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
+                            if let GateFutureState::Acquiring { reject, .. } = prev {
+                                return Poll::Ready(Ok((reject.0)(err)));
+                            }
+                            unreachable!("checked Acquiring state");
+                        }
+                        Poll::Ready(Ok(lease)) => {
+                            let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
+                            if let GateFutureState::Acquiring {
+                                mut service,
+                                mut req,
+                                ..
+                            } = prev
+                            {
+                                let req = req.take().expect("request already taken");
+                                let inner_fut = service.call(req);
+                                this.state = GateFutureState::Running {
+                                    _lease: lease,
+                                    inner: inner_fut,
+                                };
+                            }
+                        }
+                    }
+                }
+                GateFutureState::Running { inner, .. } => {
+                    let pinned_inner = unsafe { Pin::new_unchecked(inner) };
+                    match pinned_inner.poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(res) => {
+                            // Drops `inner` and releases `_lease` immediately.
+                            this.state = GateFutureState::Done;
+                            return Poll::Ready(res);
+                        }
+                    }
+                }
+                GateFutureState::Done => {
+                    panic!("ByteGateFuture polled after completion");
+                }
+            }
+        }
+    }
+}
+
+impl<S, C, Req> Service<Req> for ByteGateService<S, C, PropagateError>
 where
     S: Service<Req> + Clone,
     C: RequestClassifier<Req>,
 {
     type Response = S::Response;
     type Error = ByteGateError<S::Error>;
-    type Future = ByteGateFuture<S, Req>;
+    type Future = ByteGateFuture<S, Req, PropagateError>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx).map_err(ByteGateError::Inner)
@@ -247,6 +344,48 @@ where
                 acquire,
                 service: ready_service,
                 req: Some(req),
+                reject: PropagateError,
+            },
+        }
+    }
+}
+
+impl<S, C, Req, F> Service<Req> for ByteGateService<S, C, MapReject<F>>
+where
+    S: Service<Req> + Clone,
+    C: RequestClassifier<Req>,
+    F: Fn(SluiceError) -> S::Response + Clone,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = ByteGateFuture<S, Req, MapReject<F>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Req) -> Self::Future {
+        let decision = self.classifier.classify(&req);
+        let mut attrs = decision.to_op_attrs();
+        if let Some(ref group) = self.cancel_group {
+            attrs = attrs.cancel_group(group);
+        }
+        let acquire = self.driver.acquire_lease_owned_with(
+            &self.gate,
+            decision.est_bytes,
+            decision.lane_class,
+            decision.ordinal,
+            attrs,
+        );
+        // Preserve Tower's ready-service invariant via clone-and-replace.
+        let clone = self.inner.clone();
+        let ready_service = core::mem::replace(&mut self.inner, clone);
+        ByteGateFuture {
+            state: GateFutureState::Acquiring {
+                acquire,
+                service: ready_service,
+                req: Some(req),
+                reject: self.reject.clone(),
             },
         }
     }

@@ -2,7 +2,7 @@
 //! and `SCM_RIGHTS` handshake crate (`sluice-ipc`), byte-for-byte compatible
 //! with Sluice's C++ `sluice::ipc::ShmRing` and Python `sluice.ipc` (`v1`).
 
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod futex;
 pub mod handshake;

@@ -2,15 +2,34 @@
 //! `TokenLane` for Fast/Slow lane isolation, bounded byte budgets, priority
 //! queueing, and active queue deadlines.
 
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod byte_gate_layer;
 pub mod token_lane_layer;
+#[cfg(feature = "http-body")]
+pub mod tracked_body;
 
 pub use byte_gate_layer::{ByteGateError, ByteGateFuture, ByteGateLayer, ByteGateService};
 pub use token_lane_layer::{TokenLaneError, TokenLaneFuture, TokenLaneLayer, TokenLaneService};
+#[cfg(feature = "http-body")]
+pub use tracked_body::{
+    ByteGateBodyFuture, ByteGateBodyLayer, ByteGateBodyService, LeaseTrackedBody,
+    PermitTrackedBody, TokenLaneBodyFuture, TokenLaneBodyLayer, TokenLaneBodyService, TrackedBody,
+};
 
 use sluice::{LaneClass, OpAttrs, SLC_LANE_PRIO_DEFAULT};
+
+/// Default rejection policy that surfaces Sluice admission failures as
+/// [`ByteGateError::Sluice`] / [`TokenLaneError::Sluice`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropagateError;
+
+/// Rejection policy that maps a [`sluice::SluiceError`] into a normal service
+/// response (for example an HTTP `429 Too Many Requests` / `503 Service
+/// Unavailable` response or gRPC `RESOURCE_EXHAUSTED`), keeping
+/// `Service::Error = S::Error` (such as `Infallible` for `axum::Router`).
+#[derive(Clone, Copy, Debug)]
+pub struct MapReject<F>(pub F);
 
 /// Per-request admission decision produced by a [`RequestClassifier`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

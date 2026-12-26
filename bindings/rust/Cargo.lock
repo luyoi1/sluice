@@ -314,6 +314,8 @@ name = "sluice-tower"
 version = "1.4.0"
 dependencies = [
  "axum",
+ "http",
+ "http-body",
  "sluice",
  "tokio",
  "tower-layer",

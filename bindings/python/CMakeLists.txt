@@ -261,7 +261,7 @@ if(WIN32)
 endif()
 
 # Stage pure-Python package files and PEP 561 typing stubs into build tree (zero in-source build pollution).
-foreach(_py_file IN ITEMS __init__.py anyio.py anyio.pyi asyncio.py ipc.py ipc.pyi py.typed _sluice_ext.pyi)
+foreach(_py_file IN ITEMS __init__.py anyio.py anyio.pyi asyncio.py asyncio.pyi ipc.py ipc.pyi py.typed _sluice_ext.pyi)
     add_custom_command(TARGET _sluice_ext POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_py_pkg_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -488,6 +488,7 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/anyio.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/anyio.pyi"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sluice/asyncio.pyi"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/ipc.pyi"
     "${CMAKE_CURRENT_SOURCE_DIR}/sluice/py.typed"
@@ -578,6 +579,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_v140_slab:test_v140_slab_and_anyio.TestV140SlabPool"
         "test_python_v140_anyio:test_v140_slab_and_anyio.TestV140AnyioAndTyping"
         "test_python_v150_dataplane:test_v150_dataplane"
+        "test_python_v170_parity:test_v170_py_parity"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

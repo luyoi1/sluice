@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import Any, Optional, TypedDict
+from typing import Any, Literal, Optional, TypedDict
 
 ROLE_PRODUCER: int
 ROLE_CONSUMER: int
@@ -348,3 +348,47 @@ class ShmShardedChannel:
         exc: Optional[BaseException],
         tb: Optional[TracebackType],
     ) -> None: ...
+
+BroadcastPolicyName = Literal["skip_busy", "all_or_nothing"]
+
+class BroadcastResultDict(TypedDict):
+    delivered_count: int
+    dropped_busy_count: int
+    closed_count: int
+    delivered_mask: int
+    dropped_busy_mask: int
+
+class ShmBroadcastHub:
+    def __init__(self, max_subscribers: int) -> None: ...
+    @property
+    def subscriber_count(self) -> int: ...
+    @property
+    def active_mask(self) -> int: ...
+    @property
+    def dead_mask(self) -> int: ...
+    @property
+    def closed(self) -> bool: ...
+    def attach_subscriber(self, idx: int, ring: ShmRing) -> None: ...
+    def detach_subscriber(self, idx: int) -> None: ...
+    def subscriber(self, idx: int) -> Optional[ShmRing]: ...
+    def mark_subscriber_dead(
+        self, idx: int, dead_role: int = ...
+    ) -> None: ...
+    def recover_subscriber(self, idx: int) -> None: ...
+    def broadcast(
+        self,
+        payload: SlabBuffer | bytes | bytearray | memoryview,
+        *,
+        user_flags: int = 0,
+        policy: BroadcastPolicyName = "skip_busy",
+        pool: Optional[ShmSlabPool] = None,
+    ) -> BroadcastResultDict: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> ShmBroadcastHub: ...
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc: Optional[BaseException],
+        tb: Optional[TracebackType],
+    ) -> None: ...
+

@@ -312,6 +312,7 @@ typedef struct ipc_mod_state_s {
     PyTypeObject *slab_buf_type;
     PyTypeObject *slab_tensor_view_type;
     PyTypeObject *sharded_channel_type;
+    PyTypeObject *broadcast_hub_type;
 
     /* Imported from sluice._sluice_ext for unified exception hierarchy. */
     PyObject *err_base;
@@ -3850,6 +3851,688 @@ static PyType_Spec sharded_spec = {
 };
 
 /* --------------------------------------------------------------------------
+ * ShmBroadcastHub (pure C11 1..64 subscriber fan-out hub; 0 libsluice_ipc ABI)
+ * -------------------------------------------------------------------------- */
+#define IPC_BROADCAST_MAX_SUBSCRIBERS 64u
+
+typedef struct PySluiceShmBroadcastHub_s {
+    PyObject_HEAD
+    uint32_t subscriber_count;
+    _Atomic uint64_t active_mask;
+    _Atomic uint64_t dead_mask;
+    _Atomic bool closed;
+    PySluiceShmRing *subscribers[IPC_BROADCAST_MAX_SUBSCRIBERS];
+} PySluiceShmBroadcastHub;
+
+static int hub_dict_set_u64(PyObject *d, const char *k, uint64_t v) {
+    PyObject *o = PyLong_FromUnsignedLongLong((unsigned long long)v);
+    if (o == NULL) {
+        return -1;
+    }
+    int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+static int hub_traverse(PySluiceShmBroadcastHub *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE((PyObject *)self));
+    for (uint32_t i = 0u; i < IPC_BROADCAST_MAX_SUBSCRIBERS; ++i) {
+        Py_VISIT((PyObject *)self->subscribers[i]);
+    }
+    return 0;
+}
+
+static int hub_clear(PySluiceShmBroadcastHub *self) {
+    PySluiceShmRing *detached[IPC_BROADCAST_MAX_SUBSCRIBERS];
+    memset(detached, 0, sizeof(detached));
+    Py_BEGIN_CRITICAL_SECTION(self);
+    for (uint32_t i = 0u; i < IPC_BROADCAST_MAX_SUBSCRIBERS; ++i) {
+        detached[i] = self->subscribers[i];
+        self->subscribers[i] = NULL;
+    }
+    atomic_store_explicit(&self->active_mask, UINT64_C(0), memory_order_release);
+    atomic_store_explicit(&self->dead_mask, UINT64_C(0), memory_order_release);
+    Py_END_CRITICAL_SECTION();
+    for (uint32_t i = 0u; i < IPC_BROADCAST_MAX_SUBSCRIBERS; ++i) {
+        Py_XDECREF((PyObject *)detached[i]);
+    }
+    return 0;
+}
+
+static void hub_dealloc(PySluiceShmBroadcastHub *self) {
+    PyObject_GC_UnTrack(self);
+    atomic_store_explicit(&self->closed, true, memory_order_release);
+    (void)hub_clear(self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, self);
+    Py_DECREF(tp);
+}
+
+static PyObject *hub_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceShmBroadcastHub *self = (PySluiceShmBroadcastHub *)ipc_py_type_alloc(type, 0);
+    if (self != NULL) {
+        self->subscriber_count = 0u;
+        atomic_init(&self->active_mask, UINT64_C(0));
+        atomic_init(&self->dead_mask, UINT64_C(0));
+        atomic_init(&self->closed, false);
+        memset(self->subscribers, 0, sizeof(self->subscribers));
+    }
+    return (PyObject *)self;
+}
+
+static int hub_init(PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"max_subscribers", NULL};
+    int max_subscribers = 0;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "i:ShmBroadcastHub", kwlist, &max_subscribers)) {
+        return -1;
+    }
+    if (max_subscribers < 1 || max_subscribers > (int)IPC_BROADCAST_MAX_SUBSCRIBERS) {
+        PyErr_SetString(PyExc_ValueError, "max_subscribers must be in range [1, 64]");
+        return -1;
+    }
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->subscriber_count != 0u) {
+        already = true;
+    } else {
+        self->subscriber_count = (uint32_t)max_subscribers;
+        atomic_store_explicit(&self->active_mask, UINT64_C(0), memory_order_release);
+        atomic_store_explicit(&self->dead_mask, UINT64_C(0), memory_order_release);
+        atomic_store_explicit(&self->closed, false, memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+    if (already) {
+        PyErr_SetString(PyExc_RuntimeError, "ShmBroadcastHub is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+static int hub_validate_idx(PySluiceShmBroadcastHub *self, int idx) {
+    if (self->subscriber_count == 0u) {
+        PyErr_SetString(PyExc_RuntimeError, "ShmBroadcastHub is not initialized");
+        return -1;
+    }
+    if (idx < 0 || (uint32_t)idx >= self->subscriber_count) {
+        PyErr_Format(
+            PyExc_ValueError,
+            "subscriber index %d out of range [0, %u)",
+            idx,
+            (unsigned int)self->subscriber_count);
+        return -1;
+    }
+    return 0;
+}
+
+static PyObject *hub_attach_subscriber(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"idx", "ring", NULL};
+    int idx = 0;
+    PyObject *ring_obj = NULL;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "iO:attach_subscriber", kwlist, &idx, &ring_obj)) {
+        return NULL;
+    }
+    if (hub_validate_idx(self, idx) < 0) {
+        return NULL;
+    }
+    if (!PyObject_TypeCheck(ring_obj, st->ring_type)) {
+        PyErr_SetString(PyExc_TypeError, "ring must be a sluice._ipc_ext.ShmRing");
+        return NULL;
+    }
+    PySluiceShmRing *old = NULL;
+    bool is_closed = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        is_closed = true;
+    } else {
+        old = self->subscribers[idx];
+        self->subscribers[idx] = (PySluiceShmRing *)Py_NewRef(ring_obj);
+        const uint64_t bit = UINT64_C(1) << (unsigned)idx;
+        atomic_fetch_and_explicit(&self->dead_mask, ~bit, memory_order_acq_rel);
+        atomic_fetch_or_explicit(&self->active_mask, bit, memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_XDECREF((PyObject *)old);
+    if (is_closed) {
+        return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *hub_detach_subscriber(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"idx", NULL};
+    int idx = 0;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "i:detach_subscriber", kwlist, &idx)) {
+        return NULL;
+    }
+    if (hub_validate_idx(self, idx) < 0) {
+        return NULL;
+    }
+    PySluiceShmRing *old = NULL;
+    bool is_closed = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        is_closed = true;
+    } else {
+        const uint64_t bit = UINT64_C(1) << (unsigned)idx;
+        atomic_fetch_and_explicit(&self->active_mask, ~bit, memory_order_acq_rel);
+        atomic_fetch_and_explicit(&self->dead_mask, ~bit, memory_order_release);
+        old = self->subscribers[idx];
+        self->subscribers[idx] = NULL;
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_XDECREF((PyObject *)old);
+    if (is_closed) {
+        return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *hub_subscriber(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"idx", NULL};
+    int idx = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "i:subscriber", kwlist, &idx)) {
+        return NULL;
+    }
+    if (hub_validate_idx(self, idx) < 0) {
+        return NULL;
+    }
+    PyObject *res = NULL;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    res = (PyObject *)self->subscribers[idx];
+    Py_XINCREF(res);
+    Py_END_CRITICAL_SECTION();
+    if (res == NULL) {
+        Py_RETURN_NONE;
+    }
+    return res;
+}
+
+static PyObject *hub_mark_subscriber_dead(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"idx", "dead_role", NULL};
+    int idx = 0;
+    unsigned int dead_role = (unsigned int)SLC_IPC_ROLE_CONSUMER;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "i|I:mark_subscriber_dead", kwlist, &idx, &dead_role)) {
+        return NULL;
+    }
+    if (hub_validate_idx(self, idx) < 0) {
+        return NULL;
+    }
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+    PySluiceShmRing *ring = NULL;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    ring = self->subscribers[idx];
+    if (ring != NULL) {
+        Py_INCREF((PyObject *)ring);
+        atomic_fetch_or_explicit(
+            &self->dead_mask, UINT64_C(1) << (unsigned)idx, memory_order_acq_rel);
+    }
+    Py_END_CRITICAL_SECTION();
+    if (ring == NULL) {
+        PyErr_Format(PyExc_ValueError, "subscriber %d is not attached", idx);
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        Py_DECREF((PyObject *)ring);
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_mark_peer_dead(ctrl->ring, (uint32_t)dead_role);
+    ipc_guard_leave(&ctrl->guard);
+    Py_DECREF((PyObject *)ring);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_mark_peer_dead");
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *hub_recover_subscriber(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"idx", NULL};
+    int idx = 0;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "i:recover_subscriber", kwlist, &idx)) {
+        return NULL;
+    }
+    if (hub_validate_idx(self, idx) < 0) {
+        return NULL;
+    }
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+    PySluiceShmRing *ring = NULL;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    ring = self->subscribers[idx];
+    Py_XINCREF((PyObject *)ring);
+    Py_END_CRITICAL_SECTION();
+    if (ring == NULL) {
+        PyErr_Format(PyExc_ValueError, "subscriber %d is not attached", idx);
+        return NULL;
+    }
+    py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
+    if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
+        Py_DECREF((PyObject *)ring);
+        return ipc_set_closed_err(st, "ShmRing is closed");
+    }
+    slc_err_t rc = slc_ipc_ring_reset_epoch(ctrl->ring);
+    ipc_guard_leave(&ctrl->guard);
+    Py_DECREF((PyObject *)ring);
+    if (rc != SLC_OK) {
+        return ipc_set_err(st, rc, "slc_ipc_ring_reset_epoch");
+    }
+    atomic_fetch_and_explicit(
+        &self->dead_mask, ~(UINT64_C(1) << (unsigned)idx), memory_order_release);
+    Py_RETURN_NONE;
+}
+
+static PyObject *hub_broadcast(
+    PySluiceShmBroadcastHub *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"payload", "user_flags", "policy", "pool", NULL};
+    PyObject *payload_obj = NULL;
+    unsigned int user_flags = 0u;
+    const char *policy_str = "skip_busy";
+    PyObject *pool_obj = Py_None;
+    ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
+
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "O|IsO:broadcast", kwlist,
+            &payload_obj, &user_flags, &policy_str, &pool_obj)) {
+        return NULL;
+    }
+    if (self->subscriber_count == 0u) {
+        PyErr_SetString(PyExc_RuntimeError, "ShmBroadcastHub is not initialized");
+        return NULL;
+    }
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        return ipc_set_closed_err(st, "ShmBroadcastHub is closed");
+    }
+
+    int all_or_nothing = 0;
+    if (strcmp(policy_str, "skip_busy") == 0) {
+        all_or_nothing = 0;
+    } else if (strcmp(policy_str, "all_or_nothing") == 0) {
+        all_or_nothing = 1;
+    } else {
+        PyErr_SetString(PyExc_ValueError, "policy must be 'skip_busy' or 'all_or_nothing'");
+        return NULL;
+    }
+
+    bool use_slab = false;
+    py_ipc_slab_ctrl_t *slab_ctrl = NULL;
+    slc_ipc_buf_desc_t slab_desc;
+    memset(&slab_desc, 0, sizeof(slab_desc));
+    Py_buffer view;
+    memset(&view, 0, sizeof(view));
+    bool has_view = false;
+    const void *data_ptr = NULL;
+    uint32_t data_len = 0u;
+
+    if (PyObject_TypeCheck(payload_obj, st->slab_buf_type)) {
+        PySluiceSlabBuffer *sb = (PySluiceSlabBuffer *)payload_obj;
+        if (sb->slab_ctrl == NULL ||
+            (atomic_load_explicit(&sb->view_state, memory_order_acquire) & IPC_VIEW_FINALIZED) != UINT64_C(0)) {
+            PyErr_SetString(PyExc_ValueError, "SlabBuffer has already been released");
+            return NULL;
+        }
+        slab_ctrl = sb->slab_ctrl;
+        slab_desc = sb->desc;
+        if (pool_obj != Py_None) {
+            if (!PyObject_TypeCheck(pool_obj, st->slab_pool_type)) {
+                PyErr_SetString(PyExc_TypeError, "pool must be a sluice._ipc_ext.ShmSlabPool");
+                return NULL;
+            }
+            PySluiceShmSlabPool *sp = (PySluiceShmSlabPool *)pool_obj;
+            if (sp->ctrl == NULL || sp->ctrl->pool_id != slab_desc.pool_id) {
+                PyErr_SetString(PyExc_ValueError, "SlabBuffer pool_id does not match pool");
+                return NULL;
+            }
+            slab_ctrl = sp->ctrl;
+        }
+        if (slab_desc.generation == 0u) {
+            PyErr_SetString(PyExc_ValueError, "invalid SlabBuffer descriptor generation");
+            return NULL;
+        }
+        use_slab = true;
+        data_ptr = &slab_desc;
+        data_len = (uint32_t)sizeof(slc_ipc_buf_desc_t);
+    } else {
+        if (PyObject_GetBuffer(payload_obj, &view, PyBUF_SIMPLE) < 0) {
+            return NULL;
+        }
+        has_view = true;
+        if (pool_obj != Py_None) {
+            if (!PyObject_TypeCheck(pool_obj, st->slab_pool_type)) {
+                PyBuffer_Release(&view);
+                PyErr_SetString(PyExc_TypeError, "pool must be a sluice._ipc_ext.ShmSlabPool");
+                return NULL;
+            }
+            if (view.len != (Py_ssize_t)sizeof(slc_ipc_buf_desc_t)) {
+                PyBuffer_Release(&view);
+                PyErr_Format(
+                    PyExc_ValueError,
+                    "slab descriptor payload must be exactly %zu bytes",
+                    sizeof(slc_ipc_buf_desc_t));
+                return NULL;
+            }
+            PySluiceShmSlabPool *sp = (PySluiceShmSlabPool *)pool_obj;
+            if (sp->ctrl == NULL) {
+                PyBuffer_Release(&view);
+                return ipc_set_closed_err(st, "ShmSlabPool is closed");
+            }
+            memcpy(&slab_desc, view.buf, sizeof(slc_ipc_buf_desc_t));
+            if (slab_desc.pool_id != sp->ctrl->pool_id || slab_desc.generation == 0u) {
+                PyBuffer_Release(&view);
+                PyErr_SetString(PyExc_ValueError, "invalid ShmBufDesc for given ShmSlabPool");
+                return NULL;
+            }
+            slab_ctrl = sp->ctrl;
+            use_slab = true;
+            data_ptr = &slab_desc;
+            data_len = (uint32_t)sizeof(slc_ipc_buf_desc_t);
+        } else {
+            if (view.len < 0 || (uint64_t)view.len > (uint64_t)UINT32_MAX) {
+                PyBuffer_Release(&view);
+                PyErr_SetString(PyExc_ValueError, "payload length out of uint32 range");
+                return NULL;
+            }
+            data_ptr = view.buf;
+            data_len = (uint32_t)view.len;
+        }
+    }
+
+    if (use_slab) {
+        if (!ipc_guard_enter(&slab_ctrl->guard)) {
+            if (has_view) {
+                PyBuffer_Release(&view);
+            }
+            return ipc_set_closed_err(st, "ShmSlabPool is closed");
+        }
+    }
+
+    uint32_t delivered_count = 0u;
+    uint32_t dropped_busy_count = 0u;
+    uint32_t closed_count = 0u;
+    uint64_t delivered_mask = UINT64_C(0);
+    uint64_t dropped_busy_mask = UINT64_C(0);
+    slc_err_t err_rc = SLC_OK;
+    const char *err_ctx = "slc_ipc_ring_try_reserve";
+
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (atomic_load_explicit(&self->closed, memory_order_acquire)) {
+        err_rc = SLC_ERR_ENGINE_CLOSING;
+        err_ctx = "ShmBroadcastHub";
+    } else {
+        const uint64_t live =
+            atomic_load_explicit(&self->active_mask, memory_order_acquire) &
+            ~atomic_load_explicit(&self->dead_mask, memory_order_acquire);
+        if (live == UINT64_C(0)) {
+            err_rc = SLC_ERR_ENGINE_CLOSING;
+            err_ctx = "ShmBroadcastHub";
+        } else if (!all_or_nothing) {
+            const uint32_t n = self->subscriber_count;
+            for (uint32_t idx = 0u; idx < n; ++idx) {
+                const uint64_t bit = UINT64_C(1) << (unsigned)idx;
+                if ((live & bit) == UINT64_C(0)) {
+                    continue;
+                }
+                PySluiceShmRing *ring = self->subscribers[idx];
+                if (ring == NULL || ring->ctrl == NULL) {
+                    ++closed_count;
+                    continue;
+                }
+                py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
+                if (!ipc_guard_enter(&ctrl->guard)) {
+                    ++closed_count;
+                    continue;
+                }
+                slc_ipc_reservation_t res;
+                memset(&res, 0, sizeof(res));
+                slc_err_t rc = slc_ipc_ring_try_reserve(
+                    ctrl->ring, data_len, (uint32_t)user_flags, &res);
+                if (rc != SLC_OK) {
+                    ipc_guard_leave(&ctrl->guard);
+                    if (rc == SLC_ERR_BUSY) {
+                        ++dropped_busy_count;
+                        dropped_busy_mask |= bit;
+                        continue;
+                    }
+                    if (rc == SLC_ERR_ENGINE_CLOSING) {
+                        ++closed_count;
+                        continue;
+                    }
+                    err_rc = rc;
+                    err_ctx = "slc_ipc_ring_try_reserve";
+                    break;
+                }
+                if (use_slab) {
+                    slc_err_t ret_rc = slc_ipc_slab_retain(slab_ctrl->slab, &slab_desc);
+                    if (ret_rc != SLC_OK) {
+                        ipc_guard_leave(&ctrl->guard);
+                        err_rc = ret_rc;
+                        err_ctx = "slc_ipc_slab_retain";
+                        break;
+                    }
+                }
+                if (data_len > 0u) {
+                    memcpy(res.payload, data_ptr, (size_t)data_len);
+                }
+                slc_err_t cm_rc = slc_ipc_ring_commit(ctrl->ring, &res);
+                ipc_guard_leave(&ctrl->guard);
+                if (cm_rc != SLC_OK) {
+                    if (use_slab) {
+                        (void)slc_ipc_slab_release(slab_ctrl->slab, &slab_desc);
+                    }
+                    err_rc = cm_rc;
+                    err_ctx = "slc_ipc_ring_commit";
+                    break;
+                }
+                ++delivered_count;
+                delivered_mask |= bit;
+            }
+        } else {
+            /* all_or_nothing:
+             * Phase 1: enter guards & stack-stage reservations for every live subscriber. */
+            slc_ipc_reservation_t staged[IPC_BROADCAST_MAX_SUBSCRIBERS];
+            py_ipc_ring_ctrl_t *staged_ctrls[IPC_BROADCAST_MAX_SUBSCRIBERS];
+            uint32_t staged_indices[IPC_BROADCAST_MAX_SUBSCRIBERS];
+            uint32_t staged_count = 0u;
+            const uint32_t n = self->subscriber_count;
+
+            for (uint32_t idx = 0u; idx < n; ++idx) {
+                const uint64_t bit = UINT64_C(1) << (unsigned)idx;
+                if ((live & bit) == UINT64_C(0)) {
+                    continue;
+                }
+                PySluiceShmRing *ring = self->subscribers[idx];
+                if (ring == NULL || ring->ctrl == NULL) {
+                    err_rc = SLC_ERR_ENGINE_CLOSING;
+                    err_ctx = "ShmRing";
+                    break;
+                }
+                py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
+                if (!ipc_guard_enter(&ctrl->guard)) {
+                    err_rc = SLC_ERR_ENGINE_CLOSING;
+                    err_ctx = "ShmRing";
+                    break;
+                }
+                slc_ipc_reservation_t res;
+                memset(&res, 0, sizeof(res));
+                slc_err_t rc = slc_ipc_ring_try_reserve(
+                    ctrl->ring, data_len, (uint32_t)user_flags, &res);
+                if (rc != SLC_OK) {
+                    ipc_guard_leave(&ctrl->guard);
+                    err_rc = rc;
+                    err_ctx = "slc_ipc_ring_try_reserve";
+                    break;
+                }
+                staged[staged_count] = res;
+                staged_ctrls[staged_count] = ctrl;
+                staged_indices[staged_count] = idx;
+                ++staged_count;
+            }
+
+            /* Phase 2: retain slab slot for every staged subscriber (with full rollback). */
+            if (err_rc == SLC_OK && use_slab) {
+                for (uint32_t j = 0u; j < staged_count; ++j) {
+                    slc_err_t ret_rc = slc_ipc_slab_retain(slab_ctrl->slab, &slab_desc);
+                    if (ret_rc != SLC_OK) {
+                        for (uint32_t k = 0u; k < j; ++k) {
+                            (void)slc_ipc_slab_release(slab_ctrl->slab, &slab_desc);
+                        }
+                        err_rc = ret_rc;
+                        err_ctx = "slc_ipc_slab_retain";
+                        break;
+                    }
+                }
+            }
+
+            /* Phase 3: copy payload and commit every staged reservation (or leave guards on error). */
+            if (err_rc == SLC_OK) {
+                for (uint32_t j = 0u; j < staged_count; ++j) {
+                    if (data_len > 0u) {
+                        memcpy(staged[j].payload, data_ptr, (size_t)data_len);
+                    }
+                    (void)slc_ipc_ring_commit(staged_ctrls[j]->ring, &staged[j]);
+                    ipc_guard_leave(&staged_ctrls[j]->guard);
+                    ++delivered_count;
+                    delivered_mask |= (UINT64_C(1) << (unsigned)staged_indices[j]);
+                }
+            } else {
+                for (uint32_t j = 0u; j < staged_count; ++j) {
+                    ipc_guard_leave(&staged_ctrls[j]->guard);
+                }
+            }
+        }
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (use_slab) {
+        ipc_guard_leave(&slab_ctrl->guard);
+    }
+    if (has_view) {
+        PyBuffer_Release(&view);
+    }
+
+    if (err_rc != SLC_OK) {
+        return ipc_set_err(st, err_rc, err_ctx);
+    }
+
+    PyObject *d = PyDict_New();
+    if (d == NULL) {
+        return NULL;
+    }
+    if (hub_dict_set_u64(d, "delivered_count", delivered_count) < 0 ||
+        hub_dict_set_u64(d, "dropped_busy_count", dropped_busy_count) < 0 ||
+        hub_dict_set_u64(d, "closed_count", closed_count) < 0 ||
+        hub_dict_set_u64(d, "delivered_mask", delivered_mask) < 0 ||
+        hub_dict_set_u64(d, "dropped_busy_mask", dropped_busy_mask) < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    return d;
+}
+
+static PyObject *hub_close(PySluiceShmBroadcastHub *self, PyObject *Py_UNUSED(ignored)) {
+    if (atomic_exchange_explicit(&self->closed, true, memory_order_acq_rel)) {
+        Py_RETURN_NONE;
+    }
+    (void)hub_clear(self);
+    Py_RETURN_NONE;
+}
+
+static PyObject *hub_enter(PySluiceShmBroadcastHub *self, PyObject *Py_UNUSED(ignored)) {
+    return Py_NewRef((PyObject *)self);
+}
+
+static PyObject *hub_exit(PySluiceShmBroadcastHub *self, PyObject *Py_UNUSED(args)) {
+    return hub_close(self, NULL);
+}
+
+static PyObject *hub_get_subscriber_count(
+    PySluiceShmBroadcastHub *self, void *Py_UNUSED(closure)) {
+    return PyLong_FromUnsignedLong(self->subscriber_count);
+}
+
+static PyObject *hub_get_active_mask(
+    PySluiceShmBroadcastHub *self, void *Py_UNUSED(closure)) {
+    return PyLong_FromUnsignedLongLong(
+        atomic_load_explicit(&self->active_mask, memory_order_acquire));
+}
+
+static PyObject *hub_get_dead_mask(
+    PySluiceShmBroadcastHub *self, void *Py_UNUSED(closure)) {
+    return PyLong_FromUnsignedLongLong(
+        atomic_load_explicit(&self->dead_mask, memory_order_acquire));
+}
+
+static PyObject *hub_get_closed(
+    PySluiceShmBroadcastHub *self, void *Py_UNUSED(closure)) {
+    return PyBool_FromLong(atomic_load_explicit(&self->closed, memory_order_acquire) ? 1 : 0);
+}
+
+static PyGetSetDef hub_getset[] = {
+    {"subscriber_count", (getter)hub_get_subscriber_count, NULL,
+     "Configured maximum number of subscribers (1..64)", NULL},
+    {"active_mask", (getter)hub_get_active_mask, NULL,
+     "Bitmask of attached subscribers", NULL},
+    {"dead_mask", (getter)hub_get_dead_mask, NULL,
+     "Bitmask of subscribers marked dead", NULL},
+    {"closed", (getter)hub_get_closed, NULL,
+     "True if ShmBroadcastHub has been closed", NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef hub_methods[] = {
+    {"attach_subscriber", IPC_PY_CFUNC(hub_attach_subscriber), METH_VARARGS | METH_KEYWORDS,
+     "Attach a ShmRing to subscriber slot idx"},
+    {"detach_subscriber", IPC_PY_CFUNC(hub_detach_subscriber), METH_VARARGS | METH_KEYWORDS,
+     "Detach subscriber slot idx"},
+    {"subscriber", IPC_PY_CFUNC(hub_subscriber), METH_VARARGS | METH_KEYWORDS,
+     "Return attached ShmRing at idx or None"},
+    {"mark_subscriber_dead", IPC_PY_CFUNC(hub_mark_subscriber_dead), METH_VARARGS | METH_KEYWORDS,
+     "Mark subscriber idx dead and propagate mark_peer_dead(dead_role) to its ShmRing"},
+    {"recover_subscriber", IPC_PY_CFUNC(hub_recover_subscriber), METH_VARARGS | METH_KEYWORDS,
+     "Reset subscriber ring epoch and clear dead bit for subscriber idx"},
+    {"broadcast", IPC_PY_CFUNC(hub_broadcast), METH_VARARGS | METH_KEYWORDS,
+     "Fan-out broadcast a bytes/buffer payload or SlabBuffer to all live subscribers"},
+    {"close", IPC_PY_CFUNC(hub_close), METH_NOARGS, "Detach all subscribers and close hub"},
+    {"__enter__", IPC_PY_CFUNC(hub_enter), METH_NOARGS, "Enter context manager"},
+    {"__exit__", IPC_PY_CFUNC(hub_exit), METH_VARARGS, "Exit context manager"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot hub_slots[] = {
+    {Py_tp_doc, (void *)"Pure C11 1..64 ShmRing fan-out broadcast hub (zero-ABI, free-threaded safe)"},
+    {Py_tp_new, (void *)(uintptr_t)hub_new},
+    {Py_tp_init, (void *)(uintptr_t)hub_init},
+    {Py_tp_dealloc, (void *)(uintptr_t)hub_dealloc},
+    {Py_tp_traverse, (void *)(uintptr_t)hub_traverse},
+    {Py_tp_clear, (void *)(uintptr_t)hub_clear},
+    {Py_tp_getset, hub_getset},
+    {Py_tp_methods, hub_methods},
+    {0, NULL}
+};
+
+static PyType_Spec broadcast_hub_spec = {
+    .name = "sluice._ipc_ext.ShmBroadcastHub",
+    .basicsize = sizeof(PySluiceShmBroadcastHub),
+    .itemsize = 0,
+    .flags = IPC_PY_BASE_TPFLAGS,
+    .slots = hub_slots,
+};
+
+/* --------------------------------------------------------------------------
  * Module-Level Functions & PEP 489 Multi-Phase Init
  * -------------------------------------------------------------------------- */
 static PyObject *ipc_mod_abi_version(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
@@ -3936,7 +4619,8 @@ static int ipc_mod_exec(PyObject *mod) {
         ipc_add_type(mod, &st->slab_pool_type, &slab_pool_spec, "ShmSlabPool") < 0 ||
         ipc_add_type(mod, &st->slab_buf_type, &slab_buf_spec, "SlabBuffer") < 0 ||
         ipc_add_type(mod, &st->slab_tensor_view_type, &slab_tensor_view_spec, "SlabTensorView") < 0 ||
-        ipc_add_type(mod, &st->sharded_channel_type, &sharded_spec, "ShmShardedChannel") < 0) {
+        ipc_add_type(mod, &st->sharded_channel_type, &sharded_spec, "ShmShardedChannel") < 0 ||
+        ipc_add_type(mod, &st->broadcast_hub_type, &broadcast_hub_spec, "ShmBroadcastHub") < 0) {
         return -1;
     }
 
@@ -3977,6 +4661,7 @@ static int ipc_mod_traverse(PyObject *mod, visitproc visit, void *arg) {
     Py_VISIT(st->slab_buf_type);
     Py_VISIT(st->slab_tensor_view_type);
     Py_VISIT(st->sharded_channel_type);
+    Py_VISIT(st->broadcast_hub_type);
     Py_VISIT(st->err_base);
     Py_VISIT(st->err_busy);
     Py_VISIT(st->err_cancelled);
@@ -4003,6 +4688,7 @@ static int ipc_mod_clear(PyObject *mod) {
     Py_CLEAR(st->slab_buf_type);
     Py_CLEAR(st->slab_tensor_view_type);
     Py_CLEAR(st->sharded_channel_type);
+    Py_CLEAR(st->broadcast_hub_type);
     Py_CLEAR(st->err_base);
     Py_CLEAR(st->err_busy);
     Py_CLEAR(st->err_cancelled);

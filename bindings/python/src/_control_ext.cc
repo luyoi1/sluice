@@ -13,12 +13,15 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include "_sluice_capi_bridge.h"
+
 #include <sluice/control/adaptive.hpp>
 #include <sluice/control/circuit_breaker.hpp>
 #include <sluice/control/codel.hpp>
 #include <sluice/control/committer_ingress.hpp>
 #include <sluice/control/fair_quota.hpp>
 #include <sluice/control/gcra.hpp>
+#include <sluice/control/hedge.hpp>
 #include <sluice/control/priority_shedder.hpp>
 #include <sluice/control/retry_budget.hpp>
 #include <sluice/control/tenant_quota.hpp>
@@ -28,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 
@@ -69,6 +73,7 @@ inline void slc_ctrl_type_free(PyTypeObject* tp, void* ptr) noexcept {
 }
 
 struct ControlModState {
+    std::atomic<const slc_py_c_api_t*> c_api;
     PyTypeObject* gcra_type;
     PyTypeObject* breaker_type;
     PyTypeObject* breaker_permit_type;
@@ -82,14 +87,69 @@ struct ControlModState {
     PyTypeObject* committer_ingress_type;
     PyTypeObject* priority_shedder_type;
     PyTypeObject* tenant_quota_type;
+    PyTypeObject* hedge_type;
+    PyTypeObject* adaptive_lane_type;
+    PyTypeObject* adaptive_gate_type;
 };
 
 ControlModState* state_from_obj(PyObject* obj) noexcept {
     return static_cast<ControlModState*>(PyType_GetModuleState(Py_TYPE(obj)));
 }
 
+const slc_py_c_api_t* ctrl_get_c_api(ControlModState* st) noexcept {
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "control module state is not initialized");
+        return nullptr;
+    }
+    const slc_py_c_api_t* cached = st->c_api.load(std::memory_order_acquire);
+    if (cached == nullptr) {
+        const void* ptr = PyCapsule_Import(SLC_PY_C_API_CAPSULE_NAME, 0);
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        const auto* api = static_cast<const slc_py_c_api_t*>(ptr);
+        if (api->version != SLC_PY_C_API_VERSION) {
+            PyErr_SetString(PyExc_RuntimeError, "sluice._sluice_ext._C_API version mismatch");
+            return nullptr;
+        }
+        st->c_api.store(api, std::memory_order_release);
+        cached = api;
+    }
+    return cached;
+}
+
 int dict_set_u64(PyObject* d, const char* k, uint64_t v) noexcept {
     PyObject* o = PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+int ctrl_dict_set_i64(PyObject* d, const char* k, int64_t v) noexcept {
+    PyObject* o = PyLong_FromLongLong(static_cast<long long>(v));
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+int ctrl_dict_set_bool(PyObject* d, const char* k, bool v) noexcept {
+    PyObject* o = PyBool_FromLong(v ? 1 : 0);
+    if (o == nullptr) {
+        return -1;
+    }
+    const int rc = PyDict_SetItemString(d, k, o);
+    Py_DECREF(o);
+    return rc;
+}
+
+int ctrl_dict_set_double(PyObject* d, const char* k, double v) noexcept {
+    PyObject* o = PyFloat_FromDouble(v);
     if (o == nullptr) {
         return -1;
     }
@@ -456,6 +516,60 @@ PyObject* breaker_permit_record_failure(PyBreakerPermit* self, PyObject* args, P
     Py_RETURN_NONE;
 }
 
+PyObject* breaker_permit_record_success_with_duration(
+    PyBreakerPermit* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("duration_ns"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned long long duration_ns = 0ULL;
+    PyObject* now_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "K|O:record_success_with_duration", kwlist,
+            &duration_ns, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->permit != nullptr) {
+        self->permit->record_success_with_duration(
+            static_cast<uint64_t>(duration_ns), now_ns);
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_RETURN_NONE;
+}
+
+PyObject* breaker_permit_record_failure_with_duration(
+    PyBreakerPermit* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("duration_ns"),
+        const_cast<char*>("now_ns"),
+        nullptr
+    };
+    unsigned long long duration_ns = 0ULL;
+    PyObject* now_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "K|O:record_failure_with_duration", kwlist,
+            &duration_ns, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->permit != nullptr) {
+        self->permit->record_failure_with_duration(
+            static_cast<uint64_t>(duration_ns), now_ns);
+    }
+    Py_END_CRITICAL_SECTION();
+    Py_RETURN_NONE;
+}
+
 PyObject* breaker_permit_release(PyBreakerPermit* self, PyObject* Py_UNUSED(ignored)) {
     Py_BEGIN_CRITICAL_SECTION(self);
     if (self->permit != nullptr) {
@@ -518,6 +632,12 @@ PyMethodDef breaker_permit_methods[] = {
      "Record a successful request outcome"},
     {"record_failure", SLC_CTRL_CFUNC(breaker_permit_record_failure), METH_VARARGS | METH_KEYWORDS,
      "Record a failed request outcome"},
+    {"record_success_with_duration", SLC_CTRL_CFUNC(breaker_permit_record_success_with_duration),
+     METH_VARARGS | METH_KEYWORDS,
+     "Record a successful request outcome with call duration_ns for slow-call tripping"},
+    {"record_failure_with_duration", SLC_CTRL_CFUNC(breaker_permit_record_failure_with_duration),
+     METH_VARARGS | METH_KEYWORDS,
+     "Record a failed request outcome with call duration_ns for slow-call tripping"},
     {"release", SLC_CTRL_CFUNC(breaker_permit_release), METH_NOARGS,
      "Release permit neutrally without recording success or failure"},
     {"__enter__", SLC_CTRL_CFUNC(breaker_permit_enter), METH_NOARGS, "Enter context manager"},
@@ -579,6 +699,9 @@ int breaker_init(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
         const_cast<char*>("bucket_count"),
         const_cast<char*>("failure_rate_permille"),
         const_cast<char*>("half_open_success_threshold"),
+        const_cast<char*>("slow_call_duration_ns"),
+        const_cast<char*>("slow_call_rate_permille"),
+        const_cast<char*>("half_open_warmup_probes"),
         nullptr
     };
     unsigned int failure_threshold = 5u;
@@ -588,20 +711,26 @@ int breaker_init(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
     unsigned int bucket_count = 10u;
     unsigned int failure_rate_permille = 500u;
     unsigned int half_open_success_threshold = 1u;
+    unsigned long long slow_call_duration_ns = 0ULL;
+    unsigned int slow_call_rate_permille = 0u;
+    unsigned int half_open_warmup_probes = 0u;
 
     if (self->impl.load(std::memory_order_acquire) != nullptr) {
         PyErr_SetString(PyExc_RuntimeError, "CircuitBreaker is already initialized");
         return -1;
     }
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwds, "|IKIKIII:CircuitBreaker", kwlist,
+            args, kwds, "|IKIKIIIKII:CircuitBreaker", kwlist,
             &failure_threshold,
             &open_duration_ms,
             &half_open_max_probes,
             &bucket_duration_ms,
             &bucket_count,
             &failure_rate_permille,
-            &half_open_success_threshold)) {
+            &half_open_success_threshold,
+            &slow_call_duration_ns,
+            &slow_call_rate_permille,
+            &half_open_warmup_probes)) {
         return -1;
     }
     if (open_duration_ms == 0ULL || bucket_duration_ms == 0ULL ||
@@ -619,6 +748,9 @@ int breaker_init(PyCircuitBreaker* self, PyObject* args, PyObject* kwds) {
     cfg.open_duration_ns = static_cast<uint64_t>(open_duration_ms) * 1000000ULL;
     cfg.max_half_open_probes = half_open_max_probes;
     cfg.half_open_success_threshold = half_open_success_threshold;
+    cfg.slow_call_duration_ns = static_cast<uint64_t>(slow_call_duration_ns);
+    cfg.slow_call_rate_permille = slow_call_rate_permille;
+    cfg.half_open_warmup_probes = half_open_warmup_probes;
 
     auto* cb = new (std::nothrow) sluice::control::CircuitBreaker();
     if (cb == nullptr) {
@@ -767,7 +899,10 @@ PyObject* breaker_stats(PyCircuitBreaker* self, PyObject* Py_UNUSED(ignored)) {
         dict_set_u64(d, "rejected_half_open_full", s.rejected_half_open_full) < 0 ||
         dict_set_u64(d, "probes_succeeded", s.probes_succeeded) < 0 ||
         dict_set_u64(d, "probes_failed", s.probes_failed) < 0 ||
-        dict_set_u64(d, "probes_aborted", s.probes_aborted) < 0) {
+        dict_set_u64(d, "probes_aborted", s.probes_aborted) < 0 ||
+        dict_set_u64(d, "slow_calls_recorded", s.slow_calls_recorded) < 0 ||
+        dict_set_u64(d, "slow_call_trips", s.slow_call_trips) < 0 ||
+        dict_set_u64(d, "current_warmup_cap", s.current_warmup_cap) < 0) {
         Py_DECREF(d);
         return nullptr;
     }
@@ -3399,6 +3534,1513 @@ PyType_Spec tenant_quota_spec = {
 };
 
 /* ==========================================================================
+ * 12. HedgeController
+ * ========================================================================== */
+struct PyHedgeController {
+    PyObject_HEAD
+    std::atomic<sluice::control::HedgeController*> impl;
+};
+
+int hedge_traverse(PyHedgeController* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
+    return 0;
+}
+
+int hedge_clear(PyHedgeController* Py_UNUSED(self)) {
+    return 0;
+}
+
+void hedge_dealloc(PyHedgeController* self) {
+    PyObject_GC_UnTrack(self);
+    auto* hc = self->impl.exchange(nullptr, std::memory_order_acq_rel);
+    delete hc;
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* hedge_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
+    auto* self = reinterpret_cast<PyHedgeController*>(slc_ctrl_type_alloc(type, 0));
+    if (self != nullptr) {
+        new (&self->impl) std::atomic<sluice::control::HedgeController*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int hedge_init(PyHedgeController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("hedge_delay_ns"),
+        const_cast<char*>("max_hedges_per_req"),
+        const_cast<char*>("max_hedge_ratio"),
+        const_cast<char*>("min_hedges_per_window"),
+        const_cast<char*>("window_ns"),
+        nullptr
+    };
+    unsigned long long hedge_delay_ns = 10000000ULL;
+    unsigned int max_hedges_per_req = 1u;
+    double max_hedge_ratio = 0.05;
+    unsigned long long min_hedges_per_window = 1ULL;
+    unsigned long long window_ns = 10000000000ULL;
+
+    if (self->impl.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "|KIdKK:HedgeController", kwlist,
+            &hedge_delay_ns, &max_hedges_per_req, &max_hedge_ratio,
+            &min_hedges_per_window, &window_ns)) {
+        return -1;
+    }
+
+    sluice::control::HedgeConfig cfg{};
+    cfg.hedge_delay_ns = static_cast<uint64_t>(hedge_delay_ns);
+    cfg.max_hedges_per_req = static_cast<uint32_t>(max_hedges_per_req);
+    cfg.max_hedge_ratio = max_hedge_ratio;
+    cfg.min_hedges_per_window = static_cast<uint64_t>(min_hedges_per_window);
+    cfg.window_ns = static_cast<uint64_t>(window_ns);
+
+    auto* hc = new (std::nothrow) sluice::control::HedgeController();
+    if (hc == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (!hc->init(cfg)) {
+        delete hc;
+        PyErr_SetString(PyExc_ValueError, "invalid HedgeController configuration");
+        return -1;
+    }
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->impl.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->impl.store(hc, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete hc;
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* hedge_record_primary(PyHedgeController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
+    PyObject* now_obj = Py_None;
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:record_primary", kwlist, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    hc->record_primary(now_ns);
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* hedge_try_allow_hedge(PyHedgeController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
+    PyObject* now_obj = Py_None;
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:try_allow_hedge", kwlist, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    bool allowed = false;
+    Py_BEGIN_ALLOW_THREADS
+    allowed = hc->try_acquire_hedge(now_ns);
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(allowed ? 1 : 0);
+}
+
+PyObject* hedge_reset(PyHedgeController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    hc->reset();
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+PyObject* hedge_stats(PyHedgeController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    sluice::control::HedgeStats s{};
+    Py_BEGIN_ALLOW_THREADS
+    s = hc->stats();
+    Py_END_ALLOW_THREADS
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_u64(d, "primary_recorded", s.primary_recorded) < 0 ||
+        dict_set_u64(d, "hedges_allowed_budget", s.hedges_allowed_budget) < 0 ||
+        dict_set_u64(d, "hedges_allowed_floor", s.hedges_allowed_floor) < 0 ||
+        dict_set_u64(d, "hedges_rejected", s.hedges_rejected) < 0 ||
+        dict_set_u64(d, "current_tokens", s.current_tokens) < 0 ||
+        dict_set_u64(d, "hedge_delay_ns", s.hedge_delay_ns) < 0 ||
+        dict_set_u64(d, "max_hedges_per_req", s.max_hedges_per_req) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* hedge_get_delay_ns(PyHedgeController* self, void* Py_UNUSED(closure)) {
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(hc->hedge_delay_ns()));
+}
+
+PyObject* hedge_get_max_hedges(PyHedgeController* self, void* Py_UNUSED(closure)) {
+    auto* hc = self->impl.load(std::memory_order_acquire);
+    if (hc == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "HedgeController is not initialized");
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLong(static_cast<unsigned long>(hc->max_hedges_per_req()));
+}
+
+PyGetSetDef hedge_getset[] = {
+    {"hedge_delay_ns", reinterpret_cast<getter>(hedge_get_delay_ns), nullptr,
+     "Configured hedge trigger delay in nanoseconds", nullptr},
+    {"max_hedges_per_req", reinterpret_cast<getter>(hedge_get_max_hedges), nullptr,
+     "Configured max extra hedge copies per primary request", nullptr},
+    {nullptr, nullptr, nullptr, nullptr, nullptr}
+};
+
+PyMethodDef hedge_methods[] = {
+    {"record_primary", SLC_CTRL_CFUNC(hedge_record_primary), METH_VARARGS | METH_KEYWORDS,
+     "Record a primary request, depositing hedge ratio tokens"},
+    {"try_allow_hedge", SLC_CTRL_CFUNC(hedge_try_allow_hedge), METH_VARARGS | METH_KEYWORDS,
+     "Attempt to acquire budget for a hedged request -> bool"},
+    {"try_acquire_hedge", SLC_CTRL_CFUNC(hedge_try_allow_hedge), METH_VARARGS | METH_KEYWORDS,
+     "Alias for try_allow_hedge(now_ns=None) -> bool"},
+    {"reset", SLC_CTRL_CFUNC(hedge_reset), METH_NOARGS, "Reset hedge budget counters"},
+    {"stats", SLC_CTRL_CFUNC(hedge_stats), METH_NOARGS, "Return lock-free HedgeStats dict"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot hedge_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Lock-free budgeted HedgeController (RetryBudget + GCRA floor)")},
+    {Py_tp_new, reinterpret_cast<void*>(hedge_new)},
+    {Py_tp_init, reinterpret_cast<void*>(hedge_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(hedge_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(hedge_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(hedge_clear)},
+    {Py_tp_getset, hedge_getset},
+    {Py_tp_methods, hedge_methods},
+    {0, nullptr}
+};
+
+PyType_Spec hedge_spec = {
+    "sluice._control_ext.HedgeController",
+    sizeof(PyHedgeController),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    hedge_slots
+};
+
+/* ==========================================================================
+ * 13. AdaptiveLaneController & AdaptiveGateController (closed-loop actuators)
+ * ========================================================================== */
+bool parse_latency_signal(const char* name, sluice::control::LatencySignal* out) noexcept {
+    if (name == nullptr) {
+        return false;
+    }
+    if (std::strcmp(name, "mean_us") == 0) {
+        *out = sluice::control::LatencySignal::mean_us;
+        return true;
+    }
+    if (std::strcmp(name, "p50_us") == 0) {
+        *out = sluice::control::LatencySignal::p50_us;
+        return true;
+    }
+    if (std::strcmp(name, "p90_us") == 0) {
+        *out = sluice::control::LatencySignal::p90_us;
+        return true;
+    }
+    if (std::strcmp(name, "p95_us") == 0) {
+        *out = sluice::control::LatencySignal::p95_us;
+        return true;
+    }
+    if (std::strcmp(name, "p99_us") == 0) {
+        *out = sluice::control::LatencySignal::p99_us;
+        return true;
+    }
+    return false;
+}
+
+bool parse_combine_mode(const char* name, sluice::control::CombineMode* out) noexcept {
+    if (name == nullptr) {
+        return false;
+    }
+    if (std::strcmp(name, "independent_sum") == 0) {
+        *out = sluice::control::CombineMode::independent_sum;
+        return true;
+    }
+    if (std::strcmp(name, "pooled_mix") == 0) {
+        *out = sluice::control::CombineMode::pooled_mix;
+        return true;
+    }
+    return false;
+}
+
+bool parse_policy_kind(const char* name, int* out) noexcept {
+    if (name == nullptr) {
+        return false;
+    }
+    if (std::strcmp(name, "aimd") == 0) {
+        *out = 0;
+        return true;
+    }
+    if (std::strcmp(name, "gradient") == 0) {
+        *out = 1;
+        return true;
+    }
+    if (std::strcmp(name, "pid") == 0) {
+        *out = 2;
+        return true;
+    }
+    return false;
+}
+
+PyObject* build_adaptive_stats_dict(const sluice::control::AdaptiveControllerStats& s) noexcept {
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (dict_set_u64(d, "current_limit", s.current_limit) < 0 ||
+        dict_set_u64(d, "prev_limit", s.prev_limit) < 0 ||
+        dict_set_u64(d, "min_limit", s.min_limit) < 0 ||
+        dict_set_u64(d, "max_limit", s.max_limit) < 0 ||
+        dict_set_u64(d, "fast_reserve", s.fast_reserve) < 0 ||
+        ctrl_dict_set_double(d, "observed_latency_us", s.observed_latency_us) < 0 ||
+        dict_set_u64(d, "delta_samples", s.delta_samples) < 0 ||
+        dict_set_u64(d, "delta_overloaded", s.delta_overloaded) < 0 ||
+        dict_set_u64(d, "delta_deadline_expired", s.delta_deadline_expired) < 0 ||
+        dict_set_u64(d, "total_steps", s.total_steps) < 0 ||
+        dict_set_u64(d, "total_applied", s.total_applied) < 0 ||
+        dict_set_u64(d, "total_increases", s.total_increases) < 0 ||
+        dict_set_u64(d, "total_decreases", s.total_decreases) < 0 ||
+        dict_set_u64(d, "total_throttled", s.total_throttled) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+struct AdaptiveLaneState {
+    std::mutex mu;
+    int policy_kind = 0; // 0=aimd, 1=gradient, 2=pid
+    sluice::control::AimdPolicy aimd;
+    sluice::control::GradientPolicy gradient;
+    sluice::control::PidPolicy pid;
+    uint32_t min_limit = 1u;
+    uint32_t max_limit = 1u;
+    uint32_t fast_reserve_num = 0u;
+    uint32_t fast_reserve_den = 1u;
+    uint64_t min_interval_ns = 0u;
+    sluice::control::LatencySignal signal = sluice::control::LatencySignal::p99_us;
+    bool use_wait_latency = false;
+    sluice::control::CombineMode combine_mode = sluice::control::CombineMode::independent_sum;
+    bool use_engine_latency = false;
+    slc_latency_hist_t prev_exec_hist{};
+    slc_latency_hist_t prev_wait_hist{};
+    uint64_t prev_overloaded = 0u;
+    uint64_t prev_deadline_expired = 0u;
+    uint64_t last_step_ns = 0u;
+    sluice::control::AdaptiveControllerStats stats{};
+    bool has_stepped = false;
+
+    uint64_t compute_policy(const sluice::control::PolicySample& ps) noexcept {
+        if (policy_kind == 1) {
+            return gradient.compute(ps);
+        }
+        if (policy_kind == 2) {
+            return pid.compute(ps);
+        }
+        return aimd.compute(ps);
+    }
+
+    void reset_policy() noexcept {
+        if (policy_kind == 1) {
+            gradient.reset();
+        } else if (policy_kind == 2) {
+            pid.reset();
+        } else {
+            aimd.reset();
+        }
+    }
+};
+
+struct PyAdaptiveLaneController {
+    PyObject_HEAD
+    PyObject* lane;
+    PyObject* engine;
+    std::atomic<AdaptiveLaneState*> state;
+};
+
+int adapt_lane_traverse(PyAdaptiveLaneController* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
+    Py_VISIT(self->lane);
+    Py_VISIT(self->engine);
+    return 0;
+}
+
+int adapt_lane_clear(PyAdaptiveLaneController* self) {
+    Py_CLEAR(self->lane);
+    Py_CLEAR(self->engine);
+    return 0;
+}
+
+void adapt_lane_dealloc(PyAdaptiveLaneController* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    Py_CLEAR(self->lane);
+    Py_CLEAR(self->engine);
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* adapt_lane_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
+    auto* self = reinterpret_cast<PyAdaptiveLaneController*>(slc_ctrl_type_alloc(type, 0));
+    if (self != nullptr) {
+        self->lane = nullptr;
+        self->engine = nullptr;
+        new (&self->state) std::atomic<AdaptiveLaneState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int adapt_lane_init(PyAdaptiveLaneController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("lane"),
+        const_cast<char*>("min_limit"),
+        const_cast<char*>("max_limit"),
+        const_cast<char*>("fast_reserve_num"),
+        const_cast<char*>("fast_reserve_den"),
+        const_cast<char*>("min_interval_ns"),
+        const_cast<char*>("signal"),
+        const_cast<char*>("use_wait_latency"),
+        const_cast<char*>("combine_mode"),
+        const_cast<char*>("engine"),
+        const_cast<char*>("use_engine_latency"),
+        const_cast<char*>("policy"),
+        const_cast<char*>("target_latency_us"),
+        const_cast<char*>("min_utilization"),
+        const_cast<char*>("min_samples"),
+        const_cast<char*>("step_up"),
+        const_cast<char*>("backoff_ratio"),
+        nullptr
+    };
+    PyObject* lane_obj = nullptr;
+    unsigned int min_limit = 1u;
+    PyObject* max_limit_obj = Py_None;
+    unsigned int fast_reserve_num = 0u;
+    unsigned int fast_reserve_den = 1u;
+    unsigned long long min_interval_ns = 0ULL;
+    const char* signal_str = "p99_us";
+    int use_wait_latency = 0;
+    const char* combine_str = "independent_sum";
+    PyObject* engine_obj = Py_None;
+    int use_engine_latency = 0;
+    const char* policy_str = "aimd";
+    double target_latency_us = 5000.0;
+    double min_utilization = 0.5;
+    unsigned long long min_samples = 16ULL;
+    unsigned long long step_up = 1ULL;
+    double backoff_ratio = 0.9;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveLaneController is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "O|IOIIKspsOpsddKKd:AdaptiveLaneController", kwlist,
+            &lane_obj, &min_limit, &max_limit_obj,
+            &fast_reserve_num, &fast_reserve_den, &min_interval_ns,
+            &signal_str, &use_wait_latency, &combine_str,
+            &engine_obj, &use_engine_latency, &policy_str,
+            &target_latency_us, &min_utilization, &min_samples,
+            &step_up, &backoff_ratio)) {
+        return -1;
+    }
+
+    sluice::control::LatencySignal sig = sluice::control::LatencySignal::p99_us;
+    sluice::control::CombineMode cmode = sluice::control::CombineMode::independent_sum;
+    int pkind = 0;
+    if (!parse_latency_signal(signal_str, &sig)) {
+        PyErr_SetString(PyExc_ValueError, "signal must be 'mean_us', 'p50_us', 'p90_us', 'p95_us', or 'p99_us'");
+        return -1;
+    }
+    if (!parse_combine_mode(combine_str, &cmode)) {
+        PyErr_SetString(PyExc_ValueError, "combine_mode must be 'independent_sum' or 'pooled_mix'");
+        return -1;
+    }
+    if (!parse_policy_kind(policy_str, &pkind)) {
+        PyErr_SetString(PyExc_ValueError, "policy must be 'aimd', 'gradient', or 'pid'");
+        return -1;
+    }
+    if (min_limit == 0u || fast_reserve_den == 0u || fast_reserve_num > fast_reserve_den) {
+        PyErr_SetString(PyExc_ValueError, "invalid AdaptiveLaneController bounds or fast_reserve ratio");
+        return -1;
+    }
+    if (use_engine_latency && (engine_obj == nullptr || engine_obj == Py_None)) {
+        PyErr_SetString(PyExc_ValueError, "use_engine_latency=True requires engine");
+        return -1;
+    }
+    if (!std::isfinite(target_latency_us) || target_latency_us <= 0.0 ||
+        !std::isfinite(min_utilization) || min_utilization < 0.0 || min_utilization > 1.0 ||
+        !std::isfinite(backoff_ratio) || backoff_ratio <= 0.0 || backoff_ratio >= 1.0 ||
+        step_up == 0ULL) {
+        PyErr_SetString(PyExc_ValueError, "invalid policy parameters");
+        return -1;
+    }
+
+    ControlModState* mod_st = state_from_obj(reinterpret_cast<PyObject*>(self));
+    const slc_py_c_api_t* api = ctrl_get_c_api(mod_st);
+    if (api == nullptr) {
+        return -1;
+    }
+
+    slc_lane_stats_t ls{};
+    slc_latency_hist_t lane_wait{};
+    slc_latency_hist_t lane_exec{};
+    int has_lane_lat = 0;
+    if (api->snapshot_lane(lane_obj, &ls, &lane_wait, &lane_exec, &has_lane_lat) < 0) {
+        return -1;
+    }
+
+    uint32_t max_limit = ls.capacity_k;
+    if (max_limit_obj != nullptr && max_limit_obj != Py_None) {
+        const unsigned long long v = PyLong_AsUnsignedLongLong(max_limit_obj);
+        if (v == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+            return -1;
+        }
+        if (v > static_cast<unsigned long long>(UINT32_MAX)) {
+            PyErr_SetString(PyExc_ValueError, "max_limit exceeds uint32 range");
+            return -1;
+        }
+        max_limit = static_cast<uint32_t>(v);
+    }
+    if (max_limit < min_limit || max_limit > ls.capacity_k) {
+        PyErr_SetString(PyExc_ValueError, "max_limit must satisfy min_limit <= max_limit <= lane.capacity_k");
+        return -1;
+    }
+
+    slc_latency_hist_t init_exec{};
+    slc_latency_hist_t init_wait{};
+    if (use_engine_latency) {
+        slc_engine_stats_t es{};
+        slc_latency_hist_t eng_qwait{};
+        slc_latency_hist_t eng_exec{};
+        int has_eng_lat = 0;
+        uint64_t dropped = 0u;
+        int has_drop = 0;
+        if (api->snapshot_engine(engine_obj, &es, &eng_qwait, &eng_exec, &has_eng_lat,
+                                 &dropped, &has_drop) < 0) {
+            return -1;
+        }
+        if (!has_eng_lat) {
+            PyErr_SetString(PyExc_ValueError, "Engine must have enable_latency_hist=True");
+            return -1;
+        }
+        init_exec = eng_exec;
+        init_wait = eng_qwait;
+    } else {
+        if (!has_lane_lat) {
+            PyErr_SetString(PyExc_ValueError, "ResourceLane must have enable_latency_hist=True");
+            return -1;
+        }
+        init_exec = lane_exec;
+        init_wait = lane_wait;
+    }
+
+    auto* st = new (std::nothrow) AdaptiveLaneState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    st->policy_kind = pkind;
+    if (pkind == 0) {
+        sluice::control::AimdConfig ac{};
+        ac.target_latency_us = target_latency_us;
+        ac.min_utilization = min_utilization;
+        ac.min_samples = static_cast<uint64_t>(min_samples);
+        ac.step_up = static_cast<uint64_t>(step_up);
+        ac.backoff_den = 1000u;
+        uint64_t bnum = 0u;
+        (void)safe_round_to_u64(backoff_ratio * 1000.0, &bnum);
+        if (bnum == 0u) bnum = 1u;
+        if (bnum >= ac.backoff_den) bnum = ac.backoff_den - 1u;
+        ac.backoff_num = bnum;
+        if (!st->aimd.init(ac)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid AimdConfig");
+            return -1;
+        }
+    } else if (pkind == 1) {
+        sluice::control::GradientConfig gc{};
+        gc.min_samples = static_cast<uint64_t>(min_samples);
+        gc.min_utilization = min_utilization;
+        if (!st->gradient.init(gc)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid GradientConfig");
+            return -1;
+        }
+    } else {
+        sluice::control::PidConfig pc{};
+        pc.target_latency_us = target_latency_us;
+        pc.min_limit = min_limit;
+        pc.max_limit = max_limit;
+        pc.initial_limit = (ls.active_limit_k > 0u) ? ls.active_limit_k : ls.capacity_k;
+        if (!st->pid.init(pc)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid PidConfig");
+            return -1;
+        }
+    }
+
+    st->min_limit = min_limit;
+    st->max_limit = max_limit;
+    st->fast_reserve_num = fast_reserve_num;
+    st->fast_reserve_den = fast_reserve_den;
+    st->min_interval_ns = static_cast<uint64_t>(min_interval_ns);
+    st->signal = sig;
+    st->use_wait_latency = (use_wait_latency != 0);
+    st->combine_mode = cmode;
+    st->use_engine_latency = (use_engine_latency != 0);
+    st->prev_exec_hist = init_exec;
+    st->prev_wait_hist = init_wait;
+    st->prev_overloaded = ls.total_overloaded;
+    st->prev_deadline_expired = ls.total_deadline_expired;
+    st->stats.current_limit = (ls.active_limit_k > 0u) ? ls.active_limit_k : ls.capacity_k;
+    st->stats.prev_limit = st->stats.current_limit;
+    st->stats.min_limit = min_limit;
+    st->stats.max_limit = max_limit;
+    st->stats.fast_reserve = ls.fast_reserve_k;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->lane = Py_NewRef(lane_obj);
+        self->engine = (engine_obj != nullptr && engine_obj != Py_None) ? Py_NewRef(engine_obj) : nullptr;
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveLaneController is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* adapt_lane_step(PyAdaptiveLaneController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
+    PyObject* now_obj = Py_None;
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr || self->lane == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveLaneController is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:step", kwlist, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    if (!sluice::control::detail::check_actuator_thread_context()) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot call AdaptiveLaneController.step() from wake_fn or TimerHeap thread");
+        return nullptr;
+    }
+
+    ControlModState* mod_st = state_from_obj(reinterpret_cast<PyObject*>(self));
+    const slc_py_c_api_t* api = ctrl_get_c_api(mod_st);
+    if (api == nullptr) {
+        return nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->has_stepped && st->min_interval_ns > 0u &&
+            (now_ns < st->last_step_ns || (now_ns - st->last_step_ns) < st->min_interval_ns)) {
+            ++st->stats.total_throttled;
+            const uint32_t cur_lim = static_cast<uint32_t>(st->stats.current_limit);
+            const uint32_t cur_res = static_cast<uint32_t>(st->stats.fast_reserve);
+            const double obs = st->stats.observed_latency_us;
+            PyObject* d = PyDict_New();
+            if (d == nullptr) {
+                return nullptr;
+            }
+            if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
+                ctrl_dict_set_bool(d, "throttled", true) < 0 ||
+                dict_set_u64(d, "prev_limit", cur_lim) < 0 ||
+                dict_set_u64(d, "new_limit", cur_lim) < 0 ||
+                dict_set_u64(d, "new_fast_reserve", cur_res) < 0 ||
+                ctrl_dict_set_double(d, "observed_latency_us", obs) < 0 ||
+                dict_set_u64(d, "delta_samples", 0u) < 0 ||
+                dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
+                dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
+                Py_DECREF(d);
+                return nullptr;
+            }
+            return d;
+        }
+    }
+
+    slc_lane_stats_t ls{};
+    slc_latency_hist_t cur_wait{};
+    slc_latency_hist_t cur_exec{};
+    int has_lane_lat = 0;
+    if (api->snapshot_lane(self->lane, &ls, &cur_wait, &cur_exec, &has_lane_lat) < 0) {
+        return nullptr;
+    }
+    if (st->use_engine_latency) {
+        slc_engine_stats_t es{};
+        int has_eng_lat = 0;
+        uint64_t dropped = 0u;
+        int has_drop = 0;
+        if (api->snapshot_engine(self->engine, &es, &cur_wait, &cur_exec, &has_eng_lat,
+                                 &dropped, &has_drop) < 0) {
+            return nullptr;
+        }
+        if (!has_eng_lat) {
+            PyErr_SetString(PyExc_RuntimeError, "Engine latency histograms are disabled");
+            return nullptr;
+        }
+    } else if (!has_lane_lat) {
+        PyErr_SetString(PyExc_RuntimeError, "ResourceLane latency histograms are disabled");
+        return nullptr;
+    }
+
+    sluice::control::AdaptiveLaneStep out{};
+    uint32_t eff_min = 1u;
+    uint32_t eff_max = 1u;
+    bool need_apply = false;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        const auto exec_delta = sluice::control::HistogramDelta::diff(st->prev_exec_hist, cur_exec);
+        uint64_t effective_samples = exec_delta.count;
+        double obs_us = sluice::control::extract_latency_signal(exec_delta, st->signal);
+        if (st->use_wait_latency) {
+            const auto wait_delta = sluice::control::HistogramDelta::diff(st->prev_wait_hist, cur_wait);
+            obs_us = sluice::control::extract_combined_latency_signal(
+                wait_delta, exec_delta, st->signal, st->combine_mode, effective_samples);
+        }
+        const uint64_t d_overload =
+            sluice::control::detail::sat_sub_u64(ls.total_overloaded, st->prev_overloaded);
+        const uint64_t d_expired =
+            sluice::control::detail::sat_sub_u64(ls.total_deadline_expired, st->prev_deadline_expired);
+
+        st->prev_exec_hist = cur_exec;
+        st->prev_wait_hist = cur_wait;
+        st->prev_overloaded = ls.total_overloaded;
+        st->prev_deadline_expired = ls.total_deadline_expired;
+        st->last_step_ns = now_ns;
+        st->has_stepped = true;
+
+        eff_max = (st->max_limit <= ls.capacity_k) ? st->max_limit : ls.capacity_k;
+        eff_min = (st->min_limit <= eff_max) ? st->min_limit : eff_max;
+        const uint32_t cur_limit = (ls.active_limit_k > 0u) ? ls.active_limit_k : ls.capacity_k;
+        const double inflight = static_cast<double>(ls.active_permits) +
+                                static_cast<double>(ls.queued_fast) +
+                                static_cast<double>(ls.queued_slow);
+        const double util = (cur_limit > 0u) ? (inflight / static_cast<double>(cur_limit)) : 0.0;
+
+        sluice::control::PolicySample ps{};
+        ps.observed_latency_us = obs_us;
+        ps.sample_count = effective_samples;
+        ps.utilization = util;
+        ps.delta_overloaded = d_overload;
+        ps.delta_deadline_expired = d_expired;
+        ps.current_limit = cur_limit;
+        ps.min_limit = eff_min;
+        ps.max_limit = eff_max;
+
+        const uint32_t new_limit = static_cast<uint32_t>(
+            sluice::control::detail::clamp_u64(st->compute_policy(ps), eff_min, eff_max));
+        uint32_t new_reserve = static_cast<uint32_t>(
+            sluice::control::detail::mul_ratio_floor_sat(
+                new_limit, st->fast_reserve_num, st->fast_reserve_den));
+        if (new_reserve > new_limit) {
+            new_reserve = new_limit;
+        }
+
+        out.prev_limit = cur_limit;
+        out.new_limit = new_limit;
+        out.new_fast_reserve = new_reserve;
+        out.observed_latency_us = obs_us;
+        out.delta_samples = effective_samples;
+        out.delta_overloaded = d_overload;
+        out.delta_deadline_expired = d_expired;
+        need_apply = (new_limit != ls.active_limit_k || new_reserve != ls.fast_reserve_k);
+    }
+
+    if (need_apply) {
+        PyObject* ret = PyObject_CallMethod(
+            self->lane, "set_limit", "II",
+            static_cast<unsigned int>(out.new_limit),
+            static_cast<unsigned int>(out.new_fast_reserve));
+        if (ret == nullptr) {
+            return nullptr;
+        }
+        Py_DECREF(ret);
+        out.applied = true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (out.applied) {
+            ++st->stats.total_applied;
+            if (out.new_limit > out.prev_limit) {
+                ++st->stats.total_increases;
+            } else if (out.new_limit < out.prev_limit) {
+                ++st->stats.total_decreases;
+            }
+        }
+        ++st->stats.total_steps;
+        st->stats.prev_limit = out.prev_limit;
+        st->stats.current_limit = out.new_limit;
+        st->stats.min_limit = eff_min;
+        st->stats.max_limit = eff_max;
+        st->stats.fast_reserve = out.new_fast_reserve;
+        st->stats.observed_latency_us = out.observed_latency_us;
+        st->stats.delta_samples = out.delta_samples;
+        st->stats.delta_overloaded = out.delta_overloaded;
+        st->stats.delta_deadline_expired = out.delta_deadline_expired;
+    }
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (ctrl_dict_set_bool(d, "applied", out.applied) < 0 ||
+        ctrl_dict_set_bool(d, "throttled", out.throttled) < 0 ||
+        dict_set_u64(d, "prev_limit", out.prev_limit) < 0 ||
+        dict_set_u64(d, "new_limit", out.new_limit) < 0 ||
+        dict_set_u64(d, "new_fast_reserve", out.new_fast_reserve) < 0 ||
+        ctrl_dict_set_double(d, "observed_latency_us", out.observed_latency_us) < 0 ||
+        dict_set_u64(d, "delta_samples", out.delta_samples) < 0 ||
+        dict_set_u64(d, "delta_overloaded", out.delta_overloaded) < 0 ||
+        dict_set_u64(d, "delta_deadline_expired", out.delta_deadline_expired) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* adapt_lane_stats(PyAdaptiveLaneController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveLaneController is not initialized");
+        return nullptr;
+    }
+    sluice::control::AdaptiveControllerStats s{};
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        s = st->stats;
+    }
+    return build_adaptive_stats_dict(s);
+}
+
+PyObject* adapt_lane_reset(PyAdaptiveLaneController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveLaneController is not initialized");
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->reset_policy();
+        st->has_stepped = false;
+        st->last_step_ns = 0u;
+        st->stats.delta_samples = 0u;
+        st->stats.delta_overloaded = 0u;
+        st->stats.delta_deadline_expired = 0u;
+        st->stats.observed_latency_us = 0.0;
+        st->stats.total_steps = 0u;
+        st->stats.total_applied = 0u;
+        st->stats.total_increases = 0u;
+        st->stats.total_decreases = 0u;
+        st->stats.total_throttled = 0u;
+    }
+    Py_RETURN_NONE;
+}
+
+PyMethodDef adapt_lane_methods[] = {
+    {"step", SLC_CTRL_CFUNC(adapt_lane_step), METH_VARARGS | METH_KEYWORDS,
+     "Execute one closed-loop control step on the bound ResourceLane -> AdaptiveLaneStepDict"},
+    {"stats", SLC_CTRL_CFUNC(adapt_lane_stats), METH_NOARGS,
+     "Return cumulative AdaptiveControllerStats dict"},
+    {"reset", SLC_CTRL_CFUNC(adapt_lane_reset), METH_NOARGS,
+     "Reset policy state and cumulative step counters"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot adapt_lane_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Closed-loop AdaptiveLaneController actuator for ResourceLane.set_limit()")},
+    {Py_tp_new, reinterpret_cast<void*>(adapt_lane_new)},
+    {Py_tp_init, reinterpret_cast<void*>(adapt_lane_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(adapt_lane_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(adapt_lane_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(adapt_lane_clear)},
+    {Py_tp_methods, adapt_lane_methods},
+    {0, nullptr}
+};
+
+PyType_Spec adaptive_lane_spec = {
+    "sluice._control_ext.AdaptiveLaneController",
+    sizeof(PyAdaptiveLaneController),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    adapt_lane_slots
+};
+
+struct AdaptiveGateState {
+    std::mutex mu;
+    int policy_kind = 0; // 0=aimd, 1=gradient, 2=pid
+    sluice::control::AimdPolicy aimd;
+    sluice::control::GradientPolicy gradient;
+    sluice::control::PidPolicy pid;
+    int64_t min_budget_bytes = 1;
+    int64_t max_budget_bytes = 1;
+    int64_t fast_reserve_num = 0;
+    int64_t fast_reserve_den = 1;
+    int64_t unit_quantum_bytes = 1;
+    uint64_t min_interval_ns = 0u;
+    sluice::control::LatencySignal signal = sluice::control::LatencySignal::p99_us;
+    bool include_wait_latency = true;
+    sluice::control::CombineMode combine_mode = sluice::control::CombineMode::independent_sum;
+    bool use_engine_exec_latency = true;
+    slc_latency_hist_t prev_wait_hist{};
+    slc_latency_hist_t prev_engine_exec_hist{};
+    uint64_t prev_overloaded = 0u;
+    uint64_t prev_deadline_expired = 0u;
+    uint64_t last_step_ns = 0u;
+    sluice::control::AdaptiveControllerStats stats{};
+    bool has_stepped = false;
+
+    uint64_t compute_policy(const sluice::control::PolicySample& ps) noexcept {
+        if (policy_kind == 1) {
+            return gradient.compute(ps);
+        }
+        if (policy_kind == 2) {
+            return pid.compute(ps);
+        }
+        return aimd.compute(ps);
+    }
+
+    void reset_policy() noexcept {
+        if (policy_kind == 1) {
+            gradient.reset();
+        } else if (policy_kind == 2) {
+            pid.reset();
+        } else {
+            aimd.reset();
+        }
+    }
+};
+
+struct PyAdaptiveGateController {
+    PyObject_HEAD
+    PyObject* gate;
+    PyObject* engine;
+    std::atomic<AdaptiveGateState*> state;
+};
+
+int adapt_gate_traverse(PyAdaptiveGateController* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
+    Py_VISIT(self->gate);
+    Py_VISIT(self->engine);
+    return 0;
+}
+
+int adapt_gate_clear(PyAdaptiveGateController* self) {
+    Py_CLEAR(self->gate);
+    Py_CLEAR(self->engine);
+    return 0;
+}
+
+void adapt_gate_dealloc(PyAdaptiveGateController* self) {
+    PyObject_GC_UnTrack(self);
+    auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
+    delete st;
+    Py_CLEAR(self->gate);
+    Py_CLEAR(self->engine);
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
+    Py_DECREF(tp);
+}
+
+PyObject* adapt_gate_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
+    auto* self = reinterpret_cast<PyAdaptiveGateController*>(slc_ctrl_type_alloc(type, 0));
+    if (self != nullptr) {
+        self->gate = nullptr;
+        self->engine = nullptr;
+        new (&self->state) std::atomic<AdaptiveGateState*>(nullptr);
+    }
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int adapt_gate_init(PyAdaptiveGateController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {
+        const_cast<char*>("gate"),
+        const_cast<char*>("min_budget_bytes"),
+        const_cast<char*>("max_budget_bytes"),
+        const_cast<char*>("fast_reserve_num"),
+        const_cast<char*>("fast_reserve_den"),
+        const_cast<char*>("unit_quantum_bytes"),
+        const_cast<char*>("min_interval_ns"),
+        const_cast<char*>("signal"),
+        const_cast<char*>("include_wait_latency"),
+        const_cast<char*>("combine_mode"),
+        const_cast<char*>("engine"),
+        const_cast<char*>("use_engine_exec_latency"),
+        const_cast<char*>("policy"),
+        const_cast<char*>("target_latency_us"),
+        const_cast<char*>("min_utilization"),
+        const_cast<char*>("min_samples"),
+        const_cast<char*>("step_up"),
+        const_cast<char*>("backoff_ratio"),
+        nullptr
+    };
+    PyObject* gate_obj = nullptr;
+    long long min_budget_bytes = 0LL;
+    long long max_budget_bytes = 0LL;
+    long long fast_reserve_num = 0LL;
+    long long fast_reserve_den = 1LL;
+    long long unit_quantum_bytes = 1LL;
+    unsigned long long min_interval_ns = 0ULL;
+    const char* signal_str = "p99_us";
+    int include_wait_latency = 1;
+    const char* combine_str = "independent_sum";
+    PyObject* engine_obj = Py_None;
+    int use_engine_exec_latency = 1;
+    const char* policy_str = "aimd";
+    double target_latency_us = 5000.0;
+    double min_utilization = 0.5;
+    unsigned long long min_samples = 16ULL;
+    unsigned long long step_up = 1ULL;
+    double backoff_ratio = 0.9;
+
+    if (self->state.load(std::memory_order_acquire) != nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveGateController is already initialized");
+        return -1;
+    }
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwds, "OLL|LLLKspsOpsddKKd:AdaptiveGateController", kwlist,
+            &gate_obj, &min_budget_bytes, &max_budget_bytes,
+            &fast_reserve_num, &fast_reserve_den, &unit_quantum_bytes, &min_interval_ns,
+            &signal_str, &include_wait_latency, &combine_str,
+            &engine_obj, &use_engine_exec_latency, &policy_str,
+            &target_latency_us, &min_utilization, &min_samples,
+            &step_up, &backoff_ratio)) {
+        return -1;
+    }
+
+    sluice::control::LatencySignal sig = sluice::control::LatencySignal::p99_us;
+    sluice::control::CombineMode cmode = sluice::control::CombineMode::independent_sum;
+    int pkind = 0;
+    if (!parse_latency_signal(signal_str, &sig)) {
+        PyErr_SetString(PyExc_ValueError, "signal must be 'mean_us', 'p50_us', 'p90_us', 'p95_us', or 'p99_us'");
+        return -1;
+    }
+    if (!parse_combine_mode(combine_str, &cmode)) {
+        PyErr_SetString(PyExc_ValueError, "combine_mode must be 'independent_sum' or 'pooled_mix'");
+        return -1;
+    }
+    if (!parse_policy_kind(policy_str, &pkind)) {
+        PyErr_SetString(PyExc_ValueError, "policy must be 'aimd', 'gradient', or 'pid'");
+        return -1;
+    }
+    if (min_budget_bytes <= 0LL || max_budget_bytes < min_budget_bytes ||
+        fast_reserve_den <= 0LL || fast_reserve_num < 0LL ||
+        fast_reserve_num > fast_reserve_den || unit_quantum_bytes <= 0LL) {
+        PyErr_SetString(PyExc_ValueError, "invalid AdaptiveGateController budget bounds or quantum");
+        return -1;
+    }
+    const bool has_engine = (engine_obj != nullptr && engine_obj != Py_None);
+    if (!include_wait_latency && !(has_engine && use_engine_exec_latency)) {
+        PyErr_SetString(PyExc_ValueError, "AdaptiveGateController requires include_wait_latency=True or an engine with use_engine_exec_latency=True");
+        return -1;
+    }
+    if (!std::isfinite(target_latency_us) || target_latency_us <= 0.0 ||
+        !std::isfinite(min_utilization) || min_utilization < 0.0 || min_utilization > 1.0 ||
+        !std::isfinite(backoff_ratio) || backoff_ratio <= 0.0 || backoff_ratio >= 1.0 ||
+        step_up == 0ULL) {
+        PyErr_SetString(PyExc_ValueError, "invalid policy parameters");
+        return -1;
+    }
+
+    ControlModState* mod_st = state_from_obj(reinterpret_cast<PyObject*>(self));
+    const slc_py_c_api_t* api = ctrl_get_c_api(mod_st);
+    if (api == nullptr) {
+        return -1;
+    }
+
+    slc_gate_stats_t gs{};
+    slc_latency_hist_t gate_wait{};
+    int has_gate_lat = 0;
+    if (api->snapshot_gate(gate_obj, &gs, &gate_wait, &has_gate_lat) < 0) {
+        return -1;
+    }
+    if (include_wait_latency && !has_gate_lat) {
+        PyErr_SetString(PyExc_ValueError, "ByteGate must have enable_latency_hist=True");
+        return -1;
+    }
+
+    slc_latency_hist_t eng_exec{};
+    if (has_engine && use_engine_exec_latency) {
+        slc_engine_stats_t es{};
+        slc_latency_hist_t eng_qwait{};
+        int has_eng_lat = 0;
+        uint64_t dropped = 0u;
+        int has_drop = 0;
+        if (api->snapshot_engine(engine_obj, &es, &eng_qwait, &eng_exec, &has_eng_lat,
+                                 &dropped, &has_drop) < 0) {
+            return -1;
+        }
+        if (!has_eng_lat) {
+            PyErr_SetString(PyExc_ValueError, "Engine must have enable_latency_hist=True");
+            return -1;
+        }
+    }
+
+    auto* st = new (std::nothrow) AdaptiveGateState();
+    if (st == nullptr) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    st->policy_kind = pkind;
+    const uint64_t quantum = (unit_quantum_bytes > 1LL)
+                                 ? static_cast<uint64_t>(unit_quantum_bytes)
+                                 : 1u;
+    const uint64_t min_q = (static_cast<uint64_t>(min_budget_bytes) / quantum > 0u)
+                               ? (static_cast<uint64_t>(min_budget_bytes) / quantum)
+                               : 1u;
+    const uint64_t max_q_raw = static_cast<uint64_t>(max_budget_bytes) / quantum;
+    const uint64_t max_q = (max_q_raw >= min_q) ? max_q_raw : min_q;
+    const uint64_t init_q = sluice::control::detail::clamp_u64(
+        (gs.total_bytes > 0 ? static_cast<uint64_t>(gs.total_bytes) : static_cast<uint64_t>(min_budget_bytes)) / quantum,
+        min_q, max_q);
+
+    if (pkind == 0) {
+        sluice::control::AimdConfig ac{};
+        ac.target_latency_us = target_latency_us;
+        ac.min_utilization = min_utilization;
+        ac.min_samples = static_cast<uint64_t>(min_samples);
+        ac.step_up = static_cast<uint64_t>(step_up);
+        ac.backoff_den = 1000u;
+        uint64_t bnum = 0u;
+        (void)safe_round_to_u64(backoff_ratio * 1000.0, &bnum);
+        if (bnum == 0u) bnum = 1u;
+        if (bnum >= ac.backoff_den) bnum = ac.backoff_den - 1u;
+        ac.backoff_num = bnum;
+        if (!st->aimd.init(ac)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid AimdConfig");
+            return -1;
+        }
+    } else if (pkind == 1) {
+        sluice::control::GradientConfig gc{};
+        gc.min_samples = static_cast<uint64_t>(min_samples);
+        gc.min_utilization = min_utilization;
+        if (!st->gradient.init(gc)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid GradientConfig");
+            return -1;
+        }
+    } else {
+        sluice::control::PidConfig pc{};
+        pc.target_latency_us = target_latency_us;
+        pc.min_limit = min_q;
+        pc.max_limit = max_q;
+        pc.initial_limit = init_q;
+        if (!st->pid.init(pc)) {
+            delete st;
+            PyErr_SetString(PyExc_ValueError, "invalid PidConfig");
+            return -1;
+        }
+    }
+
+    st->min_budget_bytes = static_cast<int64_t>(min_budget_bytes);
+    st->max_budget_bytes = static_cast<int64_t>(max_budget_bytes);
+    st->fast_reserve_num = static_cast<int64_t>(fast_reserve_num);
+    st->fast_reserve_den = static_cast<int64_t>(fast_reserve_den);
+    st->unit_quantum_bytes = static_cast<int64_t>(unit_quantum_bytes);
+    st->min_interval_ns = static_cast<uint64_t>(min_interval_ns);
+    st->signal = sig;
+    st->include_wait_latency = (include_wait_latency != 0);
+    st->combine_mode = cmode;
+    st->use_engine_exec_latency = (use_engine_exec_latency != 0);
+    st->prev_wait_hist = gate_wait;
+    st->prev_engine_exec_hist = eng_exec;
+    st->prev_overloaded = gs.total_overloaded;
+    st->prev_deadline_expired = gs.total_deadline_expired;
+    st->stats.current_limit = (gs.total_bytes > 0) ? static_cast<uint64_t>(gs.total_bytes) : 0u;
+    st->stats.prev_limit = st->stats.current_limit;
+    st->stats.min_limit = static_cast<uint64_t>(min_budget_bytes);
+    st->stats.max_limit = static_cast<uint64_t>(max_budget_bytes);
+    st->stats.fast_reserve = (gs.fast_reserve_bytes > 0) ? static_cast<uint64_t>(gs.fast_reserve_bytes) : 0u;
+
+    bool already = false;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    if (self->state.load(std::memory_order_relaxed) != nullptr) {
+        already = true;
+    } else {
+        self->gate = Py_NewRef(gate_obj);
+        self->engine = has_engine ? Py_NewRef(engine_obj) : nullptr;
+        self->state.store(st, std::memory_order_release);
+    }
+    Py_END_CRITICAL_SECTION();
+
+    if (already) {
+        delete st;
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveGateController is already initialized");
+        return -1;
+    }
+    return 0;
+}
+
+PyObject* adapt_gate_step(PyAdaptiveGateController* self, PyObject* args, PyObject* kwds) {
+    static char* kwlist[] = {const_cast<char*>("now_ns"), nullptr};
+    PyObject* now_obj = Py_None;
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr || self->gate == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveGateController is not initialized");
+        return nullptr;
+    }
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O:step", kwlist, &now_obj)) {
+        return nullptr;
+    }
+    uint64_t now_ns = 0u;
+    if (parse_optional_now_ns(now_obj, &now_ns) < 0) {
+        return nullptr;
+    }
+    if (!sluice::control::detail::check_actuator_thread_context()) {
+        PyErr_SetString(PyExc_RuntimeError, "cannot call AdaptiveGateController.step() from wake_fn or TimerHeap thread");
+        return nullptr;
+    }
+
+    ControlModState* mod_st = state_from_obj(reinterpret_cast<PyObject*>(self));
+    const slc_py_c_api_t* api = ctrl_get_c_api(mod_st);
+    if (api == nullptr) {
+        return nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->has_stepped && st->min_interval_ns > 0u &&
+            (now_ns < st->last_step_ns || (now_ns - st->last_step_ns) < st->min_interval_ns)) {
+            ++st->stats.total_throttled;
+            const int64_t cur_bud = static_cast<int64_t>(st->stats.current_limit);
+            const int64_t cur_res = static_cast<int64_t>(st->stats.fast_reserve);
+            const double obs = st->stats.observed_latency_us;
+            PyObject* d = PyDict_New();
+            if (d == nullptr) {
+                return nullptr;
+            }
+            if (ctrl_dict_set_bool(d, "applied", false) < 0 ||
+                ctrl_dict_set_bool(d, "throttled", true) < 0 ||
+                ctrl_dict_set_i64(d, "prev_budget_bytes", cur_bud) < 0 ||
+                ctrl_dict_set_i64(d, "new_budget_bytes", cur_bud) < 0 ||
+                ctrl_dict_set_i64(d, "new_fast_reserve_bytes", cur_res) < 0 ||
+                ctrl_dict_set_double(d, "observed_latency_us", obs) < 0 ||
+                dict_set_u64(d, "delta_samples", 0u) < 0 ||
+                dict_set_u64(d, "delta_overloaded", 0u) < 0 ||
+                dict_set_u64(d, "delta_deadline_expired", 0u) < 0) {
+                Py_DECREF(d);
+                return nullptr;
+            }
+            return d;
+        }
+    }
+
+    slc_gate_stats_t gs{};
+    slc_latency_hist_t cur_wait{};
+    int has_gate_lat = 0;
+    if (api->snapshot_gate(self->gate, &gs, &cur_wait, &has_gate_lat) < 0) {
+        return nullptr;
+    }
+    const bool has_wait = st->include_wait_latency;
+    const bool has_exec = (self->engine != nullptr && st->use_engine_exec_latency);
+    if (has_wait && !has_gate_lat) {
+        PyErr_SetString(PyExc_RuntimeError, "ByteGate latency histograms are disabled");
+        return nullptr;
+    }
+    slc_latency_hist_t cur_exec{};
+    if (has_exec) {
+        slc_engine_stats_t es{};
+        slc_latency_hist_t eng_qwait{};
+        int has_eng_lat = 0;
+        uint64_t dropped = 0u;
+        int has_drop = 0;
+        if (api->snapshot_engine(self->engine, &es, &eng_qwait, &cur_exec, &has_eng_lat,
+                                 &dropped, &has_drop) < 0) {
+            return nullptr;
+        }
+        if (!has_eng_lat) {
+            PyErr_SetString(PyExc_RuntimeError, "Engine latency histograms are disabled");
+            return nullptr;
+        }
+    }
+
+    sluice::control::AdaptiveGateStep out{};
+    bool need_apply = false;
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        sluice::control::HistogramDelta wait_delta{};
+        sluice::control::HistogramDelta exec_delta{};
+        if (has_wait) {
+            wait_delta = sluice::control::HistogramDelta::diff(st->prev_wait_hist, cur_wait);
+        }
+        if (has_exec) {
+            exec_delta = sluice::control::HistogramDelta::diff(st->prev_engine_exec_hist, cur_exec);
+        }
+        uint64_t effective_samples = 0u;
+        double obs_us = 0.0;
+        if (has_wait && has_exec) {
+            obs_us = sluice::control::extract_combined_latency_signal(
+                wait_delta, exec_delta, st->signal, st->combine_mode, effective_samples);
+        } else if (has_wait) {
+            effective_samples = wait_delta.count;
+            obs_us = sluice::control::extract_latency_signal(wait_delta, st->signal);
+        } else if (has_exec) {
+            effective_samples = exec_delta.count;
+            obs_us = sluice::control::extract_latency_signal(exec_delta, st->signal);
+        }
+
+        const uint64_t d_overload =
+            sluice::control::detail::sat_sub_u64(gs.total_overloaded, st->prev_overloaded);
+        const uint64_t d_expired =
+            sluice::control::detail::sat_sub_u64(gs.total_deadline_expired, st->prev_deadline_expired);
+
+        if (has_wait) {
+            st->prev_wait_hist = cur_wait;
+        }
+        if (has_exec) {
+            st->prev_engine_exec_hist = cur_exec;
+        }
+        st->prev_overloaded = gs.total_overloaded;
+        st->prev_deadline_expired = gs.total_deadline_expired;
+        st->last_step_ns = now_ns;
+        st->has_stepped = true;
+
+        const uint64_t cur_budget_u =
+            (gs.total_bytes > 0) ? static_cast<uint64_t>(gs.total_bytes)
+                                 : static_cast<uint64_t>(st->min_budget_bytes);
+        const double inflight_bytes =
+            static_cast<double>(gs.used_bytes > 0 ? gs.used_bytes : 0) +
+            static_cast<double>(gs.queued_bytes > 0 ? gs.queued_bytes : 0);
+        const double util =
+            (gs.total_bytes > 0) ? (inflight_bytes / static_cast<double>(gs.total_bytes)) : 0.0;
+
+        const uint64_t quantum = (st->unit_quantum_bytes > 1)
+                                     ? static_cast<uint64_t>(st->unit_quantum_bytes)
+                                     : 1u;
+        const uint64_t min_q = (static_cast<uint64_t>(st->min_budget_bytes) / quantum > 0u)
+                                   ? (static_cast<uint64_t>(st->min_budget_bytes) / quantum)
+                                   : 1u;
+        const uint64_t max_q_raw = static_cast<uint64_t>(st->max_budget_bytes) / quantum;
+        const uint64_t max_q = (max_q_raw >= min_q) ? max_q_raw : min_q;
+        const uint64_t cur_q = sluice::control::detail::clamp_u64(cur_budget_u / quantum, min_q, max_q);
+
+        sluice::control::PolicySample ps{};
+        ps.observed_latency_us = obs_us;
+        ps.sample_count = effective_samples;
+        ps.utilization = util;
+        ps.delta_overloaded = d_overload;
+        ps.delta_deadline_expired = d_expired;
+        ps.current_limit = cur_q;
+        ps.min_limit = min_q;
+        ps.max_limit = max_q;
+
+        const uint64_t next_q = sluice::control::detail::clamp_u64(st->compute_policy(ps), min_q, max_q);
+        constexpr uint64_t kMaxI64U = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+        const uint64_t raw_next =
+            (quantum > 1u && next_q > (kMaxI64U / quantum)) ? kMaxI64U : (next_q * quantum);
+        const int64_t new_budget = sluice::control::detail::clamp_i64(
+            static_cast<int64_t>(sluice::control::detail::clamp_u64(
+                raw_next,
+                static_cast<uint64_t>(st->min_budget_bytes),
+                static_cast<uint64_t>(st->max_budget_bytes))),
+            st->min_budget_bytes,
+            st->max_budget_bytes);
+        const uint64_t raw_reserve = sluice::control::detail::mul_ratio_floor_sat(
+            static_cast<uint64_t>(new_budget),
+            static_cast<uint64_t>(st->fast_reserve_num),
+            static_cast<uint64_t>(st->fast_reserve_den));
+        const int64_t new_reserve = (raw_reserve > static_cast<uint64_t>(new_budget))
+                                        ? new_budget
+                                        : static_cast<int64_t>(raw_reserve);
+
+        out.prev_budget_bytes = gs.total_bytes;
+        out.new_budget_bytes = new_budget;
+        out.new_fast_reserve_bytes = new_reserve;
+        out.observed_latency_us = obs_us;
+        out.delta_samples = effective_samples;
+        out.delta_overloaded = d_overload;
+        out.delta_deadline_expired = d_expired;
+        need_apply = (new_budget != gs.total_bytes || new_reserve != gs.fast_reserve_bytes);
+    }
+
+    if (need_apply) {
+        PyObject* ret = PyObject_CallMethod(
+            self->gate, "set_budget", "LL",
+            static_cast<long long>(out.new_budget_bytes),
+            static_cast<long long>(out.new_fast_reserve_bytes));
+        if (ret == nullptr) {
+            return nullptr;
+        }
+        Py_DECREF(ret);
+        out.applied = true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (out.applied) {
+            ++st->stats.total_applied;
+            if (out.new_budget_bytes > out.prev_budget_bytes) {
+                ++st->stats.total_increases;
+            } else if (out.new_budget_bytes < out.prev_budget_bytes) {
+                ++st->stats.total_decreases;
+            }
+        }
+        ++st->stats.total_steps;
+        st->stats.prev_limit = (out.prev_budget_bytes > 0) ? static_cast<uint64_t>(out.prev_budget_bytes) : 0u;
+        st->stats.current_limit = static_cast<uint64_t>(out.new_budget_bytes);
+        st->stats.min_limit = static_cast<uint64_t>(st->min_budget_bytes);
+        st->stats.max_limit = static_cast<uint64_t>(st->max_budget_bytes);
+        st->stats.fast_reserve = static_cast<uint64_t>(out.new_fast_reserve_bytes);
+        st->stats.observed_latency_us = out.observed_latency_us;
+        st->stats.delta_samples = out.delta_samples;
+        st->stats.delta_overloaded = out.delta_overloaded;
+        st->stats.delta_deadline_expired = out.delta_deadline_expired;
+    }
+
+    PyObject* d = PyDict_New();
+    if (d == nullptr) {
+        return nullptr;
+    }
+    if (ctrl_dict_set_bool(d, "applied", out.applied) < 0 ||
+        ctrl_dict_set_bool(d, "throttled", out.throttled) < 0 ||
+        ctrl_dict_set_i64(d, "prev_budget_bytes", out.prev_budget_bytes) < 0 ||
+        ctrl_dict_set_i64(d, "new_budget_bytes", out.new_budget_bytes) < 0 ||
+        ctrl_dict_set_i64(d, "new_fast_reserve_bytes", out.new_fast_reserve_bytes) < 0 ||
+        ctrl_dict_set_double(d, "observed_latency_us", out.observed_latency_us) < 0 ||
+        dict_set_u64(d, "delta_samples", out.delta_samples) < 0 ||
+        dict_set_u64(d, "delta_overloaded", out.delta_overloaded) < 0 ||
+        dict_set_u64(d, "delta_deadline_expired", out.delta_deadline_expired) < 0) {
+        Py_DECREF(d);
+        return nullptr;
+    }
+    return d;
+}
+
+PyObject* adapt_gate_stats(PyAdaptiveGateController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveGateController is not initialized");
+        return nullptr;
+    }
+    sluice::control::AdaptiveControllerStats s{};
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        s = st->stats;
+    }
+    return build_adaptive_stats_dict(s);
+}
+
+PyObject* adapt_gate_reset(PyAdaptiveGateController* self, PyObject* Py_UNUSED(ignored)) {
+    auto* st = self->state.load(std::memory_order_acquire);
+    if (st == nullptr) {
+        PyErr_SetString(PyExc_RuntimeError, "AdaptiveGateController is not initialized");
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->mu);
+        st->reset_policy();
+        st->has_stepped = false;
+        st->last_step_ns = 0u;
+        st->stats.delta_samples = 0u;
+        st->stats.delta_overloaded = 0u;
+        st->stats.delta_deadline_expired = 0u;
+        st->stats.observed_latency_us = 0.0;
+        st->stats.total_steps = 0u;
+        st->stats.total_applied = 0u;
+        st->stats.total_increases = 0u;
+        st->stats.total_decreases = 0u;
+        st->stats.total_throttled = 0u;
+    }
+    Py_RETURN_NONE;
+}
+
+PyMethodDef adapt_gate_methods[] = {
+    {"step", SLC_CTRL_CFUNC(adapt_gate_step), METH_VARARGS | METH_KEYWORDS,
+     "Execute one closed-loop control step on the bound ByteGate -> AdaptiveGateStepDict"},
+    {"stats", SLC_CTRL_CFUNC(adapt_gate_stats), METH_NOARGS,
+     "Return cumulative AdaptiveControllerStats dict"},
+    {"reset", SLC_CTRL_CFUNC(adapt_gate_reset), METH_NOARGS,
+     "Reset policy state and cumulative step counters"},
+    {nullptr, nullptr, 0, nullptr}
+};
+
+PyType_Slot adapt_gate_slots[] = {
+    {Py_tp_doc, const_cast<char*>("Closed-loop AdaptiveGateController actuator for ByteGate.set_budget()")},
+    {Py_tp_new, reinterpret_cast<void*>(adapt_gate_new)},
+    {Py_tp_init, reinterpret_cast<void*>(adapt_gate_init)},
+    {Py_tp_dealloc, reinterpret_cast<void*>(adapt_gate_dealloc)},
+    {Py_tp_traverse, reinterpret_cast<void*>(adapt_gate_traverse)},
+    {Py_tp_clear, reinterpret_cast<void*>(adapt_gate_clear)},
+    {Py_tp_methods, adapt_gate_methods},
+    {0, nullptr}
+};
+
+PyType_Spec adaptive_gate_spec = {
+    "sluice._control_ext.AdaptiveGateController",
+    sizeof(PyAdaptiveGateController),
+    0,
+    SLC_CTRL_BASE_TPFLAGS,
+    adapt_gate_slots
+};
+
+/* ==========================================================================
  * PEP 489 Module Initialization
  * ========================================================================== */
 int add_type(PyObject* mod, PyTypeObject** slot, PyType_Spec* spec, const char* name) {
@@ -3418,6 +5060,7 @@ int control_mod_exec(PyObject* mod) {
     if (st == nullptr) {
         return -1;
     }
+    new (&st->c_api) std::atomic<const slc_py_c_api_t*>(nullptr);
     if (add_type(mod, &st->gcra_type, &gcra_spec, "GcraRateLimiter") < 0 ||
         add_type(mod, &st->breaker_type, &breaker_spec, "CircuitBreaker") < 0 ||
         add_type(mod, &st->breaker_permit_type, &breaker_permit_spec, "BreakerPermit") < 0 ||
@@ -3430,7 +5073,10 @@ int control_mod_exec(PyObject* mod) {
         add_type(mod, &st->pid_type, &pid_policy_spec, "PidPolicy") < 0 ||
         add_type(mod, &st->committer_ingress_type, &committer_ingress_spec, "CommitterIngressController") < 0 ||
         add_type(mod, &st->priority_shedder_type, &priority_shedder_spec, "PriorityLoadShedder") < 0 ||
-        add_type(mod, &st->tenant_quota_type, &tenant_quota_spec, "TenantConcurrencyQuota") < 0) {
+        add_type(mod, &st->tenant_quota_type, &tenant_quota_spec, "TenantConcurrencyQuota") < 0 ||
+        add_type(mod, &st->hedge_type, &hedge_spec, "HedgeController") < 0 ||
+        add_type(mod, &st->adaptive_lane_type, &adaptive_lane_spec, "AdaptiveLaneController") < 0 ||
+        add_type(mod, &st->adaptive_gate_type, &adaptive_gate_spec, "AdaptiveGateController") < 0) {
         return -1;
     }
     if (PyModule_AddObjectRef(mod, "TokenBucket",
@@ -3460,6 +5106,9 @@ int control_mod_traverse(PyObject* mod, visitproc visit, void* arg) {
     Py_VISIT(st->committer_ingress_type);
     Py_VISIT(st->priority_shedder_type);
     Py_VISIT(st->tenant_quota_type);
+    Py_VISIT(st->hedge_type);
+    Py_VISIT(st->adaptive_lane_type);
+    Py_VISIT(st->adaptive_gate_type);
     return 0;
 }
 
@@ -3468,6 +5117,7 @@ int control_mod_clear(PyObject* mod) {
     if (st == nullptr) {
         return 0;
     }
+    st->c_api.store(nullptr, std::memory_order_release);
     Py_CLEAR(st->gcra_type);
     Py_CLEAR(st->breaker_type);
     Py_CLEAR(st->breaker_permit_type);
@@ -3481,6 +5131,9 @@ int control_mod_clear(PyObject* mod) {
     Py_CLEAR(st->committer_ingress_type);
     Py_CLEAR(st->priority_shedder_type);
     Py_CLEAR(st->tenant_quota_type);
+    Py_CLEAR(st->hedge_type);
+    Py_CLEAR(st->adaptive_lane_type);
+    Py_CLEAR(st->adaptive_gate_type);
     return 0;
 }
 

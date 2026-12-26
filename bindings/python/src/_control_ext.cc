@@ -7,6 +7,9 @@
  * - -fno-exceptions -fno-rtti (zero C++ exceptions across CPython boundary)
  * - Zero hidden background threads, zero mutable C++ globals
  */
+#if defined(SLUICE_PYTHON_ABI3T) && !defined(Py_LIMITED_API)
+#  define Py_LIMITED_API 0x030F0000
+#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
@@ -43,6 +46,24 @@
 #define SLC_CTRL_CFUNC(fn) ((PyCFunction)(void (*)(void))(fn))
 
 namespace {
+
+inline PyObject* slc_ctrl_type_alloc(PyTypeObject* tp, Py_ssize_t nitems) noexcept {
+#if defined(SLUICE_PYTHON_ABI3T)
+    auto fn = reinterpret_cast<allocfunc>(PyType_GetSlot(tp, Py_tp_alloc));
+    return fn(tp, nitems);
+#else
+    return tp->tp_alloc(tp, nitems);
+#endif
+}
+
+inline void slc_ctrl_type_free(PyTypeObject* tp, void* ptr) noexcept {
+#if defined(SLUICE_PYTHON_ABI3T)
+    auto fn = reinterpret_cast<freefunc>(PyType_GetSlot(tp, Py_tp_free));
+    fn(ptr);
+#else
+    tp->tp_free(ptr);
+#endif
+}
 
 struct ControlModState {
     PyTypeObject* gcra_type;
@@ -111,7 +132,7 @@ struct PyGcraRateLimiter {
 };
 
 int gcra_traverse(PyGcraRateLimiter* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -123,13 +144,13 @@ void gcra_dealloc(PyGcraRateLimiter* self) {
     PyObject_GC_UnTrack(self);
     auto* lim = self->impl.exchange(nullptr, std::memory_order_acq_rel);
     delete lim;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* gcra_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyGcraRateLimiter*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyGcraRateLimiter*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::GcraRateLimiter*>(nullptr);
         self->scale = 1u;
@@ -367,7 +388,7 @@ struct PyBreakerPermit {
 };
 
 int breaker_permit_traverse(PyBreakerPermit* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     Py_VISIT(self->owner);
     return 0;
 }
@@ -389,10 +410,10 @@ void breaker_permit_dealloc(PyBreakerPermit* self) {
         delete self->permit;
         self->permit = nullptr;
     }
-    Py_XDECREF(self->owner);
+    Py_XDECREF(reinterpret_cast<PyObject*>(self->owner));
     self->owner = nullptr;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
@@ -521,7 +542,7 @@ PyType_Spec breaker_permit_spec = {
 };
 
 int breaker_traverse(PyCircuitBreaker* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -533,13 +554,13 @@ void breaker_dealloc(PyCircuitBreaker* self) {
     PyObject_GC_UnTrack(self);
     auto* cb = self->impl.exchange(nullptr, std::memory_order_acq_rel);
     delete cb;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* breaker_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyCircuitBreaker*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyCircuitBreaker*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::CircuitBreaker*>(nullptr);
     }
@@ -651,7 +672,7 @@ PyObject* breaker_try_acquire(PyCircuitBreaker* self, PyObject* args, PyObject* 
 
     ControlModState* st = state_from_obj(reinterpret_cast<PyObject*>(self));
     auto* py_permit = reinterpret_cast<PyBreakerPermit*>(
-        st->breaker_permit_type->tp_alloc(st->breaker_permit_type, 0));
+        slc_ctrl_type_alloc(st->breaker_permit_type, 0));
     if (py_permit == nullptr) {
         raw_permit.release_neutral();
         return nullptr;
@@ -792,7 +813,7 @@ struct PyRetryBudget {
 };
 
 int retry_traverse(PyRetryBudget* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -804,13 +825,13 @@ void retry_dealloc(PyRetryBudget* self) {
     PyObject_GC_UnTrack(self);
     auto* rb = self->impl.exchange(nullptr, std::memory_order_acq_rel);
     delete rb;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* retry_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyRetryBudget*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyRetryBudget*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::RetryBudget*>(nullptr);
     }
@@ -1043,7 +1064,7 @@ struct PyAimdPolicy {
 };
 
 int aimd_traverse(PyAimdPolicy* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -1055,13 +1076,13 @@ void aimd_dealloc(PyAimdPolicy* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* aimd_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyAimdPolicy*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyAimdPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<AimdState*>(nullptr);
     }
@@ -1278,7 +1299,7 @@ struct PyGradientPolicy {
 };
 
 int grad_traverse(PyGradientPolicy* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -1290,13 +1311,13 @@ void grad_dealloc(PyGradientPolicy* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* grad_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyGradientPolicy*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyGradientPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<GradientState*>(nullptr);
     }
@@ -1535,7 +1556,7 @@ struct PyAdaptiveConcurrency {
 };
 
 int adapt_traverse(PyAdaptiveConcurrency* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -1547,13 +1568,13 @@ void adapt_dealloc(PyAdaptiveConcurrency* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* adapt_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyAdaptiveConcurrency*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyAdaptiveConcurrency*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<AdaptiveState*>(nullptr);
     }
@@ -1856,7 +1877,7 @@ struct PyCodelShedder {
 };
 
 int codel_traverse(PyCodelShedder* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -1868,13 +1889,13 @@ void codel_dealloc(PyCodelShedder* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* codel_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyCodelShedder*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyCodelShedder*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<CodelState*>(nullptr);
     }
@@ -2091,7 +2112,7 @@ struct PyWeightedFairQuota {
 };
 
 int wfq_traverse(PyWeightedFairQuota* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -2103,13 +2124,13 @@ void wfq_dealloc(PyWeightedFairQuota* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* wfq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyWeightedFairQuota*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyWeightedFairQuota*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<FairQuotaState*>(nullptr);
     }
@@ -2484,7 +2505,7 @@ struct PyPidPolicy {
 };
 
 int pid_traverse(PyPidPolicy* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -2496,13 +2517,13 @@ void pid_dealloc(PyPidPolicy* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* pid_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyPidPolicy*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyPidPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<PidState*>(nullptr);
     }
@@ -2695,7 +2716,7 @@ struct PyCommitterIngressController {
 };
 
 int cing_traverse(PyCommitterIngressController* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -2707,13 +2728,13 @@ void cing_dealloc(PyCommitterIngressController* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* cing_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyCommitterIngressController*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyCommitterIngressController*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<CommitterIngressState*>(nullptr);
     }
@@ -2886,7 +2907,7 @@ struct PyPriorityLoadShedder {
 };
 
 int pshed_traverse(PyPriorityLoadShedder* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -2898,13 +2919,13 @@ void pshed_dealloc(PyPriorityLoadShedder* self) {
     PyObject_GC_UnTrack(self);
     auto* st = self->state.exchange(nullptr, std::memory_order_acq_rel);
     delete st;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* pshed_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyPriorityLoadShedder*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyPriorityLoadShedder*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<PriorityShedderState*>(nullptr);
     }
@@ -3059,7 +3080,11 @@ PyObject* pshed_stats(PyPriorityLoadShedder* self, PyObject* Py_UNUSED(ignored))
             Py_DECREF(by_lvl);
             return nullptr;
         }
-        PyList_SET_ITEM(by_lvl, static_cast<Py_ssize_t>(i), v);
+        if (PyList_SetItem(by_lvl, static_cast<Py_ssize_t>(i), v) < 0) {
+            Py_DECREF(d);
+            Py_DECREF(by_lvl);
+            return nullptr;
+        }
     }
     if (dict_set_u64(d, "total_dequeued", s.total_dequeued) < 0 ||
         dict_set_u64(d, "total_accepted", s.total_accepted) < 0 ||
@@ -3125,7 +3150,7 @@ struct PyTenantConcurrencyQuota {
 };
 
 int tcq_traverse(PyTenantConcurrencyQuota* self, visitproc visit, void* arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE(reinterpret_cast<PyObject*>(self)));
     return 0;
 }
 
@@ -3137,13 +3162,13 @@ void tcq_dealloc(PyTenantConcurrencyQuota* self) {
     PyObject_GC_UnTrack(self);
     auto* q = self->impl.exchange(nullptr, std::memory_order_acq_rel);
     delete q;
-    PyTypeObject* tp = Py_TYPE(self);
-    tp->tp_free(reinterpret_cast<PyObject*>(self));
+    PyTypeObject* tp = Py_TYPE(reinterpret_cast<PyObject*>(self));
+    slc_ctrl_type_free(tp, reinterpret_cast<PyObject*>(self));
     Py_DECREF(tp);
 }
 
 PyObject* tcq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* self = reinterpret_cast<PyTenantConcurrencyQuota*>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<PyTenantConcurrencyQuota*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::TenantConcurrencyQuota<kPyTenantQuotaMax>*>(nullptr);
     }
@@ -3488,3 +3513,29 @@ PyModuleDef control_module_def = {
 PyMODINIT_FUNC PyInit__control_ext(void) {
     return PyModuleDef_Init(&control_module_def);
 }
+
+#if defined(SLUICE_PYTHON_ABI3T) && defined(PyMODEXPORT_FUNC) && defined(Py_mod_name)
+/* PEP 793 + PEP 803 unified abi3t export entry point (Python >= 3.15). */
+namespace {
+PyModuleDef_Slot control_mod_export_slots[] = {
+    {Py_mod_name, const_cast<char*>("sluice._control_ext")},
+    {Py_mod_doc, const_cast<char*>("Optional C++17 deterministic control primitives for Sluice (no-exceptions, Py_MOD_GIL_NOT_USED).")},
+    {Py_mod_state_size, reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(ControlModState)))},
+    {Py_mod_state_traverse, reinterpret_cast<void*>(control_mod_traverse)},
+    {Py_mod_state_clear, reinterpret_cast<void*>(control_mod_clear)},
+    {Py_mod_state_free, reinterpret_cast<void*>(control_mod_free)},
+    {Py_mod_exec, reinterpret_cast<void*>(control_mod_exec)},
+#ifdef Py_mod_multiple_interpreters
+    {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED},
+#endif
+#ifdef Py_mod_gil
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, nullptr}
+};
+} // namespace
+
+PyMODEXPORT_FUNC PyModExport__control_ext(void) {
+    return control_mod_export_slots;
+}
+#endif

@@ -282,6 +282,9 @@ endif()
 # Optional C++17 extension submodules (options declared above; zero core ABI drift, Py_MOD_GIL_NOT_USED).
 
 function(_sluice_py_configure_cxx_ext tgt stub_file)
+    if(SLUICE_PYTHON_ABI3T)
+        target_compile_definitions(${tgt} PRIVATE SLUICE_PYTHON_ABI3T=1 Py_LIMITED_API=0x030F0000)
+    endif()
     if(WIN32 AND _slc_py_gil_disabled STREQUAL "1")
         target_compile_definitions(${tgt} PRIVATE Py_GIL_DISABLED=1)
     endif()

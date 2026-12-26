@@ -15,8 +15,10 @@ from ._ipc_ext import (
     Reservation as Reservation,
     ShmRegion as ShmRegion,
     ShmRing as ShmRing,
+    ShmShardedChannel as ShmShardedChannel,
     ShmSlabPool as ShmSlabPool,
     SlabBuffer as SlabBuffer,
+    SlabTensorView as SlabTensorView,
 )
 
 HAS_IPC_EXT: bool

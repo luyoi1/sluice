@@ -1,17 +1,29 @@
 # Sluice Python Binding (`bindings/python`)
 
 Zero-dependency pure C11 CPython C-API extension (`_sluice_ext`) wrapping Sluice's
-C99 ABI (`SLUICE_1.0..1.8`), plus an `asyncio` `CompletionQueue` bridge and
-`TraceRing` JSONL helper compatible with `tools/sluice_trace_analyze.py`.
+C99 ABI (`SLUICE_1.0..1.10`, 102 symbols), plus optional native extensions
+(`_ipc_ext` for zero-copy `ShmRing` / `ShmSlabPool` / Arrow / DLPack IPC,
+`_control_ext` for adaptive `CircuitBreaker` / `PriorityLoadShedder` / `CodelShedder`,
+and `_telemetry_ext` for Prometheus / Perfetto / OTLP export & `LiveTraceAnalyzer`),
+an `asyncio` / `anyio` `CompletionQueue` bridge, and a `TraceRing` JSONL helper
+compatible with `tools/sluice_trace_analyze.py`.
 
 ## Requirements
 
-- Python 3.10+ (supports PEP 489 multi-phase init, subinterpreters, and 3.13t/3.14t
-  free-threaded builds via `Py_MOD_GIL_NOT_USED` and atomic handle guards).
-- CMake 3.20+, C11 compiler (Clang, GCC, or MSVC).
+- Python 3.10+ (supports PEP 489 multi-phase init, PEP 734 subinterpreters, and
+  3.13t/3.14t free-threaded builds via `Py_MOD_GIL_NOT_USED` and atomic handle guards).
+- CMake 3.20+, C11 + C++17 compiler (Clang, GCC, or MSVC).
 - Zero external Python dependencies (stdlib only).
 
 ## Build & Test
+
+### Local Wheel (`pip install` / `pip wheel`, bundles all 4 extensions + `libsluice` & `libsluice_ipc`)
+
+```bash
+pip install ./bindings/python
+# Or build a standalone wheel and verify in a clean venv:
+python3 -m pip wheel --no-deps --wheel-dir dist ./bindings/python
+```
 
 ### Standalone (against an existing `build/libsluice`)
 
@@ -24,12 +36,51 @@ cmake --build build_py -j 8
 ctest --test-dir build_py --output-on-failure
 ```
 
-### In-tree (when wired with `SLUICE_BUILD_PYTHON=ON`)
+### In-tree (with all 4 Python extensions enabled)
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_PYTHON=ON
-cmake --build build --target _sluice_ext -j 8
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSLUICE_BUILD_MODULE_IPC=ON -DSLUICE_BUILD_MODULE_CONTROL=ON -DSLUICE_BUILD_MODULE_TELEMETRY=ON \
+    -DSLUICE_BUILD_PYTHON=ON -DSLUICE_BUILD_PYTHON_IPC=ON \
+    -DSLUICE_BUILD_PYTHON_CONTROL=ON -DSLUICE_BUILD_PYTHON_TELEMETRY=ON
+cmake --build build --target _sluice_ext _ipc_ext _control_ext _telemetry_ext -j 8
 ctest --test-dir build -L binding_python --output-on-failure
+```
+
+## Quick Start
+
+```python
+import asyncio
+import sluice
+from sluice.asyncio import AsyncCompletionQueue
+from sluice.ipc import ShmRegion, ShmRing, ipc_required_bytes
+
+async def main() -> None:
+    assert sluice.HAS_IPC_EXT and sluice.HAS_CONTROL_EXT and sluice.HAS_TELEMETRY_EXT
+    with sluice.Engine(compute_threads=2) as eng:
+        gate = sluice.ByteGate(eng, total_bytes=64 * 1024, fast_reserve_bytes=16 * 1024)
+        cq = AsyncCompletionQueue()
+        try:
+            async with cq.lease(gate, 4096, cls=sluice.LaneClass.FAST) as lease:
+                assert lease.active
+            with ShmRegion.create_anonymous(ipc_required_bytes(4096)) as region:
+                with ShmRing.init(region, 4096) as ring:
+                    payload = b"sluice-zero-copy"
+                    res = ring.try_reserve(len(payload))
+                    assert res is not None
+                    with res:
+                        memoryview(res)[:] = payload
+                        res.commit()
+                    frame = ring.try_peek()
+                    assert frame is not None
+                    with frame:
+                        assert bytes(memoryview(frame)) == payload
+                        frame.consume()
+        finally:
+            cq.close()
+            gate.close()
+
+asyncio.run(main())
 ```
 
 ## Safety Guarantees

@@ -1,3 +1,6 @@
+# Canonical Nix Flake lives at the repository root (`flake.nix`, where `src = self;`
+# resolves the full Sluice source tree directly for `nix build github:luyoi1/sluice`).
+# This mirror under `packaging/nix/flake.nix` is kept in sync for historical references.
 {
   description = "Sluice — Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime";
 

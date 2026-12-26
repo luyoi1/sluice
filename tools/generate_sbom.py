@@ -57,12 +57,22 @@ LANGUAGE_BINDINGS = (
     (
         "sluice-sys",
         "pkg:cargo/sluice-sys@{version}",
-        "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.9)",
+        "Zero-dependency raw C99 FFI bindings for Sluice (SLUICE_1.0..1.10)",
     ),
     (
         "sluice",
         "pkg:cargo/sluice@{version}",
         "Safe RAII, Pin<OpFuture>, and optional Tokio AsyncFd bindings for Sluice",
+    ),
+    (
+        "sluice-ipc",
+        "pkg:cargo/sluice-ipc@{version}",
+        "Pure-Rust zero-copy shared-memory SPSC ring and slab IPC bindings for Sluice",
+    ),
+    (
+        "sluice-tower",
+        "pkg:cargo/sluice-tower@{version}",
+        "Tower/Axum ByteGate and TokenLane backpressure middleware layers for Sluice",
     ),
 )
 

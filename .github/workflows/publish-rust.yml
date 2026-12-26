@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   verify-crates:
-    name: Package & Verify Rust Workspace (sluice-ipc / sluice-sys / sluice)
+    name: Package & Verify Rust Workspace (sluice-ipc / sluice-sys / sluice / sluice-tower)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -50,8 +50,10 @@ jobs:
           cargo test --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked
           cargo package --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked --allow-dirty
 
-          # 3. Safe Rust wrapper crate (dry-run publish verification)
+          # 3. Safe Rust wrapper + Tower middleware crates (workspace tests, docs.rs build, dry-run publish)
           cargo test --manifest-path bindings/rust/Cargo.toml --workspace --all-features --locked
+          cargo test --manifest-path bindings/rust/Cargo.toml -p sluice-tower --features http-body,sluice/vendored --locked
+          RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="--cfg docsrs" cargo doc --manifest-path bindings/rust/Cargo.toml --workspace --all-features --no-deps --locked
           cargo publish --dry-run --manifest-path bindings/rust/sluice-ipc/Cargo.toml --locked
           cargo publish --dry-run --manifest-path bindings/rust/sluice-sys/Cargo.toml --features vendored --locked --allow-dirty
 
@@ -86,7 +88,7 @@ jobs:
         id: crates-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
 
-      - name: Publish sluice-ipc -> sluice-sys -> sluice sequentially
+      - name: Publish sluice-ipc -> sluice-sys -> sluice -> sluice-tower sequentially
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
@@ -122,3 +124,17 @@ jobs:
 
           # Step 3: sluice (safe Rust wrapper depending on sluice-sys)
           cargo publish --manifest-path bindings/rust/sluice/Cargo.toml --features vendored --locked
+          wait_for_crate "sluice" "${VERSION}"
+
+          # Step 4: sluice-tower (Tower/Axum middleware depending on sluice)
+          cmake -S . -B "${RUNNER_TEMP}/build-publish-core" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+          cmake --build "${RUNNER_TEMP}/build-publish-core" -j "$(nproc)" --target sluice
+          SLUICE_LIB_DIR="${RUNNER_TEMP}/build-publish-core" \
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/build-publish-core" \
+            cargo publish --manifest-path bindings/rust/sluice-tower/Cargo.toml --all-features --locked

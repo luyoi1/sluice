@@ -324,6 +324,11 @@ def parse_release_versions(root: pathlib.Path, errors: list[str]) -> str:
         flags=re.DOTALL,
     )
     _extract_regex(
+        "flake.nix",
+        r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)";',
+        flags=re.MULTILINE,
+    )
+    _extract_regex(
         "packaging/nix/flake.nix",
         r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)";',
         flags=re.MULTILINE,

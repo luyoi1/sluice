@@ -57,6 +57,12 @@ CORE_TEST_TARGETS=(
     test_v013_oom_fault_injection
     test_v110_c99_sluice_1_9
     test_v110_cxx_sluice_1_9
+    test_v120_core_scalability
+    test_v130_sluice_1_10_c99
+    test_v130_sluice_1_10
+    test_v130_abi_v19_compat
+    test_cq_dispatcher_sharded
+    test_cq_dispatcher_sharded_noexcept
 )
 
 usage() {

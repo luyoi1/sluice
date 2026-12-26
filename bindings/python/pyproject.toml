@@ -38,6 +38,8 @@ Issues = "https://github.com/luyoi1/sluice/issues"
 cmake.version = ">=3.20"
 cmake.define.SLUICE_BUNDLE_LIB = "ON"
 cmake.define.SLUICE_BUILD_PYTHON_IPC = "ON"
+cmake.define.SLUICE_BUILD_PYTHON_CONTROL = "ON"
+cmake.define.SLUICE_BUILD_PYTHON_TELEMETRY = "ON"
 wheel.packages = []
 sdist.include = ["_sluice_src/**"]
 sdist.exclude = ["build*", "__pycache__", "*.pyc", "*.so", "*.whl", "*.egg-info"]

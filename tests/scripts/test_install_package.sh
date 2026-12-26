@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-KNOWN_MODULES="telemetry micro net coro_ext control"
+KNOWN_MODULES="telemetry micro net coro_ext control ipc"
 
 mod_upper() {
   printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_'
@@ -737,8 +737,29 @@ if(NOT Sluice_${mod}_FOUND OR NOT TARGET Sluice::${mod})
   message(FATAL_ERROR "Expected Sluice_${mod}_FOUND=TRUE and TARGET Sluice::${mod}")
 endif()
 EOF
-      cmake -S "$pos_mod_src" -B "$WORK_DIR/${tag}_pos_mod_${mod}_bld" \
-        -DCMAKE_PREFIX_PATH="$prefix_dir" >/dev/null
+      if [[ "$mod" == "ipc" ]]; then
+        cat > "$pos_mod_src/ipc_probe.cc" <<'EOF'
+#include <sluice/ipc/ipc_c.h>
+int main() {
+    return (slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_1) ? 0 : 1;
+}
+EOF
+        cat >> "$pos_mod_src/CMakeLists.txt" <<'EOF'
+add_executable(ipc_probe ipc_probe.cc)
+target_link_libraries(ipc_probe PRIVATE Sluice::ipc)
+set_target_properties(ipc_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+EOF
+        cmake -S "$pos_mod_src" -B "$WORK_DIR/${tag}_pos_mod_${mod}_bld" \
+          -DCMAKE_PREFIX_PATH="$prefix_dir" \
+          -DCMAKE_BUILD_RPATH="$rpath_arg" >/dev/null
+        cmake --build "$WORK_DIR/${tag}_pos_mod_${mod}_bld" -j"$JOBS" >/dev/null
+        LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+          "$WORK_DIR/${tag}_pos_mod_${mod}_bld/ipc_probe"
+      else
+        cmake -S "$pos_mod_src" -B "$WORK_DIR/${tag}_pos_mod_${mod}_bld" \
+          -DCMAKE_PREFIX_PATH="$prefix_dir" >/dev/null
+      fi
       if command -v pkg-config >/dev/null 2>&1 && [[ -n "$pc_dir" ]]; then
         local m_ver m_prefix m_prefix_canon exp_prefix_canon
         m_ver="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --modversion "sluice-${pc_name}")"
@@ -754,6 +775,21 @@ EOF
           return 1
         fi
         PKG_CONFIG_PATH="$pc_dir" pkg-config --cflags --libs "sluice-${pc_name}" >/dev/null
+        if [[ "$mod" == "ipc" ]]; then
+          local ipc_pc_cflags ipc_pc_libs ipc_pc_bin
+          ipc_pc_cflags="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --cflags "sluice-${pc_name}")"
+          if [[ "$shared_flag" == "ON" ]]; then
+            ipc_pc_libs="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --libs "sluice-${pc_name}")"
+          else
+            ipc_pc_libs="$(PKG_CONFIG_PATH="$pc_dir" pkg-config --static --libs "sluice-${pc_name}")"
+          fi
+          ipc_pc_bin="$WORK_DIR/${tag}_pos_mod_ipc_pc_probe"
+          "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+            $ipc_pc_cflags "$pos_mod_src/ipc_probe.cc" $ipc_pc_libs -o "$ipc_pc_bin"
+          LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          DYLD_LIBRARY_PATH="$lib_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+            "$ipc_pc_bin"
+        fi
       fi
     done
   fi

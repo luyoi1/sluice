@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust MSVC Toolchain & Clippy
         shell: pwsh
@@ -74,7 +74,7 @@ jobs:
           & cmake --install build-msvc-static --config Release --prefix install-msvc-static
           if ($LASTEXITCODE -ne 0) { throw "MSVC Static install failed (exit $LASTEXITCODE)" }
 
-      - name: Test & Clippy (MSVC Shared, Default + All Features)
+      - name: Test & Clippy (MSVC Shared, Default + All Features + Tower)
         shell: pwsh
         env:
           CARGO_TERM_COLOR: always
@@ -84,13 +84,15 @@ jobs:
           $env:SLUICE_LIB_DIR = (Resolve-Path "install-msvc-shared/lib").Path
           $coreBin = (Resolve-Path "install-msvc-shared/bin").Path
           $env:PATH = "$coreBin;$env:PATH"
-          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --locked
           if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test (default features) failed (exit $LASTEXITCODE)" }
-          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets -- -D warnings
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy (default features) failed (exit $LASTEXITCODE)" }
-          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features --locked
           if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo test (--all-features) failed (exit $LASTEXITCODE)" }
-          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml -p sluice-tower --all-features --locked
+          if ($LASTEXITCODE -ne 0) { throw "MSVC Shared sluice-tower cargo test failed (exit $LASTEXITCODE)" }
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "MSVC Shared cargo clippy (--all-features) failed (exit $LASTEXITCODE)" }
 
       - name: Test & Clippy (MSVC Static, SLUICE_STATIC=1)
@@ -102,9 +104,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:SLUICE_LIB_DIR = (Resolve-Path "install-msvc-static/lib").Path
-          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --all-features --locked
           if ($LASTEXITCODE -ne 0) { throw "MSVC Static cargo test failed (exit $LASTEXITCODE)" }
-          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          rustup run stable-x86_64-pc-windows-msvc cargo clippy --manifest-path bindings/rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "MSVC Static cargo clippy failed (exit $LASTEXITCODE)" }
 
       - name: Test Opt-In Vendored Source Build (MSVC, --features vendored)
@@ -116,7 +118,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Remove-Item Env:SLUICE_LIB_DIR -ErrorAction SilentlyContinue
           Remove-Item Env:SLUICE_STATIC -ErrorAction SilentlyContinue
-          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --features vendored
+          rustup run stable-x86_64-pc-windows-msvc cargo test --manifest-path bindings/rust/Cargo.toml --features vendored --locked
           if ($LASTEXITCODE -ne 0) { throw "MSVC Vendored cargo test failed (exit $LASTEXITCODE)" }
 
   rust-mingw:
@@ -128,10 +130,10 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup MSYS2 MinGW-w64
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           update: true
@@ -172,7 +174,7 @@ jobs:
           cmake --install build-mingw-static --prefix install-mingw-static
 
       # Use a short CARGO_TARGET_DIR under runner.temp (e.g. D:\a\_temp\t\...) to avoid MinGW dlltool.exe MAX_PATH failures.
-      - name: Test & Clippy (MinGW Shared, Default + All Features)
+      - name: Test & Clippy (MinGW Shared, Default + All Features + Tower)
         env:
           CARGO_TERM_COLOR: always
           CARGO_TARGET_DIR: '${{ runner.temp }}\t\gs'
@@ -181,10 +183,11 @@ jobs:
           export PATH="$(pwd)/install-mingw-shared/bin:$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
           export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-shared/lib")"
           mkdir -p "$(cygpath -u "$CARGO_TARGET_DIR")"
-          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml
-          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets -- -D warnings
-          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
-          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --locked
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --locked -- -D warnings
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features --locked
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml -p sluice-tower --all-features --locked
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test & Clippy (MinGW Static, SLUICE_STATIC=1)
         env:
@@ -196,5 +199,5 @@ jobs:
           export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
           export SLUICE_LIB_DIR="$(cygpath -w "$(pwd)/install-mingw-static/lib")"
           mkdir -p "$(cygpath -u "$CARGO_TARGET_DIR")"
-          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features
-          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --all-targets --all-features -- -D warnings
+          rustup run stable-x86_64-pc-windows-gnu cargo test --manifest-path bindings/rust/Cargo.toml --all-features --locked
+          rustup run stable-x86_64-pc-windows-gnu cargo clippy --manifest-path bindings/rust/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings

@@ -104,14 +104,9 @@ public:
                                 ? priority
                                 : static_cast<uint8_t>(cfg_.num_levels - 1u);
         const CodelDecision decision = levels_[idx].on_dequeue(sojourn_ns, now_ns);
-        // Header-only opt-in USDT hook: USDT-enabled targets must include
-        // <sluice/telemetry/module_usdt.hpp> before this header consistently
-        // across all TUs to preserve ODR.
-#ifdef SLUICE_CONTROL_USDT_CODEL_SHED
         if (decision.action == ShedAction::shed) {
             SLUICE_CONTROL_USDT_CODEL_SHED(idx, sojourn_ns, decision.drop_count);
         }
-#endif
         return decision;
     }
 

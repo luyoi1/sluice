@@ -60,7 +60,7 @@ target_link_libraries(sluice_ipc
 )
 
 if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(sluice_ipc PRIVATE SLUICE_ENABLE_USDT=1)
+    target_compile_definitions(sluice_ipc PUBLIC SLUICE_ENABLE_USDT=1)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../telemetry/include/sluice/telemetry/module_usdt.hpp")
         target_include_directories(sluice_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../telemetry/include")
     endif()

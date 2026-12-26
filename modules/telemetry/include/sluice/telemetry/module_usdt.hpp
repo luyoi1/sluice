@@ -114,48 +114,62 @@
 // ============================================================================
 
 // Provider `sluice_net` (aligned with tools/ebpf/uring_enobufs.bt):
+#ifndef SLUICE_NET_USDT_PBUF_ENOBUFS
 #define SLUICE_NET_USDT_PBUF_ENOBUFS(ring_id, bgid, inflight_ops) \
     SLUICE_MODULE_USDT_PROBE3(sluice_net, pbuf_enobufs,           \
         static_cast<std::uint64_t>(ring_id),                      \
         static_cast<std::uint32_t>(bgid),                         \
         static_cast<std::uint32_t>(inflight_ops))
+#endif
 
+#ifndef SLUICE_NET_USDT_MULTISHOT_FALLBACK
 #define SLUICE_NET_USDT_MULTISHOT_FALLBACK(fd, err_code, global_flag) \
     SLUICE_MODULE_USDT_PROBE3(sluice_net, multishot_fallback,         \
         static_cast<std::int32_t>(fd),                                \
         static_cast<std::int32_t>(err_code),                          \
         static_cast<std::uint32_t>(global_flag))
+#endif
 
+#ifndef SLUICE_NET_USDT_SEND_ZC_NOTIF
 #define SLUICE_NET_USDT_SEND_ZC_NOTIF(fd, bytes, notif_flags) \
     SLUICE_MODULE_USDT_PROBE3(sluice_net, send_zc_notif,      \
         static_cast<std::int32_t>(fd),                        \
         static_cast<std::uint64_t>(bytes),                    \
         static_cast<std::uint32_t>(notif_flags))
+#endif
 
 // Provider `sluice_ipc`:
+#ifndef SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED
 #define SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(pool_id, slot_count, active_slots) \
     SLUICE_MODULE_USDT_PROBE3(sluice_ipc, slab_alloc_exhausted,                 \
         static_cast<std::uint32_t>(pool_id),                                    \
         static_cast<std::uint32_t>(slot_count),                                 \
         static_cast<std::uint32_t>(active_slots))
+#endif
 
+#ifndef SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED
 #define SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id, dead_role, reclaimed_count) \
     SLUICE_MODULE_USDT_PROBE3(sluice_ipc, slab_orphan_reclaimed,                   \
         static_cast<std::uint32_t>(pool_id),                                       \
         static_cast<std::uint32_t>(dead_role),                                     \
         static_cast<std::uint32_t>(reclaimed_count))
+#endif
 
 // Provider `sluice_control`:
+#ifndef SLUICE_CONTROL_USDT_BREAKER_TRIPPED
 #define SLUICE_CONTROL_USDT_BREAKER_TRIPPED(open_gen, reason_code, rate_permille) \
     SLUICE_MODULE_USDT_PROBE3(sluice_control, breaker_tripped,                    \
         static_cast<std::uint64_t>(open_gen),                                     \
         static_cast<std::uint32_t>(reason_code),                                  \
         static_cast<std::uint32_t>(rate_permille))
+#endif
 
+#ifndef SLUICE_CONTROL_USDT_CODEL_SHED
 #define SLUICE_CONTROL_USDT_CODEL_SHED(priority_level, sojourn_ns, drop_count) \
     SLUICE_MODULE_USDT_PROBE3(sluice_control, codel_shed,                      \
         static_cast<std::uint32_t>(priority_level),                            \
         static_cast<std::uint64_t>(sojourn_ns),                                \
         static_cast<std::uint32_t>(drop_count))
+#endif
 
 #endif // SLUICE_TELEMETRY_MODULE_USDT_HPP

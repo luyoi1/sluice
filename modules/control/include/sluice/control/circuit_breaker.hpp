@@ -721,15 +721,8 @@ private:
                 if (from_slow_call) {
                     slow_call_trips_.fetch_add(1u, std::memory_order_relaxed);
                 }
-                // Header-only opt-in USDT hook: USDT-enabled targets must include
-                // <sluice/telemetry/module_usdt.hpp> before this header consistently
-                // across all TUs to preserve ODR.
-#ifdef SLUICE_CONTROL_USDT_BREAKER_TRIPPED
                 SLUICE_CONTROL_USDT_BREAKER_TRIPPED(
                     next_gen, from_slow_call ? 2u : 1u, observed_permille);
-#else
-                (void)observed_permille;
-#endif
             }
         }
     }

@@ -13,6 +13,9 @@ target_include_directories(sluice_control
 )
 target_compile_features(sluice_control INTERFACE cxx_std_17)
 target_link_libraries(sluice_control INTERFACE Sluice::cxx)
+if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(sluice_control INTERFACE SLUICE_ENABLE_USDT=1)
+endif()
 
 if(COMMAND sluice_install_module)
     sluice_install_module(

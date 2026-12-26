@@ -8,14 +8,15 @@ Checks:
 1. Static header audit of module_usdt.hpp:
    - No USDT semaphore macros (*_ENABLED, _semaphore, DTRACE_PROBE*_ENABLED).
    - No writable global / static variable declarations.
-   - Canonical 7 module probes present (3 sluice_net, 2 sluice_ipc, 2 sluice_control).
+   - Canonical 13 module probes present (4 sluice_net, 3 sluice_ipc, 2 sluice_control,
+     2 sluice_micro, 2 sluice_coro_ext).
 2. Binary ELF audit (when --binary is provided on Linux with nm/readelf):
    - nm --defined-only confirms ZERO writable global symbols (B/b/D/d/G/g/S/s/C)
      associated with USDT/semaphore/module providers.
    - readelf -n confirms:
        * When --expect-active 0: ZERO .note.stapsdt entries for sluice_net /
-         sluice_ipc / sluice_control.
-       * When --expect-active 1: ALL 7 canonical probes exist in .note.stapsdt
+         sluice_ipc / sluice_control / sluice_micro / sluice_coro_ext.
+       * When --expect-active 1: ALL 13 canonical probes exist in .note.stapsdt
          with ZERO non-zero Semaphore addresses.
 """
 
@@ -36,10 +37,12 @@ EXPECTED_MODULE_PROBES: Dict[str, Set[str]] = {
         "pbuf_enobufs",
         "multishot_fallback",
         "send_zc_notif",
+        "tcp_pool_exhausted",
     },
     "sluice_ipc": {
         "slab_alloc_exhausted",
         "slab_orphan_reclaimed",
+        "ring_peer_dead",
     },
     "sluice_control": {
         "breaker_tripped",
@@ -48,6 +51,10 @@ EXPECTED_MODULE_PROBES: Dict[str, Set[str]] = {
     "sluice_micro": {
         "post_overloaded",
         "external_help",
+    },
+    "sluice_coro_ext": {
+        "channel_full_reject",
+        "scope_cancel_cascade",
     },
 }
 
@@ -155,7 +162,7 @@ def check_binary(
             errors.append(f"nm failed ({proc.returncode}): {proc.stderr.strip()}")
         else:
             suspicious_re = re.compile(
-                r"(semaphore|sluice_net|sluice_ipc|sluice_control|sluice_micro|usdt)",
+                r"(semaphore|sluice_net|sluice_ipc|sluice_control|sluice_micro|sluice_coro_ext|usdt)",
                 re.IGNORECASE,
             )
             for line in proc.stdout.splitlines():

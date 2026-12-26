@@ -40,7 +40,12 @@ inline constexpr uint8_t kVirtualPrimAdaptiveCtrl   = 134u;
 inline constexpr uint8_t kVirtualPrimCodel          = 135u;
 inline constexpr uint8_t kVirtualPrimHedge          = 136u;
 inline constexpr uint8_t kVirtualPrimIpcRing        = 137u;
-inline constexpr uint8_t kVirtualPrimWfq            = 138u;
+inline constexpr uint8_t kVirtualPrimWfq              = 138u;
+inline constexpr uint8_t kVirtualPrimTenantQuota      = 139u;
+inline constexpr uint8_t kVirtualPrimPriorityShedder  = 140u;
+inline constexpr uint8_t kVirtualPrimCommitterIngress = 141u;
+inline constexpr uint8_t kVirtualPrimShmSlabPool      = 142u;
+inline constexpr uint8_t kVirtualPrimTaskGroup        = 143u;
 
 inline uint64_t mix64(uint64_t v) noexcept {
     v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -83,29 +88,34 @@ inline uint64_t counter_uuid(uint8_t prim, uint32_t obj_id, uint32_t counter_idx
 }
 
 // Positive 31-bit logical ThreadDescriptor.tid.
-// Known primitives map injectively into [1..17] << 26 | obj_id for obj_id < 2^26 (zero LSB aliasing);
+// Known primitives map injectively into [1..22] << 26 | obj_id for obj_id < 2^26 (zero LSB aliasing);
 // higher obj_id or unknown primitives hash into disjoint range [0x78000001, 0x7FFFFFFF].
 inline uint32_t logical_tid(uint8_t prim, uint32_t obj_id) noexcept {
     uint32_t compact = 0u;
     switch (prim) {
-        case SLC_TRACE_PRIM_ENGINE:      compact = 1u; break;
-        case SLC_TRACE_PRIM_GATE:        compact = 2u; break;
-        case SLC_TRACE_PRIM_LANE:        compact = 3u; break;
-        case SLC_TRACE_PRIM_COMMITTER:   compact = 4u; break;
-        case SLC_TRACE_PRIM_GROUP:       compact = 5u; break;
-        case SLC_TRACE_PRIM_TIMER:       compact = 6u; break;
-        case kVirtualPrimMicroPool:      compact = 7u; break;
-        case kVirtualPrimByteCache:      compact = 8u; break;
-        case kVirtualPrimNetLoop:        compact = 9u; break;
-        case kVirtualPrimCircuitBreaker: compact = 10u; break;
-        case kVirtualPrimRetryBudget:    compact = 11u; break;
-        case kVirtualPrimGcraLimiter:    compact = 12u; break;
-        case kVirtualPrimAdaptiveCtrl:   compact = 13u; break;
-        case kVirtualPrimCodel:          compact = 14u; break;
-        case kVirtualPrimHedge:          compact = 15u; break;
-        case kVirtualPrimIpcRing:        compact = 16u; break;
-        case kVirtualPrimWfq:            compact = 17u; break;
-        default:                         compact = 0u; break;
+        case SLC_TRACE_PRIM_ENGINE:        compact = 1u; break;
+        case SLC_TRACE_PRIM_GATE:          compact = 2u; break;
+        case SLC_TRACE_PRIM_LANE:          compact = 3u; break;
+        case SLC_TRACE_PRIM_COMMITTER:     compact = 4u; break;
+        case SLC_TRACE_PRIM_GROUP:         compact = 5u; break;
+        case SLC_TRACE_PRIM_TIMER:         compact = 6u; break;
+        case kVirtualPrimMicroPool:        compact = 7u; break;
+        case kVirtualPrimByteCache:        compact = 8u; break;
+        case kVirtualPrimNetLoop:          compact = 9u; break;
+        case kVirtualPrimCircuitBreaker:   compact = 10u; break;
+        case kVirtualPrimRetryBudget:      compact = 11u; break;
+        case kVirtualPrimGcraLimiter:      compact = 12u; break;
+        case kVirtualPrimAdaptiveCtrl:     compact = 13u; break;
+        case kVirtualPrimCodel:            compact = 14u; break;
+        case kVirtualPrimHedge:            compact = 15u; break;
+        case kVirtualPrimIpcRing:          compact = 16u; break;
+        case kVirtualPrimWfq:              compact = 17u; break;
+        case kVirtualPrimTenantQuota:      compact = 18u; break;
+        case kVirtualPrimPriorityShedder:  compact = 19u; break;
+        case kVirtualPrimCommitterIngress: compact = 20u; break;
+        case kVirtualPrimShmSlabPool:      compact = 21u; break;
+        case kVirtualPrimTaskGroup:        compact = 22u; break;
+        default:                           compact = 0u; break;
     }
     if (compact != 0u && obj_id < (uint32_t{1u} << 26u)) {
         return (compact << 26u) | obj_id;
@@ -203,11 +213,16 @@ inline std::string_view prim_name(uint8_t prim) noexcept {
         case kVirtualPrimRetryBudget:    return "RetryBudget";
         case kVirtualPrimGcraLimiter:    return "GcraRateLimiter";
         case kVirtualPrimAdaptiveCtrl:   return "AdaptiveController";
-        case kVirtualPrimCodel:          return "CodelShedder";
-        case kVirtualPrimHedge:          return "HedgeController";
-        case kVirtualPrimIpcRing:        return "IpcShmRing";
-        case kVirtualPrimWfq:            return "WeightedFairQuota";
-        default:                         return "Unknown";
+        case kVirtualPrimCodel:            return "CodelShedder";
+        case kVirtualPrimHedge:            return "HedgeController";
+        case kVirtualPrimIpcRing:          return "IpcShmRing";
+        case kVirtualPrimWfq:              return "WeightedFairQuota";
+        case kVirtualPrimTenantQuota:      return "TenantConcurrencyQuota";
+        case kVirtualPrimPriorityShedder:  return "PriorityLoadShedder";
+        case kVirtualPrimCommitterIngress: return "CommitterIngress";
+        case kVirtualPrimShmSlabPool:      return "ShmSlabPool";
+        case kVirtualPrimTaskGroup:        return "TaskGroupSnapshot";
+        default:                           return "Unknown";
     }
 }
 
@@ -547,6 +562,148 @@ public:
                      detail::clamp_u64_to_i64(s.total_applied));
     }
 
+    template <typename StatsT>
+    void record_codel_shedder_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CodelShedderSnapshot s = to_codel_shedder_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 1u, "dropping", 2u,
+                     static_cast<int64_t>(s.dropping ? 1 : 0));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 2u, "drop_count", 2u,
+                     static_cast<int64_t>(s.drop_count));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 3u, "min_sojourn_ns", 1u,
+                     detail::clamp_u64_to_i64(s.min_sojourn_ns));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 4u, "total_shed", 2u,
+                     detail::clamp_u64_to_i64(s.total_shed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 5u, "total_lifo_preferred", 2u,
+                     detail::clamp_u64_to_i64(s.total_lifo_preferred));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCodel, obj_id, 6u, "drop_transitions", 2u,
+                     detail::clamp_u64_to_i64(s.drop_transitions));
+    }
+
+    template <typename StatsT>
+    void record_hedge_controller_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const HedgeControllerSnapshot s = to_hedge_controller_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimHedge, obj_id, 1u, "primary_recorded", 2u,
+                     detail::clamp_u64_to_i64(s.primary_recorded));
+        emit_counter(ts, pftrace_detail::kVirtualPrimHedge, obj_id, 2u, "hedges_allowed", 2u,
+                     detail::clamp_u64_to_i64(s.hedges_allowed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimHedge, obj_id, 3u, "hedges_rejected", 2u,
+                     detail::clamp_u64_to_i64(s.hedges_rejected));
+        emit_counter(ts, pftrace_detail::kVirtualPrimHedge, obj_id, 4u, "tokens_available", 2u,
+                     detail::clamp_u64_to_i64(s.tokens_available));
+        emit_counter(ts, pftrace_detail::kVirtualPrimHedge, obj_id, 5u, "active_window_hedges", 2u,
+                     detail::clamp_u64_to_i64(s.active_window_hedges));
+    }
+
+    template <typename StatsT>
+    void record_ipc_ring_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const IpcRingSnapshot s = to_ipc_ring_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimIpcRing, obj_id, 1u, "used_bytes", 3u,
+                     detail::clamp_u64_to_i64(s.used_bytes));
+        emit_counter(ts, pftrace_detail::kVirtualPrimIpcRing, obj_id, 2u, "data_capacity", 3u,
+                     detail::clamp_u64_to_i64(s.data_capacity));
+        emit_counter(ts, pftrace_detail::kVirtualPrimIpcRing, obj_id, 3u, "frames_committed", 2u,
+                     detail::clamp_u64_to_i64(s.frames_committed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimIpcRing, obj_id, 4u, "frames_consumed", 2u,
+                     detail::clamp_u64_to_i64(s.frames_consumed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimIpcRing, obj_id, 5u, "epoch", 2u,
+                     detail::clamp_u64_to_i64(s.epoch));
+    }
+
+    template <typename StatsT>
+    void record_weighted_fair_quota_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const WeightedFairQuotaSnapshot s = to_weighted_fair_quota_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimWfq, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimWfq, obj_id, 1u, "registered_tenants", 2u,
+                     static_cast<int64_t>(s.registered_tenants));
+        emit_counter(ts, pftrace_detail::kVirtualPrimWfq, obj_id, 2u, "total_acquired_units", 2u,
+                     detail::clamp_u64_to_i64(s.total_acquired_units));
+        emit_counter(ts, pftrace_detail::kVirtualPrimWfq, obj_id, 3u, "total_borrowed_units", 2u,
+                     detail::clamp_u64_to_i64(s.total_borrowed_units));
+        emit_counter(ts, pftrace_detail::kVirtualPrimWfq, obj_id, 4u, "total_rejected_requests", 2u,
+                     detail::clamp_u64_to_i64(s.total_rejected_requests));
+    }
+
+    template <typename StatsT>
+    void record_tenant_concurrency_quota_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const TenantConcurrencyQuotaSnapshot s = to_tenant_concurrency_quota_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 1u, "current_inflight", 2u,
+                     detail::clamp_u64_to_i64(s.current_inflight));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 2u, "max_inflight", 2u,
+                     detail::clamp_u64_to_i64(s.max_inflight));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 3u, "current_bytes", 3u,
+                     detail::clamp_u64_to_i64(s.current_bytes));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 4u, "max_bytes", 3u,
+                     detail::clamp_u64_to_i64(s.max_bytes));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 5u, "rejected_requests", 2u,
+                     detail::clamp_u64_to_i64(s.rejected_requests));
+    }
+
+    template <typename StatsT>
+    void record_priority_load_shedder_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const PriorityLoadShedderSnapshot s = to_priority_load_shedder_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimPriorityShedder, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 1u, "total_dequeued", 2u,
+                     detail::clamp_u64_to_i64(s.total_dequeued));
+        emit_counter(ts, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 2u, "total_accepted", 2u,
+                     detail::clamp_u64_to_i64(s.total_accepted));
+        emit_counter(ts, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 3u, "total_shed", 2u,
+                     detail::clamp_u64_to_i64(s.total_shed));
+        emit_counter(ts, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 4u, "total_prefer_lifo", 2u,
+                     detail::clamp_u64_to_i64(s.total_prefer_lifo));
+    }
+
+    template <typename StatsT>
+    void record_committer_ingress_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CommitterIngressSnapshot s = to_committer_ingress_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 1u, "slow_budget_scale_permille", 2u,
+                     static_cast<int64_t>(s.slow_budget_scale_permille));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 2u, "recommended_fast_reserve_bytes", 3u,
+                     detail::clamp_u64_to_i64(s.recommended_fast_reserve_bytes));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 3u, "hol_stalled", 2u,
+                     static_cast<int64_t>(s.hol_stalled ? 1 : 0));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 4u, "stall_ns", 1u,
+                     detail::clamp_u64_to_i64(s.stall_ns));
+        emit_counter(ts, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 5u, "window_occupancy_permille", 2u,
+                     static_cast<int64_t>(s.window_occupancy_permille));
+    }
+
+    template <typename StatsT>
+    void record_shm_slab_pool_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const ShmSlabPoolSnapshot s = to_shm_slab_pool_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 1u, "active_slots", 2u,
+                     static_cast<int64_t>(s.active_slots));
+        emit_counter(ts, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 2u, "slot_count", 2u,
+                     static_cast<int64_t>(s.slot_count));
+        emit_counter(ts, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 3u, "alloc_count", 2u,
+                     detail::clamp_u64_to_i64(s.alloc_count));
+        emit_counter(ts, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 4u, "release_count", 2u,
+                     detail::clamp_u64_to_i64(s.release_count));
+        emit_counter(ts, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 5u, "reclaim_count", 2u,
+                     detail::clamp_u64_to_i64(s.reclaim_count));
+    }
+
+    template <typename StatsT>
+    void record_task_group_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const TaskGroupSnapshot s = to_task_group_snapshot(stats);
+        const uint64_t ts = ensure_header_and_prim(ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id);
+        emit_counter(ts, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 1u, "active_tasks", 2u,
+                     static_cast<int64_t>(s.active_tasks));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 2u, "completed_tasks", 2u,
+                     detail::clamp_u64_to_i64(s.completed_tasks));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 3u, "cancelled_tasks", 2u,
+                     detail::clamp_u64_to_i64(s.cancelled_tasks));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 4u, "cancelled", 2u,
+                     static_cast<int64_t>(s.cancelled ? 1 : 0));
+        emit_counter(ts, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 5u, "has_error", 2u,
+                     static_cast<int64_t>(s.has_error ? 1 : 0));
+    }
+
     const std::string& data() const noexcept { return out_.data(); }
     std::string take() noexcept { return out_.take(); }
 
@@ -755,6 +912,139 @@ public:
                                     detail::us_to_nonnegative_ns_i64(s.observed_latency_us)});
         counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimAdaptiveCtrl, obj_id, 4u, "total_applied", 2u,
                                     detail::clamp_u64_to_i64(s.total_applied)});
+    }
+
+    template <typename StatsT>
+    void record_codel_shedder_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CodelShedderSnapshot s = to_codel_shedder_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 1u, "dropping", 2u,
+                                    static_cast<int64_t>(s.dropping ? 1 : 0)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 2u, "drop_count", 2u,
+                                    static_cast<int64_t>(s.drop_count)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 3u, "min_sojourn_ns", 1u,
+                                    detail::clamp_u64_to_i64(s.min_sojourn_ns)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 4u, "total_shed", 2u,
+                                    detail::clamp_u64_to_i64(s.total_shed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 5u, "total_lifo_preferred", 2u,
+                                    detail::clamp_u64_to_i64(s.total_lifo_preferred)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCodel, obj_id, 6u, "drop_transitions", 2u,
+                                    detail::clamp_u64_to_i64(s.drop_transitions)});
+    }
+
+    template <typename StatsT>
+    void record_hedge_controller_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const HedgeControllerSnapshot s = to_hedge_controller_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id, 1u, "primary_recorded", 2u,
+                                    detail::clamp_u64_to_i64(s.primary_recorded)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id, 2u, "hedges_allowed", 2u,
+                                    detail::clamp_u64_to_i64(s.hedges_allowed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id, 3u, "hedges_rejected", 2u,
+                                    detail::clamp_u64_to_i64(s.hedges_rejected)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id, 4u, "tokens_available", 2u,
+                                    detail::clamp_u64_to_i64(s.tokens_available)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimHedge, obj_id, 5u, "active_window_hedges", 2u,
+                                    detail::clamp_u64_to_i64(s.active_window_hedges)});
+    }
+
+    template <typename StatsT>
+    void record_ipc_ring_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const IpcRingSnapshot s = to_ipc_ring_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id, 1u, "used_bytes", 3u,
+                                    detail::clamp_u64_to_i64(s.used_bytes)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id, 2u, "data_capacity", 3u,
+                                    detail::clamp_u64_to_i64(s.data_capacity)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id, 3u, "frames_committed", 2u,
+                                    detail::clamp_u64_to_i64(s.frames_committed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id, 4u, "frames_consumed", 2u,
+                                    detail::clamp_u64_to_i64(s.frames_consumed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimIpcRing, obj_id, 5u, "epoch", 2u,
+                                    detail::clamp_u64_to_i64(s.epoch)});
+    }
+
+    template <typename StatsT>
+    void record_weighted_fair_quota_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const WeightedFairQuotaSnapshot s = to_weighted_fair_quota_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimWfq, obj_id, 1u, "registered_tenants", 2u,
+                                    static_cast<int64_t>(s.registered_tenants)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimWfq, obj_id, 2u, "total_acquired_units", 2u,
+                                    detail::clamp_u64_to_i64(s.total_acquired_units)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimWfq, obj_id, 3u, "total_borrowed_units", 2u,
+                                    detail::clamp_u64_to_i64(s.total_borrowed_units)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimWfq, obj_id, 4u, "total_rejected_requests", 2u,
+                                    detail::clamp_u64_to_i64(s.total_rejected_requests)});
+    }
+
+    template <typename StatsT>
+    void record_tenant_concurrency_quota_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const TenantConcurrencyQuotaSnapshot s = to_tenant_concurrency_quota_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 1u, "current_inflight", 2u,
+                                    detail::clamp_u64_to_i64(s.current_inflight)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 2u, "max_inflight", 2u,
+                                    detail::clamp_u64_to_i64(s.max_inflight)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 3u, "current_bytes", 3u,
+                                    detail::clamp_u64_to_i64(s.current_bytes)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 4u, "max_bytes", 3u,
+                                    detail::clamp_u64_to_i64(s.max_bytes)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTenantQuota, obj_id, 5u, "rejected_requests", 2u,
+                                    detail::clamp_u64_to_i64(s.rejected_requests)});
+    }
+
+    template <typename StatsT>
+    void record_priority_load_shedder_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const PriorityLoadShedderSnapshot s = to_priority_load_shedder_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 1u, "total_dequeued", 2u,
+                                    detail::clamp_u64_to_i64(s.total_dequeued)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 2u, "total_accepted", 2u,
+                                    detail::clamp_u64_to_i64(s.total_accepted)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 3u, "total_shed", 2u,
+                                    detail::clamp_u64_to_i64(s.total_shed)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimPriorityShedder, obj_id, 4u, "total_prefer_lifo", 2u,
+                                    detail::clamp_u64_to_i64(s.total_prefer_lifo)});
+    }
+
+    template <typename StatsT>
+    void record_committer_ingress_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const CommitterIngressSnapshot s = to_committer_ingress_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 1u, "slow_budget_scale_permille", 2u,
+                                    static_cast<int64_t>(s.slow_budget_scale_permille)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 2u, "recommended_fast_reserve_bytes", 3u,
+                                    detail::clamp_u64_to_i64(s.recommended_fast_reserve_bytes)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 3u, "hol_stalled", 2u,
+                                    static_cast<int64_t>(s.hol_stalled ? 1 : 0)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 4u, "stall_ns", 1u,
+                                    detail::clamp_u64_to_i64(s.stall_ns)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimCommitterIngress, obj_id, 5u, "window_occupancy_permille", 2u,
+                                    static_cast<int64_t>(s.window_occupancy_permille)});
+    }
+
+    template <typename StatsT>
+    void record_shm_slab_pool_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const ShmSlabPoolSnapshot s = to_shm_slab_pool_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 1u, "active_slots", 2u,
+                                    static_cast<int64_t>(s.active_slots)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 2u, "slot_count", 2u,
+                                    static_cast<int64_t>(s.slot_count)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 3u, "alloc_count", 2u,
+                                    detail::clamp_u64_to_i64(s.alloc_count)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 4u, "release_count", 2u,
+                                    detail::clamp_u64_to_i64(s.release_count)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimShmSlabPool, obj_id, 5u, "reclaim_count", 2u,
+                                    detail::clamp_u64_to_i64(s.reclaim_count)});
+    }
+
+    template <typename StatsT>
+    void record_task_group_stats(uint64_t ts_ns, uint32_t obj_id, const StatsT& stats) {
+        const TaskGroupSnapshot s = to_task_group_snapshot(stats);
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 1u, "active_tasks", 2u,
+                                    static_cast<int64_t>(s.active_tasks)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 2u, "completed_tasks", 2u,
+                                    detail::clamp_u64_to_i64(s.completed_tasks)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 3u, "cancelled_tasks", 2u,
+                                    detail::clamp_u64_to_i64(s.cancelled_tasks)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 4u, "cancelled", 2u,
+                                    static_cast<int64_t>(s.cancelled ? 1 : 0)});
+        counter_samples_.push_back({ts_ns, pftrace_detail::kVirtualPrimTaskGroup, obj_id, 5u, "has_error", 2u,
+                                    static_cast<int64_t>(s.has_error ? 1 : 0)});
     }
 
     std::string build() const {

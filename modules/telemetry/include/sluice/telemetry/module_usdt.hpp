@@ -2,7 +2,7 @@
 #define SLUICE_TELEMETRY_MODULE_USDT_HPP
 
 // Opt-in, zero-writable-global USDT probe macros for Sluice optional modules
-// (`Sluice::net`, `Sluice::ipc`, `Sluice::control`, `Sluice::micro`).
+// (`Sluice::net`, `Sluice::ipc`, `Sluice::control`, `Sluice::micro`, `Sluice::coro_ext`).
 //
 // Invariants:
 //   - Compile switch `SLUICE_ENABLE_USDT` defaults to OFF (0).
@@ -138,6 +138,14 @@
         static_cast<std::uint32_t>(notif_flags))
 #endif
 
+#ifndef SLUICE_NET_USDT_TCP_POOL_EXHAUSTED
+#define SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(max_conns, active_conns, idle_conns) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_net, tcp_pool_exhausted,                   \
+        static_cast<std::uint32_t>(max_conns),                                  \
+        static_cast<std::uint32_t>(active_conns),                               \
+        static_cast<std::uint32_t>(idle_conns))
+#endif
+
 // Provider `sluice_ipc`:
 #ifndef SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED
 #define SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(pool_id, slot_count, active_slots) \
@@ -153,6 +161,14 @@
         static_cast<std::uint32_t>(pool_id),                                       \
         static_cast<std::uint32_t>(dead_role),                                     \
         static_cast<std::uint32_t>(reclaimed_count))
+#endif
+
+#ifndef SLUICE_IPC_USDT_RING_PEER_DEAD
+#define SLUICE_IPC_USDT_RING_PEER_DEAD(epoch, dead_role, used_bytes) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_ipc, ring_peer_dead,            \
+        static_cast<std::uint64_t>(epoch),                           \
+        static_cast<std::uint32_t>(dead_role),                       \
+        static_cast<std::uint64_t>(used_bytes))
 #endif
 
 // Provider `sluice_control`:
@@ -187,6 +203,23 @@
         static_cast<std::uint32_t>(worker_count),                                       \
         static_cast<std::uint32_t>(active_searchers),                                   \
         static_cast<std::uint32_t>(parked_workers))
+#endif
+
+// Provider `sluice_coro_ext`:
+#ifndef SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT
+#define SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(capacity, size, is_closed) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_coro_ext, channel_full_reject,         \
+        static_cast<std::uint64_t>(capacity),                               \
+        static_cast<std::uint64_t>(size),                                   \
+        static_cast<std::uint32_t>(is_closed))
+#endif
+
+#ifndef SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE
+#define SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(active_tasks, reason_code, scope_state) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_coro_ext, scope_cancel_cascade,                      \
+        static_cast<std::uint64_t>(active_tasks),                                         \
+        static_cast<std::int32_t>(reason_code),                                           \
+        static_cast<std::uint64_t>(scope_state))
 #endif
 
 #endif // SLUICE_TELEMETRY_MODULE_USDT_HPP

@@ -52,19 +52,26 @@ SLUICE_TEST_NOINLINE void emit_net_probes(std::uint64_t ring_id,
                                           std::int32_t err_code,
                                           std::uint32_t global_flag,
                                           std::uint64_t bytes,
-                                          std::uint32_t notif_flags) noexcept {
+                                          std::uint32_t notif_flags,
+                                          std::uint32_t max_conns,
+                                          std::uint32_t active_conns,
+                                          std::uint32_t idle_conns) noexcept {
     SLUICE_NET_USDT_PBUF_ENOBUFS(ring_id, bgid, inflight_ops);
     SLUICE_NET_USDT_MULTISHOT_FALLBACK(fd, err_code, global_flag);
     SLUICE_NET_USDT_SEND_ZC_NOTIF(fd, bytes, notif_flags);
+    SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(max_conns, active_conns, idle_conns);
 }
 
 SLUICE_TEST_NOINLINE void emit_ipc_probes(std::uint32_t pool_id,
                                           std::uint32_t slot_count,
                                           std::uint32_t active_slots,
                                           std::uint32_t dead_role,
-                                          std::uint32_t reclaimed_count) noexcept {
+                                          std::uint32_t reclaimed_count,
+                                          std::uint64_t epoch,
+                                          std::uint64_t used_bytes) noexcept {
     SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(pool_id, slot_count, active_slots);
     SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id, dead_role, reclaimed_count);
+    SLUICE_IPC_USDT_RING_PEER_DEAD(epoch, dead_role, used_bytes);
 }
 
 SLUICE_TEST_NOINLINE void emit_control_probes(std::uint64_t open_gen,
@@ -84,6 +91,16 @@ SLUICE_TEST_NOINLINE void emit_micro_probes(std::uint32_t worker_count,
                                             std::uint32_t parked_workers) noexcept {
     SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, batch_size);
     SLUICE_MICRO_USDT_EXTERNAL_HELP(worker_count, active_searchers, parked_workers);
+}
+
+SLUICE_TEST_NOINLINE void emit_coro_ext_probes(std::uint64_t capacity,
+                                               std::uint64_t size,
+                                               std::uint32_t is_closed,
+                                               std::uint64_t active_tasks,
+                                               std::int32_t reason_code,
+                                               std::uint64_t scope_state) noexcept {
+    SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(capacity, size, is_closed);
+    SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(active_tasks, reason_code, scope_state);
 }
 
 #ifdef SLUICE_TELEMETRY_TEST_HAS_CONTROL
@@ -185,10 +202,11 @@ SLUICE_TEST_NOINLINE int test_statement_hygiene(bool cond) noexcept {
 
 int main() {
     emit_generic_probes(1u, 2u, -3, 4u);
-    emit_net_probes(10u, 1u, 32u, 42, -95, 1u, 65536u, 0x2u);
-    emit_ipc_probes(3u, 128u, 128u, 2u, 5u);
+    emit_net_probes(10u, 1u, 32u, 42, -95, 1u, 65536u, 0x2u, 16u, 16u, 0u);
+    emit_ipc_probes(3u, 128u, 128u, 2u, 5u, 7u, 4096u);
     emit_control_probes(9u, 2u, 550u, 1u, 1250000u, 3u);
     emit_micro_probes(4u, 256u, 8u, 1u, 2u);
+    emit_coro_ext_probes(16u, 16u, 0u, 4u, -125, 0x4u);
 
 #ifdef SLUICE_TELEMETRY_TEST_HAS_CONTROL
     if (exercise_real_control_usdt_hooks() != 0) {

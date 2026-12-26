@@ -12,6 +12,61 @@
 #include <sluice/coro_ext/detail.hpp>
 #include <sluice/cxx/coro.hpp>
 
+// Self-contained opt-in USDT probe for AsyncScope cancellation cascade
+// (0 cross-module deps, 0 writable globals, 0 semaphores, include-order independent).
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#      define SLUICE_CORO_EXT_USDT_ACTIVE 1
+#    endif
+#  else
+#    ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#      define SLUICE_CORO_EXT_USDT_ACTIVE 0
+#    endif
+#  endif
+#else
+#  ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#    define SLUICE_CORO_EXT_USDT_ACTIVE 0
+#  endif
+#endif
+
+#if SLUICE_CORO_EXT_USDT_ACTIVE
+#  ifndef SLUICE_CORO_EXT_USDT_DIAG_PUSH
+#    if defined(__clang__)
+#      define SLUICE_CORO_EXT_USDT_DIAG_PUSH                                      \
+          _Pragma("clang diagnostic push")                                        \
+          _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")              \
+          _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#      define SLUICE_CORO_EXT_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#    else
+#      define SLUICE_CORO_EXT_USDT_DIAG_PUSH
+#      define SLUICE_CORO_EXT_USDT_DIAG_POP
+#    endif
+#  endif
+
+#  ifndef SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE
+#    define SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(active_tasks, reason_code, scope_state) \
+        do {                                                                                  \
+            SLUICE_CORO_EXT_USDT_DIAG_PUSH                                                    \
+            STAP_PROBE3(sluice_coro_ext, scope_cancel_cascade,                                \
+                (static_cast<std::uint64_t>(active_tasks)),                                   \
+                (static_cast<std::int32_t>(reason_code)),                                     \
+                (static_cast<std::uint64_t>(scope_state)));                                   \
+            SLUICE_CORO_EXT_USDT_DIAG_POP                                                     \
+        } while (0)
+#  endif
+#else
+#  ifndef SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE
+#    define SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(active_tasks, reason_code, scope_state) \
+        do {                                                                                  \
+            (void)(static_cast<std::uint64_t>(active_tasks));                                 \
+            (void)(static_cast<std::int32_t>(reason_code));                                   \
+            (void)(static_cast<std::uint64_t>(scope_state));                                  \
+        } while (0)
+#  endif
+#endif // SLUICE_CORO_EXT_USDT_ACTIVE
+
 namespace sluice {
 namespace coro_ext {
 
@@ -100,7 +155,15 @@ public:
     }
 
     bool request_stop(::sluice::cxx::Error reason = ::sluice::cxx::Error::cancelled) noexcept {
-        return cancel_source_.request_cancel(reason);
+        const bool first = cancel_source_.request_cancel(reason);
+        if (first) {
+            const uint64_t st = state_.load(std::memory_order_acquire);
+            SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(
+                st & kCountMask,
+                static_cast<std::int32_t>(::sluice::cxx::to_raw(reason)),
+                st);
+        }
+        return first;
     }
 
     void close() noexcept {
@@ -387,14 +450,28 @@ private:
         if (parent_cancel_.valid()) {
             if (!parent_cancel_reg_.try_register(
                     parent_cancel_, &AsyncScope::on_parent_cancel, this)) {
-                (void)cancel_source_.request_cancel(parent_cancel_.reason());
+                const auto reason = parent_cancel_.reason();
+                if (cancel_source_.request_cancel(reason)) {
+                    const uint64_t st = state_.load(std::memory_order_acquire);
+                    SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(
+                        st & kCountMask,
+                        static_cast<std::int32_t>(::sluice::cxx::to_raw(reason)),
+                        st);
+                }
             }
         }
     }
 
     static void on_parent_cancel(void* ctx) noexcept {
         auto* self = static_cast<AsyncScope*>(ctx);
-        (void)self->cancel_source_.request_cancel(self->parent_cancel_.reason());
+        const auto reason = self->parent_cancel_.reason();
+        if (self->cancel_source_.request_cancel(reason)) {
+            const uint64_t st = self->state_.load(std::memory_order_acquire);
+            SLUICE_CORO_EXT_USDT_SCOPE_CANCEL_CASCADE(
+                st & kCountMask,
+                static_cast<std::int32_t>(::sluice::cxx::to_raw(reason)),
+                st);
+        }
     }
 
     void decrement_and_maybe_wake() noexcept {

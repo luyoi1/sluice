@@ -1,3 +1,40 @@
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sluice/telemetry/module_usdt.hpp>)
+#    include <sluice/telemetry/module_usdt.hpp>
+#  elif __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    if defined(__clang__)
+#      define SLUICE_IPC_RING_USDT_DIAG_PUSH                                      \
+          _Pragma("clang diagnostic push")                                        \
+          _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")              \
+          _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#      define SLUICE_IPC_RING_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#    else
+#      define SLUICE_IPC_RING_USDT_DIAG_PUSH
+#      define SLUICE_IPC_RING_USDT_DIAG_POP
+#    endif
+#    ifndef SLUICE_IPC_USDT_RING_PEER_DEAD
+#      define SLUICE_IPC_USDT_RING_PEER_DEAD(epoch, dead_role, used_bytes) \
+          do {                                                             \
+              SLUICE_IPC_RING_USDT_DIAG_PUSH                               \
+              STAP_PROBE3(sluice_ipc, ring_peer_dead,                      \
+                  (static_cast<std::uint64_t>(epoch)),                     \
+                  (static_cast<std::uint32_t>(dead_role)),                 \
+                  (static_cast<std::uint64_t>(used_bytes)));               \
+              SLUICE_IPC_RING_USDT_DIAG_POP                                \
+          } while (0)
+#    endif
+#  endif
+#endif
+#ifndef SLUICE_IPC_USDT_RING_PEER_DEAD
+#  define SLUICE_IPC_USDT_RING_PEER_DEAD(epoch, dead_role, used_bytes) \
+       do {                                                            \
+           (void)(static_cast<std::uint64_t>(epoch));                  \
+           (void)(static_cast<std::uint32_t>(dead_role));              \
+           (void)(static_cast<std::uint64_t>(used_bytes));             \
+       } while (0)
+#endif
+
 #include <sluice/ipc/shm_ring.hpp>
 #include <sluice/ipc/ring_net_bridge.hpp>
 #include <sluice/sluice_c.h>
@@ -685,12 +722,32 @@ cxx::Status ShmRing::mark_peer_dead(PeerRole role) noexcept {
         return cxx::Error::invalid_arg;
     }
     if (role == PeerRole::producer) {
-        hdr_->liveness_flags.fetch_or(kLivenessProducerDead, std::memory_order_acq_rel);
+        const uint32_t prev =
+            hdr_->liveness_flags.fetch_or(kLivenessProducerDead, std::memory_order_acq_rel);
+        if ((prev & kLivenessProducerDead) == 0u) {
+            const uint64_t wp = hdr_->write_pos.load(std::memory_order_acquire);
+            const uint64_t rp = hdr_->read_pos.load(std::memory_order_acquire);
+            const uint64_t used = (wp >= rp) ? (wp - rp) : 0u;
+            SLUICE_IPC_USDT_RING_PEER_DEAD(
+                hdr_->epoch.load(std::memory_order_acquire),
+                static_cast<uint32_t>(role),
+                used);
+        }
         close_producer();
         return cxx::Status::ok();
     }
     if (role == PeerRole::consumer) {
-        hdr_->liveness_flags.fetch_or(kLivenessConsumerDead, std::memory_order_acq_rel);
+        const uint32_t prev =
+            hdr_->liveness_flags.fetch_or(kLivenessConsumerDead, std::memory_order_acq_rel);
+        if ((prev & kLivenessConsumerDead) == 0u) {
+            const uint64_t wp = hdr_->write_pos.load(std::memory_order_acquire);
+            const uint64_t rp = hdr_->read_pos.load(std::memory_order_acquire);
+            const uint64_t used = (wp >= rp) ? (wp - rp) : 0u;
+            SLUICE_IPC_USDT_RING_PEER_DEAD(
+                hdr_->epoch.load(std::memory_order_acquire),
+                static_cast<uint32_t>(role),
+                used);
+        }
         close_consumer();
         return cxx::Status::ok();
     }

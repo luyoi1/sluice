@@ -445,6 +445,15 @@ void test_stream_writer_30k_tracks_bounded_and_valid() {
         pftrace_detail::kVirtualPrimRetryBudget,
         pftrace_detail::kVirtualPrimGcraLimiter,
         pftrace_detail::kVirtualPrimAdaptiveCtrl,
+        pftrace_detail::kVirtualPrimCodel,
+        pftrace_detail::kVirtualPrimHedge,
+        pftrace_detail::kVirtualPrimIpcRing,
+        pftrace_detail::kVirtualPrimWfq,
+        pftrace_detail::kVirtualPrimTenantQuota,
+        pftrace_detail::kVirtualPrimPriorityShedder,
+        pftrace_detail::kVirtualPrimCommitterIngress,
+        pftrace_detail::kVirtualPrimShmSlabPool,
+        pftrace_detail::kVirtualPrimTaskGroup,
         0u,   // unknown primitive fallback
         200u, // unknown primitive fallback
     };
@@ -510,6 +519,44 @@ void test_stream_writer_30k_tracks_bounded_and_valid() {
     SLC_TEL_CHECK(fresh.last_ts_ns == 50u);
 }
 
+void test_stream_writer_all_16_module_snapshots() {
+    PftraceStreamWriter sw("sluice-16-bounded");
+    StreamValidationState st;
+
+    uint64_t ts = 1000u;
+    sw.record_micro_pool_stats(ts += 10u, 1u, MicroPoolSnapshot{4u, 64u, 64u, 1u, 1u, false, 100u, 5u, 20u, 2u, 2u, 100u, 10u, 0u, 1u});
+    sw.record_sharded_byte_cache_stats(ts += 10u, 2u, ShardedByteCacheSnapshot{4u, 65536, 4096, 2u, 90u, 3u, 1u, 0u, 1u, 2u, 0u});
+    sw.record_net_loop_stats(ts += 10u, 3u, NetLoopSnapshot{128u, 8u, 4u, 1u, 50u, 60u, 4u, 4u, 8192u, 4096u, 1u, 1u, 0u, 0u, 10u, 10u});
+    sw.record_circuit_breaker_stats(ts += 10u, 4u, CircuitBreakerSnapshot{1u, 1u, 2u, 1u, 0u, 5u, 0u, 3u, 1u, 0u});
+    sw.record_retry_budget_stats(ts += 10u, 5u, RetryBudgetSnapshot{50u, 100u, 12u, 2u, 3u});
+    sw.record_gcra_rate_limiter_stats(ts += 10u, 6u, GcraRateLimiterSnapshot{1000u, 1000000000u, 100u, 1000000u, 100000000u, 5000000u, 250000u, 80u});
+    sw.record_adaptive_controller_stats(ts += 10u, 7u, AdaptiveControllerSnapshot{64u, 32u, 8u, 256u, 16u, 125.5, 50u, 1u, 0u, 10u, 8u, 5u, 3u, 0u});
+    sw.record_codel_shedder_stats(ts += 10u, 8u, CodelShedderSnapshot{true, 4u, 250000u, 100u, 90u, 10u, 6u, 2u});
+    sw.record_hedge_controller_stats(ts += 10u, 9u, HedgeControllerSnapshot{500u, 25u, 7u, 12u, 3u});
+    sw.record_ipc_ring_stats(ts += 10u, 10u, IpcRingSnapshot{65536u, 4096u, 3072u, 1024u, 16u, 4096u, 12u, 3072u, 2u, false, false});
+    sw.record_weighted_fair_quota_stats(ts += 10u, 11u, WeightedFairQuotaSnapshot{10000u, 500u, 4u, true, 8000u, 300u, 9u});
+    sw.record_tenant_concurrency_quota_stats(ts += 10u, 12u, TenantConcurrencyQuotaSnapshot{true, 32u, 65536u, 8u, 16384u, 2u});
+    sw.record_priority_load_shedder_stats(ts += 10u, 13u, PriorityLoadShedderSnapshot{300u, 280u, 20u, 14u, {}});
+    sw.record_committer_ingress_stats(ts += 10u, 14u, CommitterIngressSnapshot{800u, 8192u, true, 1200000u, 750u});
+    sw.record_shm_slab_pool_stats(ts += 10u, 15u, ShmSlabPoolSnapshot{1u, 256u, 64u, 10u, 5u, 50u, 38u, 2u});
+    sw.record_task_group_stats(ts += 10u, 16u, TaskGroupSnapshot{7u, 2u, 20u, 3u, true, false});
+
+    validate_chunk(st, sw.take());
+    SLC_TEL_CHECK(st.saw_seq_cleared);
+    SLC_TEL_CHECK(st.saw_process_desc);
+    // 16 snapshots emit 4+3+5+4+3+2+4 + 6+5+5+4+5+4+5+5+5 = 69 counter samples total.
+    SLC_TEL_CHECK(st.total_counters == 69u);
+    // All 16 virtual primitives have distinct non-zero positive thread TIDs.
+    std::size_t thread_tracks = 0u;
+    for (const auto& kv : st.tracks) {
+        if (kv.second.is_thread) {
+            SLC_TEL_CHECK(kv.second.thread_tid > 0);
+            ++thread_tracks;
+        }
+    }
+    SLC_TEL_CHECK(thread_tracks == 16u);
+}
+
 void write_evicted_stream_fixture(const char* out_path) {
     PftraceStreamWriter sw;
     slc_gate_stats_t gs{};
@@ -540,10 +587,11 @@ void write_evicted_stream_fixture(const char* out_path) {
 int main(int argc, char** argv) {
     test_fixed_uuid_cache_bounds_and_fifo();
     test_stream_writer_30k_tracks_bounded_and_valid();
+    test_stream_writer_all_16_module_snapshots();
     if (argc >= 2 && argv[1][0] != '\0') {
         write_evicted_stream_fixture(argv[1]);
     }
-    std::printf("test_telemetry_pftrace_bounded: PASS (30000+ tracks, O(1) FixedUuidCache=%zuB)\n",
+    std::printf("test_telemetry_pftrace_bounded: PASS (30000+ tracks, 16/16 snapshots, O(1) FixedUuidCache=%zuB)\n",
                 sizeof(PftraceStreamWriter));
     return 0;
 }

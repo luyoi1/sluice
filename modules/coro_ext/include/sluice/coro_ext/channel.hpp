@@ -14,6 +14,61 @@
 #include <sluice/coro_ext/detail.hpp>
 #include <sluice/cxx/coro.hpp>
 
+// Self-contained opt-in USDT probe for AsyncChannel::try_send rejections
+// (0 cross-module deps, 0 writable globals, 0 semaphores, include-order independent).
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#      define SLUICE_CORO_EXT_USDT_ACTIVE 1
+#    endif
+#  else
+#    ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#      define SLUICE_CORO_EXT_USDT_ACTIVE 0
+#    endif
+#  endif
+#else
+#  ifndef SLUICE_CORO_EXT_USDT_ACTIVE
+#    define SLUICE_CORO_EXT_USDT_ACTIVE 0
+#  endif
+#endif
+
+#if SLUICE_CORO_EXT_USDT_ACTIVE
+#  ifndef SLUICE_CORO_EXT_USDT_DIAG_PUSH
+#    if defined(__clang__)
+#      define SLUICE_CORO_EXT_USDT_DIAG_PUSH                                      \
+          _Pragma("clang diagnostic push")                                        \
+          _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")              \
+          _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#      define SLUICE_CORO_EXT_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#    else
+#      define SLUICE_CORO_EXT_USDT_DIAG_PUSH
+#      define SLUICE_CORO_EXT_USDT_DIAG_POP
+#    endif
+#  endif
+
+#  ifndef SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT
+#    define SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(capacity, size, is_closed) \
+        do {                                                                    \
+            SLUICE_CORO_EXT_USDT_DIAG_PUSH                                      \
+            STAP_PROBE3(sluice_coro_ext, channel_full_reject,                   \
+                (static_cast<std::uint64_t>(capacity)),                         \
+                (static_cast<std::uint64_t>(size)),                             \
+                (static_cast<std::uint32_t>(is_closed)));                       \
+            SLUICE_CORO_EXT_USDT_DIAG_POP                                       \
+        } while (0)
+#  endif
+#else
+#  ifndef SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT
+#    define SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(capacity, size, is_closed) \
+        do {                                                                    \
+            (void)(static_cast<std::uint64_t>(capacity));                       \
+            (void)(static_cast<std::uint64_t>(size));                           \
+            (void)(static_cast<std::uint32_t>(is_closed));                      \
+        } while (0)
+#  endif
+#endif // SLUICE_CORO_EXT_USDT_ACTIVE
+
 namespace sluice {
 namespace coro_ext {
 
@@ -844,19 +899,31 @@ public:
         detail::IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t ec = SLC_OK;
         bool ok = false;
+        std::size_t obs_count = 0u;
+        bool obs_closed = false;
         {
             detail::SpinLockGuard lk(lock_);
             ok = try_send_ptr_locked(
                 static_cast<void*>(&item), /*src_is_slot=*/false, /*is_copy=*/false,
                 wake_head, wake_tail, ec);
+            if (!ok || ec != SLC_OK) {
+                obs_count = count_;
+                obs_closed = closed_;
+            }
         }
         detail::dispatch_detached_list(wake_head);
         if (!ok) {
+            SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(
+                Capacity, obs_count, obs_closed ? 1u : 0u);
             // Full: do NOT move from `item`.
             return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
         }
-        return (ec == SLC_OK) ? ::sluice::cxx::Status::ok()
-                              : ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
+        if (ec != SLC_OK) {
+            SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(
+                Capacity, obs_count, obs_closed ? 1u : 0u);
+            return ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
+        }
+        return ::sluice::cxx::Status::ok();
     }
 
     template <bool Copy = std::is_nothrow_copy_constructible_v<T>,
@@ -866,19 +933,31 @@ public:
         detail::IntrusiveWaiterBase* wake_tail = nullptr;
         slc_err_t ec = SLC_OK;
         bool ok = false;
+        std::size_t obs_count = 0u;
+        bool obs_closed = false;
         {
             detail::SpinLockGuard lk(lock_);
             ok = try_send_ptr_locked(
                 const_cast<void*>(static_cast<const void*>(&item)),
                 /*src_is_slot=*/false, /*is_copy=*/true,
                 wake_head, wake_tail, ec);
+            if (!ok || ec != SLC_OK) {
+                obs_count = count_;
+                obs_closed = closed_;
+            }
         }
         detail::dispatch_detached_list(wake_head);
         if (!ok) {
+            SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(
+                Capacity, obs_count, obs_closed ? 1u : 0u);
             return ::sluice::cxx::Status(::sluice::cxx::Error::busy);
         }
-        return (ec == SLC_OK) ? ::sluice::cxx::Status::ok()
-                              : ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
+        if (ec != SLC_OK) {
+            SLUICE_CORO_EXT_USDT_CHANNEL_FULL_REJECT(
+                Capacity, obs_count, obs_closed ? 1u : 0u);
+            return ::sluice::cxx::Status(::sluice::cxx::from_raw_error(ec));
+        }
+        return ::sluice::cxx::Status::ok();
     }
 
     [[nodiscard]] ::sluice::cxx::Expected<T, ::sluice::cxx::Error> try_recv() noexcept {

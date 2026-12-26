@@ -18,6 +18,19 @@
 #include <sluice/ipc/shm_slab.hpp>
 #endif
 
+#if (defined(__cpp_impl_coroutine) || (defined(__cplusplus) && __cplusplus >= 202002L) || \
+     (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)) && defined(__has_include)
+#  if __has_include(<sluice/coro_ext/channel.hpp>) && __has_include(<sluice/coro_ext/scope.hpp>)
+#    include <sluice/coro_ext/channel.hpp>
+#    include <sluice/coro_ext/scope.hpp>
+#    define SLUICE_TELEMETRY_TEST_HAS_CORO_EXT 1
+#  endif
+#  if __has_include(<sluice/net/tcp_pool.hpp>)
+#    include <sluice/net/tcp_pool.hpp>
+#    define SLUICE_TELEMETRY_TEST_HAS_NET_POOL 1
+#  endif
+#endif
+
 #include <sluice/telemetry/module_usdt.hpp>
 
 #include <cstddef>
@@ -40,6 +53,16 @@ static_assert(SLUICE_CONTROL_USDT_ACTIVE == SLUICE_MODULE_USDT_ACTIVE,
 #ifdef SLUICE_TELEMETRY_TEST_HAS_IPC
 static_assert(SLUICE_IPC_USDT_ACTIVE == SLUICE_MODULE_USDT_ACTIVE,
               "SLUICE_IPC_USDT_ACTIVE must match SLUICE_MODULE_USDT_ACTIVE");
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_CORO_EXT
+static_assert(SLUICE_CORO_EXT_USDT_ACTIVE == SLUICE_MODULE_USDT_ACTIVE,
+              "SLUICE_CORO_EXT_USDT_ACTIVE must match SLUICE_MODULE_USDT_ACTIVE");
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_NET_POOL
+static_assert(SLUICE_NET_USDT_ACTIVE == SLUICE_MODULE_USDT_ACTIVE,
+              "SLUICE_NET_USDT_ACTIVE must match SLUICE_MODULE_USDT_ACTIVE");
 #endif
 
 namespace {
@@ -141,9 +164,37 @@ SLUICE_TEST_NOINLINE int exercise_ipc_probe() noexcept {
         return 1;
     }
 
-    // Also emit slab_alloc_exhausted from module_usdt.hpp (included last) so
-    // check_module_usdt_binary.py --provider sluice_ipc verifies both probes.
+    // Also emit slab_alloc_exhausted and ring_peer_dead from module_usdt.hpp (included last) so
+    // check_module_usdt_binary.py --provider sluice_ipc verifies all 3 sluice_ipc probes.
     SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(cfg.pool_id, cfg.slot_count, cfg.slot_count);
+    SLUICE_IPC_USDT_RING_PEER_DEAD(1u, static_cast<std::uint32_t>(sluice::ipc::PeerRole::producer), 64u);
+    return 0;
+}
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_CORO_EXT
+SLUICE_TEST_NOINLINE int exercise_coro_ext_probes() noexcept {
+    sluice::coro_ext::AsyncChannel<int, 1u> ch;
+    if (!ch.try_send(1).ok()) {
+        std::fprintf(stderr, "FAIL: AsyncChannel::try_send first item failed\n");
+        return 1;
+    }
+    if (ch.try_send(2).ok()) {
+        std::fprintf(stderr, "FAIL: AsyncChannel::try_send expected busy on full channel\n");
+        return 1;
+    }
+    sluice::coro_ext::AsyncScope scope;
+    if (!scope.request_stop(sluice::cxx::Error::cancelled)) {
+        std::fprintf(stderr, "FAIL: AsyncScope::request_stop failed\n");
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_NET_POOL
+SLUICE_TEST_NOINLINE int exercise_net_pool_probe() noexcept {
+    SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(16u, 16u, 0u);
     return 0;
 }
 #endif
@@ -159,6 +210,18 @@ int main() {
 
 #ifdef SLUICE_TELEMETRY_TEST_HAS_IPC
     if (exercise_ipc_probe() != 0) {
+        return 1;
+    }
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_CORO_EXT
+    if (exercise_coro_ext_probes() != 0) {
+        return 1;
+    }
+#endif
+
+#ifdef SLUICE_TELEMETRY_TEST_HAS_NET_POOL
+    if (exercise_net_pool_probe() != 0) {
         return 1;
     }
 #endif

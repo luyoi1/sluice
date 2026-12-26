@@ -17,10 +17,11 @@ Checks:
    `include/sluice/sluice_c.h` and verifies `bytegate_heatmap.bt`'s
    `deadline_exceeded` predicate matches those exact numeric values.
 4. Extracts all canonical module USDT probes from
-   `modules/telemetry/include/sluice/telemetry/module_usdt.hpp` (9 probes across
-   `sluice_net`, `sluice_ipc`, `sluice_control`, `sluice_micro`), confirms zero writable globals /
-   zero semaphore macros, and verifies all 3/3 `sluice_net:*` probes documented
-   in `tools/ebpf/uring_enobufs.bt` match `module_usdt.hpp` in name and arity.
+   `modules/telemetry/include/sluice/telemetry/module_usdt.hpp` (13 probes across
+   `sluice_net`, `sluice_ipc`, `sluice_control`, `sluice_micro`, `sluice_coro_ext`),
+   confirms zero writable globals / zero semaphore macros, and verifies all 4/4
+   `sluice_net:*` probes documented in `tools/ebpf/uring_enobufs.bt` match
+   `module_usdt.hpp` in name and arity.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ EXPECTED_NET_MODULE_PROBES = {
     "pbuf_enobufs": 3,
     "multishot_fallback": 3,
     "send_zc_notif": 3,
+    "tcp_pool_exhausted": 3,
 }
 
 # Valid C/bpftrace printf conversion specifiers (not strftime %H/%M/%S)
@@ -358,16 +360,16 @@ def main(argv: List[str]) -> int:
                 f"module_usdt.hpp {net_hdr}"
             )
 
-    # 5. Verify module_diag.bt attaches all canonical module USDT probes (9/9)
+    # 5. Verify module_diag.bt attaches all canonical module USDT probes (13/13)
     #    with exact provider, name, and arg<k> bounds matching module_usdt.hpp.
     expected_mod_flat: Dict[str, int] = {
         f"{prov}:{pname}": arity
         for prov, pmap in mod_probes.items()
         for pname, arity in pmap.items()
     }
-    if len(expected_mod_flat) != 9:
+    if len(expected_mod_flat) != 13:
         errors.append(
-            f"module_usdt.hpp: expected 9 canonical module probes, "
+            f"module_usdt.hpp: expected 13 canonical module probes, "
             f"found {len(expected_mod_flat)}: {sorted(expected_mod_flat)}"
         )
     attached_mod: Dict[str, int] = {}

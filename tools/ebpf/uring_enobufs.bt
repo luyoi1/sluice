@@ -17,6 +17,7 @@
  *   - sluice_net:pbuf_enobufs(ring_id, bgid, inflight_ops)
  *   - sluice_net:multishot_fallback(fd, err_code, global_flag)
  *   - sluice_net:send_zc_notif(fd, bytes, notif_flags)
+ *   - sluice_net:tcp_pool_exhausted(max_conns, active_conns, idle_conns)
  */
 
 BEGIN

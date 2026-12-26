@@ -16,6 +16,61 @@
 #include <memory>
 #include <utility>
 
+// Self-contained opt-in USDT probe for TcpConnectionPool exhaustion
+// (0 cross-module deps, 0 writable globals, 0 semaphores, include-order independent).
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    ifndef SLUICE_NET_USDT_ACTIVE
+#      define SLUICE_NET_USDT_ACTIVE 1
+#    endif
+#  else
+#    ifndef SLUICE_NET_USDT_ACTIVE
+#      define SLUICE_NET_USDT_ACTIVE 0
+#    endif
+#  endif
+#else
+#  ifndef SLUICE_NET_USDT_ACTIVE
+#    define SLUICE_NET_USDT_ACTIVE 0
+#  endif
+#endif
+
+#if SLUICE_NET_USDT_ACTIVE
+#  ifndef SLUICE_NET_USDT_DIAG_PUSH
+#    if defined(__clang__)
+#      define SLUICE_NET_USDT_DIAG_PUSH                                      \
+          _Pragma("clang diagnostic push")                                   \
+          _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")         \
+          _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#      define SLUICE_NET_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#    else
+#      define SLUICE_NET_USDT_DIAG_PUSH
+#      define SLUICE_NET_USDT_DIAG_POP
+#    endif
+#  endif
+
+#  ifndef SLUICE_NET_USDT_TCP_POOL_EXHAUSTED
+#    define SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(max_conns, active_conns, idle_conns) \
+        do {                                                                        \
+            SLUICE_NET_USDT_DIAG_PUSH                                               \
+            STAP_PROBE3(sluice_net, tcp_pool_exhausted,                             \
+                (static_cast<std::uint32_t>(max_conns)),                            \
+                (static_cast<std::uint32_t>(active_conns)),                         \
+                (static_cast<std::uint32_t>(idle_conns)));                          \
+            SLUICE_NET_USDT_DIAG_POP                                                \
+        } while (0)
+#  endif
+#else
+#  ifndef SLUICE_NET_USDT_TCP_POOL_EXHAUSTED
+#    define SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(max_conns, active_conns, idle_conns) \
+        do {                                                                        \
+            (void)(static_cast<std::uint32_t>(max_conns));                          \
+            (void)(static_cast<std::uint32_t>(active_conns));                       \
+            (void)(static_cast<std::uint32_t>(idle_conns));                         \
+        } while (0)
+#  endif
+#endif // SLUICE_NET_USDT_ACTIVE
+
 namespace sluice {
 namespace net {
 
@@ -190,6 +245,8 @@ public:
             }
         }
         if (free_idx == kInvalidSlot) {
+            SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(
+                static_cast<uint32_t>(MaxConns), checked_out_count_, idle_count_);
             co_return cxx::Error::busy;
         }
 
@@ -297,6 +354,8 @@ public:
             }
         }
         if (free_idx == kInvalidSlot) {
+            SLUICE_NET_USDT_TCP_POOL_EXHAUSTED(
+                static_cast<uint32_t>(MaxConns), checked_out_count_, idle_count_);
             co_return cxx::Error::busy;
         }
 

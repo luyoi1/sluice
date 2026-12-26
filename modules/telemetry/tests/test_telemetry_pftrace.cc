@@ -181,6 +181,154 @@ int main(int argc, char** argv) {
         SLC_TEL_CHECK(null_batch.find("sluice") != std::string::npos);
     }
 
+    // 6) Verify 16/16 module snapshot parity across both PftraceBuilder and PftraceStreamWriter,
+    //    plus injective logical_tid across all 6 core + 16 virtual primitives (compact 1..22).
+    {
+        using namespace sluice::telemetry;
+
+        static constexpr uint8_t kAll22Prims[22] = {
+            SLC_TRACE_PRIM_ENGINE,
+            SLC_TRACE_PRIM_GATE,
+            SLC_TRACE_PRIM_LANE,
+            SLC_TRACE_PRIM_COMMITTER,
+            SLC_TRACE_PRIM_GROUP,
+            SLC_TRACE_PRIM_TIMER,
+            pftrace_detail::kVirtualPrimMicroPool,
+            pftrace_detail::kVirtualPrimByteCache,
+            pftrace_detail::kVirtualPrimNetLoop,
+            pftrace_detail::kVirtualPrimCircuitBreaker,
+            pftrace_detail::kVirtualPrimRetryBudget,
+            pftrace_detail::kVirtualPrimGcraLimiter,
+            pftrace_detail::kVirtualPrimAdaptiveCtrl,
+            pftrace_detail::kVirtualPrimCodel,
+            pftrace_detail::kVirtualPrimHedge,
+            pftrace_detail::kVirtualPrimIpcRing,
+            pftrace_detail::kVirtualPrimWfq,
+            pftrace_detail::kVirtualPrimTenantQuota,
+            pftrace_detail::kVirtualPrimPriorityShedder,
+            pftrace_detail::kVirtualPrimCommitterIngress,
+            pftrace_detail::kVirtualPrimShmSlabPool,
+            pftrace_detail::kVirtualPrimTaskGroup,
+        };
+        std::vector<uint32_t> seen_tids;
+        seen_tids.reserve(22u * 3u);
+        for (uint8_t p : kAll22Prims) {
+            SLC_TEL_CHECK(pftrace_detail::prim_name(p) != "Unknown");
+            for (uint32_t oid = 1u; oid <= 3u; ++oid) {
+                const uint32_t tid = pftrace_detail::logical_tid(p, oid);
+                SLC_TEL_CHECK(tid > 0u && tid < 0x78000000u);
+                for (uint32_t prev : seen_tids) {
+                    SLC_TEL_CHECK(prev != tid);
+                }
+                seen_tids.push_back(tid);
+            }
+        }
+
+        MicroPoolSnapshot mp{};
+        mp.worker_count = 4u; mp.parked_workers = 1u; mp.active_searchers = 1u;
+        mp.tasks_executed = 100u; mp.steals_succeeded = 12u;
+
+        ShardedByteCacheSnapshot bc{};
+        bc.shard_count = 4u; bc.total_backing_bytes = 65536; bc.total_cached_idle = 8192; bc.fast_hits = 500u;
+
+        NetLoopSnapshot nl{};
+        nl.active_fds = 10u; nl.active_ops = 5u; nl.read_throttles = 2u; nl.bytes_read = 4096u; nl.bytes_written = 2048u;
+
+        CircuitBreakerSnapshot cb{};
+        cb.state = 1u; cb.half_open_inflight = 1u; cb.rejected_open = 7u; cb.transitions_to_open = 2u;
+
+        RetryBudgetSnapshot rb{};
+        rb.tokens = 50u; rb.retries_allowed_budget = 10u; rb.retries_rejected = 3u;
+
+        GcraRateLimiterSnapshot gcra{};
+        gcra.rate_units = 1000u; gcra.remaining_burst_units = 42u; gcra.debt_ns = 125000u;
+
+        AdaptiveControllerSnapshot ac{};
+        ac.current_limit = 64u; ac.fast_reserve = 16u; ac.observed_latency_us = 250.5; ac.total_applied = 9u;
+
+        CodelShedderSnapshot cs{};
+        cs.dropping = true; cs.drop_count = 3u; cs.min_sojourn_ns = 500000u;
+        cs.total_shed = 11u; cs.total_lifo_preferred = 4u; cs.drop_transitions = 2u;
+
+        HedgeControllerSnapshot hc{};
+        hc.primary_recorded = 200u; hc.hedges_allowed = 15u; hc.hedges_rejected = 5u;
+        hc.tokens_available = 8u; hc.active_window_hedges = 2u;
+
+        IpcRingSnapshot ir{};
+        ir.data_capacity = 65536u; ir.used_bytes = 1024u;
+        ir.frames_committed = 30u; ir.frames_consumed = 28u; ir.epoch = 3u;
+
+        WeightedFairQuotaSnapshot wfq{};
+        wfq.registered_tenants = 6u; wfq.total_acquired_units = 1000u;
+        wfq.total_borrowed_units = 120u; wfq.total_rejected_requests = 4u;
+
+        TenantConcurrencyQuotaSnapshot tcq{};
+        tcq.registered = true; tcq.current_inflight = 5u; tcq.max_inflight = 16u;
+        tcq.current_bytes = 4096u; tcq.max_bytes = 65536u; tcq.rejected_requests = 1u;
+
+        PriorityLoadShedderSnapshot pls{};
+        pls.total_dequeued = 500u; pls.total_accepted = 480u; pls.total_shed = 20u; pls.total_prefer_lifo = 15u;
+
+        CommitterIngressSnapshot ci{};
+        ci.slow_budget_scale_permille = 750u; ci.recommended_fast_reserve_bytes = 16384u;
+        ci.hol_stalled = true; ci.stall_ns = 2500000u; ci.window_occupancy_permille = 820u;
+
+        ShmSlabPoolSnapshot ssp{};
+        ssp.pool_id = 7u; ssp.slot_count = 64u; ssp.active_slots = 12u;
+        ssp.alloc_count = 90u; ssp.release_count = 75u; ssp.reclaim_count = 3u;
+
+        TaskGroupSnapshot tg{};
+        tg.group_id = 9u; tg.active_tasks = 3u; tg.completed_tasks = 40u;
+        tg.cancelled_tasks = 2u; tg.cancelled = true; tg.has_error = true;
+
+        auto record_all_16 = [&](auto& sink) {
+            uint64_t ts = 100000u;
+            sink.record_micro_pool_stats(ts += 10u, 1u, mp);
+            sink.record_sharded_byte_cache_stats(ts += 10u, 2u, bc);
+            sink.record_net_loop_stats(ts += 10u, 3u, nl);
+            sink.record_circuit_breaker_stats(ts += 10u, 4u, cb);
+            sink.record_retry_budget_stats(ts += 10u, 5u, rb);
+            sink.record_gcra_rate_limiter_stats(ts += 10u, 6u, gcra);
+            sink.record_adaptive_controller_stats(ts += 10u, 7u, ac);
+            sink.record_codel_shedder_stats(ts += 10u, 8u, cs);
+            sink.record_hedge_controller_stats(ts += 10u, 9u, hc);
+            sink.record_ipc_ring_stats(ts += 10u, 10u, ir);
+            sink.record_weighted_fair_quota_stats(ts += 10u, 11u, wfq);
+            sink.record_tenant_concurrency_quota_stats(ts += 10u, 12u, tcq);
+            sink.record_priority_load_shedder_stats(ts += 10u, 13u, pls);
+            sink.record_committer_ingress_stats(ts += 10u, 14u, ci);
+            sink.record_shm_slab_pool_stats(ts += 10u, 15u, ssp);
+            sink.record_task_group_stats(ts += 10u, 16u, tg);
+        };
+
+        PftraceBuilder pb16("sluice-16-batch");
+        PftraceStreamWriter sw16("sluice-16-stream");
+        record_all_16(pb16);
+        record_all_16(sw16);
+
+        const std::string b16 = pb16.build();
+        const std::string s16 = sw16.take();
+        SLC_TEL_CHECK(check_trace_framing(b16));
+        SLC_TEL_CHECK(check_trace_framing(s16));
+
+        // Verify all 9 newly-added primitive track labels appear in both batch and stream traces.
+        static constexpr const char* kNewLabels[] = {
+            "CodelShedder#8",
+            "HedgeController#9",
+            "IpcShmRing#10",
+            "WeightedFairQuota#11",
+            "TenantConcurrencyQuota#12",
+            "PriorityLoadShedder#13",
+            "CommitterIngress#14",
+            "ShmSlabPool#15",
+            "TaskGroupSnapshot#16",
+        };
+        for (const char* lbl : kNewLabels) {
+            SLC_TEL_CHECK(b16.find(lbl) != std::string::npos);
+            SLC_TEL_CHECK(s16.find(lbl) != std::string::npos);
+        }
+    }
+
     if (argc >= 2 && argv[1][0] != '\0') {
         std::ofstream ofs(argv[1], std::ios::binary | std::ios::trunc);
         SLC_TEL_CHECK(ofs.good());

@@ -2480,6 +2480,7 @@ class UringUdpMshotState:
     mshot_slot_freed: bool = False
     closing: bool = False
     op_armed: bool = True
+    enobufs_pending_in_cq: bool = False
     need_enobufs_rearm: bool = False
     tail_advanced: bool = False
     pbuf_in_kernel: int = 2
@@ -2501,6 +2502,22 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
     visited = {init}
     transitions = 0
 
+    def can_rearm_enobufs(s: UringUdpMshotState) -> bool:
+        if not (
+            s.need_enobufs_rearm
+            and not s.mshot_active
+            and not s.closing
+            and not s.mshot_slot_freed
+            and not s.fallback_singleshot
+        ):
+            return False
+        if mutation == "uring_udp_mshot_delayed_enobufs_deadlock":
+            # Old buggy guard: only checks ps->tail != enobufs_seen_tail (tail_advanced),
+            # deadlocking when delayed -ENOBUFS is reaped after all pbufs were already returned.
+            return s.tail_advanced and s.pbuf_in_kernel > 0
+        # Fixed guard: ps->tail != enobufs_seen_tail || (ps->tail - ps->consumed) > 0
+        return (s.tail_advanced or s.pbuf_in_kernel > 0) and s.pbuf_in_kernel > 0
+
     def check_invariants(s: UringUdpMshotState) -> Optional[str]:
         if s.pbuf_in_kernel + s.pbuf_queued + s.pbuf_user != TOTAL_PBUFS:
             return "MshotUdpPbufConservation"
@@ -2514,6 +2531,20 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
             return "MshotUdpEopnotsuppFallbacksSingleShot"
         if s.mshot_slot_freed and s.mshot_active:
             return "MshotUdpCloseQuiescesBeforeFree"
+        # Delayed -ENOBUFS liveness invariant: if all pbufs are back in kernel (user=0, queued=0)
+        # while need_enobufs_rearm is latched, rearm MUST be enabled (otherwise permanent deadlock).
+        if (
+            s.need_enobufs_rearm
+            and not s.mshot_active
+            and not s.closing
+            and not s.mshot_slot_freed
+            and not s.fallback_singleshot
+            and s.pbuf_user == 0
+            and s.pbuf_queued == 0
+            and s.pbuf_in_kernel == TOTAL_PBUFS
+            and not can_rearm_enobufs(s)
+        ):
+            return "MshotUdpNoDelayedEnobufsDeadlock"
         return None
 
     while q:
@@ -2525,7 +2556,7 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
         nexts: list[UringUdpMshotState] = []
 
         # 1. CQE(F_MORE + F_BUFFER) -> NORMAL datagram
-        if s.mshot_active and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
+        if s.mshot_active and not s.enobufs_pending_in_cq and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
             if s.closing:
                 # Closing slot discards CQE and must replenish bid (0 pbuf leak).
                 if mutation == "uring_udp_mshot_leak_oob_or_cancel_bid":
@@ -2557,7 +2588,7 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
                     nexts.append(s)
 
         # 2. CQE(F_MORE + F_BUFFER) -> TRUNCATED datagram (MSG_TRUNC or payloadlen > avail)
-        if s.mshot_active and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel > 0:
+        if s.mshot_active and not s.enobufs_pending_in_cq and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel > 0:
             if mutation == "uring_udp_mshot_swallow_truncation":
                 nexts.append(replace(s, trunc_swallowed=True))
             elif s.op_armed and s.pbuf_queued == 0:
@@ -2571,7 +2602,7 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
                 )
 
         # 3. CQE(F_MORE + F_BUFFER) -> OOB_HDR_DROP (malformed namelen/controllen overflow)
-        if s.mshot_active and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
+        if s.mshot_active and not s.enobufs_pending_in_cq and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
             if mutation == "uring_udp_mshot_unchecked_hdr_offset":
                 nexts.append(replace(s, oob_read_occurred=True))
             elif mutation == "uring_udp_mshot_leak_oob_or_cancel_bid":
@@ -2580,15 +2611,28 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
                 # Safely rejected and bid replenished immediately.
                 nexts.append(s)
 
-        # 4. CQE(-ENOBUFS, F_MORE=0) -> kernel terminates multishot; lazy rearm after replenish
-        if s.mshot_active and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel == 0:
+        # 4a. Kernel posts -ENOBUFS (F_MORE=0) into CQ ring when pbuf_in_kernel == 0.
+        #     It may sit in the CQ ring while an earlier reap batch returns pbufs to the kernel!
+        if s.mshot_active and not s.enobufs_pending_in_cq and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel == 0:
+            nexts.append(replace(s, enobufs_pending_in_cq=True))
+
+        # 4b. Reactor reaps pending -ENOBUFS CQE from CQ ring (possibly AFTER user returned pbufs).
+        if s.enobufs_pending_in_cq and not s.mshot_slot_freed and not s.closing:
             if mutation == "uring_udp_mshot_enobufs_keeps_active":
-                nexts.append(replace(s, need_enobufs_rearm=True, tail_advanced=False))
+                nexts.append(
+                    replace(
+                        s,
+                        enobufs_pending_in_cq=False,
+                        need_enobufs_rearm=True,
+                        tail_advanced=False,
+                    )
+                )
             else:
                 nexts.append(
                     replace(
                         s,
                         mshot_active=False,
+                        enobufs_pending_in_cq=False,
                         need_enobufs_rearm=True,
                         tail_advanced=False,
                     )
@@ -2605,16 +2649,8 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
                 )
             )
 
-        # 6. Lazy rearm after -ENOBUFS once tail advanced
-        if (
-            s.need_enobufs_rearm
-            and not s.mshot_active
-            and not s.closing
-            and not s.mshot_slot_freed
-            and not s.fallback_singleshot
-            and s.tail_advanced
-            and s.pbuf_in_kernel > 0
-        ):
+        # 6. Lazy rearm after -ENOBUFS
+        if can_rearm_enobufs(s):
             nexts.append(
                 replace(
                     s,
@@ -2638,7 +2674,7 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
                 nexts.append(replace(s, op_armed=True))
 
         # 8. CQE(-EOPNOTSUPP, F_MORE=0) -> downgrade to single-shot
-        if s.mshot_active and not s.mshot_slot_freed and not s.closing and not s.fallback_singleshot:
+        if s.mshot_active and not s.enobufs_pending_in_cq and not s.mshot_slot_freed and not s.closing and not s.fallback_singleshot:
             if mutation == "uring_udp_mshot_eopnotsupp_no_fallback":
                 nexts.append(
                     replace(
@@ -2689,7 +2725,7 @@ def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str]
 
         # 11. Terminal !F_MORE CQE arrives for closing slot -> safe to free slot
         if s.closing and s.mshot_active and not s.mshot_slot_freed:
-            nexts.append(replace(s, mshot_active=False, mshot_slot_freed=True))
+            nexts.append(replace(s, mshot_active=False, enobufs_pending_in_cq=False, mshot_slot_freed=True))
 
         for nxt in nexts:
             transitions += 1
@@ -2707,12 +2743,13 @@ URING_UDP_MSHOT_MUTATIONS = [
     ("uring_udp_mshot_unchecked_hdr_offset", "MshotUdpOverflowSafeHdrBounds"),
     ("uring_udp_mshot_eopnotsupp_no_fallback", "MshotUdpEopnotsuppFallbacksSingleShot"),
     ("uring_udp_mshot_close_uaf_while_more", "MshotUdpCloseQuiescesBeforeFree"),
+    ("uring_udp_mshot_delayed_enobufs_deadlock", "MshotUdpNoDelayedEnobufsDeadlock"),
 ]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 56 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 57 mutation tests")
     args = parser.parse_args()
 
     total_states = 0

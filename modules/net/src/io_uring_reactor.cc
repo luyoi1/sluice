@@ -432,6 +432,7 @@ struct PbufRingSlot {
     uint16_t                entries = 0u;
     uint16_t                mask = 0u;
     uint16_t                tail = 0u;
+    uint16_t                consumed = 0u;
     uint32_t                buf_bytes = 0u;
     std::byte*              base_addr = nullptr;
     void*                   ring_mem = nullptr;
@@ -1100,9 +1101,13 @@ struct UringState {
                     slot.generation == ms.slot_gen &&
                     (slot.flags & kSlotReadSuspended) == 0u) {
                     const PbufRingSlot* ps = find_pbuf(ms.pbuf_bgid);
-                    // Only rearm after at least one buffer has actually been replenished to PBUF_RING
-                    // since -ENOBUFS was observed (prevents 100% CPU spin livelock when ring stays empty).
-                    if (ps != nullptr && ps->tail != ms.enobufs_seen_tail) {
+                    // Rearm only if at least one buffer was replenished since -ENOBUFS was reaped
+                    // OR buffers are already available in the ring (delayed -ENOBUFS CQE reaped
+                    // after an earlier batch already replenished buffers). Since entries <= 32768 < 65536,
+                    // (tail - consumed) is exact modulo 65536 and == 0 when truly empty (0 livelock).
+                    if (ps != nullptr &&
+                        (ps->tail != ms.enobufs_seen_tail ||
+                         static_cast<uint16_t>(ps->tail - ps->consumed) > 0u)) {
                         if (submit_mshot_sqe(ring_fd, slot, cur)) {
                             ms.need_enobufs_rearm = false;
                             if (pending_enobufs_rearms > 0u) {
@@ -1121,6 +1126,13 @@ struct UringState {
             cur = next;
         }
         enobufs_rearm_head = requeue_head;
+    }
+
+    void note_pbuf_consumed(uint16_t bgid) noexcept {
+        PbufRingSlot* ps = find_pbuf(bgid);
+        if (ps != nullptr) {
+            ps->consumed = static_cast<uint16_t>(ps->consumed + 1u);
+        }
     }
 
     void replenish_orphan_pbuf(uint16_t bgid, uint16_t bid) noexcept {
@@ -1703,8 +1715,14 @@ void process_single_cqe(
         const uint16_t bid = has_buf
             ? static_cast<uint16_t>(cqe.flags >> IORING_CQE_BUFFER_SHIFT)
             : 0u;
+        if (has_buf) {
+            st.note_pbuf_consumed(req.pbuf_bgid);
+        }
 
         if (st.mshots == nullptr || ms_idx >= st.mshot_cap || !st.mshots[ms_idx].in_use) {
+            if (has_buf) {
+                st.replenish_orphan_pbuf(req.pbuf_bgid, bid);
+            }
             if (!has_more) {
                 st.free_req(req_idx);
             }
@@ -1758,7 +1776,8 @@ void process_single_cqe(
         }
 
         // RB-4: -ENOBUFS on RECV_MULTISHOT / UDP RECVMSG_MULTISHOT -> snapshot PBUF_RING tail so we
-        // only rearm after at least one buffer is replenished (preventing 100% CPU spin livelock).
+        // only rearm after at least one buffer is replenished (preventing 100% CPU spin livelock),
+        // or immediately if delayed -ENOBUFS arrives after buffers were already replenished.
         if (!is_accept && res == -ENOBUFS) {
             if (has_buf) {
                 st.replenish_orphan_pbuf(bgid, bid);
@@ -1772,6 +1791,9 @@ void process_single_cqe(
             const PbufRingSlot* ps = st.find_pbuf(bgid);
             ms.enobufs_seen_tail = (ps != nullptr) ? ps->tail : 0u;
             st.push_enobufs_rearm(ms_idx);
+            if (ps != nullptr && static_cast<uint16_t>(ps->tail - ps->consumed) > 0u) {
+                st.rearm_enobufs_mshots_for_bgid(reactor.native_kq_fd(), slots, slot_cap, bgid);
+            }
             return;
         }
 
@@ -2251,13 +2273,16 @@ void process_single_cqe(
     uint16_t res_bid = 0u;
 
     const int32_t res = cqe.res;
+    if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
+        st.note_pbuf_consumed(req.pbuf_bgid);
+    }
     if (op == nullptr) {
         if ((cqe.flags & IORING_CQE_F_MORE) != 0u && !req.notif_done) {
             req.primary_done = true;
             req.awaiting_notif = true;
             return;
         }
-        if (res >= 0 && (cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
+        if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
             st.replenish_orphan_pbuf(req.pbuf_bgid, static_cast<uint16_t>(cqe.flags >> 16u));
         }
         st.free_req(req_idx);
@@ -2891,6 +2916,7 @@ cxx::Status Reactor::register_pbuf_ring(
     ps->entries = entries;
     ps->mask = mask;
     ps->tail = entries;
+    ps->consumed = 0u;
     ps->buf_bytes = buf_bytes;
     ps->base_addr = base_addr;
     ps->ring_mem = mem;

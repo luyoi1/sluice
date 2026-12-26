@@ -580,11 +580,145 @@ void test_udp_recvmsg_multishot_pbuf() noexcept {
     std::printf("PASS: test_udp_recvmsg_multishot_pbuf\n");
 }
 
+void run_udp_delayed_enobufs_65pkt_case(const char* tier_label, const char* disable_defer_env) noexcept {
+    ScopedEnv e1("SLUICE_NET_URING_FORCE_LEGACY", nullptr);
+    ScopedEnv e2("SLUICE_NET_URING_DISABLE_DEFER", disable_defer_env);
+    ScopedEnv e3("SLUICE_NET_URING_DISABLE_COOP_TASKRUN", nullptr);
+
+    NetLoop loop;
+    CHECK(loop.init().has_value());
+    const UringCapabilities caps = loop.reactor().uring_capabilities();
+    if (!caps.is_io_uring || !caps.has_pbuf_ring || !caps.has_udp_recvmsg_multishot) {
+        CHECK(loop.shutdown().has_value());
+        return;
+    }
+
+    ProvidedBufRing<512u, 64u> ring{};
+    CHECK(ring.register_with(loop.reactor(), 1u).has_value());
+
+    UdpOptions uopts{};
+    uopts.rcvbuf = 262144;
+    auto rx1_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u), uopts);
+    auto rx2_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u), uopts);
+    auto tx_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    CHECK(rx1_exp.has_value() && rx2_exp.has_value() && tx_exp.has_value());
+    UdpSocket rx1 = std::move(*rx1_exp);
+    UdpSocket rx2 = std::move(*rx2_exp);
+    UdpSocket tx = std::move(*tx_exp);
+
+    auto addr1_exp = rx1.local_addr();
+    auto addr2_exp = rx2.local_addr();
+    CHECK(addr1_exp.has_value() && addr2_exp.has_value());
+    const SocketAddr addr1 = *addr1_exp;
+    const SocketAddr addr2 = *addr2_exp;
+
+    CancelSource stop_cs;
+    uint32_t got1 = 0u;
+    uint32_t got2 = 0u;
+    uint32_t got_probe2 = 0u;
+    bool rx1_stopped = false;
+    bool rx2_stopped = false;
+
+    auto rx1_coro = [&]() -> DetachedTask {
+        for (;;) {
+            auto r = co_await async_recv_udp_pbuf(rx1, ring.bgid(), stop_cs.token());
+            if (!r.has_value()) {
+                break;
+            }
+            CHECK(r->from_pbuf_ring);
+            ring.release_raw(r->bid);
+            ++got1;
+        }
+        rx1_stopped = true;
+    };
+
+    auto rx2_coro = [&]() -> DetachedTask {
+        for (;;) {
+            auto r = co_await async_recv_udp_pbuf(rx2, ring.bgid(), stop_cs.token());
+            if (!r.has_value()) {
+                break;
+            }
+            CHECK(r->from_pbuf_ring);
+            uint32_t tag = 0u;
+            if (r->payload_len == sizeof(tag)) {
+                std::memcpy(&tag, ring.buffer_ptr(r->bid) + r->payload_offset, sizeof(tag));
+            }
+            ring.release_raw(r->bid);
+            ++got2;
+            if (tag == 0xBEEFu) {
+                ++got_probe2;
+            }
+        }
+        rx2_stopped = true;
+    };
+
+    (void)rx1_coro();
+    (void)rx2_coro();
+    CHECK(loop.poll_once(0).has_value());
+
+    // 65-packet burst (32 + 33) against a 64-entry PBUF_RING (= kPollEventBatchSize):
+    // triggers a delayed -ENOBUFS CQE reaped AFTER batch 1 already released all 64 pbufs.
+    const uint32_t burst_tag = 0x1111u;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        auto s = tx.try_send_to(
+            Span<const std::byte>(reinterpret_cast<const std::byte*>(&burst_tag), sizeof(burst_tag)),
+            addr1);
+        CHECK(s.has_value());
+    }
+    for (uint32_t i = 0u; i < 33u; ++i) {
+        auto s = tx.try_send_to(
+            Span<const std::byte>(reinterpret_cast<const std::byte*>(&burst_tag), sizeof(burst_tag)),
+            addr2);
+        CHECK(s.has_value());
+    }
+
+    for (int iter = 0; iter < 50 && (got1 + got2) < 64u; ++iter) {
+        CHECK(loop.poll_once(5).has_value());
+    }
+    // Reap the delayed -ENOBUFS CQE in the next poll batch.
+    CHECK(loop.poll_once(5).has_value());
+    CHECK(ring.in_use() == 0u);
+
+    // Now send 10 probe packets to rx2: must receive 10/10 (0 permanent deadlock!).
+    const uint32_t probe_tag = 0xBEEFu;
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        auto s = tx.try_send_to(
+            Span<const std::byte>(reinterpret_cast<const std::byte*>(&probe_tag), sizeof(probe_tag)),
+            addr2);
+        CHECK(s.has_value());
+    }
+
+    for (int iter = 0; iter < 200 && got_probe2 < 10u; ++iter) {
+        CHECK(loop.poll_once(5).has_value());
+    }
+    CHECK(got_probe2 == 10u);
+
+    stop_cs.request_cancel();
+    for (int iter = 0; iter < 200 && (!rx1_stopped || !rx2_stopped); ++iter) {
+        CHECK(loop.poll_once(5).has_value());
+    }
+    CHECK(rx1_stopped && rx2_stopped);
+    CHECK(rx1.close().has_value());
+    CHECK(rx2.close().has_value());
+    CHECK(tx.close().has_value());
+    CHECK(ring.in_use() == 0u);
+    ring.unregister();
+    CHECK(loop.shutdown().has_value());
+    std::printf("PASS: test_udp_delayed_enobufs_65pkt (%s: got1=%u got2=%u probe=%u/10)\n",
+                tier_label, got1, got2, got_probe2);
+}
+
+void test_udp_delayed_enobufs_65pkt_no_deadlock() noexcept {
+    run_udp_delayed_enobufs_65pkt_case("Tier1-DEFER_TASKRUN", nullptr);
+    run_udp_delayed_enobufs_65pkt_case("Tier2-COOP_TASKRUN", "1");
+}
+
 } // namespace
 
 int main() {
     test_three_tier_cascade();
     test_read_fixed_and_bounds_and_quiesce();
     test_udp_recvmsg_multishot_pbuf();
+    test_udp_delayed_enobufs_65pkt_no_deadlock();
     return 0;
 }

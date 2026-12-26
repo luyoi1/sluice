@@ -4,9 +4,9 @@
 //!
 //! - **Unix (`#[cfg(unix)]`)**: uses `eventfd` (Linux) or self-pipe (macOS/BSD)
 //!   registered once on the supplied [`CqReactor`] or [`LocalCqReactor`]. When
-//!   the wake fd implements direct `poll_readable` (such as [`crate::TokioReactor`]
-//!   and all [`crate::LocalWakeFd`] implementations), the drain loop performs
-//!   zero `Box::pin` allocations per wakeup in steady state.
+//!   the wake fd implements direct `poll_readable` (such as `TokioReactor` with
+//!   `feature = "tokio"` and all [`crate::LocalWakeFd`] implementations), the
+//!   drain loop performs zero `Box::pin` allocations per wakeup in steady state.
 //! - **Non-Unix (`#[cfg(not(unix))]`)**: on Windows with `feature = "tokio"`
 //!   inside a Tokio runtime, preserves the loopback `UdpSocket` IOCP wake path;
 //!   otherwise uses the built-in pure-`std` `AsyncSignal` (Dekker `SeqCst`

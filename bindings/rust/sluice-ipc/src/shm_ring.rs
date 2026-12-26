@@ -353,7 +353,8 @@ mod posix_shm {
 }
 
 /// Creates a non-blocking `EFD_NONBLOCK | EFD_CLOEXEC` Linux `eventfd` suitable
-/// for cross-process [`ShmRing::set_wake_fds`] and [`AsyncShmRing`].
+/// for cross-process [`ShmRing::set_wake_fds`] and `AsyncShmRing` (with
+/// `feature = "tokio"`).
 #[cfg(target_os = "linux")]
 pub fn create_wake_eventfd() -> Result<RawFd> {
     let fd = unsafe {

@@ -100,21 +100,17 @@ def check_mode(work_conserving: bool, mut: Mutants) -> tuple[bool, int, int, str
 
         # --- Transitions ---
         # 1. try_acquire(tid, cost)
+        old_net = shared - debt
         for tid in (0, 1):
             for cost in COSTS:
                 own_avail = toks[tid]
                 ntoks = [t0, t1]
 
                 # Path 1: own guaranteed + weighted share
-                if own_avail >= cost:
-                    if mut.block_own_share_when_shared_empty and shared < cost:
-                        # Starvation bug: refusing own share when shared pool is empty!
-                        return (
-                            False,
-                            len(visited),
-                            edges,
-                            f"starvation freedom violated: tenant {tid} own_avail={own_avail} >= cost={cost} rejected",
-                        )
+                can_own = own_avail >= cost and not (
+                    mut.block_own_share_when_shared_empty and shared < cost
+                )
+                if can_own:
                     ntoks[tid] -= cost
                     if shared >= cost:
                         nshared = shared - cost
@@ -122,41 +118,43 @@ def check_mode(work_conserving: bool, mut: Mutants) -> tuple[bool, int, int, str
                     else:
                         deficit = cost - shared
                         nshared = 0
-                        if mut.skip_debt_accounting:
-                            return (
-                                False,
-                                len(visited),
-                                edges,
-                                f"debt conservation violated: deficit={deficit} dropped when shared={shared} < cost={cost}",
-                            )
-                        ndebt = debt + deficit
+                        ndebt = debt if mut.skip_debt_accounting else (debt + deficit)
+                    new_net = nshared - ndebt
+                    if new_net != old_net - cost:
+                        return (
+                            False,
+                            len(visited),
+                            edges,
+                            f"net token/debt conservation violated: net {old_net} - {cost} != {new_net}",
+                        )
                     enqueue((ntoks[0], ntoks[1], nshared, ndebt))
                     continue
 
                 # Path 2: work-conserving borrow
                 can_wc = work_conserving or mut.borrow_in_strict_mode
                 if can_wc and (debt == 0) and shared >= cost:
-                    if not work_conserving:
+                    ntoks[tid] = 0
+                    nshared = shared - cost
+                    ndebt = debt
+                    new_net = nshared - ndebt
+                    if new_net != old_net - cost:
                         return (
                             False,
                             len(visited),
                             edges,
-                            f"strict isolation violated: tenant {tid} borrowed in non-work-conserving mode",
+                            f"net token/debt conservation violated: net {old_net} - {cost} != {new_net}",
                         )
-                    ntoks[tid] = 0
-                    nshared = shared - cost
-                    enqueue((ntoks[0], ntoks[1], nshared, debt))
+                    enqueue((ntoks[0], ntoks[1], nshared, ndebt))
                     continue
-                if mut.allow_borrow_with_debt and work_conserving and debt > 0:
-                    # Mutant: allows borrowing even while shared_debt > 0 (overdrafting into debt)
-                    return (
-                        False,
-                        len(visited),
-                        edges,
-                        f"borrow guard violated: tenant {tid} borrowed while shared_debt={debt}",
-                    )
+                if mut.allow_borrow_with_debt and can_wc and debt > 0:
+                    # Mutant: allows work-conserving borrow to overdraft into shared_debt
+                    ntoks[tid] = 0
+                    nshared = 0
+                    ndebt = debt + cost - shared
+                    enqueue((ntoks[0], ntoks[1], nshared, ndebt))
+                    continue
 
-                # Path 3: reject (state unchanged; check starvation freedom didn't fail)
+                # Path 3: reject (state unchanged; verify starvation freedom)
                 if own_avail >= cost:
                     return (
                         False,
@@ -212,11 +210,11 @@ def check_model(mut: Mutants = Mutants()) -> tuple[bool, int, int, str]:
 
 
 MUTATIONS = [
-    ("mutate_allow_borrow_with_debt", Mutants(allow_borrow_with_debt=True), "borrow guard violated"),
+    ("mutate_allow_borrow_with_debt", Mutants(allow_borrow_with_debt=True), "shared_debt exceeded bound"),
     ("mutate_block_own_share_when_shared_empty", Mutants(block_own_share_when_shared_empty=True), "starvation freedom violated"),
-    ("mutate_skip_debt_accounting", Mutants(skip_debt_accounting=True), "debt conservation violated"),
+    ("mutate_skip_debt_accounting", Mutants(skip_debt_accounting=True), "net token/debt conservation violated"),
     ("mutate_refill_ignores_debt", Mutants(refill_ignores_debt=True), "debt failed to pay down"),
-    ("mutate_borrow_in_strict_mode", Mutants(borrow_in_strict_mode=True), "strict isolation violated"),
+    ("mutate_borrow_in_strict_mode", Mutants(borrow_in_strict_mode=True), "non-work-conserving mode incurred debt"),
     ("mutate_no_burst_cap", Mutants(no_burst_cap=True), "bucket cap violated"),
 ]
 

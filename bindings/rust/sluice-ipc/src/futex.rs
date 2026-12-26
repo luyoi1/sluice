@@ -206,11 +206,11 @@ pub(crate) mod win32_ipc {
         if bytes.is_empty() || bytes.len() > MAX_BASE_NAME_LEN {
             return None;
         }
-        if trimmed.contains("..") {
+        if trimmed.contains("..") || trimmed.ends_with('.') {
             return None;
         }
         for &c in bytes {
-            if c < 0x20 || c >= 0x80 || c == b'\\' || c == b'/' {
+            if !(0x20..0x80).contains(&c) || c == b'\\' || c == b'/' {
                 return None;
             }
         }

@@ -524,10 +524,10 @@ jobs:
         run: |
           # Dual-gate: (1) backward-compatible additive comparison vs frozen v1.0.0 GA baseline (--no-added-syms);
           # (2) exact lock comparison vs frozen SLUICE_1.10 102-symbol baseline (no added/removed/changed symbols).
-          bash tests/scripts/check_abidiff.sh --dual-gate build-abi-dbg/libsluice.so.1
+          bash tests/scripts/check_abidiff.sh --dual-gate --require-baseline build-abi-dbg/libsluice.so.1
 
   formal-and-hygiene:
-    name: Formal BFS Model Checkers (20) & Repo Hygiene
+    name: Formal BFS Model Checkers (24) & Repo Hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -551,19 +551,23 @@ jobs:
             python3 "$checker" --self-test
           done
 
-      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (11)
+      - name: Run Opt-In Module Formal BFS Checkers & Mutation Self-Tests (15)
         run: |
           for checker in \
             modules/micro/formal/check_micro_deque.py \
             modules/micro/formal/check_micro_pool_park.py \
             modules/micro/formal/check_sharded_byte_cache.py \
             modules/net/formal/check_net_op_lifecycle.py \
+            modules/net/formal/check_net_tcp_pool.py \
             modules/coro_ext/formal/check_coro_select_lifecycle.py \
             modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py \
             modules/coro_ext/formal/check_coro_scope_lifecycle.py \
             modules/coro_ext/formal/check_coro_combinators.py \
             modules/coro_ext/formal/check_coro_broadcast.py \
             modules/control/formal/check_control_fsm.py \
+            modules/control/formal/check_control_tenant_quota.py \
+            modules/control/formal/check_control_codel.py \
+            modules/control/formal/check_control_fair_quota.py \
             modules/ipc/formal/check_ipc_ring.py; do
             echo "=== Running $checker ==="
             python3 "$checker"

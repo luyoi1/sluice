@@ -232,12 +232,75 @@ void test_tcp_pool_reuse_stale_evict_gate_and_drain() {
     std::printf("  [PASS] test_tcp_pool_reuse_stale_evict_gate_and_drain\n");
 }
 
+void test_tcp_pool_zero_alloc_arena_acquire() {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    auto lres = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(lres.has_value());
+    TcpListener listener = std::move(*lres);
+    auto ep = listener.local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    DrainCoordinator drain;
+    TcpPoolConfig pcfg{};
+    pcfg.target = *ep;
+    pcfg.max_idle = 2u;
+    pcfg.drain = &drain;
+
+    TcpConnectionPool<2u> pool;
+    NET_TEST_CHECK(pool.init(loop, pcfg).has_value());
+
+    cxx::coro::CoroFramePool<2048u, 8u> frame_pool;
+
+    auto acc_fn = [&]() -> cxx::coro::ExpectedTask<TcpStream> {
+        co_return co_await listener.async_accept();
+    };
+    TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+    acc_r.start(acc_fn());
+
+    auto aq_task = pool.async_acquire(std::allocator_arg, frame_pool);
+    NET_TEST_CHECK(aq_task.valid());
+    TaskRunner<cxx::Expected<PooledTcpHandle, cxx::Error>> aq_r;
+    aq_r.start(std::move(aq_task));
+    while (!acc_r.is_done() || !aq_r.is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto srv_exp = acc_r.take_result();
+    auto h1_exp = aq_r.take_result();
+    NET_TEST_CHECK(srv_exp.has_value() && h1_exp.has_value());
+    NET_TEST_CHECK(frame_pool.in_use() == 0u);
+
+    // Return healthy -> idle, then re-acquire via arena (cache hit, 0 heap allocs).
+    NET_TEST_CHECK(pool.release_healthy(*h1_exp).has_value());
+    auto hit_task = pool.async_acquire(std::allocator_arg, frame_pool);
+    NET_TEST_CHECK(hit_task.valid());
+    auto h2_exp = drive_task(loop, std::move(hit_task));
+    NET_TEST_CHECK(h2_exp.has_value() &&
+                   h2_exp->slot_idx == h1_exp->slot_idx &&
+                   h2_exp->generation != h1_exp->generation);
+    NET_TEST_CHECK(frame_pool.in_use() == 0u);
+
+    NET_TEST_CHECK(drain.begin_drain());
+    NET_TEST_CHECK(pool.release_healthy(*h2_exp).has_value());
+    NET_TEST_CHECK(drain.is_drained());
+    NET_TEST_CHECK(pool.stats().free_count == 2u);
+
+    pool.close_all();
+    NET_TEST_CHECK(srv_exp->close().has_value());
+    NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.drain_until_idle(2000).has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_tcp_pool_zero_alloc_arena_acquire\n");
+}
+
 } // namespace
 
 int main() {
     std::printf("Running test_net_tcp_pool (backend=%s)...\n", Reactor::backend_name());
     test_keepalive_and_probe_peer_closed();
     test_tcp_pool_reuse_stale_evict_gate_and_drain();
+    test_tcp_pool_zero_alloc_arena_acquire();
     std::printf("PASS: test_net_tcp_pool\n");
     return 0;
 }

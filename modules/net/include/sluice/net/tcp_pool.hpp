@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 namespace sluice {
@@ -112,7 +113,7 @@ public:
         gate_rejections_ = 0u;
         for (std::size_t i = 0u; i < MaxConns; ++i) {
             slots_[i].state = SlotState::free_slot;
-            slots_[i].generation = 1u;
+            slots_[i].generation = next_gen(slots_[i].generation);
             slots_[i].idle_since_ns = 0u;
         }
         initialized_ = true;
@@ -121,9 +122,12 @@ public:
 
     [[nodiscard]] bool initialized() const noexcept { return initialized_; }
 
-    /// Acquires a healthy pooled TcpStream or connects a fresh one (single-reactor-thread).
+    /// Acquires a healthy pooled TcpStream or connects a fresh one using a caller-supplied
+    /// coroutine frame arena (zero heap allocation; compiles under SLUICE_CXX_FORBID_HEAP_ALLOC=1).
     /// Rejects with Error::engine_closing when DrainCoordinator is draining.
+    template <typename Arena>
     [[nodiscard]] cxx::coro::ExpectedTask<PooledTcpHandle> async_acquire(
+        std::allocator_arg_t, Arena& /*arena*/,
         cxx::coro::CancelToken cancel = {}) noexcept {
         if (!initialized_ || loop_ == nullptr || !loop_->valid()) {
             co_return cxx::Error::invalid_arg;
@@ -229,6 +233,114 @@ public:
         co_return PooledTcpHandle{free_idx, reserved_gen};
     }
 
+#if SLUICE_CXX_CORO_DEFAULT_HEAP_ENABLED
+    /// Acquires a healthy pooled TcpStream or connects a fresh one (single-reactor-thread).
+    /// Rejects with Error::engine_closing when DrainCoordinator is draining.
+    [[nodiscard]] cxx::coro::ExpectedTask<PooledTcpHandle> async_acquire(
+        cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!initialized_ || loop_ == nullptr || !loop_->valid()) {
+            co_return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            co_return cxx::Error::fork_poisoned;
+        }
+
+        DrainCoordinator::Guard guard{};
+        if (cfg_.drain != nullptr) {
+            guard = cfg_.drain->enter_guard();
+            if (!guard) {
+                ++drain_rejections_;
+                co_return cxx::Error::engine_closing;
+            }
+        }
+
+        const uint64_t now_ns = cxx::monotonic_now_ns();
+        for (std::size_t i = 0u; i < MaxConns; ++i) {
+            Slot& s = slots_[i];
+            if (s.state != SlotState::idle) {
+                continue;
+            }
+            if (cfg_.idle_timeout_ns > 0u &&
+                now_ns >= s.idle_since_ns &&
+                (now_ns - s.idle_since_ns) >= cfg_.idle_timeout_ns) {
+                evict_idle_slot(s);
+                ++idle_timeout_evictions_;
+                continue;
+            }
+            if (!s.stream.valid()) {
+                evict_idle_slot(s);
+                ++stale_evictions_;
+                continue;
+            }
+            if (cfg_.probe_on_acquire) {
+                auto pr = s.stream.probe_peer_closed();
+                if (!pr.has_value() || *pr) {
+                    evict_idle_slot(s);
+                    ++stale_evictions_;
+                    continue;
+                }
+            }
+            s.state = SlotState::checked_out;
+            s.drain_guard = std::move(guard);
+            --idle_count_;
+            ++checked_out_count_;
+            ++acquires_total_;
+            ++cache_hits_;
+            co_return PooledTcpHandle{static_cast<uint32_t>(i), s.generation};
+        }
+
+        uint32_t free_idx = kInvalidSlot;
+        for (std::size_t i = 0u; i < MaxConns; ++i) {
+            if (slots_[i].state == SlotState::free_slot) {
+                free_idx = static_cast<uint32_t>(i);
+                break;
+            }
+        }
+        if (free_idx == kInvalidSlot) {
+            co_return cxx::Error::busy;
+        }
+
+        cxx::Lease lease{};
+        if (cfg_.gate.valid() && cfg_.bytes_per_conn > 0) {
+            auto lexp = cfg_.gate.try_acquire(cfg_.lane_class, cfg_.bytes_per_conn);
+            if (!lexp) {
+                ++gate_rejections_;
+                co_return lexp.error();
+            }
+            lease = std::move(*lexp);
+        }
+
+        Slot& slot = slots_[free_idx];
+        slot.state = SlotState::checked_out;
+        slot.lease = std::move(lease);
+        slot.drain_guard = std::move(guard);
+        --free_count_;
+        ++checked_out_count_;
+        const uint32_t reserved_gen = slot.generation;
+
+        auto conn = co_await TcpStream::async_connect(*loop_, cfg_.target, cancel);
+        if (!conn) {
+            if (slot.state == SlotState::checked_out && slot.generation == reserved_gen) {
+                release_slot_to_free(slot);
+            }
+            co_return conn.error();
+        }
+
+        if (!initialized_ || slot.state != SlotState::checked_out || slot.generation != reserved_gen) {
+            (void)conn->close();
+            co_return cxx::Error::cancelled;
+        }
+
+        slot.stream = std::move(*conn);
+        if (cfg_.apply_keepalive) {
+            (void)slot.stream.set_keepalive(cfg_.keepalive);
+        }
+        ++acquires_total_;
+        ++cache_misses_;
+        co_return PooledTcpHandle{free_idx, reserved_gen};
+    }
+#endif
+
     [[nodiscard]] TcpStream* get(PooledTcpHandle h) noexcept {
         Slot* const s = resolve_checked_out(h);
         return (s != nullptr) ? &s->stream : nullptr;
@@ -245,7 +357,6 @@ public:
         if (s == nullptr) {
             return cxx::Error::invalid_arg;
         }
-        s->drain_guard.release();
         const bool draining = (cfg_.drain != nullptr && cfg_.drain->is_draining());
         if (!s->stream.valid() || draining || idle_count_ >= effective_max_idle_) {
             release_slot_to_free(*s);
@@ -256,6 +367,7 @@ public:
         s->state = SlotState::idle;
         --checked_out_count_;
         ++idle_count_;
+        s->drain_guard.release();
         return cxx::Status::ok();
     }
 
@@ -392,12 +504,12 @@ private:
     void release_slot_to_free(Slot& s) noexcept {
         (void)s.stream.close();
         (void)s.lease.reset();
-        s.drain_guard.release();
         s.idle_since_ns = 0u;
         s.generation = next_gen(s.generation);
         s.state = SlotState::free_slot;
         --checked_out_count_;
         ++free_count_;
+        s.drain_guard.release();
     }
 
     NetLoop*      loop_ = nullptr;

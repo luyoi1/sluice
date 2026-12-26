@@ -206,6 +206,79 @@ public:
         return res;
     }
 
+    [[nodiscard]] static UdpGsoGroCapabilities gso_gro_capabilities() noexcept {
+        return SocketApi::udp_gso_gro_capabilities();
+    }
+
+    [[nodiscard]] cxx::Status set_gso_segment_size(uint32_t seg_bytes) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        const cxx::Status st = SocketApi::set_udp_gso_segment_size(fd_, seg_bytes, os_err);
+        last_os_err_ = os_err;
+        return st;
+    }
+
+    [[nodiscard]] cxx::Status set_gro_max_coalesced(uint32_t max_bytes) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        const cxx::Status st = SocketApi::set_udp_gro_max_coalesced(fd_, max_bytes, os_err);
+        last_os_err_ = os_err;
+        return st;
+    }
+
+    [[nodiscard]] cxx::Expected<std::size_t, cxx::Error> try_send_gso(
+        cxx::Span<const std::byte> buf, uint32_t segment_size, SocketAddr peer) noexcept {
+        if (!valid() || !peer.valid() || (buf.data() == nullptr && buf.size() > 0u) ||
+            segment_size == 0u) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        auto res = SocketApi::send_udp_gso_nonblock(
+            fd_, buf.data(), buf.size(), segment_size, peer, os_err);
+        last_os_err_ = os_err;
+        if (res.has_value() && *res > 0u) {
+            loop_->reactor().record_bytes_written(*res);
+        }
+        return res;
+    }
+
+    [[nodiscard]] cxx::Expected<UdpGroRecvResult, cxx::Error> try_recv_gro(
+        cxx::Span<std::byte> buf) noexcept {
+        if (!valid() || (buf.data() == nullptr && buf.size() > 0u)) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        SocketAddr peer{};
+        uint32_t seg_size = 0u;
+        bool trunc = false;
+        int32_t os_err = 0;
+        auto res = SocketApi::recv_udp_gro_nonblock(
+            fd_, buf.data(), buf.size(), peer, seg_size, trunc, os_err);
+        last_os_err_ = os_err;
+        if (!res) {
+            return res.error();
+        }
+        if (*res > 0u) {
+            loop_->reactor().record_bytes_read(*res);
+        }
+        return UdpGroRecvResult{*res, seg_size, peer, trunc};
+    }
+
     [[nodiscard]] UdpRecvFromAwaiter async_recv_from(
         cxx::Span<std::byte> buf, cxx::coro::CancelToken cancel = {}) noexcept;
 

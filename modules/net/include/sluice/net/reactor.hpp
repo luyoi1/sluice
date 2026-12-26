@@ -80,6 +80,17 @@ struct SocketApi {
         NativeSocket fd, UdpBatchPacket* pkts, std::size_t max_pkts, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> sendmmsg_nonblock(
         NativeSocket fd, const UdpBatchPacket* pkts, std::size_t pkt_count, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static UdpGsoGroCapabilities udp_gso_gro_capabilities() noexcept;
+    SLUICE_NET_API static cxx::Status set_udp_gso_segment_size(
+        NativeSocket fd, uint32_t seg_bytes, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status set_udp_gro_max_coalesced(
+        NativeSocket fd, uint32_t max_bytes, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> send_udp_gso_nonblock(
+        NativeSocket fd, const void* data, std::size_t len, uint32_t segment_size,
+        SocketAddr peer, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<std::size_t, cxx::Error> recv_udp_gro_nonblock(
+        NativeSocket fd, void* buf, std::size_t cap, SocketAddr& out_peer,
+        uint32_t& out_segment_size, bool& out_truncated, int32_t& out_os_err) noexcept;
 };
 
 struct ForkGuardApi {

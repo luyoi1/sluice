@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mstcpip.h>
+#include <mswsock.h>
 
 #ifndef SIO_UDP_CONNRESET
 #  define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -13,18 +14,102 @@
 #ifndef IO_REPARSE_TAG_AF_UNIX
 #  define IO_REPARSE_TAG_AF_UNIX 0x80000023UL
 #endif
+#ifndef UDP_SEND_MSG_SIZE
+#  define UDP_SEND_MSG_SIZE 2
+#endif
+#ifndef UDP_RECV_MAX_COALESCED_SIZE
+#  define UDP_RECV_MAX_COALESCED_SIZE 3
+#endif
+#ifndef UDP_COALESCED_INFO
+#  define UDP_COALESCED_INFO 3
+#endif
+#ifndef WSAID_WSASENDMSG
+#  define WSAID_WSASENDMSG {0xa441e712, 0x754f, 0x43ca, {0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d}}
+#endif
+#ifndef WSAID_WSARECVMSG
+#  define WSAID_WSARECVMSG {0xf689d7c8, 0x6f1f, 0x436b, {0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22}}
+#endif
 
 namespace sluice {
 namespace net {
 namespace {
 
 constexpr std::size_t kMaxWin32IoChunk = 0x40000000u; // 1 GiB (fits int/ULONG cleanly)
+constexpr uint32_t    kMaxUdpPayloadBytes = 65507u;
+constexpr uint32_t    kWin32MaxGsoSegments = 512u;
+constexpr uint32_t    kWin32MaxGroBytes = 65535u;
 
 SRWLOCK  g_wsa_lock = SRWLOCK_INIT;
 uint32_t g_wsa_refcount = 0u;
 
 INIT_ONCE g_uds_probe_once = INIT_ONCE_STATIC_INIT;
 bool      g_uds_supported = false;
+
+INIT_ONCE             g_udp_gso_gro_once = INIT_ONCE_STATIC_INIT;
+UdpGsoGroCapabilities g_udp_gso_gro_caps{};
+LPFN_WSASENDMSG       g_wsa_sendmsg = nullptr;
+LPFN_WSARECVMSG       g_wsa_recvmsg = nullptr;
+
+BOOL CALLBACK probe_win32_udp_gso_gro(PINIT_ONCE /*once*/, PVOID /*param*/, PVOID* /*ctx*/) noexcept {
+    UdpGsoGroCapabilities caps{};
+    int32_t wsa_err = 0;
+    if (!detail::winsock_acquire(wsa_err)) {
+        g_udp_gso_gro_caps = caps;
+        return TRUE;
+    }
+
+    SOCKET s = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0u, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+        detail::winsock_release();
+        g_udp_gso_gro_caps = caps;
+        return TRUE;
+    }
+
+    GUID sendmsg_guid = WSAID_WSASENDMSG;
+    DWORD bytes = 0u;
+    LPFN_WSASENDMSG fn_sendmsg = nullptr;
+    if (::WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                   &sendmsg_guid, static_cast<DWORD>(sizeof(sendmsg_guid)),
+                   &fn_sendmsg, static_cast<DWORD>(sizeof(fn_sendmsg)),
+                   &bytes, nullptr, nullptr) == 0 && fn_sendmsg != nullptr) {
+        g_wsa_sendmsg = fn_sendmsg;
+    }
+
+    GUID recvmsg_guid = WSAID_WSARECVMSG;
+    bytes = 0u;
+    LPFN_WSARECVMSG fn_recvmsg = nullptr;
+    if (::WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                   &recvmsg_guid, static_cast<DWORD>(sizeof(recvmsg_guid)),
+                   &fn_recvmsg, static_cast<DWORD>(sizeof(fn_recvmsg)),
+                   &bytes, nullptr, nullptr) == 0 && fn_recvmsg != nullptr) {
+        g_wsa_recvmsg = fn_recvmsg;
+    }
+
+    if (g_wsa_sendmsg != nullptr) {
+        const DWORD seg = 1200u;
+        if (::setsockopt(s, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
+                         reinterpret_cast<const char*>(&seg),
+                         static_cast<int>(sizeof(seg))) == 0) {
+            caps.has_gso = true;
+            caps.max_gso_segments = kWin32MaxGsoSegments;
+        }
+    }
+
+    if (g_wsa_recvmsg != nullptr) {
+        const DWORD max_coal = kWin32MaxGroBytes;
+        if (::setsockopt(s, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE,
+                         reinterpret_cast<const char*>(&max_coal),
+                         static_cast<int>(sizeof(max_coal))) == 0) {
+            caps.has_gro = true;
+            caps.max_gro_bytes = kWin32MaxGroBytes;
+        }
+    }
+
+    (void)::closesocket(s);
+    detail::winsock_release();
+    g_udp_gso_gro_caps = caps;
+    return TRUE;
+}
 
 [[nodiscard]] inline SOCKET to_sock(NativeSocket s) noexcept {
     return is_valid_socket(s) ? static_cast<SOCKET>(s) : INVALID_SOCKET;
@@ -1251,6 +1336,18 @@ cxx::Status SocketApi::bind_udp(NativeSocket fd,
             return st;
         }
     }
+    if (opts.gso_segment_size > 0u) {
+        const cxx::Status st = set_udp_gso_segment_size(fd, opts.gso_segment_size, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    if (opts.gro_max_coalesced_size > 0u) {
+        const cxx::Status st = set_udp_gro_max_coalesced(fd, opts.gro_max_coalesced_size, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
     struct sockaddr_storage ss{};
     int len = 0;
     if (!detail::endpoint_to_sockaddr(local, ss, len)) {
@@ -1414,6 +1511,224 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendmmsg_nonblock(
         ++sent;
     }
     return sent;
+}
+
+UdpGsoGroCapabilities SocketApi::udp_gso_gro_capabilities() noexcept {
+    (void)::InitOnceExecuteOnce(&g_udp_gso_gro_once, &probe_win32_udp_gso_gro, nullptr, nullptr);
+    return g_udp_gso_gro_caps;
+}
+
+cxx::Status SocketApi::set_udp_gso_segment_size(
+    NativeSocket fd, uint32_t seg_bytes, int32_t& out_os_err) noexcept {
+    const SOCKET s = to_sock(fd);
+    if (s == INVALID_SOCKET || seg_bytes > kMaxUdpPayloadBytes) {
+        out_os_err = WSAEINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    const DWORD val = static_cast<DWORD>(seg_bytes);
+    if (::setsockopt(s, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
+                     reinterpret_cast<const char*>(&val),
+                     static_cast<int>(sizeof(val))) == SOCKET_ERROR) {
+        out_os_err = ::WSAGetLastError();
+        return detail::map_wsa_error(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Status SocketApi::set_udp_gro_max_coalesced(
+    NativeSocket fd, uint32_t max_bytes, int32_t& out_os_err) noexcept {
+    const SOCKET s = to_sock(fd);
+    if (s == INVALID_SOCKET || max_bytes > kWin32MaxGroBytes) {
+        out_os_err = WSAEINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    const DWORD val = static_cast<DWORD>(max_bytes);
+    if (::setsockopt(s, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE,
+                     reinterpret_cast<const char*>(&val),
+                     static_cast<int>(sizeof(val))) == SOCKET_ERROR) {
+        out_os_err = ::WSAGetLastError();
+        return detail::map_wsa_error(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::send_udp_gso_nonblock(
+    NativeSocket fd, const void* data, std::size_t len, uint32_t segment_size,
+    SocketAddr peer, int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    const SOCKET s = to_sock(fd);
+    if (s == INVALID_SOCKET || !peer.valid() || (data == nullptr && len > 0u) ||
+        segment_size == 0u || segment_size > kMaxUdpPayloadBytes) {
+        out_os_err = WSAEINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    if (len == 0u || len <= static_cast<std::size_t>(segment_size)) {
+        return sendto_nonblock(fd, data, len, peer, out_os_err);
+    }
+
+    const UdpGsoGroCapabilities caps = udp_gso_gro_capabilities();
+    if (caps.has_gso && g_wsa_sendmsg != nullptr) {
+        struct sockaddr_storage ss{};
+        int slen = 0;
+        if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
+            out_os_err = WSAEINVAL;
+            return cxx::Error::invalid_arg;
+        }
+        const std::size_t max_segs = (caps.max_gso_segments > 0u)
+                                         ? static_cast<std::size_t>(caps.max_gso_segments)
+                                         : static_cast<std::size_t>(kWin32MaxGsoSegments);
+        std::size_t max_chunk = static_cast<std::size_t>(segment_size) * max_segs;
+        if (max_chunk > static_cast<std::size_t>(kMaxUdpPayloadBytes)) {
+            max_chunk = static_cast<std::size_t>(kMaxUdpPayloadBytes);
+        }
+        std::size_t send_len = len;
+        if (send_len > max_chunk) {
+            const std::size_t aligned = max_chunk - (max_chunk % static_cast<std::size_t>(segment_size));
+            send_len = (aligned > 0u) ? aligned : static_cast<std::size_t>(segment_size);
+        }
+
+        WSABUF wb{};
+        wb.buf = const_cast<char*>(static_cast<const char*>(data));
+        wb.len = static_cast<ULONG>(send_len);
+
+        alignas(WSACMSGHDR) char cbuf[WSA_CMSG_SPACE(sizeof(DWORD))]{};
+        WSAMSG msg{};
+        msg.name = reinterpret_cast<LPSOCKADDR>(&ss);
+        msg.namelen = slen;
+        msg.lpBuffers = &wb;
+        msg.dwBufferCount = 1u;
+        msg.Control.buf = cbuf;
+        msg.Control.len = static_cast<ULONG>(sizeof(cbuf));
+        msg.dwFlags = 0u;
+
+        WSACMSGHDR* const cmsg = WSA_CMSG_FIRSTHDR(&msg);
+        if (cmsg != nullptr) {
+            cmsg->cmsg_level = IPPROTO_UDP;
+            cmsg->cmsg_type = UDP_SEND_MSG_SIZE;
+            cmsg->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+            const DWORD seg_dw = static_cast<DWORD>(segment_size);
+            std::memcpy(WSA_CMSG_DATA(cmsg), &seg_dw, sizeof(seg_dw));
+        }
+
+        DWORD bytes_sent = 0u;
+        const int rc = g_wsa_sendmsg(s, &msg, 0u, &bytes_sent, nullptr, nullptr);
+        if (rc == 0) {
+            out_os_err = 0;
+            return static_cast<std::size_t>(bytes_sent);
+        }
+        const int err = ::WSAGetLastError();
+        if (err != WSAEINVAL && err != WSAENOPROTOOPT && err != WSAEOPNOTSUPP && err != WSAEMSGSIZE) {
+            out_os_err = err;
+            return detail::map_wsa_error(err);
+        }
+        // Seamless fallback to sliced sendto_nonblock when provider rejects UDP_SEND_MSG_SIZE.
+    }
+
+    const auto* const base = static_cast<const uint8_t*>(data);
+    std::size_t total_sent = 0u;
+    while (total_sent < len) {
+        const std::size_t rem = len - total_sent;
+        const std::size_t chunk =
+            (rem > static_cast<std::size_t>(segment_size))
+                ? static_cast<std::size_t>(segment_size)
+                : rem;
+        int32_t seg_err = 0;
+        auto sr = sendto_nonblock(fd, base + total_sent, chunk, peer, seg_err);
+        if (!sr.has_value()) {
+            if (total_sent > 0u && sr.error() == cxx::Error::busy) {
+                out_os_err = 0;
+                return total_sent;
+            }
+            out_os_err = seg_err;
+            return sr.error();
+        }
+        total_sent += *sr;
+        if (*sr < chunk) {
+            break;
+        }
+    }
+    out_os_err = 0;
+    return total_sent;
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::recv_udp_gro_nonblock(
+    NativeSocket fd, void* buf, std::size_t cap, SocketAddr& out_peer,
+    uint32_t& out_segment_size, bool& out_truncated, int32_t& out_os_err) noexcept {
+    out_peer = SocketAddr{};
+    out_segment_size = 0u;
+    out_truncated = false;
+    out_os_err = 0;
+    const SOCKET s = to_sock(fd);
+    if (s == INVALID_SOCKET || (buf == nullptr && cap > 0u)) {
+        out_os_err = WSAEINVAL;
+        return cxx::Error::invalid_arg;
+    }
+
+    const UdpGsoGroCapabilities caps = udp_gso_gro_capabilities();
+    if (caps.has_gro && g_wsa_recvmsg != nullptr) {
+        char dummy = 0;
+        const std::size_t chunk = (cap > kMaxWin32IoChunk) ? kMaxWin32IoChunk : cap;
+        WSABUF wb{};
+        wb.buf = (buf != nullptr) ? static_cast<char*>(buf) : &dummy;
+        wb.len = static_cast<ULONG>(chunk);
+
+        struct sockaddr_storage ss{};
+        alignas(WSACMSGHDR) char cbuf[WSA_CMSG_SPACE(sizeof(DWORD)) + 64u]{};
+        WSAMSG msg{};
+        msg.name = reinterpret_cast<LPSOCKADDR>(&ss);
+        msg.namelen = static_cast<INT>(sizeof(ss));
+        msg.lpBuffers = &wb;
+        msg.dwBufferCount = 1u;
+        msg.Control.buf = cbuf;
+        msg.Control.len = static_cast<ULONG>(sizeof(cbuf));
+        msg.dwFlags = 0u;
+
+        DWORD bytes_recvd = 0u;
+        const int rc = g_wsa_recvmsg(s, &msg, &bytes_recvd, nullptr, nullptr);
+        if (rc == 0) {
+            out_os_err = 0;
+            out_truncated = (msg.dwFlags & MSG_PARTIAL) != 0u;
+            (void)detail::sockaddr_to_endpoint(ss, static_cast<int>(msg.namelen), out_peer);
+
+            DWORD coal_seg = 0u;
+            for (WSACMSGHDR* cmsg = WSA_CMSG_FIRSTHDR(&msg);
+                 cmsg != nullptr;
+                 cmsg = WSA_CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == IPPROTO_UDP &&
+                    cmsg->cmsg_type == UDP_COALESCED_INFO &&
+                    cmsg->cmsg_len >= WSA_CMSG_LEN(sizeof(DWORD))) {
+                    std::memcpy(&coal_seg, WSA_CMSG_DATA(cmsg), sizeof(coal_seg));
+                    break;
+                }
+            }
+            out_segment_size = (coal_seg > 0u)
+                                   ? static_cast<uint32_t>(coal_seg)
+                                   : static_cast<uint32_t>(bytes_recvd);
+            return static_cast<std::size_t>(bytes_recvd);
+        }
+        const int err = ::WSAGetLastError();
+        if (err == WSAEMSGSIZE) {
+            out_os_err = 0;
+            out_truncated = true;
+            (void)detail::sockaddr_to_endpoint(ss, static_cast<int>(msg.namelen), out_peer);
+            const std::size_t got = (bytes_recvd > 0u) ? static_cast<std::size_t>(bytes_recvd) : chunk;
+            out_segment_size = static_cast<uint32_t>((got > 0xFFFFFFFFu) ? 0xFFFFFFFFu : got);
+            return got;
+        }
+        if (err != WSAEINVAL && err != WSAENOPROTOOPT && err != WSAEOPNOTSUPP) {
+            out_os_err = err;
+            return detail::map_wsa_error(err);
+        }
+    }
+
+    auto rr = recvfrom_nonblock(fd, buf, cap, out_peer, out_truncated, out_os_err);
+    if (!rr.has_value()) {
+        return rr.error();
+    }
+    out_segment_size = static_cast<uint32_t>((*rr > 0xFFFFFFFFu) ? 0xFFFFFFFFu : *rr);
+    return *rr;
 }
 
 } // namespace net

@@ -271,17 +271,33 @@ struct UdsListenOptions {
 };
 
 struct UdpOptions {
-    bool    reuse_addr = false;
-    bool    reuse_port = false;
-    bool    ipv6_only = true; // Applied via IPV6_V6ONLY on AF_INET6 sockets
-    int32_t rcvbuf = 0;       // > 0 applies SO_RCVBUF
-    int32_t sndbuf = 0;       // > 0 applies SO_SNDBUF
+    bool     reuse_addr = false;
+    bool     reuse_port = false;
+    bool     ipv6_only = true;           // Applied via IPV6_V6ONLY on AF_INET6 sockets
+    int32_t  rcvbuf = 0;                 // > 0 applies SO_RCVBUF
+    int32_t  sndbuf = 0;                 // > 0 applies SO_SNDBUF
+    uint32_t gso_segment_size = 0u;      // > 0 applies UDP_SEND_MSG_SIZE / UDP_SEGMENT on bind
+    uint32_t gro_max_coalesced_size = 0u;// > 0 applies UDP_RECV_MAX_COALESCED_SIZE / UDP_GRO on bind
+};
+
+struct UdpGsoGroCapabilities {
+    bool     has_gso = false; // Win32 UDP_SEND_MSG_SIZE / Linux UDP_SEGMENT
+    bool     has_gro = false; // Win32 UDP_RECV_MAX_COALESCED_SIZE / Linux UDP_GRO
+    uint32_t max_gso_segments = 0u;
+    uint32_t max_gro_bytes = 0u;
 };
 
 struct UdpRecvResult {
     std::size_t bytes = 0u;
     SocketAddr  peer{};
     bool        truncated = false; // True if kernel set MSG_TRUNC
+};
+
+struct UdpGroRecvResult {
+    std::size_t bytes = 0u;
+    uint32_t    segment_size = 0u; // Single-datagram stride inside coalesced buffer
+    SocketAddr  peer{};
+    bool        truncated = false;
 };
 
 inline constexpr std::size_t kMaxUdpBatch = 32u;

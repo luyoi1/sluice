@@ -13,6 +13,19 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#if defined(__linux__)
+#  include <netinet/udp.h>
+#  include <pthread.h>
+#  ifndef SOL_UDP
+#    define SOL_UDP 17
+#  endif
+#  ifndef UDP_SEGMENT
+#    define UDP_SEGMENT 103
+#  endif
+#  ifndef UDP_GRO
+#    define UDP_GRO 104
+#  endif
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -1372,6 +1385,18 @@ cxx::Status SocketApi::bind_udp(int32_t fd,
             return st;
         }
     }
+    if (opts.gso_segment_size > 0u) {
+        const cxx::Status st = set_udp_gso_segment_size(fd, opts.gso_segment_size, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
+    if (opts.gro_max_coalesced_size > 0u) {
+        const cxx::Status st = set_udp_gro_max_coalesced(fd, opts.gro_max_coalesced_size, out_os_err);
+        if (!st) {
+            return st;
+        }
+    }
     struct sockaddr_storage ss{};
     socklen_t len = 0;
     if (!detail::endpoint_to_sockaddr(local, ss, len)) {
@@ -1608,6 +1633,253 @@ cxx::Expected<std::size_t, cxx::Error> SocketApi::sendmmsg_nonblock(
     }
     return sent;
 #endif
+}
+
+#if defined(__linux__)
+namespace {
+pthread_once_t        g_linux_udp_gso_gro_once = PTHREAD_ONCE_INIT;
+UdpGsoGroCapabilities g_linux_udp_gso_gro_caps{};
+
+void probe_linux_udp_gso_gro() noexcept {
+    UdpGsoGroCapabilities caps{};
+    const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
+    if (s < 0) {
+        g_linux_udp_gso_gro_caps = caps;
+        return;
+    }
+    const int seg = 1200;
+    if (::setsockopt(s, SOL_UDP, UDP_SEGMENT, &seg, sizeof(seg)) == 0) {
+        caps.has_gso = true;
+        caps.max_gso_segments = 64u;
+    }
+    const int gro = 1;
+    if (::setsockopt(s, SOL_UDP, UDP_GRO, &gro, sizeof(gro)) == 0) {
+        caps.has_gro = true;
+        caps.max_gro_bytes = 65536u;
+    }
+    (void)::close(s);
+    g_linux_udp_gso_gro_caps = caps;
+}
+} // namespace
+#endif
+
+UdpGsoGroCapabilities SocketApi::udp_gso_gro_capabilities() noexcept {
+#if defined(__linux__)
+    (void)::pthread_once(&g_linux_udp_gso_gro_once, &probe_linux_udp_gso_gro);
+    return g_linux_udp_gso_gro_caps;
+#else
+    return UdpGsoGroCapabilities{};
+#endif
+}
+
+cxx::Status SocketApi::set_udp_gso_segment_size(
+    int32_t fd, uint32_t seg_bytes, int32_t& out_os_err) noexcept {
+    if (fd < 0 || seg_bytes > 65507u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+#if defined(__linux__)
+    const int val = static_cast<int>(seg_bytes);
+    if (::setsockopt(fd, SOL_UDP, UDP_SEGMENT, &val, sizeof(val)) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+#else
+    out_os_err = ENOPROTOOPT;
+    return cxx::Error::invalid_arg;
+#endif
+}
+
+cxx::Status SocketApi::set_udp_gro_max_coalesced(
+    int32_t fd, uint32_t max_bytes, int32_t& out_os_err) noexcept {
+    if (fd < 0) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+#if defined(__linux__)
+    const int val = (max_bytes > 0u) ? 1 : 0;
+    if (::setsockopt(fd, SOL_UDP, UDP_GRO, &val, sizeof(val)) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    out_os_err = 0;
+    return cxx::Status::ok();
+#else
+    (void)max_bytes;
+    out_os_err = ENOPROTOOPT;
+    return cxx::Error::invalid_arg;
+#endif
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::send_udp_gso_nonblock(
+    int32_t fd, const void* data, std::size_t len, uint32_t segment_size,
+    SocketAddr peer, int32_t& out_os_err) noexcept {
+    out_os_err = 0;
+    if (fd < 0 || !peer.valid() || (data == nullptr && len > 0u) ||
+        segment_size == 0u || segment_size > 65507u) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+    if (len == 0u || len <= static_cast<std::size_t>(segment_size)) {
+        return sendto_nonblock(fd, data, len, peer, out_os_err);
+    }
+
+#if defined(__linux__)
+    const UdpGsoGroCapabilities caps = udp_gso_gro_capabilities();
+    if (caps.has_gso) {
+        struct sockaddr_storage ss{};
+        socklen_t slen = 0;
+        if (!detail::endpoint_to_sockaddr(peer, ss, slen)) {
+            out_os_err = EINVAL;
+            return cxx::Error::invalid_arg;
+        }
+        constexpr std::size_t kMaxUdpGsoPayload = 65507u;
+        const std::size_t max_segs = (caps.max_gso_segments > 0u) ? caps.max_gso_segments : 64u;
+        std::size_t max_chunk = static_cast<std::size_t>(segment_size) * max_segs;
+        if (max_chunk > kMaxUdpGsoPayload) {
+            max_chunk = kMaxUdpGsoPayload;
+        }
+        std::size_t send_len = len;
+        if (send_len > max_chunk) {
+            const std::size_t aligned = max_chunk - (max_chunk % static_cast<std::size_t>(segment_size));
+            send_len = (aligned > 0u) ? aligned : static_cast<std::size_t>(segment_size);
+        }
+
+        struct iovec iov{};
+        iov.iov_base = const_cast<void*>(data);
+        iov.iov_len = send_len;
+
+        alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(uint16_t))]{};
+        struct msghdr msg{};
+        msg.msg_name = &ss;
+        msg.msg_namelen = slen;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1u;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        struct cmsghdr* const cmsg = CMSG_FIRSTHDR(&msg);
+        if (cmsg != nullptr) {
+            cmsg->cmsg_level = SOL_UDP;
+            cmsg->cmsg_type = UDP_SEGMENT;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+            const uint16_t seg_u16 = static_cast<uint16_t>(segment_size);
+            std::memcpy(CMSG_DATA(cmsg), &seg_u16, sizeof(seg_u16));
+        }
+
+        ssize_t n = -1;
+        do {
+            n = ::sendmsg(fd, &msg, detail::kSendNoSignalFlags);
+        } while (n < 0 && errno == EINTR);
+        if (n >= 0) {
+            out_os_err = 0;
+            return static_cast<std::size_t>(n);
+        }
+        const int err = errno;
+        if (err != EIO && err != EINVAL && err != ENOPROTOOPT && err != EOPNOTSUPP) {
+            out_os_err = err;
+            return detail::map_posix_errno(err);
+        }
+        // Seamless fallback to sliced sendto_nonblock when NIC/driver rejects UDP_SEGMENT.
+    }
+#endif
+
+    const auto* const base = static_cast<const uint8_t*>(data);
+    std::size_t total_sent = 0u;
+    while (total_sent < len) {
+        const std::size_t rem = len - total_sent;
+        const std::size_t chunk =
+            (rem > static_cast<std::size_t>(segment_size))
+                ? static_cast<std::size_t>(segment_size)
+                : rem;
+        int32_t seg_err = 0;
+        auto sr = sendto_nonblock(fd, base + total_sent, chunk, peer, seg_err);
+        if (!sr.has_value()) {
+            if (total_sent > 0u && sr.error() == cxx::Error::busy) {
+                out_os_err = 0;
+                return total_sent;
+            }
+            out_os_err = seg_err;
+            return sr.error();
+        }
+        total_sent += *sr;
+        if (*sr < chunk) {
+            break;
+        }
+    }
+    out_os_err = 0;
+    return total_sent;
+}
+
+cxx::Expected<std::size_t, cxx::Error> SocketApi::recv_udp_gro_nonblock(
+    int32_t fd, void* buf, std::size_t cap, SocketAddr& out_peer,
+    uint32_t& out_segment_size, bool& out_truncated, int32_t& out_os_err) noexcept {
+    out_peer = SocketAddr{};
+    out_segment_size = 0u;
+    out_truncated = false;
+    out_os_err = 0;
+    if (fd < 0 || (buf == nullptr && cap > 0u)) {
+        out_os_err = EINVAL;
+        return cxx::Error::invalid_arg;
+    }
+
+#if defined(__linux__)
+    if (udp_gso_gro_capabilities().has_gro) {
+        uint8_t dummy = 0u;
+        struct sockaddr_storage ss{};
+        struct iovec iov{};
+        iov.iov_base = (cap > 0u) ? buf : static_cast<void*>(&dummy);
+        iov.iov_len = cap;
+
+        alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(uint16_t)) + 64u]{};
+        struct msghdr msg{};
+        msg.msg_name = &ss;
+        msg.msg_namelen = static_cast<socklen_t>(sizeof(ss));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1u;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        ssize_t n = -1;
+        do {
+            n = ::recvmsg(fd, &msg, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+        out_os_err = 0;
+        out_truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+        (void)detail::sockaddr_to_endpoint(ss, msg.msg_namelen, out_peer);
+
+        uint16_t gro_seg = 0u;
+        for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+             cmsg != nullptr;
+             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_UDP &&
+                cmsg->cmsg_type == UDP_GRO &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(uint16_t))) {
+                std::memcpy(&gro_seg, CMSG_DATA(cmsg), sizeof(gro_seg));
+                break;
+            }
+        }
+        const std::size_t bytes = static_cast<std::size_t>(n);
+        out_segment_size =
+            (gro_seg > 0u)
+                ? static_cast<uint32_t>(gro_seg)
+                : static_cast<uint32_t>((bytes > 0xFFFFFFFFu) ? 0xFFFFFFFFu : bytes);
+        return bytes;
+    }
+#endif
+
+    auto rr = recvfrom_nonblock(fd, buf, cap, out_peer, out_truncated, out_os_err);
+    if (!rr.has_value()) {
+        return rr.error();
+    }
+    out_segment_size = static_cast<uint32_t>((*rr > 0xFFFFFFFFu) ? 0xFFFFFFFFu : *rr);
+    return *rr;
 }
 
 ReactorBackendKind Reactor::backend_kind() noexcept {

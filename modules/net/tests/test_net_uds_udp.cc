@@ -902,11 +902,110 @@ void test_uds_scm_rights_fd_passing() noexcept {
 }
 #endif
 
+void test_udp_gso_gro_and_fallback() noexcept {
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init().has_value());
+
+    const UdpGsoGroCapabilities caps = UdpSocket::gso_gro_capabilities();
+    // Calling a second time must return identical cached capabilities.
+    const UdpGsoGroCapabilities caps2 = SocketApi::udp_gso_gro_capabilities();
+    NET_TEST_CHECK(caps.has_gso == caps2.has_gso && caps.has_gro == caps2.has_gro &&
+                   caps.max_gso_segments == caps2.max_gso_segments &&
+                   caps.max_gro_bytes == caps2.max_gro_bytes);
+
+    UdpOptions rx_opts{};
+    rx_opts.rcvbuf = 262144;
+    if (caps.has_gro && caps.max_gro_bytes > 0u) {
+        rx_opts.gro_max_coalesced_size = caps.max_gro_bytes;
+    }
+    auto rx_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u), rx_opts);
+    auto tx_exp = UdpSocket::bind(loop, SocketAddr::loopback_v4(0u));
+    NET_TEST_CHECK(rx_exp.has_value() && tx_exp.has_value());
+    UdpSocket rx = std::move(*rx_exp);
+    UdpSocket tx = std::move(*tx_exp);
+
+    auto rx_addr_exp = rx.local_addr();
+    auto tx_addr_exp = tx.local_addr();
+    NET_TEST_CHECK(rx_addr_exp.has_value() && tx_addr_exp.has_value());
+    const SocketAddr rx_addr = *rx_addr_exp;
+    const SocketAddr tx_addr = *tx_addr_exp;
+
+    // Parameter validation: segment_size == 0 or nullptr with len > 0 must return invalid_arg.
+    {
+        std::byte tmp[64]{};
+        auto bad0 = tx.try_send_gso(cxx::Span<const std::byte>(tmp, sizeof(tmp)), 0u, rx_addr);
+        NET_TEST_CHECK(!bad0.has_value() && bad0.error() == cxx::Error::invalid_arg);
+
+        int32_t os_err = 0;
+        auto bad_ptr = SocketApi::send_udp_gso_nonblock(
+            tx.native_fd(), nullptr, 16u, 16u, rx_addr, os_err);
+        NET_TEST_CHECK(!bad_ptr.has_value() && bad_ptr.error() == cxx::Error::invalid_arg);
+
+        SocketAddr peer{};
+        uint32_t seg_sz = 0u;
+        bool trunc = false;
+        os_err = 0;
+        auto bad_rx = SocketApi::recv_udp_gro_nonblock(
+            rx.native_fd(), nullptr, 16u, peer, seg_sz, trunc, os_err);
+        NET_TEST_CHECK(!bad_rx.has_value() && bad_rx.error() == cxx::Error::invalid_arg);
+    }
+
+    // Send 4 segments of 256B = 1024B via try_send_gso (uses kernel GSO when supported,
+    // or seamlessly falls back to sliced sendto_nonblock when unsupported).
+    constexpr uint32_t kSegSize = 256u;
+    constexpr std::size_t kNumSegs = 4u;
+    constexpr std::size_t kTotalBytes = kSegSize * kNumSegs;
+    std::byte tx_buf[kTotalBytes]{};
+    for (std::size_t s = 0u; s < kNumSegs; ++s) {
+        std::memset(tx_buf + s * kSegSize, static_cast<int>(0x10u + s), kSegSize);
+    }
+
+    auto sent_exp = tx.try_send_gso(cxx::Span<const std::byte>(tx_buf, kTotalBytes), kSegSize, rx_addr);
+    NET_TEST_CHECK(sent_exp.has_value() && *sent_exp == kTotalBytes);
+
+    // Receive all 1024B via try_recv_gro (may arrive coalesced in 1 call or across <= 4 calls).
+    std::byte rx_accum[kTotalBytes]{};
+    std::size_t rx_total = 0u;
+    std::byte rx_scratch[4096]{};
+    for (int iter = 0; iter < 200 && rx_total < kTotalBytes; ++iter) {
+        auto rr = rx.try_recv_gro(cxx::Span<std::byte>(rx_scratch, sizeof(rx_scratch)));
+        if (rr.has_value()) {
+            NET_TEST_CHECK(!rr->truncated);
+            NET_TEST_CHECK(rr->peer.is_v4() && rr->peer.port == tx_addr.port);
+            NET_TEST_CHECK(rr->bytes > 0u && rr->segment_size > 0u);
+            NET_TEST_CHECK(rr->segment_size <= rr->bytes);
+            NET_TEST_CHECK(rx_total + rr->bytes <= kTotalBytes);
+            std::memcpy(rx_accum + rx_total, rx_scratch, rr->bytes);
+            rx_total += rr->bytes;
+        } else {
+            NET_TEST_CHECK(rr.error() == cxx::Error::busy);
+            (void)loop.poll_once(5);
+        }
+    }
+    NET_TEST_CHECK(rx_total == kTotalBytes);
+    NET_TEST_CHECK(std::memcmp(rx_accum, tx_buf, kTotalBytes) == 0);
+
+    // Explicitly toggle socket-level GSO/GRO options when supported.
+    if (caps.has_gso) {
+        NET_TEST_CHECK(tx.set_gso_segment_size(kSegSize).has_value());
+        NET_TEST_CHECK(tx.set_gso_segment_size(0u).has_value());
+    }
+    if (caps.has_gro && caps.max_gro_bytes > 0u) {
+        NET_TEST_CHECK(rx.set_gro_max_coalesced(caps.max_gro_bytes).has_value());
+        NET_TEST_CHECK(rx.set_gro_max_coalesced(0u).has_value());
+    }
+
+    NET_TEST_CHECK(tx.close().has_value());
+    NET_TEST_CHECK(rx.close().has_value());
+    NET_TEST_CHECK(loop.shutdown().has_value());
+}
+
 } // namespace
 
 int main() {
     test_unix_address_validation();
     test_udp_nullptr_bounds_checks();
+    test_udp_gso_gro_and_fallback();
 #if !defined(_WIN32)
     test_uds_inode_replacement_no_misdelete();
     test_uds_scm_rights_fd_passing();

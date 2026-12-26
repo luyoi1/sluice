@@ -19,10 +19,15 @@ in v1.2.0 (M-01, M-02, M-06):
   4. rotating_find_parked_worker_exhaustive:
        Bit-exact verification of multi-word 64-bit rotating find_parked_worker
        (start_hint) across 1..256 workers (no bit-0 stampede, no OOB index).
+  5. numa_local_preferred_wake_and_fallback:
+       Exhaustive BFS + multi-word mask verification of NUMA-local-first
+       worker wakeup (node_worker_mask[node][4]) with mandatory global fallback
+       (zero lost wakeups, local preference honored, exact bit clear, rotating
+       local-node scan).
 
 Supports:
-  - Default mode: runs all 4 scenarios under strict invariant & deadlock checks.
-  - --self-test: runs all 10 mandatory mutations and asserts exact [ERR_*] tags.
+  - Default mode: runs all 5 scenarios under strict invariant & deadlock checks.
+  - --self-test: runs all 14 mandatory mutations and asserts exact [ERR_*] tags.
   - --run-self-test: runs both normal exhaustive BFS and --self-test.
 """
 
@@ -933,6 +938,320 @@ def run_sharded_api_close_bfs(mutation: str = "", max_states: int = 100_000) -> 
 
 
 # =============================================================================
+# Scenario 5: NUMA-Local Preferred Wakeup & Mandatory Global Fallback
+# =============================================================================
+
+@dataclass(**_DC_KW)
+class NumaWakeState:
+    # 4 workers across 2 NUMA nodes: Node 0 = {w0, w1}, Node 1 = {w2, w3}
+    # w0 is the producer on Node 0; w1 (local), w2 & w3 (remote) can be PARKED/NOTIFIED/ACTIVE
+    worker_pc: Tuple[str, str, str, str]  # ACTIVE, PARKED, NOTIFIED, DONE
+    parked_mask: int
+    deque_work: int
+    prod_pc: str  # IDLE, PUSHED_DEQUE, DONE
+    total_executed: int
+    last_woken: int  # -1 or worker id
+
+
+NUMA_NODE_MASKS = (0b0011, 0b1100)
+
+
+def _find_parked_numa_rotating(
+    parked_words: Tuple[int, ...],
+    worker_count: int,
+    start_hint: int,
+    preferred_node: int,
+    node_masks: Tuple[Tuple[int, ...], ...],
+    mutation: str = "",
+) -> int:
+    nwords = (worker_count + 63) >> 6
+    full64 = (1 << 64) - 1
+
+    def scan_with_filter(fmask: Optional[Tuple[int, ...]], allow_rotation: bool) -> int:
+        if not allow_rotation:
+            for wi in range(nwords):
+                m = parked_words[wi] & (fmask[wi] if fmask is not None else full64)
+                if m != 0:
+                    w = (wi << 6) + ctz64_nz(m)
+                    if w < worker_count:
+                        return w
+            return worker_count
+
+        start = start_hint % worker_count
+        start_wi = start >> 6
+        start_bit = start & 63
+
+        m = (
+            parked_words[start_wi]
+            & (fmask[start_wi] if fmask is not None else full64)
+            & ((full64 << start_bit) & full64)
+        )
+        if m != 0:
+            w = (start_wi << 6) + ctz64_nz(m)
+            if w < worker_count:
+                return w
+
+        for step in range(1, nwords):
+            wi = (start_wi + step) % nwords
+            m = parked_words[wi] & (fmask[wi] if fmask is not None else full64)
+            if m != 0:
+                w = (wi << 6) + ctz64_nz(m)
+                if w < worker_count:
+                    return w
+
+        if start_bit > 0:
+            low_mask = (1 << start_bit) - 1
+            m = (
+                parked_words[start_wi]
+                & (fmask[start_wi] if fmask is not None else full64)
+                & low_mask
+            )
+            if m != 0:
+                w = (start_wi << 6) + ctz64_nz(m)
+                if w < worker_count:
+                    return w
+        return worker_count
+
+    if 0 <= preferred_node < len(node_masks):
+        allow_rot = mutation != "mut_numa_find_parked_no_local_rotation"
+        local_w = scan_with_filter(node_masks[preferred_node], allow_rot)
+        if local_w < worker_count:
+            return local_w
+
+    if mutation == "mut_numa_wake_no_remote_fallback":
+        return worker_count
+
+    return scan_with_filter(None, True)
+
+
+def _numa_wake_one(s: NumaWakeState, preferred_w: int, mutation: str) -> NumaWakeState:
+    pref_node = 0 if preferred_w < 2 else 1
+    local_mask = s.parked_mask & NUMA_NODE_MASKS[pref_node]
+
+    target = -1
+    if mutation == "mut_numa_wake_ignores_local_preference":
+        # BUG: scan remote node first, ignoring local-node preference
+        remote_mask = s.parked_mask & NUMA_NODE_MASKS[1 - pref_node]
+        if remote_mask != 0:
+            target = ctz64_nz(remote_mask)
+        elif local_mask != 0:
+            target = ctz64_nz(local_mask)
+    else:
+        if local_mask != 0:
+            target = ctz64_nz(local_mask)
+        elif mutation != "mut_numa_wake_no_remote_fallback" and s.parked_mask != 0:
+            target = ctz64_nz(s.parked_mask)
+
+    if target < 0:
+        return replace(s, last_woken=-1)
+
+    if local_mask != 0 and ((NUMA_NODE_MASKS[pref_node] >> target) & 1) == 0:
+        raise InvariantViolation(
+            "ERR_NUMA_REMOTE_WAKE_WHEN_LOCAL_PARKED",
+            f"woke remote worker {target} while local mask={local_mask:#x} was non-zero",
+        )
+
+    bit = 1 << target
+    if mutation == "mut_numa_wake_wrong_bit_clear":
+        # BUG: clear wrong bit (target ^ 1) instead of target's bit
+        clear_bit = 1 << (target ^ 1)
+    else:
+        clear_bit = bit
+
+    if (s.parked_mask & clear_bit) == 0 or clear_bit != bit:
+        raise InvariantViolation(
+            "ERR_NUMA_MASK_CORRUPTION",
+            f"cleared bit {clear_bit:#x} while waking target={target} (mask={s.parked_mask:#x})",
+        )
+
+    new_mask = s.parked_mask & ~clear_bit
+    pcs = list(s.worker_pc)
+    if pcs[target] == "PARKED":
+        pcs[target] = "NOTIFIED"
+    return replace(
+        s,
+        worker_pc=(pcs[0], pcs[1], pcs[2], pcs[3]),
+        parked_mask=new_mask,
+        last_woken=target,
+    )
+
+
+def _numa_wake_invariants(s: NumaWakeState) -> None:
+    if s.total_executed > 1:
+        raise InvariantViolation("ERR_OVER_EXECUTE", f"exec={s.total_executed} > 1")
+    # Every bit set in parked_mask must correspond to a PARKED worker
+    for i in range(4):
+        bit_set = ((s.parked_mask >> i) & 1) != 0
+        if bit_set and s.worker_pc[i] != "PARKED":
+            raise InvariantViolation(
+                "ERR_NUMA_MASK_CORRUPTION",
+                f"worker {i} has parked_mask bit set while pc={s.worker_pc[i]}",
+            )
+    # Lost wakeup check: producer finished, work still in deque, all workers parked or done
+    if s.prod_pc == "DONE" and s.deque_work > 0:
+        if all(pc in ("PARKED", "DONE") for pc in s.worker_pc):
+            raise InvariantViolation(
+                "ERR_NUMA_LOST_WAKEUP",
+                f"unexecuted work={s.deque_work} with all workers parked/done: {s.worker_pc}",
+            )
+
+
+def _numa_wake_next(s: NumaWakeState, mutation: str) -> List[NumaWakeState]:
+    out: List[NumaWakeState] = []
+
+    if s.prod_pc == "IDLE":
+        out.append(replace(s, deque_work=s.deque_work + 1, prod_pc="PUSHED_DEQUE"))
+    elif s.prod_pc == "PUSHED_DEQUE":
+        ns = _numa_wake_one(s, 0, mutation)
+        # Producer w0 finishes its own local work and exits/parks (modeling w0 busy/done)
+        pcs = list(ns.worker_pc)
+        pcs[0] = "DONE"
+        out.append(
+            replace(
+                ns,
+                worker_pc=(pcs[0], pcs[1], pcs[2], pcs[3]),
+                prod_pc="DONE",
+            )
+        )
+
+    for i in (1, 2, 3):
+        pc = s.worker_pc[i]
+        pcs = list(s.worker_pc)
+        if pc == "ACTIVE":
+            if s.deque_work > 0:
+                pcs[i] = "DONE"
+                out.append(
+                    replace(
+                        s,
+                        worker_pc=(pcs[0], pcs[1], pcs[2], pcs[3]),
+                        deque_work=s.deque_work - 1,
+                        total_executed=s.total_executed + 1,
+                    )
+                )
+            else:
+                # Worker transitions to PARKED
+                pcs[i] = "PARKED"
+                out.append(
+                    replace(
+                        s,
+                        worker_pc=(pcs[0], pcs[1], pcs[2], pcs[3]),
+                        parked_mask=s.parked_mask | (1 << i),
+                    )
+                )
+        elif pc == "NOTIFIED":
+            pcs[i] = "ACTIVE"
+            out.append(replace(s, worker_pc=(pcs[0], pcs[1], pcs[2], pcs[3])))
+
+    return out
+
+
+def run_numa_local_wake_bfs(mutation: str = "", max_states: int = 100_000) -> int:
+    total = 0
+
+    # Part A: Exhaustive BFS over 2-node 4-worker wakeup & fallback interleavings
+    inits = [
+        # Case 1: Both local sibling w1 and remote w2,w3 parked -> MUST prefer local w1
+        NumaWakeState(
+            worker_pc=("ACTIVE", "PARKED", "PARKED", "PARKED"),
+            parked_mask=(1 << 1) | (1 << 2) | (1 << 3),
+            deque_work=0,
+            prod_pc="IDLE",
+            total_executed=0,
+            last_woken=-1,
+        ),
+        # Case 2: Local sibling w1 already DONE/unavailable, remote w2,w3 parked -> MUST fall back to remote
+        NumaWakeState(
+            worker_pc=("ACTIVE", "DONE", "PARKED", "PARKED"),
+            parked_mask=(1 << 2) | (1 << 3),
+            deque_work=0,
+            prod_pc="IDLE",
+            total_executed=0,
+            last_woken=-1,
+        ),
+        # Case 3: Concurrent parking race: w1 active->parking, w2 parked, w3 active->parking
+        NumaWakeState(
+            worker_pc=("ACTIVE", "ACTIVE", "PARKED", "ACTIVE"),
+            parked_mask=(1 << 2),
+            deque_work=0,
+            prod_pc="IDLE",
+            total_executed=0,
+            last_woken=-1,
+        ),
+    ]
+    for init in inits:
+        visited = {init}
+        q: deque[NumaWakeState] = deque([init])
+        while q:
+            s = q.popleft()
+            _numa_wake_invariants(s)
+            for ns in _numa_wake_next(s, mutation):
+                if ns not in visited:
+                    if len(visited) >= max_states:
+                        raise RuntimeError("State budget exceeded in numa_local_wake")
+                    visited.add(ns)
+                    q.append(ns)
+        total += len(visited)
+
+    # Part B: Exhaustive rotating local-mask + global-fallback verification (4W & 128W)
+    node_masks_4 = ((0b0011,), (0b1100,))
+    for mask in range(1 << 4):
+        for pref_node in (0, 1):
+            for hint in range(4):
+                got = _find_parked_numa_rotating(
+                    (mask,), 4, hint, pref_node, node_masks_4, mutation
+                )
+                total += 1
+                if mask == 0:
+                    if got != 4:
+                        raise InvariantViolation("ERR_FIND_PARKED_OOB", f"got={got}, expected=4")
+                    continue
+                local_bits = mask & node_masks_4[pref_node][0]
+                target_bits = local_bits if local_bits != 0 else mask
+                expected = 4
+                for off in range(4):
+                    cand = (hint + off) % 4
+                    if (target_bits >> cand) & 1:
+                        expected = cand
+                        break
+                if got == 4:
+                    raise InvariantViolation(
+                        "ERR_NUMA_LOST_WAKEUP",
+                        f"mask={mask:#x} pref_node={pref_node} hint={hint} returned 4",
+                    )
+                if local_bits != 0 and ((node_masks_4[pref_node][0] >> got) & 1) == 0:
+                    raise InvariantViolation(
+                        "ERR_NUMA_REMOTE_WAKE_WHEN_LOCAL_PARKED",
+                        f"mask={mask:#x} pref_node={pref_node} hint={hint} got remote {got}",
+                    )
+                if got != expected:
+                    raise InvariantViolation(
+                        "ERR_NUMA_NO_LOCAL_ROTATION",
+                        f"mask={mask:#x} pref_node={pref_node} hint={hint}: got={got}, expected={expected}",
+                    )
+
+    # Multi-word 128-worker / 4-node check (32 workers per node across 2x64-bit words)
+    nm128 = (
+        (0x00000000FFFFFFFF, 0),
+        (0xFFFFFFFF00000000, 0),
+        (0, 0x00000000FFFFFFFF),
+        (0, 0xFFFFFFFF00000000),
+    )
+    # Local workers 64 and 95 (Node 2), remote worker 0 (Node 0)
+    pw = (1 << 0, (1 << 0) | (1 << 31))
+    for hint in (0, 64, 65, 95, 96):
+        got = _find_parked_numa_rotating(pw, 128, hint, 2, nm128, mutation)
+        total += 1
+        expected = 64 if (hint <= 64 or hint > 95) else 95
+        if got != expected:
+            raise InvariantViolation(
+                "ERR_NUMA_NO_LOCAL_ROTATION",
+                f"128W hint={hint}: got={got}, expected={expected}",
+            )
+
+    return total
+
+
+# =============================================================================
 # Runner & Mutation Self-Test Harness
 # =============================================================================
 
@@ -941,6 +1260,7 @@ SCENARIO_RUNNERS = (
     ("distributed_inflight_drain_quiesce", run_distributed_drain_bfs),
     ("sharded_api_close_lifecycle", run_sharded_api_close_bfs),
     ("rotating_find_parked_worker_exhaustive", run_rotating_find_parked_check),
+    ("numa_local_preferred_wake_and_fallback", run_numa_local_wake_bfs),
 )
 
 MUTATIONS: Tuple[Tuple[str, str], ...] = (
@@ -954,6 +1274,10 @@ MUTATIONS: Tuple[Tuple[str, str], ...] = (
     ("mut_close_skip_waking_bit_wait", "ERR_UAF_AFTER_CLOSE"),
     ("mut_close_stop_before_drain", "ERR_TASK_DROPPED_ON_CLOSE"),
     ("mut_find_parked_no_rotation", "ERR_FIND_PARKED_NO_ROTATION"),
+    ("mut_numa_wake_no_remote_fallback", "ERR_NUMA_LOST_WAKEUP"),
+    ("mut_numa_wake_ignores_local_preference", "ERR_NUMA_REMOTE_WAKE_WHEN_LOCAL_PARKED"),
+    ("mut_numa_wake_wrong_bit_clear", "ERR_NUMA_MASK_CORRUPTION"),
+    ("mut_numa_find_parked_no_local_rotation", "ERR_NUMA_NO_LOCAL_ROTATION"),
 )
 
 

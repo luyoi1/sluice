@@ -61,11 +61,11 @@ endif()
 
 if(MSVC)
     target_compile_options(sluice_micro PRIVATE /W4 /WX /wd4324 /utf-8 /EHs-c- /GR- /D_HAS_EXCEPTIONS=0)
-    target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0)
+    target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _HAS_EXCEPTIONS=0 _WIN32_WINNT=0x0A00)
 else()
     target_compile_options(sluice_micro PRIVATE -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti)
     if(WIN32)
-        target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_compile_definitions(sluice_micro PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     endif()
 endif()
 
@@ -198,6 +198,11 @@ if(SLUICE_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
     target_link_libraries(test_micro_v140_numa_and_p2300 PRIVATE Sluice::micro Threads::Threads)
+    if(WIN32)
+        target_compile_definitions(test_micro_v140_numa_and_p2300 PRIVATE
+            WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
+        )
+    endif()
     set_target_properties(test_micro_v140_numa_and_p2300 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

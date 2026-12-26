@@ -251,6 +251,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
     uint64_t create_fork_gen = 0u;
     uint64_t create_pid = 0u;
     MicroNumaWorkerGroups numa_groups{};
+    uint64_t node_worker_mask[kMaxMicroWorkers][4]{};
 
     MicroWorker* workers = nullptr;
     AtomicMicroSlot* deque_slots_buf = nullptr;
@@ -424,6 +425,30 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
         const uint32_t nwords = (worker_count + 63u) >> 6;
         const uint32_t start_wi = (preferred_w < worker_count) ? (preferred_w >> 6) : 0u;
+
+        // Pass 1 (multi-node only): prefer waking a parked worker on preferred_w's NUMA node.
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) && preferred_w < worker_count) {
+            const uint32_t pref_node = numa_groups.worker_node[preferred_w];
+            if (pref_node < numa_groups.node_count) {
+                const uint64_t* nmask = node_worker_mask[pref_node];
+                for (uint32_t step = 0u; step < nwords; ++step) {
+                    const uint32_t wi = (start_wi + step) % nwords;
+                    uint64_t m = parked_mask[wi].load(std::memory_order_acquire) & nmask[wi];
+                    while (m != 0u) {
+                        const uint32_t b = ctz64_nz(m);
+                        const uint64_t bit = uint64_t{1u} << b;
+                        if ((parked_mask[wi].fetch_and(~bit, std::memory_order_acq_rel) & bit) !=
+                            0u) {
+                            signal_worker_futex((wi << 6) + b);
+                            return;
+                        }
+                        m = parked_mask[wi].load(std::memory_order_acquire) & nmask[wi];
+                    }
+                }
+            }
+        }
+
+        // Pass 2: mandatory global fallback across all parked workers (zero lost wakeups).
         for (uint32_t step = 0u; step < nwords; ++step) {
             const uint32_t wi = (start_wi + step) % nwords;
             uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
@@ -461,9 +486,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         return c % worker_count;
     }
 
-    // O(nwords) rotating Idle-First hint: scans parked_mask starting at start_hint % worker_count
-    // to prevent multi-producer bit-0 stampede; returns worker_count if none parked.
-    uint32_t find_parked_worker(uint32_t start_hint) const noexcept {
+    // O(nwords) rotating Idle-First hint with optional 256-bit NUMA node filter mask.
+    uint32_t find_parked_worker_in_mask(uint32_t start_hint,
+                                        const uint64_t* filter_mask) const noexcept {
         if (worker_count == 0u) {
             return 0u;
         }
@@ -472,10 +497,14 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         const uint32_t start_wi = start >> 6;
         const uint32_t start_bit = start & 63u;
 
+        auto load_masked = [this, filter_mask](uint32_t wi) noexcept -> uint64_t {
+            const uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
+            return (filter_mask != nullptr) ? (m & filter_mask[wi]) : m;
+        };
+
         // 1. Upper bits of start_wi: [start_bit .. 63]
         {
-            const uint64_t m =
-                parked_mask[start_wi].load(std::memory_order_acquire) & (~uint64_t{0u} << start_bit);
+            const uint64_t m = load_masked(start_wi) & (~uint64_t{0u} << start_bit);
             if (m != 0u) {
                 const uint32_t w = (start_wi << 6) + ctz64_nz(m);
                 if (w < worker_count) {
@@ -486,7 +515,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         // 2. Remaining words wrapping around
         for (uint32_t step = 1u; step < nwords; ++step) {
             const uint32_t wi = (start_wi + step) % nwords;
-            const uint64_t m = parked_mask[wi].load(std::memory_order_acquire);
+            const uint64_t m = load_masked(wi);
             if (m != 0u) {
                 const uint32_t w = (wi << 6) + ctz64_nz(m);
                 if (w < worker_count) {
@@ -497,7 +526,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         // 3. Lower bits of start_wi: [0 .. start_bit - 1]
         if (start_bit > 0u) {
             const uint64_t low_mask = (uint64_t{1u} << start_bit) - 1u;
-            const uint64_t m = parked_mask[start_wi].load(std::memory_order_acquire) & low_mask;
+            const uint64_t m = load_masked(start_wi) & low_mask;
             if (m != 0u) {
                 const uint32_t w = (start_wi << 6) + ctz64_nz(m);
                 if (w < worker_count) {
@@ -506,6 +535,21 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             }
         }
         return worker_count;
+    }
+
+    // O(nwords) rotating Idle-First hint: prefers preferred_node on multi-NUMA hosts
+    // before falling back to global parked_mask (0 overhead on 1-node machines).
+    uint32_t find_parked_worker(uint32_t start_hint,
+                                uint32_t preferred_node = kInvalidNumaNode) const noexcept {
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) &&
+            preferred_node < numa_groups.node_count) {
+            const uint32_t local_w =
+                find_parked_worker_in_mask(start_hint, node_worker_mask[preferred_node]);
+            if (local_w < worker_count) {
+                return local_w;
+            }
+        }
+        return find_parked_worker_in_mask(start_hint, nullptr);
     }
 
     bool all_queues_empty_acquire() const noexcept {
@@ -1033,7 +1077,11 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             return cxx::Error::engine_closing;
         }
         const uint32_t hint = next_rr_worker();
-        const uint32_t idle_w = find_parked_worker(hint);
+        uint32_t pref_node = kInvalidNumaNode;
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) && g_tls_worker_pool == this) {
+            pref_node = numa_groups.worker_node[g_tls_worker_idx];
+        }
+        const uint32_t idle_w = find_parked_worker(hint, pref_node);
         uint64_t over_counted = 0u;
         if (idle_w < worker_count) {
             workers[idle_w].remote_submitted.fetch_add(1u, std::memory_order_release);
@@ -1118,7 +1166,11 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         // Partition remainder across workers (chunk >= 16 when possible, 1 CAS + 1 wake per worker).
         // Prefer starting at a rotating parked idle worker to avoid bit-0 stampede.
         const uint32_t hint = next_rr_worker();
-        const uint32_t idle_w = find_parked_worker(hint);
+        uint32_t pref_node = kInvalidNumaNode;
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) && is_local_worker) {
+            pref_node = numa_groups.worker_node[g_tls_worker_idx];
+        }
+        const uint32_t idle_w = find_parked_worker(hint, pref_node);
         const uint32_t start = (idle_w < worker_count) ? idle_w : hint;
         std::size_t chunk_target = (remaining + worker_count - 1u) / worker_count;
         if (chunk_target < 16u) {
@@ -1200,9 +1252,13 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             return cxx::Error::engine_closing;
         }
         const uint32_t hint = next_rr_worker();
-        const uint32_t idle_w = find_parked_worker(hint);
-        const uint32_t w = (idle_w < worker_count) ? idle_w : hint;
         const bool is_local_worker = (g_tls_worker_pool == this);
+        uint32_t pref_node = kInvalidNumaNode;
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) && is_local_worker) {
+            pref_node = numa_groups.worker_node[g_tls_worker_idx];
+        }
+        const uint32_t idle_w = find_parked_worker(hint, pref_node);
+        const uint32_t w = (idle_w < worker_count) ? idle_w : hint;
         if (is_local_worker) {
             owner_inc(workers[g_tls_worker_idx].local_submitted, 1u);
         } else {
@@ -1275,9 +1331,13 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         // M-03: Partition armed chain across min(count, worker_count) workers so sibling
         // workers execute in parallel instead of trapping the whole chain in 1 inbox.
         const uint32_t hint = next_rr_worker();
-        const uint32_t idle_w = find_parked_worker(hint);
-        const uint32_t start = (idle_w < worker_count) ? idle_w : hint;
         const bool is_local_worker = (g_tls_worker_pool == this);
+        uint32_t pref_node = kInvalidNumaNode;
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u) && is_local_worker) {
+            pref_node = numa_groups.worker_node[g_tls_worker_idx];
+        }
+        const uint32_t idle_w = find_parked_worker(hint, pref_node);
+        const uint32_t start = (idle_w < worker_count) ? idle_w : hint;
 
         const std::size_t num_shards =
             (count < static_cast<std::size_t>(worker_count))
@@ -1340,13 +1400,40 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
             notify_worker(my_id);
             return cxx::Status::ok();
         }
-        for (uint32_t off = 0u; off < worker_count; ++off) {
-            const uint32_t w = (my_id + off) % worker_count;
-            if (workers[w].bounded_inbox.try_push(older)) {
-                me.lifo_slot = task;
-                owner_inc(me.stat_local_pushes);
-                notify_worker_inbox(w);
-                return cxx::Status::ok();
+        if (SLUICE_MICRO_UNLIKELY(numa_groups.node_count > 1u)) {
+            const uint32_t my_node = numa_groups.worker_node[my_id];
+            const uint32_t base = numa_groups.node_offset[my_node];
+            const uint32_t len = numa_groups.node_offset[my_node + 1u] - base;
+            for (uint32_t off = 0u; off < len; ++off) {
+                const uint32_t w = numa_groups.node_workers[base + off];
+                if (workers[w].bounded_inbox.try_push(older)) {
+                    me.lifo_slot = task;
+                    owner_inc(me.stat_local_pushes);
+                    notify_worker_inbox(w);
+                    return cxx::Status::ok();
+                }
+            }
+            for (uint32_t off = 0u; off < worker_count; ++off) {
+                const uint32_t w = (my_id + off) % worker_count;
+                if (numa_groups.worker_node[w] == my_node) {
+                    continue;
+                }
+                if (workers[w].bounded_inbox.try_push(older)) {
+                    me.lifo_slot = task;
+                    owner_inc(me.stat_local_pushes);
+                    notify_worker_inbox(w);
+                    return cxx::Status::ok();
+                }
+            }
+        } else {
+            for (uint32_t off = 0u; off < worker_count; ++off) {
+                const uint32_t w = (my_id + off) % worker_count;
+                if (workers[w].bounded_inbox.try_push(older)) {
+                    me.lifo_slot = task;
+                    owner_inc(me.stat_local_pushes);
+                    notify_worker_inbox(w);
+                    return cxx::Status::ok();
+                }
             }
         }
         owner_inc_release(me.local_completed, 1u);
@@ -1755,6 +1842,10 @@ cxx::Expected<MicroPool, cxx::Error> MicroPool::create(const MicroPoolConfig& cf
         if (discovered_nodes > 1u) {
             impl->numa_groups = detail::micro_build_numa_groups(
                 wc, worker_cpus, cpu_to_node, detail::kMaxNumaCpuMap);
+            if (impl->numa_groups.node_count > 1u) {
+                detail::micro_build_node_worker_masks(
+                    impl->numa_groups, wc, impl->node_worker_mask);
+            }
         } else {
             impl->numa_groups.node_count = 1u;
         }

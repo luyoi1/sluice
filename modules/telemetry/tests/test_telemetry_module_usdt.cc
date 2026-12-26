@@ -77,6 +77,15 @@ SLUICE_TEST_NOINLINE void emit_control_probes(std::uint64_t open_gen,
     SLUICE_CONTROL_USDT_CODEL_SHED(priority_level, sojourn_ns, drop_count);
 }
 
+SLUICE_TEST_NOINLINE void emit_micro_probes(std::uint32_t worker_count,
+                                            std::uint32_t inbox_cap,
+                                            std::uint32_t batch_size,
+                                            std::uint32_t active_searchers,
+                                            std::uint32_t parked_workers) noexcept {
+    SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, batch_size);
+    SLUICE_MICRO_USDT_EXTERNAL_HELP(worker_count, active_searchers, parked_workers);
+}
+
 #ifdef SLUICE_TELEMETRY_TEST_HAS_CONTROL
 // Exercise real header-only `modules/control` USDT hook sites (`breaker_tripped` + `codel_shed`).
 SLUICE_TEST_NOINLINE int exercise_real_control_usdt_hooks() noexcept {
@@ -179,6 +188,7 @@ int main() {
     emit_net_probes(10u, 1u, 32u, 42, -95, 1u, 65536u, 0x2u);
     emit_ipc_probes(3u, 128u, 128u, 2u, 5u);
     emit_control_probes(9u, 2u, 550u, 1u, 1250000u, 3u);
+    emit_micro_probes(4u, 256u, 8u, 1u, 2u);
 
 #ifdef SLUICE_TELEMETRY_TEST_HAS_CONTROL
     if (exercise_real_control_usdt_hooks() != 0) {

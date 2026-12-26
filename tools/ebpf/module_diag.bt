@@ -1,0 +1,134 @@
+#!/usr/bin/env bpftrace
+/*
+ * Sluice Opt-in Module Unified USDT Diagnostic Script
+ *
+ * Offline, zero-runtime-dependency bpftrace script attaching all 9 canonical
+ * opt-in module USDT probes defined in
+ * `modules/telemetry/include/sluice/telemetry/module_usdt.hpp` across:
+ *   - `sluice_net`     (3 probes): pbuf_enobufs, multishot_fallback, send_zc_notif
+ *   - `sluice_ipc`     (2 probes): slab_alloc_exhausted, slab_orphan_reclaimed
+ *   - `sluice_control` (2 probes): breaker_tripped, codel_shed
+ *   - `sluice_micro`   (2 probes): post_overloaded, external_help
+ *
+ * Build prerequisite:
+ *   cmake -S . -B build-usdt -G Ninja -DSLUICE_ENABLE_USDT=ON \
+ *         -DSLUICE_BUILD_MODULE_NET=ON -DSLUICE_BUILD_MODULE_IPC=ON \
+ *         -DSLUICE_BUILD_MODULE_CONTROL=ON -DSLUICE_BUILD_MODULE_MICRO=ON \
+ *         -DSLUICE_BUILD_MODULE_TELEMETRY=ON
+ *
+ * Usage:
+ *   sudo bpftrace tools/ebpf/module_diag.bt /path/to/target_binary_or_so
+ */
+
+BEGIN
+{
+    printf("Tracing Sluice opt-in module USDT probes (9/9 across net/ipc/control/micro) on %s ... Hit Ctrl-C to end.\n", str($1));
+}
+
+/* --- Provider: sluice_net (3 probes) --- */
+
+usdt:$1:sluice_net:pbuf_enobufs
+{
+    @net_pbuf_enobufs[arg0, arg1] = count();
+    @net_pbuf_enobufs_inflight = hist(arg2);
+}
+
+usdt:$1:sluice_net:multishot_fallback
+{
+    @net_multishot_fallback[arg1, arg2] = count();
+    time("[%H:%M:%S] ");
+    printf("sluice_net:multishot_fallback fd=%d err=%d global=%u\n",
+           (int32)arg0, (int32)arg1, (uint32)arg2);
+}
+
+usdt:$1:sluice_net:send_zc_notif
+{
+    @net_send_zc_notif[arg2] = count();
+    @net_send_zc_bytes = hist(arg1);
+    @net_send_zc_fd[arg0] = count();
+}
+
+/* --- Provider: sluice_ipc (2 probes) --- */
+
+usdt:$1:sluice_ipc:slab_alloc_exhausted
+{
+    @ipc_slab_exhausted[arg0] = count();
+    @ipc_slab_exhausted_active[arg0, arg1] = max(arg2);
+}
+
+usdt:$1:sluice_ipc:slab_orphan_reclaimed
+{
+    @ipc_slab_orphan_reclaimed[arg0, arg1] = sum(arg2);
+    time("[%H:%M:%S] ");
+    printf("sluice_ipc:slab_orphan_reclaimed pool=%u dead_owner=%u count=%u\n",
+           (uint32)arg0, (uint32)arg1, (uint32)arg2);
+}
+
+/* --- Provider: sluice_control (2 probes) --- */
+
+usdt:$1:sluice_control:breaker_tripped
+{
+    @ctrl_breaker_tripped[arg1] = count();
+    @ctrl_breaker_rate_permille = hist(arg2);
+    time("[%H:%M:%S] ");
+    printf("sluice_control:breaker_tripped gen=%llu reason=%u rate_permille=%u\n",
+           (uint64)arg0, (uint32)arg1, (uint32)arg2);
+}
+
+usdt:$1:sluice_control:codel_shed
+{
+    @ctrl_codel_shed_by_level[arg0] = count();
+    @ctrl_codel_sojourn_ns = hist(arg1);
+    @ctrl_codel_drop_count_max[arg0] = max(arg2);
+}
+
+/* --- Provider: sluice_micro (2 probes) --- */
+
+usdt:$1:sluice_micro:post_overloaded
+{
+    @micro_post_overloaded[arg0, arg1] = count();
+    @micro_post_overloaded_batch = hist(arg2);
+}
+
+usdt:$1:sluice_micro:external_help
+{
+    @micro_external_help[arg0] = count();
+    @micro_external_help_searchers = hist(arg1);
+    @micro_external_help_parked = hist(arg2);
+}
+
+interval:s:5
+{
+    printf("\n--- Sluice Module USDT 5s Snapshot (");
+    time("%H:%M:%S");
+    printf(") ---\n");
+    print(@net_pbuf_enobufs);
+    print(@ipc_slab_exhausted);
+    print(@ctrl_breaker_tripped);
+    print(@ctrl_codel_shed_by_level);
+    print(@micro_post_overloaded);
+    print(@micro_external_help);
+}
+
+END
+{
+    printf("\n=== Sluice Module USDT Final Summary (9/9 Probes) ===\n");
+    print(@net_pbuf_enobufs);
+    print(@net_pbuf_enobufs_inflight);
+    print(@net_multishot_fallback);
+    print(@net_send_zc_notif);
+    print(@net_send_zc_bytes);
+    print(@ipc_slab_exhausted);
+    print(@ipc_slab_exhausted_active);
+    print(@ipc_slab_orphan_reclaimed);
+    print(@ctrl_breaker_tripped);
+    print(@ctrl_breaker_rate_permille);
+    print(@ctrl_codel_shed_by_level);
+    print(@ctrl_codel_sojourn_ns);
+    print(@ctrl_codel_drop_count_max);
+    print(@micro_post_overloaded);
+    print(@micro_post_overloaded_batch);
+    print(@micro_external_help);
+    print(@micro_external_help_searchers);
+    print(@micro_external_help_parked);
+}

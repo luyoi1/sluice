@@ -36,6 +36,7 @@ readelf -n build-usdt/libsluice.so.1 | grep -E "Provider:|Name:"
 | [`bytegate_heatmap.bt`](bytegate_heatmap.bt) | Core `usdt:<bin>:sluice:*` (5 probes) | ByteGate & ResourceLane overload counts, rejected `eff_bytes` / queue-depth log2 histograms, dynamic budget/limit changes, and `GATE`/`LANE` wait deadlines (`prim_kind` 2 or 3). |
 | [`committer_hol.bt`](committer_hol.bt) | Core `usdt:<bin>:sluice:*` (7 probes) | OrderedCommitter sink errors, cancel-cascade triggers, `TraceRing` drop counts, and timer arm/fire/cancel lifecycles. |
 | [`uring_enobufs.bt`](uring_enobufs.bt) | Kernel `tracepoint:io_uring:*` | `io_uring` provided-buffer exhaustion (`-ENOBUFS` / `-105`), cancellations (`-ECANCELED` / `-125`), and CQE result histograms filtered by PID (`0` = all). Documents the 3 opt-in `sluice_net:*` module USDT probes. |
+| [`module_diag.bt`](module_diag.bt) | Module `usdt:<bin>:sluice_{net,ipc,control,micro}:*` (9 probes) | Unified opt-in module USDT collector covering all 9 canonical probes across `sluice_net` (3), `sluice_ipc` (2), `sluice_control` (2), and `sluice_micro` (2). |
 
 ### Usage Examples
 
@@ -43,6 +44,7 @@ readelf -n build-usdt/libsluice.so.1 | grep -E "Provider:|Name:"
 sudo bpftrace tools/ebpf/bytegate_heatmap.bt /path/to/libsluice.so.1
 sudo bpftrace tools/ebpf/committer_hol.bt    /path/to/libsluice.so.1
 sudo bpftrace tools/ebpf/uring_enobufs.bt    <target_pid>   # or 0 for all
+sudo bpftrace tools/ebpf/module_diag.bt      /path/to/target_binary_or_so
 ```
 
 ## Probe Catalog
@@ -61,7 +63,7 @@ sudo bpftrace tools/ebpf/uring_enobufs.bt    <target_pid>   # or 0 for all
 - `timer_fired(obj_id, user_tag, err_code)`
 - `timer_cancelled(obj_id, user_tag, cancel_src)`
 
-### Opt-in Module USDT Probes (`modules/telemetry/include/sluice/telemetry/module_usdt.hpp`)
+### Opt-in Module USDT Probes (`modules/telemetry/include/sluice/telemetry/module_usdt.hpp`, 9/9 covered by `module_diag.bt`)
 
 - `sluice_net:pbuf_enobufs(ring_id, bgid, inflight_ops)`
 - `sluice_net:multishot_fallback(fd, err_code, global_flag)`
@@ -70,6 +72,8 @@ sudo bpftrace tools/ebpf/uring_enobufs.bt    <target_pid>   # or 0 for all
 - `sluice_ipc:slab_orphan_reclaimed(pool_id, dead_role, reclaimed_count)`
 - `sluice_control:breaker_tripped(open_gen, reason_code, rate_permille)`
 - `sluice_control:codel_shed(priority_level, sojourn_ns, drop_count)`
+- `sluice_micro:post_overloaded(worker_count, inbox_cap, batch_size)`
+- `sluice_micro:external_help(worker_count, active_searchers, parked_workers)`
 
 ## Offline Self-Check (No Root / Kernel Required)
 

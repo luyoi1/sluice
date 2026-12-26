@@ -34,8 +34,10 @@ if _ipc_ext is not None:
     Reservation = _ipc_ext.Reservation
     ShmRegion = _ipc_ext.ShmRegion
     ShmRing = _ipc_ext.ShmRing
+    ShmShardedChannel = _ipc_ext.ShmShardedChannel
     ShmSlabPool = _ipc_ext.ShmSlabPool
     SlabBuffer = _ipc_ext.SlabBuffer
+    SlabTensorView = _ipc_ext.SlabTensorView
     ipc_abi_version = _ipc_ext.abi_version
     ipc_required_bytes = _ipc_ext.required_bytes
     ipc_slab_required_bytes = _ipc_ext.slab_required_bytes
@@ -44,8 +46,10 @@ else:
     Reservation = None  # type: ignore[assignment,misc]
     ShmRegion = None  # type: ignore[assignment,misc]
     ShmRing = None  # type: ignore[assignment,misc]
+    ShmShardedChannel = None  # type: ignore[assignment,misc]
     ShmSlabPool = None  # type: ignore[assignment,misc]
     SlabBuffer = None  # type: ignore[assignment,misc]
+    SlabTensorView = None  # type: ignore[assignment,misc]
 
     def ipc_abi_version() -> int:
         raise ImportError("sluice._ipc_ext is not built (enable SLUICE_BUILD_PYTHON_IPC=ON)")
@@ -670,9 +674,11 @@ __all__ = [
     "ShmOpenMode",
     "ShmRegion",
     "ShmRing",
+    "ShmShardedChannel",
     "ShmSlabPool",
     "SlabBufFlag",
     "SlabBuffer",
+    "SlabTensorView",
     "ipc_abi_version",
     "ipc_required_bytes",
     "ipc_slab_required_bytes",

@@ -179,6 +179,63 @@ fn test_slab_reclaim_dead_peer_slots_and_ring_descriptor_handoff() {
 }
 
 #[test]
+fn test_slab_four_worker_owner_id_isolated_reclaim() {
+    let pool = ShmSlabPool::create_anonymous(ShmSlabConfig {
+        pool_id: 17,
+        slot_bytes: 4096,
+        slot_count: 16,
+        flags: 0,
+    })
+    .expect("pool");
+
+    // 4 workers (`owner_id = 1..=4`), each allocating 2 slots.
+    let mut worker_descs: [Vec<ShmBufDesc>; 4] = Default::default();
+    for worker_id in 1u8..=4u8 {
+        for seq in 0u8..2u8 {
+            let mut lease = pool
+                .try_alloc_owned(worker_id, 64, 0, 0)
+                .expect("try_alloc_owned");
+            lease.payload_mut().fill(worker_id * 16 + seq);
+            worker_descs[(worker_id - 1) as usize].push(lease.into_desc());
+        }
+    }
+    assert_eq!(pool.stats().active_slots, 8);
+
+    // Worker 2 crashes: reclaim only owner_id == 2 (must leave workers 1, 3, 4 untouched).
+    let mut reclaimed_slots = Vec::new();
+    let n = pool.reclaim_owner_slots_with(2, |slot_idx| reclaimed_slots.push(slot_idx));
+    assert_eq!(n, 2);
+    assert_eq!(reclaimed_slots.len(), 2);
+    assert_eq!(pool.stats().active_slots, 6);
+    assert_eq!(pool.stats().reclaim_count, 2);
+
+    // Worker 2 descriptors are now invalid (ABA generation bumped).
+    for &d in &worker_descs[1] {
+        assert_eq!(pool.resolve(d).err(), Some(IpcError::InvalidArg));
+    }
+
+    // Workers 1, 3, 4 descriptors remain completely intact with exact payload bytes.
+    for worker_id in [1u8, 3u8, 4u8] {
+        for (seq, &d) in worker_descs[(worker_id - 1) as usize].iter().enumerate() {
+            let payload = pool.resolve(d).expect("surviving worker slot intact");
+            assert_eq!(payload.len(), 64);
+            assert!(payload.iter().all(|&b| b == worker_id * 16 + (seq as u8)));
+        }
+    }
+
+    // Reclaim worker 3 via convenience wrapper, then normally release workers 1 & 4.
+    assert_eq!(pool.reclaim_owner_slots(3), 2);
+    assert_eq!(pool.stats().active_slots, 4);
+    for worker_id in [1u8, 4u8] {
+        for &d in &worker_descs[(worker_id - 1) as usize] {
+            assert!(pool.release(d).expect("release surviving slot"));
+        }
+    }
+    assert_eq!(pool.stats().active_slots, 0);
+    assert_eq!(pool.stats().reclaim_count, 4);
+}
+
+#[test]
 fn test_sharded_channel_round_robin_and_fault_isolation() {
     let mut chan = ShmShardedChannel::<4>::new();
     assert_eq!(ShmShardedChannel::<4>::shard_count(), 4);

@@ -8,6 +8,7 @@
 #include <sluice/ipc/shm_ring.hpp>
 #include <sluice/ipc/shm_slab.hpp>
 #include <sluice/ipc/sharded_channel.hpp>
+#include <sluice/ipc/broadcast_hub.hpp>
 #include <sluice/ipc/bridge.hpp>
 #include <sluice/ipc/committer_pump.hpp>
 #include <sluice/ipc/ring_net_bridge.hpp>

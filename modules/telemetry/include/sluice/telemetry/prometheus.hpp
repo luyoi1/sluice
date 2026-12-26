@@ -652,6 +652,26 @@ struct TelemetrySnapshot {
         std::string name;
         IpcRingSnapshot stats{};
     };
+    struct WeightedFairQuotaEntry {
+        std::string name;
+        WeightedFairQuotaSnapshot stats{};
+    };
+    struct TenantConcurrencyQuotaEntry {
+        std::string name;
+        TenantConcurrencyQuotaSnapshot stats{};
+    };
+    struct PriorityLoadShedderEntry {
+        std::string name;
+        PriorityLoadShedderSnapshot stats{};
+    };
+    struct CommitterIngressEntry {
+        std::string name;
+        CommitterIngressSnapshot stats{};
+    };
+    struct ShmSlabPoolEntry {
+        std::string name;
+        ShmSlabPoolSnapshot stats{};
+    };
 
     uint64_t start_time_unix_ns = 0u;
     uint64_t time_unix_ns = 0u;
@@ -671,6 +691,11 @@ struct TelemetrySnapshot {
     std::vector<CodelShedderEntry> codel_shedders;
     std::vector<HedgeControllerEntry> hedge_controllers;
     std::vector<IpcRingEntry> ipc_rings;
+    std::vector<WeightedFairQuotaEntry> fair_quotas;
+    std::vector<TenantConcurrencyQuotaEntry> tenant_quotas;
+    std::vector<PriorityLoadShedderEntry> priority_shedders;
+    std::vector<CommitterIngressEntry> committer_ingresses;
+    std::vector<ShmSlabPoolEntry> shm_slab_pools;
 
     void add_engine(std::string name, slc_engine_t eng, bool with_latency = true, bool with_trace_dropped = true) {
         EngineEntry e;
@@ -807,6 +832,31 @@ struct TelemetrySnapshot {
     template <typename StatsT>
     void add_ipc_ring(std::string name, const StatsT& stats) {
         ipc_rings.push_back({std::move(name), IpcRingSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_weighted_fair_quota(std::string name, const StatsT& stats) {
+        fair_quotas.push_back({std::move(name), WeightedFairQuotaSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_tenant_concurrency_quota(std::string name, const StatsT& stats) {
+        tenant_quotas.push_back({std::move(name), TenantConcurrencyQuotaSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_priority_load_shedder(std::string name, const StatsT& stats) {
+        priority_shedders.push_back({std::move(name), PriorityLoadShedderSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_committer_ingress(std::string name, const StatsT& stats) {
+        committer_ingresses.push_back({std::move(name), CommitterIngressSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_shm_slab_pool(std::string name, const StatsT& stats) {
+        shm_slab_pools.push_back({std::move(name), ShmSlabPoolSnapshot::from_stats(stats)});
     }
 };
 
@@ -1255,6 +1305,90 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
         for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_frames_consumed_total", {{"ring", r.name}}, r.stats.frames_consumed);
         f.write_family_header("sluice_ipc_ring_bytes_consumed_total", "Total payload bytes consumed from ShmRing.", "counter");
         for (const auto& r : snap.ipc_rings) f.write_sample_u64("sluice_ipc_ring_bytes_consumed_total", {{"ring", r.name}}, r.stats.bytes_consumed);
+    }
+
+    if (!snap.fair_quotas.empty()) {
+        f.write_family_header("sluice_fair_quota_total_units_per_sec", "Configured WeightedFairQuota total units per second.", "gauge");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_total_units_per_sec", {{"quota", q.name}}, q.stats.total_units_per_sec);
+        f.write_family_header("sluice_fair_quota_shared_burst_units", "Configured WeightedFairQuota shared burst units.", "gauge");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_shared_burst_units", {{"quota", q.name}}, q.stats.shared_burst_units);
+        f.write_family_header("sluice_fair_quota_registered_tenants", "Registered tenants in WeightedFairQuota.", "gauge");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_registered_tenants", {{"quota", q.name}}, q.stats.registered_tenants);
+        f.write_family_header("sluice_fair_quota_work_conserving", "1 if WeightedFairQuota is work-conserving, else 0.", "gauge");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_work_conserving", {{"quota", q.name}}, q.stats.work_conserving ? 1u : 0u);
+        f.write_family_header("sluice_fair_quota_acquired_units_total", "Total units acquired from WeightedFairQuota.", "counter");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_acquired_units_total", {{"quota", q.name}}, q.stats.total_acquired_units);
+        f.write_family_header("sluice_fair_quota_borrowed_units_total", "Total idle units borrowed in WeightedFairQuota.", "counter");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_borrowed_units_total", {{"quota", q.name}}, q.stats.total_borrowed_units);
+        f.write_family_header("sluice_fair_quota_rejected_requests_total", "Total requests rejected by WeightedFairQuota.", "counter");
+        for (const auto& q : snap.fair_quotas) f.write_sample_u64("sluice_fair_quota_rejected_requests_total", {{"quota", q.name}}, q.stats.total_rejected_requests);
+    }
+
+    if (!snap.tenant_quotas.empty()) {
+        f.write_family_header("sluice_tenant_quota_registered", "1 if tenant is registered in TenantConcurrencyQuota, else 0.", "gauge");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_registered", {{"tenant", t.name}}, t.stats.registered ? 1u : 0u);
+        f.write_family_header("sluice_tenant_quota_max_inflight", "Configured max in-flight concurrency for tenant.", "gauge");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_max_inflight", {{"tenant", t.name}}, t.stats.max_inflight);
+        f.write_family_header("sluice_tenant_quota_max_bytes", "Configured max in-flight bytes for tenant.", "gauge");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_max_bytes", {{"tenant", t.name}}, t.stats.max_bytes);
+        f.write_family_header("sluice_tenant_quota_current_inflight", "Current in-flight requests for tenant.", "gauge");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_current_inflight", {{"tenant", t.name}}, t.stats.current_inflight);
+        f.write_family_header("sluice_tenant_quota_current_bytes", "Current in-flight bytes for tenant.", "gauge");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_current_bytes", {{"tenant", t.name}}, t.stats.current_bytes);
+        f.write_family_header("sluice_tenant_quota_rejected_requests_total", "Total requests rejected for tenant.", "counter");
+        for (const auto& t : snap.tenant_quotas) f.write_sample_u64("sluice_tenant_quota_rejected_requests_total", {{"tenant", t.name}}, t.stats.rejected_requests);
+    }
+
+    if (!snap.priority_shedders.empty()) {
+        static constexpr const char* kLevelNames[8] = {"0", "1", "2", "3", "4", "5", "6", "7"};
+        f.write_family_header("sluice_priority_shedder_dequeued_total", "Total requests dequeued by PriorityLoadShedder.", "counter");
+        for (const auto& p : snap.priority_shedders) f.write_sample_u64("sluice_priority_shedder_dequeued_total", {{"shedder", p.name}}, p.stats.total_dequeued);
+        f.write_family_header("sluice_priority_shedder_accepted_total", "Total requests accepted by PriorityLoadShedder.", "counter");
+        for (const auto& p : snap.priority_shedders) f.write_sample_u64("sluice_priority_shedder_accepted_total", {{"shedder", p.name}}, p.stats.total_accepted);
+        f.write_family_header("sluice_priority_shedder_shed_total", "Total requests shed by PriorityLoadShedder.", "counter");
+        for (const auto& p : snap.priority_shedders) f.write_sample_u64("sluice_priority_shedder_shed_total", {{"shedder", p.name}}, p.stats.total_shed);
+        f.write_family_header("sluice_priority_shedder_prefer_lifo_total", "Total adaptive LIFO recommendations by PriorityLoadShedder.", "counter");
+        for (const auto& p : snap.priority_shedders) f.write_sample_u64("sluice_priority_shedder_prefer_lifo_total", {{"shedder", p.name}}, p.stats.total_prefer_lifo);
+        f.write_family_header("sluice_priority_shedder_shed_by_level_total", "Total requests shed per priority level.", "counter");
+        for (const auto& p : snap.priority_shedders) {
+            for (std::size_t lvl = 0u; lvl < 8u; ++lvl) {
+                f.write_sample_u64("sluice_priority_shedder_shed_by_level_total",
+                                   {{"shedder", p.name}, {"level", kLevelNames[lvl]}},
+                                   p.stats.shed_by_level[lvl]);
+            }
+        }
+    }
+
+    if (!snap.committer_ingresses.empty()) {
+        f.write_family_header("sluice_committer_ingress_slow_budget_scale_permille", "Recommended slow-path budget scale in permille.", "gauge");
+        for (const auto& c : snap.committer_ingresses) f.write_sample_u64("sluice_committer_ingress_slow_budget_scale_permille", {{"committer", c.name}}, c.stats.slow_budget_scale_permille);
+        f.write_family_header("sluice_committer_ingress_recommended_fast_reserve_bytes", "Recommended dynamic fast_reserve_bytes.", "gauge");
+        for (const auto& c : snap.committer_ingresses) f.write_sample_u64("sluice_committer_ingress_recommended_fast_reserve_bytes", {{"committer", c.name}}, c.stats.recommended_fast_reserve_bytes);
+        f.write_family_header("sluice_committer_ingress_hol_stalled", "1 if OrderedCommitter next_commit_ord is HOL-stalled, else 0.", "gauge");
+        for (const auto& c : snap.committer_ingresses) f.write_sample_u64("sluice_committer_ingress_hol_stalled", {{"committer", c.name}}, c.stats.hol_stalled ? 1u : 0u);
+        f.write_family_header("sluice_committer_ingress_stall_ns", "Elapsed HOL stall duration in nanoseconds.", "gauge");
+        for (const auto& c : snap.committer_ingresses) f.write_sample_u64("sluice_committer_ingress_stall_ns", {{"committer", c.name}}, c.stats.stall_ns);
+        f.write_family_header("sluice_committer_ingress_window_occupancy_permille", "Current reorder window occupancy in permille.", "gauge");
+        for (const auto& c : snap.committer_ingresses) f.write_sample_u64("sluice_committer_ingress_window_occupancy_permille", {{"committer", c.name}}, c.stats.window_occupancy_permille);
+    }
+
+    if (!snap.shm_slab_pools.empty()) {
+        f.write_family_header("sluice_shm_slab_pool_id", "Configured ShmSlabPool identifier.", "gauge");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_pool_id", {{"slab", s.name}}, s.stats.pool_id);
+        f.write_family_header("sluice_shm_slab_slot_bytes", "Configured bytes per slab slot.", "gauge");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_slot_bytes", {{"slab", s.name}}, s.stats.slot_bytes);
+        f.write_family_header("sluice_shm_slab_slot_count", "Configured total slab slots.", "gauge");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_slot_count", {{"slab", s.name}}, s.stats.slot_count);
+        f.write_family_header("sluice_shm_slab_active_slots", "Currently allocated/in-flight slab slots.", "gauge");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_active_slots", {{"slab", s.name}}, s.stats.active_slots);
+        f.write_family_header("sluice_shm_slab_epoch", "ShmSlabPool header epoch.", "gauge");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_epoch", {{"slab", s.name}}, s.stats.epoch);
+        f.write_family_header("sluice_shm_slab_alloc_total", "Total slab slot allocations.", "counter");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_alloc_total", {{"slab", s.name}}, s.stats.alloc_count);
+        f.write_family_header("sluice_shm_slab_release_total", "Total slab slot releases.", "counter");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_release_total", {{"slab", s.name}}, s.stats.release_count);
+        f.write_family_header("sluice_shm_slab_reclaim_total", "Total orphaned slab slots reclaimed.", "counter");
+        for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_reclaim_total", {{"slab", s.name}}, s.stats.reclaim_count);
     }
 
     return f.take();

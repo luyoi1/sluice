@@ -118,7 +118,7 @@ class TestSluiceIpc(unittest.TestCase):
 
     def test_shm_ring_zero_copy_and_export_view_guard(self) -> None:
         self._require_ipc_ext()
-        self.assertEqual(sipc.ipc_abi_version(), 0x00010100)
+        self.assertEqual(sipc.ipc_abi_version(), 0x00010200)
         cap = 4096
         req = sipc.ipc_required_bytes(cap)
         self.assertEqual(req, cap + 256)

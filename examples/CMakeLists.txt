@@ -143,6 +143,19 @@ target_compile_options(example_pipeline_backpressure_trace_demo PRIVATE
 )
 add_test(NAME example_pipeline_backpressure_trace_demo COMMAND example_pipeline_backpressure_trace_demo)
 
+add_executable(example_demo_before_after_cpp "${PROJECT_SOURCE_DIR}/examples/demo_before_after_cpp.cc")
+target_link_libraries(example_demo_before_after_cpp PRIVATE Sluice::cxx Threads::Threads)
+set_target_properties(example_demo_before_after_cpp PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(example_demo_before_after_cpp PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+add_test(NAME example_demo_before_after_cpp COMMAND example_demo_before_after_cpp)
+
 add_executable(example_flagship_streaming_pipeline "${PROJECT_SOURCE_DIR}/examples/flagship_streaming_pipeline.cc")
 target_link_libraries(example_flagship_streaming_pipeline PRIVATE Sluice::cxx_coro Threads::Threads)
 if(TARGET Sluice::telemetry)

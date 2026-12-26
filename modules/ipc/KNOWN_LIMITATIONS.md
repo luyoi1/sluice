@@ -25,3 +25,8 @@ This document records the intentional engineering boundaries of the opt-in `Slui
 5. **`IpcCommitterPump` Reorder-Skew Precondition**:
    - `IpcCommitterPump::pump()` flushes buffered `pending_` items before peeking new frames from `resp_ring`. Callers must bound in-flight ordinal reorder distance strictly below `OrderedCommitter`'s `max_reorder_window` (e.g. via `ResourceLane` concurrency limits) so an earlier missing ordinal cannot sit behind a future ordinal stalled at `pending_[head_]`.
 
+6. **`ShmBroadcastHub<MaxSubscribers>` & `ShmSlabPool` 8-bit `owner_id` Semantics**:
+   - `ShmBroadcastHub` is a single-publisher, multi-subscriber fan-out hub (1-to-N, `1 <= MaxSubscribers <= 64`) built over independent SPSC `ShmRing` instances; concurrent calls to `broadcast()` from multiple threads on the same hub instance must be externally serialized.
+   - `ShmSlabPool` encodes `owner_id` as an 8-bit tag (`[0..255]`) in the 64-bit slot state word (`[gen:32 | owner:8 | refcount:16 | state:8]`). Up to 256 distinct logical owners are supported per slab pool without wire-format changes; callers running >256 worker processes should partition workers across multiple `ShmSlabPool` instances or map workers to fault domains.
+
+

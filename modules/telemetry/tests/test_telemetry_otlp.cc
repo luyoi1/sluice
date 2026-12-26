@@ -466,6 +466,41 @@ void test_otlp_wall_clock_offset_ns() {
     SLC_TEL_CHECK(spans_max.size() == 1u);
     SLC_TEL_CHECK(spans_max[0].start_time_unix_nano == UINT64_MAX);
     SLC_TEL_CHECK(spans_max[0].end_time_unix_nano == UINT64_MAX);
+    // 4) Live midpoint-bracketed otlp_wall_clock_offset_ns() calibration helper
+    {
+        const int64_t offset_ns = sluice::telemetry::otlp_wall_clock_offset_ns();
+        const uint64_t mono_now = slc_monotonic_now_ns();
+        const int64_t sys_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const uint64_t shifted =
+            sluice::telemetry::otlp_detail::apply_wall_clock_offset_ns(mono_now, offset_ns);
+        const int64_t delta_ns = static_cast<int64_t>(shifted) - sys_now;
+        constexpr int64_t kFiveSecondsNs = 5'000'000'000LL;
+        SLC_TEL_CHECK(delta_ns >= -kFiveSecondsNs && delta_ns <= kFiveSecondsNs);
+
+        slc_trace_event_t live_evs[2]{evs[0], evs[1]};
+        live_evs[0].ts_ns = mono_now;
+        live_evs[1].ts_ns = mono_now + 2500u;
+        const std::string live_json = sluice::telemetry::format_otlp_traces_json(
+            live_evs, 2u, "sluice", 0u, offset_ns);
+        SLC_TEL_CHECK(live_json.find("\"startTimeUnixNano\":\"") != std::string::npos);
+        const std::string live_pb = sluice::telemetry::encode_otlp_traces_protobuf(
+            live_evs, 2u, "sluice", 0u, offset_ns);
+        const auto live_req = decode_all(live_pb);
+        SLC_TEL_CHECK(live_req.size() == 1u);
+        const auto live_rs = decode_all(live_req[0].bytes);
+        const auto live_ss = decode_all(live_rs[1].bytes);
+        const auto live_sp = decode_all(live_ss[1].bytes);
+        uint64_t live_start = 0u;
+        uint64_t live_end = 0u;
+        for (const auto& f : live_sp) {
+            if (f.field == 7u) live_start = f.i64;
+            if (f.field == 8u) live_end = f.i64;
+        }
+        SLC_TEL_CHECK(live_end == live_start + 2500u);
+        const int64_t pb_delta = static_cast<int64_t>(live_start) - sys_now;
+        SLC_TEL_CHECK(pb_delta >= -kFiveSecondsNs && pb_delta <= kFiveSecondsNs);
+    }
 }
 
 } // namespace

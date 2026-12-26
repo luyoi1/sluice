@@ -58,7 +58,7 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.10` | +2 | **102** | Single-lock batched release (`slc_gate_release_batch`, `slc_lane_release_permit_batch`) + Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` / `SLC_TRACE_DRAIN_FLAG_OVERWRITTEN` |
 | *`SLUICE_1.11+` (future)* | *additive* | *102 + N* | *Reserved next version node chained after `SLUICE_1.10`; must leave `SLUICE_1.0..1.10` untouched.* |
 
-*(At `v1.4.0`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_1`, **39** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
+*(At `v1.4.1`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_2`, **41** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols + 2 `1.2` per-worker `owner_id` symbols `slc_ipc_slab_try_alloc_owned` / `slc_ipc_slab_reclaim_owner`) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.11+` or Any New Version Node
 
@@ -212,3 +212,110 @@ python3 modules/micro/formal/check_micro_pool_park.py --self-test
 python3 modules/micro/formal/check_sharded_byte_cache.py --self-test
 python3 modules/net/formal/check_net_op_lifecycle.py --self-test
 ```
+
+### 4.5 Detailed Test Suite Catalog
+
+- **`test_week2_primitives`**: `ByteGate` fast reserve & slow-saturation bypass, `ResourceLane(0..K-1)` zero-hijack `run_sync` handoff, `OrderedCommitter`, `TaskGroup` suffix cancellation, callback-reentrant `get_stats`, and two-phase quiesce.
+- **`test_v02_features`**: `SLUICE_1.2` `slc_gate_shrink_lease` / `LeaseGuard::shrink`, differential Red-Black Tree + `PriorityOpQueue` invariants & `kMaxIntraClassSkips=8` aging, 4-scenario `TaskGroup` cancellation, `CondVar` chunked relative waits (Darwin/Linux), partial-occupancy `ResourceLane` progress, and cross-DSO zero-allocation interposition (`dlsym` on Linux; `malloc_logger` on macOS `arm64`).
+- **`test_v03_c99_cq` & `test_v03_l0_features`**: Pure C99 (`-std=c99 -Werror`) `CompletionQueue` + `_ex` API contract tests, overload fast-reject, `LAZY`/`ACTIVE` queue deadlines, 24-bucket latency histograms, Universal Non-Blocking Callback Law (`SLC_ERR_WOULD_DEADLOCK`), fork-poison unwind propagation, and zero-malloc interposition gates.
+- **`test_p1_deadline_rbtree`**: `OpState` (`240 B <= 256 B`) / `KindPayload` layout isolation, `IntrusiveRbTree<Traits>` + `DeadlineRbTree` differential tests, `TimerHeap` reverse-index cancel/firing races, and steady-state zero-alloc `ACTIVE` deadlines.
+- **`test_v04_wave1_*` & `test_v06_*`–`test_v130_*`**: `SLUICE_1.4` `slc_gate_try_acquire` / `prealloc_lease_slots` / `slc_task_node_t` / Token-Mode `ResourceLane` / `GroupCancelSnapshotTable` overflow chain; `SLUICE_1.5` streaming `MANUAL_PULL` committer & online resize; `SLUICE_1.6` `TraceRing`; `SLUICE_1.7` `Timer` & `Sluice::execution` Phase B; `SLUICE_1.8`/`1.9` single/multi-slot window watch, `close_and_quiesce`, `post_batch`/`complete_batch`; `SLUICE_1.10` `release_batch` & Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST`; deterministic OOM fault injection across all **28/28** `src/` `std::nothrow` sites (`test_v013_oom_fault_injection`); Mach-O & MinGW-w64 COFF Part 3c zero-symbol-creep verification; and offline 102-symbol ELF bucket verifier (`test_abi_1_0_compat.sh --self-test-elf-verifier`).
+- **`test_week3_chaos` & `test_asio_chaos`**: Multi-round chaos stress, concurrent close races, lock-free `get_stats` invariant polling, and C++20 `co_spawn` + `asio::cancel_after` + `asio::strand`.
+- **`test_cxx_*` & `check_cxx_includes.py`**: Standalone subheader compilation, `-fno-exceptions -fno-rtti -DSLUICE_CXX_FORBID_HEAP_ALLOC=1`, opt-in `<sluice/cxx/exceptions.hpp>` & `<sluice/cxx/coro_exceptions.hpp>` negative-compile guards, C++23 `cxx/std_compat.hpp`, `<sluice/execution_coro.hpp>`, `stdexec` interop (`test_v110_stdexec_interop`), and two-tier DAG hygiene.
+
+---
+
+## 5. Platform Build Matrix & Opt-in Linux USDT Probes
+
+### 5.1 Standalone Asio Integration & Chaos Tests (C++17/20)
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSLUICE_BUILD_ASIO_TESTS=ON \
+  -DSLUICE_BUILD_EXAMPLES=ON \
+  -DCMAKE_PREFIX_PATH=/path/to/asio_prefix
+cmake --build build -j 8
+ctest --test-dir build --output-on-failure
+```
+
+### 5.2 Windows (x64 MSVC & MinGW-w64)
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+  -DSLUICE_BUILD_SHARED=ON -DSLUICE_BUILD_TESTS=ON -DSLUICE_BUILD_EXAMPLES=ON -DSLUICE_BUILD_BENCHMARKS=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --no-tests=error --output-on-failure
+```
+
+Under MSVC, the Windows shared build produces `sluice.dll` and `sluice.lib` (under MinGW-w64: `libsluice.dll` and `libsluice.dll.a`), exporting strictly the 102 C99 `slc_*` symbols defined in `cmake/sluice.def` (zero C++ or test-hook exports), suitable for both link-time import and runtime `LoadLibraryW` + `GetProcAddress`. For static linking (`-DSLUICE_BUILD_SHARED=OFF`), CMake propagates `SLC_STATIC=1` / `SLUICE_STATIC=1` automatically via `Sluice::sluice`.
+
+### 5.3 Opt-in Linux USDT Control-Plane Probes (`-DSLUICE_ENABLE_USDT=ON`)
+
+Requires `<sys/sdt.h>` (`systemtap-sdt-dev`) on Linux; defaults to `OFF` and compiles to `((void)0)` on non-Linux platforms:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_ENABLE_USDT=ON
+cmake --build build -j 8
+ctest --test-dir build -R test_usdt_probes --output-on-failure
+```
+
+When enabled, Sluice emits zero-overhead `.note.stapsdt` ELF notes with zero writable `_semaphore` globals (preserving the exact 102-symbol Core whitelist and clean `.data`/`.bss`):
+- **11 Core control-plane probes** (`src/core/usdt_probes.h`, provider `sluice`): `cancel_trigger`, `committer_sink_error`, `deadline_exceeded`, `gate_budget_changed`, `gate_overloaded`, `lane_limit_changed`, `lane_overloaded`, `timer_armed`, `timer_cancelled`, `timer_fired`, `trace_ring_drop`.
+- **9 Opt-in module anomaly probes** (`modules/telemetry/include/sluice/telemetry/module_usdt.hpp`): `sluice_net` (3), `sluice_ipc` (2), `sluice_control` (2), `sluice_micro` (2), paired with offline `tools/ebpf/{bytegate_heatmap,committer_hol,uring_enobufs,module_diag}.bt` `bpftrace` scripts.
+
+### 5.4 L0 Prewarm & `GroupCancelSnapshotTable` Capacity Boundaries
+
+- Cross-DSO zero `malloc`/`free` guarantees hold unconditionally for intrusive `slc_task_node_t` submission (`slc_engine_post_node` / `slc_engine_post_batch` / `slc_group_submit_node`), and for `slc_engine_post` while L0 prewarmed `TaskNode` headroom holds (`16 * worker_count`, capped at `1024`).
+- `ByteGate` initially preallocates `prealloc_lease_slots` (default `64`, configurable up to `1u << 20` via `slc_gate_options_t` / `GateConfig`) across active + queued requests, doubling via `new (std::nothrow)` inside the DSO only when `active_leases + queued_ops + 1` exceeds current capacity.
+- `ByteGateCore::create_ex` and `ResourceLaneCore::create_ex` preallocate `GroupCancelSnapshotTable` for `max_cancel_groups` (default `min(max_waiters_total, 4096)`, min `32`); `ByteGate` and Token-Mode `ResourceLane` never reallocate the snapshot table on the hot path, falling back to a zero-allocation intrusive overflow chain on `OpState` (`OpState::GateFields` / `OpState::LaneFields::mode.token`).
+
+---
+
+## 6. Benchmarks & Real-World End-to-End Evaluation
+
+### 6.1 `v1.0.0` GA Linux `x86_64` Highlights (4 vCPU Xeon 8581C, GCC 13.3, `--runs 9`)
+
+| Benchmark / Subsystem | Case | Measured Result | Key Invariant |
+| :--- | :--- | :--- | :--- |
+| **`ByteGate` Fast Path** (`core_net_bench` 1A) | `A1_g0_same_T1_256B` | **13.12 Mops/s**, `P50 = 102 ns`, `P99 = 144 ns` (`IQR = 1.22%`) | 0 heap allocs |
+| **`ShardedByteCache` Contended** (`micro_vs_core_bench`) | `T=8`, 2,000 ops | **6.68 Mops/s**, `P99 = 1.16 µs` (**1.55×** tput & **30.6×** lower P99 vs direct `ByteGate`) | `0` steady-state mallocs |
+| **Intrusive Task Submit** (`core_net_bench` 1D) | `D_post_node_B8192` | **`postP50 = 63 ns`**, `postP99 = 99 ns` | **`dMalloc = 0`, `dFree = 0`** |
+| **`Sluice::micro` Batching** (`micro_vs_core_bench`) | `T=1`, `0 ns` / `T=4`, `B=4096` | **8.72 Mops/s** (`sub P50 = 2 ns`) / **6.23 Mops/s** (`sub P50 = 6 ns`) | `0/0` heap allocs |
+| **`ACTIVE` Deadlines & `TimerHeap`** (`core_net_bench` 1C) | `Q=10,000` / `M=10,000` cancel | **`jitP99 = 0.00 ms`**, `fastP50 = 0.14 µs`; `cancelP50 = 1.01 µs`, `P99 = 3.52 µs` | `O(log Q)` / `O(log M)` |
+| **Async Net `epoll` vs `io_uring`** (`modules/net`) | `5k × 4 KiB` RTT / `65,536` FDs burst | `200.4k` vs **`208.4k msg/s`** (`1,628 MB/s`, `P50 = 4.42 µs`); `io_uring` `suspend`/`resume` **`0.03 / 0.06 µs/op`** (**11–14×** vs `epoll`) | `O(1)` `max_fds` scaling |
+| **Synthetic Mixed Scheduler** (`synthetic_doc_bench`) | `48` tasks / `670` pages (`256 MiB` cap) | Short Ready `P99` **`183.67 ms`** (**-73.8%** vs ungated `fifo` `702.29 ms`), Peak WS **`206.0 MiB`** (vs `288.0 MiB` over-cap `fifo`) | `48/48` ordered + hash parity |
+
+### 6.2 Real-World End-to-End Benchmark (48 Tasks / 610 Pages)
+
+Evaluated on AMD EPYC 9B45 (8C/16T, 62 GiB RAM, 0 swap, Linux `x86_64`) using Sluice purely as an external C99 black-box scheduler (`include/sluice/sluice_c.h`) driving a 48-task / 610-page mixed document conversion workload (16 `SLC_LANE_FAST` short tasks 1–4p, 32 `SLC_LANE_SLOW` long tasks up to 50p; `ByteGate -> Engine + TaskGroup -> ResourceLane(K, fast_reserve_k) -> OrderedCommitter` on `P0_Egress`).
+
+| Configuration | Workers / Lanes / Fast Reserve | `ByteGate` (`budget / fast_reserve` MiB) | Convert Wall (s) | Throughput (tasks/min) | Short E2E `P50 / P95 / P99` (s) | Long Convert `P50 / P99` (s) | Peak RSS `VmHWM` (GiB) |
+| :--- | :---: | :---: | ---: | ---: | :---: | :---: | ---: |
+| `B0 (T=1, M=1)` *(ref)* | `1 / 1 / —` | — | 826.86 | 3.48 | 0.88 / 2.19 / 2.30 | 9.80 / 114.29 | 7.15 |
+| `B1 (T=4, M=4)` *(ref)* | `4 / 4 / —` | — | 495.35 | 5.81 | 2.28 / 4.72 / 5.02 | 22.18 / 249.64 | 18.70 |
+| `Step 2A (T8/M8)` *(ref)* | `8 / 8 / —` | — | 419.35 | 6.87 | 2.44 / 4.43 / 4.60 | 29.94 / 352.48 | 31.52 |
+| `Anchor (T4/M4, I=2)` | `4 / 4 / —` | — | 492.91 | 5.84 | 1.64 / 3.33 / 3.62 | 18.01 / 231.32 | 19.17 |
+| `S1` *(pre-fix)* | `4 / 4 / 1` | `12,288 / 3,072` | 651.13 | 4.42 | 8.41 / 73.11 / 170.51 | 15.31 / 192.09 | 16.28 |
+| **`S1_v2`** *(post-fix)* | `4 / 4 / 1` | `12,288 / 3,072` | **634.47** | **4.54** | **5.65 / 10.31 / 10.89** | 15.48 / 203.11 | **15.94** |
+| **`S5`** *(matched slow + fast)* | `5 / 5 / 1` | `18,432 / 2,048` | **491.29** | **5.86** | **5.40 / 12.71 / 13.59** | 19.04 / 236.02 | **19.66** |
+| **`S6`** *(high-tput bounded RSS)* | `7 / 6 / 1` | `22,528 / 2,048` | **456.54** | **6.31** | **4.11 / 10.46 / 11.21** | 21.26 / 268.12 | **22.35** |
+
+- **Tail-latency impact (`S1` → `S1_v2`)**: Slow-saturation fast-reserve bypass + zero-hijack `ResourceLane::run_sync` permit handoff cut Short E2E `P99` by **93.6%** (`170.51s` → `10.89s`) while holding Peak RSS at `15.94 GiB` (`-16.9%` vs Anchor, `-49.4%` vs `Step 2A T8/M8`).
+- **Throughput + memory co-optimization (`S6`)**: **+8.0%** higher throughput than `Anchor` (`6.31` vs `5.84` tasks/min) while saving **9.17 GiB (-29.1%)** Peak RSS vs `Step 2A T8/M8`, with `48/48` ordered commits and zero leaked leases or permits.
+
+### 6.3 Reproducing Self-Contained Microbenchmarks
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSLUICE_BUILD_BENCHMARKS=ON
+cmake --build build -j 8
+./build/synthetic_doc_bench --tasks 48 --workers 5 --lanes 5 --fast-reserve-lanes 1 \
+  --budget-mb 256 --fast-reserve-mb 64 --seed 42 --scale-ms 1 --out-json bench_results.json
+./build/core_net_bench --suite all --runs 9 --out-json core_bench.json --out-csv core_bench.csv
+# With -DSLUICE_BUILD_MODULE_MICRO=ON:
+./build/micro_vs_core_bench --suite all --runs 9 --warmup 2 --out-json micro_bench.json
+# With -DSLUICE_BUILD_MODULE_NET=ON (add -DSLUICE_NET_LINUX_BACKEND=IO_URING for io_uring):
+./build/modules/net/net_linux_backend_bench --messages 5000 --bytes 4096
+./build/modules/net/net_uring_burst_bench --burst 256 --rounds 10
+```
+

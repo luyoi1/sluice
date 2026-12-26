@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sluice_python VERSION 1.4.1 LANGUAGES C)
+project(sluice_python VERSION 1.5.0 LANGUAGES C)
 
 # Prefer active virtualenv / Homebrew / pyenv Python over macOS Xcode CLT Python 3.9.
 set(Python3_FIND_FRAMEWORK LAST)
@@ -282,6 +282,9 @@ endif()
 # Optional C++17 extension submodules (options declared above; zero core ABI drift, Py_MOD_GIL_NOT_USED).
 
 function(_sluice_py_configure_cxx_ext tgt stub_file)
+    if(SLUICE_PYTHON_ABI3T)
+        target_compile_definitions(${tgt} PRIVATE SLUICE_PYTHON_ABI3T=1 Py_LIMITED_API=0x030F0000)
+    endif()
     if(WIN32 AND _slc_py_gil_disabled STREQUAL "1")
         target_compile_definitions(${tgt} PRIVATE Py_GIL_DISABLED=1)
     endif()
@@ -574,6 +577,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_v130_control_telemetry:test_v130_control_telemetry.TestV130ControlTelemetry"
         "test_python_v140_slab:test_v140_slab_and_anyio.TestV140SlabPool"
         "test_python_v140_anyio:test_v140_slab_and_anyio.TestV140AnyioAndTyping"
+        "test_python_v150_dataplane:test_v150_dataplane"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

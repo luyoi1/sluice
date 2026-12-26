@@ -35,6 +35,7 @@ HEADER_RANK = {
     "sluice/ipc/shm_ring.hpp": 2,
     "sluice/ipc/shm_slab.hpp": 2,
     "sluice/ipc/sharded_channel.hpp": 3,
+    "sluice/ipc/broadcast_hub.hpp": 3,
     "sluice/ipc/bridge.hpp": 3,
     "sluice/ipc/committer_pump.hpp": 4,
     "sluice/ipc/ring_net_bridge.hpp": 5,

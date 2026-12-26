@@ -40,9 +40,35 @@
 
 /* Python 3.10-3.12 compatibility for critical sections (matches CPython 3.13 brace semantics). */
 #ifndef Py_BEGIN_CRITICAL_SECTION
+#  if defined(Py_GIL_DISABLED)
+#    error "Py_GIL_DISABLED requires CPython critical-section API (Py_BEGIN_CRITICAL_SECTION)"
+#  endif
 #  define Py_BEGIN_CRITICAL_SECTION(op) {
 #  define Py_END_CRITICAL_SECTION()     }
 #endif
+
+static inline PyObject *slc_py_type_alloc(PyTypeObject *tp, Py_ssize_t nitems) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+    allocfunc fn = (allocfunc)PyType_GetSlot(tp, Py_tp_alloc);
+    if (fn == NULL) {
+        return NULL;
+    }
+    return fn(tp, nitems);
+#else
+    return tp->tp_alloc(tp, nitems);
+#endif
+}
+
+static inline void slc_py_type_free(PyTypeObject *tp, void *ptr) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+    freefunc fn = (freefunc)PyType_GetSlot(tp, Py_tp_free);
+    if (fn != NULL) {
+        fn(ptr);
+    }
+#else
+    tp->tp_free(ptr);
+#endif
+}
 
 #ifndef Py_TPFLAGS_IMMUTABLETYPE
 #  define Py_TPFLAGS_IMMUTABLETYPE 0

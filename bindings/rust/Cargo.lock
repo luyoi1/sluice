@@ -292,7 +292,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sluice"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "sluice-sys",
  "tokio",
@@ -300,18 +300,18 @@ dependencies = [
 
 [[package]]
 name = "sluice-ipc"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "sluice-sys"
-version = "1.4.1"
+version = "1.5.0"
 
 [[package]]
 name = "sluice-tower"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "axum",
  "http",

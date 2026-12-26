@@ -301,7 +301,7 @@ static void committer_release_slot_table(PySluiceCommitter *self) {
 }
 
 static int committer_traverse(PySluiceCommitter *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     _Atomic uintptr_t *items = (_Atomic uintptr_t *)atomic_load_explicit(
         &self->items, memory_order_acquire);
     if (items != NULL) {
@@ -340,13 +340,13 @@ static void committer_dealloc(PySluiceCommitter *self) {
         self->free_stack = NULL;
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *committer_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceCommitter *self = (PySluiceCommitter *)type->tp_alloc(type, 0);
+static PyObject *committer_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceCommitter *self = (PySluiceCommitter *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
         self->window = 0u;
@@ -532,7 +532,7 @@ static int committer_init(PySluiceCommitter *self, PyObject *args, PyObject *kwd
     return 0;
 }
 
-static PyObject *committer_get_closed(PySluiceCommitter *self, void *closure) {
+static PyObject *committer_get_closed(PySluiceCommitter *self, void *Py_UNUSED(closure)) {
     py_committer_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -750,9 +750,36 @@ static PyObject *committer_drain_ready(PySluiceCommitter *self, PyObject *args, 
             if (entries_heap) PyMem_Free(entries);
             return NULL;
         }
-        PyTuple_SET_ITEM(tup, 0, ord_obj);
-        PyTuple_SET_ITEM(tup, 1, item); /* steals ref */
-        PyList_SET_ITEM(list, (Py_ssize_t)i, tup);
+        if (PyTuple_SetItem(tup, 0, ord_obj) < 0) {
+            Py_DECREF(item);
+            Py_DECREF(tup);
+            for (size_t j = i + 1u; j < got; ++j) {
+                Py_XDECREF(popped[j]);
+            }
+            Py_DECREF(list);
+            if (popped_heap) PyMem_Free(popped);
+            if (entries_heap) PyMem_Free(entries);
+            return NULL;
+        }
+        if (PyTuple_SetItem(tup, 1, item) < 0) { /* steals ref even on failure */
+            Py_DECREF(tup);
+            for (size_t j = i + 1u; j < got; ++j) {
+                Py_XDECREF(popped[j]);
+            }
+            Py_DECREF(list);
+            if (popped_heap) PyMem_Free(popped);
+            if (entries_heap) PyMem_Free(entries);
+            return NULL;
+        }
+        if (PyList_SetItem(list, (Py_ssize_t)i, tup) < 0) { /* steals ref even on failure */
+            for (size_t j = i + 1u; j < got; ++j) {
+                Py_XDECREF(popped[j]);
+            }
+            Py_DECREF(list);
+            if (popped_heap) PyMem_Free(popped);
+            if (entries_heap) PyMem_Free(entries);
+            return NULL;
+        }
     }
 
     if (popped_heap) PyMem_Free(popped);
@@ -1072,12 +1099,16 @@ static PyObject *committer_complete_batch(PySluiceCommitter *self, PyObject *arg
         return NULL;
     }
 
-    PyObject *seq = PySequence_Fast(items_obj, "items must be a sequence of (ordinal, item) pairs");
+    PyObject *seq = PySequence_Tuple(items_obj);
     if (seq == NULL) {
         return NULL;
     }
-    Py_ssize_t n_signed = PySequence_Fast_GET_SIZE(seq);
-    size_t n = (n_signed > 0) ? (size_t)n_signed : 0u;
+    Py_ssize_t n_signed = PyTuple_Size(seq);
+    if (n_signed < 0) {
+        Py_DECREF(seq);
+        return NULL;
+    }
+    size_t n = (size_t)n_signed;
 
     py_committer_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
@@ -1128,30 +1159,42 @@ static PyObject *committer_complete_batch(PySluiceCommitter *self, PyObject *arg
 
     /* Up-front validation of all (ordinal, item) pairs before mutating slots. */
     for (size_t i = 0u; i < n; ++i) {
-        PyObject *pair = PySequence_Fast_GET_ITEM(seq, (Py_ssize_t)i);
+        PyObject *pair = PyTuple_GetItem(seq, (Py_ssize_t)i);
+        if (pair == NULL) {
+            goto parse_fail;
+        }
         PyObject *ord_obj = NULL;
         PyObject *val_obj = NULL;
         if (PyTuple_CheckExact(pair)) {
-            if (PyTuple_GET_SIZE(pair) != 2) {
+            if (PyTuple_Size(pair) != 2) {
                 PyErr_SetString(PyExc_ValueError, "each item in complete_batch must be a 2-element (ordinal, item) pair");
                 goto parse_fail;
             }
-            ord_obj = PyTuple_GET_ITEM(pair, 0);
-            val_obj = PyTuple_GET_ITEM(pair, 1);
+            ord_obj = PyTuple_GetItem(pair, 0);
+            val_obj = PyTuple_GetItem(pair, 1);
+            if (ord_obj == NULL || val_obj == NULL) {
+                goto parse_fail;
+            }
             Py_INCREF(ord_obj);
             Py_INCREF(val_obj);
         } else {
-            PyObject *pseq = PySequence_Fast(pair, "each item in complete_batch must be a 2-element (ordinal, item) pair");
+            PyObject *pseq = PySequence_Tuple(pair);
             if (pseq == NULL) {
                 goto parse_fail;
             }
-            if (PySequence_Fast_GET_SIZE(pseq) != 2) {
+            if (PyTuple_Size(pseq) != 2) {
                 Py_DECREF(pseq);
                 PyErr_SetString(PyExc_ValueError, "each item in complete_batch must be a 2-element (ordinal, item) pair");
                 goto parse_fail;
             }
-            ord_obj = Py_NewRef(PySequence_Fast_GET_ITEM(pseq, 0));
-            val_obj = Py_NewRef(PySequence_Fast_GET_ITEM(pseq, 1));
+            PyObject *p0 = PyTuple_GetItem(pseq, 0);
+            PyObject *p1 = PyTuple_GetItem(pseq, 1);
+            if (p0 == NULL || p1 == NULL) {
+                Py_DECREF(pseq);
+                goto parse_fail;
+            }
+            ord_obj = Py_NewRef(p0);
+            val_obj = Py_NewRef(p1);
             Py_DECREF(pseq);
         }
 
@@ -1295,7 +1338,7 @@ static PyObject *committer_enter(PySluiceCommitter *self, PyObject *Py_UNUSED(ig
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *committer_exit(PySluiceCommitter *self, PyObject *args) {
+static PyObject *committer_exit(PySluiceCommitter *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = committer_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);

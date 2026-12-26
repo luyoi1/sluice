@@ -36,6 +36,13 @@ target_link_libraries(sluice_micro
         Threads::Threads
 )
 
+if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(sluice_micro PRIVATE SLUICE_ENABLE_USDT=1)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../telemetry/include/sluice/telemetry/module_usdt.hpp")
+        target_include_directories(sluice_micro PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../telemetry/include")
+    endif()
+endif()
+
 set_target_properties(sluice_micro PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON

@@ -439,11 +439,11 @@ void py_cq_ctrl_release(py_cq_ctrl_t *c) {
  * _OpBox (Python view of C-heap py_op_pin_t; safe to GC while SLC_PENDING)
  * -------------------------------------------------------------------------- */
 static int op_box_traverse(PySluiceOpBox *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int op_box_clear(PySluiceOpBox *self) {
+static int op_box_clear(PySluiceOpBox *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -470,8 +470,8 @@ static void op_box_dealloc(PySluiceOpBox *self) {
         py_cq_ctrl_release(cq_ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -490,7 +490,7 @@ PySluiceOpBox *slc_py_op_box_new(sluice_mod_state_t *st, py_cq_ctrl_t *cq_ctrl,
     pin->target_ctrl = target_ctrl;
     py_op_pin_retain_target(kind, target_ctrl);
 
-    PySluiceOpBox *self = (PySluiceOpBox *)st->op_box_type->tp_alloc(st->op_box_type, 0);
+    PySluiceOpBox *self = (PySluiceOpBox *)slc_py_type_alloc(st->op_box_type, 0);
     if (self == NULL) {
         py_op_pin_release(pin);
         return NULL;
@@ -517,11 +517,11 @@ static PyObject *op_box_cancel(PySluiceOpBox *self, PyObject *Py_UNUSED(ignored)
     return PyBool_FromLong(cancelled ? 1 : 0);
 }
 
-static PyObject *op_box_get_op_id(PySluiceOpBox *self, void *closure) {
+static PyObject *op_box_get_op_id(PySluiceOpBox *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(self->op_id);
 }
 
-static PyObject *op_box_get_drained(PySluiceOpBox *self, void *closure) {
+static PyObject *op_box_get_drained(PySluiceOpBox *self, void *Py_UNUSED(closure)) {
     py_op_pin_t *pin = self->pin;
     uint32_t d = (pin != NULL) ? atomic_load_explicit(&pin->drained, memory_order_acquire) : 1u;
     return PyBool_FromLong(d != 0u ? 1 : 0);
@@ -560,11 +560,11 @@ PyType_Spec slc_py_op_box_spec = {
  * CompletionQueue
  * -------------------------------------------------------------------------- */
 static int cq_traverse(PySluiceCQ *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int cq_clear(PySluiceCQ *self) {
+static int cq_clear(PySluiceCQ *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -578,13 +578,13 @@ static void cq_dealloc(PySluiceCQ *self) {
         py_cq_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *cq_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceCQ *self = (PySluiceCQ *)type->tp_alloc(type, 0);
+static PyObject *cq_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceCQ *self = (PySluiceCQ *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
     }
@@ -670,7 +670,7 @@ static PyObject *cq_fileno(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) {
 #endif
 }
 
-static PyObject *cq_get_closed(PySluiceCQ *self, void *closure) {
+static PyObject *cq_get_closed(PySluiceCQ *self, void *Py_UNUSED(closure)) {
     py_cq_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -1001,7 +1001,7 @@ static PyObject *cq_enter(PySluiceCQ *self, PyObject *Py_UNUSED(ignored)) {
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *cq_exit(PySluiceCQ *self, PyObject *args) {
+static PyObject *cq_exit(PySluiceCQ *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = cq_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);
@@ -1077,11 +1077,11 @@ void py_timer_ctrl_release(py_timer_ctrl_t *c) {
 }
 
 static int timer_traverse(PySluiceTimer *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int timer_clear(PySluiceTimer *self) {
+static int timer_clear(PySluiceTimer *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1095,13 +1095,13 @@ static void timer_dealloc(PySluiceTimer *self) {
         py_timer_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *timer_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceTimer *self = (PySluiceTimer *)type->tp_alloc(type, 0);
+static PyObject *timer_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceTimer *self = (PySluiceTimer *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
     }
@@ -1177,7 +1177,7 @@ static int timer_init(PySluiceTimer *self, PyObject *args, PyObject *kwds) {
     return 0;
 }
 
-static PyObject *timer_get_closed(PySluiceTimer *self, void *closure) {
+static PyObject *timer_get_closed(PySluiceTimer *self, void *Py_UNUSED(closure)) {
     py_timer_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -1348,7 +1348,7 @@ static PyObject *timer_enter(PySluiceTimer *self, PyObject *Py_UNUSED(ignored)) 
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *timer_exit(PySluiceTimer *self, PyObject *args) {
+static PyObject *timer_exit(PySluiceTimer *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = timer_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);

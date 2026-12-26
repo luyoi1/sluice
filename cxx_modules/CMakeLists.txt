@@ -89,9 +89,9 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
         CXX_SCAN_FOR_MODULES ON
     )
 
-    if(MSVC)
-        target_compile_options(${target_name} PRIVATE /utf-8)
-    endif()
+    target_compile_options(${target_name} PUBLIC
+        $<BUILD_INTERFACE:$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>>
+    )
 
     if(SLUICE_CXX_MODULES_NO_EXCEPTIONS)
         if(MSVC)
@@ -189,4 +189,42 @@ if(SLUICE_BUILD_TESTS)
     endif()
     add_test(NAME test_exp_cxx20_module_mixed COMMAND test_exp_cxx20_module_mixed)
     set_tests_properties(test_exp_cxx20_module_mixed PROPERTIES TIMEOUT 90)
+
+    add_executable(test_v150_cxx20_all_modules "${PROJECT_SOURCE_DIR}/tests/test_v150_cxx20_all_modules.cc")
+    target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module Sluice::module_coro Threads::Threads)
+    if(TARGET Sluice::module_control)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_control)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_CONTROL=1)
+    endif()
+    if(TARGET Sluice::module_coro_ext)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_coro_ext)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_CORO_EXT=1)
+    endif()
+    if(TARGET Sluice::module_ipc)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_ipc)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_IPC=1)
+    endif()
+    if(TARGET Sluice::module_micro)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_micro)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_MICRO=1)
+    endif()
+    if(TARGET Sluice::module_net)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_net)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_NET=1)
+    endif()
+    if(TARGET Sluice::module_telemetry)
+        target_link_libraries(test_v150_cxx20_all_modules PRIVATE Sluice::module_telemetry)
+        target_compile_definitions(test_v150_cxx20_all_modules PRIVATE SLUICE_MOD_HAS_TELEMETRY=1)
+    endif()
+    set_target_properties(test_v150_cxx20_all_modules PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        CXX_SCAN_FOR_MODULES ON
+    )
+    if(NOT MSVC)
+        target_compile_options(test_v150_cxx20_all_modules PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME test_v150_cxx20_all_modules COMMAND test_v150_cxx20_all_modules)
+    set_tests_properties(test_v150_cxx20_all_modules PROPERTIES TIMEOUT 90)
 endif()

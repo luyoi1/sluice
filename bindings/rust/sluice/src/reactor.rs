@@ -37,6 +37,20 @@ pub trait ReactorWakeFd: Send + Sync + 'static {
     /// Awaits readability of the registered fd and clears reactor readiness
     /// before returning (Dekker clear-before-drain discipline).
     fn wait_readable<'a>(&'a self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    /// Optional zero-allocation direct poll fast path.
+    ///
+    /// Returning `Some(poll)` avoids per-wakeup `Box::pin` heap allocation in
+    /// the CQ drain loop. Implementations that override this method MUST clear
+    /// reactor readiness before returning `Some(Poll::Ready(Ok(())))`.
+    /// The default implementation returns `None`, falling back to
+    /// [`Self::wait_readable`].
+    fn poll_readable(
+        &self,
+        _cx: &mut core::task::Context<'_>,
+    ) -> Option<core::task::Poll<io::Result<()>>> {
+        None
+    }
 }
 
 /// Opaque handle to a background CQ drain task spawned by a [`CqReactor`].
@@ -69,6 +83,47 @@ pub trait CqReactor: Send + Sync + 'static {
 
 /// Shared boxed reactor handle used by runtime-agnostic CQ drivers.
 pub type SharedReactor = Arc<dyn CqReactor>;
+
+/* --------------------------------------------------------------------------
+ * Thread-per-core `!Send` Local Reactor Traits (`LocalCqReactor`)
+ * -------------------------------------------------------------------------- */
+
+/// Thread-local (`!Send`) persistent wake file descriptor handle for
+/// thread-per-core runtimes (`compio`, `monoio`, `glommio`, or custom
+/// single-threaded `poll`/`epoll`/`kqueue` loops).
+///
+/// Direct `poll_readable` eliminates per-wakeup `Box::pin` allocations.
+#[cfg(unix)]
+pub trait LocalWakeFd: 'static {
+    /// Polls readability of the registered wake fd and clears readiness before
+    /// returning `Poll::Ready(Ok(()))`.
+    fn poll_readable(
+        &mut self,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<io::Result<()>>;
+}
+
+/// Opaque handle to a single-threaded (`!Send`) CQ drain task spawned by a
+/// [`LocalCqReactor`].
+pub trait LocalTaskHandle: 'static {
+    /// Gracefully awaits completion of the spawned local drain task.
+    fn join(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()>>>;
+
+    /// Non-blocking abort invoked from `Drop` if `close().await` was not called.
+    fn abort_now(&mut self);
+}
+
+/// Thread-per-core (`!Send`) wake + task-spawning abstraction for
+/// [`crate::cq_driver::LocalCqDriver`].
+pub trait LocalCqReactor: 'static {
+    /// Registers an OS wake file descriptor **once** and returns a persistent
+    /// [`LocalWakeFd`] handle.
+    #[cfg(unix)]
+    fn register_fd(&self, fd: RawFd) -> io::Result<Box<dyn LocalWakeFd>>;
+
+    /// Spawns the single-consumer local CQ drain loop on the current thread.
+    fn spawn_drain(&self, fut: Pin<Box<dyn Future<Output = ()>>>) -> Box<dyn LocalTaskHandle>;
+}
 
 /* --------------------------------------------------------------------------
  * Built-in Tokio Implementation (`feature = "tokio"`)
@@ -104,6 +159,20 @@ mod tokio_impl {
                 guard.clear_ready();
                 Ok(())
             })
+        }
+
+        fn poll_readable(
+            &self,
+            cx: &mut core::task::Context<'_>,
+        ) -> Option<core::task::Poll<io::Result<()>>> {
+            match self.afd.poll_read_ready(cx) {
+                core::task::Poll::Pending => Some(core::task::Poll::Pending),
+                core::task::Poll::Ready(Ok(mut guard)) => {
+                    guard.clear_ready();
+                    Some(core::task::Poll::Ready(Ok(())))
+                }
+                core::task::Poll::Ready(Err(err)) => Some(core::task::Poll::Ready(Err(err))),
+            }
         }
     }
 

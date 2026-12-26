@@ -49,3 +49,9 @@ SLUICE_IPC_1.1 {
     slc_ipc_slab_reclaim_dead_peer;
     slc_ipc_slab_stats;
 } SLUICE_IPC_1.0;
+
+SLUICE_IPC_1.2 {
+  global:
+    slc_ipc_slab_try_alloc_owned;
+    slc_ipc_slab_reclaim_owner;
+} SLUICE_IPC_1.1;

@@ -45,6 +45,10 @@ EXPECTED_MODULE_PROBES: Dict[str, Set[str]] = {
         "breaker_tripped",
         "codel_shed",
     },
+    "sluice_micro": {
+        "post_overloaded",
+        "external_help",
+    },
 }
 
 WRITABLE_NM_TYPES = {"B", "b", "D", "d", "G", "g", "S", "s", "C"}
@@ -151,7 +155,8 @@ def check_binary(
             errors.append(f"nm failed ({proc.returncode}): {proc.stderr.strip()}")
         else:
             suspicious_re = re.compile(
-                r"(semaphore|sluice_net|sluice_ipc|sluice_control|usdt)", re.IGNORECASE
+                r"(semaphore|sluice_net|sluice_ipc|sluice_control|sluice_micro|usdt)",
+                re.IGNORECASE,
             )
             for line in proc.stdout.splitlines():
                 parts = line.split()

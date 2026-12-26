@@ -172,4 +172,21 @@
         static_cast<std::uint32_t>(drop_count))
 #endif
 
+// Provider `sluice_micro`:
+#ifndef SLUICE_MICRO_USDT_POST_OVERLOADED
+#define SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, batch_size) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_micro, post_overloaded,                   \
+        static_cast<std::uint32_t>(worker_count),                              \
+        static_cast<std::uint32_t>(inbox_cap),                                 \
+        static_cast<std::uint32_t>(batch_size))
+#endif
+
+#ifndef SLUICE_MICRO_USDT_EXTERNAL_HELP
+#define SLUICE_MICRO_USDT_EXTERNAL_HELP(worker_count, active_searchers, parked_workers) \
+    SLUICE_MODULE_USDT_PROBE3(sluice_micro, external_help,                              \
+        static_cast<std::uint32_t>(worker_count),                                       \
+        static_cast<std::uint32_t>(active_searchers),                                   \
+        static_cast<std::uint32_t>(parked_workers))
+#endif
+
 #endif // SLUICE_TELEMETRY_MODULE_USDT_HPP

@@ -1,7 +1,7 @@
 /*
- * Pure C99 (-std=c99 -Wall -Wextra -Werror) ABI & contract test for libsluice_ipc 1.1.
- * Exercises all 39 exported slc_ipc_* symbols (29 v1.0 + 10 v1.1 slab) with zero heap
- * allocation on the hot path.
+ * Pure C99 (-std=c99 -Wall -Wextra -Werror) ABI & contract test for libsluice_ipc 1.2.
+ * Exercises all 41 exported slc_ipc_* symbols (29 v1.0 + 10 v1.1 slab + 2 v1.2 owner_id)
+ * with zero heap allocation on the hot path.
  */
 
 #include <sluice/ipc/ipc_c.h>
@@ -29,7 +29,7 @@ static void check_true(bool cond, const char* msg, int line) {
 
 int main(void) {
     /* 1. Metadata (2 symbols) */
-    CHECK(slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_1);
+    CHECK(slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_2);
     CHECK(sizeof(slc_ipc_buf_desc_t) == 24u);
     CHECK(slc_ipc_required_bytes(0u) == 0u);
     CHECK(slc_ipc_required_bytes(63u) == 0u);
@@ -267,11 +267,71 @@ int main(void) {
         CHECK(sst.release_count == 1u);
         CHECK(sst.reclaim_count == 2u);
 
+        /* 7. SLUICE_IPC_1.2 per-worker owner_id isolation (2 new symbols -> 41 total) */
+        {
+            slc_ipc_buf_desc_t bad_desc;
+            void* bad_ptr = (void*)0x1;
+            memset(&bad_desc, 0xFF, sizeof(bad_desc));
+            CHECK(slc_ipc_slab_try_alloc_owned(NULL, 42u, 64u, 0u, &bad_desc, &bad_ptr) ==
+                  SLC_ERR_INVALID_ARG);
+            CHECK(bad_desc.pool_id == 0u && bad_desc.generation == 0u);
+            CHECK(bad_ptr == NULL);
+            CHECK(slc_ipc_slab_try_alloc_owned(slab_p, 42u, 64u, 0u, NULL, &bad_ptr) ==
+                  SLC_ERR_INVALID_ARG);
+            CHECK(slc_ipc_slab_reclaim_owner(NULL, 42u, &reclaimed) == SLC_ERR_INVALID_ARG);
+
+            /* Allocate 4 slots with distinct 8-bit owner_ids: 0, 1, 42, 255 */
+            const uint8_t owners[4] = {0u, 1u, 42u, 255u};
+            slc_ipc_buf_desc_t od[4];
+            void* op[4] = {NULL, NULL, NULL, NULL};
+            for (int i = 0; i < 4; ++i) {
+                CHECK(slc_ipc_slab_try_alloc_owned(
+                          slab_p, owners[i], 256u, 0u, &od[i], &op[i]) == SLC_OK);
+                CHECK(op[i] != NULL);
+                ((unsigned char*)op[i])[0] = owners[i];
+            }
+
+            /* Pool is full (4/4) -> busy and clears out_desc/out_ptr */
+            bad_desc.pool_id = 999u;
+            bad_ptr = (void*)0x1;
+            CHECK(slc_ipc_slab_try_alloc_owned(slab_p, 7u, 256u, 0u, &bad_desc, &bad_ptr) ==
+                  SLC_ERR_BUSY);
+            CHECK(bad_desc.pool_id == 0u && bad_ptr == NULL);
+
+            /* Reclaim owner 42 only -> 1 reclaimed, owners 0/1/255 untouched */
+            reclaimed = 99u;
+            CHECK(slc_ipc_slab_reclaim_owner(slab_p, 42u, &reclaimed) == SLC_OK);
+            CHECK(reclaimed == 1u);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[2], &rptr) == SLC_ERR_INVALID_ARG);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[0], &rptr) == SLC_OK &&
+                  ((const unsigned char*)rptr)[0] == 0u);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[1], &rptr) == SLC_OK &&
+                  ((const unsigned char*)rptr)[0] == 1u);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[3], &rptr) == SLC_OK &&
+                  ((const unsigned char*)rptr)[0] == 255u);
+
+            /* Reclaim owner 255 with NULL out_reclaimed */
+            CHECK(slc_ipc_slab_reclaim_owner(slab_p, 255u, NULL) == SLC_OK);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[3], &rptr) == SLC_ERR_INVALID_ARG);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[0], &rptr) == SLC_OK);
+            CHECK(slc_ipc_slab_resolve(slab_c, &od[1], &rptr) == SLC_OK);
+
+            /* Reclaim remaining owners 0 and 1 */
+            CHECK(slc_ipc_slab_reclaim_owner(slab_p, 0u, &reclaimed) == SLC_OK && reclaimed == 1u);
+            CHECK(slc_ipc_slab_reclaim_owner(slab_p, 1u, &reclaimed) == SLC_OK && reclaimed == 1u);
+
+            sst.struct_size = (uint32_t)sizeof(sst);
+            CHECK(slc_ipc_slab_stats(slab_p, &sst) == SLC_OK);
+            CHECK(sst.active_slots == 0u);
+            CHECK(sst.alloc_count == 7u);
+            CHECK(sst.reclaim_count == 6u);
+        }
+
         slc_ipc_slab_destroy(slab_c);
         slc_ipc_slab_destroy(slab_p);
         slc_ipc_region_destroy(slab_reg);
     }
 
-    printf("PASS: test_ipc_c99 (all 39 slc_ipc_* symbols verified)\n");
+    printf("PASS: test_ipc_c99 (all 41 slc_ipc_* symbols verified)\n");
     return 0;
 }

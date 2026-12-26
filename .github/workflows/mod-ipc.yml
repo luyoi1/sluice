@@ -109,3 +109,36 @@ jobs:
           read -r -a mod_targets <<< "$targets_out"
           cmake --build build-tsan -j "$(nproc)" --target "${mod_targets[@]}"
           setarch "$(uname -m)" -R ctest --test-dir build-tsan -L mod_ipc --no-tests=error --timeout 180 --output-on-failure
+
+  linux-abi-ipc:
+    name: Linux IPC ABI Gate (SLUICE_IPC_1.2 & abidiff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build tools & libabigail
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build binutils python3 abigail-tools
+
+      - name: Build libsluice & libsluice_ipc (RelWithDebInfo for DWARF abidiff)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-ipc-dbg -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=OFF \
+            -DSLUICE_BUILD_EXAMPLES=OFF \
+            -DSLUICE_BUILD_BENCHMARKS=OFF \
+            -DSLUICE_BUILD_MODULE_IPC=ON
+          cmake --build build-ipc-dbg -j "$(nproc)" --target sluice sluice_ipc
+
+      - name: Audit IPC C99 symbols (41) & structural libabigail ABI diff
+        run: |
+          set -euo pipefail
+          python3 modules/ipc/tests/check_ipc_symbols.py \
+            --ipc-lib build-ipc-dbg/modules/ipc/libsluice_ipc.so \
+            --core-lib build-ipc-dbg/libsluice.so.1
+          bash tests/scripts/check_abidiff.sh --ipc build-ipc-dbg/modules/ipc/libsluice_ipc.so

@@ -36,6 +36,7 @@ BT_FILES = (
     "bytegate_heatmap.bt",
     "committer_hol.bt",
     "uring_enobufs.bt",
+    "module_diag.bt",
 )
 
 EXPECTED_CORE_PROBE_COUNT = 11
@@ -357,17 +358,51 @@ def main(argv: List[str]) -> int:
                 f"module_usdt.hpp {net_hdr}"
             )
 
+    # 5. Verify module_diag.bt attaches all canonical module USDT probes (9/9)
+    #    with exact provider, name, and arg<k> bounds matching module_usdt.hpp.
+    expected_mod_flat: Dict[str, int] = {
+        f"{prov}:{pname}": arity
+        for prov, pmap in mod_probes.items()
+        for pname, arity in pmap.items()
+    }
+    if len(expected_mod_flat) != 9:
+        errors.append(
+            f"module_usdt.hpp: expected 9 canonical module probes, "
+            f"found {len(expected_mod_flat)}: {sorted(expected_mod_flat)}"
+        )
+    attached_mod: Dict[str, int] = {}
+    if "module_diag.bt" in bt_codes:
+        for key, (provider, needed_args) in extract_bt_usdt_probes(bt_codes["module_diag.bt"]).items():
+            if key not in expected_mod_flat:
+                errors.append(
+                    f"module_diag.bt: attaches to unknown module USDT probe '{key}' "
+                    f"(provider='{provider}')"
+                )
+                continue
+            if needed_args > expected_mod_flat[key]:
+                errors.append(
+                    f"module_diag.bt: probe '{key}' accesses arg{needed_args - 1} but "
+                    f"module_usdt.hpp emits only {expected_mod_flat[key]} args"
+                )
+            attached_mod[key] = max(attached_mod.get(key, 0), needed_args)
+        missing_mod = set(expected_mod_flat) - set(attached_mod)
+        if missing_mod:
+            errors.append(
+                f"module_diag.bt: missing canonical module USDT probes: {sorted(missing_mod)}"
+            )
+
     if errors:
         for e in errors:
             print(f"FAIL: {e}", file=sys.stderr)
         return 1
 
-    total_mod = sum(len(v) for v in mod_probes.values())
+    total_mod = len(expected_mod_flat)
     print(
         f"PASS: eBPF/USDT check green — "
         f"{len(attached_core)}/{len(core_probes)} Core USDT probes aligned, "
-        f"{len(net_hdr)}/{len(EXPECTED_NET_MODULE_PROBES)} sluice_net probes aligned "
-        f"({total_mod} canonical module probes total), 3/3 .bt scripts syntax-clean."
+        f"{len(attached_mod)}/{total_mod} module USDT probes aligned in module_diag.bt, "
+        f"{len(net_hdr)}/{len(EXPECTED_NET_MODULE_PROBES)} sluice_net probes aligned, "
+        f"{len(BT_FILES)}/{len(BT_FILES)} .bt scripts syntax-clean."
     )
     return 0
 

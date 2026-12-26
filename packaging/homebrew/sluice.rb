@@ -1,8 +1,8 @@
 class Sluice < Formula
   desc "Deterministic concurrency, hard memory backpressure, and lock-free CQ runtime"
   homepage "https://github.com/luyoi1/sluice"
-  url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.4.1.tar.gz"
-  # Pending v1.4.1 tag: replace with the exact SHA-256 of the immutable v1.4.1 release tarball when cutting tag v1.4.1 (currently holds the v1.4.0 tarball hash).
+  url "https://github.com/luyoi1/sluice/archive/refs/tags/v1.5.0.tar.gz"
+  # Pending v1.5.0 tag: replace with the exact SHA-256 of the immutable v1.5.0 release tarball when cutting tag v1.5.0 (currently holds the v1.4.0 tarball hash).
   sha256 "8a452b87e2f6fed1ae8d6d8c0b05dc10be1c13fcd3864d9dd7d90555cf38a97e"
   license "MIT"
   head "https://github.com/luyoi1/sluice.git", branch: "main"
@@ -40,7 +40,7 @@ class Sluice < Formula
 
       int main(void) {
         assert(slc_abi_version() >= SLC_ABI_VERSION_1_10);
-        assert(slc_ipc_abi_version() >= SLC_IPC_ABI_VERSION_1_1);
+        assert(slc_ipc_abi_version() >= SLC_IPC_ABI_VERSION_1_2);
         return 0;
       }
     EOS

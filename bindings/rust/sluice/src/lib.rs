@@ -3,6 +3,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod committer_raw;
+pub mod cq_driver;
 pub mod error;
 pub mod future;
 pub mod owned;
@@ -17,16 +18,22 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use committer_raw::{BatchScratch, OrderedCommitterRaw};
+pub use cq_driver::{
+    CqDriver, CqGateAcquireFuture, CqGroupDrainFuture, CqLaneRunFuture, CqTimerFuture,
+    CqWindowWatchFuture, LocalCqDriver,
+};
 pub use error::{EngineCloseError, Result, SluiceError, SubmitError};
 pub use future::{GateAcquireFuture, LaneRunFuture, TimerSleepFuture};
-pub use owned::{OpAttrs, OwnedGateAcquireFuture, OwnedLease, OwnedPermit};
+pub use owned::{
+    CqOwnedGateFuture, CqOwnedLaneFuture, OpAttrs, OwnedGateAcquireFuture, OwnedLease, OwnedPermit,
+};
 #[cfg(feature = "tokio")]
 pub use owned::{TokioOwnedGateFuture, TokioOwnedLaneFuture};
 #[cfg(unix)]
-pub use reactor::ReactorWakeFd;
+pub use reactor::{LocalWakeFd, ReactorWakeFd};
 #[cfg(feature = "tokio")]
 pub use reactor::TokioReactor;
-pub use reactor::{CqReactor, ReactorTaskHandle, SharedReactor};
+pub use reactor::{CqReactor, LocalCqReactor, LocalTaskHandle, ReactorTaskHandle, SharedReactor};
 pub use sluice_sys::{
     slc_committer_stats_t as CommitterStats, slc_cq_event_t as CqEvent,
     slc_cq_stats_t as CqStats, slc_engine_stats_t as EngineStats, slc_gate_stats_t as GateStats,
@@ -1234,7 +1241,6 @@ impl<T: Send> OrderedCommitter<T> {
         self.inner.raw
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn inner(&self) -> &Arc<CommitterInner> {
         &self.inner

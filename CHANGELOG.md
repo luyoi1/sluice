@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-26
+
+Data-plane completion and offline ecosystem readiness release on **`SOVERSION 1`** (**strict 0-Core-ABI**: `SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; isolated **`libsluice_ipc 1.2`**, **41** C99 exports, +2 strictly additive symbols with zero shared-memory wire-format changes).
+
+### Added & Hardened
+- **Isolated `libsluice_ipc 1.2` (+2 symbols, 41 total) & Multi-Consumer Broadcast (`modules/ipc`)**:
+  - Added `slc_ipc_slab_try_alloc_owned` and `slc_ipc_slab_reclaim_owner` (`SLC_IPC_ABI_VERSION_1_2 = 0x00010200u`) with fine-grained 8-bit `owner_id` (`0..255`) slot tagging and targeted dead-worker reclamation (0 shared-memory header/slot wire changes; backward compatible with `PeerRole` helpers).
+  - Added header-only 1-to-N zero-copy `ShmBroadcastHub<N>` (`<sluice/ipc/broadcast_hub.hpp>`, reserve-before-retain reference conservation with `BroadcastPolicy::skip_busy` / `BroadcastPolicy::all_or_nothing` policies) and expanded `modules/ipc/formal/check_ipc_ring.py` Model F to **25/25** mutations (adding `slab_reclaim_wrong_owner` and `slab_broadcast_ref_leak`).
+- **Telemetry, `sluice_micro` USDT & eBPF (`modules/telemetry`, `modules/micro`, `tools/ebpf/`)**:
+  - Completed Prometheus & OTLP snapshot/export coverage for 5 additional primitives (`TenantConcurrencyQuota`, `PriorityLoadShedder`, `CommitterIngressController`, `ShmSlabPool`, `WeightedFairQuota`), added monotonic-to-wall-clock helper `otlp_wall_clock_offset_ns()`, added 2 zero-global `sluice_micro` USDT probes (module probes **7 → 9**, self-contained even when `SLUICE_BUILD_MODULE_TELEMETRY=OFF`), and added `tools/ebpf/module_diag.bt` (9/9 module probes aligned in `check_ebpf_probes.py`).
+- **Rust Runtime-Agnostic `CqDriver` & `!Send` `LocalCqReactor` (`bindings/rust/`)**:
+  - Decoupled `CqDriver` from `tokio` via zero-dependency `cq_driver.rs` (`AsyncSignal` + `poll_fn`), keeping 100% source-compatible `TokioCqDriver` / `TokioOwned*` aliases while enabling `--no-default-features` builds with **0 `tokio` dependency** (`cargo tree` verified).
+  - Added zero-`Box::pin` `ReactorWakeFd::poll_readable` fast path, thread-per-core `!Send` `LocalCqReactor` / `LocalCqDriver`, pure-`std` `examples/custom_reactor_poll.rs`, and `owner_id` multi-worker slab reclamation in `sluice-ipc`.
+- **Python Data-Plane Expansion (`bindings/python/`)**:
+  - Added pure-C11 multi-dimensional zero-copy DLPack (`SlabBuffer.tensor_view(dtype, shape, strides)` and keyword-extended `__dlpack__`, 13 dtypes including `bfloat16`/`bool`, up to 8D with alignment/overflow/bounds validation), `ShmSlabPool.try_alloc_owned` / `reclaim_owner` (`ipc_abi_version() == 0x00010200`), pure-C11 `ShmShardedChannel`, `_telemetry_ext.HdrHistogram` + `otlp_wall_clock_offset_ns()`, full `AnyioCompletionQueue` parity (`sleep_ms`, `sleep_until_ns`, `wait_group_drained`, `watch_committer_window`) + `AnyioShmRing`, and unified PEP 803/793 `PyModExport_` `abi3t` guards across all 4 extensions.
+- **C++20 Named Modules Full Sync (`cxx_modules/`, `.github/workflows/ci.yml`)**:
+  - Synchronized all 6 opt-in module `.cppm` interfaces (`sluice.control`, `sluice.coro_ext`, `sluice.ipc`, `sluice.micro`, `sluice.net`, `sluice.telemetry`) with all `v1.4`–`v1.5` public types and functions, added zero-`#include` pure-`import` `tests/test_v150_cxx20_all_modules.cc` (verified under both exceptions ON and `-fno-exceptions -fno-rtti`), and wired the `cxx20-modules` Clang 18 CI job.
+- **Dual-Library ABI Baselines & Offline Full-Ecosystem Packaging (`tests/abi/`, `tools/`, `.github/workflows/`)**:
+  - Added machine-independent x86_64 `abidw` baselines `libsluice_1_10_x86_64.xml` (102 symbols) and `libsluice_ipc_1_2_x86_64.xml` (41 symbols) + `abidiff_ipc.supp`, extended `tests/scripts/check_abidiff.sh` with `--dual-gate` (`v1.0.0 GA --no-added-syms` + `SLUICE_1.10` exact lock) and `--ipc`, wired both gates into `ci.yml` and `mod-ipc.yml`, and added pure-stdlib `tools/verify_offline_packaging.py` (7/7 offline checks across Rust/Python/Nix/Conan/vcpkg/Homebrew/ABI).
+- **5-Minute DX, Slim `README.md` & Offline Before/After Demos (`README.md`, `docs/guides/`, `examples/`)**:
+  - Streamlined `README.md` to ~12 KB (`<= 18 KB`, zero unpublished 404 install commands) with lossless deep-dive migration to `docs/architecture_and_abi_stability.md`, added 3 five-minute quickstart guides (`quickstart_{cpp,python,rust}.md`), and added 3 offline `<= 120`-line Before/After backpressure demos (`demo_before_after_cpp.cc`, `demo_before_after_python.py`, `demo_before_after_axum.rs`).
+
 ## [1.4.1] - 2026-12-26
 
 Zero-ABI hardening release on **`SOVERSION 1`** (`SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; `libsluice_ipc` **1.1**, **39** C99 exports unchanged).

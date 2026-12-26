@@ -741,7 +741,7 @@ EOF
         cat > "$pos_mod_src/ipc_probe.cc" <<'EOF'
 #include <sluice/ipc/ipc_c.h>
 int main() {
-    return (slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_1) ? 0 : 1;
+    return (slc_ipc_abi_version() == SLC_IPC_ABI_VERSION_1_2) ? 0 : 1;
 }
 EOF
         cat >> "$pos_mod_src/CMakeLists.txt" <<'EOF'

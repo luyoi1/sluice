@@ -39,4 +39,6 @@ EXPORTS
     slc_ipc_slab_release
     slc_ipc_slab_reclaim_dead_peer
     slc_ipc_slab_stats
+    slc_ipc_slab_try_alloc_owned
+    slc_ipc_slab_reclaim_owner
 

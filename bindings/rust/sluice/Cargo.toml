@@ -33,6 +33,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "rust_ffi_bench"
 required-features = ["tokio"]
 
+[[example]]
+name = "custom_reactor_poll"
+
 [dependencies]
-sluice-sys = { version = "1.4.1", path = "../sluice-sys" }
+sluice-sys = { version = "1.5.0", path = "../sluice-sys" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

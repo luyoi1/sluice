@@ -1,6 +1,7 @@
 #ifndef SLUICE_TELEMETRY_MODULE_SNAPSHOTS_HPP
 #define SLUICE_TELEMETRY_MODULE_SNAPSHOTS_HPP
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -156,6 +157,57 @@ struct WeightedFairQuotaSnapshot {
     uint64_t total_acquired_units = 0u;
     uint64_t total_borrowed_units = 0u;
     uint64_t total_rejected_requests = 0u;
+
+    template <typename StatsT>
+    static WeightedFairQuotaSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct TenantConcurrencyQuotaSnapshot {
+    bool     registered = false;
+    uint64_t max_inflight = 0u;
+    uint64_t max_bytes = 0u;
+    uint64_t current_inflight = 0u;
+    uint64_t current_bytes = 0u;
+    uint64_t rejected_requests = 0u;
+
+    template <typename StatsT>
+    static TenantConcurrencyQuotaSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct PriorityLoadShedderSnapshot {
+    uint64_t total_dequeued = 0u;
+    uint64_t total_accepted = 0u;
+    uint64_t total_shed = 0u;
+    uint64_t total_prefer_lifo = 0u;
+    std::array<uint64_t, 8> shed_by_level{};
+
+    template <typename StatsT>
+    static PriorityLoadShedderSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct CommitterIngressSnapshot {
+    uint32_t slow_budget_scale_permille = 1000u;
+    uint64_t recommended_fast_reserve_bytes = 0u;
+    bool     hol_stalled = false;
+    uint64_t stall_ns = 0u;
+    uint32_t window_occupancy_permille = 0u;
+
+    template <typename StatsT>
+    static CommitterIngressSnapshot from_stats(const StatsT& s) noexcept;
+};
+
+struct ShmSlabPoolSnapshot {
+    uint32_t pool_id = 0u;
+    uint32_t slot_bytes = 0u;
+    uint32_t slot_count = 0u;
+    uint32_t active_slots = 0u;
+    uint64_t epoch = 0u;
+    uint64_t alloc_count = 0u;
+    uint64_t release_count = 0u;
+    uint64_t reclaim_count = 0u;
+
+    template <typename StatsT>
+    static ShmSlabPoolSnapshot from_stats(const StatsT& s) noexcept;
 };
 
 struct TaskGroupSnapshot {
@@ -325,6 +377,42 @@ SLUICE_TELEMETRY_HAS_FIELD(has_bytes_consumed, bytes_consumed);
 SLUICE_TELEMETRY_HAS_FIELD(has_epoch, epoch);
 SLUICE_TELEMETRY_HAS_FIELD(has_producer_closed, producer_closed);
 SLUICE_TELEMETRY_HAS_FIELD(has_consumer_closed, consumer_closed);
+
+// WeightedFairQuota stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_total_units_per_sec, total_units_per_sec);
+SLUICE_TELEMETRY_HAS_FIELD(has_shared_burst_units, shared_burst_units);
+SLUICE_TELEMETRY_HAS_FIELD(has_registered_tenants, registered_tenants);
+SLUICE_TELEMETRY_HAS_FIELD(has_work_conserving, work_conserving);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_acquired_units, total_acquired_units);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_borrowed_units, total_borrowed_units);
+SLUICE_TELEMETRY_HAS_FIELD(has_total_rejected_requests, total_rejected_requests);
+
+// TenantConcurrencyQuota stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_registered, registered);
+SLUICE_TELEMETRY_HAS_FIELD(has_max_inflight, max_inflight);
+SLUICE_TELEMETRY_HAS_FIELD(has_max_bytes, max_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_current_inflight, current_inflight);
+SLUICE_TELEMETRY_HAS_FIELD(has_current_bytes, current_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_rejected_requests, rejected_requests);
+
+// PriorityLoadShedder stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_shed_by_level, shed_by_level);
+
+// CommitterIngress stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_slow_budget_scale_permille, slow_budget_scale_permille);
+SLUICE_TELEMETRY_HAS_FIELD(has_recommended_fast_reserve_bytes, recommended_fast_reserve_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_hol_stalled, hol_stalled);
+SLUICE_TELEMETRY_HAS_FIELD(has_stall_ns, stall_ns);
+SLUICE_TELEMETRY_HAS_FIELD(has_window_occupancy_permille, window_occupancy_permille);
+
+// ShmSlabPool stats traits
+SLUICE_TELEMETRY_HAS_FIELD(has_pool_id, pool_id);
+SLUICE_TELEMETRY_HAS_FIELD(has_slot_bytes, slot_bytes);
+SLUICE_TELEMETRY_HAS_FIELD(has_slot_count, slot_count);
+SLUICE_TELEMETRY_HAS_FIELD(has_active_slots, active_slots);
+SLUICE_TELEMETRY_HAS_FIELD(has_alloc_count, alloc_count);
+SLUICE_TELEMETRY_HAS_FIELD(has_release_count, release_count);
+SLUICE_TELEMETRY_HAS_FIELD(has_reclaim_count, reclaim_count);
 
 #undef SLUICE_TELEMETRY_HAS_FIELD
 
@@ -748,6 +836,178 @@ inline HedgeControllerSnapshot HedgeControllerSnapshot::from_stats(const StatsT&
 template <typename StatsT>
 inline IpcRingSnapshot IpcRingSnapshot::from_stats(const StatsT& s) noexcept {
     return to_ipc_ring_snapshot(s);
+}
+
+template <typename StatsT>
+inline WeightedFairQuotaSnapshot to_weighted_fair_quota_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, WeightedFairQuotaSnapshot>) {
+        return s;
+    } else {
+        WeightedFairQuotaSnapshot out{};
+        if constexpr (snapshot_detail::has_total_units_per_sec<StatsT>::value) {
+            out.total_units_per_sec = static_cast<uint64_t>(s.total_units_per_sec);
+        }
+        if constexpr (snapshot_detail::has_shared_burst_units<StatsT>::value) {
+            out.shared_burst_units = static_cast<uint64_t>(s.shared_burst_units);
+        }
+        if constexpr (snapshot_detail::has_registered_tenants<StatsT>::value) {
+            out.registered_tenants = static_cast<uint32_t>(s.registered_tenants);
+        }
+        if constexpr (snapshot_detail::has_work_conserving<StatsT>::value) {
+            out.work_conserving = static_cast<bool>(s.work_conserving);
+        }
+        if constexpr (snapshot_detail::has_total_acquired_units<StatsT>::value) {
+            out.total_acquired_units = static_cast<uint64_t>(s.total_acquired_units);
+        }
+        if constexpr (snapshot_detail::has_total_borrowed_units<StatsT>::value) {
+            out.total_borrowed_units = static_cast<uint64_t>(s.total_borrowed_units);
+        }
+        if constexpr (snapshot_detail::has_total_rejected_requests<StatsT>::value) {
+            out.total_rejected_requests = static_cast<uint64_t>(s.total_rejected_requests);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline TenantConcurrencyQuotaSnapshot to_tenant_concurrency_quota_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, TenantConcurrencyQuotaSnapshot>) {
+        return s;
+    } else {
+        TenantConcurrencyQuotaSnapshot out{};
+        if constexpr (snapshot_detail::has_registered<StatsT>::value) {
+            out.registered = static_cast<bool>(s.registered);
+        }
+        if constexpr (snapshot_detail::has_max_inflight<StatsT>::value) {
+            out.max_inflight = static_cast<uint64_t>(s.max_inflight);
+        }
+        if constexpr (snapshot_detail::has_max_bytes<StatsT>::value) {
+            out.max_bytes = static_cast<uint64_t>(s.max_bytes);
+        }
+        if constexpr (snapshot_detail::has_current_inflight<StatsT>::value) {
+            out.current_inflight = static_cast<uint64_t>(s.current_inflight);
+        }
+        if constexpr (snapshot_detail::has_current_bytes<StatsT>::value) {
+            out.current_bytes = static_cast<uint64_t>(s.current_bytes);
+        }
+        if constexpr (snapshot_detail::has_rejected_requests<StatsT>::value) {
+            out.rejected_requests = static_cast<uint64_t>(s.rejected_requests);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline PriorityLoadShedderSnapshot to_priority_load_shedder_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, PriorityLoadShedderSnapshot>) {
+        return s;
+    } else {
+        PriorityLoadShedderSnapshot out{};
+        if constexpr (snapshot_detail::has_total_dequeued<StatsT>::value) {
+            out.total_dequeued = static_cast<uint64_t>(s.total_dequeued);
+        }
+        if constexpr (snapshot_detail::has_total_accepted<StatsT>::value) {
+            out.total_accepted = static_cast<uint64_t>(s.total_accepted);
+        }
+        if constexpr (snapshot_detail::has_total_shed<StatsT>::value) {
+            out.total_shed = static_cast<uint64_t>(s.total_shed);
+        }
+        if constexpr (snapshot_detail::has_total_prefer_lifo<StatsT>::value) {
+            out.total_prefer_lifo = static_cast<uint64_t>(s.total_prefer_lifo);
+        } else if constexpr (snapshot_detail::has_total_lifo_preferred<StatsT>::value) {
+            out.total_prefer_lifo = static_cast<uint64_t>(s.total_lifo_preferred);
+        }
+        if constexpr (snapshot_detail::has_shed_by_level<StatsT>::value) {
+            for (std::size_t i = 0u; i < 8u; ++i) {
+                out.shed_by_level[i] = static_cast<uint64_t>(s.shed_by_level[i]);
+            }
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline CommitterIngressSnapshot to_committer_ingress_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, CommitterIngressSnapshot>) {
+        return s;
+    } else {
+        CommitterIngressSnapshot out{};
+        if constexpr (snapshot_detail::has_slow_budget_scale_permille<StatsT>::value) {
+            out.slow_budget_scale_permille = static_cast<uint32_t>(s.slow_budget_scale_permille);
+        }
+        if constexpr (snapshot_detail::has_recommended_fast_reserve_bytes<StatsT>::value) {
+            out.recommended_fast_reserve_bytes = static_cast<uint64_t>(s.recommended_fast_reserve_bytes);
+        }
+        if constexpr (snapshot_detail::has_hol_stalled<StatsT>::value) {
+            out.hol_stalled = static_cast<bool>(s.hol_stalled);
+        }
+        if constexpr (snapshot_detail::has_stall_ns<StatsT>::value) {
+            out.stall_ns = static_cast<uint64_t>(s.stall_ns);
+        }
+        if constexpr (snapshot_detail::has_window_occupancy_permille<StatsT>::value) {
+            out.window_occupancy_permille = static_cast<uint32_t>(s.window_occupancy_permille);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline ShmSlabPoolSnapshot to_shm_slab_pool_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, ShmSlabPoolSnapshot>) {
+        return s;
+    } else {
+        ShmSlabPoolSnapshot out{};
+        if constexpr (snapshot_detail::has_pool_id<StatsT>::value) {
+            out.pool_id = static_cast<uint32_t>(s.pool_id);
+        }
+        if constexpr (snapshot_detail::has_slot_bytes<StatsT>::value) {
+            out.slot_bytes = static_cast<uint32_t>(s.slot_bytes);
+        }
+        if constexpr (snapshot_detail::has_slot_count<StatsT>::value) {
+            out.slot_count = static_cast<uint32_t>(s.slot_count);
+        }
+        if constexpr (snapshot_detail::has_active_slots<StatsT>::value) {
+            out.active_slots = static_cast<uint32_t>(s.active_slots);
+        }
+        if constexpr (snapshot_detail::has_epoch<StatsT>::value) {
+            out.epoch = static_cast<uint64_t>(s.epoch);
+        }
+        if constexpr (snapshot_detail::has_alloc_count<StatsT>::value) {
+            out.alloc_count = static_cast<uint64_t>(s.alloc_count);
+        }
+        if constexpr (snapshot_detail::has_release_count<StatsT>::value) {
+            out.release_count = static_cast<uint64_t>(s.release_count);
+        }
+        if constexpr (snapshot_detail::has_reclaim_count<StatsT>::value) {
+            out.reclaim_count = static_cast<uint64_t>(s.reclaim_count);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
+inline WeightedFairQuotaSnapshot WeightedFairQuotaSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_weighted_fair_quota_snapshot(s);
+}
+
+template <typename StatsT>
+inline TenantConcurrencyQuotaSnapshot TenantConcurrencyQuotaSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_tenant_concurrency_quota_snapshot(s);
+}
+
+template <typename StatsT>
+inline PriorityLoadShedderSnapshot PriorityLoadShedderSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_priority_load_shedder_snapshot(s);
+}
+
+template <typename StatsT>
+inline CommitterIngressSnapshot CommitterIngressSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_committer_ingress_snapshot(s);
+}
+
+template <typename StatsT>
+inline ShmSlabPoolSnapshot ShmSlabPoolSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_shm_slab_pool_snapshot(s);
 }
 
 } // namespace telemetry

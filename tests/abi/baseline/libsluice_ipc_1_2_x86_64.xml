@@ -1,4 +1,4 @@
-<abi-corpus version='2.2' architecture='elf-amd-x86_64' soname='libsluice_ipc.so'>
+<abi-corpus version='2.2' architecture='elf-amd-x86_64' soname='libsluice_ipc.so.1'>
   <elf-needed>
     <dependency name='libsluice.so.1'/>
     <dependency name='libstdc++.so.6'/>
@@ -19,6 +19,7 @@
     <elf-symbol name='_ZN6sluice3ipc14IpcWakeChannel8from_fdsEiib' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc15NativeWakeEvent16open_named_win32EPKc' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc15NativeWakeEvent17create_posix_pipeEv' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='_ZN6sluice3ipc15NativeWakeEvent20open_ring_pair_win32EPKcRS1_S4_' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc15NativeWakeEvent5closeEv' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc15ShmHandshakeFds9close_allEv' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc17PeerLivenessProbe10from_pidfdEijb' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -40,6 +41,7 @@
     <elf-symbol name='_ZN6sluice3ipc7ShmRing15touch_heartbeatENS0_8PeerRoleEm' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc7ShmRing20notify_consumer_wakeEv' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc7ShmRing20notify_producer_wakeEv' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='_ZN6sluice3ipc7ShmRing22set_native_wake_eventsEPKNS0_15NativeWakeEventES4_' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc7ShmRing4initEPSt4bytemRKNS0_9IpcConfigE' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc7ShmRing6attachEPSt4bytem' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='_ZN6sluice3ipc9ShmRegion10open_namedEPKcmNS0_7ShmModeE' version='SLUICE_IPC_1.0' is-default-version='yes' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -1745,38 +1747,32 @@
   </abi-instr>
   <abi-instr address-size='64' path='modules/ipc/src/native_wake.cc' language='LANG_C_plus_plus_14'>
     <qualified-type-def type-id='type-id-262' const='yes' id='type-id-263'/>
-    <reference-type-def kind='lvalue' type-id='type-id-263' size-in-bits='64' id='type-id-264'/>
-    <pointer-type-def type-id='type-id-263' size-in-bits='64' id='type-id-265'/>
-    <reference-type-def kind='lvalue' type-id='type-id-262' size-in-bits='64' id='type-id-266'/>
-    <reference-type-def kind='rvalue' type-id='type-id-262' size-in-bits='64' id='type-id-267'/>
-    <pointer-type-def type-id='type-id-262' size-in-bits='64' id='type-id-268'/>
-    <qualified-type-def type-id='type-id-269' const='yes' id='type-id-270'/>
-    <pointer-type-def type-id='type-id-270' size-in-bits='64' id='type-id-271'/>
-    <pointer-type-def type-id='type-id-272' size-in-bits='64' id='type-id-273'/>
-    <pointer-type-def type-id='type-id-274' size-in-bits='64' id='type-id-275'/>
+    <pointer-type-def type-id='type-id-263' size-in-bits='64' id='type-id-264'/>
+    <pointer-type-def type-id='type-id-265' size-in-bits='64' id='type-id-266'/>
+    <pointer-type-def type-id='type-id-267' size-in-bits='64' id='type-id-268'/>
     <namespace-decl name='sluice'>
       <namespace-decl name='cxx'>
         <namespace-decl name='detail'>
-          <class-decl name='expected_storage_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-274'>
+          <class-decl name='expected_storage_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-267'>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc15NativeWakeEventENS0_5ErrorELb0EEC4IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-275' is-artificial='yes'/>
+                <parameter type-id='type-id-268' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-267'/>
+                <parameter type-id='type-id-269'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc15NativeWakeEventENS0_5ErrorELb0EEC2IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-275' is-artificial='yes'/>
+                <parameter type-id='type-id-268' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-267'/>
+                <parameter type-id='type-id-269'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc15NativeWakeEventENS0_5ErrorELb0EEC4IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-275' is-artificial='yes'/>
+                <parameter type-id='type-id-268' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
@@ -1784,140 +1780,21 @@
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc15NativeWakeEventENS0_5ErrorELb0EEC2IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-275' is-artificial='yes'/>
+                <parameter type-id='type-id-268' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
           </class-decl>
-          <class-decl name='expected_operations_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-276'/>
-          <class-decl name='expected_copy_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-277'/>
-          <class-decl name='expected_move_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-278'/>
-          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-279'/>
-          <class-decl name='expected_move_assign_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-280'/>
-          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-281'/>
+          <class-decl name='expected_operations_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-270'/>
+          <class-decl name='expected_copy_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-271'/>
+          <class-decl name='expected_move_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-272'/>
+          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-273'/>
+          <class-decl name='expected_move_assign_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-274'/>
+          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-275'/>
         </namespace-decl>
-        <class-decl name='Expected&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-272'>
-          <member-function access='public'>
-            <function-decl name='Expected&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-273' is-artificial='yes'/>
-              <parameter type-id='type-id-267'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public'>
-            <function-decl name='Expected&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-273' is-artificial='yes'/>
-              <parameter type-id='type-id-267'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public'>
-            <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC4IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-273' is-artificial='yes'/>
-              <parameter type-id='type-id-68'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public'>
-            <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC2IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-273' is-artificial='yes'/>
-              <parameter type-id='type-id-68'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-        </class-decl>
-        <typedef-decl name='Status' type-id='type-id-33' id='type-id-282'/>
-      </namespace-decl>
-      <namespace-decl name='ipc'>
-        <class-decl name='NativeWakeEvent' size-in-bits='128' visibility='default' id='type-id-262'>
-          <data-member access='private' layout-offset-in-bits='0'>
-            <var-decl name='handle_' type-id='type-id-2' visibility='default'/>
-          </data-member>
-          <data-member access='private' layout-offset-in-bits='64'>
-            <var-decl name='fd_read_' type-id='type-id-7' visibility='default'/>
-          </data-member>
-          <data-member access='private' layout-offset-in-bits='96'>
-            <var-decl name='fd_write_' type-id='type-id-7' visibility='default'/>
-          </data-member>
-          <member-function access='public'>
-            <function-decl name='close' mangled-name='_ZN6sluice3ipc15NativeWakeEvent5closeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent5closeEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' const='yes'>
-            <function-decl name='wait' mangled-name='_ZNK6sluice3ipc15NativeWakeEvent4waitEm' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc15NativeWakeEvent4waitEm@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-265' is-artificial='yes'/>
-              <parameter type-id='type-id-85'/>
-              <return type-id='type-id-282'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' const='yes'>
-            <function-decl name='signal' mangled-name='_ZNK6sluice3ipc15NativeWakeEvent6signalEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc15NativeWakeEvent6signalEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-265' is-artificial='yes'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' static='yes'>
-            <function-decl name='create_posix_pipe' mangled-name='_ZN6sluice3ipc15NativeWakeEvent17create_posix_pipeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent17create_posix_pipeEv@@SLUICE_IPC_1.0'>
-              <return type-id='type-id-272'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' static='yes'>
-            <function-decl name='open_named_win32' mangled-name='_ZN6sluice3ipc15NativeWakeEvent16open_named_win32EPKc' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent16open_named_win32EPKc@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-88'/>
-              <return type-id='type-id-272'/>
-            </function-decl>
-          </member-function>
-          <member-function access='private' constructor='yes'>
-            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC4EPvii' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-2'/>
-              <parameter type-id='type-id-7'/>
-              <parameter type-id='type-id-7'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='private' constructor='yes'>
-            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC2EPvii' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-2'/>
-              <parameter type-id='type-id-7'/>
-              <parameter type-id='type-id-7'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' destructor='yes'>
-            <function-decl name='~NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventD4Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-7' is-artificial='yes'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' destructor='yes'>
-            <function-decl name='~NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventD2Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-7' is-artificial='yes'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' constructor='yes'>
-            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC4EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-267'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-          <member-function access='public' constructor='yes'>
-            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC2EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-268' is-artificial='yes'/>
-              <parameter type-id='type-id-267'/>
-              <return type-id='type-id-66'/>
-            </function-decl>
-          </member-function>
-        </class-decl>
+        <typedef-decl name='Status' type-id='type-id-33' id='type-id-276'/>
       </namespace-decl>
     </namespace-decl>
     <function-decl name='fcntl' visibility='default' binding='global' size-in-bits='64'>
@@ -1937,8 +1814,8 @@
       <return type-id='type-id-7'/>
     </function-decl>
     <function-decl name='__poll_chk' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-283'/>
-      <parameter type-id='type-id-284'/>
+      <parameter type-id='type-id-277'/>
+      <parameter type-id='type-id-278'/>
       <parameter type-id='type-id-7'/>
       <parameter type-id='type-id-121'/>
       <return type-id='type-id-7'/>
@@ -1951,63 +1828,63 @@
       <return type-id='type-id-115'/>
     </function-decl>
     <namespace-decl name='std'>
-      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-269'/>
+      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-262'/>
     </namespace-decl>
     <namespace-decl name='__gnu_cxx'>
       <var-decl name='__default_lock_policy' type-id='type-id-123' mangled-name='_ZN9__gnu_cxx21__default_lock_policyE' visibility='default'/>
     </namespace-decl>
   </abi-instr>
   <abi-instr address-size='64' path='modules/ipc/src/peer_liveness.cc' language='LANG_C_plus_plus_14'>
-    <type-decl name='short int' size-in-bits='16' id='type-id-285'/>
-    <class-decl name='pollfd' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-286'>
+    <type-decl name='short int' size-in-bits='16' id='type-id-279'/>
+    <class-decl name='pollfd' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-280'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='fd' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='32'>
-        <var-decl name='events' type-id='type-id-285' visibility='default'/>
+        <var-decl name='events' type-id='type-id-279' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='48'>
-        <var-decl name='revents' type-id='type-id-285' visibility='default'/>
+        <var-decl name='revents' type-id='type-id-279' visibility='default'/>
       </data-member>
     </class-decl>
-    <typedef-decl name='__socklen_t' type-id='type-id-100' id='type-id-287'/>
-    <typedef-decl name='nfds_t' type-id='type-id-121' id='type-id-284'/>
-    <typedef-decl name='socklen_t' type-id='type-id-287' id='type-id-5'/>
-    <qualified-type-def type-id='type-id-288' const='yes' id='type-id-289'/>
-    <reference-type-def kind='lvalue' type-id='type-id-289' size-in-bits='64' id='type-id-290'/>
-    <pointer-type-def type-id='type-id-289' size-in-bits='64' id='type-id-291'/>
-    <qualified-type-def type-id='type-id-292' const='yes' id='type-id-293'/>
-    <reference-type-def kind='lvalue' type-id='type-id-293' size-in-bits='64' id='type-id-294'/>
-    <pointer-type-def type-id='type-id-293' size-in-bits='64' id='type-id-295'/>
-    <qualified-type-def type-id='type-id-296' const='yes' id='type-id-297'/>
-    <reference-type-def kind='lvalue' type-id='type-id-297' size-in-bits='64' id='type-id-298'/>
-    <pointer-type-def type-id='type-id-297' size-in-bits='64' id='type-id-299'/>
-    <qualified-type-def type-id='type-id-300' const='yes' id='type-id-301'/>
-    <pointer-type-def type-id='type-id-301' size-in-bits='64' id='type-id-302'/>
-    <qualified-type-def type-id='type-id-303' const='yes' id='type-id-304'/>
-    <pointer-type-def type-id='type-id-304' size-in-bits='64' id='type-id-305'/>
-    <pointer-type-def type-id='type-id-286' size-in-bits='64' id='type-id-283'/>
-    <reference-type-def kind='lvalue' type-id='type-id-288' size-in-bits='64' id='type-id-306'/>
-    <reference-type-def kind='rvalue' type-id='type-id-288' size-in-bits='64' id='type-id-307'/>
-    <pointer-type-def type-id='type-id-288' size-in-bits='64' id='type-id-308'/>
-    <reference-type-def kind='rvalue' type-id='type-id-309' size-in-bits='64' id='type-id-310'/>
+    <typedef-decl name='__socklen_t' type-id='type-id-100' id='type-id-281'/>
+    <typedef-decl name='nfds_t' type-id='type-id-121' id='type-id-278'/>
+    <typedef-decl name='socklen_t' type-id='type-id-281' id='type-id-5'/>
+    <qualified-type-def type-id='type-id-282' const='yes' id='type-id-283'/>
+    <reference-type-def kind='lvalue' type-id='type-id-283' size-in-bits='64' id='type-id-284'/>
+    <pointer-type-def type-id='type-id-283' size-in-bits='64' id='type-id-285'/>
+    <qualified-type-def type-id='type-id-286' const='yes' id='type-id-287'/>
+    <reference-type-def kind='lvalue' type-id='type-id-287' size-in-bits='64' id='type-id-288'/>
+    <pointer-type-def type-id='type-id-287' size-in-bits='64' id='type-id-289'/>
+    <qualified-type-def type-id='type-id-290' const='yes' id='type-id-291'/>
+    <reference-type-def kind='lvalue' type-id='type-id-291' size-in-bits='64' id='type-id-292'/>
+    <pointer-type-def type-id='type-id-291' size-in-bits='64' id='type-id-293'/>
+    <qualified-type-def type-id='type-id-294' const='yes' id='type-id-295'/>
+    <pointer-type-def type-id='type-id-295' size-in-bits='64' id='type-id-296'/>
+    <qualified-type-def type-id='type-id-297' const='yes' id='type-id-298'/>
+    <pointer-type-def type-id='type-id-298' size-in-bits='64' id='type-id-299'/>
+    <pointer-type-def type-id='type-id-280' size-in-bits='64' id='type-id-277'/>
+    <reference-type-def kind='lvalue' type-id='type-id-282' size-in-bits='64' id='type-id-300'/>
+    <reference-type-def kind='rvalue' type-id='type-id-282' size-in-bits='64' id='type-id-301'/>
+    <pointer-type-def type-id='type-id-282' size-in-bits='64' id='type-id-302'/>
+    <reference-type-def kind='rvalue' type-id='type-id-303' size-in-bits='64' id='type-id-304'/>
     <pointer-type-def type-id='type-id-5' size-in-bits='64' id='type-id-124'/>
-    <reference-type-def kind='lvalue' type-id='type-id-292' size-in-bits='64' id='type-id-311'/>
-    <pointer-type-def type-id='type-id-292' size-in-bits='64' id='type-id-312'/>
-    <reference-type-def kind='lvalue' type-id='type-id-313' size-in-bits='64' id='type-id-314'/>
-    <reference-type-def kind='lvalue' type-id='type-id-296' size-in-bits='64' id='type-id-315'/>
-    <pointer-type-def type-id='type-id-296' size-in-bits='64' id='type-id-316'/>
-    <qualified-type-def type-id='type-id-292' volatile='yes' id='type-id-300'/>
-    <pointer-type-def type-id='type-id-300' size-in-bits='64' id='type-id-317'/>
-    <qualified-type-def type-id='type-id-296' volatile='yes' id='type-id-303'/>
-    <pointer-type-def type-id='type-id-303' size-in-bits='64' id='type-id-318'/>
-    <qualified-type-def type-id='type-id-319' const='yes' id='type-id-320'/>
+    <reference-type-def kind='lvalue' type-id='type-id-286' size-in-bits='64' id='type-id-305'/>
+    <pointer-type-def type-id='type-id-286' size-in-bits='64' id='type-id-306'/>
+    <reference-type-def kind='lvalue' type-id='type-id-307' size-in-bits='64' id='type-id-308'/>
+    <reference-type-def kind='lvalue' type-id='type-id-290' size-in-bits='64' id='type-id-309'/>
+    <pointer-type-def type-id='type-id-290' size-in-bits='64' id='type-id-310'/>
+    <qualified-type-def type-id='type-id-286' volatile='yes' id='type-id-294'/>
+    <pointer-type-def type-id='type-id-294' size-in-bits='64' id='type-id-311'/>
+    <qualified-type-def type-id='type-id-290' volatile='yes' id='type-id-297'/>
+    <pointer-type-def type-id='type-id-297' size-in-bits='64' id='type-id-312'/>
+    <qualified-type-def type-id='type-id-313' const='yes' id='type-id-314'/>
+    <pointer-type-def type-id='type-id-314' size-in-bits='64' id='type-id-315'/>
+    <pointer-type-def type-id='type-id-316' size-in-bits='64' id='type-id-317'/>
+    <pointer-type-def type-id='type-id-318' size-in-bits='64' id='type-id-319'/>
     <pointer-type-def type-id='type-id-320' size-in-bits='64' id='type-id-321'/>
     <pointer-type-def type-id='type-id-322' size-in-bits='64' id='type-id-323'/>
-    <pointer-type-def type-id='type-id-324' size-in-bits='64' id='type-id-325'/>
-    <pointer-type-def type-id='type-id-326' size-in-bits='64' id='type-id-327'/>
-    <pointer-type-def type-id='type-id-328' size-in-bits='64' id='type-id-329'/>
-    <class-decl name='_IO_FILE' size-in-bits='1728' is-struct='yes' visibility='default' id='type-id-330'>
+    <class-decl name='_IO_FILE' size-in-bits='1728' is-struct='yes' visibility='default' id='type-id-324'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='_flags' type-id='type-id-7' visibility='default'/>
       </data-member>
@@ -2045,10 +1922,10 @@
         <var-decl name='_IO_save_end' type-id='type-id-89' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='768'>
-        <var-decl name='_markers' type-id='type-id-331' visibility='default'/>
+        <var-decl name='_markers' type-id='type-id-325' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='832'>
-        <var-decl name='_chain' type-id='type-id-332' visibility='default'/>
+        <var-decl name='_chain' type-id='type-id-326' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='896'>
         <var-decl name='_fileno' type-id='type-id-7' visibility='default'/>
@@ -2057,31 +1934,31 @@
         <var-decl name='_flags2' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='960'>
-        <var-decl name='_old_offset' type-id='type-id-333' visibility='default'/>
+        <var-decl name='_old_offset' type-id='type-id-327' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1024'>
-        <var-decl name='_cur_column' type-id='type-id-334' visibility='default'/>
+        <var-decl name='_cur_column' type-id='type-id-328' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1040'>
-        <var-decl name='_vtable_offset' type-id='type-id-335' visibility='default'/>
+        <var-decl name='_vtable_offset' type-id='type-id-329' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1048'>
-        <var-decl name='_shortbuf' type-id='type-id-336' visibility='default'/>
+        <var-decl name='_shortbuf' type-id='type-id-330' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1088'>
-        <var-decl name='_lock' type-id='type-id-337' visibility='default'/>
+        <var-decl name='_lock' type-id='type-id-331' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1152'>
-        <var-decl name='_offset' type-id='type-id-338' visibility='default'/>
+        <var-decl name='_offset' type-id='type-id-332' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1216'>
-        <var-decl name='_codecvt' type-id='type-id-339' visibility='default'/>
+        <var-decl name='_codecvt' type-id='type-id-333' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1280'>
-        <var-decl name='_wide_data' type-id='type-id-340' visibility='default'/>
+        <var-decl name='_wide_data' type-id='type-id-334' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1344'>
-        <var-decl name='_freeres_list' type-id='type-id-332' visibility='default'/>
+        <var-decl name='_freeres_list' type-id='type-id-326' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1408'>
         <var-decl name='_freeres_buf' type-id='type-id-2' visibility='default'/>
@@ -2093,32 +1970,32 @@
         <var-decl name='_mode' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1568'>
-        <var-decl name='_unused2' type-id='type-id-341' visibility='default'/>
+        <var-decl name='_unused2' type-id='type-id-335' visibility='default'/>
       </data-member>
     </class-decl>
     <namespace-decl name='sluice'>
       <namespace-decl name='cxx'>
         <namespace-decl name='detail'>
-          <class-decl name='expected_storage_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-328'>
+          <class-decl name='expected_storage_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-322'>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::PeerState&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9PeerStateENS0_5ErrorELb1EEC4IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-329' is-artificial='yes'/>
+                <parameter type-id='type-id-323' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-310'/>
+                <parameter type-id='type-id-304'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::PeerState&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9PeerStateENS0_5ErrorELb1EEC2IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-329' is-artificial='yes'/>
+                <parameter type-id='type-id-323' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-310'/>
+                <parameter type-id='type-id-304'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9PeerStateENS0_5ErrorELb1EEC4IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-329' is-artificial='yes'/>
+                <parameter type-id='type-id-323' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
@@ -2126,33 +2003,33 @@
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9PeerStateENS0_5ErrorELb1EEC2IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-329' is-artificial='yes'/>
+                <parameter type-id='type-id-323' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
           </class-decl>
-          <class-decl name='expected_storage_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-326'>
+          <class-decl name='expected_storage_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-320'>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::PeerLivenessProbe&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc17PeerLivenessProbeENS0_5ErrorELb0EEC4IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-327' is-artificial='yes'/>
+                <parameter type-id='type-id-321' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-307'/>
+                <parameter type-id='type-id-301'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::PeerLivenessProbe&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc17PeerLivenessProbeENS0_5ErrorELb0EEC2IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-327' is-artificial='yes'/>
+                <parameter type-id='type-id-321' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-307'/>
+                <parameter type-id='type-id-301'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc17PeerLivenessProbeENS0_5ErrorELb0EEC4IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-327' is-artificial='yes'/>
+                <parameter type-id='type-id-321' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
@@ -2160,81 +2037,81 @@
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc17PeerLivenessProbeENS0_5ErrorELb0EEC2IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-327' is-artificial='yes'/>
+                <parameter type-id='type-id-321' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
           </class-decl>
-          <class-decl name='expected_operations_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-342'/>
-          <class-decl name='expected_operations_base&lt;sluice::ipc::PeerState, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-343'/>
-          <class-decl name='expected_copy_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-344'/>
-          <class-decl name='expected_copy_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-345'/>
-          <class-decl name='expected_move_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-346'/>
-          <class-decl name='expected_move_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-347'/>
-          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-348'/>
-          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-349'/>
-          <class-decl name='expected_move_assign_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-350'/>
-          <class-decl name='expected_move_assign_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-351'/>
-          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-352'/>
-          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-353'/>
+          <class-decl name='expected_operations_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-336'/>
+          <class-decl name='expected_operations_base&lt;sluice::ipc::PeerState, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-337'/>
+          <class-decl name='expected_copy_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-338'/>
+          <class-decl name='expected_copy_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-339'/>
+          <class-decl name='expected_move_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-340'/>
+          <class-decl name='expected_move_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-341'/>
+          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-342'/>
+          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-343'/>
+          <class-decl name='expected_move_assign_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-344'/>
+          <class-decl name='expected_move_assign_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-345'/>
+          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-346'/>
+          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::PeerState, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-347'/>
         </namespace-decl>
-        <class-decl name='Expected&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-322'>
+        <class-decl name='Expected&lt;sluice::ipc::PeerLivenessProbe, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-316'>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::PeerLivenessProbe&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc17PeerLivenessProbeENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-323' is-artificial='yes'/>
-              <parameter type-id='type-id-307'/>
+              <parameter type-id='type-id-317' is-artificial='yes'/>
+              <parameter type-id='type-id-301'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::PeerLivenessProbe&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc17PeerLivenessProbeENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-323' is-artificial='yes'/>
-              <parameter type-id='type-id-307'/>
+              <parameter type-id='type-id-317' is-artificial='yes'/>
+              <parameter type-id='type-id-301'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc17PeerLivenessProbeENS0_5ErrorEEC4IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-323' is-artificial='yes'/>
+              <parameter type-id='type-id-317' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc17PeerLivenessProbeENS0_5ErrorEEC2IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-323' is-artificial='yes'/>
+              <parameter type-id='type-id-317' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
         </class-decl>
-        <class-decl name='Expected&lt;sluice::ipc::PeerState, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-324'>
+        <class-decl name='Expected&lt;sluice::ipc::PeerState, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-318'>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::PeerState&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9PeerStateENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-325' is-artificial='yes'/>
-              <parameter type-id='type-id-310'/>
+              <parameter type-id='type-id-319' is-artificial='yes'/>
+              <parameter type-id='type-id-304'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::PeerState&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9PeerStateENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-325' is-artificial='yes'/>
-              <parameter type-id='type-id-310'/>
+              <parameter type-id='type-id-319' is-artificial='yes'/>
+              <parameter type-id='type-id-304'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9PeerStateENS0_5ErrorEEC4IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-325' is-artificial='yes'/>
+              <parameter type-id='type-id-319' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9PeerStateENS0_5ErrorEEC2IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-325' is-artificial='yes'/>
+              <parameter type-id='type-id-319' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
@@ -2242,9 +2119,9 @@
         </class-decl>
       </namespace-decl>
       <namespace-decl name='ipc'>
-        <class-decl name='PeerLivenessProbe' size-in-bits='192' visibility='default' id='type-id-288'>
+        <class-decl name='PeerLivenessProbe' size-in-bits='192' visibility='default' id='type-id-282'>
           <member-type access='public'>
-            <enum-decl name='Backend' id='type-id-354'>
+            <enum-decl name='Backend' id='type-id-348'>
               <underlying-type type-id='type-id-120'/>
               <enumerator name='none' value='0'/>
               <enumerator name='pidfd' value='1'/>
@@ -2267,28 +2144,28 @@
             <var-decl name='owns_fd_' type-id='type-id-83' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='136'>
-            <var-decl name='backend_' type-id='type-id-354' visibility='default'/>
+            <var-decl name='backend_' type-id='type-id-348' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='144'>
-            <var-decl name='observed_dead_' type-id='type-id-296' visibility='default'/>
+            <var-decl name='observed_dead_' type-id='type-id-290' visibility='default'/>
           </data-member>
           <member-function access='public'>
             <function-decl name='close' mangled-name='_ZN6sluice3ipc17PeerLivenessProbe5closeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc17PeerLivenessProbe5closeEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='poll_alive' mangled-name='_ZNK6sluice3ipc17PeerLivenessProbe10poll_aliveEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc17PeerLivenessProbe10poll_aliveEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-291' is-artificial='yes'/>
-              <return type-id='type-id-324'/>
+              <parameter type-id='type-id-285' is-artificial='yes'/>
+              <return type-id='type-id-318'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='from_uds_fd' mangled-name='_ZN6sluice3ipc17PeerLivenessProbe11from_uds_fdEij' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc17PeerLivenessProbe11from_uds_fdEij@@SLUICE_IPC_1.0'>
               <parameter type-id='type-id-7'/>
               <parameter type-id='type-id-86'/>
-              <return type-id='type-id-322'/>
+              <return type-id='type-id-316'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
@@ -2296,13 +2173,13 @@
               <parameter type-id='type-id-7'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-83'/>
-              <return type-id='type-id-322'/>
+              <return type-id='type-id-316'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='from_pid' mangled-name='_ZN6sluice3ipc17PeerLivenessProbe8from_pidEj' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc17PeerLivenessProbe8from_pidEj@@SLUICE_IPC_1.0'>
               <parameter type-id='type-id-86'/>
-              <return type-id='type-id-322'/>
+              <return type-id='type-id-316'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
@@ -2312,58 +2189,58 @@
           </member-function>
           <member-function access='private' constructor='yes'>
             <function-decl name='PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeC4EjiPvbNS1_7BackendEb' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-7'/>
               <parameter type-id='type-id-2'/>
               <parameter type-id='type-id-83'/>
-              <parameter type-id='type-id-354'/>
+              <parameter type-id='type-id-348'/>
               <parameter type-id='type-id-83'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='private' constructor='yes'>
             <function-decl name='PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeC2EjiPvbNS1_7BackendEb' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-7'/>
               <parameter type-id='type-id-2'/>
               <parameter type-id='type-id-83'/>
-              <parameter type-id='type-id-354'/>
+              <parameter type-id='type-id-348'/>
               <parameter type-id='type-id-83'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' destructor='yes'>
             <function-decl name='~PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeD4Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
               <parameter type-id='type-id-7' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' destructor='yes'>
             <function-decl name='~PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeD2Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
               <parameter type-id='type-id-7' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' constructor='yes'>
             <function-decl name='PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeC4EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
-              <parameter type-id='type-id-307'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
+              <parameter type-id='type-id-301'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' constructor='yes'>
             <function-decl name='PeerLivenessProbe' mangled-name='_ZN6sluice3ipc17PeerLivenessProbeC2EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-308' is-artificial='yes'/>
-              <parameter type-id='type-id-307'/>
+              <parameter type-id='type-id-302' is-artificial='yes'/>
+              <parameter type-id='type-id-301'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
         </class-decl>
-        <enum-decl name='PeerState' id='type-id-309'>
+        <enum-decl name='PeerState' id='type-id-303'>
           <underlying-type type-id='type-id-120'/>
           <enumerator name='alive' value='0'/>
           <enumerator name='dead' value='1'/>
@@ -2372,12 +2249,12 @@
       </namespace-decl>
     </namespace-decl>
     <function-decl name='kill' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-355'/>
+      <parameter type-id='type-id-349'/>
       <parameter type-id='type-id-7'/>
       <return type-id='type-id-7'/>
     </function-decl>
     <function-decl name='getpid' visibility='default' binding='global' size-in-bits='64'>
-      <return type-id='type-id-355'/>
+      <return type-id='type-id-349'/>
     </function-decl>
     <function-decl name='syscall' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-92'/>
@@ -2385,63 +2262,63 @@
       <return type-id='type-id-92'/>
     </function-decl>
     <namespace-decl name='std'>
-      <class-decl name='__atomic_base&lt;bool&gt;' size-in-bits='8' is-struct='yes' visibility='default' id='type-id-292'>
+      <class-decl name='__atomic_base&lt;bool&gt;' size-in-bits='8' is-struct='yes' visibility='default' id='type-id-286'>
         <member-type access='private'>
-          <typedef-decl name='__int_type' type-id='type-id-83' id='type-id-313'/>
+          <typedef-decl name='__int_type' type-id='type-id-83' id='type-id-307'/>
         </member-type>
         <data-member access='private' static='yes'>
           <var-decl name='_S_alignment' type-id='type-id-8' mangled-name='_ZNSt13__atomic_baseIbE12_S_alignmentE' visibility='default'/>
         </data-member>
         <data-member access='private' layout-offset-in-bits='0'>
-          <var-decl name='_M_i' type-id='type-id-313' visibility='default'/>
+          <var-decl name='_M_i' type-id='type-id-307' visibility='default'/>
         </data-member>
         <member-function access='public'>
           <function-decl name='store' mangled-name='_ZNSt13__atomic_baseIbE5storeEbSt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-312' is-artificial='yes'/>
-            <parameter type-id='type-id-313'/>
+            <parameter type-id='type-id-306' is-artificial='yes'/>
+            <parameter type-id='type-id-307'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
         <member-function access='public' const='yes'>
           <function-decl name='load' mangled-name='_ZNKSt13__atomic_baseIbE4loadESt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-295' is-artificial='yes'/>
+            <parameter type-id='type-id-289' is-artificial='yes'/>
             <parameter type-id='type-id-260'/>
-            <return type-id='type-id-313'/>
+            <return type-id='type-id-307'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='__atomic_base' mangled-name='_ZNSt13__atomic_baseIbEC4Eb' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-312' is-artificial='yes'/>
-            <parameter type-id='type-id-313'/>
+            <parameter type-id='type-id-306' is-artificial='yes'/>
+            <parameter type-id='type-id-307'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='__atomic_base' mangled-name='_ZNSt13__atomic_baseIbEC2Eb' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-312' is-artificial='yes'/>
-            <parameter type-id='type-id-313'/>
+            <parameter type-id='type-id-306' is-artificial='yes'/>
+            <parameter type-id='type-id-307'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
       </class-decl>
-      <class-decl name='atomic&lt;bool&gt;' size-in-bits='8' is-struct='yes' visibility='default' id='type-id-296'>
+      <class-decl name='atomic&lt;bool&gt;' size-in-bits='8' is-struct='yes' visibility='default' id='type-id-290'>
         <data-member access='private' layout-offset-in-bits='0'>
-          <var-decl name='_M_base' type-id='type-id-292' visibility='default'/>
+          <var-decl name='_M_base' type-id='type-id-286' visibility='default'/>
         </data-member>
         <data-member access='public' static='yes'>
-          <var-decl name='is_always_lock_free' type-id='type-id-356' mangled-name='_ZNSt6atomicIbE19is_always_lock_freeE' visibility='default'/>
+          <var-decl name='is_always_lock_free' type-id='type-id-350' mangled-name='_ZNSt6atomicIbE19is_always_lock_freeE' visibility='default'/>
         </data-member>
         <member-function access='public' const='yes'>
           <function-decl name='load' mangled-name='_ZNKSt6atomicIbE4loadESt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-299' is-artificial='yes'/>
+            <parameter type-id='type-id-293' is-artificial='yes'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-83'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='store' mangled-name='_ZNSt6atomicIbE5storeEbSt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-316' is-artificial='yes'/>
+            <parameter type-id='type-id-310' is-artificial='yes'/>
             <parameter type-id='type-id-83'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-66'/>
@@ -2449,39 +2326,39 @@
         </member-function>
         <member-function access='public'>
           <function-decl name='atomic' mangled-name='_ZNSt6atomicIbEC4Eb' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-316' is-artificial='yes'/>
+            <parameter type-id='type-id-310' is-artificial='yes'/>
             <parameter type-id='type-id-83'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='atomic' mangled-name='_ZNSt6atomicIbEC2Eb' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-316' is-artificial='yes'/>
+            <parameter type-id='type-id-310' is-artificial='yes'/>
             <parameter type-id='type-id-83'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
       </class-decl>
-      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-319'/>
+      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-313'/>
     </namespace-decl>
     <namespace-decl name='__gnu_cxx'>
       <var-decl name='__default_lock_policy' type-id='type-id-123' mangled-name='_ZN9__gnu_cxx21__default_lock_policyE' visibility='default'/>
     </namespace-decl>
   </abi-instr>
   <abi-instr address-size='64' path='modules/ipc/src/shm_region.cc' language='LANG_C_plus_plus_14'>
-    <array-type-def dimensions='1' type-id='type-id-357' size-in-bits='192' id='type-id-358'>
-      <subrange length='3' lower-bound='0' upper-bound='2' type-id='type-id-121' id='type-id-359'/>
+    <array-type-def dimensions='1' type-id='type-id-351' size-in-bits='192' id='type-id-352'>
+      <subrange length='3' lower-bound='0' upper-bound='2' type-id='type-id-121' id='type-id-353'/>
     </array-type-def>
     <type-decl name='bool' size-in-bits='8' id='type-id-83'/>
-    <type-decl name='char' size-in-bits='8' id='type-id-360'/>
-    <array-type-def dimensions='1' type-id='type-id-360' size-in-bits='8' id='type-id-336'>
-      <subrange length='1' lower-bound='0' upper-bound='0' type-id='type-id-121' id='type-id-361'/>
+    <type-decl name='char' size-in-bits='8' id='type-id-354'/>
+    <array-type-def dimensions='1' type-id='type-id-354' size-in-bits='8' id='type-id-330'>
+      <subrange length='1' lower-bound='0' upper-bound='0' type-id='type-id-121' id='type-id-355'/>
     </array-type-def>
-    <array-type-def dimensions='1' type-id='type-id-360' size-in-bits='160' id='type-id-341'>
-      <subrange length='20' lower-bound='0' upper-bound='19' type-id='type-id-121' id='type-id-362'/>
+    <array-type-def dimensions='1' type-id='type-id-354' size-in-bits='160' id='type-id-335'>
+      <subrange length='20' lower-bound='0' upper-bound='19' type-id='type-id-121' id='type-id-356'/>
     </array-type-def>
-    <array-type-def dimensions='1' type-id='type-id-360' size-in-bits='32' id='type-id-363'>
-      <subrange length='4' lower-bound='0' upper-bound='3' type-id='type-id-121' id='type-id-364'/>
+    <array-type-def dimensions='1' type-id='type-id-354' size-in-bits='32' id='type-id-357'>
+      <subrange length='4' lower-bound='0' upper-bound='3' type-id='type-id-121' id='type-id-358'/>
     </array-type-def>
     <type-decl name='double' size-in-bits='64' id='type-id-96'/>
     <type-decl name='float' size-in-bits='32' id='type-id-97'/>
@@ -2489,16 +2366,16 @@
     <type-decl name='long double' size-in-bits='128' id='type-id-98'/>
     <type-decl name='long int' size-in-bits='64' id='type-id-92'/>
     <type-decl name='long long int' size-in-bits='64' id='type-id-99'/>
-    <type-decl name='signed char' size-in-bits='8' id='type-id-335'/>
-    <class-decl name='_G_fpos_t' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-365'>
+    <type-decl name='signed char' size-in-bits='8' id='type-id-329'/>
+    <class-decl name='_G_fpos_t' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-359'>
       <data-member access='public' layout-offset-in-bits='0'>
-        <var-decl name='__pos' type-id='type-id-333' visibility='default'/>
+        <var-decl name='__pos' type-id='type-id-327' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='64'>
-        <var-decl name='__state' type-id='type-id-366' visibility='default'/>
+        <var-decl name='__state' type-id='type-id-360' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='_IO_FILE' size-in-bits='1728' is-struct='yes' visibility='default' id='type-id-330'>
+    <class-decl name='_IO_FILE' size-in-bits='1728' is-struct='yes' visibility='default' id='type-id-324'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='_flags' type-id='type-id-7' visibility='default'/>
       </data-member>
@@ -2536,10 +2413,10 @@
         <var-decl name='_IO_save_end' type-id='type-id-89' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='768'>
-        <var-decl name='_markers' type-id='type-id-331' visibility='default'/>
+        <var-decl name='_markers' type-id='type-id-325' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='832'>
-        <var-decl name='_chain' type-id='type-id-332' visibility='default'/>
+        <var-decl name='_chain' type-id='type-id-326' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='896'>
         <var-decl name='_fileno' type-id='type-id-7' visibility='default'/>
@@ -2548,31 +2425,31 @@
         <var-decl name='_flags2' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='960'>
-        <var-decl name='_old_offset' type-id='type-id-333' visibility='default'/>
+        <var-decl name='_old_offset' type-id='type-id-327' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1024'>
-        <var-decl name='_cur_column' type-id='type-id-334' visibility='default'/>
+        <var-decl name='_cur_column' type-id='type-id-328' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1040'>
-        <var-decl name='_vtable_offset' type-id='type-id-335' visibility='default'/>
+        <var-decl name='_vtable_offset' type-id='type-id-329' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1048'>
-        <var-decl name='_shortbuf' type-id='type-id-336' visibility='default'/>
+        <var-decl name='_shortbuf' type-id='type-id-330' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1088'>
-        <var-decl name='_lock' type-id='type-id-337' visibility='default'/>
+        <var-decl name='_lock' type-id='type-id-331' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1152'>
-        <var-decl name='_offset' type-id='type-id-338' visibility='default'/>
+        <var-decl name='_offset' type-id='type-id-332' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1216'>
-        <var-decl name='_codecvt' type-id='type-id-339' visibility='default'/>
+        <var-decl name='_codecvt' type-id='type-id-333' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1280'>
-        <var-decl name='_wide_data' type-id='type-id-340' visibility='default'/>
+        <var-decl name='_wide_data' type-id='type-id-334' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1344'>
-        <var-decl name='_freeres_list' type-id='type-id-332' visibility='default'/>
+        <var-decl name='_freeres_list' type-id='type-id-326' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1408'>
         <var-decl name='_freeres_buf' type-id='type-id-2' visibility='default'/>
@@ -2584,17 +2461,17 @@
         <var-decl name='_mode' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='1568'>
-        <var-decl name='_unused2' type-id='type-id-341' visibility='default'/>
+        <var-decl name='_unused2' type-id='type-id-335' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='__mbstate_t' size-in-bits='64' is-struct='yes' naming-typedef-id='type-id-366' visibility='default' id='type-id-367'>
+    <class-decl name='__mbstate_t' size-in-bits='64' is-struct='yes' naming-typedef-id='type-id-360' visibility='default' id='type-id-361'>
       <member-type access='public'>
-        <union-decl name='__anonymous_union__' size-in-bits='32' is-anonymous='yes' visibility='default' id='type-id-368'>
+        <union-decl name='__anonymous_union__' size-in-bits='32' is-anonymous='yes' visibility='default' id='type-id-362'>
           <data-member access='public'>
             <var-decl name='__wch' type-id='type-id-100' visibility='default'/>
           </data-member>
           <data-member access='public'>
-            <var-decl name='__wchb' type-id='type-id-363' visibility='default'/>
+            <var-decl name='__wchb' type-id='type-id-357' visibility='default'/>
           </data-member>
         </union-decl>
       </member-type>
@@ -2602,10 +2479,10 @@
         <var-decl name='__count' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='32'>
-        <var-decl name='__value' type-id='type-id-368' visibility='default'/>
+        <var-decl name='__value' type-id='type-id-362' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='div_t' size-in-bits='64' is-struct='yes' naming-typedef-id='type-id-103' visibility='default' id='type-id-369'>
+    <class-decl name='div_t' size-in-bits='64' is-struct='yes' naming-typedef-id='type-id-103' visibility='default' id='type-id-363'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='quot' type-id='type-id-7' visibility='default'/>
       </data-member>
@@ -2613,7 +2490,7 @@
         <var-decl name='rem' type-id='type-id-7' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='lconv' size-in-bits='768' is-struct='yes' visibility='default' id='type-id-370'>
+    <class-decl name='lconv' size-in-bits='768' is-struct='yes' visibility='default' id='type-id-364'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='decimal_point' type-id='type-id-89' visibility='default'/>
       </data-member>
@@ -2645,49 +2522,49 @@
         <var-decl name='negative_sign' type-id='type-id-89' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='640'>
-        <var-decl name='int_frac_digits' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_frac_digits' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='648'>
-        <var-decl name='frac_digits' type-id='type-id-360' visibility='default'/>
+        <var-decl name='frac_digits' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='656'>
-        <var-decl name='p_cs_precedes' type-id='type-id-360' visibility='default'/>
+        <var-decl name='p_cs_precedes' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='664'>
-        <var-decl name='p_sep_by_space' type-id='type-id-360' visibility='default'/>
+        <var-decl name='p_sep_by_space' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='672'>
-        <var-decl name='n_cs_precedes' type-id='type-id-360' visibility='default'/>
+        <var-decl name='n_cs_precedes' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='680'>
-        <var-decl name='n_sep_by_space' type-id='type-id-360' visibility='default'/>
+        <var-decl name='n_sep_by_space' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='688'>
-        <var-decl name='p_sign_posn' type-id='type-id-360' visibility='default'/>
+        <var-decl name='p_sign_posn' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='696'>
-        <var-decl name='n_sign_posn' type-id='type-id-360' visibility='default'/>
+        <var-decl name='n_sign_posn' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='704'>
-        <var-decl name='int_p_cs_precedes' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_p_cs_precedes' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='712'>
-        <var-decl name='int_p_sep_by_space' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_p_sep_by_space' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='720'>
-        <var-decl name='int_n_cs_precedes' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_n_cs_precedes' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='728'>
-        <var-decl name='int_n_sep_by_space' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_n_sep_by_space' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='736'>
-        <var-decl name='int_p_sign_posn' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_p_sign_posn' type-id='type-id-354' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='744'>
-        <var-decl name='int_n_sign_posn' type-id='type-id-360' visibility='default'/>
+        <var-decl name='int_n_sign_posn' type-id='type-id-354' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='ldiv_t' size-in-bits='128' is-struct='yes' naming-typedef-id='type-id-104' visibility='default' id='type-id-371'>
+    <class-decl name='ldiv_t' size-in-bits='128' is-struct='yes' naming-typedef-id='type-id-104' visibility='default' id='type-id-365'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='quot' type-id='type-id-92' visibility='default'/>
       </data-member>
@@ -2695,7 +2572,7 @@
         <var-decl name='rem' type-id='type-id-92' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='lldiv_t' size-in-bits='128' is-struct='yes' naming-typedef-id='type-id-105' visibility='default' id='type-id-372'>
+    <class-decl name='lldiv_t' size-in-bits='128' is-struct='yes' naming-typedef-id='type-id-105' visibility='default' id='type-id-366'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='quot' type-id='type-id-99' visibility='default'/>
       </data-member>
@@ -2703,62 +2580,62 @@
         <var-decl name='rem' type-id='type-id-99' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='stat' size-in-bits='1152' is-struct='yes' visibility='default' id='type-id-373'>
+    <class-decl name='stat' size-in-bits='1152' is-struct='yes' visibility='default' id='type-id-367'>
       <data-member access='public' layout-offset-in-bits='0'>
-        <var-decl name='st_dev' type-id='type-id-374' visibility='default'/>
+        <var-decl name='st_dev' type-id='type-id-368' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='64'>
-        <var-decl name='st_ino' type-id='type-id-375' visibility='default'/>
+        <var-decl name='st_ino' type-id='type-id-369' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='128'>
-        <var-decl name='st_nlink' type-id='type-id-376' visibility='default'/>
+        <var-decl name='st_nlink' type-id='type-id-370' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='192'>
-        <var-decl name='st_mode' type-id='type-id-377' visibility='default'/>
+        <var-decl name='st_mode' type-id='type-id-371' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='224'>
-        <var-decl name='st_uid' type-id='type-id-378' visibility='default'/>
+        <var-decl name='st_uid' type-id='type-id-372' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='256'>
-        <var-decl name='st_gid' type-id='type-id-379' visibility='default'/>
+        <var-decl name='st_gid' type-id='type-id-373' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='288'>
         <var-decl name='__pad0' type-id='type-id-7' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='320'>
-        <var-decl name='st_rdev' type-id='type-id-374' visibility='default'/>
+        <var-decl name='st_rdev' type-id='type-id-368' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='384'>
-        <var-decl name='st_size' type-id='type-id-333' visibility='default'/>
+        <var-decl name='st_size' type-id='type-id-327' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='448'>
-        <var-decl name='st_blksize' type-id='type-id-380' visibility='default'/>
+        <var-decl name='st_blksize' type-id='type-id-374' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='512'>
-        <var-decl name='st_blocks' type-id='type-id-381' visibility='default'/>
+        <var-decl name='st_blocks' type-id='type-id-375' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='576'>
-        <var-decl name='st_atim' type-id='type-id-382' visibility='default'/>
+        <var-decl name='st_atim' type-id='type-id-376' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='704'>
-        <var-decl name='st_mtim' type-id='type-id-382' visibility='default'/>
+        <var-decl name='st_mtim' type-id='type-id-376' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='832'>
-        <var-decl name='st_ctim' type-id='type-id-382' visibility='default'/>
+        <var-decl name='st_ctim' type-id='type-id-376' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='960'>
-        <var-decl name='__glibc_reserved' type-id='type-id-358' visibility='default'/>
+        <var-decl name='__glibc_reserved' type-id='type-id-352' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='timespec' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-382'>
+    <class-decl name='timespec' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-376'>
       <data-member access='public' layout-offset-in-bits='0'>
-        <var-decl name='tv_sec' type-id='type-id-383' visibility='default'/>
+        <var-decl name='tv_sec' type-id='type-id-377' visibility='default'/>
       </data-member>
       <data-member access='public' layout-offset-in-bits='64'>
-        <var-decl name='tv_nsec' type-id='type-id-357' visibility='default'/>
+        <var-decl name='tv_nsec' type-id='type-id-351' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='tm' size-in-bits='448' is-struct='yes' visibility='default' id='type-id-384'>
+    <class-decl name='tm' size-in-bits='448' is-struct='yes' visibility='default' id='type-id-378'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='tm_sec' type-id='type-id-7' visibility='default'/>
       </data-member>
@@ -2793,7 +2670,7 @@
         <var-decl name='tm_zone' type-id='type-id-88' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='typedef __va_list_tag __va_list_tag' size-in-bits='192' is-struct='yes' visibility='default' id='type-id-385'>
+    <class-decl name='typedef __va_list_tag __va_list_tag' size-in-bits='192' is-struct='yes' visibility='default' id='type-id-379'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='gp_offset' type-id='type-id-100' visibility='default'/>
       </data-member>
@@ -2807,110 +2684,110 @@
         <var-decl name='reg_save_area' type-id='type-id-2' visibility='default'/>
       </data-member>
     </class-decl>
-    <typedef-decl name='FILE' type-id='type-id-330' id='type-id-386'/>
-    <typedef-decl name='_IO_lock_t' type-id='type-id-66' id='type-id-387'/>
-    <typedef-decl name='__FILE' type-id='type-id-330' id='type-id-388'/>
-    <typedef-decl name='__blkcnt_t' type-id='type-id-92' id='type-id-381'/>
-    <typedef-decl name='__blksize_t' type-id='type-id-92' id='type-id-380'/>
-    <typedef-decl name='__compar_fn_t' type-id='type-id-389' id='type-id-102'/>
-    <typedef-decl name='__dev_t' type-id='type-id-121' id='type-id-374'/>
-    <typedef-decl name='__fpos_t' type-id='type-id-365' id='type-id-390'/>
-    <typedef-decl name='__gid_t' type-id='type-id-100' id='type-id-379'/>
-    <typedef-decl name='__ino_t' type-id='type-id-121' id='type-id-375'/>
-    <typedef-decl name='__int32_t' type-id='type-id-7' id='type-id-391'/>
-    <typedef-decl name='__mbstate_t' type-id='type-id-367' id='type-id-366'/>
-    <typedef-decl name='__mode_t' type-id='type-id-100' id='type-id-377'/>
-    <typedef-decl name='__nlink_t' type-id='type-id-121' id='type-id-376'/>
-    <typedef-decl name='__off64_t' type-id='type-id-92' id='type-id-338'/>
-    <typedef-decl name='__off_t' type-id='type-id-92' id='type-id-333'/>
-    <typedef-decl name='__pid_t' type-id='type-id-7' id='type-id-355'/>
-    <typedef-decl name='__syscall_slong_t' type-id='type-id-92' id='type-id-357'/>
-    <typedef-decl name='__time_t' type-id='type-id-92' id='type-id-383'/>
-    <typedef-decl name='__uid_t' type-id='type-id-100' id='type-id-378'/>
-    <typedef-decl name='div_t' type-id='type-id-369' id='type-id-103'/>
-    <typedef-decl name='fpos_t' type-id='type-id-390' id='type-id-392'/>
-    <typedef-decl name='int32_t' type-id='type-id-391' id='type-id-393'/>
-    <typedef-decl name='ldiv_t' type-id='type-id-371' id='type-id-104'/>
-    <typedef-decl name='lldiv_t' type-id='type-id-372' id='type-id-105'/>
-    <typedef-decl name='mbstate_t' type-id='type-id-366' id='type-id-394'/>
-    <typedef-decl name='mode_t' type-id='type-id-377' id='type-id-395'/>
+    <typedef-decl name='FILE' type-id='type-id-324' id='type-id-380'/>
+    <typedef-decl name='_IO_lock_t' type-id='type-id-66' id='type-id-381'/>
+    <typedef-decl name='__FILE' type-id='type-id-324' id='type-id-382'/>
+    <typedef-decl name='__blkcnt_t' type-id='type-id-92' id='type-id-375'/>
+    <typedef-decl name='__blksize_t' type-id='type-id-92' id='type-id-374'/>
+    <typedef-decl name='__compar_fn_t' type-id='type-id-383' id='type-id-102'/>
+    <typedef-decl name='__dev_t' type-id='type-id-121' id='type-id-368'/>
+    <typedef-decl name='__fpos_t' type-id='type-id-359' id='type-id-384'/>
+    <typedef-decl name='__gid_t' type-id='type-id-100' id='type-id-373'/>
+    <typedef-decl name='__ino_t' type-id='type-id-121' id='type-id-369'/>
+    <typedef-decl name='__int32_t' type-id='type-id-7' id='type-id-385'/>
+    <typedef-decl name='__mbstate_t' type-id='type-id-361' id='type-id-360'/>
+    <typedef-decl name='__mode_t' type-id='type-id-100' id='type-id-371'/>
+    <typedef-decl name='__nlink_t' type-id='type-id-121' id='type-id-370'/>
+    <typedef-decl name='__off64_t' type-id='type-id-92' id='type-id-332'/>
+    <typedef-decl name='__off_t' type-id='type-id-92' id='type-id-327'/>
+    <typedef-decl name='__pid_t' type-id='type-id-7' id='type-id-349'/>
+    <typedef-decl name='__syscall_slong_t' type-id='type-id-92' id='type-id-351'/>
+    <typedef-decl name='__time_t' type-id='type-id-92' id='type-id-377'/>
+    <typedef-decl name='__uid_t' type-id='type-id-100' id='type-id-372'/>
+    <typedef-decl name='div_t' type-id='type-id-363' id='type-id-103'/>
+    <typedef-decl name='fpos_t' type-id='type-id-384' id='type-id-386'/>
+    <typedef-decl name='int32_t' type-id='type-id-385' id='type-id-387'/>
+    <typedef-decl name='ldiv_t' type-id='type-id-365' id='type-id-104'/>
+    <typedef-decl name='lldiv_t' type-id='type-id-366' id='type-id-105'/>
+    <typedef-decl name='mbstate_t' type-id='type-id-360' id='type-id-388'/>
+    <typedef-decl name='mode_t' type-id='type-id-371' id='type-id-389'/>
     <typedef-decl name='size_t' type-id='type-id-121' id='type-id-3'/>
-    <typedef-decl name='slc_err_t' type-id='type-id-393' id='type-id-258'/>
+    <typedef-decl name='slc_err_t' type-id='type-id-387' id='type-id-258'/>
     <typedef-decl name='wint_t' type-id='type-id-100' id='type-id-111'/>
     <type-decl name='unnamed-enum-underlying-type-32' is-anonymous='yes' size-in-bits='32' alignment-in-bits='32' id='type-id-64'/>
     <type-decl name='unnamed-enum-underlying-type-8' is-anonymous='yes' size-in-bits='8' alignment-in-bits='8' id='type-id-120'/>
     <type-decl name='unsigned int' size-in-bits='32' id='type-id-100'/>
     <type-decl name='unsigned long int' size-in-bits='64' id='type-id-121'/>
-    <type-decl name='unsigned long long int' size-in-bits='64' id='type-id-396'/>
-    <type-decl name='unsigned short int' size-in-bits='16' id='type-id-334'/>
+    <type-decl name='unsigned long long int' size-in-bits='64' id='type-id-390'/>
+    <type-decl name='unsigned short int' size-in-bits='16' id='type-id-328'/>
     <type-decl name='wchar_t' size-in-bits='32' id='type-id-113'/>
-    <pointer-type-def type-id='type-id-386' size-in-bits='64' id='type-id-91'/>
-    <pointer-type-def type-id='type-id-330' size-in-bits='64' id='type-id-332'/>
-    <pointer-type-def type-id='type-id-388' size-in-bits='64' id='type-id-112'/>
-    <pointer-type-def type-id='type-id-360' size-in-bits='64' id='type-id-89'/>
+    <pointer-type-def type-id='type-id-380' size-in-bits='64' id='type-id-91'/>
+    <pointer-type-def type-id='type-id-324' size-in-bits='64' id='type-id-326'/>
+    <pointer-type-def type-id='type-id-382' size-in-bits='64' id='type-id-112'/>
+    <pointer-type-def type-id='type-id-354' size-in-bits='64' id='type-id-89'/>
     <pointer-type-def type-id='type-id-89' size-in-bits='64' id='type-id-95'/>
     <qualified-type-def type-id='type-id-122' const='yes' id='type-id-123'/>
-    <qualified-type-def type-id='type-id-360' const='yes' id='type-id-397'/>
-    <pointer-type-def type-id='type-id-397' size-in-bits='64' id='type-id-88'/>
+    <qualified-type-def type-id='type-id-354' const='yes' id='type-id-391'/>
+    <pointer-type-def type-id='type-id-391' size-in-bits='64' id='type-id-88'/>
     <pointer-type-def type-id='type-id-88' size-in-bits='64' id='type-id-117'/>
-    <qualified-type-def type-id='type-id-392' const='yes' id='type-id-398'/>
-    <pointer-type-def type-id='type-id-398' size-in-bits='64' id='type-id-94'/>
+    <qualified-type-def type-id='type-id-386' const='yes' id='type-id-392'/>
+    <pointer-type-def type-id='type-id-392' size-in-bits='64' id='type-id-94'/>
     <qualified-type-def type-id='type-id-7' const='yes' id='type-id-8'/>
-    <qualified-type-def type-id='type-id-394' const='yes' id='type-id-399'/>
-    <pointer-type-def type-id='type-id-399' size-in-bits='64' id='type-id-109'/>
-    <qualified-type-def type-id='type-id-400' const='yes' id='type-id-401'/>
-    <reference-type-def kind='lvalue' type-id='type-id-401' size-in-bits='64' id='type-id-402'/>
-    <pointer-type-def type-id='type-id-401' size-in-bits='64' id='type-id-403'/>
-    <qualified-type-def type-id='type-id-404' const='yes' id='type-id-405'/>
-    <reference-type-def kind='lvalue' type-id='type-id-405' size-in-bits='64' id='type-id-406'/>
-    <pointer-type-def type-id='type-id-405' size-in-bits='64' id='type-id-407'/>
+    <qualified-type-def type-id='type-id-388' const='yes' id='type-id-393'/>
+    <pointer-type-def type-id='type-id-393' size-in-bits='64' id='type-id-109'/>
+    <qualified-type-def type-id='type-id-394' const='yes' id='type-id-395'/>
+    <reference-type-def kind='lvalue' type-id='type-id-395' size-in-bits='64' id='type-id-396'/>
+    <pointer-type-def type-id='type-id-395' size-in-bits='64' id='type-id-397'/>
+    <qualified-type-def type-id='type-id-398' const='yes' id='type-id-399'/>
+    <reference-type-def kind='lvalue' type-id='type-id-399' size-in-bits='64' id='type-id-400'/>
+    <pointer-type-def type-id='type-id-399' size-in-bits='64' id='type-id-401'/>
+    <qualified-type-def type-id='type-id-402' const='yes' id='type-id-403'/>
+    <reference-type-def kind='lvalue' type-id='type-id-403' size-in-bits='64' id='type-id-404'/>
+    <pointer-type-def type-id='type-id-403' size-in-bits='64' id='type-id-405'/>
+    <qualified-type-def type-id='type-id-119' const='yes' id='type-id-406'/>
+    <pointer-type-def type-id='type-id-406' size-in-bits='64' id='type-id-81'/>
+    <qualified-type-def type-id='type-id-378' const='yes' id='type-id-407'/>
+    <pointer-type-def type-id='type-id-407' size-in-bits='64' id='type-id-114'/>
     <qualified-type-def type-id='type-id-408' const='yes' id='type-id-409'/>
-    <reference-type-def kind='lvalue' type-id='type-id-409' size-in-bits='64' id='type-id-410'/>
-    <pointer-type-def type-id='type-id-409' size-in-bits='64' id='type-id-411'/>
-    <qualified-type-def type-id='type-id-119' const='yes' id='type-id-412'/>
-    <pointer-type-def type-id='type-id-412' size-in-bits='64' id='type-id-81'/>
-    <qualified-type-def type-id='type-id-384' const='yes' id='type-id-413'/>
-    <pointer-type-def type-id='type-id-413' size-in-bits='64' id='type-id-114'/>
-    <qualified-type-def type-id='type-id-414' const='yes' id='type-id-415'/>
-    <pointer-type-def type-id='type-id-415' size-in-bits='64' id='type-id-416'/>
-    <qualified-type-def type-id='type-id-113' const='yes' id='type-id-417'/>
-    <pointer-type-def type-id='type-id-417' size-in-bits='64' id='type-id-107'/>
+    <pointer-type-def type-id='type-id-409' size-in-bits='64' id='type-id-410'/>
+    <qualified-type-def type-id='type-id-113' const='yes' id='type-id-411'/>
+    <pointer-type-def type-id='type-id-411' size-in-bits='64' id='type-id-107'/>
     <pointer-type-def type-id='type-id-107' size-in-bits='64' id='type-id-118'/>
-    <pointer-type-def type-id='type-id-392' size-in-bits='64' id='type-id-93'/>
-    <pointer-type-def type-id='type-id-418' size-in-bits='64' id='type-id-389'/>
+    <pointer-type-def type-id='type-id-386' size-in-bits='64' id='type-id-93'/>
+    <pointer-type-def type-id='type-id-412' size-in-bits='64' id='type-id-383'/>
     <pointer-type-def type-id='type-id-7' size-in-bits='64' id='type-id-87'/>
-    <pointer-type-def type-id='type-id-370' size-in-bits='64' id='type-id-90'/>
-    <pointer-type-def type-id='type-id-394' size-in-bits='64' id='type-id-110'/>
+    <pointer-type-def type-id='type-id-364' size-in-bits='64' id='type-id-90'/>
+    <pointer-type-def type-id='type-id-388' size-in-bits='64' id='type-id-110'/>
     <reference-type-def kind='rvalue' type-id='type-id-20' size-in-bits='64' id='type-id-68'/>
-    <reference-type-def kind='lvalue' type-id='type-id-400' size-in-bits='64' id='type-id-419'/>
-    <reference-type-def kind='rvalue' type-id='type-id-400' size-in-bits='64' id='type-id-420'/>
-    <pointer-type-def type-id='type-id-400' size-in-bits='64' id='type-id-421'/>
-    <pointer-type-def type-id='type-id-373' size-in-bits='64' id='type-id-422'/>
-    <reference-type-def kind='lvalue' type-id='type-id-404' size-in-bits='64' id='type-id-423'/>
-    <pointer-type-def type-id='type-id-404' size-in-bits='64' id='type-id-424'/>
-    <reference-type-def kind='lvalue' type-id='type-id-425' size-in-bits='64' id='type-id-426'/>
-    <reference-type-def kind='lvalue' type-id='type-id-408' size-in-bits='64' id='type-id-427'/>
-    <reference-type-def kind='rvalue' type-id='type-id-408' size-in-bits='64' id='type-id-428'/>
-    <pointer-type-def type-id='type-id-408' size-in-bits='64' id='type-id-429'/>
-    <pointer-type-def type-id='type-id-119' size-in-bits='64' id='type-id-430'/>
-    <pointer-type-def type-id='type-id-385' size-in-bits='64' id='type-id-116'/>
-    <pointer-type-def type-id='type-id-431' size-in-bits='64' id='type-id-101'/>
-    <qualified-type-def type-id='type-id-404' volatile='yes' id='type-id-414'/>
-    <pointer-type-def type-id='type-id-414' size-in-bits='64' id='type-id-432'/>
+    <reference-type-def kind='lvalue' type-id='type-id-394' size-in-bits='64' id='type-id-413'/>
+    <reference-type-def kind='rvalue' type-id='type-id-394' size-in-bits='64' id='type-id-414'/>
+    <pointer-type-def type-id='type-id-394' size-in-bits='64' id='type-id-415'/>
+    <pointer-type-def type-id='type-id-367' size-in-bits='64' id='type-id-416'/>
+    <reference-type-def kind='lvalue' type-id='type-id-398' size-in-bits='64' id='type-id-417'/>
+    <pointer-type-def type-id='type-id-398' size-in-bits='64' id='type-id-418'/>
+    <reference-type-def kind='lvalue' type-id='type-id-419' size-in-bits='64' id='type-id-420'/>
+    <reference-type-def kind='lvalue' type-id='type-id-402' size-in-bits='64' id='type-id-421'/>
+    <reference-type-def kind='rvalue' type-id='type-id-402' size-in-bits='64' id='type-id-422'/>
+    <pointer-type-def type-id='type-id-402' size-in-bits='64' id='type-id-423'/>
+    <pointer-type-def type-id='type-id-119' size-in-bits='64' id='type-id-424'/>
+    <pointer-type-def type-id='type-id-379' size-in-bits='64' id='type-id-116'/>
+    <pointer-type-def type-id='type-id-425' size-in-bits='64' id='type-id-101'/>
+    <qualified-type-def type-id='type-id-398' volatile='yes' id='type-id-408'/>
+    <pointer-type-def type-id='type-id-408' size-in-bits='64' id='type-id-426'/>
     <pointer-type-def type-id='type-id-113' size-in-bits='64' id='type-id-106'/>
     <pointer-type-def type-id='type-id-106' size-in-bits='64' id='type-id-108'/>
-    <pointer-type-def type-id='type-id-433' size-in-bits='64' id='type-id-339'/>
-    <pointer-type-def type-id='type-id-387' size-in-bits='64' id='type-id-337'/>
-    <pointer-type-def type-id='type-id-434' size-in-bits='64' id='type-id-331'/>
-    <pointer-type-def type-id='type-id-435' size-in-bits='64' id='type-id-340'/>
-    <qualified-type-def type-id='type-id-436' const='yes' id='type-id-437'/>
-    <pointer-type-def type-id='type-id-437' size-in-bits='64' id='type-id-438'/>
-    <pointer-type-def type-id='type-id-185' size-in-bits='64' id='type-id-439'/>
-    <pointer-type-def type-id='type-id-33' size-in-bits='64' id='type-id-440'/>
-    <pointer-type-def type-id='type-id-239' size-in-bits='64' id='type-id-441'/>
-    <class-decl name='_IO_codecvt' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-433'/>
-    <class-decl name='_IO_marker' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-434'/>
-    <class-decl name='_IO_wide_data' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-435'/>
+    <pointer-type-def type-id='type-id-427' size-in-bits='64' id='type-id-333'/>
+    <pointer-type-def type-id='type-id-381' size-in-bits='64' id='type-id-331'/>
+    <pointer-type-def type-id='type-id-428' size-in-bits='64' id='type-id-325'/>
+    <pointer-type-def type-id='type-id-429' size-in-bits='64' id='type-id-334'/>
+    <qualified-type-def type-id='type-id-430' const='yes' id='type-id-431'/>
+    <pointer-type-def type-id='type-id-431' size-in-bits='64' id='type-id-432'/>
+    <pointer-type-def type-id='type-id-185' size-in-bits='64' id='type-id-433'/>
+    <pointer-type-def type-id='type-id-33' size-in-bits='64' id='type-id-434'/>
+    <pointer-type-def type-id='type-id-239' size-in-bits='64' id='type-id-435'/>
+    <class-decl name='_IO_codecvt' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-427'/>
+    <class-decl name='_IO_marker' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-428'/>
+    <class-decl name='_IO_wide_data' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-429'/>
     <namespace-decl name='sluice'>
       <namespace-decl name='cxx'>
         <enum-decl name='Error' id='type-id-20'>
@@ -2920,23 +2797,23 @@
           <class-decl name='expected_storage_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-239'>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::ShmRegion&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9ShmRegionENS0_5ErrorELb0EEC4IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-441' is-artificial='yes'/>
+                <parameter type-id='type-id-435' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-420'/>
+                <parameter type-id='type-id-414'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::ShmRegion&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9ShmRegionENS0_5ErrorELb0EEC2IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-441' is-artificial='yes'/>
+                <parameter type-id='type-id-435' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-420'/>
+                <parameter type-id='type-id-414'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9ShmRegionENS0_5ErrorELb0EEC4IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-441' is-artificial='yes'/>
+                <parameter type-id='type-id-435' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
@@ -2944,7 +2821,7 @@
             </member-function>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc9ShmRegionENS0_5ErrorELb0EEC2IJS5_EEENS0_10unexpect_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
-                <parameter type-id='type-id-441' is-artificial='yes'/>
+                <parameter type-id='type-id-435' is-artificial='yes'/>
                 <parameter type-id='type-id-67'/>
                 <parameter type-id='type-id-68'/>
                 <return type-id='type-id-66'/>
@@ -2965,40 +2842,40 @@
               </function-decl>
             </member-function>
           </class-decl>
-          <class-decl name='expected_operations_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-442'/>
-          <class-decl name='expected_copy_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-443'/>
-          <class-decl name='expected_move_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-444'/>
-          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-445'/>
-          <class-decl name='expected_move_assign_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-446'/>
-          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-447'/>
+          <class-decl name='expected_operations_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-436'/>
+          <class-decl name='expected_copy_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-437'/>
+          <class-decl name='expected_move_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-438'/>
+          <class-decl name='expected_copy_assign_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, false&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-439'/>
+          <class-decl name='expected_move_assign_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, false, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-440'/>
+          <class-decl name='expected_default_ctor_base&lt;sluice::ipc::ShmRegion, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-441'/>
         </namespace-decl>
         <class-decl name='in_place_t' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-65'/>
         <class-decl name='unexpect_t' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-67'/>
         <class-decl name='Expected&lt;sluice::ipc::ShmRegion, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-185'>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::ShmRegion&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9ShmRegionENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-439' is-artificial='yes'/>
-              <parameter type-id='type-id-420'/>
+              <parameter type-id='type-id-433' is-artificial='yes'/>
+              <parameter type-id='type-id-414'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::ShmRegion&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9ShmRegionENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-439' is-artificial='yes'/>
-              <parameter type-id='type-id-420'/>
+              <parameter type-id='type-id-433' is-artificial='yes'/>
+              <parameter type-id='type-id-414'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9ShmRegionENS0_5ErrorEEC4IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-439' is-artificial='yes'/>
+              <parameter type-id='type-id-433' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc9ShmRegionENS0_5ErrorEEC2IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-439' is-artificial='yes'/>
+              <parameter type-id='type-id-433' is-artificial='yes'/>
               <parameter type-id='type-id-68'/>
               <return type-id='type-id-66'/>
             </function-decl>
@@ -3012,7 +2889,7 @@
           <member-function access='public'>
             <function-decl name='operator*' mangled-name='_ZNR6sluice3cxx8ExpectedINS_3ipc9ShmRegionENS0_5ErrorEEdeEv' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-224' is-artificial='yes'/>
-              <return type-id='type-id-419'/>
+              <return type-id='type-id-413'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
@@ -3025,21 +2902,21 @@
         <class-decl name='Expected&lt;void, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-33'>
           <member-function access='public'>
             <function-decl name='Expected' mangled-name='_ZN6sluice3cxx8ExpectedIvNS0_5ErrorEEC4ES2_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-440' is-artificial='yes'/>
+              <parameter type-id='type-id-434' is-artificial='yes'/>
               <parameter type-id='type-id-20'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected' mangled-name='_ZN6sluice3cxx8ExpectedIvNS0_5ErrorEEC2ES2_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-440' is-artificial='yes'/>
+              <parameter type-id='type-id-434' is-artificial='yes'/>
               <parameter type-id='type-id-20'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected' mangled-name='_ZN6sluice3cxx8ExpectedIvNS0_5ErrorEEC4ES2_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-448' is-artificial='yes'/>
+              <parameter type-id='type-id-442' is-artificial='yes'/>
               <parameter type-id='type-id-20'/>
               <return type-id='type-id-66'/>
             </function-decl>
@@ -3057,44 +2934,44 @@
             </function-decl>
           </member-function>
         </class-decl>
-        <typedef-decl name='Status' type-id='type-id-33' id='type-id-449'/>
+        <typedef-decl name='Status' type-id='type-id-33' id='type-id-443'/>
         <class-decl name='Span&lt;const std::byte, 18446744073709551615&gt;' visibility='default' is-declaration-only='yes' id='type-id-36'>
           <member-type access='public'>
-            <typedef-decl name='pointer' type-id='type-id-81' id='type-id-450'/>
+            <typedef-decl name='pointer' type-id='type-id-81' id='type-id-444'/>
           </member-type>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanIKSt4byteLm18446744073709551615EEC4IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-54' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanIKSt4byteLm18446744073709551615EEC2IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-54' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='data' mangled-name='_ZNK6sluice3cxx4SpanIKSt4byteLm18446744073709551615EE4dataEv' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-38' is-artificial='yes'/>
-              <return type-id='type-id-450'/>
+              <return type-id='type-id-444'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='size' mangled-name='_ZNK6sluice3cxx4SpanIKSt4byteLm18446744073709551615EE4sizeEv' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-38' is-artificial='yes'/>
-              <return type-id='type-id-451'/>
+              <return type-id='type-id-445'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Span&lt;const std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanIKSt4byteLm18446744073709551615EEC4IS3_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-231' is-artificial='yes'/>
               <parameter type-id='type-id-81'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
@@ -3102,68 +2979,68 @@
             <function-decl name='Span&lt;const std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanIKSt4byteLm18446744073709551615EEC2IS3_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-231' is-artificial='yes'/>
               <parameter type-id='type-id-81'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanIKSt4byteLm18446744073709551615EEC4IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-231' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
         </class-decl>
         <class-decl name='Span&lt;std::byte, 18446744073709551615&gt;' visibility='default' is-declaration-only='yes' id='type-id-39'>
           <member-type access='public'>
-            <typedef-decl name='pointer' type-id='type-id-430' id='type-id-452'/>
+            <typedef-decl name='pointer' type-id='type-id-424' id='type-id-446'/>
           </member-type>
           <member-type access='public'>
-            <typedef-decl name='size_type' type-id='type-id-3' id='type-id-451'/>
+            <typedef-decl name='size_type' type-id='type-id-3' id='type-id-445'/>
           </member-type>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanISt4byteLm18446744073709551615EEC4IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-453' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-447' is-artificial='yes'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanISt4byteLm18446744073709551615EEC2IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-453' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-447' is-artificial='yes'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Span&lt;std::byte&gt;' mangled-name='_ZN6sluice3cxx4SpanISt4byteLm18446744073709551615EEC4IS2_Lm18446744073709551615ELi0EEEPT_m' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-55' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
-              <parameter type-id='type-id-451'/>
+              <parameter type-id='type-id-424'/>
+              <parameter type-id='type-id-445'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='data' mangled-name='_ZNK6sluice3cxx4SpanISt4byteLm18446744073709551615EE4dataEv' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-41' is-artificial='yes'/>
-              <return type-id='type-id-452'/>
+              <return type-id='type-id-446'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='size' mangled-name='_ZNK6sluice3cxx4SpanISt4byteLm18446744073709551615EE4sizeEv' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-41' is-artificial='yes'/>
-              <return type-id='type-id-451'/>
+              <return type-id='type-id-445'/>
             </function-decl>
           </member-function>
         </class-decl>
       </namespace-decl>
       <namespace-decl name='ipc'>
-        <class-decl name='ShmRegion' size-in-bits='256' visibility='default' id='type-id-400'>
+        <class-decl name='ShmRegion' size-in-bits='256' visibility='default' id='type-id-394'>
           <data-member access='private' layout-offset-in-bits='0'>
-            <var-decl name='data_' type-id='type-id-430' visibility='default'/>
+            <var-decl name='data_' type-id='type-id-424' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='64'>
             <var-decl name='size_' type-id='type-id-3' visibility='default'/>
@@ -3179,21 +3056,21 @@
           </data-member>
           <member-function access='public'>
             <function-decl name='close' mangled-name='_ZN6sluice3ipc9ShmRegion5closeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc9ShmRegion5closeEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='unlink_named' mangled-name='_ZN6sluice3ipc9ShmRegion12unlink_namedEPKc' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc9ShmRegion12unlink_namedEPKc@@SLUICE_IPC_1.0'>
               <parameter type-id='type-id-88'/>
-              <return type-id='type-id-449'/>
+              <return type-id='type-id-443'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='open_named' mangled-name='_ZN6sluice3ipc9ShmRegion10open_namedEPKcmNS0_7ShmModeE' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc9ShmRegion10open_namedEPKcmNS0_7ShmModeE@@SLUICE_IPC_1.0'>
               <parameter type-id='type-id-88'/>
               <parameter type-id='type-id-3'/>
-              <parameter type-id='type-id-454'/>
+              <parameter type-id='type-id-448'/>
               <return type-id='type-id-185'/>
             </function-decl>
           </member-function>
@@ -3214,8 +3091,8 @@
           </member-function>
           <member-function access='private' constructor='yes'>
             <function-decl name='ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionC4EPSt4bytemPvib' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
               <parameter type-id='type-id-2'/>
               <parameter type-id='type-id-7'/>
@@ -3225,8 +3102,8 @@
           </member-function>
           <member-function access='private' constructor='yes'>
             <function-decl name='ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionC2EPSt4bytemPvib' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
               <parameter type-id='type-id-2'/>
               <parameter type-id='type-id-7'/>
@@ -3236,72 +3113,72 @@
           </member-function>
           <member-function access='public' destructor='yes'>
             <function-decl name='~ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionD4Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
               <parameter type-id='type-id-7' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' destructor='yes'>
             <function-decl name='~ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionD2Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
               <parameter type-id='type-id-7' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' constructor='yes'>
             <function-decl name='ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionC4EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <parameter type-id='type-id-420'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <parameter type-id='type-id-414'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' constructor='yes'>
             <function-decl name='ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionC2EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <parameter type-id='type-id-420'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <parameter type-id='type-id-414'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='valid' mangled-name='_ZNK6sluice3ipc9ShmRegion5validEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-403' is-artificial='yes'/>
+              <parameter type-id='type-id-397' is-artificial='yes'/>
               <return type-id='type-id-83'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='native_fd' mangled-name='_ZNK6sluice3ipc9ShmRegion9native_fdEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-403' is-artificial='yes'/>
+              <parameter type-id='type-id-397' is-artificial='yes'/>
               <return type-id='type-id-7'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='size' mangled-name='_ZNK6sluice3ipc9ShmRegion4sizeEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-403' is-artificial='yes'/>
+              <parameter type-id='type-id-397' is-artificial='yes'/>
               <return type-id='type-id-3'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='data' mangled-name='_ZN6sluice3ipc9ShmRegion4dataEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <return type-id='type-id-430'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <return type-id='type-id-424'/>
             </function-decl>
           </member-function>
           <member-function access='public' destructor='yes'>
             <function-decl name='~ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionD4Ev' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
               <parameter type-id='type-id-7' is-artificial='yes'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public' constructor='yes'>
             <function-decl name='ShmRegion' mangled-name='_ZN6sluice3ipc9ShmRegionC4EOS1_' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-421' is-artificial='yes'/>
-              <parameter type-id='type-id-420'/>
+              <parameter type-id='type-id-415' is-artificial='yes'/>
+              <parameter type-id='type-id-414'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
         </class-decl>
-        <enum-decl name='ShmMode' id='type-id-454'>
+        <enum-decl name='ShmMode' id='type-id-448'>
           <underlying-type type-id='type-id-120'/>
           <enumerator name='create_exclusive' value='0'/>
           <enumerator name='create_or_open' value='1'/>
@@ -3324,7 +3201,7 @@
     </function-decl>
     <function-decl name='ftruncate' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-7'/>
-      <parameter type-id='type-id-333'/>
+      <parameter type-id='type-id-327'/>
       <return type-id='type-id-7'/>
     </function-decl>
     <namespace-decl name='std'>
@@ -3340,44 +3217,44 @@
         <enumerator name='memory_order_acq_rel' value='4'/>
         <enumerator name='memory_order_seq_cst' value='5'/>
       </enum-decl>
-      <class-decl name='__atomic_base&lt;long unsigned int&gt;' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-404'>
+      <class-decl name='__atomic_base&lt;long unsigned int&gt;' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-398'>
         <member-type access='private'>
-          <typedef-decl name='__int_type' type-id='type-id-121' id='type-id-425'/>
+          <typedef-decl name='__int_type' type-id='type-id-121' id='type-id-419'/>
         </member-type>
         <data-member access='private' static='yes'>
           <var-decl name='_S_alignment' type-id='type-id-8' mangled-name='_ZNSt13__atomic_baseImE12_S_alignmentE' visibility='default'/>
         </data-member>
         <data-member access='private' layout-offset-in-bits='0'>
-          <var-decl name='_M_i' type-id='type-id-425' visibility='default'/>
+          <var-decl name='_M_i' type-id='type-id-419' visibility='default'/>
         </data-member>
         <member-function access='public'>
           <function-decl name='fetch_add' mangled-name='_ZNSt13__atomic_baseImE9fetch_addEmSt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-419'/>
             <parameter type-id='type-id-260'/>
-            <return type-id='type-id-425'/>
+            <return type-id='type-id-419'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='store' mangled-name='_ZNSt13__atomic_baseImE5storeEmSt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-419'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
         <member-function access='public' const='yes'>
           <function-decl name='load' mangled-name='_ZNKSt13__atomic_baseImE4loadESt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-407' is-artificial='yes'/>
+            <parameter type-id='type-id-401' is-artificial='yes'/>
             <parameter type-id='type-id-260'/>
-            <return type-id='type-id-425'/>
+            <return type-id='type-id-419'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='compare_exchange_weak' mangled-name='_ZNSt13__atomic_baseImE21compare_exchange_weakERmmSt12memory_orderS2_' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-426'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-420'/>
+            <parameter type-id='type-id-419'/>
             <parameter type-id='type-id-260'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-83'/>
@@ -3385,9 +3262,9 @@
         </member-function>
         <member-function access='public'>
           <function-decl name='compare_exchange_strong' mangled-name='_ZNSt13__atomic_baseImE23compare_exchange_strongERmmSt12memory_orderS2_' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-426'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-420'/>
+            <parameter type-id='type-id-419'/>
             <parameter type-id='type-id-260'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-83'/>
@@ -3395,23 +3272,23 @@
         </member-function>
         <member-function access='public'>
           <function-decl name='__atomic_base' mangled-name='_ZNSt13__atomic_baseImEC4Em' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-419'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
         <member-function access='public'>
           <function-decl name='__atomic_base' mangled-name='_ZNSt13__atomic_baseImEC2Em' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-424' is-artificial='yes'/>
-            <parameter type-id='type-id-425'/>
+            <parameter type-id='type-id-418' is-artificial='yes'/>
+            <parameter type-id='type-id-419'/>
             <return type-id='type-id-66'/>
           </function-decl>
         </member-function>
       </class-decl>
       <typedef-decl name='memory_order' type-id='type-id-259' id='type-id-260'/>
-      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-436'/>
+      <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-430'/>
       <namespace-decl name='__exception_ptr'>
-        <class-decl name='exception_ptr' size-in-bits='64' visibility='default' id='type-id-408'>
+        <class-decl name='exception_ptr' size-in-bits='64' visibility='default' id='type-id-402'>
           <data-member access='private' layout-offset-in-bits='0'>
             <var-decl name='_M_exception_object' type-id='type-id-2' visibility='default'/>
           </data-member>
@@ -3433,7 +3310,7 @@
       <parameter type-id='type-id-7'/>
       <parameter type-id='type-id-7'/>
       <parameter type-id='type-id-7'/>
-      <parameter type-id='type-id-333'/>
+      <parameter type-id='type-id-327'/>
       <return type-id='type-id-2'/>
     </function-decl>
     <function-decl name='munmap' visibility='default' binding='global' size-in-bits='64'>
@@ -3444,7 +3321,7 @@
     <function-decl name='shm_open' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-88'/>
       <parameter type-id='type-id-7'/>
-      <parameter type-id='type-id-395'/>
+      <parameter type-id='type-id-389'/>
       <return type-id='type-id-7'/>
     </function-decl>
     <function-decl name='shm_unlink' visibility='default' binding='global' size-in-bits='64'>
@@ -3453,89 +3330,95 @@
     </function-decl>
     <function-decl name='fstat' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-7'/>
-      <parameter type-id='type-id-422'/>
+      <parameter type-id='type-id-416'/>
       <return type-id='type-id-7'/>
     </function-decl>
-    <type-decl name='variadic parameter type' id='type-id-455'/>
+    <type-decl name='variadic parameter type' id='type-id-449'/>
     <type-decl name='void' id='type-id-66'/>
     <pointer-type-def type-id='type-id-66' id='type-id-2'/>
-    <function-type size-in-bits='64' id='type-id-418'>
+    <function-type size-in-bits='64' id='type-id-412'>
       <parameter type-id='type-id-2'/>
       <parameter type-id='type-id-2'/>
       <return type-id='type-id-7'/>
     </function-type>
-    <function-type size-in-bits='64' id='type-id-431'>
+    <function-type size-in-bits='64' id='type-id-425'>
       <return type-id='type-id-66'/>
     </function-type>
   </abi-instr>
   <abi-instr address-size='64' path='modules/ipc/src/shm_ring.cc' language='LANG_C_plus_plus_14'>
-    <typedef-decl name='__clock_t' type-id='type-id-92' id='type-id-456'/>
-    <typedef-decl name='__ssize_t' type-id='type-id-92' id='type-id-457'/>
-    <typedef-decl name='__uint32_t' type-id='type-id-100' id='type-id-458'/>
-    <typedef-decl name='__uint64_t' type-id='type-id-121' id='type-id-459'/>
-    <typedef-decl name='__uint8_t' type-id='type-id-460' id='type-id-461'/>
-    <typedef-decl name='clock_t' type-id='type-id-456' id='type-id-462'/>
-    <typedef-decl name='ssize_t' type-id='type-id-457' id='type-id-115'/>
-    <typedef-decl name='time_t' type-id='type-id-383' id='type-id-463'/>
-    <typedef-decl name='uint32_t' type-id='type-id-458' id='type-id-86'/>
-    <typedef-decl name='uint64_t' type-id='type-id-459' id='type-id-85'/>
-    <typedef-decl name='uint8_t' type-id='type-id-461' id='type-id-128'/>
-    <array-type-def dimensions='1' type-id='type-id-128' size-in-bits='192' id='type-id-464'>
-      <subrange length='24' lower-bound='0' upper-bound='23' type-id='type-id-121' id='type-id-465'/>
+    <typedef-decl name='__clock_t' type-id='type-id-92' id='type-id-450'/>
+    <typedef-decl name='__ssize_t' type-id='type-id-92' id='type-id-451'/>
+    <typedef-decl name='__uint32_t' type-id='type-id-100' id='type-id-452'/>
+    <typedef-decl name='__uint64_t' type-id='type-id-121' id='type-id-453'/>
+    <typedef-decl name='__uint8_t' type-id='type-id-454' id='type-id-455'/>
+    <typedef-decl name='clock_t' type-id='type-id-450' id='type-id-456'/>
+    <typedef-decl name='ssize_t' type-id='type-id-451' id='type-id-115'/>
+    <typedef-decl name='time_t' type-id='type-id-377' id='type-id-457'/>
+    <typedef-decl name='uint32_t' type-id='type-id-452' id='type-id-86'/>
+    <typedef-decl name='uint64_t' type-id='type-id-453' id='type-id-85'/>
+    <typedef-decl name='uint8_t' type-id='type-id-455' id='type-id-128'/>
+    <array-type-def dimensions='1' type-id='type-id-128' size-in-bits='192' id='type-id-458'>
+      <subrange length='24' lower-bound='0' upper-bound='23' type-id='type-id-121' id='type-id-459'/>
     </array-type-def>
-    <array-type-def dimensions='1' type-id='type-id-128' size-in-bits='256' id='type-id-466'>
-      <subrange length='32' lower-bound='0' upper-bound='31' type-id='type-id-121' id='type-id-467'/>
+    <array-type-def dimensions='1' type-id='type-id-128' size-in-bits='256' id='type-id-460'>
+      <subrange length='32' lower-bound='0' upper-bound='31' type-id='type-id-121' id='type-id-461'/>
     </array-type-def>
-    <type-decl name='unsigned char' size-in-bits='8' id='type-id-460'/>
-    <qualified-type-def type-id='type-id-83' const='yes' id='type-id-356'/>
-    <qualified-type-def type-id='type-id-468' const='yes' id='type-id-469'/>
-    <reference-type-def kind='lvalue' type-id='type-id-469' size-in-bits='64' id='type-id-470'/>
-    <qualified-type-def type-id='type-id-162' const='yes' id='type-id-471'/>
+    <type-decl name='unsigned char' size-in-bits='8' id='type-id-454'/>
+    <qualified-type-def type-id='type-id-83' const='yes' id='type-id-350'/>
+    <qualified-type-def type-id='type-id-462' const='yes' id='type-id-463'/>
+    <reference-type-def kind='lvalue' type-id='type-id-463' size-in-bits='64' id='type-id-464'/>
+    <qualified-type-def type-id='type-id-465' const='yes' id='type-id-466'/>
+    <reference-type-def kind='lvalue' type-id='type-id-466' size-in-bits='64' id='type-id-467'/>
+    <pointer-type-def type-id='type-id-466' size-in-bits='64' id='type-id-468'/>
+    <qualified-type-def type-id='type-id-162' const='yes' id='type-id-469'/>
+    <pointer-type-def type-id='type-id-469' size-in-bits='64' id='type-id-470'/>
+    <qualified-type-def type-id='type-id-164' const='yes' id='type-id-471'/>
     <pointer-type-def type-id='type-id-471' size-in-bits='64' id='type-id-472'/>
-    <qualified-type-def type-id='type-id-164' const='yes' id='type-id-473'/>
+    <qualified-type-def type-id='type-id-166' const='yes' id='type-id-473'/>
     <pointer-type-def type-id='type-id-473' size-in-bits='64' id='type-id-474'/>
-    <qualified-type-def type-id='type-id-166' const='yes' id='type-id-475'/>
-    <pointer-type-def type-id='type-id-475' size-in-bits='64' id='type-id-476'/>
-    <qualified-type-def type-id='type-id-477' const='yes' id='type-id-478'/>
-    <reference-type-def kind='lvalue' type-id='type-id-478' size-in-bits='64' id='type-id-479'/>
-    <pointer-type-def type-id='type-id-478' size-in-bits='64' id='type-id-480'/>
-    <qualified-type-def type-id='type-id-481' const='yes' id='type-id-482'/>
-    <reference-type-def kind='lvalue' type-id='type-id-482' size-in-bits='64' id='type-id-483'/>
-    <qualified-type-def type-id='type-id-484' const='yes' id='type-id-485'/>
-    <reference-type-def kind='lvalue' type-id='type-id-485' size-in-bits='64' id='type-id-486'/>
-    <qualified-type-def type-id='type-id-463' const='yes' id='type-id-487'/>
+    <qualified-type-def type-id='type-id-475' const='yes' id='type-id-476'/>
+    <reference-type-def kind='lvalue' type-id='type-id-476' size-in-bits='64' id='type-id-477'/>
+    <pointer-type-def type-id='type-id-476' size-in-bits='64' id='type-id-478'/>
+    <qualified-type-def type-id='type-id-479' const='yes' id='type-id-480'/>
+    <reference-type-def kind='lvalue' type-id='type-id-480' size-in-bits='64' id='type-id-481'/>
+    <qualified-type-def type-id='type-id-482' const='yes' id='type-id-483'/>
+    <reference-type-def kind='lvalue' type-id='type-id-483' size-in-bits='64' id='type-id-484'/>
+    <qualified-type-def type-id='type-id-457' const='yes' id='type-id-485'/>
+    <pointer-type-def type-id='type-id-485' size-in-bits='64' id='type-id-486'/>
+    <qualified-type-def type-id='type-id-376' const='yes' id='type-id-487'/>
     <pointer-type-def type-id='type-id-487' size-in-bits='64' id='type-id-488'/>
-    <qualified-type-def type-id='type-id-382' const='yes' id='type-id-489'/>
-    <pointer-type-def type-id='type-id-489' size-in-bits='64' id='type-id-490'/>
-    <qualified-type-def type-id='type-id-491' const='yes' id='type-id-492'/>
-    <pointer-type-def type-id='type-id-492' size-in-bits='64' id='type-id-493'/>
-    <reference-type-def kind='rvalue' type-id='type-id-158' size-in-bits='64' id='type-id-494'/>
+    <qualified-type-def type-id='type-id-489' const='yes' id='type-id-490'/>
+    <pointer-type-def type-id='type-id-490' size-in-bits='64' id='type-id-491'/>
+    <reference-type-def kind='rvalue' type-id='type-id-158' size-in-bits='64' id='type-id-492'/>
+    <reference-type-def kind='lvalue' type-id='type-id-465' size-in-bits='64' id='type-id-493'/>
+    <reference-type-def kind='rvalue' type-id='type-id-465' size-in-bits='64' id='type-id-269'/>
+    <pointer-type-def type-id='type-id-465' size-in-bits='64' id='type-id-494'/>
     <reference-type-def kind='rvalue' type-id='type-id-162' size-in-bits='64' id='type-id-495'/>
     <pointer-type-def type-id='type-id-162' size-in-bits='64' id='type-id-496'/>
     <reference-type-def kind='lvalue' type-id='type-id-164' size-in-bits='64' id='type-id-497'/>
     <reference-type-def kind='lvalue' type-id='type-id-166' size-in-bits='64' id='type-id-498'/>
     <pointer-type-def type-id='type-id-499' size-in-bits='64' id='type-id-500'/>
-    <reference-type-def kind='lvalue' type-id='type-id-477' size-in-bits='64' id='type-id-501'/>
-    <pointer-type-def type-id='type-id-477' size-in-bits='64' id='type-id-502'/>
+    <reference-type-def kind='lvalue' type-id='type-id-475' size-in-bits='64' id='type-id-501'/>
+    <pointer-type-def type-id='type-id-475' size-in-bits='64' id='type-id-502'/>
     <reference-type-def kind='lvalue' type-id='type-id-503' size-in-bits='64' id='type-id-504'/>
-    <reference-type-def kind='lvalue' type-id='type-id-481' size-in-bits='64' id='type-id-505'/>
-    <pointer-type-def type-id='type-id-481' size-in-bits='64' id='type-id-506'/>
-    <reference-type-def kind='lvalue' type-id='type-id-484' size-in-bits='64' id='type-id-507'/>
-    <pointer-type-def type-id='type-id-484' size-in-bits='64' id='type-id-508'/>
-    <pointer-type-def type-id='type-id-463' size-in-bits='64' id='type-id-509'/>
-    <pointer-type-def type-id='type-id-382' size-in-bits='64' id='type-id-510'/>
-    <pointer-type-def type-id='type-id-384' size-in-bits='64' id='type-id-511'/>
-    <qualified-type-def type-id='type-id-477' volatile='yes' id='type-id-491'/>
-    <pointer-type-def type-id='type-id-491' size-in-bits='64' id='type-id-512'/>
-    <qualified-type-def type-id='type-id-481' volatile='yes' id='type-id-513'/>
+    <reference-type-def kind='lvalue' type-id='type-id-479' size-in-bits='64' id='type-id-505'/>
+    <pointer-type-def type-id='type-id-479' size-in-bits='64' id='type-id-506'/>
+    <reference-type-def kind='lvalue' type-id='type-id-482' size-in-bits='64' id='type-id-507'/>
+    <pointer-type-def type-id='type-id-482' size-in-bits='64' id='type-id-508'/>
+    <pointer-type-def type-id='type-id-457' size-in-bits='64' id='type-id-509'/>
+    <pointer-type-def type-id='type-id-376' size-in-bits='64' id='type-id-510'/>
+    <pointer-type-def type-id='type-id-378' size-in-bits='64' id='type-id-511'/>
+    <qualified-type-def type-id='type-id-475' volatile='yes' id='type-id-489'/>
+    <pointer-type-def type-id='type-id-489' size-in-bits='64' id='type-id-512'/>
+    <qualified-type-def type-id='type-id-479' volatile='yes' id='type-id-513'/>
     <pointer-type-def type-id='type-id-513' size-in-bits='64' id='type-id-514'/>
-    <qualified-type-def type-id='type-id-484' volatile='yes' id='type-id-515'/>
+    <qualified-type-def type-id='type-id-482' volatile='yes' id='type-id-515'/>
     <pointer-type-def type-id='type-id-515' size-in-bits='64' id='type-id-516'/>
     <qualified-type-def type-id='type-id-517' const='yes' id='type-id-518'/>
     <pointer-type-def type-id='type-id-518' size-in-bits='64' id='type-id-519'/>
     <pointer-type-def type-id='type-id-179' size-in-bits='64' id='type-id-520'/>
     <pointer-type-def type-id='type-id-188' size-in-bits='64' id='type-id-521'/>
-    <pointer-type-def type-id='type-id-33' size-in-bits='64' id='type-id-448'/>
+    <pointer-type-def type-id='type-id-33' size-in-bits='64' id='type-id-442'/>
     <pointer-type-def type-id='type-id-522' size-in-bits='64' id='type-id-523'/>
     <pointer-type-def type-id='type-id-524' size-in-bits='64' id='type-id-525'/>
     <function-decl name='slc_monotonic_now_ns' visibility='default' binding='global' size-in-bits='64'>
@@ -3543,13 +3426,43 @@
     </function-decl>
     <namespace-decl name='sluice'>
       <namespace-decl name='cxx'>
+        <class-decl name='Expected&lt;sluice::ipc::NativeWakeEvent, sluice::cxx::Error&gt;' visibility='default' is-declaration-only='yes' id='type-id-265'>
+          <member-function access='public'>
+            <function-decl name='Expected&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-266' is-artificial='yes'/>
+              <parameter type-id='type-id-269'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public'>
+            <function-decl name='Expected&lt;sluice::ipc::NativeWakeEvent&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-266' is-artificial='yes'/>
+              <parameter type-id='type-id-269'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public'>
+            <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC4IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-266' is-artificial='yes'/>
+              <parameter type-id='type-id-68'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public'>
+            <function-decl name='Expected&lt;sluice::cxx::Error&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc15NativeWakeEventENS0_5ErrorEEC2IS4_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-266' is-artificial='yes'/>
+              <parameter type-id='type-id-68'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+        </class-decl>
         <namespace-decl name='detail'>
           <class-decl name='expected_storage_base&lt;sluice::ipc::IpcStats, sluice::cxx::Error, true&gt;' is-struct='yes' visibility='default' is-declaration-only='yes' id='type-id-522'>
             <member-function access='public'>
               <function-decl name='expected_storage_base&lt;sluice::ipc::IpcStats&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc8IpcStatsENS0_5ErrorELb1EEC4IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
                 <parameter type-id='type-id-523' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-494'/>
+                <parameter type-id='type-id-492'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
@@ -3557,7 +3470,7 @@
               <function-decl name='expected_storage_base&lt;sluice::ipc::IpcStats&gt;' mangled-name='_ZN6sluice3cxx6detail21expected_storage_baseINS_3ipc8IpcStatsENS0_5ErrorELb1EEC2IJS4_EEENS0_10in_place_tEDpOT_' visibility='default' binding='global' size-in-bits='64'>
                 <parameter type-id='type-id-523' is-artificial='yes'/>
                 <parameter type-id='type-id-65'/>
-                <parameter type-id='type-id-494'/>
+                <parameter type-id='type-id-492'/>
                 <return type-id='type-id-66'/>
               </function-decl>
             </member-function>
@@ -3629,14 +3542,14 @@
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::IpcStats&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc8IpcStatsENS0_5ErrorEEC4IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-520' is-artificial='yes'/>
-              <parameter type-id='type-id-494'/>
+              <parameter type-id='type-id-492'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
           <member-function access='public'>
             <function-decl name='Expected&lt;sluice::ipc::IpcStats&gt;' mangled-name='_ZN6sluice3cxx8ExpectedINS_3ipc8IpcStatsENS0_5ErrorEEC2IS3_Li0EEEOT_' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-520' is-artificial='yes'/>
-              <parameter type-id='type-id-494'/>
+              <parameter type-id='type-id-492'/>
               <return type-id='type-id-66'/>
             </function-decl>
           </member-function>
@@ -3820,6 +3733,101 @@
         <typedef-decl name='Status' type-id='type-id-33' id='type-id-538'/>
       </namespace-decl>
       <namespace-decl name='ipc'>
+        <class-decl name='NativeWakeEvent' size-in-bits='128' visibility='default' id='type-id-465'>
+          <data-member access='private' layout-offset-in-bits='0'>
+            <var-decl name='handle_' type-id='type-id-2' visibility='default'/>
+          </data-member>
+          <data-member access='private' layout-offset-in-bits='64'>
+            <var-decl name='fd_read_' type-id='type-id-7' visibility='default'/>
+          </data-member>
+          <data-member access='private' layout-offset-in-bits='96'>
+            <var-decl name='fd_write_' type-id='type-id-7' visibility='default'/>
+          </data-member>
+          <member-function access='public'>
+            <function-decl name='close' mangled-name='_ZN6sluice3ipc15NativeWakeEvent5closeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent5closeEv@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' const='yes'>
+            <function-decl name='wait' mangled-name='_ZNK6sluice3ipc15NativeWakeEvent4waitEm' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc15NativeWakeEvent4waitEm@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-468' is-artificial='yes'/>
+              <parameter type-id='type-id-85'/>
+              <return type-id='type-id-276'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' const='yes'>
+            <function-decl name='signal' mangled-name='_ZNK6sluice3ipc15NativeWakeEvent6signalEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc15NativeWakeEvent6signalEv@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-468' is-artificial='yes'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' static='yes'>
+            <function-decl name='create_posix_pipe' mangled-name='_ZN6sluice3ipc15NativeWakeEvent17create_posix_pipeEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent17create_posix_pipeEv@@SLUICE_IPC_1.0'>
+              <return type-id='type-id-265'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' static='yes'>
+            <function-decl name='open_ring_pair_win32' mangled-name='_ZN6sluice3ipc15NativeWakeEvent20open_ring_pair_win32EPKcRS1_S4_' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent20open_ring_pair_win32EPKcRS1_S4_@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-88'/>
+              <parameter type-id='type-id-493'/>
+              <parameter type-id='type-id-493'/>
+              <return type-id='type-id-276'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' static='yes'>
+            <function-decl name='open_named_win32' mangled-name='_ZN6sluice3ipc15NativeWakeEvent16open_named_win32EPKc' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc15NativeWakeEvent16open_named_win32EPKc@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-88'/>
+              <return type-id='type-id-265'/>
+            </function-decl>
+          </member-function>
+          <member-function access='private' constructor='yes'>
+            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC4EPvii' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-2'/>
+              <parameter type-id='type-id-7'/>
+              <parameter type-id='type-id-7'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='private' constructor='yes'>
+            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC2EPvii' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-2'/>
+              <parameter type-id='type-id-7'/>
+              <parameter type-id='type-id-7'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' destructor='yes'>
+            <function-decl name='~NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventD4Ev' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-7' is-artificial='yes'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' destructor='yes'>
+            <function-decl name='~NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventD2Ev' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-7' is-artificial='yes'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' constructor='yes'>
+            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC4EOS1_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-269'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public' constructor='yes'>
+            <function-decl name='NativeWakeEvent' mangled-name='_ZN6sluice3ipc15NativeWakeEventC2EOS1_' visibility='default' binding='global' size-in-bits='64'>
+              <parameter type-id='type-id-494' is-artificial='yes'/>
+              <parameter type-id='type-id-269'/>
+              <return type-id='type-id-66'/>
+            </function-decl>
+          </member-function>
+        </class-decl>
         <class-decl name='ShmRing' size-in-bits='384' visibility='default' id='type-id-162'>
           <member-type access='public'>
             <class-decl name='FrameView' size-in-bits='320' is-struct='yes' visibility='default' id='type-id-164'>
@@ -3875,7 +3883,7 @@
             <var-decl name='hdr_' type-id='type-id-500' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='64'>
-            <var-decl name='data_' type-id='type-id-430' visibility='default'/>
+            <var-decl name='data_' type-id='type-id-424' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='128'>
             <var-decl name='capacity_' type-id='type-id-85' visibility='default'/>
@@ -3894,7 +3902,7 @@
           </data-member>
           <member-function access='public' const='yes'>
             <function-decl name='stats' mangled-name='_ZNK6sluice3ipc7ShmRing5statsEv' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZNK6sluice3ipc7ShmRing5statsEv@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-472' is-artificial='yes'/>
+              <parameter type-id='type-id-470' is-artificial='yes'/>
               <return type-id='type-id-179'/>
             </function-decl>
           </member-function>
@@ -3955,6 +3963,14 @@
             </function-decl>
           </member-function>
           <member-function access='public'>
+            <function-decl name='set_native_wake_events' mangled-name='_ZN6sluice3ipc7ShmRing22set_native_wake_eventsEPKNS0_15NativeWakeEventES4_' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc7ShmRing22set_native_wake_eventsEPKNS0_15NativeWakeEventES4_@@SLUICE_IPC_1.0'>
+              <parameter type-id='type-id-496' is-artificial='yes'/>
+              <parameter type-id='type-id-468'/>
+              <parameter type-id='type-id-468'/>
+              <return type-id='type-id-538'/>
+            </function-decl>
+          </member-function>
+          <member-function access='public'>
             <function-decl name='set_wake_fds' mangled-name='_ZN6sluice3ipc7ShmRing12set_wake_fdsEii' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc7ShmRing12set_wake_fdsEii@@SLUICE_IPC_1.0'>
               <parameter type-id='type-id-496' is-artificial='yes'/>
               <parameter type-id='type-id-7'/>
@@ -3982,16 +3998,16 @@
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='attach' mangled-name='_ZN6sluice3ipc7ShmRing6attachEPSt4bytem' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc7ShmRing6attachEPSt4bytem@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
               <return type-id='type-id-188'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='init' mangled-name='_ZN6sluice3ipc7ShmRing4initEPSt4bytemRKNS0_9IpcConfigE' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc7ShmRing4initEPSt4bytemRKNS0_9IpcConfigE@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
-              <parameter type-id='type-id-470'/>
+              <parameter type-id='type-id-464'/>
               <return type-id='type-id-188'/>
             </function-decl>
           </member-function>
@@ -3999,7 +4015,7 @@
             <function-decl name='ShmRing' mangled-name='_ZN6sluice3ipc7ShmRingC4EPNS0_13ShmRingHeaderEPSt4bytemb' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-496' is-artificial='yes'/>
               <parameter type-id='type-id-500'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-85'/>
               <parameter type-id='type-id-83'/>
               <return type-id='type-id-66'/>
@@ -4009,7 +4025,7 @@
             <function-decl name='ShmRing' mangled-name='_ZN6sluice3ipc7ShmRingC2EPNS0_13ShmRingHeaderEPSt4bytemb' visibility='default' binding='global' size-in-bits='64'>
               <parameter type-id='type-id-496' is-artificial='yes'/>
               <parameter type-id='type-id-500'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-85'/>
               <parameter type-id='type-id-83'/>
               <return type-id='type-id-66'/>
@@ -4017,7 +4033,7 @@
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='valid' mangled-name='_ZNK6sluice3ipc7ShmRing5validEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-472' is-artificial='yes'/>
+              <parameter type-id='type-id-470' is-artificial='yes'/>
               <return type-id='type-id-83'/>
             </function-decl>
           </member-function>
@@ -4057,13 +4073,13 @@
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='max_payload_bytes' mangled-name='_ZNK6sluice3ipc7ShmRing17max_payload_bytesEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-472' is-artificial='yes'/>
+              <parameter type-id='type-id-470' is-artificial='yes'/>
               <return type-id='type-id-85'/>
             </function-decl>
           </member-function>
           <member-function access='public' const='yes'>
             <function-decl name='capacity' mangled-name='_ZNK6sluice3ipc7ShmRing8capacityEv' visibility='default' binding='global' size-in-bits='64'>
-              <parameter type-id='type-id-472' is-artificial='yes'/>
+              <parameter type-id='type-id-470' is-artificial='yes'/>
               <return type-id='type-id-85'/>
             </function-decl>
           </member-function>
@@ -4073,7 +4089,7 @@
           <enumerator name='producer' value='0'/>
           <enumerator name='consumer' value='1'/>
         </enum-decl>
-        <class-decl name='IpcConfig' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-468'>
+        <class-decl name='IpcConfig' size-in-bits='128' is-struct='yes' visibility='default' id='type-id-462'>
           <data-member access='public' layout-offset-in-bits='0'>
             <var-decl name='data_capacity' type-id='type-id-85' visibility='default'/>
           </data-member>
@@ -4166,67 +4182,67 @@
             <var-decl name='reserved0' type-id='type-id-86' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='320'>
-            <var-decl name='pad0' type-id='type-id-464' visibility='default'/>
+            <var-decl name='pad0' type-id='type-id-458' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='512'>
-            <var-decl name='write_pos' type-id='type-id-481' visibility='default'/>
+            <var-decl name='write_pos' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='576'>
-            <var-decl name='producer_closed' type-id='type-id-484' visibility='default'/>
+            <var-decl name='producer_closed' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='608'>
-            <var-decl name='producer_wake_seq' type-id='type-id-484' visibility='default'/>
+            <var-decl name='producer_wake_seq' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='640'>
-            <var-decl name='frames_committed' type-id='type-id-481' visibility='default'/>
+            <var-decl name='frames_committed' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='704'>
-            <var-decl name='bytes_committed' type-id='type-id-481' visibility='default'/>
+            <var-decl name='bytes_committed' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='768'>
-            <var-decl name='pad1' type-id='type-id-466' visibility='default'/>
+            <var-decl name='pad1' type-id='type-id-460' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1024'>
-            <var-decl name='read_pos' type-id='type-id-481' visibility='default'/>
+            <var-decl name='read_pos' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1088'>
-            <var-decl name='consumer_closed' type-id='type-id-484' visibility='default'/>
+            <var-decl name='consumer_closed' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1120'>
-            <var-decl name='consumer_wake_seq' type-id='type-id-484' visibility='default'/>
+            <var-decl name='consumer_wake_seq' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1152'>
-            <var-decl name='frames_consumed' type-id='type-id-481' visibility='default'/>
+            <var-decl name='frames_consumed' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1216'>
-            <var-decl name='bytes_consumed' type-id='type-id-481' visibility='default'/>
+            <var-decl name='bytes_consumed' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1280'>
-            <var-decl name='pad2' type-id='type-id-466' visibility='default'/>
+            <var-decl name='pad2' type-id='type-id-460' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1536'>
-            <var-decl name='epoch' type-id='type-id-481' visibility='default'/>
+            <var-decl name='epoch' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1600'>
-            <var-decl name='producer_pid' type-id='type-id-484' visibility='default'/>
+            <var-decl name='producer_pid' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1632'>
-            <var-decl name='consumer_pid' type-id='type-id-484' visibility='default'/>
+            <var-decl name='consumer_pid' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1664'>
-            <var-decl name='producer_heartbeat_ns' type-id='type-id-481' visibility='default'/>
+            <var-decl name='producer_heartbeat_ns' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1728'>
-            <var-decl name='consumer_heartbeat_ns' type-id='type-id-481' visibility='default'/>
+            <var-decl name='consumer_heartbeat_ns' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1792'>
-            <var-decl name='reset_gen' type-id='type-id-484' visibility='default'/>
+            <var-decl name='reset_gen' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1824'>
-            <var-decl name='liveness_flags' type-id='type-id-484' visibility='default'/>
+            <var-decl name='liveness_flags' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1856'>
-            <var-decl name='pad3_reserved' type-id='type-id-464' visibility='default'/>
+            <var-decl name='pad3_reserved' type-id='type-id-458' visibility='default'/>
           </data-member>
         </class-decl>
       </namespace-decl>
@@ -4235,27 +4251,27 @@
       <return type-id='type-id-7'/>
     </function-decl>
     <function-decl name='clock' visibility='default' binding='global' size-in-bits='64'>
-      <return type-id='type-id-462'/>
+      <return type-id='type-id-456'/>
     </function-decl>
     <function-decl name='time' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-509'/>
-      <return type-id='type-id-463'/>
+      <return type-id='type-id-457'/>
     </function-decl>
     <function-decl name='difftime' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-463'/>
-      <parameter type-id='type-id-463'/>
+      <parameter type-id='type-id-457'/>
+      <parameter type-id='type-id-457'/>
       <return type-id='type-id-96'/>
     </function-decl>
     <function-decl name='mktime' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='type-id-511'/>
-      <return type-id='type-id-463'/>
+      <return type-id='type-id-457'/>
     </function-decl>
     <function-decl name='gmtime' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-488'/>
+      <parameter type-id='type-id-486'/>
       <return type-id='type-id-511'/>
     </function-decl>
     <function-decl name='localtime' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-488'/>
+      <parameter type-id='type-id-486'/>
       <return type-id='type-id-511'/>
     </function-decl>
     <function-decl name='asctime' visibility='default' binding='global' size-in-bits='64'>
@@ -4263,11 +4279,11 @@
       <return type-id='type-id-89'/>
     </function-decl>
     <function-decl name='ctime' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-488'/>
+      <parameter type-id='type-id-486'/>
       <return type-id='type-id-89'/>
     </function-decl>
     <function-decl name='nanosleep' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='type-id-490'/>
+      <parameter type-id='type-id-488'/>
       <parameter type-id='type-id-510'/>
       <return type-id='type-id-7'/>
     </function-decl>
@@ -4284,7 +4300,7 @@
         <enumerator name='__memory_order_hle_acquire' value='65536'/>
         <enumerator name='__memory_order_hle_release' value='131072'/>
       </enum-decl>
-      <class-decl name='__atomic_base&lt;unsigned int&gt;' size-in-bits='32' is-struct='yes' visibility='default' id='type-id-477'>
+      <class-decl name='__atomic_base&lt;unsigned int&gt;' size-in-bits='32' is-struct='yes' visibility='default' id='type-id-475'>
         <member-type access='private'>
           <typedef-decl name='__int_type' type-id='type-id-100' id='type-id-503'/>
         </member-type>
@@ -4330,7 +4346,7 @@
         </member-function>
         <member-function access='public' const='yes'>
           <function-decl name='load' mangled-name='_ZNKSt13__atomic_baseIjE4loadESt12memory_order' visibility='default' binding='global' size-in-bits='64'>
-            <parameter type-id='type-id-480' is-artificial='yes'/>
+            <parameter type-id='type-id-478' is-artificial='yes'/>
             <parameter type-id='type-id-260'/>
             <return type-id='type-id-503'/>
           </function-decl>
@@ -4344,13 +4360,13 @@
           </function-decl>
         </member-function>
       </class-decl>
-      <class-decl name='atomic&lt;long unsigned int&gt;' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-481'>
-        <base-class access='public' layout-offset-in-bits='0' type-id='type-id-404'/>
+      <class-decl name='atomic&lt;long unsigned int&gt;' size-in-bits='64' is-struct='yes' visibility='default' id='type-id-479'>
+        <base-class access='public' layout-offset-in-bits='0' type-id='type-id-398'/>
         <member-type access='public'>
           <typedef-decl name='__integral_type' type-id='type-id-121' id='type-id-540'/>
         </member-type>
         <data-member access='public' static='yes'>
-          <var-decl name='is_always_lock_free' type-id='type-id-356' mangled-name='_ZNSt6atomicImE19is_always_lock_freeE' visibility='default'/>
+          <var-decl name='is_always_lock_free' type-id='type-id-350' mangled-name='_ZNSt6atomicImE19is_always_lock_freeE' visibility='default'/>
         </data-member>
         <member-function access='public'>
           <function-decl name='atomic' mangled-name='_ZNSt6atomicImEC4Em' visibility='default' binding='global' size-in-bits='64'>
@@ -4367,13 +4383,13 @@
           </function-decl>
         </member-function>
       </class-decl>
-      <class-decl name='atomic&lt;unsigned int&gt;' size-in-bits='32' is-struct='yes' visibility='default' id='type-id-484'>
-        <base-class access='public' layout-offset-in-bits='0' type-id='type-id-477'/>
+      <class-decl name='atomic&lt;unsigned int&gt;' size-in-bits='32' is-struct='yes' visibility='default' id='type-id-482'>
+        <base-class access='public' layout-offset-in-bits='0' type-id='type-id-475'/>
         <member-type access='public'>
           <typedef-decl name='__integral_type' type-id='type-id-100' id='type-id-541'/>
         </member-type>
         <data-member access='public' static='yes'>
-          <var-decl name='is_always_lock_free' type-id='type-id-356' mangled-name='_ZNSt6atomicIjE19is_always_lock_freeE' visibility='default'/>
+          <var-decl name='is_always_lock_free' type-id='type-id-350' mangled-name='_ZNSt6atomicIjE19is_always_lock_freeE' visibility='default'/>
         </data-member>
       </class-decl>
       <class-decl name='type_info' visibility='default' is-declaration-only='yes' id='type-id-517'/>
@@ -4383,7 +4399,7 @@
     </namespace-decl>
   </abi-instr>
   <abi-instr address-size='64' path='modules/ipc/src/shm_slab.cc' language='LANG_C_plus_plus_14'>
-    <typedef-decl name='__uint16_t' type-id='type-id-334' id='type-id-542'/>
+    <typedef-decl name='__uint16_t' type-id='type-id-328' id='type-id-542'/>
     <typedef-decl name='uint16_t' type-id='type-id-542' id='type-id-543'/>
     <array-type-def dimensions='1' type-id='type-id-128' size-in-bits='1024' id='type-id-544'>
       <subrange length='128' lower-bound='0' upper-bound='127' type-id='type-id-121' id='type-id-545'/>
@@ -4413,7 +4429,7 @@
     <pointer-type-def type-id='type-id-203' size-in-bits='64' id='type-id-570'/>
     <reference-type-def kind='lvalue' type-id='type-id-39' size-in-bits='64' id='type-id-571'/>
     <reference-type-def kind='rvalue' type-id='type-id-39' size-in-bits='64' id='type-id-572'/>
-    <pointer-type-def type-id='type-id-39' size-in-bits='64' id='type-id-453'/>
+    <pointer-type-def type-id='type-id-39' size-in-bits='64' id='type-id-447'/>
     <pointer-type-def type-id='type-id-573' size-in-bits='64' id='type-id-574'/>
     <pointer-type-def type-id='type-id-575' size-in-bits='64' id='type-id-576'/>
     <pointer-type-def type-id='type-id-577' size-in-bits='64' id='type-id-578'/>
@@ -4627,7 +4643,7 @@
             <member-function access='public'>
               <function-decl name='span_storage' mangled-name='_ZN6sluice3cxx6detail12span_storageISt4byteLm18446744073709551615EEC4EPS3_m' visibility='default' binding='global' size-in-bits='64'>
                 <parameter type-id='type-id-583' is-artificial='yes'/>
-                <parameter type-id='type-id-430'/>
+                <parameter type-id='type-id-424'/>
                 <parameter type-id='type-id-3'/>
                 <return type-id='type-id-66'/>
               </function-decl>
@@ -4635,7 +4651,7 @@
             <member-function access='public'>
               <function-decl name='span_storage' mangled-name='_ZN6sluice3cxx6detail12span_storageISt4byteLm18446744073709551615EEC2EPS3_m' visibility='default' binding='global' size-in-bits='64'>
                 <parameter type-id='type-id-583' is-artificial='yes'/>
-                <parameter type-id='type-id-430'/>
+                <parameter type-id='type-id-424'/>
                 <parameter type-id='type-id-3'/>
                 <return type-id='type-id-66'/>
               </function-decl>
@@ -4643,7 +4659,7 @@
             <member-function access='public'>
               <function-decl name='span_storage' mangled-name='_ZN6sluice3cxx6detail12span_storageISt4byteLm18446744073709551615EEC4EPS3_m' visibility='default' binding='global' size-in-bits='64'>
                 <parameter type-id='type-id-63' is-artificial='yes'/>
-                <parameter type-id='type-id-430'/>
+                <parameter type-id='type-id-424'/>
                 <parameter type-id='type-id-3'/>
                 <return type-id='type-id-66'/>
               </function-decl>
@@ -4889,7 +4905,7 @@
             <var-decl name='states_' type-id='type-id-506' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='128'>
-            <var-decl name='arena_' type-id='type-id-430' visibility='default'/>
+            <var-decl name='arena_' type-id='type-id-424' visibility='default'/>
           </data-member>
           <data-member access='private' layout-offset-in-bits='192'>
             <var-decl name='pool_id_' type-id='type-id-86' visibility='default'/>
@@ -4966,14 +4982,14 @@
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='attach' mangled-name='_ZN6sluice3ipc11ShmSlabPool6attachEPSt4bytem' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc11ShmSlabPool6attachEPSt4bytem@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
               <return type-id='type-id-197'/>
             </function-decl>
           </member-function>
           <member-function access='public' static='yes'>
             <function-decl name='init' mangled-name='_ZN6sluice3ipc11ShmSlabPool4initEPSt4bytemRKNS0_13ShmSlabConfigE' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='_ZN6sluice3ipc11ShmSlabPool4initEPSt4bytemRKNS0_13ShmSlabConfigE@@SLUICE_IPC_1.0'>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-3'/>
               <parameter type-id='type-id-553'/>
               <return type-id='type-id-197'/>
@@ -4984,7 +5000,7 @@
               <parameter type-id='type-id-560' is-artificial='yes'/>
               <parameter type-id='type-id-558'/>
               <parameter type-id='type-id-506'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-86'/>
@@ -4996,7 +5012,7 @@
               <parameter type-id='type-id-560' is-artificial='yes'/>
               <parameter type-id='type-id-558'/>
               <parameter type-id='type-id-506'/>
-              <parameter type-id='type-id-430'/>
+              <parameter type-id='type-id-424'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-86'/>
               <parameter type-id='type-id-86'/>
@@ -5096,25 +5112,25 @@
             <var-decl name='pad0' type-id='type-id-546' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='512'>
-            <var-decl name='epoch' type-id='type-id-481' visibility='default'/>
+            <var-decl name='epoch' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='576'>
-            <var-decl name='alloc_count' type-id='type-id-481' visibility='default'/>
+            <var-decl name='alloc_count' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='640'>
-            <var-decl name='release_count' type-id='type-id-481' visibility='default'/>
+            <var-decl name='release_count' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='704'>
-            <var-decl name='reclaim_count' type-id='type-id-481' visibility='default'/>
+            <var-decl name='reclaim_count' type-id='type-id-479' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='768'>
-            <var-decl name='active_slots' type-id='type-id-484' visibility='default'/>
+            <var-decl name='active_slots' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='800'>
-            <var-decl name='alloc_hint' type-id='type-id-484' visibility='default'/>
+            <var-decl name='alloc_hint' type-id='type-id-482' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='832'>
-            <var-decl name='pad1' type-id='type-id-464' visibility='default'/>
+            <var-decl name='pad1' type-id='type-id-458' visibility='default'/>
           </data-member>
           <data-member access='public' layout-offset-in-bits='1024'>
             <var-decl name='reserved' type-id='type-id-544' visibility='default'/>

@@ -301,6 +301,13 @@ struct ListenOptions {
     uint16_t iocp_accept_depth = 1u; // Optional Win32 IOCP pre-posted AcceptEx depth (1..16)
 };
 
+struct TcpKeepaliveConfig {
+    bool     enable = true;
+    uint32_t idle_sec = 60u;
+    uint32_t interval_sec = 10u;
+    uint32_t probe_count = 3u;
+};
+
 struct UringTuningConfig {
     bool     enable_single_issuer_defer = true; // Auto-probed; fallback to legacy setup if EINVAL
     bool     enable_msg_ring_wake = true;       // Auto-probed; fallback to eventfd if unsupported

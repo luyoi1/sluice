@@ -251,6 +251,103 @@ cxx::Status SocketApi::set_nodelay(int32_t fd, bool enable, int32_t& out_os_err)
     return cxx::Status::ok();
 }
 
+cxx::Status SocketApi::set_keepalive(
+    int32_t fd, const TcpKeepaliveConfig& cfg, int32_t& out_os_err) noexcept {
+    if (fd < 0) {
+        out_os_err = EBADF;
+        return cxx::Error::invalid_arg;
+    }
+    const int val = cfg.enable ? 1 : 0;
+    if (::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val)) < 0) {
+        out_os_err = errno;
+        return detail::map_posix_errno(out_os_err);
+    }
+    if (!cfg.enable) {
+        out_os_err = 0;
+        return cxx::Status::ok();
+    }
+    auto clamp_int = [](uint32_t v) noexcept -> int {
+        return (v > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(v);
+    };
+#if defined(__APPLE__)
+#  if defined(TCP_KEEPALIVE)
+    if (cfg.idle_sec > 0u) {
+        const int idle = clamp_int(cfg.idle_sec);
+        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle)) < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+    }
+#  endif
+#else
+#  if defined(TCP_KEEPIDLE)
+    if (cfg.idle_sec > 0u) {
+        const int idle = clamp_int(cfg.idle_sec);
+        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+    }
+#  endif
+#endif
+#if defined(TCP_KEEPINTVL)
+    if (cfg.interval_sec > 0u) {
+        const int intvl = clamp_int(cfg.interval_sec);
+        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl)) < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+    }
+#endif
+#if defined(TCP_KEEPCNT)
+    if (cfg.probe_count > 0u) {
+        const int cnt = clamp_int(cfg.probe_count);
+        if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt)) < 0) {
+            out_os_err = errno;
+            return detail::map_posix_errno(out_os_err);
+        }
+    }
+#endif
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Expected<bool, cxx::Error> SocketApi::probe_peer_closed(
+    int32_t fd, int32_t& out_os_err) noexcept {
+    if (fd < 0) {
+        out_os_err = EBADF;
+        return cxx::Error::invalid_arg;
+    }
+    char b = 0;
+#if defined(MSG_DONTWAIT)
+    constexpr int kFlags = MSG_PEEK | MSG_DONTWAIT;
+#else
+    constexpr int kFlags = MSG_PEEK;
+#endif
+    ssize_t n = -1;
+    do {
+        n = ::recv(fd, &b, 1u, kFlags);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) {
+        out_os_err = 0;
+        return true;
+    }
+    if (n > 0) {
+        out_os_err = 0;
+        return false;
+    }
+    const int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+        out_os_err = 0;
+        return false;
+    }
+    out_os_err = err;
+    if (err == EBADF || err == ENOTSOCK || err == EINVAL) {
+        return detail::map_posix_errno(err);
+    }
+    return true;
+}
+
 cxx::Status SocketApi::set_sndbuf(int32_t fd, int32_t bytes, int32_t& out_os_err) noexcept {
     const int val = static_cast<int>(bytes);
     if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, sizeof(val)) < 0) {

@@ -15,6 +15,7 @@
 #include <sluice/net/ordered_egress.hpp>
 #include <sluice/net/stream_socket.hpp>
 #include <sluice/net/tcp.hpp>
+#include <sluice/net/tcp_pool.hpp>
 #include <sluice/net/timeout.hpp>
 #include <sluice/net/udp.hpp>
 #include <sluice/net/uds.hpp>

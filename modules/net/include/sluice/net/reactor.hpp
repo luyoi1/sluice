@@ -24,6 +24,8 @@ struct SocketApi {
     SLUICE_NET_API static cxx::Status  set_reuse_addr(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_reuse_port(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_nodelay(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_keepalive(NativeSocket fd, const TcpKeepaliveConfig& cfg, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<bool, cxx::Error> probe_peer_closed(NativeSocket fd, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_sndbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_rcvbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  bind_and_listen(NativeSocket fd, Endpoint ep, const ListenOptions& opts, int32_t& out_os_err) noexcept;

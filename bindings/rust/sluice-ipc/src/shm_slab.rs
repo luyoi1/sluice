@@ -502,11 +502,13 @@ impl ShmSlabPool {
         unsafe { &*self.states.add(idx as usize) }
     }
 
-    /// Lock-free allocates a slot for `owner`, returning an RAII [`SlabLease`].
+    /// Lock-free allocates a slot tagged with an arbitrary 8-bit `owner_id`
+    /// (`0..=255`, e.g. worker/process slot ID in multi-worker topologies),
+    /// returning an RAII [`SlabLease`].
     /// Returns [`IpcError::Busy`] if all slots are currently occupied.
-    pub fn try_alloc(
+    pub fn try_alloc_owned(
         &self,
-        owner: PeerRole,
+        owner_id: u8,
         length: u32,
         flags: u32,
         offset: u32,
@@ -521,7 +523,6 @@ impl ShmSlabPool {
 
         let hdr = self.header();
         let start = hdr.alloc_hint.fetch_add(1, Ordering::Relaxed) % self.slot_count;
-        let owner_byte = owner as u8;
 
         for step in 0..self.slot_count {
             let idx = (start + step) % self.slot_count;
@@ -531,7 +532,7 @@ impl ShmSlabPool {
                 continue;
             }
             let next_gen = next_nonzero_gen(slab_word_gen(cur));
-            let desired = pack_slab_slot_word(next_gen, owner_byte, 1, SlabSlotState::Allocated);
+            let desired = pack_slab_slot_word(next_gen, owner_id, 1, SlabSlotState::Allocated);
             if sw
                 .compare_exchange(cur, desired, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
@@ -559,6 +560,19 @@ impl ShmSlabPool {
             }
         }
         Err(IpcError::Busy)
+    }
+
+    /// Lock-free allocates a slot for `owner`, returning an RAII [`SlabLease`].
+    /// Returns [`IpcError::Busy`] if all slots are currently occupied.
+    #[inline]
+    pub fn try_alloc(
+        &self,
+        owner: PeerRole,
+        length: u32,
+        flags: u32,
+        offset: u32,
+    ) -> Result<SlabLease<'_>> {
+        self.try_alloc_owned(owner as u8, length, flags, offset)
     }
 
     /// Validates `desc` (pool_id, bounds, non-zero generation, 64B alignment,
@@ -655,15 +669,15 @@ impl ShmSlabPool {
         }
     }
 
-    /// Crash recovery: reclaims every non-free slot owned by `dead_role`, bumping
-    /// generation (skipping `0`) to invalidate stale descriptors and invoking
-    /// `on_reclaimed(slot_idx)` for each reclaimed slot (e.g. to release bound Core `ByteGate` leases).
-    pub fn reclaim_dead_peer_slots_with<F: FnMut(u32)>(
+    /// Crash recovery: reclaims every non-free slot owned by `dead_owner_id`,
+    /// bumping generation (skipping `0`) to invalidate stale descriptors and
+    /// invoking `on_reclaimed(slot_idx)` for each reclaimed slot (e.g. to
+    /// release bound Core `ByteGate` leases).
+    pub fn reclaim_owner_slots_with<F: FnMut(u32)>(
         &self,
-        dead_role: PeerRole,
+        dead_owner_id: u8,
         mut on_reclaimed: F,
     ) -> u32 {
-        let target_owner = dead_role as u8;
         let hdr = self.header();
         let mut reclaimed = 0u32;
         for i in 0..self.slot_count {
@@ -671,7 +685,7 @@ impl ShmSlabPool {
             let mut cur = sw.load(Ordering::Acquire);
             loop {
                 if slab_word_state(cur) == SlabSlotState::FreeSlot
-                    || slab_word_owner(cur) != target_owner
+                    || slab_word_owner(cur) != dead_owner_id
                 {
                     break;
                 }
@@ -692,10 +706,28 @@ impl ShmSlabPool {
         reclaimed
     }
 
+    /// Convenience wrapper around [`Self::reclaim_owner_slots_with`] with no callback.
+    #[inline]
+    pub fn reclaim_owner_slots(&self, dead_owner_id: u8) -> u32 {
+        self.reclaim_owner_slots_with(dead_owner_id, |_| {})
+    }
+
+    /// Crash recovery: reclaims every non-free slot owned by `dead_role`, bumping
+    /// generation (skipping `0`) to invalidate stale descriptors and invoking
+    /// `on_reclaimed(slot_idx)` for each reclaimed slot (e.g. to release bound Core `ByteGate` leases).
+    #[inline]
+    pub fn reclaim_dead_peer_slots_with<F: FnMut(u32)>(
+        &self,
+        dead_role: PeerRole,
+        on_reclaimed: F,
+    ) -> u32 {
+        self.reclaim_owner_slots_with(dead_role as u8, on_reclaimed)
+    }
+
     /// Convenience wrapper around [`Self::reclaim_dead_peer_slots_with`] with no callback.
     #[inline]
     pub fn reclaim_dead_peer_slots(&self, dead_role: PeerRole) -> u32 {
-        self.reclaim_dead_peer_slots_with(dead_role, |_| {})
+        self.reclaim_owner_slots(dead_role as u8)
     }
 
     /// Captures a point-in-time snapshot of pool counters.

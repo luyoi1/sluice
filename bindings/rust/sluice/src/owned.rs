@@ -153,7 +153,6 @@ impl OpAttrs {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[inline]
     pub(crate) fn clone_group_inner(&self) -> Option<Arc<GroupInner>> {
         self.cancel_group.as_ref().map(Arc::clone)
@@ -716,16 +715,17 @@ impl TokenLane {
 }
 
 /* --------------------------------------------------------------------------
- * Tokio CQ `'static` Owned Futures (`feature = "tokio"`)
+ * Runtime-agnostic CQ `'static` Owned Futures (`CqDriver` & `LocalCqDriver`)
  * -------------------------------------------------------------------------- */
-#[cfg(feature = "tokio")]
-mod tokio_owned {
+mod cq_owned {
     use super::*;
-    use crate::tokio_cq::{CqSlabInner, OpSlot, SlotCleanup, SlotResult, TokioCqDriver};
+    use crate::cq_driver::{
+        CqDriver, CqSlabInner, LocalCqDriver, OpSlot, SlotCleanup, SlotResult,
+    };
 
-    /// `'static + Send + Unpin` Tokio CQ future resolving to [`OwnedLease`].
-    /// Can be moved directly into `tokio::spawn`.
-    pub struct TokioOwnedGateFuture {
+    /// `'static + Send + Unpin` CQ future resolving to [`OwnedLease`].
+    /// Can be moved freely across spawned tasks on any [`crate::CqReactor`].
+    pub struct CqOwnedGateFuture {
         cq_inner: Arc<CqSlabInner>,
         gate: Arc<GateInner>,
         est_bytes: i64,
@@ -736,7 +736,7 @@ mod tokio_owned {
         done: bool,
     }
 
-    impl TokioOwnedGateFuture {
+    impl CqOwnedGateFuture {
         pub(crate) fn new(
             cq_inner: Arc<CqSlabInner>,
             gate: Arc<GateInner>,
@@ -758,7 +758,7 @@ mod tokio_owned {
         }
     }
 
-    impl Future for TokioOwnedGateFuture {
+    impl Future for CqOwnedGateFuture {
         type Output = Result<OwnedLease>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -897,7 +897,7 @@ mod tokio_owned {
         }
     }
 
-    impl Drop for TokioOwnedGateFuture {
+    impl Drop for CqOwnedGateFuture {
         fn drop(&mut self) {
             if let Some((idx, gen)) = self.slot.take() {
                 self.cq_inner.abandon_and_cancel(idx, gen);
@@ -905,9 +905,9 @@ mod tokio_owned {
         }
     }
 
-    /// `'static + Send + Unpin` Tokio CQ future resolving to [`OwnedPermit`].
-    /// Can be moved directly into `tokio::spawn`.
-    pub struct TokioOwnedLaneFuture {
+    /// `'static + Send + Unpin` CQ future resolving to [`OwnedPermit`].
+    /// Can be moved freely across spawned tasks on any [`crate::CqReactor`].
+    pub struct CqOwnedLaneFuture {
         cq_inner: Arc<CqSlabInner>,
         lane: Arc<LaneInner>,
         cls: LaneClass,
@@ -917,7 +917,7 @@ mod tokio_owned {
         done: bool,
     }
 
-    impl TokioOwnedLaneFuture {
+    impl CqOwnedLaneFuture {
         pub(crate) fn new(
             cq_inner: Arc<CqSlabInner>,
             lane: Arc<LaneInner>,
@@ -937,7 +937,7 @@ mod tokio_owned {
         }
     }
 
-    impl Future for TokioOwnedLaneFuture {
+    impl Future for CqOwnedLaneFuture {
         type Output = Result<OwnedPermit>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -1099,7 +1099,7 @@ mod tokio_owned {
         }
     }
 
-    impl Drop for TokioOwnedLaneFuture {
+    impl Drop for CqOwnedLaneFuture {
         fn drop(&mut self) {
             if let Some((idx, gen)) = self.slot.take() {
                 self.cq_inner.abandon_and_cancel(idx, gen);
@@ -1107,15 +1107,15 @@ mod tokio_owned {
         }
     }
 
-    impl TokioCqDriver {
-        /// Acquires a `'static` [`OwnedLease`] suitable for moving into `tokio::spawn`.
+    impl CqDriver {
+        /// Acquires a `'static` [`OwnedLease`] suitable for moving across spawned tasks.
         pub fn acquire_lease_owned(
             &self,
             gate: &ByteGate,
             est_bytes: i64,
             cls: LaneClass,
             ordinal: u32,
-        ) -> TokioOwnedGateFuture {
+        ) -> CqOwnedGateFuture {
             self.acquire_lease_owned_with(gate, est_bytes, cls, ordinal, OpAttrs::new())
         }
 
@@ -1128,8 +1128,8 @@ mod tokio_owned {
             cls: LaneClass,
             ordinal: u32,
             attrs: OpAttrs,
-        ) -> TokioOwnedGateFuture {
-            TokioOwnedGateFuture::new(
+        ) -> CqOwnedGateFuture {
+            CqOwnedGateFuture::new(
                 Arc::clone(self.inner()),
                 Arc::clone(gate.inner()),
                 est_bytes,
@@ -1139,13 +1139,13 @@ mod tokio_owned {
             )
         }
 
-        /// Acquires a `'static` [`OwnedPermit`] suitable for moving into `tokio::spawn`.
+        /// Acquires a `'static` [`OwnedPermit`] suitable for moving across spawned tasks.
         pub fn acquire_permit_owned(
             &self,
             lane: &TokenLane,
             cls: LaneClass,
             ordinal: u32,
-        ) -> TokioOwnedLaneFuture {
+        ) -> CqOwnedLaneFuture {
             self.acquire_permit_owned_with(lane, cls, ordinal, OpAttrs::new())
         }
 
@@ -1157,8 +1157,69 @@ mod tokio_owned {
             cls: LaneClass,
             ordinal: u32,
             attrs: OpAttrs,
-        ) -> TokioOwnedLaneFuture {
-            TokioOwnedLaneFuture::new(
+        ) -> CqOwnedLaneFuture {
+            CqOwnedLaneFuture::new(
+                Arc::clone(self.inner()),
+                Arc::clone(lane.inner()),
+                cls,
+                ordinal,
+                attrs,
+            )
+        }
+    }
+
+    impl LocalCqDriver {
+        /// Acquires a `'static` [`OwnedLease`] on this thread-local CQ driver.
+        pub fn acquire_lease_owned(
+            &self,
+            gate: &ByteGate,
+            est_bytes: i64,
+            cls: LaneClass,
+            ordinal: u32,
+        ) -> CqOwnedGateFuture {
+            self.acquire_lease_owned_with(gate, est_bytes, cls, ordinal, OpAttrs::new())
+        }
+
+        /// Acquires a `'static` [`OwnedLease`] with full [`OpAttrs`] on this
+        /// thread-local CQ driver.
+        pub fn acquire_lease_owned_with(
+            &self,
+            gate: &ByteGate,
+            est_bytes: i64,
+            cls: LaneClass,
+            ordinal: u32,
+            attrs: OpAttrs,
+        ) -> CqOwnedGateFuture {
+            CqOwnedGateFuture::new(
+                Arc::clone(self.inner()),
+                Arc::clone(gate.inner()),
+                est_bytes,
+                cls,
+                ordinal,
+                attrs,
+            )
+        }
+
+        /// Acquires a `'static` [`OwnedPermit`] on this thread-local CQ driver.
+        pub fn acquire_permit_owned(
+            &self,
+            lane: &TokenLane,
+            cls: LaneClass,
+            ordinal: u32,
+        ) -> CqOwnedLaneFuture {
+            self.acquire_permit_owned_with(lane, cls, ordinal, OpAttrs::new())
+        }
+
+        /// Acquires a `'static` [`OwnedPermit`] with full [`OpAttrs`] on this
+        /// thread-local CQ driver.
+        pub fn acquire_permit_owned_with(
+            &self,
+            lane: &TokenLane,
+            cls: LaneClass,
+            ordinal: u32,
+            attrs: OpAttrs,
+        ) -> CqOwnedLaneFuture {
+            CqOwnedLaneFuture::new(
                 Arc::clone(self.inner()),
                 Arc::clone(lane.inner()),
                 cls,
@@ -1169,5 +1230,9 @@ mod tokio_owned {
     }
 }
 
+pub use cq_owned::{CqOwnedGateFuture, CqOwnedLaneFuture};
+
 #[cfg(feature = "tokio")]
-pub use tokio_owned::{TokioOwnedGateFuture, TokioOwnedLaneFuture};
+pub type TokioOwnedGateFuture = CqOwnedGateFuture;
+#[cfg(feature = "tokio")]
+pub type TokioOwnedLaneFuture = CqOwnedLaneFuture;

@@ -31,7 +31,7 @@ sluice-tower = { path = "../sluice/bindings/rust/sluice-tower", features = ["htt
 # sluice = { path = "../sluice/bindings/rust/sluice", default-features = false, features = ["vendored"] }
 
 # Option C: Git dependency pinned to a release tag
-# sluice = { git = "https://github.com/luyoi1/sluice.git", tag = "v1.4.1", features = ["vendored"] }
+# sluice = { git = "https://github.com/luyoi1/sluice.git", tag = "v1.5.0", features = ["vendored"] }
 ```
 
 If you already built `libsluice` with CMake, omit `vendored` and point Cargo at your build/install directory:

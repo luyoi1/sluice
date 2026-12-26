@@ -11,8 +11,8 @@
 #include <string.h>
 
 typedef char pin_ver_major[(SLC_VERSION_MAJOR == 1u) ? 1 : -1];
-typedef char pin_ver_minor[(SLC_VERSION_MINOR == 4u) ? 1 : -1];
-typedef char pin_ver_patch[(SLC_VERSION_PATCH == 1u) ? 1 : -1];
+typedef char pin_ver_minor[(SLC_VERSION_MINOR == 5u) ? 1 : -1];
+typedef char pin_ver_patch[(SLC_VERSION_PATCH == 0u) ? 1 : -1];
 typedef char pin_ev_window[(SLC_CQ_EVENT_COMMITTER_WINDOW == 9u) ? 1 : -1];
 
 #define C99_W18_CHECK(cond)                                                     \
@@ -47,7 +47,7 @@ int main(void) {
     bool disarmed = false;
 
     C99_W18_CHECK(slc_abi_version() == SLC_ABI_VERSION_1_10);
-    C99_W18_CHECK(strcmp(SLC_VERSION_STRING, "1.4.1") == 0);
+    C99_W18_CHECK(strcmp(SLC_VERSION_STRING, "1.5.0") == 0);
 
     C99_W18_CHECK(slc_engine_options_init(&eopts, sizeof(eopts)) == SLC_OK);
     eopts.compute_threads = 1u;

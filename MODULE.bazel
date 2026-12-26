@@ -6,7 +6,7 @@ from source using standard rules_cc and platforms.
 
 module(
     name = "sluice",
-    version = "1.4.1",
+    version = "1.5.0",
     compatibility_level = 1,
 )
 

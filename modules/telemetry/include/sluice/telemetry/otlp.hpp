@@ -21,7 +21,7 @@
 #include <vector>
 
 #ifndef SLUICE_TELEMETRY_SCOPE_VERSION
-#define SLUICE_TELEMETRY_SCOPE_VERSION "1.4.1"
+#define SLUICE_TELEMETRY_SCOPE_VERSION "1.5.0"
 #endif
 
 namespace sluice {

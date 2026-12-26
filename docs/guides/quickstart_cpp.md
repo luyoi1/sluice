@@ -37,7 +37,7 @@ include(FetchContent)
 FetchContent_Declare(
     sluice
     GIT_REPOSITORY https://github.com/luyoi1/sluice.git
-    GIT_TAG v1.4.1
+    GIT_TAG v1.5.0
 )
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
@@ -53,7 +53,7 @@ cmake --install build --prefix /opt/sluice
 ```
 
 ```cmake
-find_package(Sluice 1.4 CONFIG REQUIRED)
+find_package(Sluice 1.5 CONFIG REQUIRED)
 target_link_libraries(my_service PRIVATE Sluice::cxx)
 ```
 

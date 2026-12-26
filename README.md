@@ -1,6 +1,6 @@
 # Sluice
 
-> **`v1.4.1`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
+> **`v1.5.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
 
 **Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`) and a modular header-only C++17/20/23 API (`Sluice::cxx`, `Sluice::cxx_coro`, `Sluice::execution`, optional C++20 Named Modules), plus an optional Standalone Asio adapter (`Sluice::asio`), six opt-in system modules (`telemetry`, `micro`, `net`, `coro_ext`, `control`, `ipc`), opt-in Python & Rust bindings (`bindings/python/`, `bindings/rust/`), and the 100%-compatible legacy wrapper (`Sluice::sluice`).
 
@@ -12,7 +12,7 @@ Pick your language to build from source, run an offline `< 3 s` Before/After bac
 
 | Language | 5-Minute Quickstart | Offline Before/After Demo (`<= 120` lines) | Local / Source Entry |
 | :--- | :--- | :--- | :--- |
-| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.4.1`) / `find_package(Sluice 1.4 CONFIG REQUIRED)` |
+| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.5.0`) / `find_package(Sluice 1.5 CONFIG REQUIRED)` |
 | **Python (3.10–3.14 / 3.13t–3.14t)** | [Python Quickstart](docs/guides/quickstart_python.md) | [`examples/demo_before_after_python.py`](examples/demo_before_after_python.py) | `pip install ./bindings/python` (4 bundled extensions, 0 runtime deps) |
 | **Rust (`sluice` / `sluice-tower`)** | [Rust Quickstart](docs/guides/quickstart_rust.md) | [`bindings/rust/sluice-tower/examples/demo_before_after_axum.rs`](bindings/rust/sluice-tower/examples/demo_before_after_axum.rs) | Cargo `path` / `git` (`--features vendored` or `SLUICE_LIB_DIR`; `--no-default-features` for 0-`tokio` `CqDriver`) |
 
@@ -60,13 +60,13 @@ Consume via CMake `FetchContent` (zero external dependencies):
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.4.1)
+FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.5.0)
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
 target_link_libraries(my_target PRIVATE Sluice::cxx) # or Sluice::c / Sluice::cxx_coro / Sluice::execution
 ```
 
-Or consume an installed prefix with `find_package(Sluice 1.4 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
+Or consume an installed prefix with `find_package(Sluice 1.5 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
 - **Python**: `pip install ./bindings/python` (see [`bindings/python/README.md`](bindings/python/README.md) & [Python Quickstart](docs/guides/quickstart_python.md)).
 - **Rust**: Cargo `path` / `git` workspace crates in [`bindings/rust/`](bindings/rust/) (see [Rust Quickstart](docs/guides/quickstart_rust.md)).
 - **Bazel / Nix / vcpkg / Conan 2 / Homebrew**: [`MODULE.bazel`](MODULE.bazel), root [`flake.nix`](flake.nix) (`nix build github:luyoi1/sluice`), [`packaging/vcpkg/`](packaging/vcpkg/), [`packaging/conan/`](packaging/conan/), and [`packaging/homebrew/sluice.rb`](packaging/homebrew/sluice.rb).

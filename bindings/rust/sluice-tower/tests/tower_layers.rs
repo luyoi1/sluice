@@ -7,9 +7,9 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::Arc;
 
-use sluice::tokio_cq::TokioCqDriver;
 use sluice::{
-    ByteGate, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass, LaneOptions, TokenLane,
+    ByteGate, CqDriver, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass, LaneOptions,
+    TokenLane,
 };
 use sluice_tower::{
     ByteGateError, ByteGateLayer, ClassifierDecision, FnClassifier, TokenLaneError, TokenLaneLayer,
@@ -54,7 +54,7 @@ async fn test_byte_gate_layer_fast_slow_isolation_and_deadline() {
         ..Default::default()
     })
     .expect("engine");
-    let driver = Arc::new(TokioCqDriver::new(64).expect("driver"));
+    let driver = Arc::new(CqDriver::new(64).expect("driver"));
 
     // Total 1024B with 512B strictly reserved for Fast lane.
     let gate = ByteGate::new(
@@ -141,7 +141,7 @@ async fn test_token_lane_layer_isolation_and_drop_cancel() {
         ..Default::default()
     })
     .expect("engine");
-    let driver = Arc::new(TokioCqDriver::new(64).expect("driver"));
+    let driver = Arc::new(CqDriver::new(64).expect("driver"));
 
     // Capacity 2 with 1 permit strictly reserved for Fast lane.
     let lane = TokenLane::with_options(
@@ -257,7 +257,7 @@ async fn test_on_reject_returns_infallible_response() {
         ..Default::default()
     })
     .expect("engine");
-    let driver = Arc::new(TokioCqDriver::new(64).expect("driver"));
+    let driver = Arc::new(CqDriver::new(64).expect("driver"));
 
     let gate = ByteGate::new(
         &eng,
@@ -507,7 +507,7 @@ mod http_body_tests {
             ..Default::default()
         })
         .expect("engine");
-        let driver = Arc::new(TokioCqDriver::new(64).expect("driver"));
+        let driver = Arc::new(CqDriver::new(64).expect("driver"));
 
         let gate = ByteGate::new(
             &eng,
@@ -703,7 +703,7 @@ mod http_body_tests {
             ..Default::default()
         })
         .expect("engine");
-        let driver = Arc::new(TokioCqDriver::new(64).expect("driver"));
+        let driver = Arc::new(CqDriver::new(64).expect("driver"));
 
         let lane = TokenLane::with_options(
             &eng,

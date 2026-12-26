@@ -279,6 +279,81 @@ def run_python_rust_pair(
     print(f"  [PASS] Seam 3 Pair 3: Python <-> Rust ({num_frames} zero-copy frames via SLUICE_IPC_INTEROP_UDS)")
 
 
+def run_rust_win32_named_echo_client(
+    repo_root: pathlib.Path,
+    prefix: str,
+    region_bytes: int,
+    cargo_target_dir: str | None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["SLUICE_IPC_INTEROP_WIN32_NAME"] = prefix
+    env["SLUICE_IPC_INTEROP_REGION_BYTES"] = str(region_bytes)
+    if cargo_target_dir:
+        env["CARGO_TARGET_DIR"] = cargo_target_dir
+    cmd = [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        str(repo_root / "bindings/rust/Cargo.toml"),
+        "-p",
+        "sluice-ipc",
+        "--test",
+        "ipc_wire_and_interop",
+        "test_cross_language_interop_win32_named_echo_peer",
+        "--",
+        "--ignored",
+        "--nocapture",
+    ]
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120, check=False)
+
+
+def run_win32_cpp_rust_pair(
+    repo_root: pathlib.Path,
+    cpp_driver: pathlib.Path,
+    num_frames: int,
+    cargo_target_dir: str | None,
+) -> None:
+    prefix = f"slc_trilang_w32_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    proc = subprocess.Popen(
+        [str(cpp_driver), "--named", prefix, str(num_frames)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 10.0
+        region_bytes = 256 + 16384
+        ready = False
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if line.startswith("READY "):
+                parts = line.strip().split()
+                if len(parts) >= 3:
+                    region_bytes = int(parts[2])
+                ready = True
+                break
+            if proc.poll() is not None:
+                raise RuntimeError(f"Win32 C++ driver exited early with rc={proc.returncode}")
+            time.sleep(0.01)
+        if not ready:
+            raise TimeoutError("Timed out waiting for Win32 C++ trilang driver READY")
+
+        rs = run_rust_win32_named_echo_client(repo_root, prefix, region_bytes, cargo_target_dir)
+        out, err = proc.communicate(timeout=15)
+        if rs.returncode != 0:
+            raise RuntimeError(f"Win32 Rust peer failed rc={rs.returncode}:\n{rs.stdout}\n{rs.stderr}")
+        if proc.returncode != 0:
+            raise RuntimeError(f"Win32 C++ driver failed rc={proc.returncode}:\n{out}\n{err}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    print(f"  [PASS] Seam 3 Win32 Pair: C++ <-> Rust ({num_frames} zero-copy frames via Local\\{prefix}_{{req,resp}})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Seam 3 C++ <-> Python <-> Rust zero-copy IPC interop")
     parser.add_argument("--cpp-driver", required=True, type=pathlib.Path)
@@ -294,6 +369,12 @@ def main() -> int:
         for p in reversed(args.python_path.split(os.pathsep)):
             if p and p not in sys.path:
                 sys.path.insert(0, p)
+
+    if sys.platform == "win32":
+        if not args.skip_rust:
+            run_win32_cpp_rust_pair(args.repo_root, args.cpp_driver, args.frames, args.cargo_target_dir)
+        print("PASS: Seam 3 Windows named-SHM zero-copy IPC interop complete.")
+        return 0
 
     if not args.skip_python:
         run_cpp_python_pair(args.cpp_driver, args.frames)

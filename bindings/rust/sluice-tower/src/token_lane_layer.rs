@@ -1,5 +1,5 @@
 //! [`TokenLaneLayer`] and [`TokenLaneService`] Tower middleware backed by Sluice
-//! [`TokenLane`] and [`TokioCqDriver`].
+//! [`TokenLane`] and [`CqDriver`].
 
 use core::fmt;
 use core::future::Future;
@@ -7,8 +7,9 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
-use sluice::tokio_cq::TokioCqDriver;
-use sluice::{LaneClass, OwnedPermit, SluiceError, TaskGroup, TokenLane, TokioOwnedLaneFuture};
+use sluice::{
+    CqDriver, CqOwnedLaneFuture, LaneClass, OwnedPermit, SluiceError, TaskGroup, TokenLane,
+};
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -54,7 +55,7 @@ impl<E> From<SluiceError> for TokenLaneError<E> {
 /// active queue deadlines.
 #[derive(Clone)]
 pub struct TokenLaneLayer<C = FixedClassifier, R = PropagateError> {
-    pub(crate) driver: Arc<TokioCqDriver>,
+    pub(crate) driver: Arc<CqDriver>,
     pub(crate) lane: TokenLane,
     pub(crate) classifier: C,
     pub(crate) cancel_group: Option<TaskGroup>,
@@ -64,7 +65,7 @@ pub struct TokenLaneLayer<C = FixedClassifier, R = PropagateError> {
 impl<C> TokenLaneLayer<C, PropagateError> {
     /// Creates a new [`TokenLaneLayer`] with a custom [`RequestClassifier`].
     #[inline]
-    pub fn new(driver: Arc<TokioCqDriver>, lane: TokenLane, classifier: C) -> Self {
+    pub fn new(driver: Arc<CqDriver>, lane: TokenLane, classifier: C) -> Self {
         Self {
             driver,
             lane,
@@ -114,7 +115,7 @@ impl<C, R> TokenLaneLayer<C, R> {
 impl TokenLaneLayer<FixedClassifier, PropagateError> {
     /// Creates a uniform [`TokenLaneLayer`] assigning every request to `lane_class`.
     #[inline]
-    pub fn uniform(driver: Arc<TokioCqDriver>, lane: TokenLane, lane_class: LaneClass) -> Self {
+    pub fn uniform(driver: Arc<CqDriver>, lane: TokenLane, lane_class: LaneClass) -> Self {
         Self::new(
             driver,
             lane,
@@ -145,7 +146,7 @@ impl<S, C: Clone, R: Clone> Layer<S> for TokenLaneLayer<C, R> {
 #[derive(Clone)]
 pub struct TokenLaneService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     lane: TokenLane,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -176,7 +177,7 @@ impl<S, C, R> TokenLaneService<S, C, R> {
 
 enum LaneFutureState<S: Service<Req>, Req, R> {
     Acquiring {
-        acquire: TokioOwnedLaneFuture,
+        acquire: CqOwnedLaneFuture,
         service: S,
         req: Option<Req>,
         reject: R,
@@ -203,7 +204,7 @@ impl<S: Service<Req>, Req> Future for TokenLaneFuture<S, Req, PropagateError> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: Same structural-pinning discipline as `ByteGateFuture`:
-        // `TokioOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
+        // `CqOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
         // structurally pinned; `inner` is only accessed via `Pin::new_unchecked`
         // and dropped in place on completion or drop.
         let this = unsafe { self.get_unchecked_mut() };
@@ -261,7 +262,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: Same structural-pinning discipline as `ByteGateFuture`:
-        // `TokioOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
+        // `CqOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
         // structurally pinned; `inner` is only accessed via `Pin::new_unchecked`
         // and dropped in place on completion or drop.
         let this = unsafe { self.get_unchecked_mut() };

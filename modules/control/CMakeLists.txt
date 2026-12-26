@@ -108,5 +108,29 @@ if(SLUICE_BUILD_TESTS)
                     --self-test
         )
         set_tests_properties(test_control_formal_fsm PROPERTIES LABELS "mod_control" TIMEOUT 30)
+
+        add_test(
+            NAME test_control_formal_tenant_quota
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_control_tenant_quota.py"
+                    --self-test
+        )
+        set_tests_properties(test_control_formal_tenant_quota PROPERTIES LABELS "mod_control" TIMEOUT 30)
+
+        add_test(
+            NAME test_control_formal_codel
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_control_codel.py"
+                    --self-test
+        )
+        set_tests_properties(test_control_formal_codel PROPERTIES LABELS "mod_control" TIMEOUT 30)
+
+        add_test(
+            NAME test_control_formal_fair_quota
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_control_fair_quota.py"
+                    --self-test
+        )
+        set_tests_properties(test_control_formal_fair_quota PROPERTIES LABELS "mod_control" TIMEOUT 30)
     endif()
 endif()

@@ -24,6 +24,7 @@ ASIO_PREFIX_DIR=""
 ASIO_INCLUDE_DIR=""
 MODULES_CSV="${SLUICE_TEST_INSTALL_MODULES:-}"
 RUN_FETCHCONTENT="OFF"
+RUN_CXX_MODULES="OFF"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -50,6 +51,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-fetchcontent)
       RUN_FETCHCONTENT="ON"
+      shift
+      ;;
+    --with-cxx-modules)
+      RUN_CXX_MODULES="ON"
       shift
       ;;
     *)
@@ -932,6 +937,54 @@ run_mode() {
     fi
   done
 
+  # Verify libsluice_ipc SOVERSION 1 SONAME & symlinks when shared ipc is installed (Seam S-1).
+  if [[ "$shared_flag" == "ON" ]] && csv_contains_mod "$MODULES_CSV" "ipc"; then
+    local ipc_libdir=""
+    if [[ -d "$prefix_dir/lib" ]]; then
+      ipc_libdir="$prefix_dir/lib"
+    elif [[ -d "$prefix_dir/lib64" ]]; then
+      ipc_libdir="$prefix_dir/lib64"
+    fi
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      local ipc_so_1="$ipc_libdir/libsluice_ipc.so.1"
+      local ipc_so_link="$ipc_libdir/libsluice_ipc.so"
+      if [[ ! -f "$ipc_so_1" && ! -L "$ipc_so_1" ]]; then
+        echo "FAIL: shared ipc install missing libsluice_ipc.so.1 under $ipc_libdir" >&2
+        return 1
+      fi
+      if [[ ! -L "$ipc_so_link" ]]; then
+        echo "FAIL: shared ipc install missing libsluice_ipc.so symlink under $ipc_libdir" >&2
+        return 1
+      fi
+      if command -v readelf >/dev/null 2>&1; then
+        if ! readelf -d "$ipc_so_1" | grep -qE 'SONAME.*\[libsluice_ipc\.so\.1\]'; then
+          echo "FAIL: libsluice_ipc.so.1 missing expected SONAME [libsluice_ipc.so.1]" >&2
+          readelf -d "$ipc_so_1" | grep SONAME >&2 || true
+          return 1
+        fi
+      fi
+    elif [[ "$(uname -s)" == "Darwin" ]]; then
+      local ipc_dylib_1="$ipc_libdir/libsluice_ipc.1.dylib"
+      local ipc_dylib_link="$ipc_libdir/libsluice_ipc.dylib"
+      if [[ ! -f "$ipc_dylib_1" && ! -L "$ipc_dylib_1" ]]; then
+        echo "FAIL: shared ipc install missing libsluice_ipc.1.dylib under $ipc_libdir" >&2
+        return 1
+      fi
+      if [[ ! -L "$ipc_dylib_link" ]]; then
+        echo "FAIL: shared ipc install missing libsluice_ipc.dylib symlink under $ipc_libdir" >&2
+        return 1
+      fi
+      if command -v otool >/dev/null 2>&1; then
+        local ipc_id
+        ipc_id="$(otool -D "$ipc_dylib_1" | tail -n 1)"
+        if [[ "$ipc_id" != "@rpath/libsluice_ipc.1.dylib" ]]; then
+          echo "FAIL: libsluice_ipc.1.dylib install_name mismatch: got '$ipc_id', expected '@rpath/libsluice_ipc.1.dylib'" >&2
+          return 1
+        fi
+      fi
+    fi
+  fi
+
   # Verify Python bindings never leak into the install prefix when SLUICE_BUILD_PYTHON=OFF.
   if find "$prefix_dir" \( -name '*.py' -o -name '*.pyc' -o -name '_sluice_ext*.so' -o -name '_sluice_ext*.pyd' -o -name '*sluice_py*' -o -path '*site-packages*' \) | grep -q .; then
     echo "FAIL: install prefix leaked Python binding artifacts while SLUICE_BUILD_PYTHON=OFF!" >&2
@@ -1309,4 +1362,114 @@ if [[ "$RUN_FETCHCONTENT" == "ON" ]]; then
   FC_STATUS="PASS"
 fi
 
-echo "test_install_package passed (shared+static+relocated+pureC+zero-probe=PASS; modules=${MODULES_CSV:-OFF}; fetchcontent=${FC_STATUS}; build-tree-asio=${BT_ASIO_STATUS}; multi-config-genex-c99=${MC_STATUS})"
+CXXMOD_STATUS="SKIP"
+if [[ "$RUN_CXX_MODULES" == "ON" ]]; then
+  if ! command -v ninja >/dev/null 2>&1; then
+    echo "FAIL: --with-cxx-modules requires ninja in PATH" >&2
+    exit 1
+  fi
+  CXXMOD_MODULES_CSV="${MODULES_CSV:-telemetry,micro,net,coro_ext,control,ipc}"
+  for no_exc in OFF ON; do
+    echo "=== [C++20 External find_package 8-Module Gate (NO_EXCEPTIONS=${no_exc}, MODULES=${CXXMOD_MODULES_CSV})] ==="
+    cxxmod_tag="cxxmod_noexc_${no_exc}"
+    cxxmod_bld="$WORK_DIR/${cxxmod_tag}_sluice_bld"
+    cxxmod_pfx="$WORK_DIR/${cxxmod_tag}_install_prefix"
+    cxxmod_cons_src="$WORK_DIR/${cxxmod_tag}_consumer_src"
+    cxxmod_cons_bld="$WORK_DIR/${cxxmod_tag}_consumer_bld"
+
+    cxxmod_cmake_args=(
+      "-G" "Ninja"
+      "-DCMAKE_BUILD_TYPE=Release"
+      "-DSLUICE_BUILD_SHARED=ON"
+      "-DSLUICE_BUILD_TESTS=OFF"
+      "-DSLUICE_BUILD_EXAMPLES=OFF"
+      "-DSLUICE_BUILD_BENCHMARKS=OFF"
+      "-DSLUICE_BUILD_PYTHON=OFF"
+      "-DSLUICE_INSTALL=ON"
+      "-DSLUICE_BUILD_CXX_MODULES=ON"
+      "-DSLUICE_CXX_MODULES_NO_EXCEPTIONS=${no_exc}"
+      "-DCMAKE_INSTALL_PREFIX=${cxxmod_pfx}"
+    )
+    if [[ -n "${CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS:-}" ]]; then
+      cxxmod_cmake_args+=("-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=${CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS}")
+    fi
+
+    cxxmod_components=("module" "module_coro")
+    cxxmod_link_targets=("Sluice::module" "Sluice::module_coro")
+    cxxmod_defs=()
+    for mod in $KNOWN_MODULES; do
+      upper="$(mod_upper "$mod")"
+      if csv_contains_mod "$CXXMOD_MODULES_CSV" "$mod"; then
+        cxxmod_cmake_args+=("-DSLUICE_BUILD_MODULE_${upper}=ON")
+        cxxmod_components+=("module_${mod}")
+        cxxmod_link_targets+=("Sluice::module_${mod}")
+        cxxmod_defs+=("SLUICE_MOD_HAS_${upper}=1")
+      else
+        cxxmod_cmake_args+=("-DSLUICE_BUILD_MODULE_${upper}=OFF")
+      fi
+    done
+
+    cmake -S "$SRC_DIR" -B "$cxxmod_bld" "${cxxmod_cmake_args[@]}"
+    cmake --build "$cxxmod_bld" -j"$JOBS"
+    cmake --install "$cxxmod_bld"
+
+    # Verify non-overlapping CXX_MODULES_DIRECTORY layout in installed CMake package.
+    cxxmod_cmake_dir=""
+    if [[ -d "$cxxmod_pfx/lib/cmake/Sluice" ]]; then
+      cxxmod_cmake_dir="$cxxmod_pfx/lib/cmake/Sluice"
+    elif [[ -d "$cxxmod_pfx/lib64/cmake/Sluice" ]]; then
+      cxxmod_cmake_dir="$cxxmod_pfx/lib64/cmake/Sluice"
+    else
+      echo "FAIL: installed CMake package directory missing under $cxxmod_pfx" >&2
+      exit 1
+    fi
+    if [[ ! -d "$cxxmod_cmake_dir/cxx-modules/core" ]]; then
+      echo "FAIL: missing installed cxx-modules/core directory under $cxxmod_cmake_dir" >&2
+      exit 1
+    fi
+    for mod in $KNOWN_MODULES; do
+      if csv_contains_mod "$CXXMOD_MODULES_CSV" "$mod"; then
+        if [[ ! -d "$cxxmod_cmake_dir/cxx-modules/module_${mod}" ]]; then
+          echo "FAIL: missing installed cxx-modules/module_${mod} directory under $cxxmod_cmake_dir" >&2
+          exit 1
+        fi
+      fi
+    done
+
+    mkdir -p "$cxxmod_cons_src"
+    cp "$SRC_DIR/tests/test_v150_cxx20_all_modules.cc" "$cxxmod_cons_src/main.cc"
+    cat > "$cxxmod_cons_src/CMakeLists.txt" <<EOF
+cmake_minimum_required(VERSION 3.28)
+project(sluice_ext_cxxmod_consumer LANGUAGES C CXX)
+find_package(Sluice CONFIG REQUIRED COMPONENTS ${cxxmod_components[*]})
+add_executable(ext_cxxmod_all main.cc)
+target_link_libraries(ext_cxxmod_all PRIVATE ${cxxmod_link_targets[*]})
+target_compile_definitions(ext_cxxmod_all PRIVATE ${cxxmod_defs[*]})
+set_target_properties(ext_cxxmod_all PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    CXX_SCAN_FOR_MODULES ON
+)
+EOF
+    cons_cmake_args=(
+      "-G" "Ninja"
+      "-DCMAKE_BUILD_TYPE=Release"
+      "-DCMAKE_PREFIX_PATH=${cxxmod_pfx}"
+      "-DCMAKE_BUILD_RPATH=${cxxmod_pfx}/lib;${cxxmod_pfx}/lib64"
+    )
+    if [[ -n "${CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS:-}" ]]; then
+      cons_cmake_args+=("-DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=${CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS}")
+    fi
+    cmake -S "$cxxmod_cons_src" -B "$cxxmod_cons_bld" "${cons_cmake_args[@]}"
+    cmake --build "$cxxmod_cons_bld" -j"$JOBS"
+
+    cxxmod_lib_path="${cxxmod_pfx}/lib:${cxxmod_pfx}/lib64"
+    LD_LIBRARY_PATH="${cxxmod_lib_path}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    DYLD_LIBRARY_PATH="${cxxmod_lib_path}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+      "$cxxmod_cons_bld/ext_cxxmod_all"
+  done
+  CXXMOD_STATUS="PASS"
+fi
+
+echo "test_install_package passed (shared+static+relocated+pureC+zero-probe=PASS; modules=${MODULES_CSV:-OFF}; cxx-modules=${CXXMOD_STATUS}; fetchcontent=${FC_STATUS}; build-tree-asio=${BT_ASIO_STATUS}; multi-config-genex-c99=${MC_STATUS})"

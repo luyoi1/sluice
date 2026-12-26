@@ -40,7 +40,8 @@ namespace {
     }
     for (std::size_t i = 0u; i < len; ++i) {
         const unsigned char c = static_cast<unsigned char>(trimmed[i]);
-        if (c >= 0x80u || c == '\\' || c == '/') {
+        if (c < 0x20u || c >= 0x80u || c == '\\' || c == '/' ||
+            (c == '.' && i + 1u < len && trimmed[i + 1u] == '.')) {
             return false;
         }
         out[kPrefixLen + i] = static_cast<wchar_t>(c);
@@ -78,6 +79,52 @@ NativeWakeEvent::open_named_win32(const char* name) noexcept {
     return NativeWakeEvent(ev, -1, -1);
 #else
     (void)name;
+    return cxx::Error::invalid_arg;
+#endif
+}
+
+cxx::Status NativeWakeEvent::open_ring_pair_win32(const char* shm_name,
+                                                  NativeWakeEvent& out_prod,
+                                                  NativeWakeEvent& out_cons) noexcept {
+#if defined(_WIN32)
+    if (shm_name == nullptr || shm_name[0] == '\0') {
+        return cxx::Error::invalid_arg;
+    }
+    const char* trimmed = (shm_name[0] == '/') ? (shm_name + 1) : shm_name;
+    const std::size_t len = std::strlen(trimmed);
+    if (len == 0u || len > 230u) {
+        return cxx::Error::invalid_arg;
+    }
+    for (std::size_t i = 0u; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(trimmed[i]);
+        if (c < 0x20u || c >= 0x80u || c == '\\' || c == '/' ||
+            (c == '.' && i + 1u < len && trimmed[i + 1u] == '.')) {
+            return cxx::Error::invalid_arg;
+        }
+    }
+
+    char prod_name[240]{};
+    char cons_name[240]{};
+    std::memcpy(prod_name, trimmed, len);
+    std::memcpy(prod_name + len, ".prod", 6u); // includes NUL
+    std::memcpy(cons_name, trimmed, len);
+    std::memcpy(cons_name + len, ".cons", 6u); // includes NUL
+
+    auto prod_exp = open_named_win32(prod_name);
+    if (!prod_exp.has_value()) {
+        return prod_exp.error();
+    }
+    auto cons_exp = open_named_win32(cons_name);
+    if (!cons_exp.has_value()) {
+        return cons_exp.error();
+    }
+    out_prod = std::move(*prod_exp);
+    out_cons = std::move(*cons_exp);
+    return cxx::Status::ok();
+#else
+    (void)shm_name;
+    (void)out_prod;
+    (void)out_cons;
     return cxx::Error::invalid_arg;
 #endif
 }

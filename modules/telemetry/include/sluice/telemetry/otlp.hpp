@@ -21,7 +21,7 @@
 #include <vector>
 
 #ifndef SLUICE_TELEMETRY_SCOPE_VERSION
-#define SLUICE_TELEMETRY_SCOPE_VERSION "1.5.0"
+#define SLUICE_TELEMETRY_SCOPE_VERSION "1.6.0"
 #endif
 
 namespace sluice {
@@ -763,6 +763,23 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         push_sum("sluice.shm_slab.allocs", "Total slab slot allocations.", "1", std::move(allocs));
         push_sum("sluice.shm_slab.releases", "Total slab slot releases.", "1", std::move(rels));
         push_sum("sluice.shm_slab.reclaims", "Total orphaned slab slots reclaimed.", "1", std::move(reclaims));
+    }
+
+    // --- TaskGroup (zero-coupling POD snapshot) ---
+    if (!snap.task_groups.empty()) {
+        std::vector<OtlpDataPoint> active, completed, cancelled_tasks, cancelled, has_err;
+        for (const auto& g : snap.task_groups) {
+            active.push_back({{sa("group", g.name)}, static_cast<int64_t>(g.stats.active_tasks)});
+            completed.push_back({{sa("group", g.name)}, detail::clamp_u64_to_i64(g.stats.completed_tasks)});
+            cancelled_tasks.push_back({{sa("group", g.name)}, detail::clamp_u64_to_i64(g.stats.cancelled_tasks)});
+            cancelled.push_back({{sa("group", g.name)}, g.stats.cancelled ? 1 : 0});
+            has_err.push_back({{sa("group", g.name)}, g.stats.has_error ? 1 : 0});
+        }
+        push_gauge("sluice.task_group.active_tasks", "Currently active tasks in TaskGroup.", "1", std::move(active));
+        push_sum("sluice.task_group.completed_tasks", "Total completed tasks in TaskGroup.", "1", std::move(completed));
+        push_sum("sluice.task_group.cancelled_tasks", "Total cancelled or skipped tasks in TaskGroup.", "1", std::move(cancelled_tasks));
+        push_gauge("sluice.task_group.cancelled", "1 if TaskGroup has active cancellation.", "1", std::move(cancelled));
+        push_gauge("sluice.task_group.has_error", "1 if TaskGroup recorded a task error.", "1", std::move(has_err));
     }
 
     return metrics;

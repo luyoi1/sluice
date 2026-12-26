@@ -296,6 +296,11 @@ if(SLUICE_BUILD_TESTS)
     add_test(NAME test_net_v140_features COMMAND test_net_v140_features)
     set_tests_properties(test_net_v140_features PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
+    add_executable(test_net_tcp_pool tests/test_net_tcp_pool.cc)
+    _sluice_net_configure_exe(test_net_tcp_pool)
+    add_test(NAME test_net_tcp_pool COMMAND test_net_tcp_pool)
+    set_tests_properties(test_net_tcp_pool PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(test_net_io_uring_modern tests/test_net_io_uring_modern.cc)
         _sluice_net_configure_exe(test_net_io_uring_modern)
@@ -339,5 +344,13 @@ if(SLUICE_BUILD_TESTS)
                     --self-test
         )
         set_tests_properties(test_net_formal_op_lifecycle PROPERTIES LABELS "mod_net" TIMEOUT 30)
+
+        add_test(
+            NAME test_net_formal_tcp_pool
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/formal/check_net_tcp_pool.py"
+                    --self-test
+        )
+        set_tests_properties(test_net_formal_tcp_pool PROPERTIES LABELS "mod_net" TIMEOUT 30)
     endif()
 endif()

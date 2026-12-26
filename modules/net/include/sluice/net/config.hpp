@@ -301,6 +301,13 @@ struct ListenOptions {
     uint16_t iocp_accept_depth = 1u; // Optional Win32 IOCP pre-posted AcceptEx depth (1..16)
 };
 
+struct TcpKeepaliveConfig {
+    bool     enable = true;
+    uint32_t idle_sec = 60u;
+    uint32_t interval_sec = 10u;
+    uint32_t probe_count = 3u;
+};
+
 struct UringTuningConfig {
     bool     enable_single_issuer_defer = true; // Auto-probed; fallback to legacy setup if EINVAL
     bool     enable_msg_ring_wake = true;       // Auto-probed; fallback to eventfd if unsupported
@@ -336,6 +343,7 @@ struct NetLoopStats {
     uint64_t cq_events_drained = 0u;        // events drained from CoroCqDispatcher in poll_once()
     uint64_t resume_nodes_drained = 0u;     // cross-thread NetResumeNodes drained on T_reactor
     uint64_t epoll_ctl_calls = 0u;          // total epoll_ctl syscalls on Linux epoll backend
+    uint64_t kevent_changelist_ops = 0u;    // total kevent changelist operations on macOS/BSD kqueue backend
 };
 
 struct SocketResult {

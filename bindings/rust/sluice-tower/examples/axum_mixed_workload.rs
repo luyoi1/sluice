@@ -9,9 +9,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
-use sluice::tokio_cq::TokioCqDriver;
 use sluice::{
-    ByteGate, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass, LaneOptions, TokenLane,
+    ByteGate, CqDriver, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass, LaneOptions,
+    TokenLane,
 };
 use sluice_tower::{ByteGateLayer, ClassifierDecision, FnClassifier, TokenLaneLayer};
 use tower_service::Service;
@@ -45,7 +45,7 @@ async fn main() {
         ..Default::default()
     })
     .expect("engine");
-    let driver = Arc::new(TokioCqDriver::new(256).expect("driver"));
+    let driver = Arc::new(CqDriver::new(256).expect("driver"));
 
     let gate = ByteGate::new(
         &eng,

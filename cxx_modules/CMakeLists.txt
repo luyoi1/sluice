@@ -17,11 +17,23 @@ if(NOT (CMAKE_GENERATOR MATCHES "^Ninja" OR CMAKE_GENERATOR MATCHES "^Visual Stu
     return()
 endif()
 
+option(SLUICE_CXX_MODULES_ALLOW_MINGW
+    "Allow experimental C++20 named modules on MinGW-w64 GCC despite upstream .gcm defects"
+    OFF)
+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "14.0")
         message(STATUS
             "SLUICE_BUILD_CXX_MODULES=ON: GCC ${CMAKE_CXX_COMPILER_VERSION} < 14 lacks "
             "CMake P1689 C++20 module scanning support; skipping C++20 named modules.")
+        return()
+    endif()
+    if((MINGW OR WIN32) AND NOT SLUICE_CXX_MODULES_ALLOW_MINGW)
+        message(WARNING
+            "SLUICE_BUILD_CXX_MODULES=ON: MinGW-w64 GCC ${CMAKE_CXX_COMPILER_VERSION} has "
+            "known upstream C++20 module (.gcm) compiler/driver defects on Windows "
+            "(see KNOWN_LIMITATIONS.md); skipping C++20 named modules. "
+            "Set -DSLUICE_CXX_MODULES_ALLOW_MINGW=ON to override.")
         return()
     endif()
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -90,7 +102,7 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
     )
 
     target_compile_options(${target_name} PUBLIC
-        $<BUILD_INTERFACE:$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
     )
 
     if(SLUICE_CXX_MODULES_NO_EXCEPTIONS)
@@ -110,10 +122,15 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
             FILE_SET CXX_MODULES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sluice/cxx_modules"
         )
         if(NOT export_set STREQUAL "SluiceTargets")
+            set(_mod_cxx_modules_args "")
+            if(SLUICE_BUILD_CXX_MODULES AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+                set(_mod_cxx_modules_args CXX_MODULES_DIRECTORY "cxx-modules/${export_name}")
+            endif()
             install(EXPORT ${export_set}
                 FILE "SluiceModuleTargets-${export_name}.cmake"
                 NAMESPACE Sluice::
                 DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Sluice"
+                ${_mod_cxx_modules_args}
             )
         endif()
     endif()

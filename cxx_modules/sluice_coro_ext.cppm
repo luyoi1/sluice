@@ -45,6 +45,7 @@ using ::sluice::coro_ext::AsyncGenerator;
 using ::sluice::coro_ext::AsyncScope;
 using ::sluice::coro_ext::AsyncErrScope;
 using ::sluice::coro_ext::BoundedAsyncScope;
+using ::sluice::coro_ext::BoundedAsyncErrScope;
 
 // Select & combinators
 using ::sluice::coro_ext::SelectPolicy;

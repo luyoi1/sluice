@@ -18,8 +18,9 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
 use sluice::{
-    ByteGate, CqDriver, CqReactor, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass,
-    LocalCqDriver, LocalCqReactor, LocalTaskHandle, OpAttrs, ReactorTaskHandle, TokenLane,
+    monotonic_now_ns, ByteGate, CqDriver, CqReactor, DeadlineMode, Engine, EngineOptions,
+    GateOptions, LaneClass, LocalCqDriver, LocalCqReactor, LocalTaskHandle, OpAttrs,
+    ReactorTaskHandle, TokenLane,
 };
 #[cfg(unix)]
 use sluice::{LocalWakeFd, ReactorWakeFd};
@@ -469,5 +470,118 @@ fn test_local_cq_driver_not_send_without_tokio() {
     assert_eq!(lane.stats().expect("stats").active_permits, 0);
     drop(lane);
     drop(gate);
+    eng.close(2_000).expect("engine close");
+}
+
+#[test]
+fn test_cq_driver_sleep_until_ns_without_tokio() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .expect("engine");
+    let reactor = StdThreadReactor::new();
+    let driver = CqDriver::with_reactor(16, &reactor).expect("cq driver");
+
+    block_on_simple(async {
+        // 1. Future absolute deadline (~15 ms ahead on monotonic_now_ns clock).
+        let now = monotonic_now_ns();
+        let deadline = now.saturating_add(15_000_000);
+        driver
+            .sleep_until_ns(&eng, deadline)
+            .await
+            .expect("future deadline sleep_until_ns");
+        assert!(
+            monotonic_now_ns() >= deadline,
+            "sleep_until_ns woke before deadline"
+        );
+
+        // 2. Already-past deadline resolves promptly without waiting.
+        let past_start = monotonic_now_ns();
+        let past_deadline = past_start.saturating_sub(5_000_000);
+        driver
+            .sleep_until_ns(&eng, past_deadline)
+            .await
+            .expect("past deadline sleep_until_ns");
+        driver
+            .sleep_until_ns(&eng, 0)
+            .await
+            .expect("zero deadline sleep_until_ns");
+        assert!(
+            monotonic_now_ns().saturating_sub(past_start) < 500_000_000,
+            "past deadlines took unexpectedly long"
+        );
+
+        // 3. Cancel on Drop before a far-future deadline -> zero slot leak.
+        {
+            let far_deadline = monotonic_now_ns().saturating_add(5_000_000_000);
+            let mut timer = Box::pin(driver.sleep_until_ns(&eng, far_deadline));
+            let tw = Arc::new(ThreadWaker {
+                woken: AtomicBool::new(false),
+                thread: thread::current(),
+            });
+            let waker = Waker::from(tw);
+            let mut cx = Context::from_waker(&waker);
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+        }
+
+        // Follow-up short sleep + clean close confirms no leaked slots.
+        let quick = monotonic_now_ns().saturating_add(5_000_000);
+        driver
+            .sleep_until_ns(&eng, quick)
+            .await
+            .expect("post-cancel sleep_until_ns");
+        driver.close().await.expect("close");
+    });
+
+    eng.close(2_000).expect("engine close");
+}
+
+#[test]
+fn test_local_cq_driver_sleep_until_ns_without_tokio() {
+    let eng = Engine::new(EngineOptions {
+        compute_threads: 2,
+        ..Default::default()
+    })
+    .expect("engine");
+    let reactor = StdLocalReactor::new();
+    let driver = LocalCqDriver::with_reactor(16, &reactor).expect("local cq driver");
+
+    reactor.block_on(async {
+        // 1. Future absolute deadline on LocalCqDriver.
+        let now = monotonic_now_ns();
+        let deadline = now.saturating_add(15_000_000);
+        driver
+            .sleep_until_ns(&eng, deadline)
+            .await
+            .expect("local future deadline sleep_until_ns");
+        assert!(
+            monotonic_now_ns() >= deadline,
+            "local sleep_until_ns woke before deadline"
+        );
+
+        // 2. Already-past deadline resolves promptly.
+        let past_deadline = monotonic_now_ns().saturating_sub(5_000_000);
+        driver
+            .sleep_until_ns(&eng, past_deadline)
+            .await
+            .expect("local past deadline sleep_until_ns");
+
+        // 3. Drop-cancel a far-future LocalCqDriver::sleep_until_ns().
+        {
+            let far_deadline = monotonic_now_ns().saturating_add(5_000_000_000);
+            let mut timer = Box::pin(driver.sleep_until_ns(&eng, far_deadline));
+            let tw = Arc::new(ThreadWaker {
+                woken: AtomicBool::new(false),
+                thread: thread::current(),
+            });
+            let waker = Waker::from(tw);
+            let mut cx = Context::from_waker(&waker);
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+        }
+
+        driver.close().await.expect("local close");
+    });
+
     eng.close(2_000).expect("engine close");
 }

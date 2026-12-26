@@ -672,6 +672,10 @@ struct TelemetrySnapshot {
         std::string name;
         ShmSlabPoolSnapshot stats{};
     };
+    struct TaskGroupEntry {
+        std::string name;
+        TaskGroupSnapshot stats{};
+    };
 
     uint64_t start_time_unix_ns = 0u;
     uint64_t time_unix_ns = 0u;
@@ -696,6 +700,7 @@ struct TelemetrySnapshot {
     std::vector<PriorityLoadShedderEntry> priority_shedders;
     std::vector<CommitterIngressEntry> committer_ingresses;
     std::vector<ShmSlabPoolEntry> shm_slab_pools;
+    std::vector<TaskGroupEntry> task_groups;
 
     void add_engine(std::string name, slc_engine_t eng, bool with_latency = true, bool with_trace_dropped = true) {
         EngineEntry e;
@@ -857,6 +862,11 @@ struct TelemetrySnapshot {
     template <typename StatsT>
     void add_shm_slab_pool(std::string name, const StatsT& stats) {
         shm_slab_pools.push_back({std::move(name), ShmSlabPoolSnapshot::from_stats(stats)});
+    }
+
+    template <typename StatsT>
+    void add_task_group(std::string name, const StatsT& stats) {
+        task_groups.push_back({std::move(name), TaskGroupSnapshot::from_stats(stats)});
     }
 };
 
@@ -1389,6 +1399,19 @@ inline std::string format_prometheus(const TelemetrySnapshot& snap) {
         for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_release_total", {{"slab", s.name}}, s.stats.release_count);
         f.write_family_header("sluice_shm_slab_reclaim_total", "Total orphaned slab slots reclaimed.", "counter");
         for (const auto& s : snap.shm_slab_pools) f.write_sample_u64("sluice_shm_slab_reclaim_total", {{"slab", s.name}}, s.stats.reclaim_count);
+    }
+
+    if (!snap.task_groups.empty()) {
+        f.write_family_header("sluice_task_group_active_tasks", "Currently active tasks in TaskGroup.", "gauge");
+        for (const auto& g : snap.task_groups) f.write_sample_u64("sluice_task_group_active_tasks", {{"group", g.name}}, g.stats.active_tasks);
+        f.write_family_header("sluice_task_group_completed_tasks_total", "Total completed tasks in TaskGroup.", "counter");
+        for (const auto& g : snap.task_groups) f.write_sample_u64("sluice_task_group_completed_tasks_total", {{"group", g.name}}, g.stats.completed_tasks);
+        f.write_family_header("sluice_task_group_cancelled_tasks_total", "Total cancelled or skipped tasks in TaskGroup.", "counter");
+        for (const auto& g : snap.task_groups) f.write_sample_u64("sluice_task_group_cancelled_tasks_total", {{"group", g.name}}, g.stats.cancelled_tasks);
+        f.write_family_header("sluice_task_group_cancelled", "1 if TaskGroup has active cancellation, else 0.", "gauge");
+        for (const auto& g : snap.task_groups) f.write_sample_u64("sluice_task_group_cancelled", {{"group", g.name}}, g.stats.cancelled ? 1u : 0u);
+        f.write_family_header("sluice_task_group_has_error", "1 if TaskGroup recorded a task error, else 0.", "gauge");
+        for (const auto& g : snap.task_groups) f.write_sample_u64("sluice_task_group_has_error", {{"group", g.name}}, g.stats.has_error ? 1u : 0u);
     }
 
     return f.take();

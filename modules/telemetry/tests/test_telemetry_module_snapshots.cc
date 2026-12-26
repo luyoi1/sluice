@@ -620,6 +620,107 @@ int main() {
               "OTLP protobuf shm_slab.allocs");
     }
 
+    // v1.6.0: TaskGroupSnapshot end-to-end wiring (to_task_group_snapshot, from_stats,
+    // slc_group_stats_t duck typing, TelemetrySnapshot::add_task_group, Prometheus + OTLP).
+    {
+        struct DuckTaskGroupStats {
+            uint32_t group_id = 42u;
+            uint32_t active_tasks = 6u;
+            uint64_t completed_tasks = 128u;
+            uint64_t cancelled_tasks = 4u;
+            bool cancelled = true;
+            bool has_error = false;
+        };
+
+        const TaskGroupSnapshot tg_duck = to_task_group_snapshot(DuckTaskGroupStats{});
+        check(tg_duck.group_id == 42u && tg_duck.active_tasks == 6u &&
+                  tg_duck.completed_tasks == 128u && tg_duck.cancelled_tasks == 4u &&
+                  tg_duck.cancelled && !tg_duck.has_error,
+              "to_task_group_snapshot duck struct parity");
+
+        const TaskGroupSnapshot tg_pass = TaskGroupSnapshot::from_stats(tg_duck);
+        check(tg_pass.group_id == 42u && tg_pass.active_tasks == 6u &&
+                  tg_pass.completed_tasks == 128u && tg_pass.cancelled_tasks == 4u &&
+                  tg_pass.cancelled && !tg_pass.has_error,
+              "TaskGroupSnapshot::from_stats direct pass-through");
+
+        slc_group_stats_t core_gs{};
+        core_gs.struct_size = sizeof(slc_group_stats_t);
+        core_gs.abi_version = SLC_GROUP_STATS_ABI_VERSION;
+        core_gs.cancel_active = 1u;
+        core_gs.has_task_err = 1u;
+        core_gs.active_tickets = 9u;
+        core_gs.completed_tasks = 250u;
+        core_gs.skipped_cancelled_tasks = 11u;
+        const TaskGroupSnapshot tg_core = TaskGroupSnapshot::from_stats(core_gs);
+        check(tg_core.group_id == 0u && tg_core.active_tasks == 9u &&
+                  tg_core.completed_tasks == 250u && tg_core.cancelled_tasks == 11u &&
+                  tg_core.cancelled && tg_core.has_error,
+              "TaskGroupSnapshot::from_stats slc_group_stats_t parity");
+
+        slc_group_stats_t sat_gs{};
+        sat_gs.active_tickets = static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) + 100u;
+        const TaskGroupSnapshot tg_sat = to_task_group_snapshot(sat_gs);
+        check(tg_sat.active_tasks == (std::numeric_limits<uint32_t>::max)(),
+              "to_task_group_snapshot saturates active_tickets > UINT32_MAX");
+
+        TelemetrySnapshot tg_snap;
+        tg_snap.add_task_group("batch_a", core_gs);
+        tg_snap.add_task_group("batch_b", tg_duck);
+
+        const std::string tg_prom = format_prometheus(tg_snap);
+        check(count_occurrences(tg_prom, "# HELP sluice_task_group_active_tasks ") == 1u,
+              "single # HELP for task_group active_tasks");
+        check(count_occurrences(tg_prom, "# TYPE sluice_task_group_active_tasks gauge") == 1u,
+              "single # TYPE for task_group active_tasks");
+        check(count_occurrences(tg_prom, "# HELP sluice_task_group_completed_tasks_total ") == 1u,
+              "single # HELP for task_group completed_tasks_total");
+        check(count_occurrences(tg_prom, "# TYPE sluice_task_group_completed_tasks_total counter") == 1u,
+              "single # TYPE for task_group completed_tasks_total");
+        check(count_occurrences(tg_prom, "# HELP sluice_task_group_cancelled_tasks_total ") == 1u,
+              "single # HELP for task_group cancelled_tasks_total");
+        check(count_occurrences(tg_prom, "# HELP sluice_task_group_cancelled ") == 1u,
+              "single # HELP for task_group cancelled");
+        check(count_occurrences(tg_prom, "# HELP sluice_task_group_has_error ") == 1u,
+              "single # HELP for task_group has_error");
+        check(tg_prom.find("sluice_task_group_active_tasks{group=\"batch_a\"} 9") != std::string::npos,
+              "task_group active_tasks batch_a sample present");
+        check(tg_prom.find("sluice_task_group_completed_tasks_total{group=\"batch_a\"} 250") != std::string::npos,
+              "task_group completed_tasks_total batch_a sample present");
+        check(tg_prom.find("sluice_task_group_cancelled_tasks_total{group=\"batch_a\"} 11") != std::string::npos,
+              "task_group cancelled_tasks_total batch_a sample present");
+        check(tg_prom.find("sluice_task_group_cancelled{group=\"batch_a\"} 1") != std::string::npos,
+              "task_group cancelled batch_a sample present");
+        check(tg_prom.find("sluice_task_group_has_error{group=\"batch_a\"} 1") != std::string::npos,
+              "task_group has_error batch_a sample present");
+        check(tg_prom.find("sluice_task_group_has_error{group=\"batch_b\"} 0") != std::string::npos,
+              "task_group has_error batch_b sample present");
+
+        const std::string tg_json = format_otlp_metrics_json(tg_snap);
+        check(tg_json.find("sluice.task_group.active_tasks") != std::string::npos,
+              "OTLP JSON task_group.active_tasks");
+        check(tg_json.find("sluice.task_group.completed_tasks") != std::string::npos,
+              "OTLP JSON task_group.completed_tasks");
+        check(tg_json.find("sluice.task_group.cancelled_tasks") != std::string::npos,
+              "OTLP JSON task_group.cancelled_tasks");
+        check(tg_json.find("sluice.task_group.cancelled") != std::string::npos,
+              "OTLP JSON task_group.cancelled");
+        check(tg_json.find("sluice.task_group.has_error") != std::string::npos,
+              "OTLP JSON task_group.has_error");
+
+        const std::string tg_pb = encode_otlp_metrics_protobuf(tg_snap);
+        check(tg_pb.find("sluice.task_group.active_tasks") != std::string::npos,
+              "OTLP protobuf task_group.active_tasks");
+        check(tg_pb.find("sluice.task_group.completed_tasks") != std::string::npos,
+              "OTLP protobuf task_group.completed_tasks");
+        check(tg_pb.find("sluice.task_group.cancelled_tasks") != std::string::npos,
+              "OTLP protobuf task_group.cancelled_tasks");
+        check(tg_pb.find("sluice.task_group.cancelled") != std::string::npos,
+              "OTLP protobuf task_group.cancelled");
+        check(tg_pb.find("sluice.task_group.has_error") != std::string::npos,
+              "OTLP protobuf task_group.has_error");
+    }
+
     std::printf("PASS: test_telemetry_module_snapshots (prom=%zuB, otlp_json=%zuB, otlp_pb=%zuB, pf=%zuB)\n",
                 prom.size(), otlp_json.size(), otlp_pb.size(), batch_pf.size());
     return 0;

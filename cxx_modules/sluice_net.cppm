@@ -12,6 +12,7 @@ module;
 #include <sluice/net/ordered_egress.hpp>
 #include <sluice/net/stream_socket.hpp>
 #include <sluice/net/tcp.hpp>
+#include <sluice/net/tcp_pool.hpp>
 #include <sluice/net/timeout.hpp>
 #include <sluice/net/udp.hpp>
 #include <sluice/net/uds.hpp>
@@ -37,6 +38,7 @@ using ::sluice::net::UdpOptions;
 using ::sluice::net::UdpRecvResult;
 using ::sluice::net::UdpBatchPacket;
 using ::sluice::net::ListenOptions;
+using ::sluice::net::TcpKeepaliveConfig;
 using ::sluice::net::UringTuningConfig;
 using ::sluice::net::NetLoopConfig;
 using ::sluice::net::NetLoopStats;
@@ -53,6 +55,10 @@ using ::sluice::net::DrainCoordinator;
 using ::sluice::net::StreamSocket;
 using ::sluice::net::TcpListener;
 using ::sluice::net::TcpStream;
+using ::sluice::net::TcpPoolConfig;
+using ::sluice::net::TcpPoolStats;
+using ::sluice::net::PooledTcpHandle;
+using ::sluice::net::TcpConnectionPool;
 using ::sluice::net::UdpSocket;
 using ::sluice::net::UdsStream;
 using ::sluice::net::UdsListener;

@@ -482,10 +482,213 @@ void test_micro_latency_hist_telemetry_adapter() {
     CHECK(hdr.last_mid > 0u);
 }
 
+void test_numa_local_wake_masks_and_fallback() {
+    using namespace sluice::micro::detail;
+
+    // 1. 128 workers across 4 NUMA nodes (32 workers/node spanning two 64-bit words)
+    uint32_t cpu_to_node[128]{};
+    uint32_t worker_cpus[128]{};
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        worker_cpus[i] = i;
+        cpu_to_node[i] = (i / 32u) * 2u; // sparse OS node IDs {0, 2, 4, 6} -> compact {0, 1, 2, 3}
+    }
+    const MicroNumaWorkerGroups g = micro_build_numa_groups(128u, worker_cpus, cpu_to_node, 128u);
+    CHECK(g.node_count == 4u);
+
+    uint64_t node_masks[sluice::micro::kMaxMicroWorkers][4]{};
+    micro_build_node_worker_masks(g, 128u, node_masks);
+
+    // Verify disjoint 256-bit node masks
+    CHECK(node_masks[0][0] == 0x00000000FFFFFFFFULL);
+    CHECK(node_masks[0][1] == 0ULL);
+    CHECK(node_masks[1][0] == 0xFFFFFFFF00000000ULL);
+    CHECK(node_masks[1][1] == 0ULL);
+    CHECK(node_masks[2][0] == 0ULL);
+    CHECK(node_masks[2][1] == 0x00000000FFFFFFFFULL);
+    CHECK(node_masks[3][0] == 0ULL);
+    CHECK(node_masks[3][1] == 0xFFFFFFFF00000000ULL);
+
+    // 2. Local-first rotating selection when both local (Node 2: w64, w95) and remote (Node 0: w0) are parked
+    uint64_t parked[4]{};
+    parked[0] = (uint64_t{1u} << 0u);                     // w0 (Node 0)
+    parked[1] = (uint64_t{1u} << 0u) | (uint64_t{1u} << 31u); // w64, w95 (Node 2)
+
+    CHECK(micro_select_parked_worker_numa(parked, 128u, 0u, 2u, g.node_count, node_masks) == 64u);
+    CHECK(micro_select_parked_worker_numa(parked, 128u, 65u, 2u, g.node_count, node_masks) == 95u);
+    CHECK(micro_select_parked_worker_numa(parked, 128u, 96u, 2u, g.node_count, node_masks) == 64u);
+
+    // 3. Mandatory remote fallback when preferred node (Node 1) has 0 parked workers
+    CHECK(micro_select_parked_worker_numa(parked, 128u, 0u, 1u, g.node_count, node_masks) == 0u);
+    CHECK(micro_select_parked_worker_numa(parked, 128u, 1u, 1u, g.node_count, node_masks) == 64u);
+
+    // 4. Empty parked mask returns worker_count
+    const uint64_t empty_parked[4]{};
+    CHECK(micro_select_parked_worker_numa(empty_parked, 128u, 0u, 2u, g.node_count, node_masks) ==
+          128u);
+}
+
+void test_win32_slpi_ex_group_and_numa_parser() {
+    using namespace sluice::micro::detail;
+    using namespace sluice::micro::detail::win32_slpi;
+
+    // 1. Build a synthetic >64-CPU RelationGroup buffer (128 CPUs total across 2 groups on 64-bit,
+    //    or 4 groups on 32-bit x86 so every bit fits in std::uintptr_t).
+    constexpr uint32_t kTotalCpus = 128u;
+    constexpr uint32_t kGroups = kTotalCpus / kBitsPerAffinityWord; // 2 on x64, 4 on x86
+    constexpr std::size_t kGroupRecSize =
+        sizeof(SlpiExHeader) + sizeof(GroupRelationshipHeader) +
+        kGroups * sizeof(ProcessorGroupInfo);
+
+    uint8_t group_buf[kGroupRecSize]{};
+    {
+        SlpiExHeader hdr{};
+        hdr.relationship = kRelGroup;
+        hdr.size = static_cast<uint32_t>(kGroupRecSize);
+        std::memcpy(group_buf, &hdr, sizeof(hdr));
+
+        GroupRelationshipHeader gr{};
+        gr.maximum_group_count = static_cast<uint16_t>(kGroups);
+        gr.active_group_count = static_cast<uint16_t>(kGroups);
+        std::memcpy(group_buf + sizeof(SlpiExHeader), &gr, sizeof(gr));
+
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+            ProcessorGroupInfo gi{};
+            gi.maximum_processor_count = static_cast<uint8_t>(kBitsPerAffinityWord);
+            gi.active_processor_count = static_cast<uint8_t>(kBitsPerAffinityWord);
+            gi.active_processor_mask = ~std::uintptr_t{0u};
+            std::memcpy(group_buf + sizeof(SlpiExHeader) + sizeof(GroupRelationshipHeader) +
+                            g * sizeof(ProcessorGroupInfo),
+                        &gi,
+                        sizeof(gi));
+        }
+    }
+
+    MicroWin32Topology topo{};
+    CHECK(micro_parse_win32_group_buffer(group_buf, sizeof(group_buf), topo));
+    CHECK(topo.total_cpus == kTotalCpus);
+    CHECK(topo.group_count == kGroups);
+    for (uint32_t c = 0u; c < kTotalCpus; ++c) {
+        CHECK(topo.cpu_group[c].valid == 1u);
+        CHECK(topo.cpu_group[c].group == static_cast<uint16_t>(c / kBitsPerAffinityWord));
+        CHECK(topo.cpu_group[c].number == static_cast<uint8_t>(c % kBitsPerAffinityWord));
+    }
+
+    // 2. Build a synthetic 4-NUMA-node RelationNumaNode buffer (legacy group_count == 0, 32 CPUs/node)
+    constexpr std::size_t kNumaRecSize =
+        sizeof(SlpiExHeader) + sizeof(NumaNodeRelationshipHeader) + sizeof(GroupAffinity);
+    uint8_t numa_buf[4u * kNumaRecSize]{};
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        uint8_t* rec = numa_buf + n * kNumaRecSize;
+        SlpiExHeader hdr{};
+        hdr.relationship = kRelNumaNode;
+        hdr.size = static_cast<uint32_t>(kNumaRecSize);
+        std::memcpy(rec, &hdr, sizeof(hdr));
+
+        NumaNodeRelationshipHeader nr{};
+        nr.node_number = n;
+        nr.group_count = 0u; // legacy RelationNumaNode single GroupMask
+        std::memcpy(rec + sizeof(SlpiExHeader), &nr, sizeof(nr));
+
+        GroupAffinity ga{};
+        if constexpr (kBitsPerAffinityWord == 64u) {
+            ga.group = static_cast<uint16_t>(n / 2u);
+            ga.mask = (n % 2u == 0u) ? static_cast<std::uintptr_t>(0x00000000FFFFFFFFULL)
+                                     : static_cast<std::uintptr_t>(0xFFFFFFFF00000000ULL);
+        } else {
+            ga.group = static_cast<uint16_t>(n);
+            ga.mask = ~std::uintptr_t{0u};
+        }
+        std::memcpy(rec + sizeof(SlpiExHeader) + sizeof(NumaNodeRelationshipHeader),
+                    &ga,
+                    sizeof(ga));
+    }
+
+    uint32_t cpu_to_node[kTotalCpus]{};
+    const uint32_t discovered =
+        micro_parse_win32_numa_buffer(numa_buf, sizeof(numa_buf), &topo, cpu_to_node, kTotalCpus);
+    CHECK(discovered == 4u);
+    for (uint32_t c = 0u; c < kTotalCpus; ++c) {
+        CHECK(cpu_to_node[c] == (c / 32u));
+    }
+
+    // 3. Build a synthetic RelationNumaNodeEx buffer where Node 1 spans Group 0 AND Group 1 (group_count == 2)
+    constexpr std::size_t kExRecSize =
+        sizeof(SlpiExHeader) + sizeof(NumaNodeRelationshipHeader) + 2u * sizeof(GroupAffinity);
+    uint8_t ex_buf[kExRecSize]{};
+    {
+        SlpiExHeader hdr{};
+        hdr.relationship = kRelNumaNodeEx;
+        hdr.size = static_cast<uint32_t>(kExRecSize);
+        std::memcpy(ex_buf, &hdr, sizeof(hdr));
+
+        NumaNodeRelationshipHeader nr{};
+        nr.node_number = 1u;
+        nr.group_count = 2u;
+        std::memcpy(ex_buf + sizeof(SlpiExHeader), &nr, sizeof(nr));
+
+        GroupAffinity ga0{};
+        ga0.group = 0u;
+        ga0.mask = std::uintptr_t{1u} << 3u;
+        GroupAffinity ga1{};
+        ga1.group = 1u;
+        ga1.mask = std::uintptr_t{1u} << 5u;
+
+        std::memcpy(ex_buf + sizeof(SlpiExHeader) + sizeof(NumaNodeRelationshipHeader),
+                    &ga0,
+                    sizeof(ga0));
+        std::memcpy(ex_buf + sizeof(SlpiExHeader) + sizeof(NumaNodeRelationshipHeader) +
+                        sizeof(GroupAffinity),
+                    &ga1,
+                    sizeof(ga1));
+    }
+
+    uint32_t ex_map[kTotalCpus]{};
+    const uint32_t ex_nodes =
+        micro_parse_win32_numa_buffer(ex_buf, sizeof(ex_buf), &topo, ex_map, kTotalCpus);
+    CHECK(ex_nodes == 2u);
+    CHECK(ex_map[3u] == 1u);
+    CHECK(ex_map[kBitsPerAffinityWord + 5u] == 1u);
+    CHECK(ex_map[0u] == 0u);
+
+    // 4. Malformed / truncated buffer safety (0 crash, safe fallback)
+    const uint8_t bad_buf[8]{0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}; // size == 0
+    MicroWin32Topology bad_topo{};
+    CHECK(!micro_parse_win32_group_buffer(bad_buf, sizeof(bad_buf), bad_topo));
+    CHECK(micro_parse_win32_numa_buffer(bad_buf, sizeof(bad_buf), &topo, ex_map, kTotalCpus) == 1u);
+}
+
+#if defined(_WIN32)
+void test_win32_live_topology_and_pinning_smoke() {
+    using namespace sluice::micro::detail;
+
+    const MicroWin32Topology& topo = micro_win32_cached_topology();
+    CHECK(topo.total_cpus >= 1u);
+    CHECK(topo.group_count >= 1u);
+    CHECK(topo.cpu_group[0].valid == 1u);
+
+    uint32_t cpu_to_node[256]{};
+    const uint32_t nodes = micro_detect_cpu_numa_map(cpu_to_node, 256u);
+    CHECK(nodes >= 1u);
+
+    GROUP_AFFINITY prev_ga{};
+    const bool had_prev = (::GetThreadGroupAffinity(::GetCurrentThread(), &prev_ga) != 0);
+    CHECK(micro_pin_current_thread_cpu(0u));
+    CHECK(!micro_pin_current_thread_cpu(999999u));
+    if (had_prev) {
+        (void)::SetThreadGroupAffinity(::GetCurrentThread(), &prev_ga, nullptr);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
     test_numa_sysfs_cpulist_and_grouping();
+    test_numa_local_wake_masks_and_fallback();
+    test_win32_slpi_ex_group_and_numa_parser();
+#if defined(_WIN32)
+    test_win32_live_topology_and_pinning_smoke();
+#endif
     test_micro_pool_pin_cpu_ids_and_numa_steal();
     test_micro_scheduler_p2300_schedule_and_bulk();
     test_micro_latency_hist_telemetry_adapter();

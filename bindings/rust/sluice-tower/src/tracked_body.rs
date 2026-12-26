@@ -11,10 +11,9 @@ use std::sync::Arc;
 
 use http::Response;
 use http_body::{Body, Frame, SizeHint};
-use sluice::tokio_cq::TokioCqDriver;
 use sluice::{
-    ByteGate, LaneClass, OwnedLease, OwnedPermit, SluiceError, TaskGroup, TokenLane,
-    TokioOwnedGateFuture, TokioOwnedLaneFuture,
+    ByteGate, CqDriver, CqOwnedGateFuture, CqOwnedLaneFuture, LaneClass, OwnedLease, OwnedPermit,
+    SluiceError, TaskGroup, TokenLane,
 };
 use tower_layer::Layer;
 use tower_service::Service;
@@ -138,7 +137,7 @@ where
 /// acquired [`OwnedLease`] into `http::Response<LeaseTrackedBody<B>>`.
 #[derive(Clone)]
 pub struct ByteGateBodyLayer<C = FixedClassifier, R = PropagateError> {
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     gate: ByteGate,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -148,7 +147,7 @@ pub struct ByteGateBodyLayer<C = FixedClassifier, R = PropagateError> {
 impl<C> ByteGateBodyLayer<C, PropagateError> {
     /// Creates a new [`ByteGateBodyLayer`] with a custom [`RequestClassifier`].
     #[inline]
-    pub fn new(driver: Arc<TokioCqDriver>, gate: ByteGate, classifier: C) -> Self {
+    pub fn new(driver: Arc<CqDriver>, gate: ByteGate, classifier: C) -> Self {
         Self {
             driver,
             gate,
@@ -199,7 +198,7 @@ impl<C, R> ByteGateBodyLayer<C, R> {
 impl ByteGateBodyLayer<FixedClassifier, PropagateError> {
     /// Creates a uniform Fast-lane [`ByteGateBodyLayer`] charging `est_bytes` per request.
     #[inline]
-    pub fn uniform_fast(driver: Arc<TokioCqDriver>, gate: ByteGate, est_bytes: i64) -> Self {
+    pub fn uniform_fast(driver: Arc<CqDriver>, gate: ByteGate, est_bytes: i64) -> Self {
         Self::new(driver, gate, FixedClassifier::fast(est_bytes))
     }
 }
@@ -224,7 +223,7 @@ impl<S, C: Clone, R: Clone> Layer<S> for ByteGateBodyLayer<C, R> {
 #[derive(Clone)]
 pub struct ByteGateBodyService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     gate: ByteGate,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -255,7 +254,7 @@ impl<S, C, R> ByteGateBodyService<S, C, R> {
 
 enum GateBodyFutureState<S: Service<Req>, Req, R> {
     Acquiring {
-        acquire: TokioOwnedGateFuture,
+        acquire: CqOwnedGateFuture,
         service: S,
         req: Option<Req>,
         reject: R,
@@ -287,7 +286,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
         //   are never structurally pinned.
         // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never moved;
         //   `lease` is `Option<OwnedLease>` (`Unpin`) and may be taken on `Ok(resp)` before
@@ -504,7 +503,7 @@ where
 /// acquired [`OwnedPermit`] into `http::Response<PermitTrackedBody<B>>`.
 #[derive(Clone)]
 pub struct TokenLaneBodyLayer<C = FixedClassifier, R = PropagateError> {
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     lane: TokenLane,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -514,7 +513,7 @@ pub struct TokenLaneBodyLayer<C = FixedClassifier, R = PropagateError> {
 impl<C> TokenLaneBodyLayer<C, PropagateError> {
     /// Creates a new [`TokenLaneBodyLayer`] with a custom [`RequestClassifier`].
     #[inline]
-    pub fn new(driver: Arc<TokioCqDriver>, lane: TokenLane, classifier: C) -> Self {
+    pub fn new(driver: Arc<CqDriver>, lane: TokenLane, classifier: C) -> Self {
         Self {
             driver,
             lane,
@@ -565,7 +564,7 @@ impl<C, R> TokenLaneBodyLayer<C, R> {
 impl TokenLaneBodyLayer<FixedClassifier, PropagateError> {
     /// Creates a uniform [`TokenLaneBodyLayer`] assigning every request to `lane_class`.
     #[inline]
-    pub fn uniform(driver: Arc<TokioCqDriver>, lane: TokenLane, lane_class: LaneClass) -> Self {
+    pub fn uniform(driver: Arc<CqDriver>, lane: TokenLane, lane_class: LaneClass) -> Self {
         Self::new(
             driver,
             lane,
@@ -597,7 +596,7 @@ impl<S, C: Clone, R: Clone> Layer<S> for TokenLaneBodyLayer<C, R> {
 #[derive(Clone)]
 pub struct TokenLaneBodyService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     lane: TokenLane,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -628,7 +627,7 @@ impl<S, C, R> TokenLaneBodyService<S, C, R> {
 
 enum LaneBodyFutureState<S: Service<Req>, Req, R> {
     Acquiring {
-        acquire: TokioOwnedLaneFuture,
+        acquire: CqOwnedLaneFuture,
         service: S,
         req: Option<Req>,
         reject: R,

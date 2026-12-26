@@ -625,6 +625,146 @@ void test_connected_udp_epollerr_no_livelock() {
                 static_cast<long long>(elapsed_ms));
 }
 
+// Test 8 (v1.6.0 W1-NET-PARITY): Win32 IOCP dense wait_writable active table stress at max_fds=16384.
+// Exercises O(wait_writable_count) polling and swap-remove invariants across arm, cancel-first,
+// close-middle, and complete-remaining paths.
+void test_iocp_wait_writable_dense_active_table() {
+    NetLoopConfig cfg{};
+    cfg.max_fds = 16384u;
+
+    NetLoop loop;
+    NET_TEST_CHECK(loop.init(cfg).has_value());
+
+    auto listener_exp = TcpListener::bind(loop, Endpoint::loopback_v4(0u));
+    NET_TEST_CHECK(listener_exp.has_value());
+    TcpListener listener = std::move(*listener_exp);
+    auto ep = listener.local_endpoint();
+    NET_TEST_CHECK(ep.has_value());
+
+    constexpr std::size_t kPairs = 6u;
+    TcpStream srvs[kPairs]{};
+    TcpStream clis[kPairs]{};
+    std::size_t filled[kPairs]{};
+
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        auto acc_fn = [&]() -> cxx::coro::ExpectedTask<TcpStream> {
+            co_return co_await listener.async_accept();
+        };
+        auto con_fn = [&]() -> cxx::coro::ExpectedTask<TcpStream> {
+            co_return co_await TcpStream::async_connect(loop, *ep);
+        };
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> acc_r;
+        TaskRunner<cxx::Expected<TcpStream, cxx::Error>> con_r;
+        acc_r.start(acc_fn());
+        con_r.start(con_fn());
+        while (!acc_r.is_done() || !con_r.is_done()) {
+            NET_TEST_CHECK(loop.poll_once(5).has_value());
+        }
+        auto sr = acc_r.take_result();
+        auto cr = con_r.take_result();
+        NET_TEST_CHECK(sr.has_value() && cr.has_value());
+        srvs[i] = std::move(*sr);
+        clis[i] = std::move(*cr);
+        (void)srvs[i].set_sndbuf(16384);
+        (void)clis[i].set_rcvbuf(16384);
+    }
+
+    // Saturate send buffers on all pairs so async_wait_writable arms into the active table.
+    static const std::byte kFill[16384]{};
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        bool hit_busy = false;
+        for (int tries = 0; tries < 4096; ++tries) {
+            auto wr = srvs[i].try_write(cxx::Span<const std::byte>(kFill, sizeof(kFill)));
+            if (wr.has_value()) {
+                filled[i] += *wr;
+                continue;
+            }
+            if (wr.error() == cxx::Error::busy) {
+                hit_busy = true;
+                break;
+            }
+            NET_TEST_CHECK(false);
+        }
+        NET_TEST_CHECK(hit_busy);
+    }
+
+    cxx::coro::CancelSource csrcs[kPairs]{};
+    TaskRunner<cxx::Status> ww_tasks[kPairs]{};
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        auto ww_fn = [&, i]() -> cxx::coro::StatusTask {
+            co_return co_await srvs[i].async_wait_writable(csrcs[i].token());
+        };
+        ww_tasks[i].start(ww_fn());
+    }
+
+    // Poll 200 times with max_fds=16384 and <=6 active wait_writable entries:
+    // O(wait_writable_count) stays fast even at 16K slot capacity.
+    for (int p = 0; p < 200; ++p) {
+        NET_TEST_CHECK(loop.poll_once(0).has_value());
+    }
+
+    // 1. Cancel slot 0 (front of dense active array -> swap-remove with last).
+    (void)csrcs[0].request_cancel(cxx::Error::cancelled);
+    while (!ww_tasks[0].is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto r0 = ww_tasks[0].take_result();
+    NET_TEST_CHECK(r0.has_value() || r0.error() == cxx::Error::cancelled);
+
+    // 2. Close middle socket (index 2) while armed -> backend_close_fd swap-remove.
+    NET_TEST_CHECK(srvs[2].close().has_value());
+    while (!ww_tasks[2].is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto r2 = ww_tasks[2].take_result();
+    NET_TEST_CHECK(r2.has_value() || r2.error() == cxx::Error::cancelled);
+
+    // 3. Cancel index 4 (another swap-remove).
+    (void)csrcs[4].request_cancel(cxx::Error::cancelled);
+    while (!ww_tasks[4].is_done()) {
+        NET_TEST_CHECK(loop.poll_once(5).has_value());
+    }
+    auto r4 = ww_tasks[4].take_result();
+    NET_TEST_CHECK(r4.has_value() || r4.error() == cxx::Error::cancelled);
+
+    // 4. Drain peers for remaining active wait_writable streams (1, 3, 5) -> normal completions.
+    std::byte sink[32768]{};
+    for (int round = 0; round < 2000; ++round) {
+        bool all_done = ww_tasks[1].is_done() && ww_tasks[3].is_done() && ww_tasks[5].is_done();
+        if (all_done) {
+            break;
+        }
+        for (const std::size_t idx : {std::size_t{1u}, std::size_t{3u}, std::size_t{5u}}) {
+            for (;;) {
+                auto rd = clis[idx].try_read(cxx::Span<std::byte>(sink, sizeof(sink)));
+                if (!rd.has_value() || *rd == 0u) {
+                    break;
+                }
+            }
+        }
+        NET_TEST_CHECK(loop.poll_once(2).has_value());
+    }
+    for (const std::size_t idx : {std::size_t{1u}, std::size_t{3u}, std::size_t{5u}}) {
+        NET_TEST_CHECK(ww_tasks[idx].is_done());
+        NET_TEST_CHECK(ww_tasks[idx].take_result().has_value());
+    }
+
+    for (std::size_t i = 0u; i < kPairs; ++i) {
+        if (clis[i].valid()) {
+            NET_TEST_CHECK(clis[i].close().has_value());
+        }
+        if (srvs[i].valid()) {
+            NET_TEST_CHECK(srvs[i].close().has_value());
+        }
+    }
+    NET_TEST_CHECK(listener.close().has_value());
+    NET_TEST_CHECK(loop.drain_until_idle(2000).has_value());
+    NET_TEST_CHECK(loop.active_fds() == 0u);
+    NET_TEST_CHECK(loop.active_ops() == 0u);
+    NET_TEST_CHECK(loop.shutdown().has_value());
+    std::printf("  [PASS] test_iocp_wait_writable_dense_active_table (max_fds=16384)\n");
+}
+
 } // namespace
 
 int main() {
@@ -636,6 +776,7 @@ int main() {
     test_listen_options_accept_depth();
     test_fixed_buf_cancel_unregister_no_deadlock();
     test_connected_udp_epollerr_no_livelock();
+    test_iocp_wait_writable_dense_active_table();
     std::printf("PASS: test_net_v140_features\n");
     return 0;
 }

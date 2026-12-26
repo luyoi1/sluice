@@ -181,6 +181,14 @@ inline constexpr uint8_t kChangeFilterWrite = 2u;
 inline constexpr uint8_t kChangeAddEnableDispatch = 1u;
 inline constexpr uint8_t kChangeEnableDispatch    = 2u;
 inline constexpr uint8_t kChangeDisable           = 3u;
+inline constexpr uint8_t kChangeAddClear          = 4u; // EV_ADD | EV_ENABLE | EV_CLEAR
+inline constexpr uint8_t kChangeDelete            = 5u; // EV_DELETE
+
+// Persistent kqueue EV_CLEAR edge-cache bits stored in POSIX FdSlot::reserved[0].
+inline constexpr uint8_t kKqEdgeReadReady  = 1u << 0;
+inline constexpr uint8_t kKqEdgeWriteReady = 1u << 1;
+inline constexpr uint8_t kKqEdgeReadEof    = 1u << 2;
+inline constexpr uint8_t kKqEdgeWriteEof   = 1u << 3;
 
 struct PendingChange {
     int32_t  fd = -1;

@@ -2,23 +2,26 @@
 //! Unix `SCM_RIGHTS` 48-byte handshake, Line 3 liveness/reset_epoch, and
 //! cross-language interop harness tests for `sluice-ipc`.
 
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, IntoRawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(unix)]
+use sluice_ipc::{recv_handshake, send_handshake, HandshakeSendRequest};
 use sluice_ipc::{
-    aligned_frame_total, monotonic_now_ns, recv_handshake, required_bytes, send_handshake,
-    FrameHeader, HandshakeSendRequest, IpcConfig, IpcError, PeerLivenessProbe, PeerRole,
-    ShmHandshakeMsg, ShmMode, ShmRegion, ShmRing, ShmRingHeader, FRAME_FLAG_SKIP_WRAP,
-    HANDSHAKE_FLAG_LIVENESS, HANDSHAKE_FLAG_REQ_SHM, HANDSHAKE_FLAG_REQ_WAKE_FD,
+    aligned_frame_total, monotonic_now_ns, required_bytes, FrameHeader, IpcConfig, IpcError,
+    PeerLivenessProbe, PeerRole, ShmHandshakeMsg, ShmMode, ShmRegion, ShmRing, ShmRingHeader,
+    FRAME_FLAG_SKIP_WRAP, HANDSHAKE_FLAG_LIVENESS, HANDSHAKE_FLAG_REQ_SHM,
     HANDSHAKE_FLAG_RESP_SHM, HANDSHAKE_MAGIC, HANDSHAKE_MSG_BYTES, HANDSHAKE_VERSION,
     IPC_HEADER_BYTES, LIVENESS_CONSUMER_DEAD, LIVENESS_CONSUMER_REGISTERED, LIVENESS_PRODUCER_DEAD,
     LIVENESS_PRODUCER_REGISTERED,
 };
+#[cfg(unix)]
+use sluice_ipc::HANDSHAKE_FLAG_REQ_WAKE_FD;
 
 #[test]
 fn test_wire_header_and_handshake_exact_sizes() {
@@ -91,6 +94,7 @@ fn test_shm_ring_spsc_wraparound_and_flags() {
         enable_shared_futex: true,
         enable_peer_liveness: true,
         enable_eventfd_wake: false,
+        enable_uring_futex: false,
     };
     let producer = ShmRing::create_anonymous(cfg).expect("create_anonymous");
     let consumer = ShmRing::attach(Arc::clone(producer.region())).expect("attach");
@@ -145,6 +149,7 @@ fn test_shm_ring_multithread_futex_wakeup() {
         enable_shared_futex: true,
         enable_peer_liveness: true,
         enable_eventfd_wake: false,
+        enable_uring_futex: false,
     };
     let producer = Arc::new(ShmRing::create_anonymous(cfg).expect("create"));
     let consumer = Arc::new(ShmRing::attach(Arc::clone(producer.region())).expect("attach"));
@@ -251,6 +256,7 @@ fn test_line3_liveness_and_reset_epoch() {
     fv.consume();
 }
 
+#[cfg(unix)]
 #[test]
 fn test_scm_rights_handshake_end_to_end() {
     let (sock_a, sock_b) = UnixStream::pair().expect("UnixStream::pair");
@@ -260,6 +266,7 @@ fn test_scm_rights_handshake_end_to_end() {
         enable_shared_futex: true,
         enable_peer_liveness: true,
         enable_eventfd_wake: cfg!(target_os = "linux"),
+        enable_uring_futex: false,
     };
     let req_ring = ShmRing::create_anonymous(cfg).expect("req_ring");
     let resp_ring = ShmRing::create_anonymous(cfg).expect("resp_ring");
@@ -395,7 +402,7 @@ fn test_named_shm_open_and_unlink() {
     ShmRegion::unlink_named(&name).expect("unlink");
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(unix, feature = "tokio"))]
 #[tokio::test]
 async fn test_tokio_async_shm_ring_with_eventfd() {
     let cfg = IpcConfig {
@@ -403,6 +410,7 @@ async fn test_tokio_async_shm_ring_with_eventfd() {
         enable_shared_futex: true,
         enable_peer_liveness: true,
         enable_eventfd_wake: cfg!(target_os = "linux"),
+        enable_uring_futex: false,
     };
     let prod_ring = ShmRing::create_anonymous(cfg).expect("create");
     let cons_ring = ShmRing::attach(Arc::clone(prod_ring.region())).expect("attach");
@@ -456,6 +464,7 @@ async fn test_tokio_async_shm_ring_into_inner_detaches_owned_wake_fd() {
         enable_shared_futex: true,
         enable_peer_liveness: true,
         enable_eventfd_wake: true,
+        enable_uring_futex: false,
     };
     let ring = ShmRing::create_anonymous(cfg).expect("create");
     let efd = sluice_ipc::create_wake_eventfd().expect("eventfd");
@@ -476,6 +485,92 @@ async fn test_tokio_async_shm_ring_into_inner_detaches_owned_wake_fd() {
 /// connects to the peer's Unix domain socket, receives the 48-byte `ShmHandshakeMsg`
 /// (`req_shm_fd` + `resp_shm_fd`), echoes every frame from `req_ring` to `resp_ring`,
 /// and closes `resp_ring` upon `req_ring` EOF.
+#[test]
+fn test_uring_futex_flag_enables_shared_futex_parity() {
+    let cfg = IpcConfig {
+        data_capacity: 4096,
+        enable_shared_futex: false,
+        enable_peer_liveness: true,
+        enable_eventfd_wake: false,
+        enable_uring_futex: true,
+    };
+    let prod = ShmRing::create_anonymous(cfg).expect("create with enable_uring_futex");
+    assert!(prod.shared_futex_enabled());
+    let cons = ShmRing::attach(Arc::clone(prod.region())).expect("attach");
+    assert!(cons.shared_futex_enabled());
+}
+
+#[cfg(windows)]
+#[test]
+fn test_win32_named_shm_event_wake_and_validation() {
+    // Reject invalid names per Section 2.1 contract.
+    assert_eq!(
+        ShmRegion::open_named("", 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+    assert_eq!(
+        ShmRegion::open_named("/", 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+    assert_eq!(
+        ShmRegion::open_named("bad\\name", 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+    assert_eq!(
+        ShmRegion::open_named("bad/sub", 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+    assert_eq!(
+        ShmRegion::open_named("bad..name", 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+    let long_name = "a".repeat(231);
+    assert_eq!(
+        ShmRegion::open_named(&long_name, 4096, ShmMode::CreateOrOpen).err(),
+        Some(IpcError::InvalidArg)
+    );
+
+    // Named SHM + auto-attached Local\<name>.{prod,cons} event wakeup across threads.
+    let name = format!("/slc_rs_win32_ev_{}", std::process::id());
+    let bytes = (IPC_HEADER_BYTES as usize) + 4096;
+    let r1 = Arc::new(
+        ShmRegion::open_named(&name, bytes, ShmMode::CreateExclusive).expect("create named"),
+    );
+    let r2 = Arc::new(
+        ShmRegion::open_named(&name, bytes, ShmMode::OpenExisting).expect("open existing"),
+    );
+    let prod = Arc::new(
+        ShmRing::init(
+            r1,
+            IpcConfig {
+                data_capacity: 4096,
+                ..Default::default()
+            },
+        )
+        .expect("init"),
+    );
+    let cons = Arc::new(ShmRing::attach(r2).expect("attach"));
+
+    let p = Arc::clone(&prod);
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        let mut res = p.try_reserve(10, 0x04).expect("reserve");
+        res.payload_mut().copy_from_slice(b"win32-wake");
+        res.commit();
+        p.close_producer();
+    });
+
+    cons.wait_readable(Duration::from_secs(2))
+        .expect("wait_readable via named Win32 event");
+    let fv = cons.try_peek().expect("peek");
+    assert_eq!(fv.payload(), b"win32-wake");
+    assert_eq!(fv.user_flags(), 0x04);
+    fv.consume();
+    t.join().expect("join");
+    assert_eq!(cons.try_peek().err(), Some(IpcError::EngineClosing));
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore = "invoked by cross-language C++/Python/Rust IPC harness with SLUICE_IPC_INTEROP_UDS"]
 fn test_cross_language_interop_echo_peer() {
@@ -503,6 +598,69 @@ fn test_cross_language_interop_echo_peer() {
             true,
         )
         .expect("map resp_region"),
+    );
+
+    let req_ring = ShmRing::attach(req_region).expect("attach req_ring");
+    let resp_ring = ShmRing::attach(resp_region).expect("attach resp_ring");
+
+    loop {
+        match req_ring.try_peek() {
+            Ok(fv) => {
+                let len = fv.len() as u32;
+                let flags = fv.user_flags();
+                loop {
+                    match resp_ring.try_reserve(len, flags) {
+                        Ok(mut res) => {
+                            res.payload_mut().copy_from_slice(fv.payload());
+                            res.commit();
+                            break;
+                        }
+                        Err(IpcError::Busy) => {
+                            resp_ring
+                                .wait_writable(aligned_frame_total(len), Duration::from_secs(5))
+                                .expect("wait_writable");
+                        }
+                        Err(e) => panic!("resp try_reserve failed: {e:?}"),
+                    }
+                }
+                fv.consume();
+            }
+            Err(IpcError::Busy) => {
+                req_ring
+                    .wait_readable(Duration::from_secs(5))
+                    .expect("wait_readable");
+            }
+            Err(IpcError::EngineClosing) => break,
+            Err(e) => panic!("req try_peek failed: {e:?}"),
+        }
+    }
+    resp_ring.close_producer();
+}
+
+/// Cross-language Windows C++/Python/Rust IPC interop echo harness over named
+/// shared memory (`Local\<prefix>_req`, `Local\<prefix>_resp`) and paired
+/// auto-reset events (`Local\<prefix>_{req,resp}.{prod,cons}`).
+#[cfg(windows)]
+#[test]
+#[ignore = "invoked by cross-language Windows C++/Python/Rust IPC harness with SLUICE_IPC_INTEROP_WIN32_NAME"]
+fn test_cross_language_interop_win32_named_echo_peer() {
+    let prefix = std::env::var("SLUICE_IPC_INTEROP_WIN32_NAME")
+        .expect("SLUICE_IPC_INTEROP_WIN32_NAME must be set for Windows interop test");
+    let region_bytes: usize = std::env::var("SLUICE_IPC_INTEROP_REGION_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or((IPC_HEADER_BYTES as usize) + 16_384);
+
+    let req_name = format!("{prefix}_req");
+    let resp_name = format!("{prefix}_resp");
+
+    let req_region = Arc::new(
+        ShmRegion::open_named(&req_name, region_bytes, ShmMode::OpenExisting)
+            .expect("open win32 req_region"),
+    );
+    let resp_region = Arc::new(
+        ShmRegion::open_named(&resp_name, region_bytes, ShmMode::OpenExisting)
+            .expect("open win32 resp_region"),
     );
 
     let req_ring = ShmRing::attach(req_region).expect("attach req_ring");

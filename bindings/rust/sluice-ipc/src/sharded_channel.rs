@@ -6,8 +6,6 @@
 //! crashes (`SIGKILL`), [`ShmShardedChannel::mark_shard_dead`] isolates only
 //! shard `k` while the remaining `N - 1` shards continue uninterrupted.
 
-#![cfg(unix)]
-
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::shm_ring::{FrameView, IpcError, PeerRole, Reservation, Result, ShmRing};

@@ -24,6 +24,8 @@ struct SocketApi {
     SLUICE_NET_API static cxx::Status  set_reuse_addr(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_reuse_port(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_nodelay(NativeSocket fd, bool enable, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Status  set_keepalive(NativeSocket fd, const TcpKeepaliveConfig& cfg, int32_t& out_os_err) noexcept;
+    SLUICE_NET_API static cxx::Expected<bool, cxx::Error> probe_peer_closed(NativeSocket fd, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_sndbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  set_rcvbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept;
     SLUICE_NET_API static cxx::Status  bind_and_listen(NativeSocket fd, Endpoint ep, const ListenOptions& opts, int32_t& out_os_err) noexcept;
@@ -317,6 +319,7 @@ private:
     void strip_slot_changes(uint64_t target_udata) noexcept;
     void flush_changelist() noexcept;
     void dispatch_ready_event(uint32_t slot_idx, uint32_t gen, int32_t filter, uint32_t flags) noexcept;
+    void dispatch_kqueue_event(uint32_t slot_idx, uint32_t gen, int32_t filter, uint32_t flags, intptr_t data) noexcept;
     void handle_read_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept;
     void handle_write_ready(FdSlot& slot, uint32_t slot_idx, uint32_t gen) noexcept;
     void complete_op_won_by_reactor(FdSlot& slot, IoOpNode* op, bool is_read,
@@ -372,6 +375,7 @@ private:
     std::atomic<uint64_t>    cq_events_drained_{0u};
     std::atomic<uint64_t>    resume_nodes_drained_{0u};
     std::atomic<uint64_t>    epoll_ctl_calls_{0u};
+    std::atomic<uint64_t>    kevent_changelist_ops_{0u};
 };
 
 } // namespace net

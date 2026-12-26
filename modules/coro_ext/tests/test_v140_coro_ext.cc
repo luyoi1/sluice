@@ -418,6 +418,236 @@ void test_wake_and_immediate_destroy_uaf_regression() {
     CHECK(static_cast<bool>(sync_wait(driver(std::allocator_arg, *pool))));
 }
 
+void test_bounded_async_err_scope() {
+    auto pool = std::make_unique<TestPool>();
+    EngineConfig ecfg{};
+    ecfg.compute_threads = 4u;
+    auto eng_res = Engine::create(ecfg);
+    CHECK(static_cast<bool>(eng_res));
+    EngineScheduler sched{eng_res->native_handle()};
+
+    auto driver = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+        // 1) All-OK path: peak inflight <= 2 across 6 tasks
+        {
+            BoundedAsyncErrScope<2u> scope(sched);
+            CHECK(scope.max_inflight() == 2u);
+            std::atomic<int> cur{0};
+            std::atomic<int> peak{0};
+            std::atomic<int> done{0};
+
+            auto work = [](std::allocator_arg_t, TestPool&, EngineScheduler s,
+                           std::atomic<int>* c, std::atomic<int>* p,
+                           std::atomic<int>* d) noexcept -> Task<Status> {
+                const int now = c->fetch_add(1, std::memory_order_acq_rel) + 1;
+                int prev = p->load(std::memory_order_acquire);
+                while (now > prev &&
+                       !p->compare_exchange_weak(
+                           prev, now, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+                (void)co_await sleep_for(s, 3u);
+                c->fetch_sub(1, std::memory_order_acq_rel);
+                d->fetch_add(1, std::memory_order_acq_rel);
+                co_return Status::ok();
+            };
+
+            for (int i = 0; i < 6; ++i) {
+                const Status sst = co_await scope.spawn_bounded(
+                    std::allocator_arg, *pool,
+                    work(std::allocator_arg, *pool, sched, &cur, &peak, &done));
+                CHECK(static_cast<bool>(sst));
+            }
+            const Status jst = co_await scope.join();
+            CHECK(static_cast<bool>(jst));
+            CHECK(static_cast<bool>(scope.first_error()));
+            CHECK(done.load(std::memory_order_acquire) == 6);
+            CHECK(peak.load(std::memory_order_acquire) <= 2);
+            CHECK(cur.load(std::memory_order_acquire) == 0);
+        }
+
+        // 2) Fail-fast with MaxInflight=2 & 4 tasks:
+        //    Task 0 fails after 5ms, Task 1 blocks on env.cancel (5000ms),
+        //    Task 2 awaits a permit in spawn_bounded() -> MUST wake immediately
+        //    when Task 0 fails (via permits_.close() / scope_.token()) with zero deadlock!
+        {
+            BoundedAsyncErrScope<2u> scope(sched);
+            std::atomic<int> sibling_cancelled{0};
+            std::atomic<int> never_ran{0};
+
+            auto failing_child = [](std::allocator_arg_t, TestPool&, EngineScheduler s) noexcept
+                -> Task<Status> {
+                (void)co_await sleep_for(s, 5u);
+                co_return Error::overloaded;
+            };
+
+            auto slow_sibling = [](std::allocator_arg_t, TestPool&, EngineScheduler s,
+                                   std::atomic<int>* flag) noexcept -> Task<Status> {
+                const auto& env = co_await current_env();
+                const Status st = co_await sleep_for(s, 5000u, env.cancel);
+                if (!st) {
+                    flag->store(1, std::memory_order_release);
+                    co_return st;
+                }
+                co_return Status::ok();
+            };
+
+            auto blocked_child = [](std::allocator_arg_t, TestPool&,
+                                    std::atomic<int>* ran) noexcept -> Task<Status> {
+                ran->fetch_add(1, std::memory_order_acq_rel);
+                co_return Status::ok();
+            };
+
+            // Fill both permit slots
+            const Status s0 = co_await scope.spawn_bounded(
+                std::allocator_arg, *pool, failing_child(std::allocator_arg, *pool, sched));
+            CHECK(static_cast<bool>(s0));
+            const Status s1 = co_await scope.spawn_bounded(
+                std::allocator_arg, *pool,
+                slow_sibling(std::allocator_arg, *pool, sched, &sibling_cancelled));
+            CHECK(static_cast<bool>(s1));
+
+            // Task 2 blocks awaiting permit while Task 0 & 1 hold both permits;
+            // must wake immediately when Task 0 fails with Error::overloaded.
+            const Status s2 = co_await scope.spawn_bounded(
+                std::allocator_arg, *pool,
+                blocked_child(std::allocator_arg, *pool, &never_ran));
+            CHECK(!s2 && s2.error() == Error::overloaded);
+
+            // Task 3 immediately observes first_error() without spawning.
+            const Status s3 = co_await scope.spawn_bounded(
+                std::allocator_arg, *pool,
+                blocked_child(std::allocator_arg, *pool, &never_ran));
+            CHECK(!s3 && s3.error() == Error::overloaded);
+
+            const Status jst = co_await scope.join();
+            CHECK(!jst && jst.error() == Error::overloaded);
+            CHECK(!scope.first_error() && scope.first_error().error() == Error::overloaded);
+            CHECK(sibling_cancelled.load(std::memory_order_acquire) == 1);
+            CHECK(never_ran.load(std::memory_order_acquire) == 0);
+        }
+
+        // 3) spawn_bounded_on with TaskNode
+        {
+            BoundedAsyncErrScope<2u> scope(sched);
+            TaskNode node0{};
+            TaskNode node1{};
+            std::atomic<int> done{0};
+
+            auto ok_child = [](std::allocator_arg_t, TestPool&,
+                               std::atomic<int>* d) noexcept -> Task<Status> {
+                d->fetch_add(1, std::memory_order_acq_rel);
+                co_return Status::ok();
+            };
+
+            CHECK(static_cast<bool>(co_await scope.spawn_bounded_on(
+                std::allocator_arg, *pool, node0,
+                ok_child(std::allocator_arg, *pool, &done))));
+            CHECK(static_cast<bool>(co_await scope.spawn_bounded_on(
+                std::allocator_arg, *pool, node1,
+                ok_child(std::allocator_arg, *pool, &done))));
+            CHECK(static_cast<bool>(co_await scope.join()));
+            CHECK(done.load(std::memory_order_acquire) == 2);
+        }
+
+        co_return Status::ok();
+    };
+
+    CHECK(static_cast<bool>(sync_wait(driver(std::allocator_arg, *pool))));
+}
+
+AsyncGenerator<int> make_range_gen(
+    std::allocator_arg_t, TestPool&, int start, int end) noexcept {
+    for (int i = start; i < end; ++i) {
+        co_yield i;
+    }
+}
+
+void test_rvalue_pipe_stream_ops() {
+    auto pool = std::make_unique<TestPool>();
+
+    // 1) Lvalue root + chained rvalue filter | transform | take (0 heap allocs)
+    auto driver1 = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+        auto gen = make_range_gen(std::allocator_arg, *pool, 0, 10);
+        auto pipeline = gen
+            | pipe::filter([](const int& v) noexcept { return (v % 2) == 0; })
+            | pipe::transform([](int v) noexcept { return v * 10; })
+            | pipe::take(3u);
+
+        int out[4]{};
+        int cnt = 0;
+        for (;;) {
+            auto r = co_await pipeline.next();
+            if (!r.has_item()) {
+                CHECK(r.is_end());
+                break;
+            }
+            if (cnt < 4) {
+                out[cnt] = r.value();
+            }
+            ++cnt;
+        }
+        CHECK(cnt == 3);
+        CHECK(out[0] == 0 && out[1] == 20 && out[2] == 40);
+        co_return Status::ok();
+    };
+    CHECK(static_cast<bool>(sync_wait(driver1(std::allocator_arg, *pool))));
+
+    // 2) Rvalue AsyncGenerator root + chained rvalue filter | transform | take
+    auto driver2 = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+        auto pipeline = make_range_gen(std::allocator_arg, *pool, 0, 10)
+            | pipe::filter([](const int& v) noexcept { return (v % 2) != 0; })
+            | pipe::transform([](int v) noexcept { return v * 10; })
+            | pipe::take(4u);
+
+        int out[4]{};
+        int cnt = 0;
+        for (;;) {
+            auto r = co_await pipeline.next();
+            if (!r.has_item()) {
+                CHECK(r.is_end());
+                break;
+            }
+            if (cnt < 4) {
+                out[cnt] = r.value();
+            }
+            ++cnt;
+        }
+        CHECK(cnt == 4);
+        CHECK(out[0] == 10 && out[1] == 30 && out[2] == 50 && out[3] == 70);
+        co_return Status::ok();
+    };
+    CHECK(static_cast<bool>(sync_wait(driver2(std::allocator_arg, *pool))));
+
+    // 3) Rvalue AsyncGenerator root + chained filter | transform | batch
+    auto driver3 = [&](std::allocator_arg_t, TestPool&) -> Task<Status> {
+        int batch_buf[2]{};
+        auto pipeline = make_range_gen(std::allocator_arg, *pool, 0, 10)
+            | pipe::filter([](const int& v) noexcept { return (v % 2) == 0; })
+            | pipe::transform([](int v) noexcept { return v * 10; })
+            | pipe::batch(Span<int>(batch_buf, 2u));
+
+        int sum = 0;
+        int total_items = 0;
+        int batches = 0;
+        for (;;) {
+            auto r = co_await pipeline.next();
+            if (!r.has_item()) {
+                CHECK(r.is_end());
+                break;
+            }
+            const Span<int> sp = r.value();
+            for (std::size_t i = 0u; i < sp.size(); ++i) {
+                sum += sp[i];
+            }
+            total_items += static_cast<int>(sp.size());
+            ++batches;
+        }
+        CHECK(batches == 3);
+        CHECK(total_items == 5);
+        CHECK(sum == 200);
+        co_return Status::ok();
+    };
+    CHECK(static_cast<bool>(sync_wait(driver3(std::allocator_arg, *pool))));
+}
+
 } // namespace
 
 int main() {
@@ -426,6 +656,8 @@ int main() {
     test_oneshot_and_select();
     test_async_err_scope_and_bounded_scope();
     test_wake_and_immediate_destroy_uaf_regression();
+    test_bounded_async_err_scope();
+    test_rvalue_pipe_stream_ops();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: test_v140_coro_ext (%d failures)\n", g_failures);
         return 1;

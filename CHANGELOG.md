@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-26
+
+Cross-platform parity, `libsluice_ipc` `SOVERSION 1` closure, zero-allocation TCP connection pooling, and formal verification expansion release on **`SOVERSION 1`** (**strict 0-Core-ABI**: `SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; **strict 0-IPC-ABI**: isolated `libsluice_ipc 1.2`, **41** C99 exports unchanged, now with `SOVERSION 1`).
+
+### Added & Hardened
+- **IPC `SOVERSION 1` & Cross-Platform Cross-Process Wake (`modules/ipc`, `bindings/rust/sluice-ipc`)**:
+  - Added `VERSION ${PROJECT_VERSION}`, `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, and `MACHO_CURRENT_VERSION 1.2.0` to `libsluice_ipc` (`libsluice_ipc.so.1` / `@rpath/libsluice_ipc.1.dylib`), closing the pre-GA SONAME gap with 0 symbol changes.
+  - Implemented byte-for-byte cross-platform `ShmRing` wakeup parity across C++ and pure-Rust `sluice-ipc` (0 wire-format changes, 0 hidden threads, 0 new crates): macOS 14.4+ shared futex via `dlsym` (`os_sync_wait_on_address_with_timeout` / `os_sync_wake_by_address_any` with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`, transparent `< 14.4` fallback) and Windows named auto-reset `CreateEventW` (`Local\<trimmed>.{prod,cons}`) + Dekker waiter-bit.
+  - Added bidirectional `ShmRing::is_writable_or_closed()` + `ShmRingNetBridge::arm_writable_wait()`, lifted `#[cfg(unix)]` across `sluice-ipc` (adding pure-FFI Win32 `ShmRegion`, `Win32WakeEvent`, `PeerLivenessProbe`, `IPC_FLAG_URING_FUTEX`, and Win32 C++ <-> Rust named-SHM interop in `run_trilang_interop.py`), and expanded `check_ipc_ring.py` to **29/29** mutations.
+- **Async Net Parity & Zero-Alloc `TcpConnectionPool` (`modules/net`, `cxx_modules/sluice_net.cppm`)**:
+  - Replaced Win32 IOCP `O(max_fds)` `wait_writable` scan with a preallocated `O(active)` dense swap-remove table (`iocp_reactor.cc`), and upgraded macOS `kqueue` to persistent `EV_CLEAR` with edge caching, `EV_EOF` drain-before-EOF, and `NetLoopStats::kevent_changelist_ops` (`check_net_op_lifecycle.py` Model E, **50/50** mutations).
+  - Added cross-platform `SO_KEEPALIVE` (`TcpKeepaliveConfig`, Linux/macOS `setsockopt`, Windows 10 1709+ `setsockopt` with `SIO_KEEPALIVE_VALS` fallback), `probe_peer_closed()` (`MSG_PEEK`), and zero-allocation `TcpConnectionPool<MaxConns>` integrating `DrainCoordinator`, `ByteGate`, generational ABA handles, and stale-peer eviction, verified by new BFS checker `check_net_tcp_pool.py` (**8/8** mutations).
+- **MicroPool NUMA-Local Wakeup & Win32 >64-Core Processor Groups (`modules/micro`)**:
+  - Added Win32 `GetLogicalProcessorInformationEx` (`RelationGroup` + `RelationNumaNodeEx`/`RelationNumaNode`) topology parsing and `SetThreadGroupAffinity` pinning for >64-core systems, NUMA-local-first worker wakeup & overflow preference behind `SLUICE_MICRO_UNLIKELY(node_count > 1)`, and `check_micro_pool_park.py` Scenario 5 (**14/14** mutations).
+- **Control Formal BFS Closure & `coro_ext` Ergonomics (`modules/control`, `modules/coro_ext`, `cxx_modules/sluice_coro_ext.cppm`)**:
+  - Added 3 new exhaustive BFS model checkers in `modules/control/formal/` (`check_control_tenant_quota.py`, `check_control_codel.py`, `check_control_fair_quota.py`), expanding the repository formal suite to **24** exhaustive BFS checkers (**9** core + **15** module).
+  - Added zero-heap fail-fast `BoundedAsyncErrScope<MaxInflight>` (deadlock-free permit cancellation on first error) and rvalue-safe chained stream `operator|` (`detail::UpstreamHolder<Upstream>`).
+- **Rust 0-`tokio` `sluice-tower`, `sleep_until_ns()`, Telemetry & C++20 External Modules (`bindings/rust/`, `modules/telemetry/`, `cxx_modules/`, `tests/scripts/`)**:
+  - Decoupled `sluice-tower` `[dependencies]` from `tokio` (0 `tokio` under `--no-default-features`, 0 `Cargo.lock` external crate changes) and added `sleep_until_ns()` (`SLC_TIMER_ARM_ABSOLUTE_NS`) to `CqDriver` and `LocalCqDriver`.
+  - Wired `TaskGroupSnapshot` end-to-end into `TelemetrySnapshot`, Prometheus, OTLP JSON/Protobuf, and `sluice_telemetry.cppm` (`to_task_group_snapshot`), and aligned `tools/ebpf/check_ebpf_probes.py` docstrings (9 module probes, 4 `.bt` scripts).
+  - Fixed external `find_package` C++20 Named Modules installation with per-export-set `CXX_MODULES_DIRECTORY` subdirectories (`CMake >= 3.28`), added default-safe MinGW-w64 `.gcm` module skip guard (`SLUICE_CXX_MODULES_ALLOW_MINGW`), and made `tests/scripts/check_abidiff.sh` architecture-aware (`x86_64` / `aarch64`).
+  - Removed deprecated in-tree Zig/Go binding plans from `docs/research/v1_0_and_beyond_roadmap.md` (explicit permanent non-goals) and synced all canonical release versions and documentation metrics to `v1.6.0`.
+
 ## [1.5.0] - 2026-12-26
 
 Data-plane completion and offline ecosystem readiness release on **`SOVERSION 1`** (**strict 0-Core-ABI**: `SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; isolated **`libsluice_ipc 1.2`**, **41** C99 exports, +2 strictly additive symbols with zero shared-memory wire-format changes).

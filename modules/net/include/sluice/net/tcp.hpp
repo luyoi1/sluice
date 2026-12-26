@@ -54,6 +54,30 @@ public:
         return st;
     }
 
+    [[nodiscard]] cxx::Status set_keepalive(const TcpKeepaliveConfig& cfg) noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        const cxx::Status st = SocketApi::set_keepalive(fd_, cfg, os_err);
+        last_os_err_ = os_err;
+        return st;
+    }
+
+    [[nodiscard]] cxx::Expected<bool, cxx::Error> probe_peer_closed() const noexcept {
+        if (!valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        if (loop_->is_fork_poisoned()) {
+            return cxx::Error::fork_poisoned;
+        }
+        int32_t os_err = 0;
+        return SocketApi::probe_peer_closed(fd_, os_err);
+    }
+
     [[nodiscard]] cxx::Expected<Endpoint, cxx::Error> local_endpoint() const noexcept {
         if (!valid()) {
             return cxx::Error::invalid_arg;

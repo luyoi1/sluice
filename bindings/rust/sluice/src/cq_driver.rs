@@ -4,9 +4,9 @@
 //!
 //! - **Unix (`#[cfg(unix)]`)**: uses `eventfd` (Linux) or self-pipe (macOS/BSD)
 //!   registered once on the supplied [`CqReactor`] or [`LocalCqReactor`]. When
-//!   the wake fd implements direct `poll_readable` (such as [`crate::TokioReactor`]
-//!   and all [`crate::LocalWakeFd`] implementations), the drain loop performs
-//!   zero `Box::pin` allocations per wakeup in steady state.
+//!   the wake fd implements direct `poll_readable` (such as `TokioReactor` with
+//!   `feature = "tokio"` and all [`crate::LocalWakeFd`] implementations), the
+//!   drain loop performs zero `Box::pin` allocations per wakeup in steady state.
 //! - **Non-Unix (`#[cfg(not(unix))]`)**: on Windows with `feature = "tokio"`
 //!   inside a Tokio runtime, preserves the loopback `UdpSocket` IOCP wake path;
 //!   otherwise uses the built-in pure-`std` `AsyncSignal` (Dekker `SeqCst`
@@ -1685,6 +1685,20 @@ impl CqDriver {
         CqTimerFuture::new(Arc::clone(&self.inner), Arc::clone(engine.inner()), delay_ms)
     }
 
+    /// Asynchronously sleeps until the absolute monotonic timestamp
+    /// `deadline_ns` (nanoseconds on [`crate::monotonic_now_ns()`]'s clock,
+    /// `SLC_TIMER_ARM_ABSOLUTE_NS`, `SLUICE_1.7`).
+    ///
+    /// Deadlines already in the past resolve promptly; dropping the returned
+    /// future cancels the armed timer with zero slot leak.
+    pub fn sleep_until_ns(&self, engine: &Engine, deadline_ns: u64) -> CqTimerFuture {
+        CqTimerFuture::new_until_ns(
+            Arc::clone(&self.inner),
+            Arc::clone(engine.inner()),
+            deadline_ns,
+        )
+    }
+
     /// Asynchronously waits until `target_ordinal` enters `committer`'s logical
     /// reorder window (`slc_committer_watch_window_ex`, `SLUICE_1.9`).
     pub fn watch_window<T: Send>(
@@ -1888,6 +1902,20 @@ impl LocalCqDriver {
 
     pub fn sleep_ms(&self, engine: &Engine, delay_ms: u64) -> CqTimerFuture {
         CqTimerFuture::new(Arc::clone(&self.inner), Arc::clone(engine.inner()), delay_ms)
+    }
+
+    /// Asynchronously sleeps until the absolute monotonic timestamp
+    /// `deadline_ns` (nanoseconds on [`crate::monotonic_now_ns()`]'s clock,
+    /// `SLC_TIMER_ARM_ABSOLUTE_NS`, `SLUICE_1.7`).
+    ///
+    /// Deadlines already in the past resolve promptly; dropping the returned
+    /// future cancels the armed timer with zero slot leak.
+    pub fn sleep_until_ns(&self, engine: &Engine, deadline_ns: u64) -> CqTimerFuture {
+        CqTimerFuture::new_until_ns(
+            Arc::clone(&self.inner),
+            Arc::clone(engine.inner()),
+            deadline_ns,
+        )
     }
 
     pub fn watch_window<T: Send>(
@@ -2274,10 +2302,16 @@ impl Drop for CqLaneRunFuture<'_> {
 /* --------------------------------------------------------------------------
  * CqTimerFuture
  * -------------------------------------------------------------------------- */
+#[derive(Clone, Copy)]
+enum TimerArmMode {
+    RelativeMs(u64),
+    AbsoluteNs(u64),
+}
+
 pub struct CqTimerFuture {
     cq_inner: Arc<CqSlabInner>,
     engine: Arc<EngineInner>,
-    delay_ms: u64,
+    arm: TimerArmMode,
     slot: Option<(usize, u32)>,
     done: bool,
 }
@@ -2289,7 +2323,21 @@ impl CqTimerFuture {
         Self {
             cq_inner,
             engine,
-            delay_ms,
+            arm: TimerArmMode::RelativeMs(delay_ms),
+            slot: None,
+            done: false,
+        }
+    }
+
+    fn new_until_ns(
+        cq_inner: Arc<CqSlabInner>,
+        engine: Arc<EngineInner>,
+        deadline_ns: u64,
+    ) -> Self {
+        Self {
+            cq_inner,
+            engine,
+            arm: TimerArmMode::AbsoluteNs(deadline_ns),
             slot: None,
             done: false,
         }
@@ -2339,12 +2387,16 @@ impl Future for CqTimerFuture {
         attrs.cq_or_null = self.cq_inner.cq;
         attrs.user_tag = OpSlot::encode_tag(idx, gen);
 
+        let (time_val, arm_mode) = match self.arm {
+            TimerArmMode::RelativeMs(ms) => (ms, SLC_TIMER_ARM_RELATIVE_MS),
+            TimerArmMode::AbsoluteNs(ns) => (ns, SLC_TIMER_ARM_ABSOLUTE_NS),
+        };
         let mut out_op: slc_op_t = ptr::null_mut();
         let rc = unsafe {
             slc_timer_arm_op(
                 self.engine.raw,
-                self.delay_ms,
-                SLC_TIMER_ARM_RELATIVE_MS,
+                time_val,
+                arm_mode,
                 &attrs,
                 storage_ptr,
                 None,

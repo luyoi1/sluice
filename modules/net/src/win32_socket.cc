@@ -1,9 +1,11 @@
 #include "net_internal.h"
 #include <sluice/net/reactor.hpp>
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mstcpip.h>
 
 #ifndef SIO_UDP_CONNRESET
 #  define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -428,6 +430,101 @@ cxx::Status SocketApi::set_nodelay(NativeSocket fd, bool enable, int32_t& out_os
     }
     out_os_err = 0;
     return cxx::Status::ok();
+}
+
+cxx::Status SocketApi::set_keepalive(
+    NativeSocket fd, const TcpKeepaliveConfig& cfg, int32_t& out_os_err) noexcept {
+    const SOCKET sock = to_sock(fd);
+    if (sock == INVALID_SOCKET) {
+        out_os_err = WSAEBADF;
+        return cxx::Error::invalid_arg;
+    }
+    const DWORD opt = cfg.enable ? 1u : 0u;
+    if (::setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE,
+                     reinterpret_cast<const char*>(&opt), static_cast<int>(sizeof(opt))) == SOCKET_ERROR) {
+        out_os_err = ::WSAGetLastError();
+        return detail::map_wsa_error(out_os_err);
+    }
+    if (!cfg.enable) {
+        out_os_err = 0;
+        return cxx::Status::ok();
+    }
+
+    bool need_fallback = true;
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    need_fallback = false;
+    auto set_tcp_opt = [&](int optname, uint32_t v) noexcept -> bool {
+        if (v == 0u) {
+            return true;
+        }
+        const DWORD dv = static_cast<DWORD>(v);
+        if (::setsockopt(sock, IPPROTO_TCP, optname,
+                         reinterpret_cast<const char*>(&dv), static_cast<int>(sizeof(dv))) == SOCKET_ERROR) {
+            const int err = ::WSAGetLastError();
+            if (err == WSAENOPROTOOPT || err == WSAEINVAL) {
+                need_fallback = true;
+                return true;
+            }
+            out_os_err = err;
+            return false;
+        }
+        return true;
+    };
+    if (!set_tcp_opt(TCP_KEEPIDLE, cfg.idle_sec) ||
+        (!need_fallback && !set_tcp_opt(TCP_KEEPINTVL, cfg.interval_sec)) ||
+        (!need_fallback && !set_tcp_opt(TCP_KEEPCNT, cfg.probe_count))) {
+        return detail::map_wsa_error(out_os_err);
+    }
+#endif
+
+    if (need_fallback) {
+        auto sec_to_ulong_ms = [](uint32_t sec) noexcept -> ULONG {
+            constexpr uint32_t kMaxSec = static_cast<uint32_t>(ULONG_MAX / 1000UL);
+            return (sec >= kMaxSec) ? ULONG_MAX : static_cast<ULONG>(sec) * 1000UL;
+        };
+        struct tcp_keepalive ka{};
+        ka.onoff = 1u;
+        ka.keepalivetime = sec_to_ulong_ms(cfg.idle_sec > 0u ? cfg.idle_sec : 60u);
+        ka.keepaliveinterval = sec_to_ulong_ms(cfg.interval_sec > 0u ? cfg.interval_sec : 10u);
+        DWORD bytes = 0u;
+        if (::WSAIoctl(sock, SIO_KEEPALIVE_VALS, &ka, static_cast<DWORD>(sizeof(ka)),
+                       nullptr, 0u, &bytes, nullptr, nullptr) == SOCKET_ERROR) {
+            out_os_err = ::WSAGetLastError();
+            return detail::map_wsa_error(out_os_err);
+        }
+    }
+
+    out_os_err = 0;
+    return cxx::Status::ok();
+}
+
+cxx::Expected<bool, cxx::Error> SocketApi::probe_peer_closed(
+    NativeSocket fd, int32_t& out_os_err) noexcept {
+    const SOCKET sock = to_sock(fd);
+    if (sock == INVALID_SOCKET) {
+        out_os_err = WSAEBADF;
+        return cxx::Error::invalid_arg;
+    }
+    char b = 0;
+    const int n = ::recv(sock, &b, 1, MSG_PEEK);
+    if (n == 0) {
+        out_os_err = 0;
+        return true;
+    }
+    if (n > 0) {
+        out_os_err = 0;
+        return false;
+    }
+    const int err = ::WSAGetLastError();
+    if (err == WSAEWOULDBLOCK) {
+        out_os_err = 0;
+        return false;
+    }
+    out_os_err = err;
+    if (err == WSAEBADF || err == WSAENOTSOCK || err == WSAEINVAL) {
+        return detail::map_wsa_error(err);
+    }
+    return true;
 }
 
 cxx::Status SocketApi::set_sndbuf(NativeSocket fd, int32_t bytes, int32_t& out_os_err) noexcept {

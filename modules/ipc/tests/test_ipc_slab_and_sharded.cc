@@ -331,12 +331,16 @@ void test_sharded_channel_fault_isolation() noexcept {
 
 void test_native_wake_event() noexcept {
 #if !defined(_WIN32)
-    // On POSIX, open_named_win32 returns invalid_arg
+    // On POSIX, open_named_win32 and open_ring_pair_win32 return invalid_arg
     auto win_ev = NativeWakeEvent::open_named_win32("slc_test_ev");
     CHECK(!win_ev.has_value() && win_ev.error() == Error::invalid_arg);
+    NativeWakeEvent p_dummy, c_dummy;
+    CHECK(NativeWakeEvent::open_ring_pair_win32("slc_test_ring", p_dummy, c_dummy).error() ==
+          Error::invalid_arg);
 
     auto ev_exp = NativeWakeEvent::create_posix_pipe();
     CHECK(ev_exp.has_value() && ev_exp->valid());
+    CHECK(ev_exp->native_handle() == nullptr);
 
     // Timeout when unsignaled
     CHECK(ev_exp->wait(0u).error() == Error::timeout);
@@ -358,6 +362,74 @@ void test_native_wake_event() noexcept {
     CHECK(ev_exp->wait(UINT64_MAX).has_value());
     waker.join();
     CHECK(done.load(std::memory_order_acquire));
+
+    // On POSIX, ShmRing::set_native_wake_events accepts (nullptr, nullptr) and rejects non-null
+    const std::size_t req = static_cast<std::size_t>(ShmRing::required_bytes(4096u));
+    auto reg_exp = ShmRegion::create_anonymous(req, "slc_posix_nwe");
+    CHECK(reg_exp.has_value());
+    IpcConfig cfg{};
+    cfg.data_capacity = 4096u;
+    auto ring_exp = ShmRing::init(*reg_exp, cfg);
+    CHECK(ring_exp.has_value());
+    CHECK(ring_exp->set_native_wake_events(nullptr, nullptr).has_value());
+    CHECK(ring_exp->set_native_wake_events(&(*ev_exp), nullptr).error() == Error::invalid_arg);
+#else
+    // Win32 invalid name rejection (Section 2.1)
+    NativeWakeEvent ev_p, ev_c;
+    CHECK(NativeWakeEvent::open_ring_pair_win32(nullptr, ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("", ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("/", ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("../escape", ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("a\\b", ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("a/b", ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_ring_pair_win32("\x01" "ctrl", ev_p, ev_c).error() == Error::invalid_arg);
+    char too_long[235]{};
+    std::memset(too_long, 'a', 231u);
+    CHECK(NativeWakeEvent::open_ring_pair_win32(too_long, ev_p, ev_c).error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_named_win32("../bad_ev").error() == Error::invalid_arg);
+    CHECK(NativeWakeEvent::open_named_win32("\x1f" "bad_ev").error() == Error::invalid_arg);
+
+    // Valid Win32 ring event pair + ShmRing::set_native_wake_events
+    CHECK(NativeWakeEvent::open_ring_pair_win32("/slc_unit_win_pair", ev_p, ev_c).has_value());
+    CHECK(ev_p.valid() && ev_p.native_handle() != nullptr);
+    CHECK(ev_c.valid() && ev_c.native_handle() != nullptr);
+
+    const uint64_t cap = 128u;
+    const std::size_t req = static_cast<std::size_t>(ShmRing::required_bytes(cap));
+    auto reg_exp = ShmRegion::create_anonymous(req, "slc_win_nwe");
+    CHECK(reg_exp.has_value());
+    IpcConfig cfg{};
+    cfg.data_capacity = cap;
+    cfg.enable_shared_futex = true;
+    auto prod = ShmRing::init(*reg_exp, cfg);
+    auto cons = ShmRing::attach(*reg_exp);
+    CHECK(prod.has_value() && cons.has_value());
+
+    // Reject invalid (default-constructed) NativeWakeEvent
+    NativeWakeEvent empty_ev;
+    CHECK(prod->set_native_wake_events(&empty_ev, nullptr).error() == Error::invalid_arg);
+    CHECK(prod->set_native_wake_events(nullptr, &empty_ev).error() == Error::invalid_arg);
+
+    // Attach valid events to producer & consumer
+    CHECK(prod->set_native_wake_events(&ev_p, &ev_c).has_value());
+    CHECK(cons->set_native_wake_events(&ev_p, &ev_c).has_value());
+
+    // Cross-thread wait_readable wake via Win32 named auto-reset event
+    std::thread sender([&prod]() noexcept {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto r = prod->try_reserve(16u, 0u);
+        CHECK(r.has_value());
+        prod->commit(*r);
+    });
+    CHECK(cons->wait_readable(2000000000ULL).has_value());
+    sender.join();
+    auto fv = cons->try_peek();
+    CHECK(fv.has_value());
+    cons->consume(*fv);
+
+    // Detach cleanly
+    CHECK(prod->set_native_wake_events(nullptr, nullptr).has_value());
+    CHECK(cons->set_native_wake_events(nullptr, nullptr).has_value());
 #endif
 }
 
@@ -472,6 +544,66 @@ void test_ring_net_bridge_dekker_and_fallback() noexcept {
     auto out3 = bridge.arm_readable_wait(fb_loop, *cons, op, nullptr);
     CHECK(!out3.has_value() && out3.error() == Error::invalid_arg);
 #endif
+
+    // 5. Bidirectional arm_writable_wait + is_writable_or_closed coverage
+    const uint64_t small_cap = 64u;
+    const std::size_t small_req = static_cast<std::size_t>(ShmRing::required_bytes(small_cap));
+    auto small_reg = ShmRegion::create_anonymous(small_req, "slc_bridge_wr");
+    CHECK(small_reg.has_value());
+    IpcConfig wcfg{};
+    wcfg.data_capacity = small_cap;
+    wcfg.enable_shared_futex = true;
+    wcfg.enable_uring_futex = true;
+    auto wprod = ShmRing::init(*small_reg, wcfg);
+    auto wcons = ShmRing::attach(*small_reg);
+    CHECK(wprod.has_value() && wcons.has_value());
+
+    const uint64_t frame_need = aligned_frame_total(24u); // 32 bytes == cap / 2
+    CHECK(wprod->is_writable_or_closed(frame_need));
+    CHECK(wprod->is_writable_or_closed(small_cap)); // oversize returns true for caller inspection
+
+    // Fill ring completely (2 x 32B frames = 64B)
+    for (int k = 0; k < 2; ++k) {
+        auto wr = wprod->try_reserve(24u, 0u);
+        CHECK(wr.has_value());
+        wprod->commit(*wr);
+    }
+    CHECK(!wprod->is_writable_or_closed(frame_need));
+
+    // Oversize min_free_bytes rejected by arm_writable_wait convenience overload
+    MockNetLoop wloop{};
+    wloop.rx.caps.has_futex_wait = true;
+    wloop.rx.busy_first_n = 1; // Exercise -EAGAIN retry loop
+    MockIoOpNode wop{};
+    ShmRingNetBridge wbridge;
+    auto w_bad = wbridge.arm_writable_wait(wloop, *wprod, small_cap, wop);
+    CHECK(!w_bad.has_value() && w_bad.error() == Error::invalid_arg);
+
+    auto w_arm = wbridge.arm_writable_wait(wloop, *wprod, frame_need, wop);
+    CHECK(w_arm.has_value() && *w_arm == ShmRingNetBridge::ArmOutcome::armed);
+    CHECK(wloop.rx.arm_calls == 2);
+    CHECK(wloop.rx.last_kind == 12u);
+    CHECK(wloop.rx.last_flags == kIpcFutex2SizeU32);
+    CHECK((wloop.rx.last_flags & 0x80u) == 0u);
+    CHECK((wloop.rx.last_expected & 1u) == 1u);
+
+    // Consumer consumes one frame -> is_writable_or_closed becomes true -> ready_now
+    auto wfv = wcons->try_peek();
+    CHECK(wfv.has_value());
+    wcons->consume(*wfv);
+    CHECK(wprod->is_writable_or_closed(frame_need));
+    const int prev_wcalls = wloop.rx.arm_calls;
+    auto w_ready = wbridge.arm_writable_wait(wloop, *wprod, frame_need, wop);
+    CHECK(w_ready.has_value() && *w_ready == ShmRingNetBridge::ArmOutcome::ready_now);
+    CHECK(wloop.rx.arm_calls == prev_wcalls);
+
+    // Refill and close consumer -> is_writable_or_closed returns true
+    auto wr2 = wprod->try_reserve(24u, 0u);
+    CHECK(wr2.has_value());
+    wprod->commit(*wr2);
+    CHECK(!wprod->is_writable_or_closed(frame_need));
+    wcons->close_consumer();
+    CHECK(wprod->is_writable_or_closed(frame_need));
 }
 
 void test_slab_multi_owner_isolation() noexcept {

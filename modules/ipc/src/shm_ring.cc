@@ -1,4 +1,5 @@
 #include <sluice/ipc/shm_ring.hpp>
+#include <sluice/ipc/ring_net_bridge.hpp>
 #include <sluice/sluice_c.h>
 
 #include <cerrno>
@@ -12,6 +13,19 @@
 #  include <sys/syscall.h>
 #  include <time.h>
 #  include <unistd.h>
+#elif defined(__APPLE__)
+#  include <dlfcn.h>
+#  include <pthread.h>
+#  include <time.h>
+#  include <unistd.h>
+#  if defined(__has_include)
+#    if __has_include(<os/os_sync_wait_on_address.h>)
+#      include <os/os_sync_wait_on_address.h>
+#    endif
+#    if __has_include(<os/clock.h>)
+#      include <os/clock.h>
+#    endif
+#  endif
 #elif defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -87,7 +101,103 @@ inline void futex_wait_shared(std::atomic<uint32_t>* addr,
     (void)::syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT, expected,
                     &ts, nullptr, 0);
 }
+#elif defined(__APPLE__)
+constexpr uint32_t kAppleOsSyncWaitShared = 0x00000001u;
+constexpr uint32_t kAppleOsSyncWakeShared = 0x00000001u;
+constexpr uint32_t kAppleOsClockMachAbsolute = 32u;
 
+#if defined(__has_include)
+#  if __has_include(<os/os_sync_wait_on_address.h>)
+static_assert(static_cast<uint32_t>(OS_SYNC_WAIT_ON_ADDRESS_SHARED) == kAppleOsSyncWaitShared,
+              "OS_SYNC_WAIT_ON_ADDRESS_SHARED ABI mismatch");
+static_assert(static_cast<uint32_t>(OS_SYNC_WAKE_BY_ADDRESS_SHARED) == kAppleOsSyncWakeShared,
+              "OS_SYNC_WAKE_BY_ADDRESS_SHARED ABI mismatch");
+#  endif
+#  if __has_include(<os/clock.h>)
+static_assert(static_cast<uint32_t>(OS_CLOCK_MACH_ABSOLUTE_TIME) == kAppleOsClockMachAbsolute,
+              "OS_CLOCK_MACH_ABSOLUTE_TIME ABI mismatch");
+#  endif
+#endif
+
+using AppleOsSyncWaitTimeoutFn =
+    int (*)(void*, uint64_t, std::size_t, uint32_t, uint32_t, uint64_t);
+using AppleOsSyncWakeAnyFn = int (*)(void*, std::size_t, uint32_t);
+
+struct AppleSharedFutexApi {
+    AppleOsSyncWaitTimeoutFn wait_timeout = nullptr;
+    AppleOsSyncWakeAnyFn wake_any = nullptr;
+};
+
+AppleSharedFutexApi g_apple_futex_api{};
+pthread_once_t g_apple_futex_once = PTHREAD_ONCE_INIT;
+
+extern "C" {
+static void sluice_ipc_init_apple_futex_api() noexcept {
+    void* wait_sym = ::dlsym(RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout");
+    void* wake_sym = ::dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_any");
+    if (wait_sym != nullptr && wake_sym != nullptr) {
+        std::memcpy(&g_apple_futex_api.wait_timeout, &wait_sym, sizeof(wait_sym));
+        std::memcpy(&g_apple_futex_api.wake_any, &wake_sym, sizeof(wake_sym));
+    }
+}
+}
+
+inline const AppleSharedFutexApi& apple_futex_api() noexcept {
+    (void)::pthread_once(&g_apple_futex_once, &sluice_ipc_init_apple_futex_api);
+    return g_apple_futex_api;
+}
+
+inline bool apple_futex_available() noexcept {
+    const auto& api = apple_futex_api();
+    return api.wait_timeout != nullptr && api.wake_any != nullptr;
+}
+
+inline void apple_futex_wake_shared(std::atomic<uint32_t>* addr) noexcept {
+    const auto& api = apple_futex_api();
+    if (api.wake_any != nullptr) {
+        // Deliberately use OS_SYNC_WAKE_BY_ADDRESS_SHARED (0x1), NEVER _NONE.
+        (void)api.wake_any(reinterpret_cast<void*>(addr),
+                           sizeof(uint32_t),
+                           kAppleOsSyncWakeShared);
+    }
+}
+
+inline void apple_futex_wait_shared(std::atomic<uint32_t>* addr,
+                                    uint32_t expected,
+                                    uint64_t rel_timeout_ns) noexcept {
+    const auto& api = apple_futex_api();
+    if (api.wait_timeout != nullptr) {
+        // Clamp relative timeout to prevent arm64 XNU nanoseconds_to_absolutetime overflow;
+        // outer wait loop re-checks deadline_ns on wakeup.
+        constexpr uint64_t kMaxAppleTimeoutNs = 3600ULL * 1000000000ULL;
+        const uint64_t clamped_ns =
+            (rel_timeout_ns > kMaxAppleTimeoutNs) ? kMaxAppleTimeoutNs : rel_timeout_ns;
+        // Deliberately use OS_SYNC_WAIT_ON_ADDRESS_SHARED (0x1), NEVER _NONE.
+        (void)api.wait_timeout(reinterpret_cast<void*>(addr),
+                               static_cast<uint64_t>(expected),
+                               sizeof(uint32_t),
+                               kAppleOsSyncWaitShared,
+                               kAppleOsClockMachAbsolute,
+                               clamped_ns);
+    }
+}
+#elif defined(_WIN32)
+[[nodiscard]] inline DWORD clamp_ceil_ms(uint64_t rem_ns) noexcept {
+    if (rem_ns == 0u) {
+        return 0u;
+    }
+    constexpr uint64_t kMaxWaitMs = 0xFFFFFFFEULL; // NEVER INFINITE (0xFFFFFFFF)
+    const uint64_t whole_ms = rem_ns / 1000000ULL;
+    const uint64_t frac_ns = rem_ns % 1000000ULL;
+    if (whole_ms >= kMaxWaitMs) {
+        return static_cast<DWORD>(kMaxWaitMs);
+    }
+    const uint64_t ceil_ms = whole_ms + (frac_ns > 0u ? 1u : 0u);
+    return static_cast<DWORD>((ceil_ms >= kMaxWaitMs) ? kMaxWaitMs : ceil_ms);
+}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 [[nodiscard]] inline uint32_t arm_waiter_bit(std::atomic<uint32_t>& word) noexcept {
     uint32_t seq = word.load(std::memory_order_acquire);
     for (;;) {
@@ -108,7 +218,7 @@ inline void futex_wait_shared(std::atomic<uint32_t>* addr,
 }
 #endif
 
-inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
+inline bool wake_seq_word(std::atomic<uint32_t>& word) noexcept {
     uint32_t seq = word.load(std::memory_order_relaxed);
     while ((seq & 1u) != 0u) {
         if (word.compare_exchange_weak(seq, seq + 1u,
@@ -116,10 +226,13 @@ inline void wake_seq_word(std::atomic<uint32_t>& word) noexcept {
                                        std::memory_order_relaxed)) {
 #if defined(__linux__)
             futex_wake_shared(&word, 1);
+#elif defined(__APPLE__)
+            apple_futex_wake_shared(&word);
 #endif
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 } // namespace
@@ -227,11 +340,25 @@ ShmRing::attach(std::byte* region_base, std::size_t region_bytes) noexcept {
 }
 
 void ShmRing::notify_producer_wake() noexcept {
-    wake_seq_word(hdr_->producer_wake_seq);
+    const bool won = wake_seq_word(hdr_->producer_wake_seq);
+#if defined(_WIN32)
+    if (won && win32_prod_wake_handle_ != nullptr) {
+        (void)::SetEvent(static_cast<HANDLE>(win32_prod_wake_handle_));
+    }
+#else
+    (void)won;
+#endif
 }
 
 void ShmRing::notify_consumer_wake() noexcept {
-    wake_seq_word(hdr_->consumer_wake_seq);
+    const bool won = wake_seq_word(hdr_->consumer_wake_seq);
+#if defined(_WIN32)
+    if (won && win32_cons_wake_handle_ != nullptr) {
+        (void)::SetEvent(static_cast<HANDLE>(win32_cons_wake_handle_));
+    }
+#else
+    (void)won;
+#endif
 }
 
 void ShmRing::notify_wake_fd() noexcept {
@@ -270,6 +397,37 @@ cxx::Status ShmRing::set_wake_fds(int wake_write_fd, int wake_read_fd) noexcept 
     wake_write_fd_ = wake_write_fd;
     wake_read_fd_ = wake_read_fd;
     return cxx::Status::ok();
+}
+
+cxx::Status ShmRing::set_native_wake_events(const NativeWakeEvent* prod_wake,
+                                            const NativeWakeEvent* cons_wake) noexcept {
+    if (!valid()) {
+        return cxx::Error::invalid_arg;
+    }
+#if defined(_WIN32)
+    void* ph = nullptr;
+    void* ch = nullptr;
+    if (prod_wake != nullptr) {
+        ph = prod_wake->native_handle();
+        if (ph == nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+    }
+    if (cons_wake != nullptr) {
+        ch = cons_wake->native_handle();
+        if (ch == nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+    }
+    win32_prod_wake_handle_ = ph;
+    win32_cons_wake_handle_ = ch;
+    return cxx::Status::ok();
+#else
+    if (prod_wake != nullptr || cons_wake != nullptr) {
+        return cxx::Error::invalid_arg;
+    }
+    return cxx::Status::ok();
+#endif
 }
 
 void ShmRing::close_producer() noexcept {
@@ -359,6 +517,31 @@ cxx::Status ShmRing::wait_readable(uint64_t timeout_ns) noexcept {
             }
             continue;
         }
+#elif defined(__APPLE__)
+        if (shared_futex_ && apple_futex_available()) {
+            const uint32_t armed_seq = arm_waiter_bit(hdr_->producer_wake_seq);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            apple_futex_wait_shared(&hdr_->producer_wake_seq, armed_seq, rem);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            continue;
+        }
+#elif defined(_WIN32)
+        if (shared_futex_ && win32_prod_wake_handle_ != nullptr) {
+            (void)arm_waiter_bit(hdr_->producer_wake_seq);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            const DWORD wait_ms = clamp_ceil_ms(rem);
+            (void)::WaitForSingleObject(static_cast<HANDLE>(win32_prod_wake_handle_), wait_ms);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            continue;
+        }
 #endif
         if (is_ready()) {
             return cxx::Status::ok();
@@ -426,6 +609,31 @@ cxx::Status ShmRing::wait_writable(uint64_t min_free_bytes, uint64_t timeout_ns)
                 return cxx::Status::ok();
             }
             futex_wait_shared(&hdr_->consumer_wake_seq, armed_seq, rem);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            continue;
+        }
+#elif defined(__APPLE__)
+        if (shared_futex_ && apple_futex_available()) {
+            const uint32_t armed_seq = arm_waiter_bit(hdr_->consumer_wake_seq);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            apple_futex_wait_shared(&hdr_->consumer_wake_seq, armed_seq, rem);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            continue;
+        }
+#elif defined(_WIN32)
+        if (shared_futex_ && win32_cons_wake_handle_ != nullptr) {
+            (void)arm_waiter_bit(hdr_->consumer_wake_seq);
+            if (is_ready()) {
+                return cxx::Status::ok();
+            }
+            const DWORD wait_ms = clamp_ceil_ms(rem);
+            (void)::WaitForSingleObject(static_cast<HANDLE>(win32_cons_wake_handle_), wait_ms);
             if (is_ready()) {
                 return cxx::Status::ok();
             }

@@ -12,12 +12,13 @@ try_peek / consume / close_producer / close_consumer:
   5. Clean EOF termination after close_producer + drain (no deadlock).
   6. Cross-process Linux futex Dekker wakeup handshake under ARMv8.3 LDAPR weak memory.
   7. Untrusted-peer SHM header/pointer corruption bounds (0 OOB, 0 u64 wrap, 0 hang).
-  8. Linux 6.7+ IORING_OP_FUTEX_WAIT cross-process wakeup (Model E: non-private futex, Dekker, -EAGAIN, cancel).
+  8. Linux 6.7+ IORING_OP_FUTEX_WAIT cross-process wakeup (Model E: non-private futex, Dekker, -EAGAIN, cancel, bidirectional arm_writable_wait).
   9. ShmSlabPool + ShmCreditLedger crash reclaim, ByteGate credit conservation & ABA guard (Model F).
+ 10. Win32 cross-process named auto-reset CreateEventW + Dekker waiter-bit interleaving (Model G: stale signal, commit-before/during-wait, EOF close).
 
 Supports:
-  - Default mode: exhaustive BFS across ring, futex Dekker, untrusted-header, epoch, uring_futex, and slab models.
-  - --self-test: runs 23 mandatory mutation probes (15 baseline + 8 v1.4.0) and asserts exact [ERR_*] tags.
+  - Default mode: exhaustive BFS across ring, futex Dekker, untrusted-header, epoch, uring_futex, uring_writable, win32_event, and slab models.
+  - --self-test: runs 29 mandatory mutation probes and asserts exact [ERR_*] tags.
   - --run-self-test: runs both exhaustive BFS and --self-test.
 """
 
@@ -1171,6 +1172,10 @@ MUTATIONS = [
     ("slab", "slab_resolve_ignore_gen", {"ERR_SLAB_ABA_UAF"}),
     ("slab", "slab_reclaim_wrong_owner", {"ERR_LIVE_OWNER_CLOBBERED"}),
     ("slab", "slab_broadcast_ref_leak", {"ERR_REFCOUNT_LEAK"}),
+    ("uring_writable", "uring_writable_private_flag", {"ERR_FUTEX2_PRIVATE_FORBIDDEN"}),
+    ("uring_writable", "uring_writable_omit_eagain_recheck", {"ERR_EAGAIN_LOST_WAKEUP"}),
+    ("win32_event", "win32_event_omit_post_arm_recheck", {"ERR_LOST_WAKEUP"}),
+    ("win32_event", "win32_event_omit_notifier_fence", {"ERR_LOST_WAKEUP"}),
 ]
 
 
@@ -1587,6 +1592,526 @@ def run_uring_futex_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
 
 
 # =============================================================================
+# Model E2: Bidirectional ShmRingNetBridge::arm_writable_wait (consumer_wake_seq)
+# =============================================================================
+
+
+@dataclass(**_DC_KW)
+class UringWritableState:
+    has_space: bool
+    cons_closed: bool
+    cons_wake_seq: int       # even = idle, odd = producer waiter armed
+    waiter_pc: str           # "IDLE", "ARMED", "RECHECKED", "SQE_SUBMITTED", "WOKEN", "CANCELLED"
+    armed_val: int
+    sqe_flags: int
+    sqe_inflight: bool
+    cons_pc: str             # "IDLE", "CONSUMED_OR_CLOSED", "DONE"
+    cancel_req: bool
+
+
+def run_uring_writable_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
+    init = UringWritableState(
+        has_space=False,
+        cons_closed=False,
+        cons_wake_seq=0,
+        waiter_pc="IDLE",
+        armed_val=0,
+        sqe_flags=0,
+        sqe_inflight=False,
+        cons_pc="IDLE",
+        cancel_req=False,
+    )
+    q: deque[UringWritableState] = deque([init])
+    seen: set[UringWritableState] = {init}
+    terminals = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.sqe_inflight and (s.sqe_flags & FUTEX2_PRIVATE) != 0:
+            raise InvariantViolation(
+                "ERR_FUTEX2_PRIVATE_FORBIDDEN",
+                f"arm_writable_wait submitted with FUTEX2_PRIVATE (flags=0x{s.sqe_flags:x})",
+            )
+
+        if s.cons_pc == "DONE" and s.waiter_pc == "SQE_SUBMITTED" and s.sqe_inflight:
+            raise InvariantViolation(
+                "ERR_LOST_WAKEUP",
+                f"arm_writable_wait SQE blocked after consumer DONE (space={s.has_space}, "
+                f"closed={s.cons_closed}, seq={s.cons_wake_seq}, armed={s.armed_val})",
+            )
+
+        is_term = (
+            s.waiter_pc in ("WOKEN", "CANCELLED")
+            and not s.sqe_inflight
+            and (s.cons_pc == "DONE" or s.waiter_pc == "CANCELLED")
+        )
+        if is_term:
+            terminals += 1
+            continue
+
+        nxt: list[UringWritableState] = []
+
+        if s.waiter_pc == "IDLE":
+            new_seq = s.cons_wake_seq if (s.cons_wake_seq & 1) else (s.cons_wake_seq + 1)
+            nxt.append(
+                UringWritableState(
+                    has_space=s.has_space,
+                    cons_closed=s.cons_closed,
+                    cons_wake_seq=new_seq,
+                    waiter_pc="ARMED",
+                    armed_val=new_seq,
+                    sqe_flags=0,
+                    sqe_inflight=False,
+                    cons_pc=s.cons_pc,
+                    cancel_req=s.cancel_req,
+                )
+            )
+        elif s.waiter_pc == "ARMED":
+            if s.has_space or s.cons_closed:
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc="WOKEN",
+                        armed_val=s.armed_val,
+                        sqe_flags=0,
+                        sqe_inflight=False,
+                        cons_pc=s.cons_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc="RECHECKED",
+                        armed_val=s.armed_val,
+                        sqe_flags=0,
+                        sqe_inflight=False,
+                        cons_pc=s.cons_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+        elif s.waiter_pc == "RECHECKED":
+            flags = (
+                (FUTEX2_SIZE_U32 | FUTEX2_PRIVATE)
+                if mutation == "uring_writable_private_flag"
+                else FUTEX2_SIZE_U32
+            )
+            if s.cons_wake_seq != s.armed_val:
+                if mutation == "uring_writable_omit_eagain_recheck":
+                    raise InvariantViolation(
+                        "ERR_EAGAIN_LOST_WAKEUP",
+                        "arm_writable_wait SQE returned -EAGAIN without re-checking is_writable_or_closed",
+                    )
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc="WOKEN",
+                        armed_val=s.armed_val,
+                        sqe_flags=flags,
+                        sqe_inflight=False,
+                        cons_pc=s.cons_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc="SQE_SUBMITTED",
+                        armed_val=s.armed_val,
+                        sqe_flags=flags,
+                        sqe_inflight=True,
+                        cons_pc=s.cons_pc,
+                        cancel_req=s.cancel_req,
+                    )
+                )
+        elif s.waiter_pc == "SQE_SUBMITTED":
+            if not s.cancel_req:
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc="CANCELLED",
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=False,
+                        cons_pc=s.cons_pc,
+                        cancel_req=True,
+                    )
+                )
+
+        if s.cons_pc == "IDLE":
+            for do_close in (False, True):
+                nxt.append(
+                    UringWritableState(
+                        has_space=(not do_close) or s.has_space,
+                        cons_closed=do_close or s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc=s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=s.sqe_inflight,
+                        cons_pc="CONSUMED_OR_CLOSED",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+        elif s.cons_pc == "CONSUMED_OR_CLOSED":
+            if (s.cons_wake_seq & 1) != 0:
+                new_seq = s.cons_wake_seq + 1
+                woke = s.waiter_pc == "SQE_SUBMITTED"
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=new_seq,
+                        waiter_pc="WOKEN" if woke else s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=False if woke else s.sqe_inflight,
+                        cons_pc="DONE",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+            else:
+                nxt.append(
+                    UringWritableState(
+                        has_space=s.has_space,
+                        cons_closed=s.cons_closed,
+                        cons_wake_seq=s.cons_wake_seq,
+                        waiter_pc=s.waiter_pc,
+                        armed_val=s.armed_val,
+                        sqe_flags=s.sqe_flags,
+                        sqe_inflight=s.sqe_inflight,
+                        cons_pc="DONE",
+                        cancel_req=s.cancel_req,
+                    )
+                )
+
+        if not nxt:
+            raise InvariantViolation("ERR_STUCK", f"No transitions from {s}")
+
+        for ns in nxt:
+            if ns not in seen:
+                seen.add(ns)
+                q.append(ns)
+
+    return len(seen), terminals
+
+
+# =============================================================================
+# Model G: Win32 Auto-Reset Named CreateEventW + Dekker Waiter-Bit Interleaving
+# =============================================================================
+# Covers Section 2.2: stale pre-signaled auto-reset event, commit/close before
+# wait, commit/close during wait, Dekker SeqCst fence, and mandatory post-arm
+# recheck before WaitForSingleObject.
+
+
+@dataclass(**_DC_KW)
+class Win32EventState:
+    notifier_pc: str        # "N_STORE", "N_FENCE", "N_LOAD_WAKE", "N_SET_EVENT", "N_DONE"
+    waiter_pc: str          # "W_ARM_CAS", "W_FENCE", "W_RECHECK", "W_WAIT_OBJ", "W_SLEEPING", "W_POST_WAIT", "W_DONE"
+    ready: bool             # frame committed or peer closed (EOF)
+    n_sb_pending: bool      # notifier store buffer not yet globally visible
+    wake_seq: int           # coherent wake_seq (odd = armed, even = disarmed)
+    wake_seq_vis: int       # wake_seq visible to notifier before waiter fence
+    event_signaled: bool    # Win32 auto-reset CreateEventW kernel signaled state
+
+
+def run_win32_event_bfs(
+    stale_signal: bool,
+    pre_armed: bool,
+    mutation: Optional[str] = None,
+) -> Tuple[int, int]:
+    init_seq = 1 if pre_armed else 0
+    init = Win32EventState(
+        notifier_pc="N_STORE",
+        waiter_pc="W_ARM_CAS",
+        ready=False,
+        n_sb_pending=False,
+        wake_seq=init_seq,
+        wake_seq_vis=init_seq,
+        event_signaled=stale_signal,
+    )
+    q: deque[Win32EventState] = deque([init])
+    seen: set[Win32EventState] = {init}
+    terminals = 0
+
+    while q:
+        s = q.popleft()
+
+        if s.notifier_pc == "N_DONE" and s.waiter_pc == "W_SLEEPING" and not s.event_signaled:
+            raise InvariantViolation(
+                "ERR_LOST_WAKEUP",
+                f"Win32 WaitForSingleObject permanently asleep after notifier DONE "
+                f"(ready={s.ready}, wake_seq={s.wake_seq}, event_signaled={s.event_signaled})",
+            )
+
+        if s.notifier_pc == "N_DONE" and s.waiter_pc == "W_DONE":
+            terminals += 1
+            continue
+
+        nxt: list[Win32EventState] = []
+
+        # Spontaneous store buffer drain / cache propagation
+        if s.n_sb_pending:
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc=s.waiter_pc,
+                    ready=s.ready,
+                    n_sb_pending=False,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        if s.wake_seq_vis != s.wake_seq:
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc=s.waiter_pc,
+                    ready=s.ready,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq,
+                    event_signaled=s.event_signaled,
+                )
+            )
+
+        # ---- Notifier transitions (commit / close_producer / consume / close_consumer) ----
+        if s.notifier_pc == "N_STORE":
+            next_n = "N_LOAD_WAKE" if mutation == "win32_event_omit_notifier_fence" else "N_FENCE"
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=next_n,
+                    waiter_pc=s.waiter_pc,
+                    ready=True,
+                    n_sb_pending=True,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        elif s.notifier_pc == "N_FENCE":
+            nxt.append(
+                Win32EventState(
+                    notifier_pc="N_LOAD_WAKE",
+                    waiter_pc=s.waiter_pc,
+                    ready=s.ready,
+                    n_sb_pending=False,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        elif s.notifier_pc == "N_LOAD_WAKE":
+            next_n = "N_SET_EVENT" if (s.wake_seq_vis & 1) != 0 else "N_DONE"
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=next_n,
+                    waiter_pc=s.waiter_pc,
+                    ready=s.ready,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq_vis,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        elif s.notifier_pc == "N_SET_EVENT":
+            # CAS odd -> even; winner calls SetEvent(ev_handle)
+            if (s.wake_seq & 1) != 0:
+                new_seq = s.wake_seq + 1
+                if s.waiter_pc == "W_SLEEPING":
+                    # Auto-reset event wakes sleeping waiter and resets to unsignaled
+                    nxt.append(
+                        Win32EventState(
+                            notifier_pc="N_DONE",
+                            waiter_pc="W_POST_WAIT",
+                            ready=s.ready,
+                            n_sb_pending=s.n_sb_pending,
+                            wake_seq=new_seq,
+                            wake_seq_vis=new_seq,
+                            event_signaled=False,
+                        )
+                    )
+                else:
+                    nxt.append(
+                        Win32EventState(
+                            notifier_pc="N_DONE",
+                            waiter_pc=s.waiter_pc,
+                            ready=s.ready,
+                            n_sb_pending=s.n_sb_pending,
+                            wake_seq=new_seq,
+                            wake_seq_vis=new_seq,
+                            event_signaled=True,
+                        )
+                    )
+            else:
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc="N_DONE",
+                        waiter_pc=s.waiter_pc,
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq,
+                        event_signaled=s.event_signaled,
+                    )
+                )
+
+        # ---- Waiter transitions (wait_readable / wait_writable with CreateEventW) ----
+        if s.waiter_pc == "W_ARM_CAS":
+            armed = s.wake_seq if (s.wake_seq & 1) != 0 else (s.wake_seq + 1)
+            next_w = "W_WAIT_OBJ" if mutation == "win32_event_omit_post_arm_recheck" else "W_FENCE"
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc=next_w,
+                    ready=s.ready,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=armed,
+                    wake_seq_vis=s.wake_seq_vis,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        elif s.waiter_pc == "W_FENCE":
+            nxt.append(
+                Win32EventState(
+                    notifier_pc=s.notifier_pc,
+                    waiter_pc="W_RECHECK",
+                    ready=s.ready,
+                    n_sb_pending=s.n_sb_pending,
+                    wake_seq=s.wake_seq,
+                    wake_seq_vis=s.wake_seq,
+                    event_signaled=s.event_signaled,
+                )
+            )
+        elif s.waiter_pc == "W_RECHECK":
+            if not s.ready:
+                can_true, can_false = False, True
+            elif s.n_sb_pending:
+                can_true, can_false = True, True
+            else:
+                can_true, can_false = True, False
+
+            if can_true:
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_DONE",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq_vis,
+                        event_signaled=s.event_signaled,
+                    )
+                )
+            if can_false:
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_WAIT_OBJ",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq_vis,
+                        event_signaled=s.event_signaled,
+                    )
+                )
+        elif s.waiter_pc == "W_WAIT_OBJ":
+            # WaitForSingleObject on auto-reset event
+            if s.event_signaled:
+                # Immediately consumes the auto-reset signal and proceeds to post-wait recheck
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_POST_WAIT",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq,
+                        event_signaled=False,
+                    )
+                )
+            else:
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_SLEEPING",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq,
+                        event_signaled=False,
+                    )
+                )
+        elif s.waiter_pc == "W_POST_WAIT":
+            # Re-check is_ready(); if not ready (e.g. stale pre-signaled wakeup), loop to W_ARM_CAS!
+            if s.ready and not s.n_sb_pending:
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_DONE",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq_vis,
+                        event_signaled=s.event_signaled,
+                    )
+                )
+            else:
+                if s.ready:
+                    nxt.append(
+                        Win32EventState(
+                            notifier_pc=s.notifier_pc,
+                            waiter_pc="W_DONE",
+                            ready=s.ready,
+                            n_sb_pending=s.n_sb_pending,
+                            wake_seq=s.wake_seq,
+                            wake_seq_vis=s.wake_seq_vis,
+                            event_signaled=s.event_signaled,
+                        )
+                    )
+                nxt.append(
+                    Win32EventState(
+                        notifier_pc=s.notifier_pc,
+                        waiter_pc="W_ARM_CAS",
+                        ready=s.ready,
+                        n_sb_pending=s.n_sb_pending,
+                        wake_seq=s.wake_seq,
+                        wake_seq_vis=s.wake_seq_vis,
+                        event_signaled=s.event_signaled,
+                    )
+                )
+
+        if not nxt:
+            raise InvariantViolation(
+                "ERR_LOST_WAKEUP",
+                f"Win32 event deadlock at notifier={s.notifier_pc}, waiter={s.waiter_pc}",
+            )
+
+        for ns in nxt:
+            if ns not in seen:
+                seen.add(ns)
+                q.append(ns)
+
+    if terminals == 0:
+        raise InvariantViolation("ERR_NO_TERMINAL", "no win32_event terminal state reached")
+    return len(seen), terminals
+
+
+# =============================================================================
 # Model F: Contract B — ShmSlabPool Multi-Owner (8-bit owner_id) +
 #          ShmCreditLedger Crash Reclaim + ShmBroadcastHub Refcount Conservation
 # =============================================================================
@@ -1915,6 +2440,22 @@ def run_normal() -> bool:
     total_states += uf_states
     print(f"  [PASS] uring_futex_wait: {uf_states} states explored, {uf_terms} terminal states, 0 violations")
 
+    uw_states, uw_terms = run_uring_writable_bfs(mutation=None)
+    total_states += uw_states
+    print(f"  [PASS] uring_writable_wait: {uw_states} states explored, {uw_terms} terminal states, 0 violations")
+
+    for stale_sig, pre_arm, label in (
+        (False, False, "win32_event_clean_init"),
+        (True, False, "win32_event_stale_signal"),
+        (False, True, "win32_event_pre_armed"),
+        (True, True, "win32_event_stale_and_pre_armed"),
+    ):
+        we_states, we_terms = run_win32_event_bfs(
+            stale_signal=stale_sig, pre_armed=pre_arm, mutation=None
+        )
+        total_states += we_states
+        print(f"  [PASS] {label}: {we_states} states explored, {we_terms} terminal states, 0 violations")
+
     sl_states, sl_terms = run_slab_pool_bfs(mutation=None)
     total_states += sl_states
     print(f"  [PASS] shm_slab_credit_ledger: {sl_states} states explored, {sl_terms} terminal states, 0 violations")
@@ -1922,7 +2463,8 @@ def run_normal() -> bool:
     elapsed = time.monotonic() - t0
     print(
         f"PASS: check_ipc_ring exhaustive BFS ({len(SCENARIOS)} ring + 2 dekker + 1 untrusted + "
-        f"1 epoch + 1 uring_futex + 1 slab, {total_states} states/cases, {elapsed:.3f}s)"
+        f"1 epoch + 1 uring_futex + 1 uring_writable + 4 win32_event + 1 slab, "
+        f"{total_states} states/cases, {elapsed:.3f}s)"
     )
     return True
 
@@ -1942,6 +2484,10 @@ def run_self_test() -> bool:
                 run_epoch_liveness_bfs(mutation=mut_name)
             elif model_kind == "uring_futex":
                 run_uring_futex_bfs(mutation=mut_name)
+            elif model_kind == "uring_writable":
+                run_uring_writable_bfs(mutation=mut_name)
+            elif model_kind == "win32_event":
+                run_win32_event_bfs(stale_signal=False, pre_armed=False, mutation=mut_name)
             elif model_kind == "slab":
                 run_slab_pool_bfs(mutation=mut_name)
             else:

@@ -5,17 +5,11 @@
 //! and `libsluice_ipc` `SLC_IPC_ABI_VERSION_1_2` (`slc_ipc_slab_*`).
 
 use core::mem::{align_of, offset_of, size_of};
-#[cfg(unix)]
 use core::ptr;
-#[cfg(unix)]
 use core::slice;
-#[cfg(unix)]
-use core::sync::atomic::Ordering;
-use core::sync::atomic::{AtomicU32, AtomicU64};
-#[cfg(unix)]
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-#[cfg(unix)]
 use crate::shm_ring::{IpcError, PeerRole, Result, ShmRegion};
 
 /// Magic value `"SLCSLAB1"` stored in [`ShmSlabHeader::magic`].
@@ -276,7 +270,6 @@ const _: () = {
 ///
 /// Automatically releases its refcount on [`Drop`] unless ownership is explicitly
 /// transferred to a peer via [`SlabLease::into_desc`].
-#[cfg(unix)]
 #[must_use = "SlabLease releases its slot immediately if dropped"]
 pub struct SlabLease<'a> {
     pool: &'a ShmSlabPool,
@@ -285,10 +278,8 @@ pub struct SlabLease<'a> {
     active: bool,
 }
 
-#[cfg(unix)]
 unsafe impl Send for SlabLease<'_> {}
 
-#[cfg(unix)]
 impl<'a> SlabLease<'a> {
     #[inline]
     pub fn desc(&self) -> ShmBufDesc {
@@ -321,7 +312,6 @@ impl<'a> SlabLease<'a> {
     }
 }
 
-#[cfg(unix)]
 impl Drop for SlabLease<'_> {
     fn drop(&mut self) {
         if self.active {
@@ -333,7 +323,6 @@ impl Drop for SlabLease<'_> {
 
 /// Lock-free cross-process shared-memory slab pool for large AI tensors,
 /// KV-Cache blocks, and Apache Arrow batches (Contract B).
-#[cfg(unix)]
 pub struct ShmSlabPool {
     region: Arc<ShmRegion>,
     hdr: *const ShmSlabHeader,
@@ -344,12 +333,9 @@ pub struct ShmSlabPool {
     slot_count: u32,
 }
 
-#[cfg(unix)]
 unsafe impl Send for ShmSlabPool {}
-#[cfg(unix)]
 unsafe impl Sync for ShmSlabPool {}
 
-#[cfg(unix)]
 impl ShmSlabPool {
     #[inline]
     pub const fn required_bytes(slot_bytes: u32, slot_count: u32) -> Option<u64> {

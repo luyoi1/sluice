@@ -98,6 +98,67 @@ struct InlinePullDriver {
     std::coroutine_handle<promise_type> h{};
 };
 
+// Tag wrapper indicating by-value ownership of an rvalue upstream stream.
+// Preserves 100% backwards compatibility for explicit `TakeStream<MyStream>(lval, n)`.
+template <typename Stream>
+struct OwnedUpstream {
+    using stream_type = Stream;
+};
+
+template <typename T>
+inline constexpr bool kIsOwnedUpstream = false;
+
+template <typename Stream>
+inline constexpr bool kIsOwnedUpstream<OwnedUpstream<Stream>> = true;
+
+// Holds an upstream stream either by non-owning pointer (lvalue) or by value (rvalue).
+template <typename Upstream>
+class UpstreamHolder {
+public:
+    using stream_type = Upstream;
+
+    explicit UpstreamHolder(Upstream& src) noexcept : ptr_(&src) {}
+
+    UpstreamHolder(const UpstreamHolder&) = delete;
+    UpstreamHolder& operator=(const UpstreamHolder&) = delete;
+    UpstreamHolder(UpstreamHolder&&) noexcept = default;
+    UpstreamHolder& operator=(UpstreamHolder&&) noexcept = default;
+
+    [[nodiscard]] Upstream* get() noexcept { return ptr_; }
+    [[nodiscard]] const Upstream* get() const noexcept { return ptr_; }
+    [[nodiscard]] bool valid() const noexcept { return ptr_ != nullptr; }
+
+private:
+    Upstream* ptr_ = nullptr;
+};
+
+template <typename Stream>
+class UpstreamHolder<OwnedUpstream<Stream>> {
+public:
+    using stream_type = Stream;
+
+    explicit UpstreamHolder(Stream&& src) noexcept(
+        std::is_nothrow_move_constructible_v<Stream>)
+        : val_(std::move(src)) {}
+
+    UpstreamHolder(const UpstreamHolder&) = delete;
+    UpstreamHolder& operator=(const UpstreamHolder&) = delete;
+    UpstreamHolder(UpstreamHolder&&) noexcept(
+        std::is_nothrow_move_constructible_v<Stream>) = default;
+    UpstreamHolder& operator=(UpstreamHolder&&) noexcept(
+        std::is_nothrow_move_assignable_v<Stream>) = default;
+
+    [[nodiscard]] Stream* get() noexcept { return &val_; }
+    [[nodiscard]] const Stream* get() const noexcept { return &val_; }
+    [[nodiscard]] bool valid() const noexcept { return true; }
+
+private:
+    Stream val_;
+};
+
+template <typename Upstream>
+using upstream_stream_t = typename UpstreamHolder<Upstream>::stream_type;
+
 } // namespace detail
 
 // ============================================================================
@@ -107,25 +168,36 @@ struct InlinePullDriver {
 template <typename Upstream>
 class [[nodiscard]] TakeStream {
 public:
-    using value_type = typename Upstream::value_type;
+    using upstream_t = detail::upstream_stream_t<Upstream>;
+    using value_type = typename upstream_t::value_type;
 
-    TakeStream(Upstream& src, std::size_t limit) noexcept
-        : src_(&src), remaining_(limit) {}
+    template <typename U = Upstream,
+              std::enable_if_t<!detail::kIsOwnedUpstream<U>, int> = 0>
+    TakeStream(U& src, std::size_t limit) noexcept
+        : src_(src), remaining_(limit) {}
+
+    template <typename U = Upstream,
+              std::enable_if_t<detail::kIsOwnedUpstream<U>, int> = 0>
+    TakeStream(typename U::stream_type&& src, std::size_t limit) noexcept(
+        std::is_nothrow_move_constructible_v<typename U::stream_type>)
+        : src_(std::move(src)), remaining_(limit) {}
 
     TakeStream(const TakeStream&) = delete;
     TakeStream& operator=(const TakeStream&) = delete;
-    TakeStream(TakeStream&&) noexcept = default;
-    TakeStream& operator=(TakeStream&&) noexcept = default;
+    TakeStream(TakeStream&&) noexcept(
+        std::is_nothrow_move_constructible_v<detail::UpstreamHolder<Upstream>>) = default;
+    TakeStream& operator=(TakeStream&&) noexcept(
+        std::is_nothrow_move_assignable_v<detail::UpstreamHolder<Upstream>>) = default;
 
     class [[nodiscard]] NextAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
-        using InnerAwaiter = decltype(std::declval<Upstream&>().next());
+        using InnerAwaiter = decltype(std::declval<upstream_t&>().next());
 
     public:
         explicit NextAwaiter(TakeStream* owner) noexcept
             : owner_(owner),
-              exhausted_(owner == nullptr || owner->src_ == nullptr || owner->remaining_ == 0u) {
+              exhausted_(owner == nullptr || !owner->src_.valid() || owner->remaining_ == 0u) {
             if (!exhausted_) {
-                ::new (static_cast<void*>(inner_buf_)) InnerAwaiter(owner_->src_->next());
+                ::new (static_cast<void*>(inner_buf_)) InnerAwaiter(owner_->src_.get()->next());
                 has_inner_ = true;
             }
         }
@@ -189,8 +261,8 @@ public:
     [[nodiscard]] std::size_t remaining() const noexcept { return remaining_; }
 
 private:
-    Upstream*   src_ = nullptr;
-    std::size_t remaining_ = 0u;
+    detail::UpstreamHolder<Upstream> src_;
+    std::size_t                      remaining_ = 0u;
 };
 
 // ============================================================================
@@ -200,7 +272,8 @@ private:
 template <typename Upstream, typename Fn>
 class [[nodiscard]] TransformStream {
 public:
-    using in_type    = typename Upstream::value_type;
+    using upstream_t = detail::upstream_stream_t<Upstream>;
+    using in_type    = typename upstream_t::value_type;
     using value_type = std::decay_t<std::invoke_result_t<Fn&, in_type&&>>;
 
     static_assert(!std::is_void_v<value_type>,
@@ -209,21 +282,33 @@ public:
                       std::is_nothrow_destructible_v<value_type>,
                   "transform result type must be nothrow move-constructible and destructible");
 
-    TransformStream(Upstream& src, Fn fn) noexcept(std::is_nothrow_move_constructible_v<Fn>)
-        : src_(&src), fn_(std::move(fn)) {}
+    template <typename U = Upstream,
+              std::enable_if_t<!detail::kIsOwnedUpstream<U>, int> = 0>
+    TransformStream(U& src, Fn fn) noexcept(std::is_nothrow_move_constructible_v<Fn>)
+        : src_(src), fn_(std::move(fn)) {}
+
+    template <typename U = Upstream,
+              std::enable_if_t<detail::kIsOwnedUpstream<U>, int> = 0>
+    TransformStream(typename U::stream_type&& src, Fn fn) noexcept(
+        std::is_nothrow_move_constructible_v<typename U::stream_type> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : src_(std::move(src)), fn_(std::move(fn)) {}
 
     TransformStream(const TransformStream&) = delete;
     TransformStream& operator=(const TransformStream&) = delete;
-    TransformStream(TransformStream&&) noexcept(std::is_nothrow_move_constructible_v<Fn>) = default;
+    TransformStream(TransformStream&&) noexcept(
+        std::is_nothrow_move_constructible_v<detail::UpstreamHolder<Upstream>> &&
+        std::is_nothrow_move_constructible_v<Fn>) = default;
     TransformStream& operator=(TransformStream&&) noexcept(
+        std::is_nothrow_move_assignable_v<detail::UpstreamHolder<Upstream>> &&
         std::is_nothrow_move_assignable_v<Fn>) = default;
 
     class [[nodiscard]] NextAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
-        using InnerAwaiter = decltype(std::declval<Upstream&>().next());
+        using InnerAwaiter = decltype(std::declval<upstream_t&>().next());
 
     public:
         explicit NextAwaiter(TransformStream* owner) noexcept
-            : owner_(owner), inner_(owner->src_->next()) {}
+            : owner_(owner), inner_(owner->src_.get()->next()) {}
 
         NextAwaiter(const NextAwaiter&) = delete;
         NextAwaiter& operator=(const NextAwaiter&) = delete;
@@ -265,8 +350,8 @@ public:
     [[nodiscard]] NextAwaiter next() noexcept { return NextAwaiter(this); }
 
 private:
-    Upstream* src_ = nullptr;
-    Fn        fn_;
+    detail::UpstreamHolder<Upstream> src_;
+    Fn                               fn_;
 };
 
 // ============================================================================
@@ -277,20 +362,43 @@ template <typename Upstream, typename Pred,
           std::size_t DriverFrameBytes = detail::kStreamDriverFrameBytes>
 class [[nodiscard]] FilterStream {
 public:
-    using value_type = typename Upstream::value_type;
+    using upstream_t = detail::upstream_stream_t<Upstream>;
+    using value_type = typename upstream_t::value_type;
 
     static_assert(DriverFrameBytes >= 512u, "DriverFrameBytes must be >= 512 bytes");
     static_assert(std::is_nothrow_invocable_r_v<bool, Pred&, const value_type&>,
                   "FilterStream predicate must be noexcept-invocable with (const value_type&) returning bool");
-    static_assert(noexcept(std::declval<Upstream&>().next().await_resume()),
+    static_assert(noexcept(std::declval<upstream_t&>().next().await_resume()),
                   "FilterStream upstream await_resume() must be noexcept (InlinePullDriver is non-throwing)");
 
-    FilterStream(Upstream& src, Pred pred) noexcept(std::is_nothrow_move_constructible_v<Pred>)
-        : src_(&src), pred_(std::move(pred)) {}
+    template <typename U = Upstream,
+              std::enable_if_t<!detail::kIsOwnedUpstream<U>, int> = 0>
+    FilterStream(U& src, Pred pred) noexcept(std::is_nothrow_move_constructible_v<Pred>)
+        : src_(src), pred_(std::move(pred)) {}
+
+    template <typename U = Upstream,
+              std::enable_if_t<detail::kIsOwnedUpstream<U>, int> = 0>
+    FilterStream(typename U::stream_type&& src, Pred pred) noexcept(
+        std::is_nothrow_move_constructible_v<typename U::stream_type> &&
+        std::is_nothrow_move_constructible_v<Pred>)
+        : src_(std::move(src)), pred_(std::move(pred)) {}
 
     FilterStream(const FilterStream&) = delete;
     FilterStream& operator=(const FilterStream&) = delete;
-    FilterStream(FilterStream&&) = delete;
+
+    // Idle-state move constructor: safe only when no InlinePullDriver is active.
+    FilterStream(FilterStream&& other) noexcept(
+        std::is_nothrow_move_constructible_v<detail::UpstreamHolder<Upstream>> &&
+        std::is_nothrow_move_constructible_v<Pred>)
+        : src_(std::move(other.src_)),
+          pred_(std::move(other.pred_)),
+          driver_active_(false) {
+        if (other.driver_active_) {
+            ::sluice::cxx::detail::fatal_dtor_error(
+                "coro_ext::FilterStream", ::sluice::cxx::Error::busy);
+        }
+    }
+
     FilterStream& operator=(FilterStream&&) = delete;
 
     class [[nodiscard]] NextAwaiter : public ::sluice::cxx::coro::detail::EnvAwareTag {
@@ -305,6 +413,9 @@ public:
         ~NextAwaiter() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
         }
 
@@ -323,6 +434,7 @@ public:
                 return consumer;
             }
             driver_h_ = drv.h;
+            owner_->driver_active_ = true;
             driver_h_.promise().consumer = consumer;
             driver_h_.promise().env = parent_env_;
             return driver_h_;
@@ -331,6 +443,9 @@ public:
         [[nodiscard]] PullResult<value_type> await_resume() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
             return std::move(out_);
         }
@@ -342,7 +457,7 @@ public:
             FilterStream* owner,
             PullResult<value_type>* out) noexcept {
             for (;;) {
-                PullResult<value_type> r = co_await owner->src_->next();
+                PullResult<value_type> r = co_await owner->src_.get()->next();
                 if (!r.has_item()) {
                     *out = std::move(r);
                     co_return;
@@ -366,8 +481,9 @@ public:
 private:
     alignas(::sluice::cxx::coro::kMaxFrameAlignment)
         unsigned char frame_buf_[DriverFrameBytes]{};
-    Upstream* src_ = nullptr;
-    Pred      pred_;
+    detail::UpstreamHolder<Upstream> src_;
+    Pred                             pred_;
+    bool                             driver_active_ = false;
 };
 
 // ============================================================================
@@ -378,21 +494,46 @@ template <typename Upstream,
           std::size_t DriverFrameBytes = detail::kStreamDriverFrameBytes>
 class [[nodiscard]] BatchStream : public ::sluice::cxx::coro::detail::EnvAwareTag {
 public:
-    using item_type  = typename Upstream::value_type;
+    using upstream_t = detail::upstream_stream_t<Upstream>;
+    using item_type  = typename upstream_t::value_type;
     using value_type = ::sluice::cxx::Span<item_type>;
 
     static_assert(DriverFrameBytes >= 512u, "DriverFrameBytes must be >= 512 bytes");
     static_assert(std::is_nothrow_move_assignable_v<item_type>,
                   "batch(stream, Span<T>) requires nothrow move-assignable T");
-    static_assert(noexcept(std::declval<Upstream&>().next().await_resume()),
+    static_assert(noexcept(std::declval<upstream_t&>().next().await_resume()),
                   "BatchStream upstream await_resume() must be noexcept (InlinePullDriver is non-throwing)");
 
-    BatchStream(Upstream& src, ::sluice::cxx::Span<item_type> out_buf) noexcept
-        : src_(&src), out_buf_(out_buf) {}
+    template <typename U = Upstream,
+              std::enable_if_t<!detail::kIsOwnedUpstream<U>, int> = 0>
+    BatchStream(U& src, ::sluice::cxx::Span<item_type> out_buf) noexcept
+        : src_(src), out_buf_(out_buf) {}
+
+    template <typename U = Upstream,
+              std::enable_if_t<detail::kIsOwnedUpstream<U>, int> = 0>
+    BatchStream(typename U::stream_type&& src, ::sluice::cxx::Span<item_type> out_buf) noexcept(
+        std::is_nothrow_move_constructible_v<typename U::stream_type>)
+        : src_(std::move(src)), out_buf_(out_buf) {}
 
     BatchStream(const BatchStream&) = delete;
     BatchStream& operator=(const BatchStream&) = delete;
-    BatchStream(BatchStream&&) = delete;
+
+    // Idle-state move constructor: safe only when no InlinePullDriver is active.
+    BatchStream(BatchStream&& other) noexcept(
+        std::is_nothrow_move_constructible_v<detail::UpstreamHolder<Upstream>>)
+        : src_(std::move(other.src_)),
+          out_buf_(other.out_buf_),
+          parent_env_(other.parent_env_),
+          pending_err_(other.pending_err_),
+          has_pending_err_(other.has_pending_err_),
+          eof_(other.eof_),
+          driver_active_(false) {
+        if (other.driver_active_) {
+            ::sluice::cxx::detail::fatal_dtor_error(
+                "coro_ext::BatchStream", ::sluice::cxx::Error::busy);
+        }
+    }
+
     BatchStream& operator=(BatchStream&&) = delete;
 
     void bind_parent_env(const ::sluice::cxx::coro::CoroEnv* env) noexcept {
@@ -413,6 +554,9 @@ public:
         ~NextAwaiter() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
         }
 
@@ -421,7 +565,7 @@ public:
         }
 
         [[nodiscard]] bool await_ready() noexcept {
-            if (owner_ == nullptr || owner_->src_ == nullptr || owner_->out_buf_.empty()) {
+            if (owner_ == nullptr || !owner_->src_.valid() || owner_->out_buf_.empty()) {
                 out_ = PullResult<value_type>::from_error(::sluice::cxx::Error::invalid_arg);
                 return true;
             }
@@ -447,6 +591,7 @@ public:
                 return consumer;
             }
             driver_h_ = drv.h;
+            owner_->driver_active_ = true;
             driver_h_.promise().consumer = consumer;
             driver_h_.promise().env = parent_env_;
             return driver_h_;
@@ -455,6 +600,9 @@ public:
         [[nodiscard]] PullResult<value_type> await_resume() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
             return std::move(out_);
         }
@@ -468,7 +616,7 @@ public:
             std::size_t count = 0u;
             const std::size_t cap = owner->out_buf_.size();
             while (count < cap) {
-                PullResult<item_type> r = co_await owner->src_->next();
+                PullResult<item_type> r = co_await owner->src_.get()->next();
                 if (r.has_item()) {
                     owner->out_buf_[count] = std::move(r).value();
                     ++count;
@@ -514,12 +662,13 @@ public:
 private:
     alignas(::sluice::cxx::coro::kMaxFrameAlignment)
         unsigned char frame_buf_[DriverFrameBytes]{};
-    Upstream*                            src_ = nullptr;
+    detail::UpstreamHolder<Upstream>     src_;
     ::sluice::cxx::Span<item_type>       out_buf_{};
     const ::sluice::cxx::coro::CoroEnv*  parent_env_ = nullptr;
     ::sluice::cxx::Error                 pending_err_ = ::sluice::cxx::Error::internal;
     bool                                 has_pending_err_ = false;
     bool                                 eof_ = false;
+    bool                                 driver_active_ = false;
 };
 
 // ============================================================================
@@ -849,7 +998,8 @@ class [[nodiscard]] BufferedPoolStream {
 public:
     static_assert(MaxInflight >= 1u && MaxInflight <= 64u, "MaxInflight must be in [1, 64]");
     static_assert(DriverFrameBytes >= 512u, "DriverFrameBytes must be >= 512 bytes");
-    using in_type    = typename Upstream::value_type;
+    using upstream_t = detail::upstream_stream_t<Upstream>;
+    using in_type    = typename upstream_t::value_type;
     using task_type  = std::invoke_result_t<Fn&, in_type&&>;
     using value_type = typename task_type::value_type;
     using handle_type = typename task_type::handle_type;
@@ -860,10 +1010,25 @@ public:
                       std::is_nothrow_destructible_v<value_type>,
                   "buffered stream value_type must be nothrow movable and destructible");
 
-    BufferedPoolStream(Upstream& src, Fn fn,
+    template <typename U = Upstream,
+              std::enable_if_t<!detail::kIsOwnedUpstream<U>, int> = 0>
+    BufferedPoolStream(U& src, Fn fn,
                        ::sluice::cxx::coro::EngineScheduler sched = {}) noexcept(
         std::is_nothrow_move_constructible_v<Fn>)
-        : src_(&src), fn_(std::move(fn)), sched_(sched) {
+        : src_(src), fn_(std::move(fn)), sched_(sched) {
+        for (std::size_t i = 0u; i < MaxInflight; ++i) {
+            slots_[i].owner = this;
+            slots_[i].idx = i;
+        }
+    }
+
+    template <typename U = Upstream,
+              std::enable_if_t<detail::kIsOwnedUpstream<U>, int> = 0>
+    BufferedPoolStream(typename U::stream_type&& src, Fn fn,
+                       ::sluice::cxx::coro::EngineScheduler sched = {}) noexcept(
+        std::is_nothrow_move_constructible_v<typename U::stream_type> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : src_(std::move(src)), fn_(std::move(fn)), sched_(sched) {
         for (std::size_t i = 0u; i < MaxInflight; ++i) {
             slots_[i].owner = this;
             slots_[i].idx = i;
@@ -872,7 +1037,33 @@ public:
 
     BufferedPoolStream(const BufferedPoolStream&) = delete;
     BufferedPoolStream& operator=(const BufferedPoolStream&) = delete;
-    BufferedPoolStream(BufferedPoolStream&&) = delete;
+
+    // Idle-state move constructor: safe only when no pull driver or in-flight slot is active.
+    BufferedPoolStream(BufferedPoolStream&& other) noexcept(
+        std::is_nothrow_move_constructible_v<detail::UpstreamHolder<Upstream>> &&
+        std::is_nothrow_move_constructible_v<Fn>)
+        : src_(std::move(other.src_)),
+          fn_(std::move(other.fn_)),
+          sched_(other.sched_),
+          next_submit_seq_(other.next_submit_seq_),
+          next_deliver_seq_(other.next_deliver_seq_),
+          pending_err_(other.pending_err_),
+          has_pending_err_(other.has_pending_err_),
+          upstream_eof_(other.upstream_eof_),
+          driver_active_(false) {
+        if (other.driver_active_ ||
+            other.active_inflight_.load(std::memory_order_acquire) != 0u ||
+            other.occupied_count() != 0u) {
+            ::sluice::cxx::detail::fatal_dtor_error(
+                "coro_ext::BufferedPoolStream", ::sluice::cxx::Error::busy);
+        }
+        for (std::size_t i = 0u; i < MaxInflight; ++i) {
+            slots_[i].owner = this;
+            slots_[i].idx = i;
+        }
+        other.upstream_eof_ = true;
+    }
+
     BufferedPoolStream& operator=(BufferedPoolStream&&) = delete;
 
     ~BufferedPoolStream() noexcept {
@@ -906,6 +1097,9 @@ public:
         ~CloseAwaiter() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
         }
 
@@ -938,6 +1132,7 @@ public:
                 return consumer;
             }
             driver_h_ = drv.h;
+            owner_->driver_active_ = true;
             driver_h_.promise().consumer = consumer;
             driver_h_.promise().env = &driver_env_;
             return driver_h_;
@@ -946,6 +1141,9 @@ public:
         void await_resume() noexcept {
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
             owner_->destroy_all_ready_slots();
         }
@@ -982,6 +1180,9 @@ public:
             parent_cancel_link_.unregister();
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
         }
 
@@ -1027,6 +1228,7 @@ public:
                 return consumer;
             }
             driver_h_ = drv.h;
+            owner_->driver_active_ = true;
             driver_h_.promise().consumer = consumer;
             driver_h_.promise().env = &driver_env_;
             return driver_h_;
@@ -1036,6 +1238,9 @@ public:
             parent_cancel_link_.unregister();
             if (driver_h_ != nullptr) {
                 std::exchange(driver_h_, {}).destroy();
+                if (owner_ != nullptr) {
+                    owner_->driver_active_ = false;
+                }
             }
             return std::move(out_);
         }
@@ -1079,7 +1284,7 @@ public:
                     if (free_idx >= MaxInflight) {
                         break;
                     }
-                    PullResult<in_type> item = co_await owner->src_->next();
+                    PullResult<in_type> item = co_await owner->src_.get()->next();
                     if (item.has_item()) {
                         const uint64_t seq = owner->next_submit_seq_++;
                         task_type task = owner->fn_(std::move(item).value());
@@ -1311,7 +1516,7 @@ private:
 
     alignas(::sluice::cxx::coro::kMaxFrameAlignment)
         unsigned char frame_buf_[DriverFrameBytes]{};
-    Upstream*                             src_ = nullptr;
+    detail::UpstreamHolder<Upstream>      src_;
     Fn                                    fn_;
     ::sluice::cxx::coro::EngineScheduler  sched_{};
     ::sluice::cxx::coro::CancelSource     pool_cancel_{};
@@ -1323,6 +1528,7 @@ private:
     ::sluice::cxx::Error                  pending_err_ = ::sluice::cxx::Error::internal;
     bool                                  has_pending_err_ = false;
     bool                                  upstream_eof_ = false;
+    bool                                  driver_active_ = false;
 };
 
 // ============================================================================
@@ -1575,10 +1781,28 @@ template <typename Stream>
     return take(s, p.n);
 }
 
+template <typename Stream,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline TakeStream<detail::OwnedUpstream<std::decay_t<Stream>>> operator|(
+    Stream&& s, pipe::TakePipe p) noexcept(
+        std::is_nothrow_move_constructible_v<std::decay_t<Stream>>) {
+    return TakeStream<detail::OwnedUpstream<std::decay_t<Stream>>>(std::move(s), p.n);
+}
+
 template <typename Stream, typename Pred>
 [[nodiscard]] inline FilterStream<Stream, Pred> operator|(
     Stream& s, pipe::FilterPipe<Pred> p) noexcept {
     return filter(s, std::move(p.pred));
+}
+
+template <typename Stream, typename Pred,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline FilterStream<detail::OwnedUpstream<std::decay_t<Stream>>, Pred> operator|(
+    Stream&& s, pipe::FilterPipe<Pred> p) noexcept(
+        std::is_nothrow_move_constructible_v<std::decay_t<Stream>> &&
+        std::is_nothrow_move_constructible_v<Pred>) {
+    return FilterStream<detail::OwnedUpstream<std::decay_t<Stream>>, Pred>(
+        std::move(s), std::move(p.pred));
 }
 
 template <typename Stream, typename Fn>
@@ -1587,10 +1811,28 @@ template <typename Stream, typename Fn>
     return transform(s, std::move(p.fn));
 }
 
+template <typename Stream, typename Fn,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline TransformStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn> operator|(
+    Stream&& s, pipe::TransformPipe<Fn> p) noexcept(
+        std::is_nothrow_move_constructible_v<std::decay_t<Stream>> &&
+        std::is_nothrow_move_constructible_v<Fn>) {
+    return TransformStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn>(
+        std::move(s), std::move(p.fn));
+}
+
 template <typename Stream, typename T>
 [[nodiscard]] inline BatchStream<Stream> operator|(
     Stream& s, pipe::BatchPipe<T> p) noexcept {
     return batch(s, p.out_buf);
+}
+
+template <typename Stream, typename T,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline BatchStream<detail::OwnedUpstream<std::decay_t<Stream>>> operator|(
+    Stream&& s, pipe::BatchPipe<T> p) noexcept(
+        std::is_nothrow_move_constructible_v<std::decay_t<Stream>>) {
+    return BatchStream<detail::OwnedUpstream<std::decay_t<Stream>>>(std::move(s), p.out_buf);
 }
 
 template <typename Stream, std::size_t MaxInflight, typename Fn>
@@ -1599,10 +1841,30 @@ template <typename Stream, std::size_t MaxInflight, typename Fn>
     return buffered_ordered<MaxInflight>(s, std::move(p.fn));
 }
 
+template <typename Stream, std::size_t MaxInflight, typename Fn,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline BufferedPoolStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn, MaxInflight, true>
+operator|(Stream&& s, pipe::BufferedOrderedPipe<MaxInflight, Fn> p) noexcept(
+    std::is_nothrow_move_constructible_v<std::decay_t<Stream>> &&
+    std::is_nothrow_move_constructible_v<Fn>) {
+    return BufferedPoolStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn, MaxInflight, true>(
+        std::move(s), std::move(p.fn));
+}
+
 template <typename Stream, std::size_t MaxInflight, typename Fn>
 [[nodiscard]] inline BufferedPoolStream<Stream, Fn, MaxInflight, false> operator|(
     Stream& s, pipe::BufferUnorderedPipe<MaxInflight, Fn> p) noexcept {
     return buffer_unordered<MaxInflight>(s, std::move(p.fn));
+}
+
+template <typename Stream, std::size_t MaxInflight, typename Fn,
+          std::enable_if_t<!std::is_lvalue_reference_v<Stream>, int> = 0>
+[[nodiscard]] inline BufferedPoolStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn, MaxInflight, false>
+operator|(Stream&& s, pipe::BufferUnorderedPipe<MaxInflight, Fn> p) noexcept(
+    std::is_nothrow_move_constructible_v<std::decay_t<Stream>> &&
+    std::is_nothrow_move_constructible_v<Fn>) {
+    return BufferedPoolStream<detail::OwnedUpstream<std::decay_t<Stream>>, Fn, MaxInflight, false>(
+        std::move(s), std::move(p.fn));
 }
 
 } // namespace coro_ext

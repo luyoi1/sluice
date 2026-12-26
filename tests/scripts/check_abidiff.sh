@@ -99,7 +99,9 @@ run_abidiff() {
   if [[ -n "$extra_args" ]]; then
     local _extra_abidiff_args=()
     read -r -a _extra_abidiff_args <<< "$extra_args"
-    abidiff_args+=("${_extra_abidiff_args[@]}")
+    if [[ ${#_extra_abidiff_args[@]} -gt 0 ]]; then
+      abidiff_args+=("${_extra_abidiff_args[@]}")
+    fi
   fi
 
   # Only pass --headers-dir1/--headers-dir2 for .so-vs-.so comparisons.

@@ -48,9 +48,30 @@
 _Static_assert(sizeof(slc_ipc_buf_desc_t) == 24, "slc_ipc_buf_desc_t must be 24 bytes");
 
 #ifndef Py_BEGIN_CRITICAL_SECTION
+#  if defined(Py_GIL_DISABLED)
+#    error "Py_GIL_DISABLED requires CPython critical-section API (Py_BEGIN_CRITICAL_SECTION)"
+#  endif
 #  define Py_BEGIN_CRITICAL_SECTION(op) {
 #  define Py_END_CRITICAL_SECTION()     }
 #endif
+
+static inline PyObject *ipc_py_type_alloc(PyTypeObject *tp, Py_ssize_t nitems) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+    allocfunc fn = (allocfunc)PyType_GetSlot(tp, Py_tp_alloc);
+    return fn(tp, nitems);
+#else
+    return tp->tp_alloc(tp, nitems);
+#endif
+}
+
+static inline void ipc_py_type_free(PyTypeObject *tp, void *ptr) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+    freefunc fn = (freefunc)PyType_GetSlot(tp, Py_tp_free);
+    fn(ptr);
+#else
+    tp->tp_free(ptr);
+#endif
+}
 
 #ifndef Py_TPFLAGS_IMMUTABLETYPE
 #  define Py_TPFLAGS_IMMUTABLETYPE 0
@@ -347,7 +368,7 @@ static PyObject *ipc_set_err(ipc_mod_state_t *st, slc_err_t code, const char *ct
     if (msg == NULL) {
         return NULL;
     }
-    PyObject *exc = PyObject_CallOneArg(cls, msg);
+    PyObject *exc = PyObject_CallFunctionObjArgs(cls, msg, NULL);
     Py_DECREF(msg);
     if (exc == NULL) {
         return NULL;
@@ -817,13 +838,21 @@ static PyObject *ipc_export_dlpack_core(
     if (dl_device_obj != Py_None) {
         long dev_type = 0;
         long dev_id = 0;
-        if (!PyTuple_Check(dl_device_obj) || PyTuple_GET_SIZE(dl_device_obj) != 2) {
+        if (!PyTuple_Check(dl_device_obj) || PyTuple_Size(dl_device_obj) != 2) {
             PyErr_SetString(PyExc_ValueError, "dl_device must be a (device_type, device_id) tuple");
             return NULL;
         }
-        dev_type = PyLong_AsLong(PyTuple_GET_ITEM(dl_device_obj, 0));
-        dev_id = PyLong_AsLong(PyTuple_GET_ITEM(dl_device_obj, 1));
-        if (PyErr_Occurred()) {
+        PyObject *dev_type_obj = PyTuple_GetItem(dl_device_obj, 0);
+        PyObject *dev_id_obj = PyTuple_GetItem(dl_device_obj, 1);
+        if (dev_type_obj == NULL || dev_id_obj == NULL) {
+            return NULL;
+        }
+        dev_type = PyLong_AsLong(dev_type_obj);
+        if (dev_type == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        dev_id = PyLong_AsLong(dev_id_obj);
+        if (dev_id == -1 && PyErr_Occurred()) {
             return NULL;
         }
         if (dev_type != IPC_DL_CPU || dev_id != 0) {
@@ -843,15 +872,24 @@ static PyObject *ipc_export_dlpack_core(
 
     bool use_versioned = false;
     if (max_ver_obj != Py_None) {
-        if (!PyTuple_Check(max_ver_obj) || PyTuple_GET_SIZE(max_ver_obj) != 2) {
+        if (!PyTuple_Check(max_ver_obj) || PyTuple_Size(max_ver_obj) != 2) {
             PyErr_SetString(PyExc_ValueError, "max_version must be a (major, minor) tuple");
             return NULL;
         }
-        long major = PyLong_AsLong(PyTuple_GET_ITEM(max_ver_obj, 0));
-        (void)PyLong_AsLong(PyTuple_GET_ITEM(max_ver_obj, 1));
-        if (PyErr_Occurred()) {
+        PyObject *maj_obj = PyTuple_GetItem(max_ver_obj, 0);
+        PyObject *min_obj = PyTuple_GetItem(max_ver_obj, 1);
+        if (maj_obj == NULL || min_obj == NULL) {
             return NULL;
         }
+        long major = PyLong_AsLong(maj_obj);
+        if (major == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        long minor = PyLong_AsLong(min_obj);
+        if (minor == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        (void)minor;
         if (major >= 1) {
             use_versioned = true;
         }
@@ -985,7 +1023,7 @@ static PyObject *ipc_export_dlpack(
         "Cannot export DLPack from an inactive Reservation/FrameView");
 }
 
-static PyObject *ipc_dlpack_device(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+static PyObject *ipc_dlpack_device(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
     return Py_BuildValue("(ii)", IPC_DL_CPU, 0);
 }
 
@@ -1149,11 +1187,11 @@ static PyObject *ipc_export_arrow_c_array(
  * ShmRegion Type
  * -------------------------------------------------------------------------- */
 static int region_traverse(PySluiceShmRegion *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int region_clear(PySluiceShmRegion *self) {
+static int region_clear(PySluiceShmRegion *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1167,8 +1205,8 @@ static void region_dealloc(PySluiceShmRegion *self) {
         py_ipc_region_ctrl_release(ctrl);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -1186,7 +1224,7 @@ static PyObject *region_wrap_handle(PyTypeObject *type, slc_ipc_region_t reg) {
     ctrl->size = slc_ipc_region_size(reg);
     atomic_init(&ctrl->export_count, UINT64_C(0));
 
-    PySluiceShmRegion *self = (PySluiceShmRegion *)type->tp_alloc(type, 0);
+    PySluiceShmRegion *self = (PySluiceShmRegion *)ipc_py_type_alloc(type, 0);
     if (self == NULL) {
         py_ipc_region_ctrl_release(ctrl);
         return NULL;
@@ -1273,7 +1311,7 @@ static PyObject *region_unlink_named(PyObject *Py_UNUSED(cls), PyObject *args) {
     Py_RETURN_NONE;
 }
 
-static PyObject *region_get_size(PySluiceShmRegion *self, void *closure) {
+static PyObject *region_get_size(PySluiceShmRegion *self, void *Py_UNUSED(closure)) {
     ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
     py_ipc_region_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
@@ -1284,7 +1322,7 @@ static PyObject *region_get_size(PySluiceShmRegion *self, void *closure) {
     return PyLong_FromSize_t(sz);
 }
 
-static PyObject *region_get_native_fd(PySluiceShmRegion *self, void *closure) {
+static PyObject *region_get_native_fd(PySluiceShmRegion *self, void *Py_UNUSED(closure)) {
     ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
     py_ipc_region_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
@@ -1295,7 +1333,7 @@ static PyObject *region_get_native_fd(PySluiceShmRegion *self, void *closure) {
     return PyLong_FromLong((long)fd);
 }
 
-static PyObject *region_get_closed(PySluiceShmRegion *self, void *closure) {
+static PyObject *region_get_closed(PySluiceShmRegion *self, void *Py_UNUSED(closure)) {
     py_ipc_region_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -1333,7 +1371,7 @@ static PyObject *region_enter(PySluiceShmRegion *self, PyObject *Py_UNUSED(ignor
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *region_exit(PySluiceShmRegion *self, PyObject *args) {
+static PyObject *region_exit(PySluiceShmRegion *self, PyObject *Py_UNUSED(args)) {
     return region_close(self, NULL);
 }
 
@@ -1360,7 +1398,7 @@ static int region_getbuffer(PySluiceShmRegion *self, Py_buffer *view, int flags)
     return 0;
 }
 
-static void region_releasebuffer(PySluiceShmRegion *self, Py_buffer *view) {
+static void region_releasebuffer(PySluiceShmRegion *self, Py_buffer *Py_UNUSED(view)) {
     py_ipc_region_ctrl_t *ctrl = self->ctrl;
     if (ctrl != NULL) {
         atomic_fetch_sub_explicit(&ctrl->export_count, UINT64_C(1), memory_order_release);
@@ -1413,11 +1451,11 @@ static PyType_Spec region_spec = {
  * Reservation Type (Zero-Copy Writable Buffer Protocol + DLPack)
  * -------------------------------------------------------------------------- */
 static int reservation_traverse(PySluiceReservation *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int reservation_clear(PySluiceReservation *self) {
+static int reservation_clear(PySluiceReservation *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1433,8 +1471,8 @@ static void reservation_dealloc(PySluiceReservation *self) {
         py_ipc_ring_ctrl_release(rc);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -1444,7 +1482,7 @@ static PyObject *reservation_new_internal(
     const slc_ipc_reservation_t *res) {
     /* Takes ownership of caller's pre-retained ring_ctrl reference. */
     PySluiceReservation *self =
-        (PySluiceReservation *)st->reservation_type->tp_alloc(st->reservation_type, 0);
+        (PySluiceReservation *)ipc_py_type_alloc(st->reservation_type, 0);
     if (self == NULL) {
         py_ipc_ring_ctrl_release(ring_ctrl);
         return NULL;
@@ -1558,7 +1596,7 @@ static int reservation_getbuffer(PySluiceReservation *self, Py_buffer *view, int
     return 0;
 }
 
-static void reservation_releasebuffer(PySluiceReservation *self, Py_buffer *view) {
+static void reservation_releasebuffer(PySluiceReservation *self, Py_buffer *Py_UNUSED(view)) {
     ipc_view_release_export(&self->view_state);
 }
 
@@ -1569,19 +1607,19 @@ static PyObject *reservation_dlpack(PySluiceReservation *self, PyObject *args, P
         false /* writable */, args, kwds);
 }
 
-static PyObject *reservation_get_active(PySluiceReservation *self, void *closure) {
+static PyObject *reservation_get_active(PySluiceReservation *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong(ipc_view_is_active(&self->view_state) ? 1 : 0);
 }
 
-static PyObject *reservation_get_length(PySluiceReservation *self, void *closure) {
+static PyObject *reservation_get_length(PySluiceReservation *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->res.payload_len);
 }
 
-static PyObject *reservation_get_user_flags(PySluiceReservation *self, void *closure) {
+static PyObject *reservation_get_user_flags(PySluiceReservation *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->res.user_flags);
 }
 
-static PyObject *reservation_get_export_count(PySluiceReservation *self, void *closure) {
+static PyObject *reservation_get_export_count(PySluiceReservation *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(ipc_view_export_count(&self->view_state));
 }
 
@@ -1630,11 +1668,11 @@ static PyType_Spec reservation_spec = {
  * FrameView Type (Zero-Copy Read-Only Buffer + Arrow PyCapsule + DLPack)
  * -------------------------------------------------------------------------- */
 static int frame_view_traverse(PySluiceFrameView *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int frame_view_clear(PySluiceFrameView *self) {
+static int frame_view_clear(PySluiceFrameView *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1649,8 +1687,8 @@ static void frame_view_dealloc(PySluiceFrameView *self) {
         py_ipc_ring_ctrl_release(rc);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -1660,7 +1698,7 @@ static PyObject *frame_view_new_internal(
     const slc_ipc_frame_view_t *fv) {
     /* Takes ownership of caller's pre-retained ring_ctrl reference. */
     PySluiceFrameView *self =
-        (PySluiceFrameView *)st->frame_view_type->tp_alloc(st->frame_view_type, 0);
+        (PySluiceFrameView *)ipc_py_type_alloc(st->frame_view_type, 0);
     if (self == NULL) {
         py_ipc_ring_ctrl_release(ring_ctrl);
         return NULL;
@@ -1749,7 +1787,7 @@ static int frame_view_getbuffer(PySluiceFrameView *self, Py_buffer *view, int fl
     return 0;
 }
 
-static void frame_view_releasebuffer(PySluiceFrameView *self, Py_buffer *view) {
+static void frame_view_releasebuffer(PySluiceFrameView *self, Py_buffer *Py_UNUSED(view)) {
     ipc_view_release_export(&self->view_state);
 }
 
@@ -1773,19 +1811,19 @@ static PyObject *frame_view_dlpack(PySluiceFrameView *self, PyObject *args, PyOb
         true /* readonly */, args, kwds);
 }
 
-static PyObject *frame_view_get_active(PySluiceFrameView *self, void *closure) {
+static PyObject *frame_view_get_active(PySluiceFrameView *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong(ipc_view_is_active(&self->view_state) ? 1 : 0);
 }
 
-static PyObject *frame_view_get_length(PySluiceFrameView *self, void *closure) {
+static PyObject *frame_view_get_length(PySluiceFrameView *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->fv.payload_len);
 }
 
-static PyObject *frame_view_get_user_flags(PySluiceFrameView *self, void *closure) {
+static PyObject *frame_view_get_user_flags(PySluiceFrameView *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->fv.user_flags);
 }
 
-static PyObject *frame_view_get_export_count(PySluiceFrameView *self, void *closure) {
+static PyObject *frame_view_get_export_count(PySluiceFrameView *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(ipc_view_export_count(&self->view_state));
 }
 
@@ -1835,11 +1873,11 @@ static PyType_Spec frame_view_spec = {
  * ShmRing Type
  * -------------------------------------------------------------------------- */
 static int ring_traverse(PySluiceShmRing *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int ring_clear(PySluiceShmRing *self) {
+static int ring_clear(PySluiceShmRing *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1853,8 +1891,8 @@ static void ring_dealloc(PySluiceShmRing *self) {
         py_ipc_ring_ctrl_release(ctrl);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -1926,7 +1964,7 @@ static PyObject *ring_create_from_region(
     ctrl->capacity = slc_ipc_ring_capacity(ring);
     ctrl->max_payload_bytes = slc_ipc_ring_max_payload_bytes(ring);
 
-    PySluiceShmRing *self = (PySluiceShmRing *)type->tp_alloc(type, 0);
+    PySluiceShmRing *self = (PySluiceShmRing *)ipc_py_type_alloc(type, 0);
     if (self == NULL) {
         py_ipc_ring_ctrl_release(ctrl);
         return NULL;
@@ -2272,21 +2310,21 @@ static PyObject *ring_enter(PySluiceShmRing *self, PyObject *Py_UNUSED(ignored))
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *ring_exit(PySluiceShmRing *self, PyObject *args) {
+static PyObject *ring_exit(PySluiceShmRing *self, PyObject *Py_UNUSED(args)) {
     return ring_close(self, NULL);
 }
 
-static PyObject *ring_get_capacity(PySluiceShmRing *self, void *closure) {
+static PyObject *ring_get_capacity(PySluiceShmRing *self, void *Py_UNUSED(closure)) {
     py_ipc_ring_ctrl_t *ctrl = self->ctrl;
     return PyLong_FromUnsignedLongLong(ctrl != NULL ? ctrl->capacity : UINT64_C(0));
 }
 
-static PyObject *ring_get_max_payload_bytes(PySluiceShmRing *self, void *closure) {
+static PyObject *ring_get_max_payload_bytes(PySluiceShmRing *self, void *Py_UNUSED(closure)) {
     py_ipc_ring_ctrl_t *ctrl = self->ctrl;
     return PyLong_FromUnsignedLongLong(ctrl != NULL ? ctrl->max_payload_bytes : UINT64_C(0));
 }
 
-static PyObject *ring_get_closed(PySluiceShmRing *self, void *closure) {
+static PyObject *ring_get_closed(PySluiceShmRing *self, void *Py_UNUSED(closure)) {
     py_ipc_ring_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -2404,11 +2442,11 @@ static void py_ipc_slab_ctrl_release(py_ipc_slab_ctrl_t *c) {
  * SlabBuffer Type (1:1 Refcount Ownership + Buffer Protocol + Arrow + DLPack)
  * -------------------------------------------------------------------------- */
 static int slab_buf_traverse(PySluiceSlabBuffer *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int slab_buf_clear(PySluiceSlabBuffer *self) {
+static int slab_buf_clear(PySluiceSlabBuffer *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2432,8 +2470,8 @@ static void slab_buf_dealloc(PySluiceSlabBuffer *self) {
         py_ipc_slab_ctrl_release(sc);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -2444,7 +2482,7 @@ static PyObject *slab_buf_new_internal(
     void *ptr,
     bool readonly) {
     PySluiceSlabBuffer *self =
-        (PySluiceSlabBuffer *)slab_buf_type->tp_alloc(slab_buf_type, 0);
+        (PySluiceSlabBuffer *)ipc_py_type_alloc(slab_buf_type, 0);
     if (self == NULL) {
         if (ipc_guard_enter(&slab_ctrl->guard)) {
             (void)slc_ipc_slab_release(slab_ctrl->slab, desc);
@@ -2567,7 +2605,7 @@ static int slab_buf_getbuffer(PySluiceSlabBuffer *self, Py_buffer *view, int fla
     return 0;
 }
 
-static void slab_buf_releasebuffer(PySluiceSlabBuffer *self, Py_buffer *view) {
+static void slab_buf_releasebuffer(PySluiceSlabBuffer *self, Py_buffer *Py_UNUSED(view)) {
     ipc_view_release_export(&self->view_state);
 }
 
@@ -2591,7 +2629,7 @@ typedef struct PySluiceSlabTensorView_s {
 } PySluiceSlabTensorView;
 
 static int slab_tensor_view_traverse(PySluiceSlabTensorView *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     Py_VISIT(self->buf);
     return 0;
 }
@@ -2603,10 +2641,10 @@ static int slab_tensor_view_clear(PySluiceSlabTensorView *self) {
 
 static void slab_tensor_view_dealloc(PySluiceSlabTensorView *self) {
     PyObject_GC_UnTrack(self);
-    Py_XDECREF(self->buf);
+    Py_XDECREF((PyObject *)self->buf);
     self->buf = NULL;
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -2642,11 +2680,11 @@ static PyObject *slab_tensor_view_dlpack(
         "Cannot export DLPack from a released SlabBuffer");
 }
 
-static PyObject *slab_tensor_view_get_dtype(PySluiceSlabTensorView *self, void *closure) {
+static PyObject *slab_tensor_view_get_dtype(PySluiceSlabTensorView *self, void *Py_UNUSED(closure)) {
     return PyUnicode_FromString(self->spec.dtype_name != NULL ? self->spec.dtype_name : "uint8");
 }
 
-static PyObject *slab_tensor_view_get_shape(PySluiceSlabTensorView *self, void *closure) {
+static PyObject *slab_tensor_view_get_shape(PySluiceSlabTensorView *self, void *Py_UNUSED(closure)) {
     PyObject *tup = PyTuple_New((Py_ssize_t)self->spec.ndim);
     if (tup == NULL) {
         return NULL;
@@ -2657,12 +2695,15 @@ static PyObject *slab_tensor_view_get_shape(PySluiceSlabTensorView *self, void *
             Py_DECREF(tup);
             return NULL;
         }
-        PyTuple_SET_ITEM(tup, (Py_ssize_t)i, v);
+        if (PyTuple_SetItem(tup, (Py_ssize_t)i, v) < 0) {
+            Py_DECREF(tup);
+            return NULL;
+        }
     }
     return tup;
 }
 
-static PyObject *slab_tensor_view_get_strides(PySluiceSlabTensorView *self, void *closure) {
+static PyObject *slab_tensor_view_get_strides(PySluiceSlabTensorView *self, void *Py_UNUSED(closure)) {
     PyObject *tup = PyTuple_New((Py_ssize_t)self->spec.ndim);
     if (tup == NULL) {
         return NULL;
@@ -2673,16 +2714,19 @@ static PyObject *slab_tensor_view_get_strides(PySluiceSlabTensorView *self, void
             Py_DECREF(tup);
             return NULL;
         }
-        PyTuple_SET_ITEM(tup, (Py_ssize_t)i, v);
+        if (PyTuple_SetItem(tup, (Py_ssize_t)i, v) < 0) {
+            Py_DECREF(tup);
+            return NULL;
+        }
     }
     return tup;
 }
 
-static PyObject *slab_tensor_view_get_nbytes(PySluiceSlabTensorView *self, void *closure) {
+static PyObject *slab_tensor_view_get_nbytes(PySluiceSlabTensorView *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong((unsigned long long)self->spec.nbytes);
 }
 
-static PyObject *slab_tensor_view_get_readonly(PySluiceSlabTensorView *self, void *closure) {
+static PyObject *slab_tensor_view_get_readonly(PySluiceSlabTensorView *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong((self->buf == NULL || self->buf->readonly) ? 1 : 0);
 }
 
@@ -2779,7 +2823,7 @@ static PyObject *slab_buf_tensor_view(PySluiceSlabBuffer *self, PyObject *args, 
 
     ipc_mod_state_t *st = ipc_state_from_obj((PyObject *)self);
     PySluiceSlabTensorView *view = (PySluiceSlabTensorView *)
-        st->slab_tensor_view_type->tp_alloc(st->slab_tensor_view_type, 0);
+        ipc_py_type_alloc(st->slab_tensor_view_type, 0);
     if (view == NULL) {
         return NULL;
     }
@@ -2788,39 +2832,39 @@ static PyObject *slab_buf_tensor_view(PySluiceSlabBuffer *self, PyObject *args, 
     return (PyObject *)view;
 }
 
-static PyObject *slab_buf_get_active(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_active(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong(ipc_view_is_active(&self->view_state) ? 1 : 0);
 }
 
-static PyObject *slab_buf_get_length(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_length(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.length);
 }
 
-static PyObject *slab_buf_get_pool_id(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_pool_id(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.pool_id);
 }
 
-static PyObject *slab_buf_get_slot_idx(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_slot_idx(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.slot_idx);
 }
 
-static PyObject *slab_buf_get_generation(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_generation(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.generation);
 }
 
-static PyObject *slab_buf_get_flags(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_flags(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.flags);
 }
 
-static PyObject *slab_buf_get_offset(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_offset(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->desc.offset);
 }
 
-static PyObject *slab_buf_get_readonly(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_readonly(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong(self->readonly ? 1 : 0);
 }
 
-static PyObject *slab_buf_get_export_count(PySluiceSlabBuffer *self, void *closure) {
+static PyObject *slab_buf_get_export_count(PySluiceSlabBuffer *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(ipc_view_export_count(&self->view_state));
 }
 
@@ -2882,11 +2926,11 @@ static PyType_Spec slab_buf_spec = {
  * ShmSlabPool Type (init / attach / try_alloc / resolve / reclaim / stats)
  * -------------------------------------------------------------------------- */
 static int slab_pool_traverse(PySluiceShmSlabPool *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int slab_pool_clear(PySluiceShmSlabPool *self) {
+static int slab_pool_clear(PySluiceShmSlabPool *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2900,8 +2944,8 @@ static void slab_pool_dealloc(PySluiceShmSlabPool *self) {
         py_ipc_slab_ctrl_release(ctrl);
     }
     PyErr_Restore(et, ev, etb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
@@ -2971,7 +3015,7 @@ static PyObject *slab_pool_create_from_region(
     ctrl->slot_bytes = s.slot_bytes;
     ctrl->slot_count = s.slot_count;
 
-    PySluiceShmSlabPool *self = (PySluiceShmSlabPool *)type->tp_alloc(type, 0);
+    PySluiceShmSlabPool *self = (PySluiceShmSlabPool *)ipc_py_type_alloc(type, 0);
     if (self == NULL) {
         py_ipc_slab_ctrl_release(ctrl);
         return NULL;
@@ -3232,26 +3276,26 @@ static PyObject *slab_pool_enter(PySluiceShmSlabPool *self, PyObject *Py_UNUSED(
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *slab_pool_exit(PySluiceShmSlabPool *self, PyObject *args) {
+static PyObject *slab_pool_exit(PySluiceShmSlabPool *self, PyObject *Py_UNUSED(args)) {
     return slab_pool_close(self, NULL);
 }
 
-static PyObject *slab_pool_get_pool_id(PySluiceShmSlabPool *self, void *closure) {
+static PyObject *slab_pool_get_pool_id(PySluiceShmSlabPool *self, void *Py_UNUSED(closure)) {
     py_ipc_slab_ctrl_t *ctrl = self->ctrl;
     return PyLong_FromUnsignedLong(ctrl != NULL ? ctrl->pool_id : 0u);
 }
 
-static PyObject *slab_pool_get_slot_bytes(PySluiceShmSlabPool *self, void *closure) {
+static PyObject *slab_pool_get_slot_bytes(PySluiceShmSlabPool *self, void *Py_UNUSED(closure)) {
     py_ipc_slab_ctrl_t *ctrl = self->ctrl;
     return PyLong_FromUnsignedLong(ctrl != NULL ? ctrl->slot_bytes : 0u);
 }
 
-static PyObject *slab_pool_get_slot_count(PySluiceShmSlabPool *self, void *closure) {
+static PyObject *slab_pool_get_slot_count(PySluiceShmSlabPool *self, void *Py_UNUSED(closure)) {
     py_ipc_slab_ctrl_t *ctrl = self->ctrl;
     return PyLong_FromUnsignedLong(ctrl != NULL ? ctrl->slot_count : 0u);
 }
 
-static PyObject *slab_pool_get_closed(PySluiceShmSlabPool *self, void *closure) {
+static PyObject *slab_pool_get_closed(PySluiceShmSlabPool *self, void *Py_UNUSED(closure)) {
     py_ipc_slab_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || ipc_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -3321,7 +3365,7 @@ typedef struct PySluiceShmShardedChannel_s {
 } PySluiceShmShardedChannel;
 
 static int sharded_traverse(PySluiceShmShardedChannel *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     for (uint32_t i = 0u; i < IPC_SHARDED_MAX_SHARDS; ++i) {
         Py_VISIT(self->shards[i]);
     }
@@ -3339,7 +3383,7 @@ static int sharded_clear(PySluiceShmShardedChannel *self) {
     atomic_store_explicit(&self->dead_mask, UINT64_C(0), memory_order_release);
     Py_END_CRITICAL_SECTION();
     for (uint32_t i = 0u; i < IPC_SHARDED_MAX_SHARDS; ++i) {
-        Py_XDECREF(local[i]);
+        Py_XDECREF((PyObject *)local[i]);
     }
     return 0;
 }
@@ -3347,16 +3391,16 @@ static int sharded_clear(PySluiceShmShardedChannel *self) {
 static void sharded_dealloc(PySluiceShmShardedChannel *self) {
     PyObject_GC_UnTrack(self);
     for (uint32_t i = 0u; i < IPC_SHARDED_MAX_SHARDS; ++i) {
-        Py_XDECREF(self->shards[i]);
+        Py_XDECREF((PyObject *)self->shards[i]);
         self->shards[i] = NULL;
     }
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    ipc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *sharded_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceShmShardedChannel *self = (PySluiceShmShardedChannel *)type->tp_alloc(type, 0);
+static PyObject *sharded_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceShmShardedChannel *self = (PySluiceShmShardedChannel *)ipc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->shard_count = 0u;
         self->tx_cursor = 0u;
@@ -3444,7 +3488,7 @@ static PyObject *sharded_attach_shard(
         atomic_fetch_and_explicit(&self->dead_mask, ~bit, memory_order_release);
     }
     Py_END_CRITICAL_SECTION();
-    Py_XDECREF(old);
+    Py_XDECREF((PyObject *)old);
     if (is_closed) {
         return ipc_set_closed_err(st, "ShmShardedChannel is closed");
     }
@@ -3491,7 +3535,7 @@ static PyObject *sharded_mark_shard_dead(
     Py_BEGIN_CRITICAL_SECTION(self);
     ring = self->shards[idx];
     if (ring != NULL) {
-        Py_INCREF(ring);
+        Py_INCREF((PyObject *)ring);
         atomic_fetch_or_explicit(
             &self->dead_mask, UINT64_C(1) << (unsigned)idx, memory_order_release);
     }
@@ -3503,12 +3547,12 @@ static PyObject *sharded_mark_shard_dead(
     py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
     slc_err_t rc = SLC_OK;
     if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
-        Py_DECREF(ring);
+        Py_DECREF((PyObject *)ring);
         return ipc_set_closed_err(st, "ShmRing is closed");
     }
     rc = slc_ipc_ring_mark_peer_dead(ctrl->ring, (uint32_t)dead_role);
     ipc_guard_leave(&ctrl->guard);
-    Py_DECREF(ring);
+    Py_DECREF((PyObject *)ring);
     if (rc != SLC_OK) {
         return ipc_set_err(st, rc, "slc_ipc_ring_mark_peer_dead");
     }
@@ -3532,7 +3576,7 @@ static PyObject *sharded_recover_shard(
     PySluiceShmRing *ring = NULL;
     Py_BEGIN_CRITICAL_SECTION(self);
     ring = self->shards[idx];
-    Py_XINCREF(ring);
+    Py_XINCREF((PyObject *)ring);
     Py_END_CRITICAL_SECTION();
     if (ring == NULL) {
         PyErr_Format(PyExc_ValueError, "shard %d is not attached", idx);
@@ -3540,12 +3584,12 @@ static PyObject *sharded_recover_shard(
     }
     py_ipc_ring_ctrl_t *ctrl = ring->ctrl;
     if (ctrl == NULL || !ipc_guard_enter(&ctrl->guard)) {
-        Py_DECREF(ring);
+        Py_DECREF((PyObject *)ring);
         return ipc_set_closed_err(st, "ShmRing is closed");
     }
     slc_err_t rc = slc_ipc_ring_reset_epoch(ctrl->ring);
     ipc_guard_leave(&ctrl->guard);
-    Py_DECREF(ring);
+    Py_DECREF((PyObject *)ring);
     if (rc != SLC_OK) {
         return ipc_set_err(st, rc, "slc_ipc_ring_reset_epoch");
     }
@@ -3736,25 +3780,25 @@ static PyObject *sharded_enter(PySluiceShmShardedChannel *self, PyObject *Py_UNU
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *sharded_exit(PySluiceShmShardedChannel *self, PyObject *args) {
+static PyObject *sharded_exit(PySluiceShmShardedChannel *self, PyObject *Py_UNUSED(args)) {
     return sharded_close(self, NULL);
 }
 
-static PyObject *sharded_get_shard_count(PySluiceShmShardedChannel *self, void *closure) {
+static PyObject *sharded_get_shard_count(PySluiceShmShardedChannel *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->shard_count);
 }
 
-static PyObject *sharded_get_active_mask(PySluiceShmShardedChannel *self, void *closure) {
+static PyObject *sharded_get_active_mask(PySluiceShmShardedChannel *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(
         atomic_load_explicit(&self->active_mask, memory_order_acquire));
 }
 
-static PyObject *sharded_get_dead_mask(PySluiceShmShardedChannel *self, void *closure) {
+static PyObject *sharded_get_dead_mask(PySluiceShmShardedChannel *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(
         atomic_load_explicit(&self->dead_mask, memory_order_acquire));
 }
 
-static PyObject *sharded_get_closed(PySluiceShmShardedChannel *self, void *closure) {
+static PyObject *sharded_get_closed(PySluiceShmShardedChannel *self, void *Py_UNUSED(closure)) {
     return PyBool_FromLong(atomic_load_explicit(&self->closed, memory_order_acquire) ? 1 : 0);
 }
 
@@ -3808,11 +3852,11 @@ static PyType_Spec sharded_spec = {
 /* --------------------------------------------------------------------------
  * Module-Level Functions & PEP 489 Multi-Phase Init
  * -------------------------------------------------------------------------- */
-static PyObject *ipc_mod_abi_version(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+static PyObject *ipc_mod_abi_version(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(slc_ipc_abi_version());
 }
 
-static PyObject *ipc_mod_required_bytes(PyObject *self, PyObject *args) {
+static PyObject *ipc_mod_required_bytes(PyObject *Py_UNUSED(self), PyObject *args) {
     unsigned long long data_capacity = 0ULL;
     if (!PyArg_ParseTuple(args, "K:required_bytes", &data_capacity)) {
         return NULL;

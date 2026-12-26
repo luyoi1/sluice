@@ -32,6 +32,9 @@
 #include <new>
 
 #ifndef Py_BEGIN_CRITICAL_SECTION
+#  if defined(Py_GIL_DISABLED)
+#    error "Py_GIL_DISABLED requires CPython critical-section API (Py_BEGIN_CRITICAL_SECTION)"
+#  endif
 #  define Py_BEGIN_CRITICAL_SECTION(op) {
 #  define Py_END_CRITICAL_SECTION()     }
 #endif
@@ -48,7 +51,7 @@
 namespace {
 
 inline PyObject* slc_ctrl_type_alloc(PyTypeObject* tp, Py_ssize_t nitems) noexcept {
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
     auto fn = reinterpret_cast<allocfunc>(PyType_GetSlot(tp, Py_tp_alloc));
     return fn(tp, nitems);
 #else
@@ -57,7 +60,7 @@ inline PyObject* slc_ctrl_type_alloc(PyTypeObject* tp, Py_ssize_t nitems) noexce
 }
 
 inline void slc_ctrl_type_free(PyTypeObject* tp, void* ptr) noexcept {
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
     auto fn = reinterpret_cast<freefunc>(PyType_GetSlot(tp, Py_tp_free));
     fn(ptr);
 #else
@@ -136,7 +139,7 @@ int gcra_traverse(PyGcraRateLimiter* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int gcra_clear(PyGcraRateLimiter* self) {
+int gcra_clear(PyGcraRateLimiter* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -149,7 +152,7 @@ void gcra_dealloc(PyGcraRateLimiter* self) {
     Py_DECREF(tp);
 }
 
-PyObject* gcra_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* gcra_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyGcraRateLimiter*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::GcraRateLimiter*>(nullptr);
@@ -462,7 +465,7 @@ PyObject* breaker_permit_release(PyBreakerPermit* self, PyObject* Py_UNUSED(igno
     Py_RETURN_NONE;
 }
 
-PyObject* breaker_permit_get_active(PyBreakerPermit* self, void* closure) {
+PyObject* breaker_permit_get_active(PyBreakerPermit* self, void* Py_UNUSED(closure)) {
     bool active = false;
     Py_BEGIN_CRITICAL_SECTION(self);
     active = (self->permit != nullptr && self->permit->allowed());
@@ -470,7 +473,7 @@ PyObject* breaker_permit_get_active(PyBreakerPermit* self, void* closure) {
     return PyBool_FromLong(active ? 1 : 0);
 }
 
-PyObject* breaker_permit_get_is_probe(PyBreakerPermit* self, void* closure) {
+PyObject* breaker_permit_get_is_probe(PyBreakerPermit* self, void* Py_UNUSED(closure)) {
     bool probe = false;
     Py_BEGIN_CRITICAL_SECTION(self);
     probe = (self->permit != nullptr && self->permit->is_half_open_probe());
@@ -546,7 +549,7 @@ int breaker_traverse(PyCircuitBreaker* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int breaker_clear(PyCircuitBreaker* self) {
+int breaker_clear(PyCircuitBreaker* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -559,7 +562,7 @@ void breaker_dealloc(PyCircuitBreaker* self) {
     Py_DECREF(tp);
 }
 
-PyObject* breaker_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* breaker_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyCircuitBreaker*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::CircuitBreaker*>(nullptr);
@@ -817,7 +820,7 @@ int retry_traverse(PyRetryBudget* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int retry_clear(PyRetryBudget* self) {
+int retry_clear(PyRetryBudget* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -830,7 +833,7 @@ void retry_dealloc(PyRetryBudget* self) {
     Py_DECREF(tp);
 }
 
-PyObject* retry_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* retry_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyRetryBudget*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::RetryBudget*>(nullptr);
@@ -1068,7 +1071,7 @@ int aimd_traverse(PyAimdPolicy* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int aimd_clear(PyAimdPolicy* self) {
+int aimd_clear(PyAimdPolicy* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1081,7 +1084,7 @@ void aimd_dealloc(PyAimdPolicy* self) {
     Py_DECREF(tp);
 }
 
-PyObject* aimd_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* aimd_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyAimdPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<AimdState*>(nullptr);
@@ -1303,7 +1306,7 @@ int grad_traverse(PyGradientPolicy* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int grad_clear(PyGradientPolicy* self) {
+int grad_clear(PyGradientPolicy* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1316,7 +1319,7 @@ void grad_dealloc(PyGradientPolicy* self) {
     Py_DECREF(tp);
 }
 
-PyObject* grad_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* grad_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyGradientPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<GradientState*>(nullptr);
@@ -1560,7 +1563,7 @@ int adapt_traverse(PyAdaptiveConcurrency* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int adapt_clear(PyAdaptiveConcurrency* self) {
+int adapt_clear(PyAdaptiveConcurrency* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1573,7 +1576,7 @@ void adapt_dealloc(PyAdaptiveConcurrency* self) {
     Py_DECREF(tp);
 }
 
-PyObject* adapt_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* adapt_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyAdaptiveConcurrency*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<AdaptiveState*>(nullptr);
@@ -1881,7 +1884,7 @@ int codel_traverse(PyCodelShedder* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int codel_clear(PyCodelShedder* self) {
+int codel_clear(PyCodelShedder* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1894,7 +1897,7 @@ void codel_dealloc(PyCodelShedder* self) {
     Py_DECREF(tp);
 }
 
-PyObject* codel_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* codel_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyCodelShedder*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<CodelState*>(nullptr);
@@ -2116,7 +2119,7 @@ int wfq_traverse(PyWeightedFairQuota* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int wfq_clear(PyWeightedFairQuota* self) {
+int wfq_clear(PyWeightedFairQuota* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2129,7 +2132,7 @@ void wfq_dealloc(PyWeightedFairQuota* self) {
     Py_DECREF(tp);
 }
 
-PyObject* wfq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* wfq_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyWeightedFairQuota*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<FairQuotaState*>(nullptr);
@@ -2509,7 +2512,7 @@ int pid_traverse(PyPidPolicy* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int pid_clear(PyPidPolicy* self) {
+int pid_clear(PyPidPolicy* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2522,7 +2525,7 @@ void pid_dealloc(PyPidPolicy* self) {
     Py_DECREF(tp);
 }
 
-PyObject* pid_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* pid_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyPidPolicy*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<PidState*>(nullptr);
@@ -2720,7 +2723,7 @@ int cing_traverse(PyCommitterIngressController* self, visitproc visit, void* arg
     return 0;
 }
 
-int cing_clear(PyCommitterIngressController* self) {
+int cing_clear(PyCommitterIngressController* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2733,7 +2736,7 @@ void cing_dealloc(PyCommitterIngressController* self) {
     Py_DECREF(tp);
 }
 
-PyObject* cing_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* cing_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyCommitterIngressController*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<CommitterIngressState*>(nullptr);
@@ -2911,7 +2914,7 @@ int pshed_traverse(PyPriorityLoadShedder* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int pshed_clear(PyPriorityLoadShedder* self) {
+int pshed_clear(PyPriorityLoadShedder* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -2924,7 +2927,7 @@ void pshed_dealloc(PyPriorityLoadShedder* self) {
     Py_DECREF(tp);
 }
 
-PyObject* pshed_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* pshed_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyPriorityLoadShedder*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<PriorityShedderState*>(nullptr);
@@ -3154,7 +3157,7 @@ int tcq_traverse(PyTenantConcurrencyQuota* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int tcq_clear(PyTenantConcurrencyQuota* self) {
+int tcq_clear(PyTenantConcurrencyQuota* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -3167,7 +3170,7 @@ void tcq_dealloc(PyTenantConcurrencyQuota* self) {
     Py_DECREF(tp);
 }
 
-PyObject* tcq_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* tcq_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyTenantConcurrencyQuota*>(slc_ctrl_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->impl) std::atomic<sluice::control::TenantConcurrencyQuota<kPyTenantQuotaMax>*>(nullptr);

@@ -61,7 +61,7 @@ void py_gate_ctrl_release_token_blocking(py_gate_ctrl_t *c, slc_lease_token_t to
  * Lease
  * -------------------------------------------------------------------------- */
 static int lease_traverse(PySluiceLease *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
@@ -110,13 +110,13 @@ static void lease_dealloc(PySluiceLease *self) {
         py_gate_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
 PyObject *slc_py_lease_new(sluice_mod_state_t *st, py_gate_ctrl_t *gate_ctrl, slc_lease_token_t tok) {
-    PySluiceLease *self = (PySluiceLease *)st->lease_type->tp_alloc(st->lease_type, 0);
+    PySluiceLease *self = (PySluiceLease *)slc_py_type_alloc(st->lease_type, 0);
     if (self == NULL) {
         return NULL;
     }
@@ -126,11 +126,11 @@ PyObject *slc_py_lease_new(sluice_mod_state_t *st, py_gate_ctrl_t *gate_ctrl, sl
     return (PyObject *)self;
 }
 
-static PyObject *lease_get_token(PySluiceLease *self, void *closure) {
+static PyObject *lease_get_token(PySluiceLease *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(atomic_load_explicit(&self->token, memory_order_acquire));
 }
 
-static PyObject *lease_get_active(PySluiceLease *self, void *closure) {
+static PyObject *lease_get_active(PySluiceLease *self, void *Py_UNUSED(closure)) {
     uint64_t tok = atomic_load_explicit(&self->token, memory_order_acquire);
     return PyBool_FromLong(tok != UINT64_C(0) ? 1 : 0);
 }
@@ -222,7 +222,7 @@ static PyObject *lease_enter(PySluiceLease *self, PyObject *Py_UNUSED(ignored)) 
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *lease_exit(PySluiceLease *self, PyObject *args) {
+static PyObject *lease_exit(PySluiceLease *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = lease_release(self, NULL);
     if (r == NULL) {
         return NULL;
@@ -269,11 +269,11 @@ PyType_Spec slc_py_lease_spec = {
  * ByteGate
  * -------------------------------------------------------------------------- */
 static int gate_traverse(PySluiceGate *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int gate_clear(PySluiceGate *self) {
+static int gate_clear(PySluiceGate *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -287,13 +287,13 @@ static void gate_dealloc(PySluiceGate *self) {
         py_gate_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *gate_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceGate *self = (PySluiceGate *)type->tp_alloc(type, 0);
+static PyObject *gate_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceGate *self = (PySluiceGate *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
     }
@@ -404,7 +404,7 @@ static int gate_init(PySluiceGate *self, PyObject *args, PyObject *kwds) {
     return 0;
 }
 
-static PyObject *gate_get_closed(PySluiceGate *self, void *closure) {
+static PyObject *gate_get_closed(PySluiceGate *self, void *Py_UNUSED(closure)) {
     py_gate_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -734,7 +734,7 @@ static PyObject *gate_enter(PySluiceGate *self, PyObject *Py_UNUSED(ignored)) {
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *gate_exit(PySluiceGate *self, PyObject *args) {
+static PyObject *gate_exit(PySluiceGate *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = gate_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);
@@ -776,7 +776,12 @@ static PyObject *gate_release_batch(PySluiceGate *self, PyObject *arg) {
         slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
-    Py_ssize_t n = PyTuple_GET_SIZE(tup);
+    Py_ssize_t n = PyTuple_Size(tup);
+    if (n < 0) {
+        Py_DECREF(tup);
+        slc_py_guard_leave(&ctrl->guard);
+        return NULL;
+    }
     if (n == 0) {
         Py_DECREF(tup);
         slc_py_guard_leave(&ctrl->guard);
@@ -785,7 +790,12 @@ static PyObject *gate_release_batch(PySluiceGate *self, PyObject *arg) {
 
     /* Phase 1: Validate all elements before mutating any Lease token. */
     for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject *item = PyTuple_GET_ITEM(tup, i);
+        PyObject *item = PyTuple_GetItem(tup, i);
+        if (item == NULL) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            return NULL;
+        }
         if (!PyObject_TypeCheck(item, st->lease_type)) {
             Py_DECREF(tup);
             slc_py_guard_leave(&ctrl->guard);
@@ -821,7 +831,7 @@ static PyObject *gate_release_batch(PySluiceGate *self, PyObject *arg) {
     /* Phase 2: Atomically claim active tokens (idempotent on already-released leases). */
     size_t n_active = 0u;
     for (Py_ssize_t i = 0; i < n; ++i) {
-        PySluiceLease *ls = (PySluiceLease *)PyTuple_GET_ITEM(tup, i);
+        PySluiceLease *ls = (PySluiceLease *)PyTuple_GetItem(tup, i);
         uint64_t tok = atomic_exchange_explicit(&ls->token, UINT64_C(0), memory_order_acq_rel);
         if (tok != UINT64_C(0)) {
             toks[n_active] = (slc_lease_token_t)tok;
@@ -946,7 +956,7 @@ void py_lane_ctrl_release_token_blocking(py_lane_ctrl_t *c, slc_permit_token_t t
  * Permit
  * -------------------------------------------------------------------------- */
 static int permit_traverse(PySluicePermit *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
@@ -995,13 +1005,13 @@ static void permit_dealloc(PySluicePermit *self) {
         py_lane_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
 PyObject *slc_py_permit_new(sluice_mod_state_t *st, py_lane_ctrl_t *lane_ctrl, const slc_lane_permit_t *p) {
-    PySluicePermit *self = (PySluicePermit *)st->permit_type->tp_alloc(st->permit_type, 0);
+    PySluicePermit *self = (PySluicePermit *)slc_py_type_alloc(st->permit_type, 0);
     if (self == NULL) {
         return NULL;
     }
@@ -1012,15 +1022,15 @@ PyObject *slc_py_permit_new(sluice_mod_state_t *st, py_lane_ctrl_t *lane_ctrl, c
     return (PyObject *)self;
 }
 
-static PyObject *permit_get_token(PySluicePermit *self, void *closure) {
+static PyObject *permit_get_token(PySluicePermit *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLongLong(atomic_load_explicit(&self->token, memory_order_acquire));
 }
 
-static PyObject *permit_get_permit_id(PySluicePermit *self, void *closure) {
+static PyObject *permit_get_permit_id(PySluicePermit *self, void *Py_UNUSED(closure)) {
     return PyLong_FromUnsignedLong(self->permit_id);
 }
 
-static PyObject *permit_get_active(PySluicePermit *self, void *closure) {
+static PyObject *permit_get_active(PySluicePermit *self, void *Py_UNUSED(closure)) {
     uint64_t tok = atomic_load_explicit(&self->token, memory_order_acquire);
     return PyBool_FromLong(tok != UINT64_C(0) ? 1 : 0);
 }
@@ -1055,7 +1065,7 @@ static PyObject *permit_enter(PySluicePermit *self, PyObject *Py_UNUSED(ignored)
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *permit_exit(PySluicePermit *self, PyObject *args) {
+static PyObject *permit_exit(PySluicePermit *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = permit_release(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);
@@ -1178,11 +1188,11 @@ static void sync_permit_waiter_wait(sync_permit_waiter_t *w) {
  * ResourceLane (Token Mode only — zero Python callbacks on Sluice threads)
  * -------------------------------------------------------------------------- */
 static int lane_traverse(PySluiceLane *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int lane_clear(PySluiceLane *self) {
+static int lane_clear(PySluiceLane *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1196,13 +1206,13 @@ static void lane_dealloc(PySluiceLane *self) {
         py_lane_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *lane_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceLane *self = (PySluiceLane *)type->tp_alloc(type, 0);
+static PyObject *lane_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceLane *self = (PySluiceLane *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
     }
@@ -1297,7 +1307,7 @@ static int lane_init(PySluiceLane *self, PyObject *args, PyObject *kwds) {
     return 0;
 }
 
-static PyObject *lane_get_closed(PySluiceLane *self, void *closure) {
+static PyObject *lane_get_closed(PySluiceLane *self, void *Py_UNUSED(closure)) {
     py_lane_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -1707,7 +1717,7 @@ static PyObject *lane_enter(PySluiceLane *self, PyObject *Py_UNUSED(ignored)) {
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *lane_exit(PySluiceLane *self, PyObject *args) {
+static PyObject *lane_exit(PySluiceLane *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = lane_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);
@@ -1754,7 +1764,12 @@ static PyObject *lane_release_permit_batch(PySluiceLane *self, PyObject *arg) {
         slc_py_guard_leave(&ctrl->guard);
         return NULL;
     }
-    Py_ssize_t n = PyTuple_GET_SIZE(tup);
+    Py_ssize_t n = PyTuple_Size(tup);
+    if (n < 0) {
+        Py_DECREF(tup);
+        slc_py_guard_leave(&ctrl->guard);
+        return NULL;
+    }
     if (n == 0) {
         Py_DECREF(tup);
         slc_py_guard_leave(&ctrl->guard);
@@ -1763,7 +1778,12 @@ static PyObject *lane_release_permit_batch(PySluiceLane *self, PyObject *arg) {
 
     /* Phase 1: Validate all elements before mutating any Permit token. */
     for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject *item = PyTuple_GET_ITEM(tup, i);
+        PyObject *item = PyTuple_GetItem(tup, i);
+        if (item == NULL) {
+            Py_DECREF(tup);
+            slc_py_guard_leave(&ctrl->guard);
+            return NULL;
+        }
         if (!PyObject_TypeCheck(item, st->permit_type)) {
             Py_DECREF(tup);
             slc_py_guard_leave(&ctrl->guard);
@@ -1799,7 +1819,7 @@ static PyObject *lane_release_permit_batch(PySluiceLane *self, PyObject *arg) {
     /* Phase 2: Atomically claim active tokens (idempotent on already-released permits). */
     size_t n_active = 0u;
     for (Py_ssize_t i = 0; i < n; ++i) {
-        PySluicePermit *pm = (PySluicePermit *)PyTuple_GET_ITEM(tup, i);
+        PySluicePermit *pm = (PySluicePermit *)PyTuple_GetItem(tup, i);
         uint64_t tok = atomic_exchange_explicit(&pm->token, UINT64_C(0), memory_order_acq_rel);
         if (tok != UINT64_C(0)) {
             toks[n_active] = (slc_permit_token_t)tok;

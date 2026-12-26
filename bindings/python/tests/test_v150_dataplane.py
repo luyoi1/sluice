@@ -566,20 +566,51 @@ class TestV150AnyioAndAbi3t(unittest.TestCase):
 
     def test_abi3t_mod_export_guards_present_in_cxx_extensions(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
-        ctrl_src = (
-            repo_root / "bindings" / "python" / "src" / "_control_ext.cc"
-        ).read_text(encoding="utf-8")
-        tel_src = (
-            repo_root / "bindings" / "python" / "src" / "_telemetry_ext.cc"
-        ).read_text(encoding="utf-8")
+        src_dir = repo_root / "bindings" / "python" / "src"
+        internal_hdr = (src_dir / "_sluice_internal.h").read_text(encoding="utf-8")
 
-        for src, sym in (
-            (ctrl_src, "PyModExport__control_ext"),
-            (tel_src, "PyModExport__telemetry_ext"),
+        self.assertIn("SLUICE_PYTHON_ABI3T", internal_hdr, "_sluice_internal.h")
+        self.assertIn("Py_LIMITED_API 0x030F0000", internal_hdr, "_sluice_internal.h")
+        self.assertIn("PyType_GetSlot", internal_hdr, "_sluice_internal.h")
+        self.assertIn("Py_GIL_DISABLED", internal_hdr, "_sluice_internal.h")
+        self.assertIn("#    error", internal_hdr, "_sluice_internal.h")
+
+        for filename, sym, has_hdr_guard in (
+            ("_sluice_ext.c", "PyModExport__sluice_ext", True),
+            ("_ipc_ext.c", "PyModExport__ipc_ext", False),
+            ("_control_ext.cc", "PyModExport__control_ext", False),
+            ("_telemetry_ext.cc", "PyModExport__telemetry_ext", False),
         ):
-            self.assertIn("SLUICE_PYTHON_ABI3T", src)
-            self.assertIn("Py_LIMITED_API 0x030F0000", src)
-            self.assertIn(sym, src)
+            src = (src_dir / filename).read_text(encoding="utf-8")
+            combined = (internal_hdr + "\n" + src) if has_hdr_guard else src
+            self.assertIn("SLUICE_PYTHON_ABI3T", combined, filename)
+            self.assertIn("Py_LIMITED_API 0x030F0000", combined, filename)
+            self.assertIn("PyType_GetSlot", combined, filename)
+            self.assertIn("Py_GIL_DISABLED", combined, filename)
+            self.assertIn(sym, src, filename)
+
+        # All 4 helper C TUs linked into _sluice_ext must also be Py_LIMITED_API-clean.
+        forbidden_non_limited = (
+            "->tp_alloc",
+            "->tp_free",
+            "PyTuple_GET_SIZE",
+            "PyTuple_GET_ITEM",
+            "PyTuple_SET_ITEM",
+            "PyList_SET_ITEM",
+            "PySequence_Fast",
+        )
+        for filename in (
+            "_sluice_gate_lane.c",
+            "_sluice_committer.c",
+            "_sluice_group.c",
+            "_sluice_cq.c",
+        ):
+            src = (src_dir / filename).read_text(encoding="utf-8")
+            self.assertIn('#include "_sluice_internal.h"', src, filename)
+            self.assertIn("slc_py_type_alloc", src, filename)
+            self.assertIn("slc_py_type_free", src, filename)
+            for token in forbidden_non_limited:
+                self.assertNotIn(token, src, f"{filename} must not use {token}")
 
         for forbidden in ("anyio", "numpy", "pyarrow", "torch"):
             self.assertNotIn(forbidden, sys.modules)

@@ -577,6 +577,7 @@ if(SLUICE_BUILD_TESTS OR BUILD_TESTING)
         "test_python_v130_control_telemetry:test_v130_control_telemetry.TestV130ControlTelemetry"
         "test_python_v140_slab:test_v140_slab_and_anyio.TestV140SlabPool"
         "test_python_v140_anyio:test_v140_slab_and_anyio.TestV140AnyioAndTyping"
+        "test_python_v150_dataplane:test_v150_dataplane"
     )
     foreach(_entry IN LISTS _sluice_py_suites)
         string(REPLACE ":" ";" _parts "${_entry}")

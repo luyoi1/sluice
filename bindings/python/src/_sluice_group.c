@@ -47,11 +47,11 @@ void py_group_ctrl_release(py_group_ctrl_t *c) {
 }
 
 static int group_traverse(PySluiceGroup *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int group_clear(PySluiceGroup *self) {
+static int group_clear(PySluiceGroup *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -65,13 +65,13 @@ static void group_dealloc(PySluiceGroup *self) {
         py_group_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *group_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceGroup *self = (PySluiceGroup *)type->tp_alloc(type, 0);
+static PyObject *group_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceGroup *self = (PySluiceGroup *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
     }
@@ -132,7 +132,7 @@ static int group_init(PySluiceGroup *self, PyObject *args, PyObject *kwds) {
     return 0;
 }
 
-static PyObject *group_get_closed(PySluiceGroup *self, void *closure) {
+static PyObject *group_get_closed(PySluiceGroup *self, void *Py_UNUSED(closure)) {
     py_group_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -371,7 +371,7 @@ static PyObject *group_enter(PySluiceGroup *self, PyObject *Py_UNUSED(ignored)) 
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *group_exit(PySluiceGroup *self, PyObject *args) {
+static PyObject *group_exit(PySluiceGroup *self, PyObject *Py_UNUSED(args)) {
     PyObject *r = group_close(self, NULL);
     if (r == NULL) return NULL;
     Py_DECREF(r);

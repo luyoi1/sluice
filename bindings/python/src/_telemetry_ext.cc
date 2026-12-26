@@ -37,6 +37,9 @@
 #include <vector>
 
 #ifndef Py_BEGIN_CRITICAL_SECTION
+#  if defined(Py_GIL_DISABLED)
+#    error "Py_GIL_DISABLED requires CPython critical-section API (Py_BEGIN_CRITICAL_SECTION)"
+#  endif
 #  define Py_BEGIN_CRITICAL_SECTION(op) {
 #  define Py_END_CRITICAL_SECTION()     }
 #endif
@@ -53,7 +56,7 @@
 namespace {
 
 inline PyObject* slc_tel_type_alloc(PyTypeObject* tp, Py_ssize_t nitems) noexcept {
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
     auto fn = reinterpret_cast<allocfunc>(PyType_GetSlot(tp, Py_tp_alloc));
     return fn(tp, nitems);
 #else
@@ -62,7 +65,7 @@ inline PyObject* slc_tel_type_alloc(PyTypeObject* tp, Py_ssize_t nitems) noexcep
 }
 
 inline void slc_tel_type_free(PyTypeObject* tp, void* ptr) noexcept {
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
     auto fn = reinterpret_cast<freefunc>(PyType_GetSlot(tp, Py_tp_free));
     fn(ptr);
 #else
@@ -112,7 +115,7 @@ int parse_named_pairs(PyObject* seq_obj,
     if (seq_obj == nullptr || seq_obj == Py_None) {
         return 0;
     }
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
     PyObject* seq = PySequence_Tuple(seq_obj);
     if (seq == nullptr) {
         return -1;
@@ -131,7 +134,7 @@ int parse_named_pairs(PyObject* seq_obj,
     }
     out_pairs.reserve(static_cast<std::size_t>(n > 0 ? n : 0));
     for (Py_ssize_t i = 0; i < n; ++i) {
-#if defined(SLUICE_PYTHON_ABI3T)
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
         PyObject* item = PySequence_GetItem(seq, i);
         if (item == nullptr) {
             Py_DECREF(seq);
@@ -384,7 +387,7 @@ PyObject* mod_render_prometheus(PyObject* mod, PyObject* args, PyObject* kwds) {
 /* ==========================================================================
  * 2. encode_pftrace & PftraceStreamWriter
  * ========================================================================== */
-PyObject* mod_encode_pftrace(PyObject* mod, PyObject* args, PyObject* kwds) {
+PyObject* mod_encode_pftrace(PyObject* Py_UNUSED(mod), PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {
         const_cast<char*>("raw_trace_bytes"),
         const_cast<char*>("process_name"),
@@ -468,7 +471,7 @@ int pfwriter_traverse(PyPftraceStreamWriter* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int pfwriter_clear(PyPftraceStreamWriter* self) {
+int pfwriter_clear(PyPftraceStreamWriter* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -481,7 +484,7 @@ void pfwriter_dealloc(PyPftraceStreamWriter* self) {
     Py_DECREF(tp);
 }
 
-PyObject* pfwriter_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* pfwriter_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyPftraceStreamWriter*>(slc_tel_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<PftraceWriterState*>(nullptr);
@@ -709,7 +712,7 @@ PyObject* mod_encode_otlp_metrics(PyObject* mod, PyObject* args, PyObject* kwds)
     return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
 }
 
-PyObject* mod_encode_otlp_traces(PyObject* mod, PyObject* args, PyObject* kwds) {
+PyObject* mod_encode_otlp_traces(PyObject* Py_UNUSED(mod), PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {
         const_cast<char*>("raw_trace_bytes"),
         const_cast<char*>("service_name"),
@@ -794,7 +797,7 @@ int live_analyzer_traverse(PyLiveTraceAnalyzer* self, visitproc visit, void* arg
     return 0;
 }
 
-int live_analyzer_clear(PyLiveTraceAnalyzer* self) {
+int live_analyzer_clear(PyLiveTraceAnalyzer* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -807,7 +810,7 @@ void live_analyzer_dealloc(PyLiveTraceAnalyzer* self) {
     Py_DECREF(tp);
 }
 
-PyObject* live_analyzer_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* live_analyzer_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyLiveTraceAnalyzer*>(slc_tel_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<LiveAnalyzerState*>(nullptr);
@@ -1076,7 +1079,7 @@ int hdr_traverse(PyHdrHistogram* self, visitproc visit, void* arg) {
     return 0;
 }
 
-int hdr_clear(PyHdrHistogram* self) {
+int hdr_clear(PyHdrHistogram* Py_UNUSED(self)) {
     return 0;
 }
 
@@ -1089,7 +1092,7 @@ void hdr_dealloc(PyHdrHistogram* self) {
     Py_DECREF(tp);
 }
 
-PyObject* hdr_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
+PyObject* hdr_new(PyTypeObject* type, PyObject* Py_UNUSED(args), PyObject* Py_UNUSED(kwds)) {
     auto* self = reinterpret_cast<PyHdrHistogram*>(slc_tel_type_alloc(type, 0));
     if (self != nullptr) {
         new (&self->state) std::atomic<HdrHistogramState*>(nullptr);
@@ -1350,7 +1353,7 @@ PyObject* hdr_encode_otlp_exponential(PyHdrHistogram* self, PyObject* args, PyOb
     return PyBytes_FromStringAndSize(encoded.data(), static_cast<Py_ssize_t>(encoded.size()));
 }
 
-PyObject* hdr_get_count(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_count(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1361,7 +1364,7 @@ PyObject* hdr_get_count(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_sum(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_sum(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1372,7 +1375,7 @@ PyObject* hdr_get_sum(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_min_value(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_min_value(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1383,7 +1386,7 @@ PyObject* hdr_get_min_value(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_max_value(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_max_value(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1394,7 +1397,7 @@ PyObject* hdr_get_max_value(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_mean(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_mean(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     double v = 0.0;
@@ -1405,7 +1408,7 @@ PyObject* hdr_get_mean(PyHdrHistogram* self, void* closure) {
     return PyFloat_FromDouble(v);
 }
 
-PyObject* hdr_get_p50(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_p50(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1416,7 +1419,7 @@ PyObject* hdr_get_p50(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_p90(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_p90(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1427,7 +1430,7 @@ PyObject* hdr_get_p90(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_p95(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_p95(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1438,7 +1441,7 @@ PyObject* hdr_get_p95(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_p99(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_p99(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1449,7 +1452,7 @@ PyObject* hdr_get_p99(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_p999(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_p999(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     HdrHistogramState* st = hdr_require_state(self);
     if (st == nullptr) return nullptr;
     uint64_t v = 0u;
@@ -1460,7 +1463,7 @@ PyObject* hdr_get_p999(PyHdrHistogram* self, void* closure) {
     return PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(v));
 }
 
-PyObject* hdr_get_num_buckets(PyHdrHistogram* self, void* closure) {
+PyObject* hdr_get_num_buckets(PyHdrHistogram* self, void* Py_UNUSED(closure)) {
     (void)self;
     return PyLong_FromSize_t(sluice::telemetry::HdrHistogram<3u, 36u>::num_buckets());
 }

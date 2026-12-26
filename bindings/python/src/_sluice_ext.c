@@ -44,7 +44,7 @@ PyObject *slc_py_err_obj(sluice_mod_state_t *st, slc_err_t code, const char *ctx
         return NULL;
     }
 
-    exc = PyObject_CallOneArg(cls, msg);
+    exc = PyObject_CallFunctionObjArgs(cls, msg, NULL);
     Py_DECREF(msg);
     if (exc == NULL) {
         return NULL;
@@ -133,7 +133,11 @@ PyObject *slc_py_latency_hist_to_dict(const slc_latency_hist_t *h) {
             Py_DECREF(d);
             return NULL;
         }
-        PyList_SET_ITEM(buckets, (Py_ssize_t)i, v);
+        if (PyList_SetItem(buckets, (Py_ssize_t)i, v) < 0) {
+            Py_DECREF(buckets);
+            Py_DECREF(d);
+            return NULL;
+        }
     }
     if (PyDict_SetItemString(d, "buckets", buckets) < 0) {
         Py_DECREF(buckets);
@@ -167,11 +171,11 @@ void py_engine_ctrl_release(py_engine_ctrl_t *c) {
 }
 
 static int engine_traverse(PySluiceEngine *self, visitproc visit, void *arg) {
-    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(Py_TYPE((PyObject *)self));
     return 0;
 }
 
-static int engine_clear(PySluiceEngine *self) {
+static int engine_clear(PySluiceEngine *Py_UNUSED(self)) {
     return 0;
 }
 
@@ -185,13 +189,13 @@ static void engine_dealloc(PySluiceEngine *self) {
         py_engine_ctrl_release(ctrl);
     }
     PyErr_Restore(exc_t, exc_v, exc_tb);
-    PyTypeObject *tp = Py_TYPE(self);
-    tp->tp_free((PyObject *)self);
+    PyTypeObject *tp = Py_TYPE((PyObject *)self);
+    slc_py_type_free(tp, (PyObject *)self);
     Py_DECREF(tp);
 }
 
-static PyObject *engine_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
-    PySluiceEngine *self = (PySluiceEngine *)type->tp_alloc(type, 0);
+static PyObject *engine_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwds)) {
+    PySluiceEngine *self = (PySluiceEngine *)slc_py_type_alloc(type, 0);
     if (self != NULL) {
         self->ctrl = NULL;
         self->trace_enabled = 0u;
@@ -250,11 +254,23 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     int32_t *pins = NULL;
     uint32_t pin_count = 0u;
     if (pin_obj != Py_None) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+        PyObject *seq = PySequence_Tuple(pin_obj);
+        if (seq == NULL) {
+            return -1;
+        }
+        Py_ssize_t n = PyTuple_Size(seq);
+        if (n < 0) {
+            Py_DECREF(seq);
+            return -1;
+        }
+#else
         PyObject *seq = PySequence_Fast(pin_obj, "pin_cpu_ids must be a sequence of ints");
         if (seq == NULL) {
             return -1;
         }
         Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+#endif
         if (n > 0) {
             if ((uint64_t)n > UINT32_MAX) {
                 Py_DECREF(seq);
@@ -268,7 +284,16 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
                 return -1;
             }
             for (Py_ssize_t i = 0; i < n; ++i) {
+#if defined(Py_LIMITED_API) || defined(SLUICE_PYTHON_ABI3T)
+                PyObject *item = PyTuple_GetItem(seq, i);
+                if (item == NULL) {
+                    PyMem_Free(pins);
+                    Py_DECREF(seq);
+                    return -1;
+                }
+#else
                 PyObject *item = PySequence_Fast_GET_ITEM(seq, i);
+#endif
                 long v = PyLong_AsLong(item);
                 if (v == -1 && PyErr_Occurred()) {
                     PyMem_Free(pins);
@@ -338,7 +363,7 @@ static int engine_init(PySluiceEngine *self, PyObject *args, PyObject *kwds) {
     return 0;
 }
 
-static PyObject *engine_get_worker_count(PySluiceEngine *self, void *closure) {
+static PyObject *engine_get_worker_count(PySluiceEngine *self, void *Py_UNUSED(closure)) {
     sluice_mod_state_t *st = slc_py_state_from_obj((PyObject *)self);
     py_engine_ctrl_t *ctrl = self->ctrl;
     if (ctrl == NULL || !slc_py_guard_enter(&ctrl->guard)) {
@@ -349,7 +374,7 @@ static PyObject *engine_get_worker_count(PySluiceEngine *self, void *closure) {
     return PyLong_FromUnsignedLong(wc);
 }
 
-static PyObject *engine_get_closed(PySluiceEngine *self, void *closure) {
+static PyObject *engine_get_closed(PySluiceEngine *self, void *Py_UNUSED(closure)) {
     py_engine_ctrl_t *ctrl = self->ctrl;
     return PyBool_FromLong((ctrl == NULL || slc_py_guard_is_closed(&ctrl->guard)) ? 1 : 0);
 }
@@ -444,7 +469,7 @@ static PyObject *engine_enter(PySluiceEngine *self, PyObject *Py_UNUSED(ignored)
     return Py_NewRef((PyObject *)self);
 }
 
-static PyObject *engine_exit(PySluiceEngine *self, PyObject *args) {
+static PyObject *engine_exit(PySluiceEngine *self, PyObject *Py_UNUSED(args)) {
     PyObject *empty_args = PyTuple_New(0);
     if (empty_args == NULL) {
         return NULL;
@@ -655,7 +680,11 @@ static PyObject *engine_drain_trace(PySluiceEngine *self, PyObject *args, PyObje
                     payload = NULL;
                     break;
                 }
-                PyList_SET_ITEM(payload, (Py_ssize_t)i, d);
+                if (PyList_SetItem(payload, (Py_ssize_t)i, d) < 0) {
+                    Py_DECREF(payload);
+                    payload = NULL;
+                    break;
+                }
             }
         }
     }
@@ -724,11 +753,11 @@ static PyType_Spec engine_spec = {
 /* --------------------------------------------------------------------------
  * Module utility functions
  * -------------------------------------------------------------------------- */
-static PyObject *mod_abi_version(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+static PyObject *mod_abi_version(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(slc_abi_version());
 }
 
-static PyObject *mod_err_str(PyObject *self, PyObject *args) {
+static PyObject *mod_err_str(PyObject *Py_UNUSED(self), PyObject *args) {
     int code = 0;
     if (!PyArg_ParseTuple(args, "i:err_str", &code)) {
         return NULL;
@@ -737,11 +766,11 @@ static PyObject *mod_err_str(PyObject *self, PyObject *args) {
     return PyUnicode_FromString(s != NULL ? s : "SLC_ERR_UNKNOWN");
 }
 
-static PyObject *mod_monotonic_now_ns(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+static PyObject *mod_monotonic_now_ns(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLongLong(slc_monotonic_now_ns());
 }
 
-static PyObject *mod_thread_context_flags(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+static PyObject *mod_thread_context_flags(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
     return PyLong_FromUnsignedLong(slc_thread_context_flags());
 }
 
@@ -787,10 +816,17 @@ static int add_type(PyObject *mod, PyTypeObject **slot, PyType_Spec *spec, const
 static struct PyModuleDef sluice_module_def;
 
 static sluice_mod_state_t *slc_py_checked_state(PyObject *obj, const char *expected_tp_name) {
-    if (obj == NULL || Py_TYPE(obj) == NULL || Py_TYPE(obj)->tp_name == NULL ||
+    if (obj == NULL || Py_TYPE(obj) == NULL) {
+        return NULL;
+    }
+#if !defined(Py_LIMITED_API) && !defined(SLUICE_PYTHON_ABI3T)
+    if (Py_TYPE(obj)->tp_name == NULL ||
         strcmp(Py_TYPE(obj)->tp_name, expected_tp_name) != 0) {
         return NULL;
     }
+#else
+    (void)expected_tp_name;
+#endif
     PyObject *mod = PyType_GetModule(Py_TYPE(obj));
     if (mod == NULL || PyModule_GetDef(mod) != &sluice_module_def) {
         PyErr_Clear();

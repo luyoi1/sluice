@@ -89,9 +89,9 @@ function(_sluice_configure_cxx_module_target target_name alias_name export_name 
         CXX_SCAN_FOR_MODULES ON
     )
 
-    if(MSVC)
-        target_compile_options(${target_name} PRIVATE /utf-8)
-    endif()
+    target_compile_options(${target_name} PUBLIC
+        $<BUILD_INTERFACE:$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>>
+    )
 
     if(SLUICE_CXX_MODULES_NO_EXCEPTIONS)
         if(MSVC)

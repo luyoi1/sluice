@@ -38,9 +38,31 @@ struct PollFd {
 #[cfg(unix)]
 const POLLIN: i16 = 0x0001;
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+type NfdsT = u32;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+type NfdsT = usize;
+
 #[cfg(unix)]
 extern "C" {
-    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
 }
 
 struct ThreadWaker {
@@ -65,7 +87,6 @@ struct ExecutorState {
     #[cfg(unix)]
     wake_fd: Option<RawFd>,
     drain_task: Option<Pin<Box<dyn Future<Output = ()>>>>,
-    drain_done: bool,
 }
 
 #[derive(Clone)]
@@ -90,7 +111,6 @@ impl LocalPollReactor {
         if let Some(ref mut fut) = task {
             match fut.as_mut().poll(cx) {
                 Poll::Ready(()) => {
-                    self.state.borrow_mut().drain_done = true;
                     return;
                 }
                 Poll::Pending => {}
@@ -170,7 +190,6 @@ impl LocalTaskHandle for LocalPollHandle {
             let mut task = state.borrow_mut().drain_task.take();
             if let Some(ref mut fut) = task {
                 if fut.as_mut().poll(cx).is_ready() {
-                    state.borrow_mut().drain_done = true;
                     return Poll::Ready(());
                 }
                 state.borrow_mut().drain_task = task;
@@ -184,7 +203,6 @@ impl LocalTaskHandle for LocalPollHandle {
     fn abort_now(&mut self) {
         let mut st = self.state.borrow_mut();
         st.drain_task = None;
-        st.drain_done = true;
     }
 }
 
@@ -198,7 +216,6 @@ impl LocalCqReactor for LocalPollReactor {
     fn spawn_drain(&self, fut: Pin<Box<dyn Future<Output = ()>>>) -> Box<dyn LocalTaskHandle> {
         let mut st = self.state.borrow_mut();
         st.drain_task = Some(fut);
-        st.drain_done = false;
         Box::new(LocalPollHandle {
             state: Rc::clone(&self.state),
         })

@@ -474,6 +474,19 @@ def check_python(repo_root: pathlib.Path, version: str) -> str:
         return f"sdist + wheel ({wheel_path.name}) clean-venv 4-ext & IPC 1.2 smoke OK"
 
 
+class CheckSkipped(Exception):
+    """Raised when a check cannot execute on the current host and reports SKIP."""
+
+
+def _extract_skip_reason(proc: subprocess.CompletedProcess[str]) -> str | None:
+    for stream in (proc.stderr or "", proc.stdout or ""):
+        for line in stream.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("SKIP:"):
+                return stripped[len("SKIP:"):].strip() or "skipped"
+    return None
+
+
 def check_abi(
     repo_root: pathlib.Path,
     core_lib: pathlib.Path | None,
@@ -486,8 +499,21 @@ def check_abi(
     if not ipc_lib.is_file():
         raise RuntimeError(f"--ipc-lib not found: {ipc_lib}")
     script = repo_root / "tests" / "scripts" / "check_abidiff.sh"
-    run_cmd(["bash", str(script), "--dual-gate", str(core_lib)], cwd=repo_root, capture=True)
-    run_cmd(["bash", str(script), "--ipc", str(ipc_lib)], cwd=repo_root, capture=True)
+    core_proc = run_cmd(
+        ["bash", str(script), "--dual-gate", str(core_lib)], cwd=repo_root, capture=True
+    )
+    ipc_proc = run_cmd(
+        ["bash", str(script), "--ipc", str(ipc_lib)], cwd=repo_root, capture=True
+    )
+    skip_reasons: list[str] = []
+    core_skip = _extract_skip_reason(core_proc)
+    if core_skip is not None:
+        skip_reasons.append(f"core: {core_skip}")
+    ipc_skip = _extract_skip_reason(ipc_proc)
+    if ipc_skip is not None:
+        skip_reasons.append(f"ipc: {ipc_skip}")
+    if skip_reasons:
+        raise CheckSkipped("; ".join(skip_reasons))
     return "Core --dual-gate (1.0 GA + 1.10 exact) & IPC --ipc (1.2 exact) PASS"
 
 
@@ -554,6 +580,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     failures: list[tuple[str, str]] = []
     passed = 0
+    skipped = 0
     for name in checks:
         try:
             if name == "rust":
@@ -574,15 +601,26 @@ def main(argv: Iterable[str] | None = None) -> int:
                 raise RuntimeError(f"Unhandled check: {name}")
             print(f"  [PASS] {name}: {msg}")
             passed += 1
+        except CheckSkipped as exc:
+            print(f"  [SKIP] {name}: {exc}")
+            skipped += 1
         except Exception as exc:
             print(f"  [FAIL] {name}: {exc}", file=sys.stderr)
             failures.append((name, str(exc)))
 
     total = len(checks)
     if failures:
-        print(f"FAILED: {passed}/{total} checks passed, {len(failures)} failed.", file=sys.stderr)
+        print(
+            f"FAILED: {passed}/{total} checks passed, {skipped} skipped, {len(failures)} failed.",
+            file=sys.stderr,
+        )
         return 1
-    print(f"ALL PASS: {passed}/{total} offline packaging checks succeeded (v{version}).")
+    if skipped > 0:
+        print(
+            f"ALL PASS (with skips): {passed}/{total} passed, {skipped} skipped (v{version})."
+        )
+    else:
+        print(f"ALL PASS: {passed}/{total} offline packaging checks succeeded (v{version}).")
     return 0
 
 

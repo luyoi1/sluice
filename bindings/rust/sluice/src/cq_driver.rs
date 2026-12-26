@@ -1385,15 +1385,15 @@ type NonUnixRx = Option<tokio::net::UdpSocket>;
 type NonUnixRx = Option<()>;
 
 #[cfg(not(unix))]
-fn create_slab_inner(
-    slot_capacity: usize,
-    try_udp: bool,
-) -> Result<(
+type NonUnixSlabInit = (
     Arc<CqSlabInner>,
     Arc<WakeTransport>,
     Arc<AsyncSignal>,
     NonUnixRx,
-)> {
+);
+
+#[cfg(not(unix))]
+fn create_slab_inner(slot_capacity: usize, try_udp: bool) -> Result<NonUnixSlabInit> {
     let cap = slot_capacity.max(1);
     let (wt, rx) = WakeTransport::new(try_udp).map_err(|_| SluiceError::new(SLC_ERR_INTERNAL))?;
     let wake = Arc::new(wt);

@@ -2,7 +2,7 @@
 //! zero-copy buffer descriptor (`ShmBufDesc`, Contract B).
 //!
 //! Byte-for-byte compatible with C++ `modules/ipc/include/sluice/ipc/shm_slab.hpp`
-//! and `libsluice_ipc` `SLC_IPC_ABI_VERSION_1_1` (`slc_ipc_slab_*`).
+//! and `libsluice_ipc` `SLC_IPC_ABI_VERSION_1_2` (`slc_ipc_slab_*`).
 
 use core::mem::{align_of, offset_of, size_of};
 #[cfg(unix)]

@@ -474,6 +474,257 @@ void test_ring_net_bridge_dekker_and_fallback() noexcept {
 #endif
 }
 
+void test_slab_multi_owner_isolation() noexcept {
+    constexpr uint32_t kSlotBytes = 4096u;
+    constexpr uint32_t kSlotCount = 8u;
+    const uint64_t req = ShmSlabPool::required_bytes(kSlotBytes, kSlotCount);
+    auto reg_exp = ShmRegion::create_anonymous(static_cast<std::size_t>(req), "slc_slab_owners");
+    CHECK(reg_exp.has_value());
+
+    ShmSlabConfig scfg{};
+    scfg.pool_id = 101u;
+    scfg.slot_bytes = kSlotBytes;
+    scfg.slot_count = kSlotCount;
+    auto pool_exp = ShmSlabPool::init(*reg_exp, scfg);
+    CHECK(pool_exp.has_value());
+
+    EngineConfig ecfg{};
+    ecfg.compute_threads = 1u;
+    auto eng_exp = Engine::create(ecfg);
+    CHECK(eng_exp.has_value());
+
+    GateConfig gcfg{};
+    gcfg.total_bytes = static_cast<int64_t>(kSlotBytes) * static_cast<int64_t>(kSlotCount);
+    auto gate_exp = ByteGate::create_ex(*eng_exp, gcfg);
+    CHECK(gate_exp.has_value());
+
+    ShmCreditLedger<kSlotCount> ledger;
+
+    // 4 workers (owner_id = 1..4) each allocate 2 leased slots (8 total = full pool)
+    ShmBufDesc descs[4][2]{};
+    for (uint8_t w = 1u; w <= 4u; ++w) {
+        for (int k = 0; k < 2; ++k) {
+            Span<std::byte> slice{};
+            auto d = ledger.alloc_leased_owned(
+                *pool_exp, gate_exp->ref(), LaneClass::fast, w, 1024u, 0u, slice);
+            CHECK(d.has_value());
+            slice[0] = std::byte{static_cast<unsigned char>(w * 16u + k)};
+            descs[w - 1u][k] = *d;
+        }
+    }
+
+    auto st_full = pool_exp->stats();
+    CHECK(st_full.has_value() && st_full->active_slots == 8u);
+    auto gs_full = gate_exp->stats();
+    CHECK(gs_full.has_value() && gs_full->active_leases == 8u);
+
+    // Worker 2 crashes (SIGKILL): reclaim_dead_owner(2) reclaims ONLY worker 2's 2 slots & leases
+    auto rec2 = ledger.reclaim_dead_owner(*pool_exp, 2u);
+    CHECK(rec2.has_value() && *rec2 == 2u);
+
+    auto st_after2 = pool_exp->stats();
+    CHECK(st_after2.has_value() && st_after2->active_slots == 6u && st_after2->reclaim_count == 2u);
+    auto gs_after2 = gate_exp->stats();
+    CHECK(gs_after2.has_value() && gs_after2->active_leases == 6u &&
+          gs_after2->used_bytes == static_cast<int64_t>(6u * kSlotBytes));
+
+    // Worker 2's descriptors are stale (ABA rejected); workers 1, 3, 4 remain completely intact
+    CHECK(!pool_exp->resolve(descs[1][0]).has_value());
+    CHECK(!pool_exp->resolve(descs[1][1]).has_value());
+    for (uint8_t w : {uint8_t{1u}, uint8_t{3u}, uint8_t{4u}}) {
+        for (int k = 0; k < 2; ++k) {
+            auto r = pool_exp->resolve(descs[w - 1u][k]);
+            CHECK(r.has_value());
+            CHECK((*r)[0] == std::byte{static_cast<unsigned char>(w * 16u + k)});
+        }
+    }
+
+    // Reclaim non-existent owner (e.g. 255) -> 0 reclaimed, 0 disruption
+    auto rec_none = pool_exp->reclaim_owner_slots(255u);
+    CHECK(rec_none.has_value() && *rec_none == 0u);
+
+    // Cleanly release remaining 3 workers via ledger
+    for (uint8_t w : {uint8_t{1u}, uint8_t{3u}, uint8_t{4u}}) {
+        for (int k = 0; k < 2; ++k) {
+            CHECK(ledger.release_leased(*pool_exp, descs[w - 1u][k]).has_value());
+        }
+    }
+
+    auto st_end = pool_exp->stats();
+    CHECK(st_end.has_value() && st_end->active_slots == 0u);
+    auto gs_end = gate_exp->stats();
+    CHECK(gs_end.has_value() && gs_end->active_leases == 0u && gs_end->used_bytes == 0);
+
+    CHECK(gate_exp->close().has_value());
+    CHECK(eng_exp->close().has_value());
+}
+
+void test_broadcast_hub_fanout() noexcept {
+    constexpr std::size_t kSubs = 4u;
+    constexpr uint32_t kSlotBytes = 4096u;
+    constexpr uint32_t kSlotCount = 4u;
+    const uint64_t slab_req = ShmSlabPool::required_bytes(kSlotBytes, kSlotCount);
+    auto slab_reg = ShmRegion::create_anonymous(static_cast<std::size_t>(slab_req), "slc_bcast_slab");
+    CHECK(slab_reg.has_value());
+
+    ShmSlabConfig scfg{};
+    scfg.pool_id = 202u;
+    scfg.slot_bytes = kSlotBytes;
+    scfg.slot_count = kSlotCount;
+    auto pool_exp = ShmSlabPool::init(*slab_reg, scfg);
+    CHECK(pool_exp.has_value());
+
+    // Small 64-byte ring capacity so a single 32-byte frame (8B hdr + 24B ShmBufDesc) fills
+    // half the ring and 2 frames fill it completely -> deterministic busy test.
+    const uint64_t ring_cap = 64u;
+    const std::size_t ring_req = static_cast<std::size_t>(ShmRing::required_bytes(ring_cap));
+    IpcConfig rcfg{};
+    rcfg.data_capacity = ring_cap;
+    rcfg.enable_shared_futex = false;
+
+    ShmRegion ring_regs[kSubs];
+    ShmRing cons_rings[kSubs];
+    ShmBroadcastHub<kSubs> hub;
+    CHECK(hub.subscriber_count() == kSubs);
+
+    for (std::size_t i = 0u; i < kSubs; ++i) {
+        auto r = ShmRegion::create_anonymous(ring_req, "slc_bcast_ring");
+        CHECK(r.has_value());
+        ring_regs[i] = std::move(*r);
+        auto p = ShmRing::init(ring_regs[i], rcfg);
+        auto c = ShmRing::attach(ring_regs[i]);
+        CHECK(p.has_value() && c.has_value());
+        CHECK(hub.attach_subscriber(i, std::move(*p)).has_value());
+        cons_rings[i] = std::move(*c);
+    }
+    CHECK(hub.active_mask() == 0xFu);
+    CHECK(hub.dead_mask() == 0u);
+
+    // 1. Normal skip_busy fan-out to all 4 subscribers
+    Span<std::byte> slice1{};
+    auto d1 = pool_exp->try_alloc_owned(10u, 128u, kBufDescFlagReadOnly, slice1);
+    CHECK(d1.has_value());
+    slice1[0] = std::byte{0x55};
+
+    auto br1 = hub.broadcast(*pool_exp, *d1, 0x10u, BroadcastPolicy::skip_busy);
+    CHECK(br1.has_value());
+    CHECK(br1->delivered_count == 4u);
+    CHECK(br1->dropped_busy_count == 0u);
+    CHECK(br1->closed_count == 0u);
+    CHECK(br1->delivered_mask == 0xFu);
+
+    // Publisher releases its initial ref; slot stays alive for the 4 subscribers
+    bool freed = true;
+    CHECK(pool_exp->release(*d1, freed).has_value() && !freed);
+
+    // Subscribers 0, 1, 3 consume and release; subscriber 2 is slow (does not consume yet)
+    for (std::size_t i : {std::size_t{0u}, std::size_t{1u}, std::size_t{3u}}) {
+        auto fv = cons_rings[i].try_peek();
+        CHECK(fv.has_value() && fv->payload_len == sizeof(ShmBufDesc) && fv->user_flags == 0x10u);
+        ShmBufDesc rx{};
+        std::memcpy(&rx, fv->payload.data(), sizeof(rx));
+        cons_rings[i].consume(*fv);
+        auto resolved = pool_exp->resolve(rx);
+        CHECK(resolved.has_value() && (*resolved)[0] == std::byte{0x55});
+        CHECK(pool_exp->release(rx, freed).has_value() && !freed);
+    }
+
+    // Fill subscriber 2's ring with one more frame so its ring is now full (64/64 bytes)
+    auto fill_res = hub.subscriber(2u)->try_reserve(sizeof(ShmBufDesc), 0u);
+    CHECK(fill_res.has_value());
+    hub.subscriber(2u)->commit(*fill_res);
+
+    // 2. all_or_nothing must fail with Error::busy and 0 side effects (0 frames, 0 refcount change)
+    Span<std::byte> slice2{};
+    auto d2 = pool_exp->try_alloc_owned(11u, 64u, 0u, slice2);
+    CHECK(d2.has_value());
+    slice2[0] = std::byte{0x77};
+
+    auto br_aon_fail = hub.broadcast(*pool_exp, *d2, 0x20u, BroadcastPolicy::all_or_nothing);
+    CHECK(!br_aon_fail.has_value() && br_aon_fail.error() == Error::busy);
+    // Verify subscribers 0, 1, 3 received nothing from the failed all_or_nothing
+    for (std::size_t i : {std::size_t{0u}, std::size_t{1u}, std::size_t{3u}}) {
+        auto fv = cons_rings[i].try_peek();
+        CHECK(!fv.has_value() && fv.error() == Error::busy);
+    }
+
+    // 3. skip_busy delivers to 0, 1, 3 and skips busy subscriber 2 with zero refcount leak
+    auto br_skip = hub.broadcast(*pool_exp, *d2, 0x30u, BroadcastPolicy::skip_busy);
+    CHECK(br_skip.has_value());
+    CHECK(br_skip->delivered_count == 3u);
+    CHECK(br_skip->dropped_busy_count == 1u);
+    CHECK(br_skip->delivered_mask == ((1ULL << 0u) | (1ULL << 1u) | (1ULL << 3u)));
+    CHECK(br_skip->dropped_busy_mask == (1ULL << 2u));
+
+    // Publisher releases d2; subscribers 0, 1, 3 consume & release d2 -> d2 must free on 3rd release!
+    CHECK(pool_exp->release(*d2, freed).has_value() && !freed);
+    int d2_freed_count = 0;
+    for (std::size_t i : {std::size_t{0u}, std::size_t{1u}, std::size_t{3u}}) {
+        auto fv = cons_rings[i].try_peek();
+        CHECK(fv.has_value() && fv->user_flags == 0x30u);
+        ShmBufDesc rx{};
+        std::memcpy(&rx, fv->payload.data(), sizeof(rx));
+        cons_rings[i].consume(*fv);
+        CHECK(pool_exp->release(rx, freed).has_value());
+        if (freed) {
+            ++d2_freed_count;
+        }
+    }
+    CHECK(d2_freed_count == 1);
+
+    // Drain slow subscriber 2 (its d1 frame + filler frame) -> d1 must free!
+    {
+        auto fv1 = cons_rings[2u].try_peek();
+        CHECK(fv1.has_value() && fv1->user_flags == 0x10u);
+        ShmBufDesc rx1{};
+        std::memcpy(&rx1, fv1->payload.data(), sizeof(rx1));
+        cons_rings[2u].consume(*fv1);
+        CHECK(pool_exp->release(rx1, freed).has_value() && freed);
+
+        auto fv_fill = cons_rings[2u].try_peek();
+        CHECK(fv_fill.has_value());
+        cons_rings[2u].consume(*fv_fill);
+    }
+
+    // 4. Mark subscriber 2 dead -> all_or_nothing succeeds for remaining 3 live subscribers (0, 1, 3)
+    CHECK(hub.mark_subscriber_dead(2u, PeerRole::consumer).has_value());
+    CHECK((hub.dead_mask() & (1ULL << 2u)) != 0u);
+
+    Span<std::byte> slice3{};
+    auto d3 = pool_exp->try_alloc_owned(12u, 64u, 0u, slice3);
+    CHECK(d3.has_value());
+    auto br_aon_ok = hub.broadcast(*pool_exp, *d3, 0x40u, BroadcastPolicy::all_or_nothing);
+    CHECK(br_aon_ok.has_value());
+    CHECK(br_aon_ok->delivered_count == 3u);
+    CHECK(br_aon_ok->delivered_mask == ((1ULL << 0u) | (1ULL << 1u) | (1ULL << 3u)));
+
+    CHECK(pool_exp->release(*d3, freed).has_value() && !freed);
+    int d3_freed_count = 0;
+    for (std::size_t i : {std::size_t{0u}, std::size_t{1u}, std::size_t{3u}}) {
+        auto fv = cons_rings[i].try_peek();
+        CHECK(fv.has_value() && fv->user_flags == 0x40u);
+        ShmBufDesc rx{};
+        std::memcpy(&rx, fv->payload.data(), sizeof(rx));
+        cons_rings[i].consume(*fv);
+        CHECK(pool_exp->release(rx, freed).has_value());
+        if (freed) {
+            ++d3_freed_count;
+        }
+    }
+    CHECK(d3_freed_count == 1);
+
+    // Recover subscriber 2 & verify detach_subscriber works cleanly
+    CHECK(hub.recover_subscriber(2u).has_value());
+    CHECK(hub.dead_mask() == 0u);
+    CHECK(hub.detach_subscriber(2u).has_value());
+    CHECK((hub.active_mask() & (1ULL << 2u)) == 0u);
+    CHECK(hub.subscriber(2u) == nullptr);
+
+    // Strict refcount conservation check: active_slots == 0
+    auto st_end = pool_exp->stats();
+    CHECK(st_end.has_value() && st_end->active_slots == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -485,6 +736,8 @@ int main() {
     test_sharded_channel_fault_isolation();
     test_native_wake_event();
     test_ring_net_bridge_dekker_and_fallback();
-    std::printf("PASS: test_ipc_slab_and_sharded (ShmSlabPool 16MiB + CreditLedger + ShardedChannel + NativeWakeEvent + ShmRingNetBridge)\n");
+    test_slab_multi_owner_isolation();
+    test_broadcast_hub_fanout();
+    std::printf("PASS: test_ipc_slab_and_sharded (ShmSlabPool 16MiB + MultiOwner + CreditLedger + ShardedChannel + BroadcastHub + NativeWakeEvent + ShmRingNetBridge)\n");
     return 0;
 }

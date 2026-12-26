@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify libsluice_ipc exports exact 39 slc_ipc_* C99 symbols and 0 Core ABI pollution."""
+"""Verify libsluice_ipc exports exact 41 slc_ipc_* C99 symbols and 0 Core ABI pollution."""
 
 from __future__ import annotations
 
@@ -49,6 +49,8 @@ EXPECTED_IPC_C_SYMBOLS = {
     "slc_ipc_slab_release",
     "slc_ipc_slab_reclaim_dead_peer",
     "slc_ipc_slab_stats",
+    "slc_ipc_slab_try_alloc_owned",
+    "slc_ipc_slab_reclaim_owner",
 }
 
 

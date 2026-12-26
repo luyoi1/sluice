@@ -4,7 +4,7 @@
 
 int main(void) {
     const uint32_t ver = slc_ipc_abi_version();
-    if (ver != SLC_IPC_ABI_VERSION_1_0) {
+    if (ver < SLC_IPC_ABI_VERSION_1_0) {
         return 1;
     }
     const uint64_t req = slc_ipc_required_bytes(64u);

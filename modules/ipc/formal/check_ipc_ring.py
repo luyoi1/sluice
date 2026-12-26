@@ -1169,6 +1169,8 @@ MUTATIONS = [
     ("slab", "slab_reclaim_leak_credit", {"ERR_CREDIT_LEAK"}),
     ("slab", "slab_release_double_free", {"ERR_DOUBLE_FREE"}),
     ("slab", "slab_resolve_ignore_gen", {"ERR_SLAB_ABA_UAF"}),
+    ("slab", "slab_reclaim_wrong_owner", {"ERR_LIVE_OWNER_CLOBBERED"}),
+    ("slab", "slab_broadcast_ref_leak", {"ERR_REFCOUNT_LEAK"}),
 ]
 
 
@@ -1585,28 +1587,41 @@ def run_uring_futex_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
 
 
 # =============================================================================
-# Model F: Contract B — ShmSlabPool + ShmCreditLedger Crash Reclaim & ABA Guard
+# Model F: Contract B — ShmSlabPool Multi-Owner (8-bit owner_id) +
+#          ShmCreditLedger Crash Reclaim + ShmBroadcastHub Refcount Conservation
 # =============================================================================
 
 
 @dataclass(**_DC_KW)
 class SlabState:
-    slot_gen: int
-    slot_state: int      # 0=free, 1=allocated
-    slot_owner: int      # 0=producer, 1=consumer
-    slot_refcnt: int
-    gate_leases: int     # Core ByteGate active leases bound via ShmCreditLedger
-    stale_desc_gen: int  # Old descriptor retained by a buggy/delayed peer
-    phase: int           # 0=init, 1=alloc, 2=in_use, 3=crashed_or_released, 4=reused, 5=done
+    s0_gen: int
+    s0_state: int        # 0=free, 1=allocated
+    s0_owner: int        # 8-bit owner_id in {0, 1, 2, 3}
+    s0_refcnt: int
+    s0_lease: int        # Core ByteGate active lease for slot 0
+    s0_holders: int      # Legitimate reference holders (publisher + delivered subscribers)
+    s1_gen: int
+    s1_state: int        # 0=free, 1=allocated (live peer slot owned by owner 1 or 3)
+    s1_owner: int        # 8-bit owner_id in {0, 1, 3}
+    s1_refcnt: int
+    s1_lease: int        # Core ByteGate active lease for slot 1
+    stale_desc_gen: int  # Old slot-0 descriptor retained by a buggy/delayed peer
+    phase: int           # 0=init, 1=active, 2=broadcast_drain, 3=s0_freed_s1_live, 4=reused, 5=done
 
 
 def run_slab_pool_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
     init = SlabState(
-        slot_gen=1,
-        slot_state=0,
-        slot_owner=0,
-        slot_refcnt=0,
-        gate_leases=0,
+        s0_gen=1,
+        s0_state=0,
+        s0_owner=0,
+        s0_refcnt=0,
+        s0_lease=0,
+        s0_holders=0,
+        s1_gen=1,
+        s1_state=0,
+        s1_owner=0,
+        s1_refcnt=0,
+        s1_lease=0,
         stale_desc_gen=0,
         phase=0,
     )
@@ -1618,15 +1633,29 @@ def run_slab_pool_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
         s = q.popleft()
 
         # Invariant F1: Credit conservation — free slot must have 0 ByteGate leases
-        if s.slot_state == 0 and s.gate_leases != 0:
+        if (s.s0_state == 0 and s.s0_lease != 0) or (s.s1_state == 0 and s.s1_lease != 0):
             raise InvariantViolation(
                 "ERR_CREDIT_LEAK",
-                f"Slot freed/reclaimed but gate_leases={s.gate_leases} != 0",
+                f"Slot freed/reclaimed with leaked leases: s0=({s.s0_state},{s.s0_lease}) s1=({s.s1_state},{s.s1_lease})",
             )
-        if s.slot_refcnt < 0:
+        # Invariant F2: No refcount underflow / double-free
+        if s.s0_refcnt < 0 or s.s1_refcnt < 0:
             raise InvariantViolation(
                 "ERR_DOUBLE_FREE",
-                f"Slot refcount underflowed to {s.slot_refcnt}",
+                f"Slot refcount underflowed: s0_refcnt={s.s0_refcnt}, s1_refcnt={s.s1_refcnt}",
+            )
+        # Invariant F3: Broadcast refcount conservation — when all legitimate holders have released,
+        # slot must be free with refcount == 0 (catches retain-before-reserve leak).
+        if s.phase == 2 and s.s0_holders == 0 and (s.s0_refcnt > 0 or s.s0_state != 0):
+            raise InvariantViolation(
+                "ERR_REFCOUNT_LEAK",
+                f"All broadcast holders released but s0_refcnt={s.s0_refcnt}, s0_state={s.s0_state}",
+            )
+        # Invariant F4: Multi-owner isolation — reclaiming owner 2 must NEVER clobber live owner 1/3 slot.
+        if s.phase in (1, 2, 3, 4) and (s.s1_state != 1 or s.s1_owner not in (1, 3)):
+            raise InvariantViolation(
+                "ERR_LIVE_OWNER_CLOBBERED",
+                f"Live peer slot 1 (expected owner in {{1,3}}) clobbered: state={s.s1_state}, owner={s.s1_owner}",
             )
 
         if s.phase == 5:
@@ -1635,114 +1664,222 @@ def run_slab_pool_bfs(mutation: Optional[str] = None) -> Tuple[int, int]:
 
         nxt: list[SlabState] = []
         if s.phase == 0:
-            # alloc_leased(): acquire ByteGate lease + bump gen + refcnt=1
-            nxt.append(
-                SlabState(
-                    slot_gen=s.slot_gen + 1,
-                    slot_state=1,
-                    slot_owner=0,
-                    slot_refcnt=1,
-                    gate_leases=1,
-                    stale_desc_gen=s.slot_gen + 1,
-                    phase=1,
+            # Allocate slot 0 for owner_id=2 and slot 1 for live peer owner_id in {1, 3}
+            for peer_owner in (1, 3):
+                nxt.append(
+                    SlabState(
+                        s0_gen=s.s0_gen + 1,
+                        s0_state=1,
+                        s0_owner=2,
+                        s0_refcnt=1,
+                        s0_lease=1,
+                        s0_holders=1,
+                        s1_gen=s.s1_gen + 1,
+                        s1_state=1,
+                        s1_owner=peer_owner,
+                        s1_refcnt=1,
+                        s1_lease=1,
+                        stale_desc_gen=s.s0_gen + 1,
+                        phase=1,
+                    )
                 )
-            )
         elif s.phase == 1:
-            # Branch A: normal retain + release + final release
+            # Branch A1: ShmBroadcastHub skip_busy to 2 subscribers (sub1 may be busy or ok)
+            for sub1_busy in (False, True):
+                delivered = 1 if sub1_busy else 2
+                # Under slab_broadcast_ref_leak, retain() is called before try_reserve() fails
+                # on busy sub1 without rolling back, leaking +1 refcount.
+                leaked_ref = 1 if (sub1_busy and mutation == "slab_broadcast_ref_leak") else 0
+                nxt.append(
+                    SlabState(
+                        s0_gen=s.s0_gen,
+                        s0_state=1,
+                        s0_owner=s.s0_owner,
+                        s0_refcnt=1 + delivered + leaked_ref,
+                        s0_lease=1,
+                        s0_holders=1 + delivered,
+                        s1_gen=s.s1_gen,
+                        s1_state=s.s1_state,
+                        s1_owner=s.s1_owner,
+                        s1_refcnt=s.s1_refcnt,
+                        s1_lease=s.s1_lease,
+                        stale_desc_gen=s.stale_desc_gen,
+                        phase=2,
+                    )
+                )
+            # Branch A2: ShmBroadcastHub all_or_nothing with busy sub1 -> 0 delivered, 0 retain
+            leaked_aon = 1 if mutation == "slab_broadcast_ref_leak" else 0
             nxt.append(
                 SlabState(
-                    slot_gen=s.slot_gen,
-                    slot_state=1,
-                    slot_owner=0,
-                    slot_refcnt=2,
-                    gate_leases=1,
+                    s0_gen=s.s0_gen,
+                    s0_state=1,
+                    s0_owner=s.s0_owner,
+                    s0_refcnt=1 + leaked_aon,
+                    s0_lease=1,
+                    s0_holders=1,
+                    s1_gen=s.s1_gen,
+                    s1_state=s.s1_state,
+                    s1_owner=s.s1_owner,
+                    s1_refcnt=s.s1_refcnt,
+                    s1_lease=s.s1_lease,
                     stale_desc_gen=s.stale_desc_gen,
                     phase=2,
                 )
             )
-            # Branch B: owner SIGKILL -> reclaim_dead_peer_slots + ByteGate credit return
-            new_gen = s.slot_gen if mutation == "slab_reclaim_no_gen_bump" else (s.slot_gen + 1)
-            new_leases = s.gate_leases if mutation == "slab_reclaim_leak_credit" else 0
-            nxt.append(
-                SlabState(
-                    slot_gen=new_gen,
-                    slot_state=0,
-                    slot_owner=0,
-                    slot_refcnt=0,
-                    gate_leases=new_leases,
-                    stale_desc_gen=s.stale_desc_gen,
-                    phase=3,
-                )
-            )
-        elif s.phase == 2:
-            # Release refcount 2 -> 1 -> 0
-            if s.slot_refcnt > 1:
+            # Branch B: owner_id=2 SIGKILL -> reclaim_owner_slots(2) + ByteGate credit return
+            new_s0_gen = s.s0_gen if mutation == "slab_reclaim_no_gen_bump" else (s.s0_gen + 1)
+            new_s0_lease = s.s0_lease if mutation == "slab_reclaim_leak_credit" else 0
+            if mutation == "slab_reclaim_wrong_owner":
+                # Buggy reclaim: forgets to filter by owner_id and clobbers live slot 1!
                 nxt.append(
                     SlabState(
-                        slot_gen=s.slot_gen,
-                        slot_state=1,
-                        slot_owner=0,
-                        slot_refcnt=s.slot_refcnt - 1,
-                        gate_leases=s.gate_leases,
+                        s0_gen=new_s0_gen,
+                        s0_state=0,
+                        s0_owner=0,
+                        s0_refcnt=0,
+                        s0_lease=new_s0_lease,
+                        s0_holders=0,
+                        s1_gen=s.s1_gen + 1,
+                        s1_state=0,
+                        s1_owner=0,
+                        s1_refcnt=0,
+                        s1_lease=0,
+                        stale_desc_gen=s.stale_desc_gen,
+                        phase=3,
+                    )
+                )
+            else:
+                nxt.append(
+                    SlabState(
+                        s0_gen=new_s0_gen,
+                        s0_state=0,
+                        s0_owner=0,
+                        s0_refcnt=0,
+                        s0_lease=new_s0_lease,
+                        s0_holders=0,
+                        s1_gen=s.s1_gen,
+                        s1_state=s.s1_state,
+                        s1_owner=s.s1_owner,
+                        s1_refcnt=s.s1_refcnt,
+                        s1_lease=s.s1_lease,
+                        stale_desc_gen=s.stale_desc_gen,
+                        phase=3,
+                    )
+                )
+        elif s.phase == 2:
+            # Release one legitimate holder (publisher or delivered subscriber) at a time
+            if s.s0_holders > 1:
+                nxt.append(
+                    SlabState(
+                        s0_gen=s.s0_gen,
+                        s0_state=1,
+                        s0_owner=s.s0_owner,
+                        s0_refcnt=s.s0_refcnt - 1,
+                        s0_lease=s.s0_lease,
+                        s0_holders=s.s0_holders - 1,
+                        s1_gen=s.s1_gen,
+                        s1_state=s.s1_state,
+                        s1_owner=s.s1_owner,
+                        s1_refcnt=s.s1_refcnt,
+                        s1_lease=s.s1_lease,
                         stale_desc_gen=s.stale_desc_gen,
                         phase=2,
                     )
                 )
             else:
-                # Final release -> free + gen bump + ByteGate lease release
-                nxt.append(
-                    SlabState(
-                        slot_gen=s.slot_gen + 1,
-                        slot_state=0,
-                        slot_owner=0,
-                        slot_refcnt=-1 if mutation == "slab_release_double_free" else 0,
-                        gate_leases=0,
-                        stale_desc_gen=s.stale_desc_gen,
-                        phase=3,
+                # Final legitimate holder releases
+                if s.s0_refcnt > 1:
+                    # Leaked refcount prevents slot from freeing -> caught by Invariant F3
+                    nxt.append(
+                        SlabState(
+                            s0_gen=s.s0_gen,
+                            s0_state=1,
+                            s0_owner=s.s0_owner,
+                            s0_refcnt=s.s0_refcnt - 1,
+                            s0_lease=s.s0_lease,
+                            s0_holders=0,
+                            s1_gen=s.s1_gen,
+                            s1_state=s.s1_state,
+                            s1_owner=s.s1_owner,
+                            s1_refcnt=s.s1_refcnt,
+                            s1_lease=s.s1_lease,
+                            stale_desc_gen=s.stale_desc_gen,
+                            phase=2,
+                        )
                     )
-                )
+                else:
+                    # Final release -> free + gen bump + ByteGate lease release
+                    nxt.append(
+                        SlabState(
+                            s0_gen=s.s0_gen + 1,
+                            s0_state=0,
+                            s0_owner=0,
+                            s0_refcnt=-1 if mutation == "slab_release_double_free" else 0,
+                            s0_lease=0,
+                            s0_holders=0,
+                            s1_gen=s.s1_gen,
+                            s1_state=s.s1_state,
+                            s1_owner=s.s1_owner,
+                            s1_refcnt=s.s1_refcnt,
+                            s1_lease=s.s1_lease,
+                            stale_desc_gen=s.stale_desc_gen,
+                            phase=3,
+                        )
+                    )
         elif s.phase == 3:
-            # Re-allocate slot for a new tensor
+            # Re-allocate slot 0 for owner_id=3 while slot 1 remains live
             nxt.append(
                 SlabState(
-                    slot_gen=s.slot_gen + 1,
-                    slot_state=1,
-                    slot_owner=1,
-                    slot_refcnt=1,
-                    gate_leases=1,
+                    s0_gen=s.s0_gen + 1,
+                    s0_state=1,
+                    s0_owner=3,
+                    s0_refcnt=1,
+                    s0_lease=1,
+                    s0_holders=1,
+                    s1_gen=s.s1_gen,
+                    s1_state=s.s1_state,
+                    s1_owner=s.s1_owner,
+                    s1_refcnt=s.s1_refcnt,
+                    s1_lease=s.s1_lease,
                     stale_desc_gen=s.stale_desc_gen,
                     phase=4,
                 )
             )
         elif s.phase == 4:
-            # Delayed peer attempts resolve(stale_desc_gen) against reallocated slot!
+            # Delayed peer attempts resolve(stale_desc_gen) against reallocated slot 0
             if mutation == "slab_resolve_ignore_gen":
-                accepted = s.slot_state == 1
+                accepted = s.s0_state == 1
             else:
-                accepted = (s.slot_state == 1) and (s.stale_desc_gen == s.slot_gen)
+                accepted = (s.s0_state == 1) and (s.stale_desc_gen == s.s0_gen)
             if accepted:
                 raise InvariantViolation(
                     "ERR_SLAB_ABA_UAF",
-                    f"Stale descriptor gen={s.stale_desc_gen} accepted on live slot gen={s.slot_gen}",
+                    f"Stale descriptor gen={s.stale_desc_gen} accepted on live slot gen={s.s0_gen}",
                 )
-            # Release the new allocation cleanly
+            # Cleanly release both slot 0 and slot 1 -> terminal state
             nxt.append(
                 SlabState(
-                    slot_gen=s.slot_gen + 1,
-                    slot_state=0,
-                    slot_owner=0,
-                    slot_refcnt=0,
-                    gate_leases=0,
+                    s0_gen=s.s0_gen + 1,
+                    s0_state=0,
+                    s0_owner=0,
+                    s0_refcnt=0,
+                    s0_lease=0,
+                    s0_holders=0,
+                    s1_gen=s.s1_gen + 1,
+                    s1_state=0,
+                    s1_owner=0,
+                    s1_refcnt=0,
+                    s1_lease=0,
                     stale_desc_gen=s.stale_desc_gen,
                     phase=5,
                 )
             )
 
-        # Check stale descriptor immediately at phase 3 (when slot is free, gen must differ)
-        if s.phase == 3 and s.slot_gen == s.stale_desc_gen:
+        # Check stale descriptor immediately at phase 3 (when slot 0 is free, gen must differ)
+        if s.phase == 3 and s.s0_gen == s.stale_desc_gen:
             raise InvariantViolation(
                 "ERR_SLAB_ABA_UAF",
-                f"Reclaim/release did not bump generation (gen remained {s.slot_gen})",
+                f"Reclaim/release did not bump generation (gen remained {s.s0_gen})",
             )
 
         for ns in nxt:

@@ -81,7 +81,7 @@ constexpr uint32_t kKnownConfigFlags =
 extern "C" {
 
 uint32_t slc_ipc_abi_version(void) {
-    return SLC_IPC_ABI_VERSION_1_1;
+    return SLC_IPC_ABI_VERSION_1_2;
 }
 
 uint64_t slc_ipc_required_bytes(uint64_t data_capacity) {
@@ -617,6 +617,59 @@ slc_err_t slc_ipc_slab_stats(slc_ipc_slab_t slab, slc_ipc_slab_stats_t* out) {
     out->alloc_count = exp->alloc_count;
     out->release_count = exp->release_count;
     out->reclaim_count = exp->reclaim_count;
+    return SLC_OK;
+}
+
+/* ---- SLUICE_IPC_1.2 Per-Worker Owner Isolation (2 symbols -> 41 total) ---- */
+
+slc_err_t slc_ipc_slab_try_alloc_owned(
+    slc_ipc_slab_t slab,
+    uint8_t owner_id,
+    uint32_t length,
+    uint32_t flags,
+    slc_ipc_buf_desc_t* out_desc,
+    void** out_ptr) {
+    if (out_desc != nullptr) {
+        std::memset(out_desc, 0, sizeof(*out_desc));
+    }
+    if (out_ptr != nullptr) {
+        *out_ptr = nullptr;
+    }
+    if (slab == nullptr || out_desc == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    sluice::cxx::Span<std::byte> slice{};
+    auto exp = slab->pool.try_alloc_owned(owner_id, length, flags, slice, 0u);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    out_desc->pool_id = exp->pool_id;
+    out_desc->slot_idx = exp->slot_idx;
+    out_desc->generation = exp->generation;
+    out_desc->flags = exp->flags;
+    out_desc->offset = exp->offset;
+    out_desc->length = exp->length;
+    if (out_ptr != nullptr) {
+        *out_ptr = static_cast<void*>(slice.data());
+    }
+    return SLC_OK;
+}
+
+slc_err_t slc_ipc_slab_reclaim_owner(
+    slc_ipc_slab_t slab, uint8_t owner_id, uint32_t* out_reclaimed) {
+    if (out_reclaimed != nullptr) {
+        *out_reclaimed = 0u;
+    }
+    if (slab == nullptr) {
+        return SLC_ERR_INVALID_ARG;
+    }
+    auto exp = slab->pool.reclaim_owner_slots(owner_id);
+    if (!exp.has_value()) {
+        return sluice::cxx::to_raw(exp.error());
+    }
+    if (out_reclaimed != nullptr) {
+        *out_reclaimed = *exp;
+    }
     return SLC_OK;
 }
 

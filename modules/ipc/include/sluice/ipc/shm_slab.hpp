@@ -239,6 +239,15 @@ public:
     [[nodiscard]] uint32_t slot_bytes() const noexcept { return slot_bytes_; }
     [[nodiscard]] uint32_t slot_count() const noexcept { return slot_count_; }
 
+    /// Lock-free allocate a slot for an arbitrary 8-bit `owner_id` [0..255], returning a 24B
+    /// ShmBufDesc and writable slice. Returns Error::busy if all slots are currently occupied.
+    [[nodiscard]] SLUICE_IPC_API cxx::Expected<ShmBufDesc, cxx::Error>
+    try_alloc_owned(uint8_t owner_id,
+                    uint32_t length,
+                    uint32_t flags,
+                    cxx::Span<std::byte>& out_slice,
+                    uint32_t offset = 0u) noexcept;
+
     /// Lock-free allocate a slot for `owner`, returning a 24B ShmBufDesc and writable slice.
     /// Returns Error::busy if all slots are currently occupied.
     [[nodiscard]] SLUICE_IPC_API cxx::Expected<ShmBufDesc, cxx::Error>
@@ -265,22 +274,21 @@ public:
         return release(desc, freed);
     }
 
-    /// Crash recovery: reclaim every non-free slot owned by `dead_role` by bumping
+    /// Crash recovery: reclaim every non-free slot owned by `dead_owner_id` [0..255] by bumping
     /// generation (skipping 0) and transitioning to free_slot. Optionally invokes
     /// `on_reclaimed(slot_idx)` so ShmCreditLedger can immediately release ByteGate leases.
     template <typename OnReclaimedFn>
     [[nodiscard]] cxx::Expected<uint32_t, cxx::Error>
-    reclaim_dead_peer_slots(PeerRole dead_role, OnReclaimedFn&& on_reclaimed) noexcept {
+    reclaim_owner_slots(uint8_t dead_owner_id, OnReclaimedFn&& on_reclaimed) noexcept {
         if (!valid()) {
             return cxx::Error::invalid_arg;
         }
-        const uint8_t target_owner = static_cast<uint8_t>(dead_role);
         uint32_t reclaimed = 0u;
         for (uint32_t i = 0u; i < slot_count_; ++i) {
             uint64_t cur = states_[i].load(std::memory_order_acquire);
             for (;;) {
                 if (slab_word_state(cur) == SlabSlotState::free_slot ||
-                    slab_word_owner(cur) != target_owner) {
+                    slab_word_owner(cur) != dead_owner_id) {
                     break;
                 }
                 const uint32_t next_gen = next_nonzero_gen(slab_word_gen(cur));
@@ -297,9 +305,22 @@ public:
             }
         }
         if (reclaimed > 0u) {
-            SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id_, target_owner, reclaimed);
+            SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id_, dead_owner_id, reclaimed);
         }
         return reclaimed;
+    }
+
+    [[nodiscard]] SLUICE_IPC_API cxx::Expected<uint32_t, cxx::Error>
+    reclaim_owner_slots(uint8_t dead_owner_id) noexcept;
+
+    /// Crash recovery: reclaim every non-free slot owned by `dead_role` by bumping
+    /// generation (skipping 0) and transitioning to free_slot. Optionally invokes
+    /// `on_reclaimed(slot_idx)` so ShmCreditLedger can immediately release ByteGate leases.
+    template <typename OnReclaimedFn>
+    [[nodiscard]] cxx::Expected<uint32_t, cxx::Error>
+    reclaim_dead_peer_slots(PeerRole dead_role, OnReclaimedFn&& on_reclaimed) noexcept {
+        return reclaim_owner_slots(
+            static_cast<uint8_t>(dead_role), std::forward<OnReclaimedFn>(on_reclaimed));
     }
 
     [[nodiscard]] SLUICE_IPC_API cxx::Expected<uint32_t, cxx::Error>
@@ -332,8 +353,9 @@ private:
 
 /**
  * Zero-allocation gateway-side credit ledger binding each ShmSlabPool slot to a Core
- * ByteGate Lease. When a peer crashes (SIGKILL), reclaim_dead_peer() atomically reclaims
- * orphaned slab slots and immediately returns their ByteGate leases (0 quota leak).
+ * ByteGate Lease. When a peer crashes (SIGKILL), reclaim_dead_peer() / reclaim_dead_owner()
+ * atomically reclaims orphaned slab slots and immediately returns their ByteGate leases
+ * (0 quota leak).
  */
 template <std::size_t MaxSlots>
 class ShmCreditLedger {
@@ -345,12 +367,12 @@ public:
     ShmCreditLedger(const ShmCreditLedger&) = delete;
     ShmCreditLedger& operator=(const ShmCreditLedger&) = delete;
 
-    /// Allocate a ByteGate lease and slab slot atomically (rolls back lease on slab busy).
-    [[nodiscard]] cxx::Expected<ShmBufDesc, cxx::Error> alloc_leased(
+    /// Allocate a ByteGate lease and slab slot for `owner_id` atomically (rolls back lease on slab busy).
+    [[nodiscard]] cxx::Expected<ShmBufDesc, cxx::Error> alloc_leased_owned(
         ShmSlabPool& pool,
         cxx::GateRef gate,
         cxx::LaneClass cls,
-        PeerRole owner,
+        uint8_t owner_id,
         uint32_t length,
         uint32_t flags,
         cxx::Span<std::byte>& out_slice) noexcept {
@@ -361,13 +383,26 @@ public:
         if (!lease_exp.has_value()) {
             return lease_exp.error();
         }
-        auto desc_exp = pool.try_alloc(owner, length, flags, out_slice);
+        auto desc_exp = pool.try_alloc_owned(owner_id, length, flags, out_slice);
         if (!desc_exp.has_value()) {
             (void)lease_exp->reset();
             return desc_exp.error();
         }
         leases_[desc_exp->slot_idx] = std::move(*lease_exp);
         return *desc_exp;
+    }
+
+    /// Allocate a ByteGate lease and slab slot atomically (rolls back lease on slab busy).
+    [[nodiscard]] cxx::Expected<ShmBufDesc, cxx::Error> alloc_leased(
+        ShmSlabPool& pool,
+        cxx::GateRef gate,
+        cxx::LaneClass cls,
+        PeerRole owner,
+        uint32_t length,
+        uint32_t flags,
+        cxx::Span<std::byte>& out_slice) noexcept {
+        return alloc_leased_owned(
+            pool, gate, cls, static_cast<uint8_t>(owner), length, flags, out_slice);
     }
 
     /// Release a slab slot and return its bound ByteGate lease ONLY when refcount reaches 0.
@@ -384,17 +419,23 @@ public:
         return st;
     }
 
-    /// Reclaim all orphaned slots of a SIGKILL'd peer and return every bound ByteGate lease.
-    [[nodiscard]] cxx::Expected<uint32_t, cxx::Error> reclaim_dead_peer(
-        ShmSlabPool& pool, PeerRole dead_role) noexcept {
+    /// Reclaim all orphaned slots of a SIGKILL'd owner_id and return every bound ByteGate lease.
+    [[nodiscard]] cxx::Expected<uint32_t, cxx::Error> reclaim_dead_owner(
+        ShmSlabPool& pool, uint8_t dead_owner_id) noexcept {
         if (!pool.valid() || pool.slot_count() > MaxSlots) {
             return cxx::Error::invalid_arg;
         }
-        return pool.reclaim_dead_peer_slots(dead_role, [this](uint32_t idx) noexcept {
+        return pool.reclaim_owner_slots(dead_owner_id, [this](uint32_t idx) noexcept {
             if (idx < MaxSlots && leases_[idx].valid()) {
                 (void)leases_[idx].reset();
             }
         });
+    }
+
+    /// Reclaim all orphaned slots of a SIGKILL'd peer and return every bound ByteGate lease.
+    [[nodiscard]] cxx::Expected<uint32_t, cxx::Error> reclaim_dead_peer(
+        ShmSlabPool& pool, PeerRole dead_role) noexcept {
+        return reclaim_dead_owner(pool, static_cast<uint8_t>(dead_role));
     }
 
 private:

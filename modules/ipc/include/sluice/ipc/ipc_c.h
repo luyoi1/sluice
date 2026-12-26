@@ -35,6 +35,7 @@ extern "C" {
 
 #define SLC_IPC_ABI_VERSION_1_0 ((uint32_t)0x00010000u)
 #define SLC_IPC_ABI_VERSION_1_1 ((uint32_t)0x00010100u)
+#define SLC_IPC_ABI_VERSION_1_2 ((uint32_t)0x00010200u)
 
 /* ShmRing configuration & header capability flags */
 #define SLC_IPC_FLAG_SHARED_FUTEX  ((uint32_t)(1u << 1))
@@ -270,6 +271,21 @@ SLUICE_IPC_API slc_err_t slc_ipc_slab_reclaim_dead_peer(
 
 SLUICE_IPC_API slc_err_t slc_ipc_slab_stats(
     slc_ipc_slab_t slab, slc_ipc_slab_stats_t* out);
+
+/* ---- SLUICE_IPC_1.2 Per-Worker Owner Isolation (2 symbols -> 41 total) ---- */
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_try_alloc_owned(
+    slc_ipc_slab_t slab,
+    uint8_t owner_id,
+    uint32_t length,
+    uint32_t flags,
+    slc_ipc_buf_desc_t* out_desc,
+    void** out_ptr);
+
+SLUICE_IPC_API slc_err_t slc_ipc_slab_reclaim_owner(
+    slc_ipc_slab_t slab,
+    uint8_t owner_id,
+    uint32_t* out_reclaimed);
 
 #ifdef __cplusplus
 } /* extern "C" */

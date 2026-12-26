@@ -111,11 +111,11 @@ ShmSlabPool::attach(std::byte* region_base, std::size_t region_bytes) noexcept {
 }
 
 cxx::Expected<ShmBufDesc, cxx::Error>
-ShmSlabPool::try_alloc(PeerRole owner,
-                       uint32_t length,
-                       uint32_t flags,
-                       cxx::Span<std::byte>& out_slice,
-                       uint32_t offset) noexcept {
+ShmSlabPool::try_alloc_owned(uint8_t owner_id,
+                             uint32_t length,
+                             uint32_t flags,
+                             cxx::Span<std::byte>& out_slice,
+                             uint32_t offset) noexcept {
     if (!valid() || (offset & 63u) != 0u || (flags & ~kBufDescKnownFlags) != 0u) {
         return cxx::Error::invalid_arg;
     }
@@ -124,7 +124,6 @@ ShmSlabPool::try_alloc(PeerRole owner,
     }
 
     const uint32_t start = hdr_->alloc_hint.fetch_add(1u, std::memory_order_relaxed) % slot_count_;
-    const uint8_t owner_byte = static_cast<uint8_t>(owner);
 
     for (uint32_t step = 0u; step < slot_count_; ++step) {
         const uint32_t idx = (start + step) % slot_count_;
@@ -134,7 +133,7 @@ ShmSlabPool::try_alloc(PeerRole owner,
         }
         const uint32_t next_gen = next_nonzero_gen(slab_word_gen(cur));
         const uint64_t desired = pack_slab_slot_word(
-            next_gen, owner_byte, 1u, SlabSlotState::allocated);
+            next_gen, owner_id, 1u, SlabSlotState::allocated);
         if (states_[idx].compare_exchange_strong(
                 cur, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             hdr_->alloc_count.fetch_add(1u, std::memory_order_relaxed);
@@ -157,6 +156,15 @@ ShmSlabPool::try_alloc(PeerRole owner,
     SLUICE_IPC_USDT_SLAB_ALLOC_EXHAUSTED(
         pool_id_, slot_count_, hdr_->active_slots.load(std::memory_order_relaxed));
     return cxx::Error::busy;
+}
+
+cxx::Expected<ShmBufDesc, cxx::Error>
+ShmSlabPool::try_alloc(PeerRole owner,
+                       uint32_t length,
+                       uint32_t flags,
+                       cxx::Span<std::byte>& out_slice,
+                       uint32_t offset) noexcept {
+    return try_alloc_owned(static_cast<uint8_t>(owner), length, flags, out_slice, offset);
 }
 
 cxx::Expected<cxx::Span<std::byte>, cxx::Error>
@@ -232,8 +240,13 @@ cxx::Status ShmSlabPool::release(const ShmBufDesc& desc, bool& out_freed) noexce
 }
 
 cxx::Expected<uint32_t, cxx::Error>
+ShmSlabPool::reclaim_owner_slots(uint8_t dead_owner_id) noexcept {
+    return reclaim_owner_slots(dead_owner_id, [](uint32_t) noexcept {});
+}
+
+cxx::Expected<uint32_t, cxx::Error>
 ShmSlabPool::reclaim_dead_peer_slots(PeerRole dead_role) noexcept {
-    return reclaim_dead_peer_slots(dead_role, [](uint32_t) noexcept {});
+    return reclaim_owner_slots(static_cast<uint8_t>(dead_role));
 }
 
 cxx::Expected<ShmSlabStats, cxx::Error> ShmSlabPool::stats() const noexcept {

@@ -1,0 +1,8 @@
+# libabigail suppression for SLUICE_1.9 trailing struct_size option-struct extensions
+# (only used when checking backward compatibility against v1.0.0 GA with --no-added-syms;
+#  never used for exact SLUICE_1.10 or libsluice_ipc 1.2 gates).
+[suppress_type]
+  name_regexp = ^slc_(committer|gate|lane)_options_s$
+  type_kind = struct
+  has_size_change = yes
+  has_data_member_inserted_at = end

@@ -19,12 +19,14 @@ if [[ "$IPC_MODE" -eq 1 ]]; then
   HEADERS_DIR="$REPO_ROOT/modules/ipc/include"
   DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_ipc_1_2_x86_64.xml"
   SUPP_FILE="${SLUICE_ABIDIFF_SUPP:-$REPO_ROOT/tests/abi/abidiff_ipc.supp}"
+  COMPAT_1_0_SUPP=""
   ABI_LABEL="SLUICE_IPC_1.2"
 else
   HEADERS_DIR="$REPO_ROOT/include"
   DEFAULT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_0_ga_x86_64.xml"
   EXACT_BASELINE="$REPO_ROOT/tests/abi/baseline/libsluice_1_10_x86_64.xml"
   SUPP_FILE="${SLUICE_ABIDIFF_SUPP:-$REPO_ROOT/tests/abi/abidiff.supp}"
+  COMPAT_1_0_SUPP="$REPO_ROOT/tests/abi/abidiff_1_0_compat.supp"
   ABI_LABEL="SLUICE_1.0..1.10"
 fi
 
@@ -43,11 +45,19 @@ if [[ $# -lt 1 ]]; then
   usage
 fi
 
+is_xml_or_abi() {
+  case "$1" in
+    *.xml|*.abi) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 run_abidiff() {
   local baseline="$1"
   local candidate="$2"
   local supp="$3"
   local extra_args="${4:-}"
+  local use_compat_1_0="${5:-0}"
 
   if [[ ! -f "$baseline" ]]; then
     echo "ERROR: baseline not found: $baseline" >&2
@@ -71,19 +81,34 @@ run_abidiff() {
     --suppressions "$supp"
     --drop-private-types
   )
+
+  # Only apply v1.0.0 GA trailing struct_size extension suppression for Core
+  # backward-compat checks against libsluice_1_0_ga_x86_64.xml with --no-added-syms;
+  # NEVER for exact SLUICE_1.10 or libsluice_ipc 1.2 gates.
+  if [[ "$IPC_MODE" -eq 0 && -n "$COMPAT_1_0_SUPP" ]]; then
+    if [[ "$use_compat_1_0" -eq 1 ]] || \
+       [[ "$(basename "$baseline")" == "libsluice_1_0_ga_x86_64.xml" && " $extra_args " == *" --no-added-syms "* ]]; then
+      if [[ ! -f "$COMPAT_1_0_SUPP" ]]; then
+        echo "ERROR: v1.0.0 GA compat suppression file not found: $COMPAT_1_0_SUPP" >&2
+        exit 2
+      fi
+      abidiff_args+=(--suppressions "$COMPAT_1_0_SUPP")
+    fi
+  fi
+
   if [[ -n "$extra_args" ]]; then
     local _extra_abidiff_args=()
     read -r -a _extra_abidiff_args <<< "$extra_args"
     abidiff_args+=("${_extra_abidiff_args[@]}")
   fi
-  case "$baseline" in
-    *.xml|*.abi) ;;
-    *) abidiff_args+=(--headers-dir1 "$HEADERS_DIR") ;;
-  esac
-  case "$candidate" in
-    *.xml|*.abi) ;;
-    *) abidiff_args+=(--headers-dir2 "$HEADERS_DIR") ;;
-  esac
+
+  # Only pass --headers-dir1/--headers-dir2 for .so-vs-.so comparisons.
+  # XML baselines generated with `abidw --no-show-locs` omit filepath attributes,
+  # and passing --headers-dir2 against an XML baseline causes abidiff 2.4+ to
+  # filter out public struct layout changes.
+  if ! is_xml_or_abi "$baseline" && ! is_xml_or_abi "$candidate"; then
+    abidiff_args+=(--headers-dir1 "$HEADERS_DIR" --headers-dir2 "$HEADERS_DIR")
+  fi
 
   abidiff "${abidiff_args[@]}" "$baseline" "$candidate"
 }
@@ -98,10 +123,14 @@ if [[ "$1" == "--dual-gate" ]]; then
     echo "SKIP: --dual-gate baselines are x86_64-only (host arch: $HOST_ARCH)." >&2
     exit 0
   fi
+  if ! command -v abidiff >/dev/null 2>&1; then
+    echo "SKIP: abidiff (abigail-tools) not installed in PATH." >&2
+    exit 0
+  fi
   echo "=== [ABI Dual-Gate 1/2] Backward-compat vs v1.0.0 GA (--no-added-syms) ==="
-  run_abidiff "$DEFAULT_BASELINE" "$CANDIDATE" "$SUPP_FILE" "--no-added-syms${SLUICE_ABIDIFF_EXTRA_ARGS:+ $SLUICE_ABIDIFF_EXTRA_ARGS}"
+  run_abidiff "$DEFAULT_BASELINE" "$CANDIDATE" "$SUPP_FILE" "--no-added-syms${SLUICE_ABIDIFF_EXTRA_ARGS:+ $SLUICE_ABIDIFF_EXTRA_ARGS}" 1
   echo "=== [ABI Dual-Gate 2/2] Exact lock vs SLUICE_1.10 (strict 102 symbols) ==="
-  run_abidiff "$EXACT_BASELINE" "$CANDIDATE" "$SUPP_FILE" "${SLUICE_ABIDIFF_EXTRA_ARGS:-}"
+  run_abidiff "$EXACT_BASELINE" "$CANDIDATE" "$SUPP_FILE" "${SLUICE_ABIDIFF_EXTRA_ARGS:-}" 0
   echo "PASS: Core ABI dual-gate passed (1.0 GA backward-compat + 1.10 exact lock)"
   exit 0
 fi

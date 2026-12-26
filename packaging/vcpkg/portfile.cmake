@@ -1,10 +1,10 @@
-# Pending v1.6.0 tag: replace SHA512 with the immutable v1.6.0 GitHub release archive hash when cutting tag v1.6.0 (currently holds the v1.5.0 archive hash).
+# Immutable GitHub release archive SHA-512 for tag v1.6.0.
 # Update whenever vcpkg.json version is bumped for a new tagged release.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO luyoi1/sluice
     REF "v${VERSION}"
-    SHA512 96107287d6e8b05c36e38614c591098c4ce73058033e708fcfe15b9a3117ebdcc7002bb7e96e9c0258dec9392fddc96d551dd0393530983ee89565ae3ef378eb
+    SHA512 806a85b3faad500af343adddb3a1b66e0fab9b345a09ce8720c8b298638d4f612338c0e9dc1767f7975ed821cdb826248f566699f6e3edbb357274ed2cbc670b
     HEAD_REF main
 )
 

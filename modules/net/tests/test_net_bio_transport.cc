@@ -529,8 +529,17 @@ void test_bio_coro_frame_size_under_stage_bytes() {
     BioT srv_bio(srv_tcp, srv_codec);
     BioT cli_bio(cli_tcp, cli_codec);
 
-    // 1024 B slots (strictly < 4096 B StageBytes); returns nullptr on oversize or exhaustion.
-    cxx::coro::CoroFramePool<1024u, 32u> small_pool;
+    // Slot budget strictly < 4096 B StageBytes; returns nullptr on oversize or exhaustion.
+    // MSVC x64 does not overlap sequential co_await awaiter storage in coroutine frames,
+    // so its frames exceed 1024 B while still remaining strictly < StageBytes (4096 B).
+#if defined(_MSC_VER) && defined(_WIN64)
+    constexpr std::size_t kSmallPoolSlotBytes = 2048u;
+#else
+    constexpr std::size_t kSmallPoolSlotBytes = 1024u;
+#endif
+    static_assert(kSmallPoolSlotBytes < 4096u,
+                  "CoroFramePool slot must remain strictly smaller than StageBytes");
+    cxx::coro::CoroFramePool<kSmallPoolSlotBytes, 32u> small_pool;
 
     // 1. Handshake using strictly small_pool frames.
     {

@@ -59,6 +59,14 @@ public:
     [[nodiscard]] SLUICE_IPC_API static cxx::Expected<NativeWakeEvent, cxx::Error>
     open_named_win32(const char* name) noexcept;
 
+    /// Create or open the normative Win32 cross-process named auto-reset event pair
+    /// for a shared-memory ring (`Local\<trimmed>.prod` and `Local\<trimmed>.cons`).
+    /// Returns Error::invalid_arg on POSIX or on invalid shm_name.
+    [[nodiscard]] SLUICE_IPC_API static cxx::Status
+    open_ring_pair_win32(const char* shm_name,
+                         NativeWakeEvent& out_prod,
+                         NativeWakeEvent& out_cons) noexcept;
+
     /// Create a POSIX non-blocking CLOEXEC pipe wake event (returns Error::invalid_arg on Win32).
     [[nodiscard]] SLUICE_IPC_API static cxx::Expected<NativeWakeEvent, cxx::Error>
     create_posix_pipe() noexcept;
@@ -69,6 +77,7 @@ public:
     /// Wait up to timeout_ns for the native event (Win32 WaitForSingleObject / POSIX poll).
     [[nodiscard]] SLUICE_IPC_API cxx::Status wait(uint64_t timeout_ns) const noexcept;
 
+    [[nodiscard]] void* native_handle() const noexcept { return handle_; }
     [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr || fd_read_ >= 0; }
     SLUICE_IPC_API void close() noexcept;
 
@@ -206,6 +215,79 @@ public:
             ring.producer_wake_seq_ptr(),
             op,
             [&ring]() noexcept { return ring.is_readable_or_closed(); },
+            fallback_wake);
+    }
+
+    /// Submit a zero-eventfd IORING_OP_FUTEX_WAIT for producer writability on `ring`
+    /// (`consumer_wake_seq`) if supported by `loop`, else fall back to `fallback_wake`.
+    template <typename NetLoopLike, typename IoOpNodeLike, typename ReadyPred>
+    [[nodiscard]] cxx::Expected<ArmOutcome, cxx::Error> arm_writable_wait(
+        NetLoopLike& loop,
+        ShmRing& ring,
+        std::atomic<uint32_t>* consumer_wake_seq,
+        IoOpNodeLike& op,
+        ReadyPred&& is_ready_fn,
+        const IpcWakeChannel* fallback_wake = nullptr) noexcept {
+        if (!ring.valid() || consumer_wake_seq == nullptr) {
+            return cxx::Error::invalid_arg;
+        }
+        if (is_ready_fn()) {
+            return ArmOutcome::ready_now;
+        }
+        mode_ = select_mode(loop);
+        if (mode_ == WakeMode::uring_futex) {
+            constexpr uint32_t kMaxInlineBusyRetries = 8u;
+            for (uint32_t attempt = 0u; attempt < kMaxInlineBusyRetries; ++attempt) {
+                const uint32_t expected = arm_futex_wait_seq(*consumer_wake_seq);
+                // Mandatory Dekker post-arm recheck (prevents lost wakeup if consumer consumed
+                // or closed concurrently before or during arm_futex_wait_seq).
+                if (is_ready_fn()) {
+                    return ArmOutcome::ready_now;
+                }
+                op.kind = static_cast<decltype(op.kind)>(12u); // IoOpKind::futex_wait
+                op.flags = static_cast<decltype(op.flags)>(kIpcFutex2SizeU32);
+                op.buf_ptr = reinterpret_cast<void*>(consumer_wake_seq);
+                op.buf_len = static_cast<decltype(op.buf_len)>(expected);
+                if (loop.reactor().arm_futex_wait(&op)) {
+                    return ArmOutcome::armed;
+                }
+                // Inline completion / -EAGAIN race: re-check ring writability before retrying/failing.
+                if (is_ready_fn()) {
+                    return ArmOutcome::ready_now;
+                }
+                if (op.result_err != cxx::Error::busy) {
+                    return op.result_err;
+                }
+            }
+            return cxx::Error::busy;
+        }
+        if (fallback_wake == nullptr || !fallback_wake->valid()) {
+            return cxx::Error::invalid_arg;
+        }
+        const cxx::Status st = ring.set_wake_fds(fallback_wake->write_fd(), fallback_wake->read_fd());
+        if (!st) {
+            return st.error();
+        }
+        return is_ready_fn() ? ArmOutcome::ready_now : ArmOutcome::armed;
+    }
+
+    /// Convenience overload using ShmRing::consumer_wake_seq_ptr() & is_writable_or_closed(min_free_bytes).
+    template <typename NetLoopLike, typename IoOpNodeLike>
+    [[nodiscard]] cxx::Expected<ArmOutcome, cxx::Error> arm_writable_wait(
+        NetLoopLike& loop,
+        ShmRing& ring,
+        uint64_t min_free_bytes,
+        IoOpNodeLike& op,
+        const IpcWakeChannel* fallback_wake = nullptr) noexcept {
+        if (!ring.valid() || min_free_bytes > (ring.capacity() / 2u)) {
+            return cxx::Error::invalid_arg;
+        }
+        return arm_writable_wait(
+            loop,
+            ring,
+            ring.consumer_wake_seq_ptr(),
+            op,
+            [&ring, min_free_bytes]() noexcept { return ring.is_writable_or_closed(min_free_bytes); },
             fallback_wake);
     }
 

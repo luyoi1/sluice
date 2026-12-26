@@ -88,8 +88,17 @@ set_target_properties(sluice_ipc PROPERTIES
     OUTPUT_NAME sluice_ipc
 )
 
+if(SLUICE_BUILD_SHARED)
+    set_target_properties(sluice_ipc PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
+    )
+endif()
+
 if(APPLE AND SLUICE_BUILD_SHARED)
     set_target_properties(sluice_ipc PROPERTIES
+        MACHO_COMPATIBILITY_VERSION 1.0.0
+        MACHO_CURRENT_VERSION 1.2.0
         INSTALL_NAME_DIR "@rpath"
     )
 endif()

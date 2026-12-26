@@ -16,6 +16,8 @@
 namespace sluice {
 namespace ipc {
 
+class NativeWakeEvent;
+
 /**
  * 256-byte pointer-free shared-memory ring control header (4 x 64B cache lines).
  * Strict layout invariants prevent false sharing between producer and consumer
@@ -196,6 +198,29 @@ public:
             return true;
         }
         return hdr_->producer_closed.load(std::memory_order_acquire) != 0u;
+    }
+
+    /// Lock-free Dekker readiness predicate for producer writability: returns true iff
+    /// consumer has closed, header pointers are invalid/corrupted, min_free_bytes > capacity()/2,
+    /// or contiguous/wraparound free bytes are >= required bytes (caller should wake & inspect).
+    [[nodiscard]] bool is_writable_or_closed(uint64_t min_free_bytes) const noexcept {
+        if (SLUICE_IPC_UNLIKELY(!valid() || min_free_bytes > (capacity_ / 2u))) {
+            return true;
+        }
+        if (hdr_->consumer_closed.load(std::memory_order_acquire) != 0u) {
+            return true;
+        }
+        const uint64_t w = hdr_->write_pos.load(std::memory_order_relaxed);
+        const uint64_t r = hdr_->read_pos.load(std::memory_order_acquire);
+        if (SLUICE_IPC_UNLIKELY(w < r || (w - r) > capacity_ ||
+                                (w & 7ULL) != 0u || (r & 7ULL) != 0u ||
+                                w > (UINT64_MAX - capacity_))) {
+            return true;
+        }
+        const uint64_t free_bytes = capacity_ - (w - r);
+        const uint64_t tail = capacity_ - (w & mask_);
+        const uint64_t needed = (min_free_bytes <= tail) ? min_free_bytes : (tail + min_free_bytes);
+        return free_bytes >= needed;
     }
 
     /// Producer: reserve a contiguous zero-copy payload slice of `len` bytes.
@@ -415,6 +440,13 @@ public:
     [[nodiscard]] SLUICE_IPC_API cxx::Status
     set_wake_fds(int wake_write_fd, int wake_read_fd) noexcept;
 
+    /// Attach non-owning native cross-process wake events (Win32 named CreateEventW pair:
+    /// prod_wake for producer->consumer wait_readable, cons_wake for consumer->producer
+    /// wait_writable). Pass nullptr to detach. On POSIX, returns ok iff both are nullptr.
+    [[nodiscard]] SLUICE_IPC_API cxx::Status
+    set_native_wake_events(const NativeWakeEvent* prod_wake,
+                           const NativeWakeEvent* cons_wake) noexcept;
+
     [[nodiscard]] int wake_write_fd() const noexcept { return wake_write_fd_; }
     [[nodiscard]] int wake_read_fd() const noexcept { return wake_read_fd_; }
 
@@ -454,6 +486,10 @@ private:
     bool shared_futex_ = false;
     int wake_write_fd_ = -1;
     int wake_read_fd_ = -1;
+#if defined(_WIN32)
+    void* win32_prod_wake_handle_ = nullptr;
+    void* win32_cons_wake_handle_ = nullptr;
+#endif
 };
 
 } // namespace ipc

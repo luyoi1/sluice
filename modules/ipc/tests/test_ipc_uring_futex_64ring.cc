@@ -15,6 +15,7 @@
 #include <sluice/net.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -216,6 +217,98 @@ void test_64_ring_multiplex() noexcept {
         total_received,
         has_futex ? "IORING_OP_FUTEX_WAIT" : "eventfd/pipe_fallback");
 }
+
+void test_bidirectional_arm_writable_wait() noexcept {
+    NetLoop loop;
+    CHECK(loop.init().has_value());
+
+    const bool has_futex = loop.reactor().uring_capabilities().has_futex_wait;
+    // Small 64B ring: 2 x 32B frames fill it completely so producer must arm_writable_wait.
+    const uint64_t cap = 64u;
+    const uint64_t need = aligned_frame_total(24u); // 32B
+    const std::size_t req = static_cast<std::size_t>(ShmRing::required_bytes(cap));
+
+    auto reg_exp = ShmRegion::create_anonymous(req, "slc_wr_wait");
+    CHECK(reg_exp.has_value());
+
+    IpcConfig cfg{};
+    cfg.data_capacity = cap;
+    cfg.enable_shared_futex = true;
+    cfg.enable_uring_futex = has_futex;
+    cfg.enable_eventfd_wake = !has_futex;
+
+    auto prod_exp = ShmRing::init(*reg_exp, cfg);
+    auto cons_exp = ShmRing::attach(*reg_exp);
+    CHECK(prod_exp.has_value() && cons_exp.has_value());
+    ShmRing prod = std::move(*prod_exp);
+    ShmRing cons = std::move(*cons_exp);
+
+    IpcWakeChannel cons_wake;
+    uint32_t wake_slot = 0u;
+    uint32_t wake_gen = 0u;
+    if (!has_futex) {
+        auto w_exp = IpcWakeChannel::create();
+        CHECK(w_exp.has_value());
+        cons_wake = std::move(*w_exp);
+        CHECK(cons.set_wake_fds(cons_wake.write_fd(), cons_wake.read_fd()).has_value());
+        const int dup_rfd = ::dup(cons_wake.read_fd());
+        CHECK(dup_rfd >= 0);
+        (void)::fcntl(dup_rfd, F_SETFD, FD_CLOEXEC);
+        auto fd_slot = loop.reactor().register_fd(dup_rfd, false, wake_gen);
+        CHECK(fd_slot.has_value());
+        wake_slot = *fd_slot;
+    }
+
+    // Fill ring completely (2 frames)
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        auto res = prod.try_reserve(24u, i << 1u);
+        CHECK(res.has_value());
+        prod.commit(*res);
+    }
+    CHECK(!prod.is_writable_or_closed(need));
+
+    RingWaitSlot wr_slot{};
+    wr_slot.op.reset_for_arm();
+    wr_slot.op.complete_fn = &RingWaitSlot::on_complete;
+    wr_slot.op.complete_ctx = &wr_slot;
+
+    if (has_futex) {
+        auto arm_exp = wr_slot.bridge.arm_writable_wait(loop, prod, need, wr_slot.op);
+        CHECK(arm_exp.has_value());
+        CHECK(*arm_exp == ShmRingNetBridge::ArmOutcome::armed);
+        wr_slot.armed = true;
+    } else {
+        auto arm_exp = wr_slot.bridge.arm_writable_wait(loop, prod, need, wr_slot.op, &cons_wake);
+        CHECK(arm_exp.has_value());
+        CHECK(*arm_exp == ShmRingNetBridge::ArmOutcome::armed);
+        wr_slot.op.kind = IoOpKind::wait_readable;
+        wr_slot.armed = loop.reactor().arm_op(wake_slot, wake_gen, &wr_slot.op);
+    }
+
+    std::thread consumer([&cons]() noexcept {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto fv = cons.try_peek();
+        CHECK(fv.has_value());
+        cons.consume(*fv);
+    });
+
+    for (int iter = 0; iter < 500 && (!prod.is_writable_or_closed(need) || wr_slot.armed); ++iter) {
+        CHECK(loop.poll_once(10).has_value());
+    }
+    consumer.join();
+
+    CHECK(!wr_slot.armed && wr_slot.wakes.load(std::memory_order_acquire) >= 1u);
+    CHECK(prod.is_writable_or_closed(need));
+    auto res3 = prod.try_reserve(24u, 2u << 1u);
+    CHECK(res3.has_value());
+    prod.commit(*res3);
+
+    if (!has_futex) {
+        cons_wake.drain();
+        CHECK(loop.reactor().close_fd(wake_slot, wake_gen).has_value());
+    }
+    CHECK(loop.shutdown().has_value());
+}
 #endif
 
 } // namespace
@@ -223,8 +316,42 @@ void test_64_ring_multiplex() noexcept {
 int main() {
 #if !defined(_WIN32)
     test_64_ring_multiplex();
+    test_bidirectional_arm_writable_wait();
 #else
-    std::printf("PASS: test_ipc_uring_futex_64ring (skipped POSIX IpcWakeChannel/futex on Win32)\n");
+    // Win32 smoke check for ShmRing::is_writable_or_closed()
+    const uint64_t cap = 64u;
+    const uint64_t need = sluice::ipc::aligned_frame_total(24u);
+    auto reg_exp = sluice::ipc::ShmRegion::create_anonymous(
+        static_cast<std::size_t>(sluice::ipc::ShmRing::required_bytes(cap)), "slc_wr_win");
+    if (!reg_exp.has_value()) {
+        return 1;
+    }
+    sluice::ipc::IpcConfig cfg{};
+    cfg.data_capacity = cap;
+    auto prod = sluice::ipc::ShmRing::init(*reg_exp, cfg);
+    auto cons = sluice::ipc::ShmRing::attach(*reg_exp);
+    if (!prod.has_value() || !cons.has_value() || !prod->is_writable_or_closed(need)) {
+        return 2;
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto r = prod->try_reserve(24u, 0u);
+        if (!r.has_value()) {
+            return 3;
+        }
+        prod->commit(*r);
+    }
+    if (prod->is_writable_or_closed(need)) {
+        return 4;
+    }
+    auto fv = cons->try_peek();
+    if (!fv.has_value()) {
+        return 5;
+    }
+    cons->consume(*fv);
+    if (!prod->is_writable_or_closed(need)) {
+        return 6;
+    }
+    std::printf("PASS: test_ipc_uring_futex_64ring (Win32 is_writable_or_closed verified; POSIX io_uring skipped)\n");
 #endif
     return 0;
 }

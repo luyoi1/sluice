@@ -8,6 +8,17 @@
 #if !defined(_WIN32)
 #  include <sys/wait.h>
 #  include <unistd.h>
+#else
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <algorithm>
+#  include <cwchar>
+#  include <sluice/sluice_c.h>
 #endif
 
 namespace {
@@ -266,15 +277,98 @@ void test_fork_named_shm() noexcept {
 
 #else
 
+uint64_t mix64_win(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+int run_win32_echo_child(const char* prefix) noexcept {
+    constexpr uint64_t kCap = 4096u;
+    const std::size_t reg_bytes = static_cast<std::size_t>(ShmRing::required_bytes(kCap));
+
+    char req_name[128]{};
+    char resp_name[128]{};
+    std::snprintf(req_name, sizeof(req_name), "%s_req", prefix);
+    std::snprintf(resp_name, sizeof(resp_name), "%s_resp", prefix);
+
+    auto req_reg_exp = ShmRegion::open_named(req_name, reg_bytes, ShmMode::open_existing);
+    auto resp_reg_exp = ShmRegion::open_named(resp_name, reg_bytes, ShmMode::open_existing);
+    if (!req_reg_exp.has_value() || !resp_reg_exp.has_value()) {
+        return 11;
+    }
+
+    auto req_cons_exp = ShmRing::attach(*req_reg_exp);
+    auto resp_prod_exp = ShmRing::attach(*resp_reg_exp);
+    if (!req_cons_exp.has_value() || !resp_prod_exp.has_value()) {
+        return 12;
+    }
+
+    NativeWakeEvent req_prod_ev, req_cons_ev;
+    NativeWakeEvent resp_prod_ev, resp_cons_ev;
+    if (!NativeWakeEvent::open_ring_pair_win32(req_name, req_prod_ev, req_cons_ev).has_value() ||
+        !NativeWakeEvent::open_ring_pair_win32(resp_name, resp_prod_ev, resp_cons_ev).has_value()) {
+        return 13;
+    }
+    if (!req_cons_exp->set_native_wake_events(&req_prod_ev, &req_cons_ev).has_value() ||
+        !resp_prod_exp->set_native_wake_events(&resp_prod_ev, &resp_cons_ev).has_value()) {
+        return 14;
+    }
+
+    for (;;) {
+        auto fv_exp = req_cons_exp->try_peek();
+        if (!fv_exp.has_value()) {
+            if (fv_exp.error() == Error::engine_closing) {
+                break;
+            }
+            if (fv_exp.error() != Error::busy) {
+                return 15;
+            }
+            (void)req_cons_exp->wait_readable(2000000000ULL);
+            continue;
+        }
+        ShmRing::FrameView fv = std::move(*fv_exp);
+        if (fv.payload.size() < sizeof(uint64_t)) {
+            return 16;
+        }
+        uint64_t val = 0u;
+        std::memcpy(&val, fv.payload.data(), sizeof(val));
+        const uint32_t out_len = static_cast<uint32_t>(fv.payload.size());
+        const uint32_t out_flags = fv.user_flags;
+        req_cons_exp->consume(fv);
+
+        const uint64_t reply_val = mix64_win(val);
+        for (;;) {
+            auto r_exp = resp_prod_exp->try_reserve(out_len, out_flags);
+            if (r_exp.has_value()) {
+                ShmRing::Reservation res = std::move(*r_exp);
+                std::memcpy(res.payload.data(), &reply_val, sizeof(reply_val));
+                resp_prod_exp->commit(res);
+                break;
+            }
+            if (r_exp.error() != Error::busy) {
+                return 17;
+            }
+            (void)resp_prod_exp->wait_writable(aligned_frame_total(out_len), 2000000000ULL);
+        }
+    }
+    resp_prod_exp->close_producer();
+    return 0;
+}
+
 void test_win32_basic_named_shm() noexcept {
     constexpr uint64_t kCap = 4096u;
     const std::size_t reg_bytes = static_cast<std::size_t>(ShmRing::required_bytes(kCap));
-    auto reg_a = ShmRegion::open_named("sluice_ipc_win_test", reg_bytes, ShmMode::create_or_open);
+    char name[96]{};
+    std::snprintf(name, sizeof(name), "sluice_ipc_win_test_%lu",
+                  static_cast<unsigned long>(::GetCurrentProcessId()));
+    auto reg_a = ShmRegion::open_named(name, reg_bytes, ShmMode::create_or_open);
     check(reg_a.has_value(), "win32 open_named create_or_open");
     IpcConfig cfg{};
     cfg.data_capacity = kCap;
     auto prod = std::move(*ShmRing::init(*reg_a, cfg));
-    auto reg_b = ShmRegion::open_named("sluice_ipc_win_test", reg_bytes, ShmMode::open_existing);
+    auto reg_b = ShmRegion::open_named(name, reg_bytes, ShmMode::open_existing);
     check(reg_b.has_value(), "win32 open_named open_existing");
     auto cons = std::move(*ShmRing::attach(*reg_b));
 
@@ -291,18 +385,142 @@ void test_win32_basic_named_shm() noexcept {
     cons.consume(*fv);
 }
 
+void test_win32_multiprocess_named_wake() noexcept {
+    constexpr uint64_t kCap = 4096u;
+    const std::size_t reg_bytes = static_cast<std::size_t>(ShmRing::required_bytes(kCap));
+    const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+
+    char prefix[96]{};
+    char req_name[128]{};
+    char resp_name[128]{};
+    std::snprintf(prefix, sizeof(prefix), "slc_ipc_mp_%lu", pid);
+    std::snprintf(req_name, sizeof(req_name), "%s_req", prefix);
+    std::snprintf(resp_name, sizeof(resp_name), "%s_resp", prefix);
+
+    auto req_reg_exp = ShmRegion::open_named(req_name, reg_bytes, ShmMode::create_exclusive);
+    auto resp_reg_exp = ShmRegion::open_named(resp_name, reg_bytes, ShmMode::create_exclusive);
+    check(req_reg_exp.has_value() && resp_reg_exp.has_value(),
+          "win32 open_named create_exclusive req/resp");
+
+    IpcConfig cfg{};
+    cfg.data_capacity = kCap;
+    cfg.enable_shared_futex = true;
+    auto req_prod_exp = ShmRing::init(*req_reg_exp, cfg);
+    auto resp_cons_exp = ShmRing::init(*resp_reg_exp, cfg);
+    check(req_prod_exp.has_value() && resp_cons_exp.has_value(), "win32 init req/resp rings");
+    ShmRing req_prod = std::move(*req_prod_exp);
+    ShmRing resp_cons = std::move(*resp_cons_exp);
+
+    NativeWakeEvent req_prod_ev, req_cons_ev;
+    NativeWakeEvent resp_prod_ev, resp_cons_ev;
+    check(NativeWakeEvent::open_ring_pair_win32(req_name, req_prod_ev, req_cons_ev).has_value(),
+          "win32 open_ring_pair_win32 req");
+    check(NativeWakeEvent::open_ring_pair_win32(resp_name, resp_prod_ev, resp_cons_ev).has_value(),
+          "win32 open_ring_pair_win32 resp");
+    check(req_prod.set_native_wake_events(&req_prod_ev, &req_cons_ev).has_value(),
+          "win32 attach req wake events");
+    check(resp_cons.set_native_wake_events(&resp_prod_ev, &resp_cons_ev).has_value(),
+          "win32 attach resp wake events");
+
+    wchar_t exe_path[MAX_PATH]{};
+    const DWORD path_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    check(path_len > 0u && path_len < MAX_PATH, "GetModuleFileNameW");
+
+    wchar_t wprefix[96]{};
+    for (std::size_t i = 0u; prefix[i] != '\0' && i + 1u < 96u; ++i) {
+        wprefix[i] = static_cast<wchar_t>(static_cast<unsigned char>(prefix[i]));
+    }
+    wchar_t cmdline[MAX_PATH + 160]{};
+    std::swprintf(cmdline, sizeof(cmdline) / sizeof(cmdline[0]),
+                  L"\"%ls\" --win32-echo-child %ls", exe_path, wprefix);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL created = ::CreateProcessW(
+        exe_path, cmdline, nullptr, nullptr, FALSE, 0u, nullptr, nullptr, &si, &pi);
+    check(created != FALSE, "CreateProcessW echo child");
+
+    // Ping-pong round trips across two real Win32 processes using Local\<name>.{prod,cons}
+    constexpr uint32_t kWarmup = 8u;
+    constexpr uint32_t kMeasured = 64u;
+    uint64_t half_rtt_ns[kMeasured]{};
+
+    for (uint32_t i = 0u; i < kWarmup + kMeasured; ++i) {
+        const uint64_t payload_val = 0x200000ULL + i;
+        const uint64_t t0 = slc_monotonic_now_ns();
+        const uint32_t expected_flags = (i & 0x3Fu) << 1u;
+        auto r_exp = req_prod.try_reserve(sizeof(payload_val), expected_flags);
+        check(r_exp.has_value(), "win32 mp try_reserve");
+        std::memcpy(r_exp->payload.data(), &payload_val, sizeof(payload_val));
+        req_prod.commit(*r_exp);
+
+        for (;;) {
+            auto fv_exp = resp_cons.try_peek();
+            if (fv_exp.has_value()) {
+                uint64_t reply = 0u;
+                std::memcpy(&reply, fv_exp->payload.data(), sizeof(reply));
+                check(reply == mix64_win(payload_val), "win32 mp echo mismatch");
+                check(fv_exp->user_flags == expected_flags, "win32 mp flags mismatch");
+                resp_cons.consume(*fv_exp);
+                break;
+            }
+            check(fv_exp.error() == Error::busy, "win32 mp peek error");
+            check(resp_cons.wait_readable(5000000000ULL).has_value(), "win32 mp wait_readable");
+        }
+        const uint64_t t1 = slc_monotonic_now_ns();
+        if (i >= kWarmup) {
+            half_rtt_ns[i - kWarmup] = (t1 >= t0) ? ((t1 - t0) / 2u) : 0u;
+        }
+    }
+
+    req_prod.close_producer();
+    // Wait for child EOF on resp_cons
+    for (;;) {
+        auto fv_exp = resp_cons.try_peek();
+        if (!fv_exp.has_value()) {
+            if (fv_exp.error() == Error::engine_closing) {
+                break;
+            }
+            check(fv_exp.error() == Error::busy, "win32 mp eof peek");
+            check(resp_cons.wait_readable(5000000000ULL).has_value(), "win32 mp eof wait");
+        }
+    }
+
+    const DWORD wrc = ::WaitForSingleObject(pi.hProcess, 10000u);
+    check(wrc == WAIT_OBJECT_0, "win32 child exited within 10s");
+    DWORD exit_code = 1u;
+    check(::GetExitCodeProcess(pi.hProcess, &exit_code) != FALSE && exit_code == 0u,
+          "win32 child exit code == 0");
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    std::sort(half_rtt_ns, half_rtt_ns + kMeasured);
+    const uint64_t p50_us = half_rtt_ns[kMeasured / 2u] / 1000u;
+    std::printf("  [INFO] Win32 cross-process CreateEventW half-RTT p50 = %llu us\n",
+                static_cast<unsigned long long>(p50_us));
+    // Polling with Sleep(1) on default 15.6ms timer resolution would be >10000 us.
+    check(p50_us < 2000u, "win32 cross-process wake latency must be far below Sleep(1) polling");
+}
+
 #endif
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 #if !defined(_WIN32)
+    (void)argc;
+    (void)argv;
     test_fork_anonymous_memfd();
     test_fork_named_shm();
     std::printf("PASS: test_ipc_multiprocess (POSIX fork + memfd_create + shm_open + EOF)\n");
 #else
+    if (argc >= 3 && std::strcmp(argv[1], "--win32-echo-child") == 0) {
+        return run_win32_echo_child(argv[2]);
+    }
     test_win32_basic_named_shm();
-    std::printf("PASS: test_ipc_multiprocess (Win32 named CreateFileMappingW)\n");
+    test_win32_multiprocess_named_wake();
+    std::printf("PASS: test_ipc_multiprocess (Win32 named CreateFileMappingW + CreateEventW multiprocess wake)\n");
 #endif
     return 0;
 }

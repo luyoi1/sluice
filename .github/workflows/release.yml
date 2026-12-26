@@ -30,6 +30,9 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x86_64
             archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+            archive_ext: tar.gz
           - os: macos-15
             platform: macos-arm64
             archive_ext: tar.gz
@@ -70,11 +73,62 @@ jobs:
             -DSLUICE_BUILD_EXAMPLES=OFF \
             -DSLUICE_BUILD_BENCHMARKS=OFF \
             -DSLUICE_ENABLE_TEST_HOOKS=OFF \
+            -DSLUICE_BUILD_MODULE_TELEMETRY=ON \
+            -DSLUICE_BUILD_MODULE_MICRO=ON \
+            -DSLUICE_BUILD_MODULE_NET=ON \
+            -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
+            -DSLUICE_BUILD_MODULE_CONTROL=ON \
+            -DSLUICE_BUILD_MODULE_IPC=ON \
             -DSLUICE_INSTALL=ON
           JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           cmake --build build-rel -j "${JOBS}"
           cmake --install build-rel --prefix "${STAGE_DIR}"
           cp LICENSE "${STAGE_DIR}/"
+
+          # Pre-archive install-tree packaging smoke test (core + all 6 opt-in modules)
+          if [[ -d "${STAGE_DIR}/lib/cmake/Sluice" ]]; then
+            LIB_DIR="${STAGE_DIR}/lib"
+          elif [[ -d "${STAGE_DIR}/lib64/cmake/Sluice" ]]; then
+            LIB_DIR="${STAGE_DIR}/lib64"
+          else
+            echo "ERROR: Missing cmake/Sluice under ${STAGE_DIR}/{lib,lib64}" >&2
+            exit 1
+          fi
+          test -f "${STAGE_DIR}/LICENSE"
+          test -f "${STAGE_DIR}/include/sluice/sluice_c.h"
+          test -f "${LIB_DIR}/cmake/Sluice/SluiceConfig.cmake"
+          test -f "${LIB_DIR}/cmake/Sluice/SluiceConfigVersion.cmake"
+          test -f "${LIB_DIR}/cmake/Sluice/SluiceTargets.cmake"
+          test -f "${LIB_DIR}/pkgconfig/sluice.pc"
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            SHLIB_EXT="dylib"
+          else
+            SHLIB_EXT="so"
+          fi
+          for lib in sluice sluice_ipc sluice_micro sluice_net; do
+            test -f "${LIB_DIR}/lib${lib}.${SHLIB_EXT}"
+          done
+          for mod in telemetry micro net coro_ext control ipc; do
+            test -d "${STAGE_DIR}/include/sluice/${mod}"
+            test -f "${LIB_DIR}/cmake/Sluice/SluiceTargets-${mod}.cmake"
+            test -f "${LIB_DIR}/pkgconfig/sluice-${mod//_/-}.pc"
+          done
+          SMOKE_DIR="${RUNNER_TEMP}/release-smoke-${PLATFORM}"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          cat > "${SMOKE_DIR}/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(sluice_release_smoke LANGUAGES C CXX)
+          find_package(Sluice CONFIG REQUIRED COMPONENTS telemetry micro net coro_ext control ipc)
+          foreach(_t IN ITEMS Sluice::sluice Sluice::c Sluice::cxx Sluice::cxx_coro Sluice::execution Sluice::telemetry Sluice::micro Sluice::net Sluice::coro_ext Sluice::control Sluice::ipc)
+            if(NOT TARGET "${_t}")
+              message(FATAL_ERROR "Missing imported target: ${_t}")
+            endif()
+          endforeach()
+          EOF
+          cmake -S "${SMOKE_DIR}" -B "${SMOKE_DIR}/build" -G Ninja -DCMAKE_PREFIX_PATH="${STAGE_DIR}"
+          rm -rf "${SMOKE_DIR}"
+
           tar -C "${RUNNER_TEMP}" -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
 
       - name: Build, Install & Archive (Windows MSVC)
@@ -97,6 +151,12 @@ jobs:
             -DSLUICE_BUILD_EXAMPLES=OFF `
             -DSLUICE_BUILD_BENCHMARKS=OFF `
             -DSLUICE_ENABLE_TEST_HOOKS=OFF `
+            -DSLUICE_BUILD_MODULE_TELEMETRY=ON `
+            -DSLUICE_BUILD_MODULE_MICRO=ON `
+            -DSLUICE_BUILD_MODULE_NET=ON `
+            -DSLUICE_BUILD_MODULE_CORO_EXT=ON `
+            -DSLUICE_BUILD_MODULE_CONTROL=ON `
+            -DSLUICE_BUILD_MODULE_IPC=ON `
             -DSLUICE_INSTALL=ON
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
           & cmake --build build-rel --config Release --parallel
@@ -104,6 +164,47 @@ jobs:
           & cmake --install build-rel --config Release --prefix $stageDir
           if ($LASTEXITCODE -ne 0) { throw "CMake install failed ($LASTEXITCODE)" }
           Copy-Item LICENSE (Join-Path $stageDir "LICENSE")
+
+          # Pre-archive install-tree packaging smoke test (core + all 6 opt-in modules)
+          $requiredFiles = @(
+            (Join-Path $stageDir "LICENSE"),
+            (Join-Path $stageDir "include/sluice/sluice_c.h"),
+            (Join-Path $stageDir "lib/cmake/Sluice/SluiceConfig.cmake"),
+            (Join-Path $stageDir "lib/cmake/Sluice/SluiceConfigVersion.cmake"),
+            (Join-Path $stageDir "lib/cmake/Sluice/SluiceTargets.cmake"),
+            (Join-Path $stageDir "lib/pkgconfig/sluice.pc")
+          )
+          foreach ($lib in @('sluice', 'sluice_ipc', 'sluice_micro', 'sluice_net')) {
+            $requiredFiles += (Join-Path $stageDir "bin/$lib.dll")
+            $requiredFiles += (Join-Path $stageDir "lib/$lib.lib")
+          }
+          foreach ($mod in @('telemetry', 'micro', 'net', 'coro_ext', 'control', 'ipc')) {
+            $modDir = Join-Path $stageDir "include/sluice/$mod"
+            if (-not (Test-Path -PathType Container $modDir)) { throw "Missing module include dir: $modDir" }
+            $pcMod = $mod -replace '_', '-'
+            $requiredFiles += (Join-Path $stageDir "lib/cmake/Sluice/SluiceTargets-$mod.cmake")
+            $requiredFiles += (Join-Path $stageDir "lib/pkgconfig/sluice-$pcMod.pc")
+          }
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path -PathType Leaf $f)) { throw "Missing staged release artifact: $f" }
+          }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "release-smoke-$($env:PLATFORM)"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeDir
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          @(
+            'cmake_minimum_required(VERSION 3.20)',
+            'project(sluice_release_smoke LANGUAGES C CXX)',
+            'find_package(Sluice CONFIG REQUIRED COMPONENTS telemetry micro net coro_ext control ipc)',
+            'foreach(_t IN ITEMS Sluice::sluice Sluice::c Sluice::cxx Sluice::cxx_coro Sluice::execution Sluice::telemetry Sluice::micro Sluice::net Sluice::coro_ext Sluice::control Sluice::ipc)',
+            '  if(NOT TARGET "${_t}")',
+            '    message(FATAL_ERROR "Missing imported target: ${_t}")',
+            '  endif()',
+            'endforeach()'
+          ) | Set-Content -Encoding UTF8 (Join-Path $smokeDir "CMakeLists.txt")
+          & cmake -S $smokeDir -B (Join-Path $smokeDir "build") -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$stageDir"
+          if ($LASTEXITCODE -ne 0) { throw "Install-tree find_package smoke failed ($LASTEXITCODE)" }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeDir
+
           Compress-Archive -Path $stageDir -DestinationPath "dist/$stageName.zip"
 
       - name: Upload Platform Archive

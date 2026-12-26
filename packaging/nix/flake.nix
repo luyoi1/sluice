@@ -5,7 +5,7 @@
   description = "Sluice — Deterministic concurrency, hard memory backpressure, and lock-free completion queue runtime";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
   };
 
   outputs = { self, nixpkgs }:
@@ -43,6 +43,7 @@
             "-DSLUICE_BUILD_TESTS=${if doCheck then "ON" else "OFF"}"
             "-DSLUICE_BUILD_EXAMPLES=OFF"
             "-DSLUICE_BUILD_BENCHMARKS=OFF"
+            "-DSLUICE_ENABLE_TEST_HOOKS=OFF"
             "-DSLUICE_INSTALL=ON"
           ] ++ pkgs.lib.optionals withModules [
             "-DSLUICE_BUILD_MODULE_TELEMETRY=ON"
@@ -79,6 +80,11 @@
         ctest-core = mkSluice {
           inherit pkgs;
           withModules = false;
+          doCheck = true;
+        };
+        ctest-full = mkSluice {
+          inherit pkgs;
+          withModules = true;
           doCheck = true;
         };
       });

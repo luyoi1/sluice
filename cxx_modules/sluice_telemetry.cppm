@@ -42,7 +42,7 @@ using ::sluice::telemetry::CodelShedderSnapshot;
 using ::sluice::telemetry::HedgeControllerSnapshot;
 using ::sluice::telemetry::IpcRingSnapshot;
 
-// Duck-typed snapshot conversion helpers (15 converters)
+// Duck-typed snapshot conversion helpers (16 converters)
 using ::sluice::telemetry::to_micro_pool_snapshot;
 using ::sluice::telemetry::to_sharded_byte_cache_snapshot;
 using ::sluice::telemetry::to_net_loop_snapshot;
@@ -55,6 +55,7 @@ using ::sluice::telemetry::to_tenant_concurrency_quota_snapshot;
 using ::sluice::telemetry::to_priority_load_shedder_snapshot;
 using ::sluice::telemetry::to_committer_ingress_snapshot;
 using ::sluice::telemetry::to_shm_slab_pool_snapshot;
+using ::sluice::telemetry::to_task_group_snapshot;
 using ::sluice::telemetry::to_codel_shedder_snapshot;
 using ::sluice::telemetry::to_hedge_controller_snapshot;
 using ::sluice::telemetry::to_ipc_ring_snapshot;

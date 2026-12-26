@@ -6,7 +6,7 @@ Offline syntax and probe-alignment verifier for Sluice's eBPF/USDT diagnostic pa
 Requires zero external dependencies and no root/kernel bpftrace privileges.
 
 Checks:
-1. All 3 canonical .bt scripts exist, carry the bpftrace shebang, have balanced
+1. All 4 canonical .bt scripts exist, carry the bpftrace shebang, have balanced
    delimiters/comments, define BEGIN and END blocks, and use only valid bpftrace
    printf format specifiers (rejecting invalid strftime specifiers like %H/%M/%S
    inside printf()).
@@ -17,8 +17,8 @@ Checks:
    `include/sluice/sluice_c.h` and verifies `bytegate_heatmap.bt`'s
    `deadline_exceeded` predicate matches those exact numeric values.
 4. Extracts all canonical module USDT probes from
-   `modules/telemetry/include/sluice/telemetry/module_usdt.hpp` (7 probes across
-   `sluice_net`, `sluice_ipc`, `sluice_control`), confirms zero writable globals /
+   `modules/telemetry/include/sluice/telemetry/module_usdt.hpp` (9 probes across
+   `sluice_net`, `sluice_ipc`, `sluice_control`, `sluice_micro`), confirms zero writable globals /
    zero semaphore macros, and verifies all 3/3 `sluice_net:*` probes documented
    in `tools/ebpf/uring_enobufs.bt` match `module_usdt.hpp` in name and arity.
 """
@@ -283,7 +283,7 @@ def main(argv: List[str]) -> int:
 
     errors: List[str] = []
 
-    # 1. Validate all 3 .bt scripts
+    # 1. Validate all 4 .bt scripts
     bt_codes: Dict[str, str] = {}
     for fname in BT_FILES:
         fpath = ebpf_dir / fname

@@ -217,6 +217,9 @@ struct TaskGroupSnapshot {
     uint64_t cancelled_tasks = 0u;
     bool     cancelled = false;
     bool     has_error = false;
+
+    template <typename StatsT>
+    static TaskGroupSnapshot from_stats(const StatsT& s) noexcept;
 };
 
 struct CodelShedderSnapshot {
@@ -413,6 +416,18 @@ SLUICE_TELEMETRY_HAS_FIELD(has_active_slots, active_slots);
 SLUICE_TELEMETRY_HAS_FIELD(has_alloc_count, alloc_count);
 SLUICE_TELEMETRY_HAS_FIELD(has_release_count, release_count);
 SLUICE_TELEMETRY_HAS_FIELD(has_reclaim_count, reclaim_count);
+
+// TaskGroup stats traits (handles TaskGroupSnapshot, duck-typed structs, and slc_group_stats_t)
+SLUICE_TELEMETRY_HAS_FIELD(has_group_id, group_id);
+SLUICE_TELEMETRY_HAS_FIELD(has_active_tasks, active_tasks);
+SLUICE_TELEMETRY_HAS_FIELD(has_active_tickets, active_tickets);
+SLUICE_TELEMETRY_HAS_FIELD(has_completed_tasks, completed_tasks);
+SLUICE_TELEMETRY_HAS_FIELD(has_cancelled_tasks, cancelled_tasks);
+SLUICE_TELEMETRY_HAS_FIELD(has_skipped_cancelled_tasks, skipped_cancelled_tasks);
+SLUICE_TELEMETRY_HAS_FIELD(has_cancelled, cancelled);
+SLUICE_TELEMETRY_HAS_FIELD(has_cancel_active, cancel_active);
+SLUICE_TELEMETRY_HAS_FIELD(has_has_error, has_error);
+SLUICE_TELEMETRY_HAS_FIELD(has_has_task_err, has_task_err);
 
 #undef SLUICE_TELEMETRY_HAS_FIELD
 
@@ -986,6 +1001,46 @@ inline ShmSlabPoolSnapshot to_shm_slab_pool_snapshot(const StatsT& s) noexcept {
 }
 
 template <typename StatsT>
+inline TaskGroupSnapshot to_task_group_snapshot(const StatsT& s) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<StatsT>, TaskGroupSnapshot>) {
+        return s;
+    } else {
+        TaskGroupSnapshot out{};
+        if constexpr (snapshot_detail::has_group_id<StatsT>::value) {
+            out.group_id = static_cast<uint32_t>(s.group_id);
+        }
+        if constexpr (snapshot_detail::has_active_tasks<StatsT>::value) {
+            out.active_tasks = static_cast<uint32_t>(s.active_tasks);
+        } else if constexpr (snapshot_detail::has_active_tickets<StatsT>::value) {
+            const uint64_t tickets = static_cast<uint64_t>(s.active_tickets);
+            constexpr uint64_t kMaxU32 = static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)());
+            out.active_tasks = (tickets > kMaxU32)
+                                   ? (std::numeric_limits<uint32_t>::max)()
+                                   : static_cast<uint32_t>(tickets);
+        }
+        if constexpr (snapshot_detail::has_completed_tasks<StatsT>::value) {
+            out.completed_tasks = static_cast<uint64_t>(s.completed_tasks);
+        }
+        if constexpr (snapshot_detail::has_cancelled_tasks<StatsT>::value) {
+            out.cancelled_tasks = static_cast<uint64_t>(s.cancelled_tasks);
+        } else if constexpr (snapshot_detail::has_skipped_cancelled_tasks<StatsT>::value) {
+            out.cancelled_tasks = static_cast<uint64_t>(s.skipped_cancelled_tasks);
+        }
+        if constexpr (snapshot_detail::has_cancelled<StatsT>::value) {
+            out.cancelled = static_cast<bool>(s.cancelled);
+        } else if constexpr (snapshot_detail::has_cancel_active<StatsT>::value) {
+            out.cancelled = static_cast<bool>(s.cancel_active);
+        }
+        if constexpr (snapshot_detail::has_has_error<StatsT>::value) {
+            out.has_error = static_cast<bool>(s.has_error);
+        } else if constexpr (snapshot_detail::has_has_task_err<StatsT>::value) {
+            out.has_error = static_cast<bool>(s.has_task_err);
+        }
+        return out;
+    }
+}
+
+template <typename StatsT>
 inline WeightedFairQuotaSnapshot WeightedFairQuotaSnapshot::from_stats(const StatsT& s) noexcept {
     return to_weighted_fair_quota_snapshot(s);
 }
@@ -1008,6 +1063,11 @@ inline CommitterIngressSnapshot CommitterIngressSnapshot::from_stats(const Stats
 template <typename StatsT>
 inline ShmSlabPoolSnapshot ShmSlabPoolSnapshot::from_stats(const StatsT& s) noexcept {
     return to_shm_slab_pool_snapshot(s);
+}
+
+template <typename StatsT>
+inline TaskGroupSnapshot TaskGroupSnapshot::from_stats(const StatsT& s) noexcept {
+    return to_task_group_snapshot(s);
 }
 
 } // namespace telemetry

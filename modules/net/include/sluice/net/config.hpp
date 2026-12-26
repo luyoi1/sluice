@@ -309,13 +309,16 @@ struct TcpKeepaliveConfig {
 };
 
 struct UringTuningConfig {
-    bool     enable_single_issuer_defer = true; // Auto-probed; fallback to legacy setup if EINVAL
+    bool     enable_single_issuer_defer = true; // Auto-probed; fallback to Tier 2/3 setup if EINVAL
     bool     enable_msg_ring_wake = true;       // Auto-probed; fallback to eventfd if unsupported
     bool     enable_fixed_files = true;         // Auto-probed; fallback to raw fd if full/unsupported
     uint32_t fixed_file_table_size = 0u;        // 0 = auto min(max_fds, 4096)
     // Wave 4E additions (runtime-probed; fallback to single-shot if unsupported):
     bool     enable_accept_multishot = true;    // IORING_ACCEPT_MULTISHOT for TcpListener
     bool     enable_recv_multishot = true;      // IORING_RECV_MULTISHOT + PBUF_RING for StreamSocket
+    // v1.7.0 additions (runtime-probed; never OR'd with DEFER_TASKRUN):
+    bool     enable_coop_taskrun = true;          // Tier 2 fallback: IORING_SETUP_COOP_TASKRUN | TASKRUN_FLAG
+    bool     enable_udp_recvmsg_multishot = true; // IORING_OP_RECVMSG + IORING_RECV_MULTISHOT + PBUF_RING
 };
 
 struct NetLoopConfig {
@@ -372,6 +375,10 @@ struct UringCapabilities {
     bool     has_futex_wait = false;          // Linux 6.7+ IORING_OP_FUTEX_WAIT active
     bool     has_fixed_buffers = false;       // IORING_REGISTER_BUFFERS table active
     uint32_t fixed_buffer_capacity = 0u;
+    // v1.7.0 additions (runtime-probed):
+    bool     has_coop_taskrun = false;          // Tier 2: IORING_SETUP_COOP_TASKRUN | TASKRUN_FLAG active
+    bool     has_read_fixed = false;            // IORING_OP_READ_FIXED probed supported
+    bool     has_udp_recvmsg_multishot = false; // IORING_OP_RECVMSG + IORING_RECV_MULTISHOT + PBUF_RING active
 };
 
 inline constexpr std::size_t kMaxScmRightsFds = 8u; // Stack CMSG_SPACE cap, 0 heap allocs
@@ -401,6 +408,11 @@ struct ZeroCopyStats {
     uint64_t multishot_recvs = 0u;
     uint64_t pbuf_enobufs_rearms = 0u;
     uint64_t msg_ring_wake_fallbacks = 0u;
+    uint64_t read_fixed_ops = 0u;
+    uint64_t read_fixed_fallbacks = 0u;
+    uint64_t udp_multishot_recvs = 0u;
+    uint64_t udp_multishot_truncations = 0u;
+    uint64_t udp_enobufs_rearms = 0u;
 };
 
 } // namespace net

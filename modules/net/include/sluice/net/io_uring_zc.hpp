@@ -11,6 +11,7 @@
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/reactor.hpp>
 #include <sluice/net/stream_socket.hpp>
+#include <sluice/net/udp.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -564,9 +565,325 @@ private:
     cxx::Error             err_ = cxx::Error::internal;
 };
 
-template <> struct IsNetIoAwaiterImpl<PbufReadAwaiter>  : std::true_type {};
-template <> struct IsNetIoAwaiterImpl<WriteZcAwaiter>   : std::true_type {};
-template <> struct IsNetIoAwaiterImpl<FutexWaitAwaiter> : std::true_type {};
+class [[nodiscard]] ReadFixedAwaiter : public cxx::coro::detail::EnvAwareTag {
+public:
+    using result_type = cxx::Expected<std::size_t, cxx::Error>;
+
+    ReadFixedAwaiter(StreamSocket& s,
+                     cxx::Span<std::byte> buf,
+                     uint16_t fixed_buf_index,
+                     cxx::coro::CancelToken cancel = {}) noexcept
+        : stream_(&s),
+          loop_(s.loop()),
+          buf_(buf),
+          fixed_buf_index_(fixed_buf_index),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::read;
+        op_.flags = kIoOpFlagFixedBuf;
+        op_.pbuf_bgid = fixed_buf_index_;
+        op_.buf_ptr = buf_.data();
+        op_.buf_len = buf_.size();
+    }
+
+    ReadFixedAwaiter(const ReadFixedAwaiter&) = delete;
+    ReadFixedAwaiter& operator=(const ReadFixedAwaiter&) = delete;
+    ReadFixedAwaiter(ReadFixedAwaiter&& other) noexcept
+        : stream_(other.stream_),
+          loop_(other.loop_),
+          buf_(other.buf_),
+          fixed_buf_index_(other.fixed_buf_index_),
+          cancel_(other.cancel_),
+          op_(),
+          done_(other.done_),
+          has_err_(other.has_err_),
+          err_(other.err_),
+          bytes_(other.bytes_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        op_.kind = IoOpKind::read;
+        op_.flags = kIoOpFlagFixedBuf;
+        op_.pbuf_bgid = fixed_buf_index_;
+        op_.buf_ptr = buf_.data();
+        op_.buf_len = buf_.size();
+        other.stream_ = nullptr;
+        other.loop_ = nullptr;
+        other.done_ = false;
+        other.has_err_ = false;
+    }
+    ReadFixedAwaiter& operator=(ReadFixedAwaiter&&) = delete;
+    ~ReadFixedAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return stream_ ? stream_->loop() : loop_; }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (stream_ == nullptr || !stream_->valid() ||
+            (buf_.data() == nullptr && !buf_.empty())) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::invalid_arg;
+            return true;
+        }
+        NetLoop* const loop = stream_->loop();
+        loop_ = loop;
+        if (loop->is_fork_poisoned()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::fork_poisoned;
+            return true;
+        }
+        if (cancel_.valid() && cancel_.is_cancelled()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cancel_.reason();
+            return true;
+        }
+        if (buf_.empty()) {
+            done_ = true;
+            bytes_ = 0u;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = stream_->loop();
+        const uint32_t slot_idx = stream_->slot_index();
+        const uint32_t slot_gen = stream_->slot_generation();
+        loop_ = loop;
+        stream_ = nullptr;
+        op_.reset_for_arm();
+        op_.kind = IoOpKind::read;
+        op_.flags = kIoOpFlagFixedBuf;
+        op_.pbuf_bgid = fixed_buf_index_;
+        op_.buf_ptr = buf_.data();
+        op_.buf_len = buf_.size();
+        op_.coro = h;
+        op_.cancel_token = cancel_;
+        if (loop->reactor().arm_op(slot_idx, slot_gen, &op_)) {
+            return true;
+        }
+        done_ = true;
+        has_err_ = op_.has_error;
+        err_ = op_.result_err;
+        bytes_ = op_.result_bytes;
+        return false;
+    }
+
+    [[nodiscard]] result_type await_resume() noexcept {
+        if (done_) {
+            if (has_err_) {
+                return err_;
+            }
+            return bytes_;
+        }
+        op_.cancel_reg.unregister();
+        if (op_.has_error) {
+            return op_.result_err;
+        }
+        return op_.result_bytes;
+    }
+
+private:
+    StreamSocket*          stream_ = nullptr;
+    NetLoop*               loop_ = nullptr;
+    cxx::Span<std::byte>   buf_{};
+    uint16_t               fixed_buf_index_ = 0u;
+    cxx::coro::CancelToken cancel_{};
+    IoOpNode               op_{};
+    bool                   done_ = false;
+    bool                   has_err_ = false;
+    cxx::Error             err_ = cxx::Error::internal;
+    std::size_t            bytes_ = 0u;
+};
+
+struct UdpPbufRecvResult {
+    std::size_t payload_offset = 0u;
+    std::size_t payload_len = 0u;
+    uint16_t    bid = 0u;
+    SocketAddr  peer{};
+    bool        truncated = false;
+    bool        from_pbuf_ring = false;
+};
+
+class [[nodiscard]] UdpPbufRecvAwaiter : public cxx::coro::detail::EnvAwareTag {
+public:
+    using result_type = cxx::Expected<UdpPbufRecvResult, cxx::Error>;
+
+    UdpPbufRecvAwaiter(UdpSocket& sock,
+                       uint16_t bgid,
+                       cxx::coro::CancelToken cancel = {}) noexcept
+        : sock_(&sock),
+          loop_(sock.loop()),
+          bgid_(bgid),
+          cancel_(cancel) {
+        op_.kind = IoOpKind::recv_from;
+        op_.flags = kIoOpFlagUsePbufRing;
+        op_.pbuf_bgid = bgid_;
+        op_.buf_ptr = nullptr;
+        op_.buf_len = 0u;
+        op_.addr_ptr = &peer_;
+    }
+
+    UdpPbufRecvAwaiter(const UdpPbufRecvAwaiter&) = delete;
+    UdpPbufRecvAwaiter& operator=(const UdpPbufRecvAwaiter&) = delete;
+    UdpPbufRecvAwaiter(UdpPbufRecvAwaiter&& other) noexcept
+        : sock_(other.sock_),
+          loop_(other.loop_),
+          bgid_(other.bgid_),
+          cancel_(other.cancel_),
+          peer_(other.peer_),
+          op_(),
+          done_(other.done_),
+          has_err_(other.has_err_),
+          err_(other.err_),
+          payload_offset_(other.payload_offset_),
+          payload_len_(other.payload_len_),
+          bid_(other.bid_),
+          truncated_(other.truncated_),
+          from_ring_(other.from_ring_) {
+        assert(other.op_.state.load(std::memory_order_relaxed) ==
+               static_cast<uint8_t>(IoOpState::idle));
+        op_.kind = IoOpKind::recv_from;
+        op_.flags = kIoOpFlagUsePbufRing;
+        op_.pbuf_bgid = bgid_;
+        op_.buf_ptr = nullptr;
+        op_.buf_len = 0u;
+        op_.addr_ptr = &peer_;
+        other.sock_ = nullptr;
+        other.loop_ = nullptr;
+        other.done_ = false;
+        other.has_err_ = false;
+    }
+    UdpPbufRecvAwaiter& operator=(UdpPbufRecvAwaiter&&) = delete;
+    ~UdpPbufRecvAwaiter() noexcept = default;
+
+    void bind_parent_env(const cxx::coro::CoroEnv* env) noexcept {
+        if (env != nullptr && !cancel_.valid()) {
+            cancel_ = env->cancel;
+        }
+    }
+
+    void set_cancel_token(cxx::coro::CancelToken tok) noexcept { cancel_ = tok; }
+    [[nodiscard]] IoOpNode& op_node() noexcept { return op_; }
+    [[nodiscard]] NetLoop*  loop() const noexcept { return sock_ ? sock_->loop() : loop_; }
+
+    [[nodiscard]] bool await_ready() noexcept {
+        if (sock_ == nullptr || !sock_->valid()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::invalid_arg;
+            return true;
+        }
+        NetLoop* const loop = sock_->loop();
+        loop_ = loop;
+        if (loop->is_fork_poisoned()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::fork_poisoned;
+            return true;
+        }
+        if (cancel_.valid() && cancel_.is_cancelled()) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cancel_.reason();
+            return true;
+        }
+        if (!loop->reactor().uring_capabilities().has_pbuf_ring) {
+            done_ = true;
+            has_err_ = true;
+            err_ = cxx::Error::invalid_arg;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) noexcept {
+        NetLoop* const loop = sock_->loop();
+        const uint32_t slot_idx = sock_->slot_index();
+        const uint32_t slot_gen = sock_->slot_generation();
+        loop_ = loop;
+        sock_ = nullptr;
+        op_.reset_for_arm();
+        op_.kind = IoOpKind::recv_from;
+        op_.flags = kIoOpFlagUsePbufRing;
+        op_.pbuf_bgid = bgid_;
+        op_.buf_ptr = nullptr;
+        op_.buf_len = 0u;
+        op_.addr_ptr = &peer_;
+        op_.coro = h;
+        op_.cancel_token = cancel_;
+        if (loop->reactor().arm_op(slot_idx, slot_gen, &op_)) {
+            return true;
+        }
+        done_ = true;
+        has_err_ = op_.has_error;
+        err_ = op_.result_err;
+        payload_offset_ = op_.result_payload_offset;
+        payload_len_ = op_.result_bytes;
+        bid_ = op_.result_buf_id;
+        truncated_ = (op_.result_flags & kIoResultFlagTruncated) != 0u;
+        from_ring_ = (op_.result_flags & kIoResultFlagBufSelected) != 0u;
+        return false;
+    }
+
+    [[nodiscard]] result_type await_resume() noexcept {
+        if (done_) {
+            if (has_err_) {
+                return err_;
+            }
+            return UdpPbufRecvResult{
+                payload_offset_,
+                payload_len_,
+                bid_,
+                peer_,
+                truncated_,
+                from_ring_,
+            };
+        }
+        op_.cancel_reg.unregister();
+        if (op_.has_error) {
+            return op_.result_err;
+        }
+        return UdpPbufRecvResult{
+            op_.result_payload_offset,
+            op_.result_bytes,
+            op_.result_buf_id,
+            peer_,
+            (op_.result_flags & kIoResultFlagTruncated) != 0u,
+            (op_.result_flags & kIoResultFlagBufSelected) != 0u,
+        };
+    }
+
+private:
+    UdpSocket*             sock_ = nullptr;
+    NetLoop*               loop_ = nullptr;
+    uint16_t               bgid_ = 0u;
+    cxx::coro::CancelToken cancel_{};
+    SocketAddr             peer_{};
+    IoOpNode               op_{};
+    bool                   done_ = false;
+    bool                   has_err_ = false;
+    cxx::Error             err_ = cxx::Error::internal;
+    std::size_t            payload_offset_ = 0u;
+    std::size_t            payload_len_ = 0u;
+    uint16_t               bid_ = 0u;
+    bool                   truncated_ = false;
+    bool                   from_ring_ = false;
+};
+
+template <> struct IsNetIoAwaiterImpl<PbufReadAwaiter>    : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<WriteZcAwaiter>     : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<FutexWaitAwaiter>   : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<ReadFixedAwaiter>   : std::true_type {};
+template <> struct IsNetIoAwaiterImpl<UdpPbufRecvAwaiter> : std::true_type {};
 
 [[nodiscard]] inline WriteZcAwaiter async_write_zc(
     StreamSocket& stream,
@@ -581,6 +898,21 @@ template <> struct IsNetIoAwaiterImpl<FutexWaitAwaiter> : std::true_type {};
     uint16_t fixed_buf_index,
     cxx::coro::CancelToken cancel = {}) noexcept {
     return WriteZcAwaiter(stream, buf, fixed_buf_index, cancel);
+}
+
+[[nodiscard]] inline ReadFixedAwaiter async_read_fixed(
+    StreamSocket& stream,
+    cxx::Span<std::byte> buf,
+    uint16_t fixed_buf_index,
+    cxx::coro::CancelToken cancel = {}) noexcept {
+    return ReadFixedAwaiter(stream, buf, fixed_buf_index, cancel);
+}
+
+[[nodiscard]] inline UdpPbufRecvAwaiter async_recv_udp_pbuf(
+    UdpSocket& sock,
+    uint16_t bgid,
+    cxx::coro::CancelToken cancel = {}) noexcept {
+    return UdpPbufRecvAwaiter(sock, bgid, cancel);
 }
 
 [[nodiscard]] inline FutexWaitAwaiter async_futex_wait(

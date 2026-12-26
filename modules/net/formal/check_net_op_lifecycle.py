@@ -23,7 +23,7 @@ import argparse
 import collections
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 # IoOpState values
@@ -2474,9 +2474,245 @@ IOCP_DENSE_TABLE_MUTATIONS = [
 ]
 
 
+@dataclass(frozen=True)
+class UringUdpMshotState:
+    mshot_active: bool = True
+    mshot_slot_freed: bool = False
+    closing: bool = False
+    op_armed: bool = True
+    need_enobufs_rearm: bool = False
+    tail_advanced: bool = False
+    pbuf_in_kernel: int = 2
+    pbuf_queued: int = 0
+    pbuf_user: int = 0
+    fallback_singleshot: bool = False
+    eopnotsupp_retries: int = 0
+    oob_read_occurred: bool = False
+    trunc_swallowed: bool = False
+
+
+def run_uring_udp_mshot_bfs(mutation: str = "none") -> tuple[bool, Optional[str], int, int]:
+    """Exhaustive BFS for UDP IORING_OP_RECVMSG + IORING_RECV_MULTISHOT + PBUF_RING (MshotRecvmsgUdp)."""
+    TOTAL_PBUFS = 2
+    QUEUE_CAP = 1
+
+    init = UringUdpMshotState()
+    q = collections.deque([init])
+    visited = {init}
+    transitions = 0
+
+    def check_invariants(s: UringUdpMshotState) -> Optional[str]:
+        if s.pbuf_in_kernel + s.pbuf_queued + s.pbuf_user != TOTAL_PBUFS:
+            return "MshotUdpPbufConservation"
+        if s.need_enobufs_rearm and s.mshot_active:
+            return "MshotUdpEnobufsClearsActive"
+        if s.trunc_swallowed:
+            return "MshotUdpTruncFlagPreserved"
+        if s.oob_read_occurred:
+            return "MshotUdpOverflowSafeHdrBounds"
+        if s.eopnotsupp_retries >= 2:
+            return "MshotUdpEopnotsuppFallbacksSingleShot"
+        if s.mshot_slot_freed and s.mshot_active:
+            return "MshotUdpCloseQuiescesBeforeFree"
+        return None
+
+    while q:
+        s = q.popleft()
+        viol = check_invariants(s)
+        if viol is not None:
+            return False, viol, len(visited), transitions
+
+        nexts: list[UringUdpMshotState] = []
+
+        # 1. CQE(F_MORE + F_BUFFER) -> NORMAL datagram
+        if s.mshot_active and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
+            if s.closing:
+                # Closing slot discards CQE and must replenish bid (0 pbuf leak).
+                if mutation == "uring_udp_mshot_leak_oob_or_cancel_bid":
+                    nexts.append(replace(s, pbuf_in_kernel=s.pbuf_in_kernel - 1))
+                else:
+                    nexts.append(s)
+            elif s.op_armed and s.pbuf_queued == 0:
+                nexts.append(
+                    replace(
+                        s,
+                        op_armed=False,
+                        pbuf_in_kernel=s.pbuf_in_kernel - 1,
+                        pbuf_user=s.pbuf_user + 1,
+                    )
+                )
+            elif s.pbuf_queued < QUEUE_CAP:
+                nexts.append(
+                    replace(
+                        s,
+                        pbuf_in_kernel=s.pbuf_in_kernel - 1,
+                        pbuf_queued=s.pbuf_queued + 1,
+                    )
+                )
+            else:
+                # Queue full: UDP drops datagram and immediately replenishes bid.
+                if mutation == "uring_udp_mshot_leak_oob_or_cancel_bid":
+                    nexts.append(replace(s, pbuf_in_kernel=s.pbuf_in_kernel - 1))
+                else:
+                    nexts.append(s)
+
+        # 2. CQE(F_MORE + F_BUFFER) -> TRUNCATED datagram (MSG_TRUNC or payloadlen > avail)
+        if s.mshot_active and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel > 0:
+            if mutation == "uring_udp_mshot_swallow_truncation":
+                nexts.append(replace(s, trunc_swallowed=True))
+            elif s.op_armed and s.pbuf_queued == 0:
+                nexts.append(
+                    replace(
+                        s,
+                        op_armed=False,
+                        pbuf_in_kernel=s.pbuf_in_kernel - 1,
+                        pbuf_user=s.pbuf_user + 1,
+                    )
+                )
+
+        # 3. CQE(F_MORE + F_BUFFER) -> OOB_HDR_DROP (malformed namelen/controllen overflow)
+        if s.mshot_active and not s.mshot_slot_freed and s.pbuf_in_kernel > 0:
+            if mutation == "uring_udp_mshot_unchecked_hdr_offset":
+                nexts.append(replace(s, oob_read_occurred=True))
+            elif mutation == "uring_udp_mshot_leak_oob_or_cancel_bid":
+                nexts.append(replace(s, pbuf_in_kernel=s.pbuf_in_kernel - 1))
+            else:
+                # Safely rejected and bid replenished immediately.
+                nexts.append(s)
+
+        # 4. CQE(-ENOBUFS, F_MORE=0) -> kernel terminates multishot; lazy rearm after replenish
+        if s.mshot_active and not s.mshot_slot_freed and not s.closing and s.pbuf_in_kernel == 0:
+            if mutation == "uring_udp_mshot_enobufs_keeps_active":
+                nexts.append(replace(s, need_enobufs_rearm=True, tail_advanced=False))
+            else:
+                nexts.append(
+                    replace(
+                        s,
+                        mshot_active=False,
+                        need_enobufs_rearm=True,
+                        tail_advanced=False,
+                    )
+                )
+
+        # 5. User releases pbuf back to PBUF_RING (replenish_pbuf)
+        if s.pbuf_user > 0:
+            nexts.append(
+                replace(
+                    s,
+                    pbuf_user=s.pbuf_user - 1,
+                    pbuf_in_kernel=s.pbuf_in_kernel + 1,
+                    tail_advanced=True if s.need_enobufs_rearm else s.tail_advanced,
+                )
+            )
+
+        # 6. Lazy rearm after -ENOBUFS once tail advanced
+        if (
+            s.need_enobufs_rearm
+            and not s.mshot_active
+            and not s.closing
+            and not s.mshot_slot_freed
+            and not s.fallback_singleshot
+            and s.tail_advanced
+            and s.pbuf_in_kernel > 0
+        ):
+            nexts.append(
+                replace(
+                    s,
+                    mshot_active=True,
+                    need_enobufs_rearm=False,
+                    tail_advanced=False,
+                )
+            )
+
+        # 7. User arms next async_recv_udp_pbuf (pops queued event or arms)
+        if not s.op_armed and not s.closing and not s.mshot_slot_freed:
+            if s.pbuf_queued > 0:
+                nexts.append(
+                    replace(
+                        s,
+                        pbuf_queued=s.pbuf_queued - 1,
+                        pbuf_user=s.pbuf_user + 1,
+                    )
+                )
+            else:
+                nexts.append(replace(s, op_armed=True))
+
+        # 8. CQE(-EOPNOTSUPP, F_MORE=0) -> downgrade to single-shot
+        if s.mshot_active and not s.mshot_slot_freed and not s.closing and not s.fallback_singleshot:
+            if mutation == "uring_udp_mshot_eopnotsupp_no_fallback":
+                nexts.append(
+                    replace(
+                        s,
+                        mshot_active=True,
+                        eopnotsupp_retries=min(2, s.eopnotsupp_retries + 1),
+                    )
+                )
+            else:
+                nexts.append(
+                    replace(
+                        s,
+                        mshot_active=False,
+                        fallback_singleshot=True,
+                        eopnotsupp_retries=min(2, s.eopnotsupp_retries + 1),
+                    )
+                )
+
+        # 9. Concurrent cancel of armed user op (keeps multishot SQE healthy)
+        if s.op_armed and not s.closing:
+            nexts.append(replace(s, op_armed=False))
+
+        # 10. Concurrent close_fd: drain queued pbufs, quiesce !F_MORE before freeing slot
+        if not s.closing and not s.mshot_slot_freed:
+            returned_q = s.pbuf_queued
+            if mutation == "uring_udp_mshot_close_uaf_while_more":
+                nexts.append(
+                    replace(
+                        s,
+                        closing=True,
+                        op_armed=False,
+                        mshot_slot_freed=True,
+                        pbuf_queued=0,
+                        pbuf_in_kernel=s.pbuf_in_kernel + returned_q,
+                    )
+                )
+            else:
+                nexts.append(
+                    replace(
+                        s,
+                        closing=True,
+                        op_armed=False,
+                        mshot_slot_freed=(not s.mshot_active),
+                        pbuf_queued=0,
+                        pbuf_in_kernel=s.pbuf_in_kernel + returned_q,
+                    )
+                )
+
+        # 11. Terminal !F_MORE CQE arrives for closing slot -> safe to free slot
+        if s.closing and s.mshot_active and not s.mshot_slot_freed:
+            nexts.append(replace(s, mshot_active=False, mshot_slot_freed=True))
+
+        for nxt in nexts:
+            transitions += 1
+            if nxt not in visited:
+                visited.add(nxt)
+                q.append(nxt)
+
+    return True, None, len(visited), transitions
+
+
+URING_UDP_MSHOT_MUTATIONS = [
+    ("uring_udp_mshot_leak_oob_or_cancel_bid", "MshotUdpPbufConservation"),
+    ("uring_udp_mshot_enobufs_keeps_active", "MshotUdpEnobufsClearsActive"),
+    ("uring_udp_mshot_swallow_truncation", "MshotUdpTruncFlagPreserved"),
+    ("uring_udp_mshot_unchecked_hdr_offset", "MshotUdpOverflowSafeHdrBounds"),
+    ("uring_udp_mshot_eopnotsupp_no_fallback", "MshotUdpEopnotsuppFallbacksSingleShot"),
+    ("uring_udp_mshot_close_uaf_while_more", "MshotUdpCloseQuiescesBeforeFree"),
+]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="BFS verifier for modules/net lifecycle")
-    parser.add_argument("--self-test", action="store_true", help="Run baseline + 50 mutation tests")
+    parser.add_argument("--self-test", action="store_true", help="Run baseline + 56 mutation tests")
     args = parser.parse_args()
 
     total_states = 0
@@ -2564,15 +2800,22 @@ def main() -> int:
     idok, idtag, idstates, idtrans = run_iocp_dense_wait_writable_bfs("none")
     total_states += idstates
     total_trans += idtrans
-    dt = time.monotonic() - t0
     if not idok:
         print(f"FAIL: iocp_dense_wait_writable baseline violated {idtag} (states={idstates}, transitions={idtrans})", file=sys.stderr)
+        return 1
+
+    udok, udtag, udstates, udtrans = run_uring_udp_mshot_bfs("none")
+    total_states += udstates
+    total_trans += udtrans
+    dt = time.monotonic() - t0
+    if not udok:
+        print(f"FAIL: uring_udp_mshot baseline violated {udtag} (states={udstates}, transitions={udtrans})", file=sys.stderr)
         return 1
 
     print(
         f"PASS: baseline verified (accept+accept_uds+recv_from+changelist+iocp+uring_wake+uring_fixed_file+"
         f"uring_multishot+uring_multishot_pbuf+uring_send_zc+epoll_persistent_et+uring_futex_wait+"
-        f"kqueue_persistent_ev_clear+iocp_dense_wait_writable: "
+        f"kqueue_persistent_ev_clear+iocp_dense_wait_writable+uring_udp_mshot: "
         f"{total_states} states, {total_trans} transitions, {dt:.3f}s)"
     )
 
@@ -2723,6 +2966,19 @@ def main() -> int:
         for mut, expected_tag in IOCP_DENSE_TABLE_MUTATIONS:
             t1 = time.monotonic()
             mok, mtag, mstates, mtrans = run_iocp_dense_wait_writable_bfs(mut)
+            mdt = time.monotonic() - t1
+            if mok or mtag != expected_tag:
+                print(
+                    f"FAIL: mutation '{mut}' expected {expected_tag}, got ok={mok} tag={mtag} "
+                    f"(states={mstates}, transitions={mtrans}, {mdt:.3f}s)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"PASS: mutation '{mut}' caught [{mtag}] ({mstates} states, {mtrans} transitions, {mdt:.3f}s)")
+
+        for mut, expected_tag in URING_UDP_MSHOT_MUTATIONS:
+            t1 = time.monotonic()
+            mok, mtag, mstates, mtrans = run_uring_udp_mshot_bfs(mut)
             mdt = time.monotonic() - t1
             if mok or mtag != expected_tag:
                 print(

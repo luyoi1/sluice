@@ -309,6 +309,253 @@ void test_bidirectional_arm_writable_wait() noexcept {
     }
     CHECK(loop.shutdown().has_value());
 }
+
+struct MockNoFutexReactor {
+    UringCapabilities caps{};
+    [[nodiscard]] UringCapabilities uring_capabilities() const noexcept { return caps; }
+    [[nodiscard]] bool arm_futex_wait(void*) noexcept { return false; }
+};
+
+struct MockNoFutexLoop {
+    MockNoFutexReactor r{};
+    [[nodiscard]] const MockNoFutexReactor& reactor() const noexcept { return r; }
+    [[nodiscard]] MockNoFutexReactor& reactor() noexcept { return r; }
+};
+
+struct ShardCbCtx {
+    ShmShardedNetBridge<8u>* bridge = nullptr;
+    std::size_t idx = 0u;
+    std::atomic<uint32_t>* wakes = nullptr;
+
+    static void on_complete(IoOpNode* /*op*/, void* ctx) noexcept {
+        auto* self = static_cast<ShardCbCtx*>(ctx);
+        self->bridge->on_shard_woken(self->idx);
+        self->wakes->fetch_add(1u, std::memory_order_release);
+    }
+};
+
+void test_sharded_net_bridge_8shard() noexcept {
+    constexpr std::size_t kShards = 8u;
+    constexpr uint32_t kFramesPerShard = 8u;
+
+    NetLoop loop;
+    CHECK(loop.init().has_value());
+    const bool has_futex = loop.reactor().uring_capabilities().has_futex_wait;
+
+    const uint64_t cap = 4096u;
+    const std::size_t req = static_cast<std::size_t>(ShmRing::required_bytes(cap));
+    IpcConfig cfg{};
+    cfg.data_capacity = cap;
+    cfg.enable_shared_futex = true;
+    cfg.enable_uring_futex = has_futex;
+    cfg.enable_eventfd_wake = !has_futex;
+
+    ShmRegion regs[kShards];
+    ShmRing prods[kShards];
+    ShmShardedChannel<kShards> cons_ch;
+    IpcWakeChannel wakes[kShards];
+    uint32_t wake_slots[kShards]{};
+    uint32_t wake_gens[kShards]{};
+
+    for (std::size_t i = 0u; i < kShards; ++i) {
+        auto r = ShmRegion::create_anonymous(req, "slc_sharded_br");
+        CHECK(r.has_value());
+        regs[i] = std::move(*r);
+        auto p = ShmRing::init(regs[i], cfg);
+        auto c = ShmRing::attach(regs[i]);
+        CHECK(p.has_value() && c.has_value());
+        prods[i] = std::move(*p);
+        CHECK(cons_ch.attach_shard(i, std::move(*c)).has_value());
+
+        auto w = IpcWakeChannel::create();
+        CHECK(w.has_value());
+        wakes[i] = std::move(*w);
+        if (!has_futex) {
+            CHECK(prods[i].set_wake_fds(wakes[i].write_fd(), wakes[i].read_fd()).has_value());
+            const int dup_rfd = ::dup(wakes[i].read_fd());
+            CHECK(dup_rfd >= 0);
+            (void)::fcntl(dup_rfd, F_SETFD, FD_CLOEXEC);
+            auto fd_slot = loop.reactor().register_fd(dup_rfd, false, wake_gens[i]);
+            CHECK(fd_slot.has_value());
+            wake_slots[i] = *fd_slot;
+        }
+    }
+
+    // Isolate shards 2 and 5 as dead BEFORE batch-arming: dead shards must be skipped cleanly.
+    CHECK(cons_ch.mark_shard_dead(2u, PeerRole::producer).has_value());
+    CHECK(cons_ch.mark_shard_dead(5u, PeerRole::producer).has_value());
+    const uint64_t expected_dead_mask = (uint64_t{1u} << 2u) | (uint64_t{1u} << 5u);
+    const uint64_t expected_live_mask = ((uint64_t{1u} << kShards) - 1u) & ~expected_dead_mask;
+
+    ShmShardedNetBridge<kShards> bridge{};
+    IoOpNode ops[kShards]{};
+    std::atomic<uint32_t> wake_cnts[kShards]{};
+    ShardCbCtx cb_ctxs[kShards]{};
+
+    for (std::size_t i = 0u; i < kShards; ++i) {
+        cb_ctxs[i].bridge = &bridge;
+        cb_ctxs[i].idx = i;
+        cb_ctxs[i].wakes = &wake_cnts[i];
+        ops[i].reset_for_arm();
+        ops[i].complete_fn = &ShardCbCtx::on_complete;
+        ops[i].complete_ctx = &cb_ctxs[i];
+    }
+
+    auto arm_all = [&]() noexcept {
+        for (std::size_t i = 0u; i < kShards; ++i) {
+            if ((bridge.armed_mask() & (uint64_t{1u} << i)) == 0u) {
+                ops[i].reset_for_arm();
+                ops[i].complete_fn = &ShardCbCtx::on_complete;
+                ops[i].complete_ctx = &cb_ctxs[i];
+            }
+        }
+        auto res = bridge.arm_all_readable(loop, cons_ch, ops, has_futex ? nullptr : wakes);
+        CHECK(res.has_value());
+        CHECK(res->skipped_dead_mask == expected_dead_mask);
+        if (!has_futex) {
+            for (std::size_t i = 0u; i < kShards; ++i) {
+                const uint64_t bit = uint64_t{1u} << i;
+                if ((res->armed_mask & bit) != 0u &&
+                    ops[i].state.load(std::memory_order_acquire) == static_cast<uint8_t>(IoOpState::idle)) {
+                    ops[i].kind = IoOpKind::wait_readable;
+                    if (!loop.reactor().arm_op(wake_slots[i], wake_gens[i], &ops[i])) {
+                        bridge.on_shard_woken(i);
+                    }
+                }
+            }
+        }
+        return *res;
+    };
+
+    const auto init_arm = arm_all();
+    CHECK((init_arm.armed_mask & expected_dead_mask) == 0u);
+    CHECK((init_arm.ready_mask | init_arm.armed_mask) == expected_live_mask);
+
+    std::thread producer([&]() noexcept {
+        for (uint32_t round = 0u; round < kFramesPerShard; ++round) {
+            for (std::size_t i = 0u; i < kShards; ++i) {
+                if ((expected_dead_mask & (uint64_t{1u} << i)) != 0u) {
+                    continue;
+                }
+                const uint64_t val = (static_cast<uint64_t>(i) << 32u) | round;
+                for (;;) {
+                    auto res = prods[i].try_reserve(sizeof(val), 0u);
+                    if (res.has_value()) {
+                        std::memcpy(res->payload.data(), &val, sizeof(val));
+                        prods[i].commit(*res);
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        }
+        for (std::size_t i = 0u; i < kShards; ++i) {
+            if ((expected_dead_mask & (uint64_t{1u} << i)) == 0u) {
+                prods[i].close_producer();
+            }
+        }
+    });
+
+    uint32_t received[kShards]{};
+    uint32_t total_received = 0u;
+    const uint32_t total_expected = 6u * kFramesPerShard;
+
+    while (total_received < total_expected) {
+        CHECK(loop.poll_once(10).has_value());
+        for (std::size_t i = 0u; i < kShards; ++i) {
+            if ((expected_dead_mask & (uint64_t{1u} << i)) != 0u) {
+                continue;
+            }
+            if (!has_futex && (bridge.armed_mask() & (uint64_t{1u} << i)) == 0u) {
+                wakes[i].drain();
+            }
+            ShmRing* const r = cons_ch.shard(i);
+            CHECK(r != nullptr);
+            for (;;) {
+                auto fv = r->try_peek();
+                if (!fv.has_value()) {
+                    break;
+                }
+                uint64_t val = 0u;
+                CHECK(fv->payload_len == sizeof(val));
+                std::memcpy(&val, fv->payload.data(), sizeof(val));
+                const uint64_t expected = (static_cast<uint64_t>(i) << 32u) | received[i];
+                CHECK(val == expected);
+                r->consume(*fv);
+                ++received[i];
+                ++total_received;
+            }
+        }
+        if (total_received < total_expected) {
+            (void)arm_all();
+        }
+    }
+
+    producer.join();
+
+    // Drain any remaining armed ops (close_producer woke all live shards).
+    for (int iter = 0; iter < 200 && bridge.armed_mask() != 0u; ++iter) {
+        CHECK(loop.poll_once(10).has_value());
+    }
+    CHECK(bridge.armed_mask() == 0u);
+
+    for (std::size_t i = 0u; i < kShards; ++i) {
+        if ((expected_dead_mask & (uint64_t{1u} << i)) != 0u) {
+            CHECK(received[i] == 0u);
+        } else {
+            CHECK(received[i] == kFramesPerShard);
+        }
+        if (!has_futex) {
+            CHECK(loop.reactor().close_fd(wake_slots[i], wake_gens[i]).has_value());
+        }
+    }
+
+    // Explicit IpcWakeChannel fallback verification (even on Linux 6.7+ where real loop has futex_wait).
+    {
+        MockNoFutexLoop fake_loop{};
+        ShmShardedNetBridge<kShards> fb_bridge{};
+        IoOpNode fb_ops[kShards]{};
+        // Passing nullptr fallback_wakes when has_futex_wait==false must fail with invalid_arg on live empty rings.
+        ShmRegion fb_regs[kShards];
+        ShmRing fb_prods[kShards];
+        ShmShardedChannel<kShards> fb_ch;
+        IpcWakeChannel fb_wakes[kShards];
+        for (std::size_t i = 0u; i < kShards; ++i) {
+            auto r = ShmRegion::create_anonymous(req, "slc_sharded_fb");
+            CHECK(r.has_value());
+            fb_regs[i] = std::move(*r);
+            IpcConfig fcfg{};
+            fcfg.data_capacity = cap;
+            fcfg.enable_eventfd_wake = true;
+            auto p = ShmRing::init(fb_regs[i], fcfg);
+            auto c = ShmRing::attach(fb_regs[i]);
+            CHECK(p.has_value() && c.has_value());
+            fb_prods[i] = std::move(*p);
+            CHECK(fb_ch.attach_shard(i, std::move(*c)).has_value());
+            auto w = IpcWakeChannel::create();
+            CHECK(w.has_value());
+            fb_wakes[i] = std::move(*w);
+        }
+        CHECK(fb_ch.mark_shard_dead(3u, PeerRole::producer).has_value());
+        auto bad = fb_bridge.arm_all_readable(fake_loop, fb_ch, fb_ops, nullptr);
+        CHECK(!bad.has_value() && bad.error() == Error::invalid_arg);
+
+        auto ok = fb_bridge.arm_all_readable(fake_loop, fb_ch, fb_ops, fb_wakes);
+        CHECK(ok.has_value());
+        CHECK(ok->mode == ShmRingNetBridge::WakeMode::eventfd_pipe);
+        CHECK(ok->skipped_dead_mask == (uint64_t{1u} << 3u));
+        CHECK(ok->armed_mask == (((uint64_t{1u} << kShards) - 1u) & ~(uint64_t{1u} << 3u)));
+        fb_bridge.disarm_dead_shards(ok->armed_mask);
+        CHECK(fb_bridge.armed_mask() == 0u);
+    }
+
+    CHECK(loop.shutdown().has_value());
+    std::printf(
+        "PASS: test_sharded_net_bridge_8shard (6 live + 2 dead shards x %u frames = %u frames, mode=%s + fallback)\n",
+        kFramesPerShard,
+        total_received,
+        has_futex ? "IORING_OP_FUTEX_WAIT" : "eventfd/pipe_fallback");
+}
 #endif
 
 } // namespace
@@ -317,6 +564,7 @@ int main() {
 #if !defined(_WIN32)
     test_64_ring_multiplex();
     test_bidirectional_arm_writable_wait();
+    test_sharded_net_bridge_8shard();
 #else
     // Win32 smoke check for ShmRing::is_writable_or_closed()
     const uint64_t cap = 64u;

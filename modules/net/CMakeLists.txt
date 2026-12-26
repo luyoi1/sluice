@@ -317,6 +317,11 @@ if(SLUICE_BUILD_TESTS)
         add_test(NAME test_net_uring_high_max_fds COMMAND test_net_uring_high_max_fds)
         set_tests_properties(test_net_uring_high_max_fds PROPERTIES LABELS "mod_net" TIMEOUT 120)
 
+        add_executable(test_net_v170_uring_deep tests/test_net_v170_uring_deep.cc)
+        _sluice_net_configure_exe(test_net_v170_uring_deep)
+        add_test(NAME test_net_v170_uring_deep COMMAND test_net_v170_uring_deep)
+        set_tests_properties(test_net_v170_uring_deep PROPERTIES LABELS "mod_net" TIMEOUT 120)
+
         add_executable(net_linux_backend_bench benchmarks/net_linux_backend_bench.cc)
         _sluice_net_configure_exe(net_linux_backend_bench)
         add_test(NAME test_net_linux_backend_bench_smoke COMMAND net_linux_backend_bench --smoke)

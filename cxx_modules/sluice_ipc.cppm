@@ -61,6 +61,7 @@ using ::sluice::ipc::IpcEnvelope;
 using ::sluice::ipc::IpcPumpResult;
 using ::sluice::ipc::NativeWakeEvent;
 using ::sluice::ipc::ShmRingNetBridge;
+using ::sluice::ipc::ShmShardedNetBridge;
 
 } // namespace ipc
 } // namespace sluice

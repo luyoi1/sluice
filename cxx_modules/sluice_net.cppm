@@ -7,6 +7,7 @@ module;
 #include <sluice/net/drain.hpp>
 #include <sluice/net/framed.hpp>
 #include <sluice/net/http.hpp>
+#include <sluice/net/io_uring_zc.hpp>
 #include <sluice/net/leased_io.hpp>
 #include <sluice/net/net_loop.hpp>
 #include <sluice/net/ordered_egress.hpp>
@@ -79,11 +80,17 @@ using ::sluice::net::MetricsHealthRouter;
 using ::sluice::net::BasicHttpEndpointServer;
 using ::sluice::net::HttpEndpointServer;
 
-// Leased I/O slabs & ordered egress
+// Leased I/O slabs, ordered egress & io_uring zero-copy awaiters
 using ::sluice::net::FixedSlabPool;
 using ::sluice::net::LeasedBuf;
 using ::sluice::net::LeasedDatagram;
 using ::sluice::net::OrderedFrameWriter;
+using ::sluice::net::ProvidedBufRing;
+using ::sluice::net::ReadFixedAwaiter;
+using ::sluice::net::async_read_fixed;
+using ::sluice::net::UdpPbufRecvResult;
+using ::sluice::net::UdpPbufRecvAwaiter;
+using ::sluice::net::async_recv_udp_pbuf;
 
 } // namespace net
 } // namespace sluice

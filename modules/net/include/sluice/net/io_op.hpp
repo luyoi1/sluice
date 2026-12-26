@@ -85,6 +85,7 @@ struct IoOpNode {
     bool                          has_error = false;
     bool                          io_transferred_before_cancel = false;
     std::size_t                   result_bytes = 0u;
+    std::size_t                   result_payload_offset = 0u;
     NativeSocket                  accepted_fd = kInvalidSocket;
     cxx::Error                    result_err = cxx::Error::internal;
     uint32_t                      req_idx = kInvalidSlot; // Packed alongside result_err (0B growth on POSIX64 & Win64)
@@ -116,6 +117,7 @@ struct IoOpNode {
         result_flags = 0u;
         result_buf_id = 0u;
         result_bytes = 0u;
+        result_payload_offset = 0u;
         accepted_fd = kInvalidSocket;
         result_err = cxx::Error::internal;
         has_error = false;

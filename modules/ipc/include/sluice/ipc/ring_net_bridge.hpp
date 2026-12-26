@@ -3,12 +3,14 @@
 
 #include <sluice/ipc/committer_pump.hpp>
 #include <sluice/ipc/config.hpp>
+#include <sluice/ipc/sharded_channel.hpp>
 #include <sluice/ipc/shm_ring.hpp>
 
 #include <sluice/cxx/error.hpp>
 #include <sluice/cxx/expected.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace sluice {
@@ -295,6 +297,104 @@ public:
 
 private:
     WakeMode mode_ = WakeMode::none;
+};
+
+/**
+ * Header-only, zero-link-coupling batch bridge uniting ShmShardedChannel<NumShards>
+ * with NetLoop (io_uring IORING_OP_FUTEX_WAIT or epoll/kqueue IpcWakeChannel fallback).
+ *
+ * Strictly zero `#include <sluice/net/...>`, zero heap allocations, `-fno-exceptions -fno-rtti`.
+ * Dead shards (`ch.dead_mask()`) are unconditionally skipped and never block healthy shards.
+ */
+template <std::size_t NumShards>
+class ShmShardedNetBridge {
+    static_assert(NumShards >= 1u && NumShards <= 64u,
+                  "ShmShardedNetBridge NumShards must be in [1, 64]");
+
+public:
+    using WakeMode = ShmRingNetBridge::WakeMode;
+
+    struct BatchArmResult {
+        uint64_t ready_mask = 0u;
+        uint64_t armed_mask = 0u;
+        uint64_t skipped_dead_mask = 0u;
+        WakeMode mode = WakeMode::none;
+    };
+
+    ShmShardedNetBridge() noexcept = default;
+    ShmShardedNetBridge(const ShmShardedNetBridge&) = delete;
+    ShmShardedNetBridge& operator=(const ShmShardedNetBridge&) = delete;
+
+    [[nodiscard]] static constexpr std::size_t shard_count() noexcept { return NumShards; }
+
+    /// Batch-arm all live, non-dead, currently-unarmed shards in `ch` for readability.
+    ///
+    /// - Linux 6.7+ (`has_futex_wait == true`): executes Dekker `arm_futex_wait_seq()` +
+    ///   mandatory post-arm `is_readable_or_closed()` recheck and submits `IORING_OP_FUTEX_WAIT`
+    ///   for every unarmed live shard in one pass (0 eventfds).
+    /// - Fallback (`has_futex_wait == false`): binds `fallback_wakes[i]` (`IpcWakeChannel`)
+    ///   on each unarmed live shard.
+    template <typename NetLoopLike, typename IoOpNodeLike>
+    [[nodiscard]] cxx::Expected<BatchArmResult, cxx::Error> arm_all_readable(
+        NetLoopLike& loop,
+        ShmShardedChannel<NumShards>& ch,
+        IoOpNodeLike (&ops)[NumShards],
+        const IpcWakeChannel* fallback_wakes = nullptr) noexcept {
+        const uint64_t active = ch.active_mask();
+        const uint64_t dead = ch.dead_mask();
+        const uint64_t live = active & ~dead;
+
+        // Disarm any bit corresponding to shards that became dead or inactive.
+        armed_mask_ &= live;
+
+        BatchArmResult out{};
+        out.skipped_dead_mask = active & dead;
+        out.mode = ShmRingNetBridge::select_mode(loop);
+
+        for (std::size_t i = 0u; i < NumShards; ++i) {
+            const uint64_t bit = uint64_t{1u} << i;
+            if ((live & bit) == 0u) {
+                continue;
+            }
+            if ((armed_mask_ & bit) != 0u) {
+                out.armed_mask |= bit;
+                continue;
+            }
+            ShmRing* const ring = ch.shard(i);
+            if (ring == nullptr || !ring->valid()) {
+                continue;
+            }
+            const IpcWakeChannel* const fb =
+                (fallback_wakes != nullptr) ? &fallback_wakes[i] : nullptr;
+            auto arm_res = bridges_[i].arm_readable_wait(loop, *ring, ops[i], fb);
+            if (!arm_res) {
+                return arm_res.error();
+            }
+            if (*arm_res == ShmRingNetBridge::ArmOutcome::ready_now) {
+                out.ready_mask |= bit;
+            } else {
+                armed_mask_ |= bit;
+                out.armed_mask |= bit;
+            }
+        }
+        return out;
+    }
+
+    void on_shard_woken(std::size_t idx) noexcept {
+        if (idx < NumShards) {
+            armed_mask_ &= ~(uint64_t{1u} << idx);
+        }
+    }
+
+    void disarm_dead_shards(uint64_t dead_mask) noexcept {
+        armed_mask_ &= ~dead_mask;
+    }
+
+    [[nodiscard]] uint64_t armed_mask() const noexcept { return armed_mask_; }
+
+private:
+    ShmRingNetBridge bridges_[NumShards]{};
+    uint64_t         armed_mask_ = 0u;
 };
 
 } // namespace ipc

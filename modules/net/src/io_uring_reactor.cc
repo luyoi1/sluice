@@ -136,6 +136,18 @@
 #ifndef IORING_RECVSEND_FIXED_BUF
 #define IORING_RECVSEND_FIXED_BUF (1U << 2)
 #endif
+#ifndef IORING_SETUP_COOP_TASKRUN
+#define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
+#ifndef IORING_SETUP_TASKRUN_FLAG
+#define IORING_SETUP_TASKRUN_FLAG (1U << 9)
+#endif
+#ifndef IORING_OP_READ_FIXED
+#define IORING_OP_READ_FIXED 4U
+#endif
+#ifndef IORING_OP_RECVMSG
+#define IORING_OP_RECVMSG 10U
+#endif
 #ifndef IORING_OP_FUTEX_WAIT
 #define IORING_OP_FUTEX_WAIT 51U
 #endif
@@ -152,6 +164,14 @@
 namespace sluice {
 namespace net {
 namespace {
+
+struct SluiceIoUringRecvmsgOut {
+    uint32_t namelen;
+    uint32_t controllen;
+    uint32_t payloadlen;
+    uint32_t flags;
+};
+static_assert(sizeof(SluiceIoUringRecvmsgOut) == 16u, "io_uring_recvmsg_out ABI");
 
 constexpr uint64_t kCancelTagBit = uint64_t{1} << 62u;
 constexpr uint32_t kInvalidReq   = 0xFFFFFFFFu;
@@ -369,32 +389,41 @@ struct InFlightReq {
     struct msghdr           msg{};
 };
 
+enum class MshotKind : uint8_t {
+    accept      = 0u,
+    recv        = 1u,
+    udp_recvmsg = 2u,
+};
+
 struct MshotEvent {
-    int32_t  res = 0;     // accepted_fd (accept) or bytes / -errno (recv)
-    uint16_t bid = 0u;    // PBUF_RING buffer id (recv)
-    uint16_t flags = 0u;  // kIoResultFlagBufSelected etc.
+    int32_t    res = 0;            // accepted_fd (accept) or payload_len (udp_recvmsg) or bytes / -errno (recv)
+    uint32_t   payload_offset = 0u;// offset inside pbuf slot (udp_recvmsg)
+    uint16_t   bid = 0u;           // PBUF_RING buffer id (recv / udp_recvmsg)
+    uint16_t   flags = 0u;         // kIoResultFlagBufSelected | kIoResultFlagTruncated
+    SocketAddr peer{};             // parsed peer address (udp_recvmsg)
 };
 
 struct MultishotSlot {
-    bool        in_use = false;
-    bool        is_accept = false;
-    bool        sqe_active = false;
-    bool        cancel_submitted = false;
-    bool        closing = false;
-    bool        need_enobufs_rearm = false;
-    bool        in_enobufs_list = false;
-    bool        overflow_err = false;
-    uint16_t    enobufs_seen_tail = 0u;
-    uint16_t    pbuf_bgid = 0u;
-    uint32_t    slot_idx = kInvalidSlot;
-    uint32_t    slot_gen = 0u;
-    uint32_t    req_idx = kInvalidReq;
-    uint32_t    next_free = kInvalidReq;
-    uint32_t    next_enobufs_rearm = kInvalidReq;
-    uint16_t    q_head = 0u;
-    uint16_t    q_tail = 0u;
-    uint16_t    q_count = 0u;
-    MshotEvent  queue[kMshotQueueCap]{};
+    bool          in_use = false;
+    MshotKind     kind = MshotKind::recv;
+    bool          sqe_active = false;
+    bool          cancel_submitted = false;
+    bool          closing = false;
+    bool          need_enobufs_rearm = false;
+    bool          in_enobufs_list = false;
+    bool          overflow_err = false;
+    uint16_t      enobufs_seen_tail = 0u;
+    uint16_t      pbuf_bgid = 0u;
+    uint32_t      slot_idx = kInvalidSlot;
+    uint32_t      slot_gen = 0u;
+    uint32_t      req_idx = kInvalidReq;
+    uint32_t      next_free = kInvalidReq;
+    uint32_t      next_enobufs_rearm = kInvalidReq;
+    uint16_t      q_head = 0u;
+    uint16_t      q_tail = 0u;
+    uint16_t      q_count = 0u;
+    struct msghdr udp_msg_tpl{};
+    MshotEvent    queue[kMshotQueueCap]{};
 };
 
 struct PbufRingSlot {
@@ -462,11 +491,32 @@ struct UringState {
     uint32_t                cancel_retry_tail = kInvalidReq;
 
     PbufRingSlot            pbufs[kMaxPbufGroups]{};
+    IoVec*                  fixed_bufs = nullptr;
+    uint32_t                fixed_buf_count = 0u;
     MultishotSlot*          mshots = nullptr;
     uint32_t                mshot_cap = 0u;
     uint32_t                mshot_free_head = kInvalidReq;
     uint32_t                enobufs_rearm_head = kInvalidReq;
     uint32_t                pending_enobufs_rearms = 0u;
+
+    [[nodiscard]] bool validate_fixed_buf_slice(
+        uint16_t buf_idx, const void* ptr, std::size_t len) const noexcept {
+        if (fixed_bufs == nullptr || static_cast<uint32_t>(buf_idx) >= fixed_buf_count ||
+            ptr == nullptr) {
+            return false;
+        }
+        const IoVec& slot = fixed_bufs[buf_idx];
+        if (slot.base == nullptr || len > slot.len) {
+            return false;
+        }
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(slot.base);
+        const uintptr_t p_addr = reinterpret_cast<uintptr_t>(ptr);
+        if (p_addr < base_addr) {
+            return false;
+        }
+        const uintptr_t off = p_addr - base_addr;
+        return off <= slot.len && len <= (slot.len - off);
+    }
 
     struct io_uring_sqe* get_sqe() noexcept {
         const uint32_t mask = *sq_kring_mask;
@@ -860,7 +910,7 @@ struct UringState {
             const MshotEvent ev = ms.queue[ms.q_head];
             ms.q_head = static_cast<uint16_t>((ms.q_head + 1u) % kMshotQueueCap);
             --ms.q_count;
-            if (ms.is_accept) {
+            if (ms.kind == MshotKind::accept) {
                 if (ev.res >= 0) {
                     int32_t ce = 0;
                     (void)SocketApi::close_raw(ev.res, ce);
@@ -991,12 +1041,20 @@ struct UringState {
             sqe->fd = slot.fd;
         }
 
-        if (ms.is_accept) {
+        if (ms.kind == MshotKind::accept) {
             sqe->opcode = IORING_OP_ACCEPT;
             sqe->ioprio = IORING_ACCEPT_MULTISHOT;
             sqe->addr = 0u;
             sqe->addr2 = 0u;
             sqe->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+        } else if (ms.kind == MshotKind::udp_recvmsg) {
+            sqe->opcode = static_cast<uint8_t>(IORING_OP_RECVMSG);
+            sqe->ioprio = IORING_RECV_MULTISHOT;
+            sqe->flags |= IOSQE_BUFFER_SELECT;
+            sqe->buf_group = ms.pbuf_bgid;
+            sqe->addr = reinterpret_cast<uint64_t>(&ms.udp_msg_tpl);
+            sqe->len = 1u;
+            sqe->msg_flags = 0u;
         } else {
             sqe->opcode = IORING_OP_RECV;
             sqe->ioprio = IORING_RECV_MULTISHOT;
@@ -1028,7 +1086,7 @@ struct UringState {
             ms.next_enobufs_rearm = kInvalidReq;
             ms.in_enobufs_list = false;
 
-            if (!ms.in_use || ms.is_accept || ms.closing || ms.overflow_err || !ms.need_enobufs_rearm) {
+            if (!ms.in_use || ms.kind == MshotKind::accept || ms.closing || ms.overflow_err || !ms.need_enobufs_rearm) {
                 cur = next;
                 continue;
             }
@@ -1173,7 +1231,11 @@ struct UringState {
         return any;
     }
 
-    void probe_capabilities(int ring_fd, bool want_accept_multishot, bool want_recv_multishot) noexcept {
+    void probe_capabilities(
+        int ring_fd,
+        bool want_accept_multishot,
+        bool want_recv_multishot,
+        bool want_udp_recvmsg_multishot) noexcept {
         caps.is_io_uring = true;
         caps.has_pbuf_ring = false;
         caps.has_send_zc = false;
@@ -1181,9 +1243,12 @@ struct UringState {
         caps.has_accept_multishot = false;
         caps.has_recv_multishot = false;
         caps.has_futex_wait = false;
+        caps.has_read_fixed = false;
+        caps.has_udp_recvmsg_multishot = false;
 
         bool has_accept_op = false;
         bool has_recv_op = false;
+        bool has_recvmsg_op = false;
         constexpr uint32_t kProbeOps = 64u;
         alignas(8) uint8_t probe_buf[sizeof(struct io_uring_probe) +
                                      kProbeOps * sizeof(struct io_uring_probe_op)]{};
@@ -1198,8 +1263,10 @@ struct UringState {
             caps.has_send_zc = has_op(IORING_OP_SEND_ZC);
             caps.has_poll_multi = has_op(IORING_OP_POLL_ADD);
             caps.has_futex_wait = has_op(static_cast<uint8_t>(IORING_OP_FUTEX_WAIT));
+            caps.has_read_fixed = has_op(static_cast<uint8_t>(IORING_OP_READ_FIXED));
             has_accept_op = has_op(IORING_OP_ACCEPT);
             has_recv_op = has_op(IORING_OP_RECV);
+            has_recvmsg_op = has_op(static_cast<uint8_t>(IORING_OP_RECVMSG));
         }
 
         // Probe IORING_REGISTER_PBUF_RING support with a tiny dummy check:
@@ -1213,11 +1280,13 @@ struct UringState {
         }
 
         // IORING_ACCEPT_MULTISHOT landed in Linux 5.19 alongside PBUF_RING;
-        // IORING_RECV_MULTISHOT landed in Linux 6.0 alongside SEND_ZC.
+        // IORING_RECV_MULTISHOT and UDP RECVMSG_MULTISHOT landed in Linux 6.0 alongside SEND_ZC.
         // Runtime -EINVAL/-EOPNOTSUPP on first multishot CQE also auto-downgrades cleanly.
         caps.has_accept_multishot = want_accept_multishot && has_accept_op && caps.has_pbuf_ring;
         caps.has_recv_multishot =
             want_recv_multishot && has_recv_op && caps.has_pbuf_ring && caps.has_send_zc;
+        caps.has_udp_recvmsg_multishot =
+            want_udp_recvmsg_multishot && has_recvmsg_op && caps.has_pbuf_ring && caps.has_send_zc;
     }
 
     void unmap_rings() noexcept {
@@ -1316,6 +1385,33 @@ inline bool prepare_sqe_for_op(
         return true;
 
     case IoOpKind::read:
+        if ((op.flags & kIoOpFlagFixedBuf) != 0u) {
+            if (st.caps.has_fixed_buffers && st.caps.has_read_fixed) {
+                if (static_cast<uint32_t>(op.pbuf_bgid) >= st.caps.fixed_buffer_capacity ||
+                    !st.validate_fixed_buf_slice(op.pbuf_bgid, op.buf_ptr, op.buf_len)) {
+                    --st.sq_pending_tail;
+                    --st.sq_unsubmitted;
+                    return false;
+                }
+                sqe->opcode = static_cast<uint8_t>(IORING_OP_READ_FIXED);
+                sqe->addr = reinterpret_cast<uint64_t>(op.buf_ptr);
+                sqe->len = static_cast<uint32_t>(
+                    op.buf_len > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())
+                        ? static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())
+                        : op.buf_len);
+                sqe->off = 0u;
+                sqe->buf_index = op.pbuf_bgid;
+                req.used_fixed_buf = true;
+                st.zc_stats.read_fixed_ops += 1u;
+                return true;
+            }
+            if (op.buf_ptr == nullptr && op.buf_len > 0u) {
+                --st.sq_pending_tail;
+                --st.sq_unsubmitted;
+                return false;
+            }
+            st.zc_stats.read_fixed_fallbacks += 1u;
+        }
         if ((op.flags & kIoOpFlagUsePbufRing) != 0u && st.caps.has_pbuf_ring) {
             const PbufRingSlot* ps = st.find_pbuf(op.pbuf_bgid);
             if (ps != nullptr) {
@@ -1403,6 +1499,31 @@ inline bool prepare_sqe_for_op(
     }
 
     case IoOpKind::recv_from:
+        if ((op.flags & kIoOpFlagUsePbufRing) != 0u) {
+            const PbufRingSlot* ps = st.caps.has_pbuf_ring ? st.find_pbuf(op.pbuf_bgid) : nullptr;
+            if (ps == nullptr) {
+                --st.sq_pending_tail;
+                --st.sq_unsubmitted;
+                return false;
+            }
+            std::memset(&req.addr_ss, 0, sizeof(req.addr_ss));
+            req.iovs[0].iov_base = nullptr;
+            req.iovs[0].iov_len = ps->buf_bytes;
+            std::memset(&req.msg, 0, sizeof(req.msg));
+            req.msg.msg_name = &req.addr_ss;
+            req.msg.msg_namelen = sizeof(req.addr_ss);
+            req.msg.msg_iov = &req.iovs[0];
+            req.msg.msg_iovlen = 1u;
+            req.used_pbuf_ring = true;
+            req.pbuf_bgid = op.pbuf_bgid;
+            sqe->opcode = static_cast<uint8_t>(IORING_OP_RECVMSG);
+            sqe->flags |= IOSQE_BUFFER_SELECT;
+            sqe->buf_group = op.pbuf_bgid;
+            sqe->addr = reinterpret_cast<uint64_t>(&req.msg);
+            sqe->len = 1u;
+            sqe->msg_flags = 0u;
+            return true;
+        }
         std::memset(&req.addr_ss, 0, sizeof(req.addr_ss));
         req.iovs[0].iov_base = op.buf_ptr;
         req.iovs[0].iov_len = op.buf_len;
@@ -1441,8 +1562,8 @@ inline bool prepare_sqe_for_op(
     }
 }
 
-inline void apply_mshot_event_to_op(IoOpNode* op, bool is_accept, const MshotEvent& ev) noexcept {
-    if (is_accept) {
+inline void apply_mshot_event_to_op(IoOpNode* op, MshotKind kind, const MshotEvent& ev) noexcept {
+    if (kind == MshotKind::accept) {
         if (ev.res < 0) {
             op->has_error = true;
             op->result_os_err = -ev.res;
@@ -1461,6 +1582,23 @@ inline void apply_mshot_event_to_op(IoOpNode* op, bool is_accept, const MshotEve
                 if (peer.has_value()) {
                     *static_cast<Endpoint*>(op->buf_ptr) = *peer;
                 }
+            }
+        }
+    } else if (kind == MshotKind::udp_recvmsg) {
+        if (ev.res < 0) {
+            op->has_error = true;
+            op->result_os_err = -ev.res;
+            op->result_err = detail::map_posix_errno(op->result_os_err);
+            op->result_bytes = 0u;
+            op->result_payload_offset = 0u;
+        } else {
+            op->has_error = false;
+            op->result_bytes = static_cast<std::size_t>(ev.res);
+            op->result_payload_offset = ev.payload_offset;
+            op->result_flags = ev.flags;
+            op->result_buf_id = ev.bid;
+            if (op->addr_ptr != nullptr) {
+                *static_cast<SocketAddr*>(op->addr_ptr) = ev.peer;
             }
         }
     } else {
@@ -1498,7 +1636,7 @@ inline bool should_defer_mshot_cqe(
         return false;
     }
     const MultishotSlot& ms = st.mshots[req.mshot_idx];
-    if (!ms.in_use || ms.closing || ms.overflow_err || ms.is_accept) {
+    if (!ms.in_use || ms.closing || ms.overflow_err || ms.kind == MshotKind::accept) {
         return false;
     }
     if (ms.q_count < kMshotQueueCap) {
@@ -1574,7 +1712,9 @@ void process_single_cqe(
         }
 
         MultishotSlot& ms = st.mshots[ms_idx];
-        const bool is_accept = ms.is_accept;
+        const MshotKind ms_kind = ms.kind;
+        const bool is_accept = (ms_kind == MshotKind::accept);
+        const bool is_udp = (ms_kind == MshotKind::udp_recvmsg);
         const uint16_t bgid = ms.pbuf_bgid;
         // RB-3: Capture whether an internal ASYNC_CANCEL (suspend_read / queue backpressure / close)
         // was submitted BEFORE clearing ms.cancel_submitted on !has_more.
@@ -1617,13 +1757,16 @@ void process_single_cqe(
             return;
         }
 
-        // RB-4: -ENOBUFS on RECV_MULTISHOT -> snapshot PBUF_RING tail so we only rearm after
-        // at least one buffer is replenished (preventing 100% CPU spin livelock).
+        // RB-4: -ENOBUFS on RECV_MULTISHOT / UDP RECVMSG_MULTISHOT -> snapshot PBUF_RING tail so we
+        // only rearm after at least one buffer is replenished (preventing 100% CPU spin livelock).
         if (!is_accept && res == -ENOBUFS) {
             if (has_buf) {
                 st.replenish_orphan_pbuf(bgid, bid);
             }
             st.zc_stats.pbuf_enobufs_rearms += 1u;
+            if (is_udp) {
+                st.zc_stats.udp_enobufs_rearms += 1u;
+            }
             SLUICE_NET_USDT_PBUF_ENOBUFS(
                 reactor.native_kq_fd(), bgid, active_ops.load(std::memory_order_relaxed));
             const PbufRingSlot* ps = st.find_pbuf(bgid);
@@ -1633,8 +1776,8 @@ void process_single_cqe(
         }
 
         // Runtime kernel rejection (-EINVAL / -EOPNOTSUPP): auto-downgrade to single-shot seamlessly.
-        // NB-5b: Only -EOPNOTSUPP indicates lack of kernel support (disable global cap);
-        // -EINVAL may be per-fd/state-specific so only downgrade this slot to single-shot.
+        // NB-5b: Only -EOPNOTSUPP indicates lack of kernel support for TCP/accept (disable global cap);
+        // for UDP RECVMSG_MULTISHOT, both -EOPNOTSUPP and -EINVAL disable caps.has_udp_recvmsg_multishot.
         if ((res == -EINVAL || res == -EOPNOTSUPP) && !has_more) {
             int32_t fallback_fd = -1;
             if (slots != nullptr && slot_idx < slot_cap &&
@@ -1643,8 +1786,10 @@ void process_single_cqe(
                 fallback_fd = slots[slot_idx].fd;
             }
             SLUICE_NET_USDT_MULTISHOT_FALLBACK(
-                fallback_fd, -res, (res == -EOPNOTSUPP) ? 1u : 0u);
-            if (res == -EOPNOTSUPP) {
+                fallback_fd, -res, (res == -EOPNOTSUPP || is_udp) ? 1u : 0u);
+            if (is_udp) {
+                st.caps.has_udp_recvmsg_multishot = false;
+            } else if (res == -EOPNOTSUPP) {
                 if (is_accept) {
                     st.caps.has_accept_multishot = false;
                 } else {
@@ -1723,7 +1868,7 @@ void process_single_cqe(
                             slot.read_op = nullptr;
                             slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
                             op->cancel_reg.unregister();
-                            apply_mshot_event_to_op(op, is_accept, qev);
+                            apply_mshot_event_to_op(op, ms_kind, qev);
                             op->state.store(static_cast<uint8_t>(IoOpState::retired),
                                             std::memory_order_release);
                             reactor_sub(active_ops, uint32_t{1u});
@@ -1754,19 +1899,112 @@ void process_single_cqe(
         }
 
         MshotEvent ev{};
-        ev.res = res;
-        ev.bid = bid;
-        ev.flags = (!is_accept && has_buf) ? kIoResultFlagBufSelected : 0u;
+        if (is_udp && res >= 0) {
+            auto retire_armed_on_udp_drop = [&]() noexcept {
+                if (has_more || slots == nullptr || slot_idx >= slot_cap) {
+                    return;
+                }
+                FdSlot& slot = slots[slot_idx];
+                if ((slot.flags & kSlotInUse) != 0u &&
+                    slot.generation == slot_gen &&
+                    (slot.flags & kSlotReadSuspended) == 0u &&
+                    slot.read_op != nullptr &&
+                    slot.read_op->req_idx == kInvalidReq) {
+                    IoOpNode* const op = slot.read_op;
+                    uint8_t expected = static_cast<uint8_t>(IoOpState::armed);
+                    if (op->state.compare_exchange_strong(
+                            expected, static_cast<uint8_t>(IoOpState::completed),
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        slot.read_op = nullptr;
+                        slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
+                        op->cancel_reg.unregister();
+                        op->has_error = true;
+                        op->result_err = detail::map_posix_errno(EMSGSIZE);
+                        op->result_os_err = EMSGSIZE;
+                        op->state.store(static_cast<uint8_t>(IoOpState::retired),
+                                        std::memory_order_release);
+                        reactor_sub(active_ops, uint32_t{1u});
+                        reactor.enqueue_local_ready(op);
+                    }
+                }
+            };
 
-        if (is_accept && res >= 0) {
-            st.zc_stats.multishot_accepts += 1u;
-        } else if (!is_accept && res >= 0) {
-            st.zc_stats.multishot_recvs += 1u;
-            if (has_buf) {
-                st.zc_stats.pbuf_recvs += 1u;
+            const PbufRingSlot* const ps = st.find_pbuf(bgid);
+            const uint32_t total_len = static_cast<uint32_t>(res);
+            if (!has_buf || ps == nullptr || bid >= ps->entries || ps->base_addr == nullptr ||
+                total_len < sizeof(SluiceIoUringRecvmsgOut) || total_len > ps->buf_bytes) {
+                if (has_buf) {
+                    st.replenish_orphan_pbuf(bgid, bid);
+                }
+                retire_armed_on_udp_drop();
+                return;
             }
-            if (res > 0) {
-                reactor.record_bytes_read(static_cast<std::size_t>(res));
+            const std::byte* const slot_base =
+                ps->base_addr + static_cast<std::size_t>(bid) * ps->buf_bytes;
+            SluiceIoUringRecvmsgOut hdr{};
+            std::memcpy(&hdr, slot_base, sizeof(hdr));
+
+            // Linux io_uring_recvmsg_out ABI: kernel ALWAYS reserves the fixed template sizes
+            // (ms.udp_msg_tpl.msg_namelen + msg_controllen) before the payload; hdr.namelen is
+            // the actual peer sockaddr length written inside that reserved name region.
+            const uint32_t tpl_name_len = static_cast<uint32_t>(ms.udp_msg_tpl.msg_namelen);
+            const uint32_t tpl_ctrl_len = static_cast<uint32_t>(ms.udp_msg_tpl.msg_controllen);
+            const uint32_t after_hdr =
+                total_len - static_cast<uint32_t>(sizeof(SluiceIoUringRecvmsgOut));
+            // Overflow-safe bounds validation using subtraction
+            if (tpl_name_len > after_hdr || tpl_ctrl_len > (after_hdr - tpl_name_len)) {
+                st.replenish_orphan_pbuf(bgid, bid);
+                retire_armed_on_udp_drop();
+                return;
+            }
+            const uint32_t payload_off =
+                static_cast<uint32_t>(sizeof(SluiceIoUringRecvmsgOut)) + tpl_name_len + tpl_ctrl_len;
+            const uint32_t avail = total_len - payload_off;
+            const uint32_t payload_copy_len = (hdr.payloadlen < avail) ? hdr.payloadlen : avail;
+            const uint32_t actual_name = (hdr.namelen < tpl_name_len) ? hdr.namelen : tpl_name_len;
+            const bool truncated =
+                ((hdr.flags & static_cast<uint32_t>(MSG_TRUNC)) != 0u) ||
+                (hdr.namelen > tpl_name_len) ||
+                (hdr.controllen > tpl_ctrl_len) ||
+                (hdr.payloadlen > avail);
+
+            SocketAddr peer{};
+            if (actual_name > 0u) {
+                struct sockaddr_storage ss{};
+                std::memcpy(&ss, slot_base + sizeof(SluiceIoUringRecvmsgOut), actual_name);
+                (void)detail::sockaddr_to_endpoint(ss, static_cast<socklen_t>(actual_name), peer);
+            }
+
+            ev.res = static_cast<int32_t>(payload_copy_len);
+            ev.payload_offset = payload_off;
+            ev.bid = bid;
+            ev.peer = peer;
+            ev.flags = static_cast<uint16_t>(
+                kIoResultFlagBufSelected | (truncated ? kIoResultFlagTruncated : 0u));
+
+            st.zc_stats.udp_multishot_recvs += 1u;
+            st.zc_stats.pbuf_recvs += 1u;
+            if (truncated) {
+                st.zc_stats.udp_multishot_truncations += 1u;
+            }
+            if (payload_copy_len > 0u) {
+                reactor.record_bytes_read(payload_copy_len);
+            }
+        } else {
+            ev.res = res;
+            ev.bid = bid;
+            ev.flags = (!is_accept && has_buf) ? kIoResultFlagBufSelected : 0u;
+
+            if (is_accept && res >= 0) {
+                st.zc_stats.multishot_accepts += 1u;
+            } else if (!is_accept && res >= 0) {
+                st.zc_stats.multishot_recvs += 1u;
+                if (has_buf) {
+                    st.zc_stats.pbuf_recvs += 1u;
+                }
+                if (res > 0) {
+                    reactor.record_bytes_read(static_cast<std::size_t>(res));
+                }
             }
         }
 
@@ -1787,7 +2025,7 @@ void process_single_cqe(
                     slot.read_op = nullptr;
                     slot.flags = static_cast<uint8_t>(slot.flags & ~kSlotReadInKq);
                     op->cancel_reg.unregister();
-                    apply_mshot_event_to_op(op, is_accept, ev);
+                    apply_mshot_event_to_op(op, ms_kind, ev);
                     op->state.store(static_cast<uint8_t>(IoOpState::retired),
                                     std::memory_order_release);
                     reactor_sub(active_ops, uint32_t{1u});
@@ -1808,8 +2046,10 @@ void process_single_cqe(
                 if (has_buf) {
                     st.replenish_orphan_pbuf(bgid, bid);
                 }
-                // RB-2 fail-closed: never silently drop TCP stream data/EOF; latch sticky error & cancel.
-                ms.overflow_err = true;
+                if (!is_udp) {
+                    // RB-2 fail-closed: never silently drop TCP stream data/EOF; latch sticky error & cancel.
+                    ms.overflow_err = true;
+                }
                 if (has_more && !ms.cancel_submitted && ms.req_idx != kInvalidReq) {
                     if (st.submit_async_cancel(
                             reactor.native_kq_fd(), st.reqs[ms.req_idx].user_data, ms.req_idx)) {
@@ -2115,11 +2355,21 @@ void process_single_cqe(
         }
     } else if (op->kind == IoOpKind::recv_from) {
         if (res < 0) {
+            if (res == -ENOBUFS && req.used_pbuf_ring) {
+                SLUICE_NET_USDT_PBUF_ENOBUFS(
+                    reactor.native_kq_fd(), req.pbuf_bgid,
+                    active_ops.load(std::memory_order_relaxed));
+            }
             has_err = true;
             os_err = -res;
             local_err = detail::map_posix_errno(os_err);
         } else {
             bytes = static_cast<std::size_t>(res);
+            if ((cqe.flags & IORING_CQE_F_BUFFER) != 0u) {
+                res_flags = static_cast<uint16_t>(res_flags | kIoResultFlagBufSelected);
+                res_bid = static_cast<uint16_t>(cqe.flags >> IORING_CQE_BUFFER_SHIFT);
+                st.zc_stats.pbuf_recvs += 1u;
+            }
             if ((req.msg.msg_flags & MSG_TRUNC) != 0) {
                 res_flags = static_cast<uint16_t>(res_flags | kIoResultFlagTruncated);
             }
@@ -2212,6 +2462,10 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         !force_legacy &&
         cfg.uring_tuning.enable_single_issuer_defer &&
         !env_flag_enabled("SLUICE_NET_URING_DISABLE_DEFER");
+    const bool want_coop_taskrun =
+        !force_legacy &&
+        cfg.uring_tuning.enable_coop_taskrun &&
+        !env_flag_enabled("SLUICE_NET_URING_DISABLE_COOP_TASKRUN");
     const bool want_msg_ring =
         !force_legacy &&
         cfg.uring_tuning.enable_msg_ring_wake &&
@@ -2226,23 +2480,39 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
         !disable_multishot && cfg.uring_tuning.enable_accept_multishot;
     const bool want_recv_multishot =
         !disable_multishot && cfg.uring_tuning.enable_recv_multishot;
+    const bool want_udp_recvmsg_multishot =
+        !disable_multishot && cfg.uring_tuning.enable_udp_recvmsg_multishot;
 
     struct io_uring_params params{};
     const uint32_t req_sq = (cap < kDefaultSqEntries) ? kDefaultSqEntries : cap;
     int ring_fd = -1;
     bool using_single_issuer_defer = false;
+    bool using_coop_taskrun = false;
+
+    // Tier 1 (Linux 6.1+): SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED
     if (want_defer) {
+        std::memset(&params, 0, sizeof(params));
         params.flags = IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER |
                        IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED;
         ring_fd = sys_io_uring_setup(req_sq, &params);
         if (ring_fd >= 0) {
             using_single_issuer_defer = true;
-        } else {
-            std::memset(&params, 0, sizeof(params));
-            params.flags = IORING_SETUP_CLAMP;
-            ring_fd = sys_io_uring_setup(req_sq, &params);
         }
-    } else {
+    }
+    // Tier 2 (Linux 5.19-6.0 fallback or SLUICE_NET_URING_DISABLE_DEFER=1):
+    // COOP_TASKRUN | TASKRUN_FLAG (strictly mutually exclusive with DEFER_TASKRUN!)
+    if (ring_fd < 0 && want_coop_taskrun) {
+        std::memset(&params, 0, sizeof(params));
+        params.flags = IORING_SETUP_CLAMP | IORING_SETUP_COOP_TASKRUN |
+                       IORING_SETUP_TASKRUN_FLAG;
+        ring_fd = sys_io_uring_setup(req_sq, &params);
+        if (ring_fd >= 0) {
+            using_coop_taskrun = true;
+        }
+    }
+    // Tier 3 (Linux 5.15-5.18 legacy fallback or SLUICE_NET_URING_FORCE_LEGACY=1):
+    if (ring_fd < 0) {
+        std::memset(&params, 0, sizeof(params));
         params.flags = IORING_SETUP_CLAMP;
         ring_fd = sys_io_uring_setup(req_sq, &params);
     }
@@ -2370,9 +2640,11 @@ cxx::Status Reactor::init(const NetLoopConfig& cfg) noexcept {
     st->mshot_cap = mshot_cap;
     st->init_mshot_pool();
 
-    st->probe_capabilities(ring_fd, want_accept_multishot, want_recv_multishot);
+    st->probe_capabilities(
+        ring_fd, want_accept_multishot, want_recv_multishot, want_udp_recvmsg_multishot);
     st->has_ext_arg = (params.features & IORING_FEAT_EXT_ARG) != 0u;
     st->caps.has_single_issuer_defer = using_single_issuer_defer;
+    st->caps.has_coop_taskrun = using_coop_taskrun;
     st->ring_needs_enable = using_single_issuer_defer;
     st->want_msg_ring_wake = want_msg_ring;
     st->wake_efd_ref = static_cast<int32_t>(efd);
@@ -2641,7 +2913,7 @@ void Reactor::unregister_pbuf_ring(uint16_t bgid) noexcept {
     // RB-5: Quiesce any active RECV_MULTISHOT slots bound to this bgid AND retire orphaned read_ops.
     for (uint32_t i = 0u; st->mshots != nullptr && i < st->mshot_cap; ++i) {
         MultishotSlot& ms = st->mshots[i];
-        if (!ms.in_use || ms.is_accept || ms.pbuf_bgid != bgid) {
+        if (!ms.in_use || ms.kind == MshotKind::accept || ms.pbuf_bgid != bgid) {
             continue;
         }
         const uint32_t s_idx = ms.slot_idx;
@@ -2659,7 +2931,10 @@ void Reactor::unregister_pbuf_ring(uint16_t bgid) noexcept {
                 }
             }
             const int frc = st->flush_sq(
-                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                ring_fd, 0u,
+                (st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun)
+                    ? IORING_ENTER_GETEVENTS
+                    : 0u);
             if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
                 break;
             }
@@ -2768,7 +3043,7 @@ void Reactor::unregister_pbuf_ring(uint16_t bgid) noexcept {
                 }
             }
             const int frc = st->flush_sq(
-                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                ring_fd, 0u, (st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun) ? IORING_ENTER_GETEVENTS : 0u);
             if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
                 break;
             }
@@ -2857,11 +3132,18 @@ cxx::Status Reactor::register_fixed_buffers(cxx::Span<const IoVec> bufs) noexcep
         }
         iovs = heap_iovs;
     }
+    auto* saved_bufs = new (std::nothrow) IoVec[bufs.size()]{};
+    if (saved_bufs == nullptr) {
+        delete[] heap_iovs;
+        return cxx::Error::no_mem;
+    }
     for (std::size_t i = 0u; i < bufs.size(); ++i) {
         if (bufs[i].base == nullptr || bufs[i].len == 0u) {
+            delete[] saved_bufs;
             delete[] heap_iovs;
             return cxx::Error::invalid_arg;
         }
+        saved_bufs[i] = bufs[i];
         iovs[i].iov_base = const_cast<void*>(bufs[i].base);
         iovs[i].iov_len = bufs[i].len;
     }
@@ -2871,8 +3153,12 @@ cxx::Status Reactor::register_fixed_buffers(cxx::Span<const IoVec> bufs) noexcep
     const int err = (rc < 0) ? errno : 0;
     delete[] heap_iovs;
     if (rc < 0) {
+        delete[] saved_bufs;
         return detail::map_posix_errno(err);
     }
+    delete[] st->fixed_bufs;
+    st->fixed_bufs = saved_bufs;
+    st->fixed_buf_count = static_cast<uint32_t>(bufs.size());
     st->caps.has_fixed_buffers = true;
     st->caps.fixed_buffer_capacity = static_cast<uint32_t>(bufs.size());
     return cxx::Status::ok();
@@ -2916,6 +3202,9 @@ void Reactor::unregister_fixed_buffers() noexcept {
         }
         (void)sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
     }
+    delete[] st->fixed_bufs;
+    st->fixed_bufs = nullptr;
+    st->fixed_buf_count = 0u;
 }
 
 bool Reactor::has_buffered_multishot(uint32_t slot_idx, uint32_t gen) const noexcept {
@@ -3114,7 +3403,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
                     }
                 }
                 const int frc = st->flush_sq(
-                    ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                    ring_fd, 0u, (st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun) ? IORING_ENTER_GETEVENTS : 0u);
                 if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
                     break;
                 }
@@ -3222,7 +3511,7 @@ cxx::Status Reactor::close_fd(uint32_t slot_idx, uint32_t gen) noexcept {
                 }
             }
             const int frc = st->flush_sq(
-                ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                ring_fd, 0u, (st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun) ? IORING_ENTER_GETEVENTS : 0u);
             if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
                 break;
             }
@@ -3365,7 +3654,7 @@ cxx::Status Reactor::resume_read(uint32_t slot_idx, uint32_t gen) noexcept {
                         slot->read_op = nullptr;
                         slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadInKq);
                         op->cancel_reg.unregister();
-                        apply_mshot_event_to_op(op, ms->is_accept, ev);
+                        apply_mshot_event_to_op(op, ms->kind, ev);
                         op->state.store(static_cast<uint8_t>(IoOpState::retired),
                                         std::memory_order_release);
                         reactor_sub(active_ops_, uint32_t{1u});
@@ -3511,7 +3800,8 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
         return false;
     }
 
-    // Wave 4E: Multishot ACCEPT / Multishot RECV + PBUF_RING fast path (with seamless single-shot fallback).
+    // Wave 4E + v1.7.0: Multishot ACCEPT / TCP RECV / UDP RECVMSG + PBUF_RING fast path
+    // (with seamless single-shot fallback).
     const bool want_mshot_accept =
         (op->kind == IoOpKind::accept) && st->caps.has_accept_multishot;
     bool want_mshot_recv = false;
@@ -3525,8 +3815,20 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
             want_mshot_recv = true;
         }
     }
+    bool want_mshot_udp_recv = false;
+    if (op->kind == IoOpKind::recv_from &&
+        (op->flags & kIoOpFlagUsePbufRing) != 0u &&
+        st->caps.has_udp_recvmsg_multishot &&
+        st->caps.has_pbuf_ring) {
+        const PbufRingSlot* ps = st->find_pbuf(op->pbuf_bgid);
+        constexpr uint32_t kMinUdpMshotSlabBytes =
+            static_cast<uint32_t>(sizeof(SluiceIoUringRecvmsgOut) + sizeof(struct sockaddr_storage));
+        if (ps != nullptr && ps->buf_bytes >= kMinUdpMshotSlabBytes) {
+            want_mshot_udp_recv = true;
+        }
+    }
 
-    if (want_mshot_accept || want_mshot_recv) {
+    if (want_mshot_accept || want_mshot_recv || want_mshot_udp_recv) {
         if (op->cancel_token.valid() && op->cancel_token.is_cancelled()) {
             op->has_error = true;
             op->result_err = op->cancel_token.reason();
@@ -3534,21 +3836,35 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
             return false;
         }
 
+        const MshotKind want_kind =
+            want_mshot_accept
+                ? MshotKind::accept
+                : (want_mshot_udp_recv ? MshotKind::udp_recvmsg : MshotKind::recv);
+
         uint32_t ms_idx = kInvalidReq;
         MultishotSlot* ms = st->get_mshot_for_slot(*slot, &ms_idx);
         const bool compatible =
             (ms != nullptr) &&
-            (ms->is_accept == want_mshot_accept) &&
-            (want_mshot_accept || ms->pbuf_bgid == op->pbuf_bgid);
+            (ms->kind == want_kind) &&
+            (want_kind == MshotKind::accept || ms->pbuf_bgid == op->pbuf_bgid);
 
         if (ms == nullptr) {
             ms_idx = st->alloc_mshot();
             if (ms_idx != kInvalidReq) {
                 ms = &st->mshots[ms_idx];
-                ms->is_accept = want_mshot_accept;
-                ms->pbuf_bgid = want_mshot_accept ? 0u : op->pbuf_bgid;
+                ms->kind = want_kind;
+                ms->pbuf_bgid = (want_kind == MshotKind::accept) ? 0u : op->pbuf_bgid;
                 ms->slot_idx = slot_idx;
                 ms->slot_gen = gen;
+                if (want_kind == MshotKind::udp_recvmsg) {
+                    std::memset(&ms->udp_msg_tpl, 0, sizeof(ms->udp_msg_tpl));
+                    ms->udp_msg_tpl.msg_namelen = sizeof(struct sockaddr_storage);
+                    ms->udp_msg_tpl.msg_controllen = 0u;
+                    ms->udp_msg_tpl.msg_name = nullptr;
+                    ms->udp_msg_tpl.msg_iov = nullptr;
+                    ms->udp_msg_tpl.msg_iovlen = 0u;
+                    ms->udp_msg_tpl.msg_flags = 0;
+                }
                 if (st->submit_mshot_sqe(kq_fd_.load(std::memory_order_relaxed), *slot, ms_idx)) {
                     set_mshot_tag(*slot, static_cast<uint16_t>(ms_idx + 1u));
                 } else {
@@ -3566,7 +3882,7 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
             if (ms->q_count > 0u) {
                 MshotEvent ev{};
                 (void)st->pop_mshot_event(*ms, ev);
-                apply_mshot_event_to_op(op, ms->is_accept, ev);
+                apply_mshot_event_to_op(op, ms->kind, ev);
                 slot->flags = static_cast<uint8_t>(slot->flags & ~kSlotReadSuspended);
                 op->state.store(static_cast<uint8_t>(IoOpState::retired), std::memory_order_release);
                 // Re-arm multishot SQE if it was cancelled due to queue backpressure and queue drained.
@@ -3657,7 +3973,10 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
                     }
                 }
                 const int frc = st->flush_sq(
-                    ring_fd, 0u, st->caps.has_single_issuer_defer ? IORING_ENTER_GETEVENTS : 0u);
+                    ring_fd, 0u,
+                    (st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun)
+                        ? IORING_ENTER_GETEVENTS
+                        : 0u);
                 if (frc < 0 && frc != -EINTR && frc != -EBUSY) {
                     op->has_error = true;
                     op->result_err = detail::map_posix_errno(-frc);
@@ -3750,6 +4069,9 @@ bool Reactor::arm_op(uint32_t slot_idx, uint32_t gen, IoOpNode* op) noexcept {
             // Roll back the unsubmitted tip SQE (`publish_sq_tail()` has not been called yet).
             if (req.used_send_zc && st->zc_stats.send_zc_ops > 0u) {
                 --st->zc_stats.send_zc_ops;
+            }
+            if (req.used_fixed_buf && !req.used_send_zc && st->zc_stats.read_fixed_ops > 0u) {
+                --st->zc_stats.read_fixed_ops;
             }
             --st->sq_pending_tail;
             --st->sq_unsubmitted;
@@ -4152,7 +4474,7 @@ cxx::Expected<std::size_t, cxx::Error> Reactor::wait_and_dispatch(int64_t timeou
     } else {
         const uint32_t enter_flags =
             (st->needs_taskrun_enter() ||
-             (st->caps.has_single_issuer_defer && st->sq_unsubmitted > 0u))
+             ((st->caps.has_single_issuer_defer || st->caps.has_coop_taskrun) && st->sq_unsubmitted > 0u))
                 ? IORING_ENTER_GETEVENTS
                 : 0u;
         const int frc = st->flush_sq(ring_fd, 0u, enter_flags);
@@ -4229,6 +4551,9 @@ void Reactor::finalize_close_kq() noexcept {
             st->caps.fixed_buffer_capacity = 0u;
         }
         st->free_pbuf_rings(ring_fd, /*unregister_kernel=*/true);
+        delete[] st->fixed_bufs;
+        st->fixed_bufs = nullptr;
+        st->fixed_buf_count = 0u;
         delete[] st->mshots;
         st->mshots = nullptr;
         st->mshot_cap = 0u;
@@ -4256,6 +4581,9 @@ void Reactor::mark_fork_closed() noexcept {
     if (st != nullptr) {
         // MADV_DONTFORK keeps ring pages out of child; never close inherited descriptors.
         st->free_pbuf_rings(-1, /*unregister_kernel=*/false);
+        delete[] st->fixed_bufs;
+        st->fixed_bufs = nullptr;
+        st->fixed_buf_count = 0u;
         delete[] st->mshots;
         st->mshots = nullptr;
         st->mshot_cap = 0u;

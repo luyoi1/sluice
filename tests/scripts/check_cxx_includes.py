@@ -340,10 +340,12 @@ CORE_EXPECTED_HEADERS = {
             "version",
         },
     },
-    "include/sluice/execution.hpp": {
+    "include/sluice/execution/core.hpp": {
         "rank": 9,
         "internal": {
-            "sluice/cxx.hpp",
+            "sluice/cxx/error.hpp",
+            "sluice/cxx/expected.hpp",
+            "sluice/cxx/types.hpp",
         },
         "std": {
             "atomic",
@@ -358,11 +360,103 @@ CORE_EXPECTED_HEADERS = {
             "version",
         },
     },
+    "include/sluice/execution/cq_dispatcher.hpp": {
+        "rank": 10,
+        "internal": {
+            "sluice/cxx/cq.hpp",
+            "sluice/execution/core.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "cstddef",
+            "cstdint",
+            "utility",
+        },
+    },
+    "include/sluice/execution/senders.hpp": {
+        "rank": 11,
+        "internal": {
+            "sluice/cxx/engine.hpp",
+            "sluice/cxx/gate.hpp",
+            "sluice/cxx/lane.hpp",
+            "sluice/cxx/timer.hpp",
+            "sluice/execution/core.hpp",
+            "sluice/execution/cq_dispatcher.hpp",
+        },
+        "std": {
+            "cstddef",
+            "cstdint",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/execution/combinators.hpp": {
+        "rank": 12,
+        "internal": {
+            "sluice/execution/core.hpp",
+            "sluice/execution/senders.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "cstddef",
+            "cstdint",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/execution/scope.hpp": {
+        "rank": 13,
+        "internal": {
+            "sluice/cxx/group.hpp",
+            "sluice/execution/combinators.hpp",
+            "sluice/execution/core.hpp",
+        },
+        "std": {
+            "atomic",
+            "cassert",
+            "cstddef",
+            "cstdint",
+            "new",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/execution/algorithms.hpp": {
+        "rank": 14,
+        "internal": {
+            "sluice/execution/combinators.hpp",
+            "sluice/execution/core.hpp",
+            "sluice/execution/senders.hpp",
+        },
+        "std": {
+            "atomic",
+            "cstdint",
+            "tuple",
+            "type_traits",
+            "utility",
+        },
+    },
+    "include/sluice/execution.hpp": {
+        "rank": 15,
+        "internal": {
+            "sluice/cxx.hpp",
+            "sluice/execution/core.hpp",
+            "sluice/execution/cq_dispatcher.hpp",
+            "sluice/execution/senders.hpp",
+            "sluice/execution/combinators.hpp",
+            "sluice/execution/scope.hpp",
+            "sluice/execution/algorithms.hpp",
+        },
+        "std": set(),
+    },
     "include/sluice/execution_coro.hpp": {
         "rank": 16,
         "internal": {
             "sluice/cxx/coro/task.hpp",
-            "sluice/execution.hpp",
+            "sluice/execution/core.hpp",
         },
         "std": {
             "atomic",
@@ -770,7 +864,10 @@ def _extract_direct_includes(
     rel_path: str, pp_lines: list[tuple[int, str, str]], errors: list[str]
 ) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
-    allow_interop_skip = (rel_path == "include/sluice/execution.hpp")
+    allow_interop_skip = rel_path in {
+        "include/sluice/execution/core.hpp",
+        "include/sluice/execution/combinators.hpp",
+    }
     pp_stack: list[str] = []
 
     for lineno, line, _ in pp_lines:
@@ -860,7 +957,12 @@ def check_header_text(
 
         if inc.startswith("sluice/"):
             seen_internal.add(inc)
-            if inc.startswith("sluice/cxx/") or inc == "sluice/cxx.hpp":
+            if (
+                inc.startswith("sluice/cxx/")
+                or inc == "sluice/cxx.hpp"
+                or inc.startswith("sluice/execution/")
+                or inc == "sluice/execution.hpp"
+            ):
                 target_rel = f"include/{inc}"
                 if target_rel not in all_known_headers:
                     errors.append(
@@ -1051,13 +1153,14 @@ def run_self_tests() -> None:
         f"Expected forbidden direct include <exception>, got: {neg_exc_errs}"
     )
 
-    # 7. SLUICE_EXEC_STD_INTEROP conditional skip applies ONLY inside include/sluice/execution.hpp
-    def run_check_as(rel_path: str, src: str) -> list[str]:
+    # 7. SLUICE_EXEC_STD_INTEROP conditional skip applies ONLY inside
+    #    include/sluice/execution/core.hpp and include/sluice/execution/combinators.hpp
+    def run_check_as(rel_path: str, src: str, spec_override: dict | None = None) -> list[str]:
         errs: list[str] = []
         check_header_text(
             rel_path,
             src,
-            dummy_spec,
+            spec_override if spec_override is not None else dummy_spec,
             all_headers,
             CORE_FORBIDDEN_HEADERS,
             forbid_exception_keywords=True,
@@ -1076,16 +1179,25 @@ def run_self_tests() -> None:
         "#  include <system_error>\n"
         "#endif\n"
     )
-    assert run_check_as("include/sluice/execution.hpp", interop_pos) == [], (
-        f"Unexpected error on execution.hpp interop block: "
-        f"{run_check_as('include/sluice/execution.hpp', interop_pos)}"
-    )
-    # Same block in any other header MUST fail
-    other_errs = run_check_as("include/sluice/cxx/error.hpp", interop_pos)
-    assert any("forbidden direct include <system_error>" in e for e in other_errs), (
-        f"Expected forbidden <system_error> in non-execution header, got: {other_errs}"
-    )
-    # #else branch of #if SLUICE_EXEC_STD_INTEROP in execution.hpp MUST still be checked
+    for allowed_rel in (
+        "include/sluice/execution/core.hpp",
+        "include/sluice/execution/combinators.hpp",
+    ):
+        assert run_check_as(allowed_rel, interop_pos) == [], (
+            f"Unexpected error on {allowed_rel} interop block: "
+            f"{run_check_as(allowed_rel, interop_pos)}"
+        )
+    # Same block in any other header (including umbrella execution.hpp and senders.hpp) MUST fail
+    for disallowed_rel in (
+        "include/sluice/cxx/error.hpp",
+        "include/sluice/execution.hpp",
+        "include/sluice/execution/senders.hpp",
+    ):
+        other_errs = run_check_as(disallowed_rel, interop_pos)
+        assert any("forbidden direct include <system_error>" in e for e in other_errs), (
+            f"Expected forbidden <system_error> in {disallowed_rel}, got: {other_errs}"
+        )
+    # #else branch of #if SLUICE_EXEC_STD_INTEROP in core.hpp MUST still be checked
     interop_else_neg = (
         "#if SLUICE_EXEC_STD_INTEROP\n"
         "#  include <execution>\n"
@@ -1093,7 +1205,7 @@ def run_self_tests() -> None:
         "#  include <system_error>\n"
         "#endif\n"
     )
-    else_errs = run_check_as("include/sluice/execution.hpp", interop_else_neg)
+    else_errs = run_check_as("include/sluice/execution/core.hpp", interop_else_neg)
     assert any("forbidden direct include <system_error>" in e for e in else_errs), (
         f"Expected forbidden <system_error> in #else branch, got: {else_errs}"
     )
@@ -1103,16 +1215,26 @@ def run_self_tests() -> None:
         "#  include <vector>\n"
         "#endif\n"
     )
-    bad_errs = run_check_as("include/sluice/execution.hpp", interop_bad_neg)
+    bad_errs = run_check_as("include/sluice/execution/core.hpp", interop_bad_neg)
     assert any("forbidden direct include <vector>" in e for e in bad_errs), (
         f"Expected forbidden <vector> inside interop block, got: {bad_errs}"
     )
-    # Outside #if SLUICE_EXEC_STD_INTEROP in execution.hpp MUST fail
+    # Outside #if SLUICE_EXEC_STD_INTEROP in core.hpp MUST fail
     outside_neg = interop_pos + "#include <execution>\n#include <system_error>\n"
-    outside_errs = run_check_as("include/sluice/execution.hpp", outside_neg)
+    outside_errs = run_check_as("include/sluice/execution/core.hpp", outside_neg)
     assert any("forbidden direct include <system_error>" in e for e in outside_errs) and any(
         "std include mismatch" in e and "'execution'" in e for e in outside_errs
     ), f"Expected errors outside interop block, got: {outside_errs}"
+
+    # 8. DAG rank violation across execution/*.hpp MUST be caught
+    dag_neg_errs = run_check_as(
+        "include/sluice/execution/core.hpp",
+        "#include <sluice/execution/senders.hpp>\n",
+        spec_override={"rank": 9, "internal": {"sluice/execution/senders.hpp"}, "std": set()},
+    )
+    assert any("DAG rank violation including <sluice/execution/senders.hpp>" in e for e in dag_neg_errs), (
+        f"Expected DAG rank violation for execution/core.hpp -> execution/senders.hpp, got: {dag_neg_errs}"
+    )
 
 
 def check_repo(root: pathlib.Path) -> int:
@@ -1132,6 +1254,21 @@ def check_repo(root: pathlib.Path) -> int:
             f"Unexpected subheaders in include/sluice/cxx/: "
             f"extra={sorted(actual_subheaders - expected_subheaders)}, "
             f"missing={sorted(expected_subheaders - actual_subheaders)}"
+        )
+
+    exec_dir = root / "include" / "sluice" / "execution"
+    actual_exec_subheaders = {
+        str(p.relative_to(root).as_posix())
+        for p in sorted(exec_dir.rglob("*.hpp"))
+    } if exec_dir.is_dir() else set()
+    expected_exec_subheaders = {
+        k for k in all_headers if k.startswith("include/sluice/execution/")
+    }
+    if actual_exec_subheaders != expected_exec_subheaders:
+        errors.append(
+            f"Unexpected subheaders in include/sluice/execution/: "
+            f"extra={sorted(actual_exec_subheaders - expected_exec_subheaders)}, "
+            f"missing={sorted(expected_exec_subheaders - actual_exec_subheaders)}"
         )
 
     check_header_group(

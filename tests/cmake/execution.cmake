@@ -226,5 +226,32 @@ target_compile_definitions(test_v130_execution_coro PRIVATE SLUICE_CXX_FORBID_HE
 add_test(NAME test_v130_execution_coro COMMAND test_v130_execution_coro)
 set_tests_properties(test_v130_execution_coro PROPERTIES TIMEOUT 90)
 
+# v1.7.0 W1-EXEC-SPLIT: 6-subheader execution DAG split + read_env + sender_adaptor_closure
+add_executable(test_v170_execution_split "${PROJECT_SOURCE_DIR}/tests/test_v170_execution_split.cc")
+target_link_libraries(test_v170_execution_split PRIVATE Sluice::execution Sluice::cxx_coro Threads::Threads)
+set_target_properties(test_v170_execution_split PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v170_execution_split PRIVATE
+    ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+target_compile_definitions(test_v170_execution_split PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+add_test(NAME test_v170_execution_split COMMAND test_v170_execution_split)
+set_tests_properties(test_v170_execution_split PROPERTIES TIMEOUT 90)
 
-
+add_executable(test_v170_execution_split_exc "${PROJECT_SOURCE_DIR}/tests/test_v170_execution_split.cc")
+target_link_libraries(test_v170_execution_split_exc PRIVATE Sluice::execution Sluice::cxx_coro Threads::Threads)
+set_target_properties(test_v170_execution_split_exc PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_options(test_v170_execution_split_exc PRIVATE
+    ${SLUICE_TEST_COMPILE_OPTIONS}
+    $<$<BOOL:${MSVC}>:/WX>
+)
+add_test(NAME test_v170_execution_split_exc COMMAND test_v170_execution_split_exc)
+set_tests_properties(test_v170_execution_split_exc PROPERTIES TIMEOUT 90)

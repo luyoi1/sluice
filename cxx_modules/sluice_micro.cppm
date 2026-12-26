@@ -37,7 +37,10 @@ using ::sluice::micro::MicroLatencySnapshot;
 // P2300 execution scheduler & coroutine offload
 using ::sluice::micro::MicroScheduler;
 using ::sluice::micro::MicroScheduleSender;
+using ::sluice::micro::MicroScheduleAfterSender;
 using ::sluice::micro::MicroBulkSender;
+using ::sluice::micro::MicroBulkPipeSender;
+using ::sluice::micro::MicroBulkPipeAdaptor;
 using ::sluice::micro::micro_bulk;
 using ::sluice::micro::MicroBatchOffloadAwaiter;
 using ::sluice::micro::offload_batch_to_micro;

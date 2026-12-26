@@ -1,5 +1,6 @@
 #include <sluice/micro/bridge.hpp>
 #include <sluice/micro/config.hpp>
+#include <sluice/execution.hpp>
 #include <sluice/micro/execution_scheduler.hpp>
 #include <sluice/micro/micro_pool.hpp>
 #include <sluice/micro/telemetry_adapter.hpp>

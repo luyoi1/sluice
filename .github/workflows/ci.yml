@@ -485,6 +485,42 @@ jobs:
           fi
           bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_139_prefix"
 
+  linux-stdexec-interop:
+    name: Linux NVIDIA/stdexec Interop (Mode 1, -fno-exceptions & Exc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Sluice
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout pinned NVIDIA/stdexec (CI test-only, 0 repo coupling)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NVIDIA/stdexec
+          ref: 564d89edcfbe9d5244ae9b5d67dbf77a51a2af95
+          path: .ci-stdexec
+
+      - name: Stage NVIDIA/stdexec outside workspace at /tmp/stdexec
+        run: |
+          rm -rf /tmp/stdexec
+          mv .ci-stdexec /tmp/stdexec
+          test -f /tmp/stdexec/include/stdexec/execution.hpp
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build
+
+      - name: Build & Run stdexec Interop Tests (Release, No-Exceptions & Exceptions)
+        run: |
+          cmake -S . -B build-stdexec -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_STDEXEC_INCLUDE_DIR=/tmp/stdexec/include
+          cmake --build build-stdexec --target test_v110_stdexec_interop test_v110_stdexec_interop_exc -j "$(nproc)"
+          ctest --test-dir build-stdexec -R '^test_v110_stdexec_interop(_exc)?$' --no-tests=error --timeout 120 --output-on-failure
+
   linux-abi-compat:
     name: Linux ABI Drop-In Compat (SLUICE_1.0..1.10 & abidiff Gate)
     # Runs standard ELF symbol, drop-in compat, and libabigail structural ABI checks on ubuntu-24.04;

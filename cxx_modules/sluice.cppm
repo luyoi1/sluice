@@ -210,6 +210,10 @@ using ::sluice::execution::sender_in;
 using ::sluice::execution::sender_to;
 using ::sluice::execution::scheduler;
 using ::sluice::execution::check_sender_contract;
+using ::sluice::execution::StopCallbackSlot;
+using ::sluice::execution::sender_adaptor_closure;
+using ::sluice::execution::ReadEnvSender;
+using ::sluice::execution::read_env;
 
 using ::sluice::execution::ExecutionCqDispatcher;
 using ::sluice::execution::ScheduleOpts;

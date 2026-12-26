@@ -4,6 +4,7 @@
 // - Zero-heap execution using CoroFramePool.
 
 #include <sluice/cxx/coro/schedulers.hpp>
+#include <sluice/execution.hpp>
 #include <sluice/execution_coro.hpp>
 
 #include <atomic>

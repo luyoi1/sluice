@@ -21,6 +21,7 @@ ALLOWED_STD_HEADERS = {
 ALLOWED_SLUICE_HEADERS = {
     "sluice/sluice_c.h",
     "sluice/cxx/coro.hpp",
+    "sluice/cxx/engine.hpp",
     "sluice/cxx/error.hpp",
     "sluice/cxx/expected.hpp",
     "sluice/cxx/span.hpp",
@@ -28,7 +29,7 @@ ALLOWED_SLUICE_HEADERS = {
     "sluice/cxx/gate.hpp",
     "sluice/cxx/cq.hpp",
     "sluice/cxx/group.hpp",
-    "sluice/execution.hpp",
+    "sluice/execution/core.hpp",
 }
 
 HEADER_RANK = {

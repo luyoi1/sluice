@@ -19,7 +19,7 @@
 #include <utility>
 
 #include <sluice/cxx/coro/task.hpp>
-#include <sluice/execution.hpp>
+#include <sluice/execution/core.hpp>
 
 namespace sluice {
 namespace execution {

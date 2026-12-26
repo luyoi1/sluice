@@ -217,6 +217,29 @@ if(SLUICE_BUILD_TESTS)
     set_tests_properties(test_micro_v140_numa_and_p2300 PROPERTIES LABELS "mod_micro" TIMEOUT 60)
     _sluice_micro_set_win_dll_path(test_micro_v140_numa_and_p2300)
 
+    # C++20 v1.7.0 P2300 MicroScheduler piped micro_bulk, per-iteration cancel, & zero-thread schedule_after/at
+    add_executable(test_micro_v170_p2300_ext tests/test_micro_v170_p2300_ext.cc)
+    target_link_libraries(test_micro_v170_p2300_ext PRIVATE Sluice::micro Sluice::execution Threads::Threads)
+    if(WIN32)
+        target_compile_definitions(test_micro_v170_p2300_ext PRIVATE
+            WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
+        )
+    endif()
+    set_target_properties(test_micro_v170_p2300_ext PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(DEFINED SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS)
+        target_compile_options(test_micro_v170_p2300_ext PRIVATE ${SLUICE_CXX_NOEXCEPT_COMPILE_OPTIONS})
+    else()
+        target_compile_options(test_micro_v170_p2300_ext PRIVATE ${_slc_micro_test_opts})
+    endif()
+    target_compile_definitions(test_micro_v170_p2300_ext PRIVATE SLUICE_CXX_FORBID_HEAP_ALLOC=1)
+    add_test(NAME test_micro_v170_p2300_ext COMMAND test_micro_v170_p2300_ext)
+    set_tests_properties(test_micro_v170_p2300_ext PROPERTIES LABELS "mod_micro" TIMEOUT 60)
+    _sluice_micro_set_win_dll_path(test_micro_v170_p2300_ext)
+
     # Negative-compile guard: WorkFn alignment > cxx::coro::kMaxFrameAlignment (64B)
     add_library(sluice_micro_coro_offload_align_neg OBJECT EXCLUDE_FROM_ALL
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_micro_coro_offload_align_neg.cc"

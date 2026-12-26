@@ -3,9 +3,9 @@
 //! `ShmShardedChannel<N>` fault isolation, and cross-language C++/Python/Rust
 //! large-tensor interop tests for `sluice-ipc`.
 
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, IntoRawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -15,9 +15,9 @@ use sluice_ipc::shm_slab::{
     SlabSlotState, BUF_DESC_FLAG_ARROW_IPC, BUF_DESC_FLAG_DLPACK_TENSOR, BUF_DESC_FLAG_READ_ONLY,
     SHM_BUF_DESC_BYTES, SHM_SLAB_HEADER_BYTES,
 };
-use sluice_ipc::{
-    recv_handshake, IpcConfig, IpcError, PeerRole, ShmRegion, ShmRing, ShmShardedChannel,
-};
+#[cfg(unix)]
+use sluice_ipc::{recv_handshake, ShmRegion};
+use sluice_ipc::{IpcConfig, IpcError, PeerRole, ShmRing, ShmShardedChannel};
 
 #[test]
 fn test_slab_wire_layout_and_desc_roundtrip() {
@@ -305,6 +305,7 @@ fn test_sharded_channel_round_robin_and_fault_isolation() {
 /// Cross-language C++/Python/Rust `ShmSlabPool` large-tensor interop echo harness.
 ///
 /// Activated when `SLUICE_IPC_SLAB_INTEROP_UDS` is provided by the integration runner.
+#[cfg(unix)]
 #[test]
 #[ignore = "invoked by cross-language C++/Python/Rust ShmSlabPool harness"]
 fn test_cross_language_slab_interop_peer() {

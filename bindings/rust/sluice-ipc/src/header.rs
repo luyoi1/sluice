@@ -29,6 +29,8 @@ pub const IPC_FLAG_SHARED_FUTEX: u32 = 1 << 1;
 pub const IPC_FLAG_PEER_LIVENESS: u32 = 1 << 2;
 /// Header flag: peer supports external `eventfd`/pipe wakeups (v1.2+).
 pub const IPC_FLAG_EVENTFD_WAKE: u32 = 1 << 3;
+/// Header flag: Linux `io_uring` futex wakeup support (v1.4+).
+pub const IPC_FLAG_URING_FUTEX: u32 = 1 << 4;
 
 /// Line 3 `liveness_flags` bit 0: producer OS PID registered.
 pub const LIVENESS_PRODUCER_REGISTERED: u32 = 1 << 0;

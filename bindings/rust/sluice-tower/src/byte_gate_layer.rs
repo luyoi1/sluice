@@ -1,5 +1,5 @@
 //! [`ByteGateLayer`] and [`ByteGateService`] Tower middleware backed by Sluice
-//! [`ByteGate`] and [`TokioCqDriver`].
+//! [`ByteGate`] and [`CqDriver`].
 
 use core::fmt;
 use core::future::Future;
@@ -7,8 +7,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
-use sluice::tokio_cq::TokioCqDriver;
-use sluice::{ByteGate, OwnedLease, SluiceError, TaskGroup, TokioOwnedGateFuture};
+use sluice::{ByteGate, CqDriver, CqOwnedGateFuture, OwnedLease, SluiceError, TaskGroup};
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -53,7 +52,7 @@ impl<E> From<SluiceError> for ByteGateError<E> {
 /// per-request Fast/Slow classification, priority queueing, and active deadlines.
 #[derive(Clone)]
 pub struct ByteGateLayer<C = FixedClassifier, R = PropagateError> {
-    pub(crate) driver: Arc<TokioCqDriver>,
+    pub(crate) driver: Arc<CqDriver>,
     pub(crate) gate: ByteGate,
     pub(crate) classifier: C,
     pub(crate) cancel_group: Option<TaskGroup>,
@@ -63,7 +62,7 @@ pub struct ByteGateLayer<C = FixedClassifier, R = PropagateError> {
 impl<C> ByteGateLayer<C, PropagateError> {
     /// Creates a new [`ByteGateLayer`] with a custom [`RequestClassifier`].
     #[inline]
-    pub fn new(driver: Arc<TokioCqDriver>, gate: ByteGate, classifier: C) -> Self {
+    pub fn new(driver: Arc<CqDriver>, gate: ByteGate, classifier: C) -> Self {
         Self {
             driver,
             gate,
@@ -114,7 +113,7 @@ impl<C, R> ByteGateLayer<C, R> {
 impl ByteGateLayer<FixedClassifier, PropagateError> {
     /// Creates a uniform Fast-lane [`ByteGateLayer`] charging `est_bytes` per request.
     #[inline]
-    pub fn uniform_fast(driver: Arc<TokioCqDriver>, gate: ByteGate, est_bytes: i64) -> Self {
+    pub fn uniform_fast(driver: Arc<CqDriver>, gate: ByteGate, est_bytes: i64) -> Self {
         Self::new(driver, gate, FixedClassifier::fast(est_bytes))
     }
 }
@@ -138,7 +137,7 @@ impl<S, C: Clone, R: Clone> Layer<S> for ByteGateLayer<C, R> {
 #[derive(Clone)]
 pub struct ByteGateService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
-    driver: Arc<TokioCqDriver>,
+    driver: Arc<CqDriver>,
     gate: ByteGate,
     classifier: C,
     cancel_group: Option<TaskGroup>,
@@ -169,7 +168,7 @@ impl<S, C, R> ByteGateService<S, C, R> {
 
 enum GateFutureState<S: Service<Req>, Req, R> {
     Acquiring {
-        acquire: TokioOwnedGateFuture,
+        acquire: CqOwnedGateFuture,
         service: S,
         req: Option<Req>,
         reject: R,
@@ -196,7 +195,7 @@ impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req, PropagateError> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
         //   are never structurally pinned, so transitioning to `Running` is sound.
         // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
         //   moved; setting `*state = Done` drops `inner` in place first.
@@ -256,7 +255,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `TokioOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
         //   are never structurally pinned, so transitioning to `Running` or `Done` is sound.
         // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
         //   moved; setting `*state = Done` drops `inner` in place first.

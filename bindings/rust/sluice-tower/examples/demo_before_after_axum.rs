@@ -4,7 +4,7 @@ use core::{future::Future, pin::Pin, task::{Context, Poll}};
 use std::sync::{atomic::{AtomicI64, Ordering}, Arc};
 use http::{Response, StatusCode};
 use http_body::{Body, Frame};
-use sluice::{tokio_cq::TokioCqDriver, ByteGate, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass};
+use sluice::{ByteGate, CqDriver, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass};
 use sluice_tower::{ByteGateLayer, ClassifierDecision, FnClassifier};
 use tokio::time::{sleep, Duration, Instant};
 use tower_layer::Layer;
@@ -98,7 +98,7 @@ async fn main() {
     let (b_cur, b_peak) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicI64::new(0)));
     let before = run_case(StreamSvc { cur: Arc::clone(&b_cur), peak: Arc::clone(&b_peak) }, b_cur, b_peak).await;
     let eng = Engine::new(EngineOptions { compute_threads: 2, ..Default::default() }).expect("engine");
-    let driver = Arc::new(TokioCqDriver::new(128).expect("driver"));
+    let driver = Arc::new(CqDriver::new(128).expect("driver"));
     let gate = ByteGate::new(&eng, GateOptions {
         total_bytes: BUDGET, fast_reserve_bytes: FAST_RESERVE, max_waiters_total: 2,
         deadline_mode: DeadlineMode::Active, ..Default::default()

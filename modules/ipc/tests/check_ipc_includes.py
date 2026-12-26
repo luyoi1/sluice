@@ -75,8 +75,46 @@ def main() -> int:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
 
-        for m in INCLUDE_RE.finditer(code):
-            inc = m.group(2)
+        usdt_guard_stack: list[bool] = []
+        for line in code.splitlines():
+            s = line.strip()
+            m_if = re.match(r"^#\s*if\b(.*)$", s)
+            if m_if:
+                cond = m_if.group(1)
+                usdt_guard_stack.append(
+                    bool(re.search(r"\bdefined\s*\(\s*SLUICE_ENABLE_USDT\s*\)", cond))
+                )
+                continue
+            m_ifdef = re.match(r"^#\s*ifdef\s+(\S+)", s)
+            if m_ifdef:
+                usdt_guard_stack.append(m_ifdef.group(1) == "SLUICE_ENABLE_USDT")
+                continue
+            if re.match(r"^#\s*ifndef\b", s):
+                usdt_guard_stack.append(False)
+                continue
+            m_elif = re.match(r"^#\s*elif\b(.*)$", s)
+            if m_elif:
+                if usdt_guard_stack:
+                    cond = m_elif.group(1)
+                    usdt_guard_stack[-1] = bool(
+                        re.search(r"\bdefined\s*\(\s*SLUICE_ENABLE_USDT\s*\)", cond)
+                    )
+                continue
+            if re.match(r"^#\s*else\b", s):
+                if usdt_guard_stack:
+                    usdt_guard_stack[-1] = False
+                continue
+            if re.match(r"^#\s*endif\b", s):
+                if usdt_guard_stack:
+                    usdt_guard_stack.pop()
+                continue
+
+            m_inc = INCLUDE_RE.match(line)
+            if not m_inc:
+                continue
+            inc = m_inc.group(2)
+            if inc == "sys/sdt.h" and rel == "sluice/ipc/shm_slab.hpp" and any(usdt_guard_stack):
+                continue
             if inc in ALLOWED_STD_HEADERS:
                 continue
             if inc in ALLOWED_SLUICE_HEADERS:

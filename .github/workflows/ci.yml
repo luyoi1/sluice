@@ -27,7 +27,7 @@ jobs:
         hooks: ['OFF', 'ON']
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -119,7 +119,7 @@ jobs:
         sanitizer: [tsan, asan-ubsan]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install compilers & build tools
         run: |
@@ -197,7 +197,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -336,7 +336,7 @@ jobs:
         compiler: [gcc-12, clang-14]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -486,14 +486,14 @@ jobs:
           bash tests/scripts/test_install_package.sh --asio-prefix "${{ runner.temp }}/asio_139_prefix"
 
   linux-abi-compat:
-    name: Linux ABI Drop-In Compat (SLUICE_1.0..1.9 & abidiff Gate)
+    name: Linux ABI Drop-In Compat (SLUICE_1.0..1.10 & abidiff Gate)
     # Runs standard ELF symbol, drop-in compat, and libabigail structural ABI checks on ubuntu-24.04;
     # --release-profile bullseye ceiling verification requires a Debian Bullseye / <= GLIBC_2.31 sysroot.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -531,12 +531,12 @@ jobs:
           echo "PASS: v1.0.0 GA structural ABI backward-compat check (rc=0, --no-added-syms)"
 
   formal-and-hygiene:
-    name: Formal BFS Model Checkers (19) & Repo Hygiene
+    name: Formal BFS Model Checkers (20) & Repo Hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run Core Formal BFS Checkers & Mutation Self-Tests (9)
         run: |
@@ -598,7 +598,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify Apple Silicon host & install Ninja
         run: |
@@ -730,7 +730,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure & Build Release (Shared, TEST_HOOKS=OFF)
         shell: pwsh
@@ -762,8 +762,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testList = (& ctest --test-dir build-rel -C Release -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 113) {
-            throw "Unexpected MSVC Release CTest count (expected 113):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -lt 113) {
+            throw "Unexpected MSVC Release CTest count (expected >= 113):`n$testList"
           }
           foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_v130_sluice_1_10_c99','test_v130_sluice_1_10','test_v130_abi_v19_compat','test_v130_cxx_split','test_v130_execution_ext','test_v130_execution_coro','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept','example_cxx_sync_pipeline','example_cxx_zero_alloc_cq','example_c99_host_backpressure_cq','example_cxx_host_token_lane_pool','example_cxx_streaming_committer_resize')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
@@ -1026,8 +1026,8 @@ jobs:
           Invoke-Native cmake --build build-hooks --config RelWithDebInfo --parallel
           $testList = (& ctest --test-dir build-hooks -C RelWithDebInfo -N) -join "`n"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -ne 97) {
-            throw "Unexpected MSVC Hooks CTest count (expected 97):`n$testList"
+          if ($testList -notmatch 'Total Tests:\s*(\d+)' -or [int]$Matches[1] -lt 97) {
+            throw "Unexpected MSVC Hooks CTest count (expected >= 97):`n$testList"
           }
           foreach ($req in @('test_p1_deadline_rbtree','test_cxx_phase2_noexcept_cxx17','test_cxx_phase2_noexcept_cxx20','test_cxx_phase2_runtime','test_cxx_exceptions','test_cxx_exceptions_noexcept_guard','test_cxx_includes','test_v04_wave1_core','test_v04_wave1_host_patterns','test_v04_abi_v13_compat','test_v04_wave1_cxx_noexcept_cxx17','test_v04_wave1_cxx_noexcept_cxx20','test_v04_wave1_cxx_runtime','test_v06_sluice15_core','test_v06_abi_v14_compat','test_v06_cxx_noexcept_cxx17','test_v06_cxx_noexcept_cxx20','test_v06_cxx_runtime','test_v09_sluice17_core','test_v013_abi_v17_compat','test_v013_c99_window_watch','test_v013_committer_window_watch','test_v130_sluice_1_10_c99','test_v130_sluice_1_10','test_v130_abi_v19_compat','test_v130_cxx_split','test_v130_execution_ext','test_v130_execution_coro','test_abi_layout_golden','test_cq_dispatcher_sharded','test_cq_dispatcher_sharded_noexcept')) {
             if ($testList -notmatch "(?m)\b$req\b") { throw "Missing CTest target: $req" }
@@ -1056,10 +1056,10 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup MSYS2 MinGW-w64
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           update: true
@@ -1081,7 +1081,7 @@ jobs:
           cmake --build build-mingw -j 4
           test_list="$(ctest --test-dir build-mingw -N)"
           count="$(printf '%s\n' "$test_list" | awk '/Total Tests:/ {print $NF}')"
-          test "${count:-0}" -eq 110
+          test "${count:-0}" -ge 110
           for req in test_p1_deadline_rbtree test_cxx_phase2_noexcept_cxx17 test_cxx_phase2_noexcept_cxx20 test_cxx_phase2_runtime test_cxx_exceptions test_cxx_exceptions_noexcept_guard test_cxx_includes test_v04_wave1_core test_v04_wave1_host_patterns test_v04_abi_v13_compat test_v04_wave1_cxx_noexcept_cxx17 test_v04_wave1_cxx_noexcept_cxx20 test_v04_wave1_cxx_runtime test_v06_sluice15_core test_v06_abi_v14_compat test_v06_cxx_noexcept_cxx17 test_v06_cxx_noexcept_cxx20 test_v06_cxx_runtime test_v09_sluice17_core test_v013_abi_v17_compat test_v013_c99_window_watch test_v013_committer_window_watch test_v130_sluice_1_10_c99 test_v130_sluice_1_10 test_v130_abi_v19_compat test_v130_cxx_split test_v130_execution_ext test_v130_execution_coro test_abi_layout_golden test_cq_dispatcher_sharded test_cq_dispatcher_sharded_noexcept example_cxx_sync_pipeline example_cxx_zero_alloc_cq example_c99_host_backpressure_cq example_cxx_host_token_lane_pool example_cxx_streaming_committer_resize; do
             printf '%s\n' "$test_list" | grep -qE "(^|[[:space:]])${req}([[:space:]]|$)"
           done

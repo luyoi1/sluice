@@ -14,7 +14,6 @@ use sluice::{
     ByteGate, DeadlineMode, Engine, EngineOptions, GateOptions, LaneClass, LaneOptions, TokenLane,
 };
 use sluice_tower::{ByteGateLayer, ClassifierDecision, FnClassifier, TokenLaneLayer};
-use tower_layer::Layer;
 use tower_service::Service;
 
 fn classify_http(req: &Request<Body>) -> ClassifierDecision {
@@ -80,21 +79,40 @@ async fn main() {
             }),
         );
 
-    let gate_layer = ByteGateLayer::new(Arc::clone(&driver), gate, FnClassifier(classify_http));
-    let lane_layer = TokenLaneLayer::new(Arc::clone(&driver), lane, FnClassifier(classify_http));
-    let mut svc = lane_layer.layer(gate_layer.layer(app));
+    let reject_response = |err: sluice::SluiceError| {
+        let status = if err.is_deadline_exceeded() {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        axum::http::Response::builder()
+            .status(status)
+            .body(Body::from(err.to_string()))
+            .expect("reject response")
+    };
+
+    let gate_layer = ByteGateLayer::new(Arc::clone(&driver), gate, FnClassifier(classify_http))
+        .on_reject(reject_response);
+    let lane_layer = TokenLaneLayer::new(Arc::clone(&driver), lane, FnClassifier(classify_http))
+        .on_reject(reject_response);
+
+    #[cfg(feature = "http-body")]
+    let mut svc = app
+        .layer(gate_layer.track_response_body())
+        .layer(lane_layer.track_response_body());
+    #[cfg(not(feature = "http-body"))]
+    let mut svc = app.layer(gate_layer).layer(lane_layer);
 
     let req = Request::builder()
         .uri("/fast")
         .body(Body::empty())
         .expect("request");
-    let resp = svc.call(req).await.expect("fast response");
+    let resp = svc.call(req).await.expect("infallible response");
     assert_eq!(resp.status(), StatusCode::OK);
     println!("Axum mixed workload smoke check passed: {}", resp.status());
 
+    drop(resp);
     drop(svc);
-    drop(lane_layer);
-    drop(gate_layer);
     Arc::try_unwrap(driver)
         .ok()
         .expect("unique driver")

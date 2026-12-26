@@ -114,8 +114,46 @@ def main() -> int:
                 errors.append(f"{rel}: forbidden keyword '{kw}' found")
 
         deps: list[str] = []
-        for m in INCLUDE_RE.finditer(raw):
-            inc = m.group(1).strip()
+        usdt_guard_stack: list[bool] = []
+        for line in strip_comments_and_strings(raw).splitlines():
+            s = line.strip()
+            m_if = re.match(r"^#\s*if\b(.*)$", s)
+            if m_if:
+                cond = m_if.group(1)
+                usdt_guard_stack.append(
+                    bool(re.search(r"\bdefined\s*\(\s*SLUICE_ENABLE_USDT\s*\)", cond))
+                )
+                continue
+            m_ifdef = re.match(r"^#\s*ifdef\s+(\S+)", s)
+            if m_ifdef:
+                usdt_guard_stack.append(m_ifdef.group(1) == "SLUICE_ENABLE_USDT")
+                continue
+            if re.match(r"^#\s*ifndef\b", s):
+                usdt_guard_stack.append(False)
+                continue
+            m_elif = re.match(r"^#\s*elif\b(.*)$", s)
+            if m_elif:
+                if usdt_guard_stack:
+                    cond = m_elif.group(1)
+                    usdt_guard_stack[-1] = bool(
+                        re.search(r"\bdefined\s*\(\s*SLUICE_ENABLE_USDT\s*\)", cond)
+                    )
+                continue
+            if re.match(r"^#\s*else\b", s):
+                if usdt_guard_stack:
+                    usdt_guard_stack[-1] = False
+                continue
+            if re.match(r"^#\s*endif\b", s):
+                if usdt_guard_stack:
+                    usdt_guard_stack.pop()
+                continue
+
+            m_inc = INCLUDE_RE.match(line)
+            if not m_inc:
+                continue
+            inc = m_inc.group(1).strip()
+            if inc == "sys/sdt.h" and rel == "sluice/control/detail.hpp" and any(usdt_guard_stack):
+                continue
             if inc in FORBIDDEN_HEADERS_EXACT or any(inc.startswith(p) for p in FORBIDDEN_PREFIXES):
                 errors.append(f"{rel}: forbidden include <{inc}>")
                 continue

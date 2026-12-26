@@ -1,6 +1,6 @@
 //! Safe RAII, `Pin<OpFuture>`, and optional cross-platform Tokio CQ bindings for Sluice.
 
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod committer_raw;
 pub mod error;

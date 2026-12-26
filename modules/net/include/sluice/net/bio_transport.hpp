@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -70,8 +71,19 @@ concept BioCodec = requires(
 
 /**
  * Zero-dependency Memory-BIO transport adapter over any AsyncByteStream.
- * Drives user-supplied BioCodec with stack/member-bounded staging buffers (0 heap
- * allocations on hot path, -fno-exceptions -fno-rtti clean).
+ * Drives user-supplied BioCodec with member-bounded staging buffers (0 heap
+ * allocations on hot path, 0 multi-KiB coroutine-frame buffers,
+ * -fno-exceptions -fno-rtti clean).
+ *
+ * Concurrency & lifetime contract:
+ * - Single-owner full-duplex: at most one in-flight async_read and one in-flight
+ *   async_write* concurrently on the single reactor thread.
+ * - Address stability: the BioTransportAdapter instance MUST remain at a fixed
+ *   memory address while any async_* operation is suspended (tx_stage_ and
+ *   rx_stage_ are member buffers referenced across suspension points).
+ * - Handshake before concurrent full-duplex: callers MUST complete an explicit
+ *   co_await async_handshake() before issuing concurrent async_read and
+ *   async_write* operations (do not race un-handshaked concurrent read/write).
  *
  * Ciphertext zero-loss invariant:
  * Residual ciphertext in tx_stage_[tx_off_..tx_len_] from a partial write or EAGAIN
@@ -213,7 +225,6 @@ public:
         if (!valid()) {
             co_return cxx::Error::invalid_arg;
         }
-        std::byte rx_stage[StageBytes]{};
         while (codec_->needs_handshake()) {
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
@@ -230,7 +241,7 @@ public:
                 break;
             }
             if (step->want_read) {
-                auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage, StageBytes), cancel);
+                auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage_, StageBytes), cancel);
                 if (!rr) {
                     co_return rr.error();
                 }
@@ -240,7 +251,7 @@ public:
                 std::size_t fed = 0u;
                 while (fed < *rr) {
                     auto fr = codec_->feed_ciphertext(
-                        cxx::Span<const std::byte>(rx_stage + fed, *rr - fed));
+                        cxx::Span<const std::byte>(rx_stage_ + fed, *rr - fed));
                     if (!fr) {
                         co_return fr.error();
                     }
@@ -271,7 +282,6 @@ public:
                 co_return hs.error();
             }
         }
-        std::byte rx_stage[StageBytes]{};
         for (;;) {
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
@@ -289,7 +299,7 @@ public:
             if (dr->bytes > 0u || dr->eof) {
                 co_return dr->bytes;
             }
-            auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage, StageBytes), cancel);
+            auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage_, StageBytes), cancel);
             if (!rr) {
                 co_return rr.error();
             }
@@ -299,7 +309,7 @@ public:
             std::size_t fed = 0u;
             while (fed < *rr) {
                 auto fr = codec_->feed_ciphertext(
-                    cxx::Span<const std::byte>(rx_stage + fed, *rr - fed));
+                    cxx::Span<const std::byte>(rx_stage_ + fed, *rr - fed));
                 if (!fr) {
                     co_return fr.error();
                 }
@@ -373,24 +383,58 @@ public:
         std::allocator_arg_t, Arena& arena,
         cxx::Span<const IoVec> iovs,
         cxx::coro::CancelToken cancel = {}) noexcept {
-        std::size_t total = 0u;
-        for (std::size_t i = 0u; i < iovs.size(); ++i) {
-            if (iovs[i].len == 0u) {
-                continue;
-            }
-            auto wr = co_await async_write(
-                std::allocator_arg, arena,
-                cxx::Span<const std::byte>(static_cast<const std::byte*>(iovs[i].base), iovs[i].len),
-                cancel);
-            if (!wr) {
-                co_return wr.error();
-            }
-            total += *wr;
-            if (*wr < iovs[i].len) {
-                break;
+        if (!valid() || !validate_iovs(iovs)) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t idx = 0u;
+        std::size_t off = 0u;
+        skip_empty_iovs(iovs, idx, off);
+        if (idx >= iovs.size()) {
+            co_return std::size_t{0u};
+        }
+        if (codec_->needs_handshake()) {
+            auto hs = co_await async_handshake(std::allocator_arg, arena, cancel);
+            if (!hs) {
+                co_return hs.error();
             }
         }
-        co_return total;
+        if (cancel.valid() && cancel.is_cancelled()) {
+            co_return cancel.reason();
+        }
+        const std::size_t rem = iovs[idx].len - off;
+        if (!has_multiple_nonempty_iovs(iovs, idx) || rem >= StageBytes) {
+            co_return co_await async_write(
+                std::allocator_arg, arena,
+                cxx::Span<const std::byte>(
+                    static_cast<const std::byte*>(iovs[idx].base) + off, rem),
+                cancel);
+        }
+        const cxx::Status pre_fl = co_await async_flush_pending(std::allocator_arg, arena, cancel);
+        if (!pre_fl) {
+            co_return pre_fl.error();
+        }
+        const std::size_t coalesced = fill_coalesced_tx_stage(iovs, idx, off);
+        auto er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, coalesced));
+        if (!er) {
+            co_return er.error();
+        }
+        if (er->bytes == 0u && er->want_write) {
+            const cxx::Status retry_fl = co_await async_flush_pending(
+                std::allocator_arg, arena, cancel);
+            if (!retry_fl) {
+                co_return retry_fl.error();
+            }
+            const std::size_t refilled = fill_coalesced_tx_stage(iovs, idx, off);
+            er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, refilled));
+            if (!er) {
+                co_return er.error();
+            }
+        }
+        const cxx::Status post_fl = co_await async_flush_pending(std::allocator_arg, arena, cancel);
+        if (!post_fl) {
+            co_return post_fl.error();
+        }
+        co_return er->bytes;
     }
 
     template <typename Arena>
@@ -398,19 +442,73 @@ public:
         std::allocator_arg_t, Arena& arena,
         cxx::Span<const IoVec> iovs,
         cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || !validate_iovs(iovs)) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t idx = 0u;
+        std::size_t off = 0u;
+        skip_empty_iovs(iovs, idx, off);
+        if (idx >= iovs.size()) {
+            co_return std::size_t{0u};
+        }
+        if (codec_->needs_handshake()) {
+            auto hs = co_await async_handshake(std::allocator_arg, arena, cancel);
+            if (!hs) {
+                co_return hs.error();
+            }
+        }
         std::size_t total = 0u;
-        for (std::size_t i = 0u; i < iovs.size(); ++i) {
-            if (iovs[i].len == 0u) {
-                continue;
+        while (idx < iovs.size()) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
             }
-            auto wr = co_await async_write_all(
-                std::allocator_arg, arena,
-                cxx::Span<const std::byte>(static_cast<const std::byte*>(iovs[i].base), iovs[i].len),
-                cancel);
-            if (!wr) {
-                co_return wr.error();
+            std::size_t written = 0u;
+            const std::size_t rem = iovs[idx].len - off;
+            if (!has_multiple_nonempty_iovs(iovs, idx) || rem >= StageBytes) {
+                auto wr = co_await async_write(
+                    std::allocator_arg, arena,
+                    cxx::Span<const std::byte>(
+                        static_cast<const std::byte*>(iovs[idx].base) + off, rem),
+                    cancel);
+                if (!wr) {
+                    co_return wr.error();
+                }
+                written = *wr;
+            } else {
+                const cxx::Status pre_fl = co_await async_flush_pending(
+                    std::allocator_arg, arena, cancel);
+                if (!pre_fl) {
+                    co_return pre_fl.error();
+                }
+                const std::size_t coalesced = fill_coalesced_tx_stage(iovs, idx, off);
+                auto er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, coalesced));
+                if (!er) {
+                    co_return er.error();
+                }
+                if (er->bytes == 0u && er->want_write) {
+                    const cxx::Status retry_fl = co_await async_flush_pending(
+                        std::allocator_arg, arena, cancel);
+                    if (!retry_fl) {
+                        co_return retry_fl.error();
+                    }
+                    const std::size_t refilled = fill_coalesced_tx_stage(iovs, idx, off);
+                    er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, refilled));
+                    if (!er) {
+                        co_return er.error();
+                    }
+                }
+                const cxx::Status post_fl = co_await async_flush_pending(
+                    std::allocator_arg, arena, cancel);
+                if (!post_fl) {
+                    co_return post_fl.error();
+                }
+                written = er->bytes;
             }
-            total += *wr;
+            if (written == 0u) {
+                co_return cxx::Error::cancelled;
+            }
+            total += written;
+            advance_iov_cursor(iovs, idx, off, written);
         }
         co_return total;
     }
@@ -429,7 +527,6 @@ public:
         if (!valid()) {
             co_return cxx::Error::invalid_arg;
         }
-        std::byte rx_stage[StageBytes]{};
         while (codec_->needs_handshake()) {
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
@@ -446,7 +543,7 @@ public:
                 break;
             }
             if (step->want_read) {
-                auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage, StageBytes), cancel);
+                auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage_, StageBytes), cancel);
                 if (!rr) {
                     co_return rr.error();
                 }
@@ -456,7 +553,7 @@ public:
                 std::size_t fed = 0u;
                 while (fed < *rr) {
                     auto fr = codec_->feed_ciphertext(
-                        cxx::Span<const std::byte>(rx_stage + fed, *rr - fed));
+                        cxx::Span<const std::byte>(rx_stage_ + fed, *rr - fed));
                     if (!fr) {
                         co_return fr.error();
                     }
@@ -485,7 +582,6 @@ public:
                 co_return hs.error();
             }
         }
-        std::byte rx_stage[StageBytes]{};
         for (;;) {
             if (cancel.valid() && cancel.is_cancelled()) {
                 co_return cancel.reason();
@@ -503,7 +599,7 @@ public:
             if (dr->bytes > 0u || dr->eof) {
                 co_return dr->bytes;
             }
-            auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage, StageBytes), cancel);
+            auto rr = co_await stream_->async_read(cxx::Span<std::byte>(rx_stage_, StageBytes), cancel);
             if (!rr) {
                 co_return rr.error();
             }
@@ -513,7 +609,7 @@ public:
             std::size_t fed = 0u;
             while (fed < *rr) {
                 auto fr = codec_->feed_ciphertext(
-                    cxx::Span<const std::byte>(rx_stage + fed, *rr - fed));
+                    cxx::Span<const std::byte>(rx_stage_ + fed, *rr - fed));
                 if (!fr) {
                     co_return fr.error();
                 }
@@ -581,46 +677,207 @@ public:
     [[nodiscard]] cxx::coro::ExpectedTask<std::size_t> async_writev(
         cxx::Span<const IoVec> iovs,
         cxx::coro::CancelToken cancel = {}) noexcept {
-        std::size_t total = 0u;
-        for (std::size_t i = 0u; i < iovs.size(); ++i) {
-            if (iovs[i].len == 0u) {
-                continue;
-            }
-            auto wr = co_await async_write(
-                cxx::Span<const std::byte>(static_cast<const std::byte*>(iovs[i].base), iovs[i].len),
-                cancel);
-            if (!wr) {
-                co_return wr.error();
-            }
-            total += *wr;
-            if (*wr < iovs[i].len) {
-                break;
+        if (!valid() || !validate_iovs(iovs)) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t idx = 0u;
+        std::size_t off = 0u;
+        skip_empty_iovs(iovs, idx, off);
+        if (idx >= iovs.size()) {
+            co_return std::size_t{0u};
+        }
+        if (codec_->needs_handshake()) {
+            auto hs = co_await async_handshake(cancel);
+            if (!hs) {
+                co_return hs.error();
             }
         }
-        co_return total;
+        if (cancel.valid() && cancel.is_cancelled()) {
+            co_return cancel.reason();
+        }
+        const std::size_t rem = iovs[idx].len - off;
+        if (!has_multiple_nonempty_iovs(iovs, idx) || rem >= StageBytes) {
+            co_return co_await async_write(
+                cxx::Span<const std::byte>(
+                    static_cast<const std::byte*>(iovs[idx].base) + off, rem),
+                cancel);
+        }
+        const cxx::Status pre_fl = co_await async_flush_pending(cancel);
+        if (!pre_fl) {
+            co_return pre_fl.error();
+        }
+        const std::size_t coalesced = fill_coalesced_tx_stage(iovs, idx, off);
+        auto er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, coalesced));
+        if (!er) {
+            co_return er.error();
+        }
+        if (er->bytes == 0u && er->want_write) {
+            const cxx::Status retry_fl = co_await async_flush_pending(cancel);
+            if (!retry_fl) {
+                co_return retry_fl.error();
+            }
+            const std::size_t refilled = fill_coalesced_tx_stage(iovs, idx, off);
+            er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, refilled));
+            if (!er) {
+                co_return er.error();
+            }
+        }
+        const cxx::Status post_fl = co_await async_flush_pending(cancel);
+        if (!post_fl) {
+            co_return post_fl.error();
+        }
+        co_return er->bytes;
     }
 
     [[nodiscard]] cxx::coro::ExpectedTask<std::size_t> async_writev_all(
         cxx::Span<const IoVec> iovs,
         cxx::coro::CancelToken cancel = {}) noexcept {
+        if (!valid() || !validate_iovs(iovs)) {
+            co_return cxx::Error::invalid_arg;
+        }
+        std::size_t idx = 0u;
+        std::size_t off = 0u;
+        skip_empty_iovs(iovs, idx, off);
+        if (idx >= iovs.size()) {
+            co_return std::size_t{0u};
+        }
+        if (codec_->needs_handshake()) {
+            auto hs = co_await async_handshake(cancel);
+            if (!hs) {
+                co_return hs.error();
+            }
+        }
         std::size_t total = 0u;
-        for (std::size_t i = 0u; i < iovs.size(); ++i) {
-            if (iovs[i].len == 0u) {
-                continue;
+        while (idx < iovs.size()) {
+            if (cancel.valid() && cancel.is_cancelled()) {
+                co_return cancel.reason();
             }
-            auto wr = co_await async_write_all(
-                cxx::Span<const std::byte>(static_cast<const std::byte*>(iovs[i].base), iovs[i].len),
-                cancel);
-            if (!wr) {
-                co_return wr.error();
+            std::size_t written = 0u;
+            const std::size_t rem = iovs[idx].len - off;
+            if (!has_multiple_nonempty_iovs(iovs, idx) || rem >= StageBytes) {
+                auto wr = co_await async_write(
+                    cxx::Span<const std::byte>(
+                        static_cast<const std::byte*>(iovs[idx].base) + off, rem),
+                    cancel);
+                if (!wr) {
+                    co_return wr.error();
+                }
+                written = *wr;
+            } else {
+                const cxx::Status pre_fl = co_await async_flush_pending(cancel);
+                if (!pre_fl) {
+                    co_return pre_fl.error();
+                }
+                const std::size_t coalesced = fill_coalesced_tx_stage(iovs, idx, off);
+                auto er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, coalesced));
+                if (!er) {
+                    co_return er.error();
+                }
+                if (er->bytes == 0u && er->want_write) {
+                    const cxx::Status retry_fl = co_await async_flush_pending(cancel);
+                    if (!retry_fl) {
+                        co_return retry_fl.error();
+                    }
+                    const std::size_t refilled = fill_coalesced_tx_stage(iovs, idx, off);
+                    er = codec_->encrypt_write(cxx::Span<const std::byte>(tx_stage_, refilled));
+                    if (!er) {
+                        co_return er.error();
+                    }
+                }
+                const cxx::Status post_fl = co_await async_flush_pending(cancel);
+                if (!post_fl) {
+                    co_return post_fl.error();
+                }
+                written = er->bytes;
             }
-            total += *wr;
+            if (written == 0u) {
+                co_return cxx::Error::cancelled;
+            }
+            total += written;
+            advance_iov_cursor(iovs, idx, off, written);
         }
         co_return total;
     }
 #endif
 
 private:
+    [[nodiscard]] static bool validate_iovs(cxx::Span<const IoVec> iovs) noexcept {
+        for (std::size_t i = 0u; i < iovs.size(); ++i) {
+            if (iovs[i].len > 0u && iovs[i].base == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void skip_empty_iovs(
+        cxx::Span<const IoVec> iovs, std::size_t& idx, std::size_t& off) noexcept {
+        while (idx < iovs.size() && off >= iovs[idx].len) {
+            ++idx;
+            off = 0u;
+        }
+    }
+
+    static void advance_iov_cursor(
+        cxx::Span<const IoVec> iovs, std::size_t& idx, std::size_t& off, std::size_t n) noexcept {
+        while (n > 0u && idx < iovs.size()) {
+            const std::size_t rem = (off < iovs[idx].len) ? (iovs[idx].len - off) : 0u;
+            if (rem == 0u) {
+                ++idx;
+                off = 0u;
+                continue;
+            }
+            if (n < rem) {
+                off += n;
+                n = 0u;
+            } else {
+                n -= rem;
+                ++idx;
+                off = 0u;
+            }
+        }
+        skip_empty_iovs(iovs, idx, off);
+    }
+
+    [[nodiscard]] static bool has_multiple_nonempty_iovs(
+        cxx::Span<const IoVec> iovs, std::size_t idx) noexcept {
+        for (std::size_t i = idx + 1u; i < iovs.size(); ++i) {
+            if (iovs[i].len > 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::size_t fill_coalesced_tx_stage(
+        cxx::Span<const IoVec> iovs, std::size_t idx, std::size_t off) noexcept {
+        std::size_t coalesced = 0u;
+        std::size_t cur_idx = idx;
+        std::size_t cur_off = off;
+        while (cur_idx < iovs.size() && coalesced < StageBytes) {
+            const std::size_t len = iovs[cur_idx].len;
+            if (cur_off >= len) {
+                ++cur_idx;
+                cur_off = 0u;
+                continue;
+            }
+            const std::size_t rem = len - cur_off;
+            const std::size_t space = StageBytes - coalesced;
+            const std::size_t take = (rem < space) ? rem : space;
+            if (take > 0u) {
+                std::memcpy(tx_stage_ + coalesced,
+                            static_cast<const std::byte*>(iovs[cur_idx].base) + cur_off,
+                            take);
+                coalesced += take;
+            }
+            cur_off += take;
+            if (cur_off >= len) {
+                ++cur_idx;
+                cur_off = 0u;
+            }
+        }
+        return coalesced;
+    }
     cxx::Status try_flush_pending() noexcept {
         for (;;) {
             if (tx_off_ < tx_len_) {
@@ -720,6 +977,7 @@ private:
     UnderlyingStream* stream_ = nullptr;
     Codec*            codec_ = nullptr;
     std::byte         tx_stage_[StageBytes]{};
+    std::byte         rx_stage_[StageBytes]{};
     std::size_t       tx_off_ = 0u;
     std::size_t       tx_len_ = 0u;
     bool              shutdown_pending_ = false;

@@ -1,6 +1,6 @@
 # Sluice
 
-> **`v1.4.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.1` 39-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
+> **`v1.4.1`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.1` 39-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
 
 **Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`, 102 versioned `SLUICE_1.0`..`1.10` exports) and a modular header-only C++17/20/23 API (`Sluice::cxx` / `<sluice/cxx.hpp>`, `Sluice::cxx_coro` / `<sluice/cxx/coro.hpp>` + 8 split `cxx/coro/*.hpp` headers, and `Sluice::execution` / `<sluice/execution.hpp>` + `<sluice/execution_coro.hpp>`, 26 exception-free/RTTI-free core headers + 2 independent opt-in exception headers `<sluice/cxx/exceptions.hpp>` and `<sluice/cxx/coro_exceptions.hpp>`, plus optional `-DSLUICE_BUILD_CXX_MODULES=ON` C++20 Named Modules), alongside an optional Standalone Asio adapter (`Sluice::asio` / `<sluice/asio.hpp>` + 5 split `asio/*.hpp` headers, `SLUICE_1.0`–`1.10` with zero `1.0` symbol creep), six opt-in system modules (`telemetry`, `micro`, `net`, `coro_ext`, `control`, `ipc`), opt-in Python & Rust bindings (`bindings/python/`, `bindings/rust/` incl. `sluice-tower`), and the 100%-compatible legacy wrapper (`Sluice::sluice` / `<sluice/sluice.hpp>`).
 
@@ -144,17 +144,18 @@ Or pull directly via CMake `FetchContent` (or `CPMAddPackage`) with zero externa
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.4.0)
+FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.4.1)
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
 target_link_libraries(my_target PRIVATE Sluice::cxx) # add Sluice::micro / Sluice::net / Sluice::ipc as needed
 ```
 
-Additional packaging & language-ecosystem entry points:
-- **Bazel (BCR)**: [`MODULE.bazel`](MODULE.bazel) & [`BUILD.bazel`](BUILD.bazel) (`bazel_dep(name = "sluice", version = "1.4.0")` — zero third-party deps, Core + 6 opt-in modules).
-- **vcpkg / Conan 2 / Nix / Homebrew**: [`packaging/vcpkg/`](packaging/vcpkg/), [`packaging/conan/`](packaging/conan/), [`packaging/nix/flake.nix`](packaging/nix/flake.nix) (`nix build github:luyoi1/sluice/v1.4.0`), and [`packaging/homebrew/sluice.rb`](packaging/homebrew/sluice.rb).
-- **Python (`sluice-runtime`, PyPI)**: `pip install sluice-runtime` (CPython 3.10–3.14 & 3.13t/3.14t free-threaded, incl. `ShmSlabPool` / Arrow / DLPack zero-copy `sluice.ipc`, `anyio`, PEP 734 subinterpreters, and 3.15 `abi3t` guard; see [`bindings/python/README.md`](bindings/python/README.md)).
-- **Rust (`sluice`, `sluice-ipc`, `sluice-tower`, `sluice-sys`, crates.io)**: `cargo add sluice` / `cargo add sluice-ipc` / `cargo add sluice-tower` (`SLUICE_LIB_DIR`, `pkg-config`, or `--features vendored` + runtime-agnostic `CqReactor` / `--features tokio`; see [`bindings/rust/sluice/README.md`](bindings/rust/sluice/README.md)).
+Additional packaging & language-ecosystem entry points (source/local recipes; external package registries not yet published):
+- **Bazel (in-repo / Git override; not yet on BCR)**: [`MODULE.bazel`](MODULE.bazel) & [`BUILD.bazel`](BUILD.bazel) — zero third-party deps, Core + 6 opt-in modules.
+- **Nix Flake**: root [`flake.nix`](flake.nix) (`nix build github:luyoi1/sluice` / `.#sluice-full`; synced mirror at [`packaging/nix/flake.nix`](packaging/nix/flake.nix)).
+- **Python (local source wheel; not yet on PyPI)**: `pip install ./bindings/python` (CPython 3.10–3.14 & 3.13t/3.14t free-threaded, bundling all 4 extensions `_sluice_ext` / `_ipc_ext` / `_control_ext` / `_telemetry_ext`, `ShmSlabPool` / Arrow / DLPack zero-copy `sluice.ipc`, `anyio`, PEP 734 subinterpreters, and 3.15 `abi3t` guard; see [`bindings/python/README.md`](bindings/python/README.md)).
+- **Rust (git/path workspace crates; not yet on crates.io)**: `bindings/rust/` (`sluice`, `sluice-ipc`, `sluice-tower`, `sluice-sys` — supports `SLUICE_LIB_DIR`, `pkg-config`, or `--features vendored` + runtime-agnostic `CqReactor` / `--features tokio`; see [`bindings/rust/sluice/README.md`](bindings/rust/sluice/README.md)).
+- **vcpkg / Conan 2 / Homebrew (in-repo local recipes)**: [`packaging/vcpkg/`](packaging/vcpkg/), [`packaging/conan/`](packaging/conan/), and [`packaging/homebrew/sluice.rb`](packaging/homebrew/sluice.rb) for local overlay/formula builds.
 
 Runnable examples under `examples/`:
 - `examples/c99_gate_lane_committer.c` — Pure C99 `ByteGate -> ResourceLane -> OrderedCommitter` pipeline with `SLUICE_1.1` stats.

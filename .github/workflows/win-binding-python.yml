@@ -5,6 +5,9 @@ on:
     branches: [main, 'release/v*']
     paths:
       - 'bindings/python/**'
+      - 'modules/ipc/**'
+      - 'modules/control/**'
+      - 'modules/telemetry/**'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'include/**'
@@ -15,6 +18,9 @@ on:
     branches: [main, 'release/v*']
     paths:
       - 'bindings/python/**'
+      - 'modules/ipc/**'
+      - 'modules/control/**'
+      - 'modules/telemetry/**'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'include/**'
@@ -37,9 +43,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build & Install Core Sluice (Release Shared)
+      - name: Build & Install Core Sluice + Python Modules (Release Shared)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -48,7 +54,10 @@ jobs:
             -DSLUICE_BUILD_TESTS=OFF `
             -DSLUICE_BUILD_EXAMPLES=OFF `
             -DSLUICE_BUILD_BENCHMARKS=OFF `
-            -DSLUICE_ENABLE_TEST_HOOKS=OFF
+            -DSLUICE_ENABLE_TEST_HOOKS=OFF `
+            -DSLUICE_BUILD_MODULE_IPC=ON `
+            -DSLUICE_BUILD_MODULE_CONTROL=ON `
+            -DSLUICE_BUILD_MODULE_TELEMETRY=ON
           if ($LASTEXITCODE -ne 0) { throw "Core configure failed (exit $LASTEXITCODE)" }
           & cmake --build build-core --config Release --parallel
           if ($LASTEXITCODE -ne 0) { throw "Core build failed (exit $LASTEXITCODE)" }
@@ -56,7 +65,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Core install failed (exit $LASTEXITCODE)" }
 
       - name: Upload Core Sluice Install Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sluice-core-win-x64-msvc-release
           path: install-core
@@ -71,19 +80,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.12', '3.13', '3.13t']
+        python-version: ['3.12', '3.13', '3.13t', '3.14', '3.14t']
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download Core Sluice Install Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sluice-core-win-x64-msvc-release
           path: install-core
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -95,9 +104,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -c "import sys, sysconfig; print(sys.executable); print(sys.version); print('Py_GIL_DISABLED=', sysconfig.get_config_var('Py_GIL_DISABLED')); print('_is_gil_enabled=', sys._is_gil_enabled() if hasattr(sys, '_is_gil_enabled') else 'N/A')"
           if ($LASTEXITCODE -ne 0) { throw "Python probe failed" }
-          if ($env:PY_VER -eq '3.13t') {
-            python -c "import sys; assert not sys._is_gil_enabled(), 'expected GIL disabled on 3.13t'"
-            if ($LASTEXITCODE -ne 0) { throw "Expected GIL disabled on 3.13t" }
+          if ($env:PY_VER -like '*t') {
+            python -c "import sys; assert not sys._is_gil_enabled(), 'expected GIL disabled on free-threaded build'"
+            if ($LASTEXITCODE -ne 0) { throw "Expected GIL disabled on $($env:PY_VER)" }
           }
 
       - name: Configure, Build & Run Standalone CTest (binding_python)
@@ -116,6 +125,9 @@ jobs:
             "-DPython3_EXECUTABLE=$pyExe" `
             "-DCMAKE_PREFIX_PATH=$corePrefix" `
             "-DSLUICE_ROOT=$noCoreSrc" `
+            -DSLUICE_BUILD_PYTHON_IPC=ON `
+            -DSLUICE_BUILD_PYTHON_CONTROL=ON `
+            -DSLUICE_BUILD_PYTHON_TELEMETRY=ON `
             -DBUILD_TESTING=ON
           if ($LASTEXITCODE -ne 0) { throw "Python binding configure failed (exit $LASTEXITCODE)" }
           if (Test-Path "build-py/sluice_core") {
@@ -146,6 +158,9 @@ jobs:
           $repoRoot = (Get-Location).Path
           $env:PYTHONPATH = $stageDir
           $env:SLUICE_REPO_ROOT = $repoRoot
+          $env:SLUICE_EXPECT_IPC_EXT = '1'
+          $env:SLUICE_EXPECT_CONTROL_EXT = '1'
+          $env:SLUICE_EXPECT_TELEMETRY_EXT = '1'
 
           # Restrict PATH to System32/Windows so import succeeds only using build-py's staged
           # sluice.dll (never masked by install-core/bin or any other directory on PATH).
@@ -153,25 +168,20 @@ jobs:
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 
-            & $pyExe -W error -c "import ctypes, os, sluice; k32 = ctypes.WinDLL('kernel32', use_last_error=True); k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]; k32.GetModuleHandleW.restype = ctypes.c_void_p; k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]; k32.GetModuleFileNameW.restype = ctypes.c_uint32; h = k32.GetModuleHandleW('sluice.dll'); assert h, 'sluice.dll not loaded'; buf = ctypes.create_unicode_buffer(4096); n = k32.GetModuleFileNameW(h, buf, len(buf)); assert 0 < n < len(buf), 'GetModuleFileNameW failed'; actual = os.path.normcase(os.path.realpath(buf.value)); expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(sluice.__file__), 'sluice.dll'))); assert actual == expected, f'DLL path mismatch: actual={actual} expected={expected}'; print('Staged sluice.dll verified:', buf.value)"
+            & $pyExe -W error -c "import ctypes, os, sluice; k32 = ctypes.WinDLL('kernel32', use_last_error=True); k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]; k32.GetModuleHandleW.restype = ctypes.c_void_p; k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]; k32.GetModuleFileNameW.restype = ctypes.c_uint32; h = k32.GetModuleHandleW('sluice.dll'); assert h, 'sluice.dll not loaded'; buf = ctypes.create_unicode_buffer(4096); n = k32.GetModuleFileNameW(h, buf, len(buf)); assert 0 < n < len(buf), 'GetModuleFileNameW failed'; actual = os.path.normcase(os.path.realpath(buf.value)); expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(sluice.__file__), 'sluice.dll'))); assert actual == expected, f'DLL path mismatch: actual={actual} expected={expected}'; assert sluice.HAS_IPC_EXT and sluice.HAS_CONTROL_EXT and sluice.HAS_TELEMETRY_EXT; print('Staged sluice.dll verified:', buf.value)"
             if ($LASTEXITCODE -ne 0) { throw "Staged sluice.dll verification failed" }
 
-            if ($env:PY_VER -eq '3.13t') {
-              & $pyExe -W error -c "import sys, sluice; assert not sys._is_gil_enabled(), 'sluice re-enabled the GIL on 3.13t'"
+            if ($env:PY_VER -like '*t') {
+              & $pyExe -W error -c "import sys, sluice; assert not sys._is_gil_enabled(), 'sluice re-enabled the GIL on free-threaded build'"
               if ($LASTEXITCODE -ne 0) { throw "Free-threaded GIL check failed" }
             }
 
             & $pyExe -W error -c "import asyncio; loop = asyncio.new_event_loop(); assert isinstance(loop, asyncio.ProactorEventLoop), type(loop); loop.close(); print('Default loop verified:', type(loop).__name__)"
             if ($LASTEXITCODE -ne 0) { throw "Default ProactorEventLoop check failed" }
 
-            Push-Location bindings/python/tests
-            try {
-              # Runs all suites (including TestAsyncioCQ under ProactorEventLoop) once under -W error.
-              & $pyExe -W error -m unittest test_sluice_py -v
-              if ($LASTEXITCODE -ne 0) { throw "Full Python unittest suite failed under -W error" }
-            } finally {
-              Pop-Location
-            }
+            # Runs all 6 Python test suites (including TestAsyncioCQ under ProactorEventLoop) under -W error.
+            & $pyExe -W error -m unittest discover -s bindings/python/tests -v
+            if ($LASTEXITCODE -ne 0) { throw "Full Python unittest suite failed under -W error" }
           } finally {
             $env:PATH = $origPath
           }
@@ -204,7 +214,7 @@ jobs:
           }
           Write-Host "Built wheel: $($wheels[0].FullName)"
 
-          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); dlls = [n for n in z.namelist() if n.lower() == 'sluice/sluice.dll']; assert len(dlls) == 1, f'Expected exactly 1 sluice/sluice.dll in wheel, got {dlls}'; print('Wheel DLL check OK:', dlls[0])" $wheels[0].FullName
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); names = {n.lower() for n in z.namelist()}; assert 'sluice/sluice.dll' in names and 'sluice/sluice_ipc.dll' in names, f'Missing expected DLLs in wheel: {sorted(n for n in names if n.endswith(\".dll\"))}'; print('Wheel DLL check OK')" $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "Wheel sluice.dll check failed" }
 
           python -m venv $cleanVenv
@@ -218,7 +228,7 @@ jobs:
           $origPath = $env:PATH
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-            & $venvPy -W error -c "import ctypes, os, sluice, sluice.asyncio; k32 = ctypes.WinDLL('kernel32', use_last_error=True); k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]; k32.GetModuleHandleW.restype = ctypes.c_void_p; k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]; k32.GetModuleFileNameW.restype = ctypes.c_uint32; h = k32.GetModuleHandleW('sluice.dll'); assert h, 'sluice.dll not loaded'; buf = ctypes.create_unicode_buffer(4096); n = k32.GetModuleFileNameW(h, buf, len(buf)); assert 0 < n < len(buf), 'GetModuleFileNameW failed'; actual = os.path.normcase(os.path.realpath(buf.value)); expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(sluice.__file__), 'sluice.dll'))); assert actual == expected, f'DLL path mismatch: actual={actual} expected={expected}'; assert os.path.isfile(os.path.join(os.path.dirname(sluice.__file__), 'py.typed')), 'missing py.typed'; assert os.path.isfile(os.path.join(os.path.dirname(sluice.__file__), '_sluice_ext.pyi')), 'missing _sluice_ext.pyi'; assert sluice.abi_version() == 0x00010A00, hex(sluice.abi_version()); eng = sluice.Engine(compute_threads=2); assert eng.worker_count == 2; grp = sluice.TaskGroup(eng); grp.seal(); grp.wait_sync(); grp.close(); eng.close(); print('clean-venv wheel smoke OK: abi=0x%08x dll=%s' % (sluice.abi_version(), buf.value))"
+            & $venvPy -W error -c "import ctypes, os, sluice, sluice.asyncio; k32 = ctypes.WinDLL('kernel32', use_last_error=True); k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]; k32.GetModuleHandleW.restype = ctypes.c_void_p; k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]; k32.GetModuleFileNameW.restype = ctypes.c_uint32; h = k32.GetModuleHandleW('sluice.dll'); assert h, 'sluice.dll not loaded'; buf = ctypes.create_unicode_buffer(4096); n = k32.GetModuleFileNameW(h, buf, len(buf)); assert 0 < n < len(buf), 'GetModuleFileNameW failed'; actual = os.path.normcase(os.path.realpath(buf.value)); expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(sluice.__file__), 'sluice.dll'))); assert actual == expected, f'DLL path mismatch: actual={actual} expected={expected}'; assert os.path.isfile(os.path.join(os.path.dirname(sluice.__file__), 'py.typed')), 'missing py.typed'; assert os.path.isfile(os.path.join(os.path.dirname(sluice.__file__), '_sluice_ext.pyi')), 'missing _sluice_ext.pyi'; assert sluice.HAS_IPC_EXT and sluice.HAS_CONTROL_EXT and sluice.HAS_TELEMETRY_EXT; assert sluice.abi_version() == 0x00010A00, hex(sluice.abi_version()); eng = sluice.Engine(compute_threads=2); assert eng.worker_count == 2; grp = sluice.TaskGroup(eng); grp.seal(); grp.wait_sync(); grp.close(); eng.close(); print('clean-venv wheel smoke OK: abi=0x%08x dll=%s' % (sluice.abi_version(), buf.value))"
             if ($LASTEXITCODE -ne 0) { throw "clean-venv wheel import smoke failed" }
           } finally {
             $env:PATH = $origPath

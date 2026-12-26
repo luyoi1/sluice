@@ -77,6 +77,39 @@ if(SLUICE_BUILD_TESTS)
     _sluice_coro_ext_add_test_pair(test_v130_coro_ext "tests/test_v130_coro_ext.cc")
     _sluice_coro_ext_add_test_pair(test_v140_coro_ext "tests/test_v140_coro_ext.cc")
 
+    # Real cross-module integration tests (coro_ext x control).
+    # Sluice::coro_ext itself maintains ZERO header or CMake dependency on Sluice::control.
+    # Note: modules/CMakeLists.txt adds coro_ext before control, so also check SLUICE_BUILD_MODULE_CONTROL.
+    if(TARGET sluice_control OR SLUICE_BUILD_MODULE_CONTROL)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../control/include/sluice/control.hpp")
+            _sluice_coro_ext_add_test_pair(
+                test_v141_coro_control_interop
+                "tests/test_v141_coro_control_interop.cc"
+            )
+            if(TARGET sluice_control)
+                target_link_libraries(test_v141_coro_control_interop PRIVATE Sluice::control)
+                target_link_libraries(test_v141_coro_control_interop_exc PRIVATE Sluice::control)
+            else()
+                target_include_directories(test_v141_coro_control_interop PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../control/include"
+                )
+                target_include_directories(test_v141_coro_control_interop_exc PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../control/include"
+                )
+                if(SLUICE_ENABLE_USDT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                    target_compile_definitions(test_v141_coro_control_interop PRIVATE SLUICE_ENABLE_USDT=1)
+                    target_compile_definitions(test_v141_coro_control_interop_exc PRIVATE SLUICE_ENABLE_USDT=1)
+                endif()
+            endif()
+            set_tests_properties(test_v141_coro_control_interop PROPERTIES
+                LABELS "mod_coro_ext;mod_control"
+            )
+            set_tests_properties(test_v141_coro_control_interop_exc PROPERTIES
+                LABELS "mod_coro_ext;mod_control"
+            )
+        endif()
+    endif()
+
     # Negative-compile guards
     add_library(sluice_coro_ext_cap0_neg OBJECT EXCLUDE_FROM_ALL
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v011_coro_ext_cap0_neg.cc"

@@ -14,6 +14,53 @@
 #include <cstdint>
 #include <utility>
 
+// Self-contained opt-in USDT probe for ShmSlabPool template methods
+// (0 cross-module deps, 0 writable globals, 0 semaphores, include-order independent).
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    define SLUICE_IPC_USDT_ACTIVE 1
+#  else
+#    define SLUICE_IPC_USDT_ACTIVE 0
+#  endif
+#else
+#  define SLUICE_IPC_USDT_ACTIVE 0
+#endif
+
+#if SLUICE_IPC_USDT_ACTIVE
+#  if defined(__clang__)
+#    define SLUICE_IPC_USDT_DIAG_PUSH                                      \
+        _Pragma("clang diagnostic push")                                   \
+        _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")         \
+        _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#    define SLUICE_IPC_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#  else
+#    define SLUICE_IPC_USDT_DIAG_PUSH
+#    define SLUICE_IPC_USDT_DIAG_POP
+#  endif
+
+#  ifndef SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED
+#    define SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id, dead_role, reclaimed_count) \
+        do {                                                                           \
+            SLUICE_IPC_USDT_DIAG_PUSH                                                  \
+            STAP_PROBE3(sluice_ipc, slab_orphan_reclaimed,                             \
+                (static_cast<std::uint32_t>(pool_id)),                                 \
+                (static_cast<std::uint32_t>(dead_role)),                               \
+                (static_cast<std::uint32_t>(reclaimed_count)));                        \
+            SLUICE_IPC_USDT_DIAG_POP                                                   \
+        } while (0)
+#  endif
+#else
+#  ifndef SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED
+#    define SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id, dead_role, reclaimed_count) \
+        do {                                                                           \
+            (void)(static_cast<std::uint32_t>(pool_id));                               \
+            (void)(static_cast<std::uint32_t>(dead_role));                             \
+            (void)(static_cast<std::uint32_t>(reclaimed_count));                       \
+        } while (0)
+#  endif
+#endif // SLUICE_IPC_USDT_ACTIVE
+
 namespace sluice {
 namespace ipc {
 
@@ -249,11 +296,9 @@ public:
                 }
             }
         }
-#ifdef SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED
         if (reclaimed > 0u) {
             SLUICE_IPC_USDT_SLAB_ORPHAN_RECLAIMED(pool_id_, target_owner, reclaimed);
         }
-#endif
         return reclaimed;
     }
 

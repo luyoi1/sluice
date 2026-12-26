@@ -102,7 +102,7 @@ jobs:
           python -c "import os, subprocess, sys; p = 'bindings/python/scripts/stage_sdist.py' if os.path.exists('bindings/python/scripts/stage_sdist.py') else 'bindings/python/stage_sdist.py'; subprocess.check_call([sys.executable, p]); subprocess.check_call([sys.executable, p, '--check'])"
 
       - name: Build wheels via cibuildwheel (cp310-cp314 + 313t/314t)
-        uses: pypa/cibuildwheel@faf86a6ed7efa889faf6996aa23820831055001a # v2.23.3
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         with:
           package-dir: bindings/python
           output-dir: wheelhouse
@@ -110,12 +110,14 @@ jobs:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp313t-* cp314-* cp314t-*"
           CIBW_SKIP: "*-musllinux_* *-win32"
-          CIBW_ENABLE: "cpython-freethreading"
+          # cibuildwheel v4.4+ enables free-threaded CPython (3.13t/3.14t) by default;
+          # passing CIBW_ENABLE=cpython-freethreading raises ConfigurationError.
           CIBW_BUILD_VERBOSITY: "1"
           CIBW_TEST_COMMAND: >
             python -c "import sys, sysconfig, sluice;
             is_ft = bool(sysconfig.get_config_var('Py_GIL_DISABLED'));
             assert (not is_ft) or (not sys._is_gil_enabled()), 'Expected GIL disabled on free-threaded build';
+            assert sluice.HAS_IPC_EXT and sluice.HAS_CONTROL_EXT and sluice.HAS_TELEMETRY_EXT, 'Expected all 4 Python extensions in wheel';
             print('sluice', sluice.__version__, 'free_threaded=', is_ft)" &&
             python -m unittest discover -s {project}/tests -v
 

@@ -52,15 +52,105 @@ inline uint64_t ns_to_ms_ceil(uint64_t ns) noexcept {
     return (ms > 0u) ? ms : 1u;
 }
 
+template <typename Breaker>
+inline constexpr bool kHasTryEnter =
+    requires(Breaker& b, uint64_t t) { { b.try_enter(t) }; };
+
+template <typename Breaker>
+[[nodiscard]] inline auto acquire_breaker_permit(
+    Breaker& breaker, uint64_t start_ns) noexcept {
+    if constexpr (kHasTryEnter<Breaker>) {
+        return breaker.try_enter(start_ns);
+    } else {
+        return breaker.try_acquire(start_ns);
+    }
+}
+
+template <typename Breaker, typename Permit>
+inline void record_breaker_outcome(
+    Breaker& breaker,
+    Permit& permit,
+    bool ok,
+    uint64_t duration_ns,
+    uint64_t end_ns) noexcept {
+    if constexpr (kHasTryEnter<Breaker>) {
+        (void)breaker;
+        if (ok) {
+            if constexpr (requires(Permit& p, uint64_t d, uint64_t t) {
+                              p.record_success_with_duration(d, t);
+                          }) {
+                permit.record_success_with_duration(duration_ns, end_ns);
+            } else if constexpr (requires(Permit& p, uint64_t t) {
+                                     p.record_success(t);
+                                 }) {
+                (void)duration_ns;
+                permit.record_success(end_ns);
+            } else {
+                (void)permit;
+                (void)duration_ns;
+                (void)end_ns;
+            }
+        } else {
+            if constexpr (requires(Permit& p, uint64_t d, uint64_t t) {
+                              p.record_failure_with_duration(d, t);
+                          }) {
+                permit.record_failure_with_duration(duration_ns, end_ns);
+            } else if constexpr (requires(Permit& p, uint64_t t) {
+                                     p.record_failure(t);
+                                 }) {
+                (void)duration_ns;
+                permit.record_failure(end_ns);
+            } else {
+                (void)permit;
+                (void)duration_ns;
+                (void)end_ns;
+            }
+        }
+    } else {
+        (void)duration_ns;
+        if (ok) {
+            breaker.on_success(permit, end_ns);
+        } else {
+            breaker.on_failure(permit, end_ns);
+        }
+    }
+}
+
+template <typename HedgeCtrl>
+inline void record_hedge_latency(
+    HedgeCtrl& ctrl, uint64_t duration_ns, uint64_t end_ns) noexcept {
+    if constexpr (requires(HedgeCtrl& c, uint64_t d, uint64_t t) {
+                      c.record_latency(d, t);
+                  }) {
+        ctrl.record_latency(duration_ns, end_ns);
+    } else if constexpr (requires(HedgeCtrl& c, uint64_t d) {
+                             c.record_latency(d);
+                         }) {
+        (void)end_ns;
+        ctrl.record_latency(duration_ns);
+    } else {
+        (void)ctrl;
+        (void)duration_ns;
+        (void)end_ns;
+    }
+}
+
 } // namespace resilience_detail
 
 // ============================================================================
 // with_circuit_breaker: Duck-typed zero-coupling breaker guard around Task<R>
 // ============================================================================
 //
-// Compatible with `sluice::control::CircuitBreaker` (or any type providing
-// `try_acquire(now_ns)`, `on_success(permit, now_ns)`, `on_failure(permit, now_ns)`)
-// with zero header or CMake coupling.
+// Zero header or CMake coupling to `Sluice::control`. Supports both:
+//   1. Native `sluice::control::CircuitBreaker` protocol:
+//      `try_enter(now_ns)` -> RAII permit with `allowed()`,
+//      `record_success_with_duration(duration_ns, now_ns)` / `record_success(now_ns)`,
+//      `record_failure_with_duration(duration_ns, now_ns)` / `record_failure(now_ns)`.
+//      If the coroutine is cancelled/destroyed while suspended, `~BreakerPermit()`
+//      automatically releases any HalfOpen probe slot neutrally.
+//   2. Legacy duck-typed breaker protocol:
+//      `try_acquire(now_ns)` -> permit with `allowed()`,
+//      `on_success(permit, now_ns)`, `on_failure(permit, now_ns)`.
 
 template <typename FrameAlloc, typename Breaker, typename TaskFactory>
 [[nodiscard]] inline auto with_circuit_breaker(
@@ -73,7 +163,7 @@ template <typename FrameAlloc, typename Breaker, typename TaskFactory>
     using ResultT = typename std::invoke_result_t<TaskFactory&>::value_type;
 
     const uint64_t start_ns = slc_monotonic_now_ns();
-    auto permit = breaker.try_acquire(start_ns);
+    auto permit = resilience_detail::acquire_breaker_permit(breaker, start_ns);
     if (!permit.allowed()) {
         co_return resilience_detail::make_error_result<ResultT>(
             ::sluice::cxx::Error::overloaded);
@@ -82,11 +172,9 @@ template <typename FrameAlloc, typename Breaker, typename TaskFactory>
     auto task = make_task();
     ResultT res = co_await std::move(task);
     const uint64_t end_ns = slc_monotonic_now_ns();
-    if (resilience_detail::is_ok_result(res)) {
-        breaker.on_success(permit, end_ns);
-    } else {
-        breaker.on_failure(permit, end_ns);
-    }
+    const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+    resilience_detail::record_breaker_outcome(
+        breaker, permit, resilience_detail::is_ok_result(res), duration_ns, end_ns);
     co_return res;
 }
 
@@ -158,6 +246,9 @@ template <typename FrameAlloc, typename Backoff, typename TimerBackend,
 //
 // Compatible with `sluice::control::HedgeController` / `AdaptiveHedgeController`
 // (`record_primary(now_ns)`, `try_acquire_hedge(now_ns)`, `hedge_delay_ns()`).
+// If the controller additionally exposes `record_latency(duration_ns, end_ns)`
+// or `record_latency(duration_ns)`, winning completions report end-to-end
+// latency automatically; external cancellations without a winner do not report.
 //
 // Never cancels primary when `hedge_delay_ns` elapses; if budget rejects the
 // backup copy, the backup branch waits silently on cancellation so primary
@@ -236,11 +327,16 @@ template <typename FrameAlloc, typename HedgeCtrl, typename TimerBackend, typena
         co_return resilience_detail::make_error_result<ResultT>(cancel.reason());
     }
 
-    ctrl.record_primary(slc_monotonic_now_ns());
+    const uint64_t start_ns = slc_monotonic_now_ns();
+    ctrl.record_primary(start_ns);
     const uint64_t delay_ms = resilience_detail::ns_to_ms_ceil(ctrl.hedge_delay_ns());
 
     if (delay_ms == 0u) {
-        co_return co_await make_task();
+        ResultT res = co_await make_task();
+        const uint64_t end_ns = slc_monotonic_now_ns();
+        const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+        resilience_detail::record_hedge_latency(ctrl, duration_ns, end_ns);
+        co_return res;
     }
 
     const auto sched = resilience_detail::to_engine_sched(timer_backend);
@@ -253,6 +349,9 @@ template <typename FrameAlloc, typename HedgeCtrl, typename TimerBackend, typena
     if (!raced.has_winner()) {
         co_return resilience_detail::make_error_result<ResultT>(raced.error());
     }
+    const uint64_t end_ns = slc_monotonic_now_ns();
+    const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+    resilience_detail::record_hedge_latency(ctrl, duration_ns, end_ns);
     if (raced.template is<0u>()) {
         co_return std::move(raced).template get<0u>();
     }
@@ -270,7 +369,7 @@ template <typename Breaker, typename TaskFactory>
     using ResultT = typename std::invoke_result_t<TaskFactory&>::value_type;
 
     const uint64_t start_ns = slc_monotonic_now_ns();
-    auto permit = breaker.try_acquire(start_ns);
+    auto permit = resilience_detail::acquire_breaker_permit(breaker, start_ns);
     if (!permit.allowed()) {
         co_return resilience_detail::make_error_result<ResultT>(
             ::sluice::cxx::Error::overloaded);
@@ -279,11 +378,9 @@ template <typename Breaker, typename TaskFactory>
     auto task = make_task();
     ResultT res = co_await std::move(task);
     const uint64_t end_ns = slc_monotonic_now_ns();
-    if (resilience_detail::is_ok_result(res)) {
-        breaker.on_success(permit, end_ns);
-    } else {
-        breaker.on_failure(permit, end_ns);
-    }
+    const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+    resilience_detail::record_breaker_outcome(
+        breaker, permit, resilience_detail::is_ok_result(res), duration_ns, end_ns);
     co_return res;
 }
 
@@ -354,11 +451,16 @@ template <typename HedgeCtrl, typename TimerBackend, typename TaskFactory>
         co_return resilience_detail::make_error_result<ResultT>(cancel.reason());
     }
 
-    ctrl.record_primary(slc_monotonic_now_ns());
+    const uint64_t start_ns = slc_monotonic_now_ns();
+    ctrl.record_primary(start_ns);
     const uint64_t delay_ms = resilience_detail::ns_to_ms_ceil(ctrl.hedge_delay_ns());
 
     if (delay_ms == 0u) {
-        co_return co_await make_task();
+        ResultT res = co_await make_task();
+        const uint64_t end_ns = slc_monotonic_now_ns();
+        const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+        resilience_detail::record_hedge_latency(ctrl, duration_ns, end_ns);
+        co_return res;
     }
 
     const auto sched = resilience_detail::to_engine_sched(timer_backend);
@@ -371,6 +473,9 @@ template <typename HedgeCtrl, typename TimerBackend, typename TaskFactory>
     if (!raced.has_winner()) {
         co_return resilience_detail::make_error_result<ResultT>(raced.error());
     }
+    const uint64_t end_ns = slc_monotonic_now_ns();
+    const uint64_t duration_ns = (end_ns >= start_ns) ? (end_ns - start_ns) : 0u;
+    resilience_detail::record_hedge_latency(ctrl, duration_ns, end_ns);
     if (raced.template is<0u>()) {
         co_return std::move(raced).template get<0u>();
     }

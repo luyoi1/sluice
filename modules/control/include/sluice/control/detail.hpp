@@ -169,4 +169,74 @@ struct U128 {
 } // namespace control
 } // namespace sluice
 
+// ============================================================================
+// Self-contained opt-in USDT probes for Sluice::control (0 cross-module deps,
+// 0 writable globals, 0 semaphores, include-order independent).
+// ============================================================================
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sys/sdt.h>)
+#    include <sys/sdt.h>
+#    define SLUICE_CONTROL_USDT_ACTIVE 1
+#  else
+#    define SLUICE_CONTROL_USDT_ACTIVE 0
+#  endif
+#else
+#  define SLUICE_CONTROL_USDT_ACTIVE 0
+#endif
+
+#if SLUICE_CONTROL_USDT_ACTIVE
+#  if defined(__clang__)
+#    define SLUICE_CONTROL_USDT_DIAG_PUSH                                      \
+        _Pragma("clang diagnostic push")                                       \
+        _Pragma("clang diagnostic ignored \"-Wc++20-extensions\"")             \
+        _Pragma("clang diagnostic ignored \"-Wgnu-zero-variadic-macro-arguments\"")
+#    define SLUICE_CONTROL_USDT_DIAG_POP _Pragma("clang diagnostic pop")
+#  else
+#    define SLUICE_CONTROL_USDT_DIAG_PUSH
+#    define SLUICE_CONTROL_USDT_DIAG_POP
+#  endif
+
+#  ifndef SLUICE_CONTROL_USDT_BREAKER_TRIPPED
+#    define SLUICE_CONTROL_USDT_BREAKER_TRIPPED(open_gen, reason_code, rate_permille) \
+        do {                                                                          \
+            SLUICE_CONTROL_USDT_DIAG_PUSH                                             \
+            STAP_PROBE3(sluice_control, breaker_tripped,                              \
+                (static_cast<std::uint64_t>(open_gen)),                               \
+                (static_cast<std::uint32_t>(reason_code)),                            \
+                (static_cast<std::uint32_t>(rate_permille)));                         \
+            SLUICE_CONTROL_USDT_DIAG_POP                                              \
+        } while (0)
+#  endif
+
+#  ifndef SLUICE_CONTROL_USDT_CODEL_SHED
+#    define SLUICE_CONTROL_USDT_CODEL_SHED(priority_level, sojourn_ns, drop_count) \
+        do {                                                                       \
+            SLUICE_CONTROL_USDT_DIAG_PUSH                                          \
+            STAP_PROBE3(sluice_control, codel_shed,                                \
+                (static_cast<std::uint32_t>(priority_level)),                      \
+                (static_cast<std::uint64_t>(sojourn_ns)),                          \
+                (static_cast<std::uint32_t>(drop_count)));                         \
+            SLUICE_CONTROL_USDT_DIAG_POP                                           \
+        } while (0)
+#  endif
+#else
+#  ifndef SLUICE_CONTROL_USDT_BREAKER_TRIPPED
+#    define SLUICE_CONTROL_USDT_BREAKER_TRIPPED(open_gen, reason_code, rate_permille) \
+        do {                                                                          \
+            (void)(static_cast<std::uint64_t>(open_gen));                             \
+            (void)(static_cast<std::uint32_t>(reason_code));                          \
+            (void)(static_cast<std::uint32_t>(rate_permille));                        \
+        } while (0)
+#  endif
+
+#  ifndef SLUICE_CONTROL_USDT_CODEL_SHED
+#    define SLUICE_CONTROL_USDT_CODEL_SHED(priority_level, sojourn_ns, drop_count) \
+        do {                                                                       \
+            (void)(static_cast<std::uint32_t>(priority_level));                    \
+            (void)(static_cast<std::uint64_t>(sojourn_ns));                        \
+            (void)(static_cast<std::uint32_t>(drop_count));                        \
+        } while (0)
+#  endif
+#endif // SLUICE_CONTROL_USDT_ACTIVE
+
 #endif // SLUICE_CONTROL_DETAIL_HPP

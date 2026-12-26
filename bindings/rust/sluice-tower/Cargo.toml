@@ -20,12 +20,19 @@ include = [
 ]
 
 [package.metadata.docs.rs]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+default = []
+http-body = ["dep:http", "dep:http-body"]
+
 [dependencies]
-sluice = { version = "1.4.0", path = "../sluice", features = ["tokio"] }
+sluice = { version = "1.4.1", path = "../sluice", features = ["tokio"] }
 tower-layer = "0.3"
 tower-service = "0.3"
+http = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

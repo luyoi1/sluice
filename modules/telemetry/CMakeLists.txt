@@ -243,4 +243,64 @@ if(SLUICE_BUILD_TESTS)
             set_tests_properties(telemetry_ebpf_probes PROPERTIES LABELS "mod_telemetry")
         endif()
     endif()
+
+    # Include-order-independent USDT regression test (control/ipc included BEFORE module_usdt.hpp).
+    # Note: modules/CMakeLists.txt adds telemetry before control/ipc, so also check SLUICE_BUILD_MODULE_*.
+    if(TARGET sluice_control OR SLUICE_BUILD_MODULE_CONTROL)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../control/include/sluice/control/circuit_breaker.hpp")
+            add_executable(test_telemetry_usdt_order tests/test_telemetry_usdt_order.cc)
+            target_link_libraries(test_telemetry_usdt_order PRIVATE Sluice::telemetry)
+            if(TARGET sluice_control)
+                target_link_libraries(test_telemetry_usdt_order PRIVATE Sluice::control)
+            else()
+                target_include_directories(test_telemetry_usdt_order PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../control/include"
+                )
+            endif()
+            target_compile_definitions(test_telemetry_usdt_order PRIVATE
+                SLUICE_TELEMETRY_TEST_HAS_CONTROL=1
+                SLUICE_CXX_FORBID_HEAP_ALLOC=1
+            )
+            set(_slc_usdt_order_labels "mod_telemetry;mod_control")
+            set(_slc_usdt_order_providers "--provider" "sluice_control")
+            if(TARGET sluice_ipc OR SLUICE_BUILD_MODULE_IPC)
+                if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ipc/include/sluice/ipc/shm_slab.hpp")
+                    target_link_libraries(test_telemetry_usdt_order PRIVATE sluice_ipc)
+                    target_compile_definitions(test_telemetry_usdt_order PRIVATE
+                        SLUICE_TELEMETRY_TEST_HAS_IPC=1
+                    )
+                    list(APPEND _slc_usdt_order_labels "mod_ipc")
+                    list(APPEND _slc_usdt_order_providers "--provider" "sluice_ipc")
+                endif()
+            endif()
+            _sluice_telemetry_no_exc_opts(test_telemetry_usdt_order)
+            add_test(NAME telemetry_usdt_order COMMAND test_telemetry_usdt_order)
+            set_tests_properties(telemetry_usdt_order PROPERTIES LABELS "${_slc_usdt_order_labels}")
+            if(WIN32 AND SLUICE_BUILD_SHARED AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+                if(TARGET sluice_ipc OR SLUICE_BUILD_MODULE_IPC)
+                    set_tests_properties(telemetry_usdt_order PROPERTIES
+                        ENVIRONMENT_MODIFICATION
+                            "PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice_ipc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:sluice>"
+                    )
+                else()
+                    _sluice_telemetry_set_win_dll_path(telemetry_usdt_order)
+                endif()
+            endif()
+
+            if(Python3_FOUND)
+                add_test(
+                    NAME telemetry_usdt_order_symbols
+                    COMMAND "${Python3_EXECUTABLE}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_module_usdt_binary.py"
+                            --header "${CMAKE_CURRENT_SOURCE_DIR}/include/sluice/telemetry/module_usdt.hpp"
+                            --binary "$<TARGET_FILE:test_telemetry_usdt_order>"
+                            ${_slc_usdt_order_providers}
+                            --expect-active "${_slc_usdt_expect_active}"
+                )
+                set_tests_properties(telemetry_usdt_order_symbols PROPERTIES
+                    LABELS "${_slc_usdt_order_labels}"
+                )
+            endif()
+        endif()
+    endif()
 endif()

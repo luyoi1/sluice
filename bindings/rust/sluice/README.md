@@ -2,21 +2,33 @@
 
 Safe RAII, `!Unpin` `Future`, and optional cross-platform Tokio `CompletionQueue`
 bindings for the [Sluice](https://github.com/luyoi1/sluice) deterministic
-concurrency and admission-control runtime (`SLUICE_1.0`..`1.8`).
+concurrency and admission-control runtime (`SLUICE_1.0`..`1.10`, 102 C ABI symbols).
 
 ## Features
 
 - **Default (zero external runtime crates)**: Safe RAII wrappers for `Engine`,
-  `ByteGate` + `Lease`, `TokenLane` + `Permit`, `ResourceLane`,
-  `OrderedCommitter<T>` (`MANUAL_PULL` zero-copy + `SLUICE_1.8` window watch),
-  `TaskGroup`, `Timer`, split `(CqHandle, CqConsumer)` `CompletionQueue`,
-  `TraceRing`, lock-free stats/latency histograms, and callback-mode `!Unpin`
-  futures (`GateAcquireFuture`, `LaneRunFuture`, `TimerSleepFuture`).
+  `ByteGate` + `Lease` / `'static` `OwnedLease`, `TokenLane` + `Permit` /
+  `'static` `OwnedPermit`, `ResourceLane`, `OpAttrs` (priority, active deadlines,
+  `TaskGroup` binding, trace IDs), `OrderedCommitter<T>` (`MANUAL_PULL` zero-copy
+  + `SLUICE_1.8` window watch), `TaskGroup`, `Timer`, split `(CqHandle, CqConsumer)`
+  `CompletionQueue` + `CqReactor`, `TraceRing`, lock-free stats/latency histograms,
+  and callback-mode `!Unpin` futures (`GateAcquireFuture`, `LaneRunFuture`,
+  `TimerSleepFuture`).
 - **`tokio`**: Adds `sluice::tokio_cq::TokioCqDriver` with a fixed heap-stable
-  `OpSlot` slab and zero-wait `Drop` cancellation (`AsyncFd` over `eventfd` on
-  Linux or `pipe` on macOS/BSD; `tokio::sync::Notify` on non-Unix targets).
+  `OpSlot` slab, `'static` `OwnedLease` / `OwnedPermit` async acquisition, and
+  zero-wait `Drop` cancellation (`AsyncFd` over `eventfd` on Linux or `pipe` on
+  macOS/BSD; `tokio::sync::Notify` on non-Unix targets).
 - **`vendored`**: Compiles and statically links `libsluice` from source via
   `sluice-sys/vendored` (requires `cmake` and a C++17 toolchain on `PATH`).
+
+## Companion Workspace Crates
+
+- **`sluice-ipc`** (`bindings/rust/sluice-ipc`): Safe Rust wrappers over the
+  isolated `libsluice_ipc` shared-memory control plane (`ShmByteGate`,
+  `ShmTokenLane`, `ShmSlab` ring/slab transports).
+- **`sluice-tower`** (`bindings/rust/sluice-tower`): Tower `Layer` / `Service`
+  middleware (`ByteGateLayer`, `TokenLaneLayer`, `.on_reject(...)`, and opt-in
+  `--features http-body` streaming `TrackedBody`) for Axum, Tonic, and Hyper.
 
 ## Linking `libsluice`
 

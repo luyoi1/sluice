@@ -324,6 +324,11 @@ def parse_release_versions(root: pathlib.Path, errors: list[str]) -> str:
         flags=re.DOTALL,
     )
     _extract_regex(
+        "flake.nix",
+        r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)";',
+        flags=re.MULTILINE,
+    )
+    _extract_regex(
         "packaging/nix/flake.nix",
         r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)";',
         flags=re.MULTILINE,
@@ -710,6 +715,10 @@ def _build_synthetic_repo(root: pathlib.Path) -> None:
     _write(
         root / "MODULE.bazel",
         'module(\n    name = "sluice",\n    version = "1.4.0",\n)\n',
+    )
+    _write(
+        root / "flake.nix",
+        'version = "1.4.0";\n',
     )
     _write(
         root / "packaging" / "nix" / "flake.nix",

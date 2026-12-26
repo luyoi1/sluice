@@ -2,7 +2,7 @@
 
 Zero-dependency raw C99 FFI bindings for the
 [Sluice](https://github.com/luyoi1/sluice) concurrency and admission-control
-runtime (`SLUICE_1.0`..`1.8`, all 95 versioned `slc_*` C ABI exports).
+runtime (`SLUICE_1.0`..`1.10`, all 102 versioned `slc_*` C ABI exports).
 
 For safe RAII handles, `!Unpin` futures, and an optional Tokio
 `CompletionQueue` driver, use the higher-level `sluice` crate.

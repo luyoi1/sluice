@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "sluice-runtime"
-version = "1.4.0"
+version = "1.4.1"
 description = "Zero-dependency CPython C11 binding and asyncio bridge for the Sluice deterministic concurrency runtime"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,6 +38,8 @@ Issues = "https://github.com/luyoi1/sluice/issues"
 cmake.version = ">=3.20"
 cmake.define.SLUICE_BUNDLE_LIB = "ON"
 cmake.define.SLUICE_BUILD_PYTHON_IPC = "ON"
+cmake.define.SLUICE_BUILD_PYTHON_CONTROL = "ON"
+cmake.define.SLUICE_BUILD_PYTHON_TELEMETRY = "ON"
 wheel.packages = []
 sdist.include = ["_sluice_src/**"]
 sdist.exclude = ["build*", "__pycache__", "*.pyc", "*.so", "*.whl", "*.egg-info"]
@@ -45,7 +47,8 @@ sdist.exclude = ["build*", "__pycache__", "*.pyc", "*.so", "*.whl", "*.egg-info"
 [tool.cibuildwheel]
 build = ["cp310-*", "cp311-*", "cp312-*", "cp313-*", "cp313t-*", "cp314-*", "cp314t-*"]
 skip = ["*-musllinux_*", "*-manylinux_i686", "*-win32"]
-enable = ["cpython-freethreading"]
+# cibuildwheel v4.4+ enables free-threaded CPython (3.13t/3.14t) by default;
+# setting enable = ["cpython-freethreading"] raises ConfigurationError.
 test-command = "python -m unittest discover -s {project}/tests -v"
 
 [tool.pytest.ini_options]

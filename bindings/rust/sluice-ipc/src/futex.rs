@@ -105,14 +105,9 @@ mod macos_futex {
         FNS.get_or_init(|| unsafe {
             let wait_ptr = dlsym(
                 RTLD_DEFAULT,
-                b"os_sync_wait_on_address_with_timeout\0"
-                    .as_ptr()
-                    .cast::<c_char>(),
+                c"os_sync_wait_on_address_with_timeout".as_ptr(),
             );
-            let wake_ptr = dlsym(
-                RTLD_DEFAULT,
-                b"os_sync_wake_by_address_any\0".as_ptr().cast::<c_char>(),
-            );
+            let wake_ptr = dlsym(RTLD_DEFAULT, c"os_sync_wake_by_address_any".as_ptr());
             if !wait_ptr.is_null() && !wake_ptr.is_null() {
                 SyncFns {
                     wait: Some(core::mem::transmute::<*mut c_void, WaitFn>(wait_ptr)),

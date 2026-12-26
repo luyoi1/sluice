@@ -363,6 +363,8 @@ class TestV150TelemetryExt(unittest.TestCase):
         try:
             from sluice import _telemetry_ext as tel
         except ImportError:
+            tel = None
+        if tel is None:
             if _EXPECT_TELEMETRY:
                 self.fail(
                     "SLUICE_EXPECT_TELEMETRY_EXT=1 but sluice._telemetry_ext is not built"

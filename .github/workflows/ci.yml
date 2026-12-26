@@ -1185,3 +1185,64 @@ jobs:
           fi
           "$RUNNER_TEMP/mingw_cons_static/consumer_c.exe"
           "$RUNNER_TEMP/mingw_cons_static/consumer_cxx.exe"
+
+  cxx20-modules:
+    name: Linux C++20 Named Modules (Clang 18, All 6 Modules, Exceptions ON/OFF)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Clang 18, clang-scan-deps & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 clang-tools-18 cmake ninja-build
+
+      - name: Build & Test C++20 Modules (NO_EXCEPTIONS=OFF)
+        run: |
+          cmake -S . -B build-cxxmod-off -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=/usr/bin/clang-scan-deps-18 \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_CXX_MODULES=ON \
+            -DSLUICE_CXX_MODULES_NO_EXCEPTIONS=OFF \
+            -DSLUICE_BUILD_MODULE_CONTROL=ON \
+            -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
+            -DSLUICE_BUILD_MODULE_IPC=ON \
+            -DSLUICE_BUILD_MODULE_MICRO=ON \
+            -DSLUICE_BUILD_MODULE_NET=ON \
+            -DSLUICE_BUILD_MODULE_TELEMETRY=ON
+          cmake --build build-cxxmod-off \
+            --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules \
+            -j "$(nproc)"
+          ctest --test-dir build-cxxmod-off \
+            -R '^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$' \
+            --no-tests=error --timeout 90 --output-on-failure
+
+      - name: Build & Test C++20 Modules (NO_EXCEPTIONS=ON)
+        run: |
+          cmake -S . -B build-cxxmod-on -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS=/usr/bin/clang-scan-deps-18 \
+            -DSLUICE_BUILD_SHARED=ON \
+            -DSLUICE_BUILD_TESTS=ON \
+            -DSLUICE_BUILD_CXX_MODULES=ON \
+            -DSLUICE_CXX_MODULES_NO_EXCEPTIONS=ON \
+            -DSLUICE_BUILD_MODULE_CONTROL=ON \
+            -DSLUICE_BUILD_MODULE_CORO_EXT=ON \
+            -DSLUICE_BUILD_MODULE_IPC=ON \
+            -DSLUICE_BUILD_MODULE_MICRO=ON \
+            -DSLUICE_BUILD_MODULE_NET=ON \
+            -DSLUICE_BUILD_MODULE_TELEMETRY=ON
+          cmake --build build-cxxmod-on \
+            --target test_exp_cxx20_module test_exp_cxx20_module_mixed test_v150_cxx20_all_modules \
+            -j "$(nproc)"
+          ctest --test-dir build-cxxmod-on \
+            -R '^(test_exp_cxx20_module|test_exp_cxx20_module_mixed|test_v150_cxx20_all_modules)$' \
+            --no-tests=error --timeout 90 --output-on-failure

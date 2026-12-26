@@ -58,7 +58,7 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.10` | +2 | **102** | Single-lock batched release (`slc_gate_release_batch`, `slc_lane_release_permit_batch`) + Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` / `SLC_TRACE_DRAIN_FLAG_OVERWRITTEN` |
 | *`SLUICE_1.11+` (future)* | *additive* | *102 + N* | *Reserved next version node chained after `SLUICE_1.10`; must leave `SLUICE_1.0..1.10` untouched.* |
 
-*(At `v1.4.1`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_2`, **41** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols + 2 `1.2` per-worker `owner_id` symbols `slc_ipc_slab_try_alloc_owned` / `slc_ipc_slab_reclaim_owner`) is physically isolated from `libsluice` with zero Core ABI pollution. All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
+*(At `v1.6.0`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_2`, **41** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols + 2 `1.2` per-worker `owner_id` symbols `slc_ipc_slab_try_alloc_owned` / `slc_ipc_slab_reclaim_owner`) is physically isolated from `libsluice` with zero Core ABI pollution and ships with **`SOVERSION 1`** (`libsluice_ipc.so.1` / `@rpath/libsluice_ipc.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.2.0`). All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.11+` or Any New Version Node
 
@@ -75,7 +75,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.4.0` / `SLUICE_1.10`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.6.0` / `SLUICE_1.10`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |
@@ -135,7 +135,7 @@ Sluice tracks execution context in `slc_thread_context_flags()` (`SLUICE_1.5`):
 
 ## 4. Formal Verification & Deterministic Fuzz Stack
 
-Across the repository, Sluice maintains **20 exhaustive BFS model checkers** (**9 core** + **11 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` mutation probes.
+Across the repository, Sluice maintains **24 exhaustive BFS model checkers** (**9 core** + **15 opt-in module** checkers under `formal/` and `modules/{control,coro_ext,ipc,micro,net}/formal/`), each supporting `--self-test` / `--run-self-test` mutation probes.
 
 ### 4.1 Nine Core Exhaustive BFS Model Checkers (`formal/`)
 
@@ -153,21 +153,25 @@ Every state-machine change in `src/core/` must stay consistent with the correspo
 | `formal/check_timer_heap.py` | `TimerHeap` & `SLUICE_1.7` `UserTimer`/`UserTimerOp`: `O(log M)` reverse-index bijection, destroy vs re-arm race, early-release before dispatch, callback/CQ teardown & quiesce | 7 | 10 | 18 |
 | `formal/check_trace_ring.py` | `SLUICE_1.6`/`1.10` `TraceRing`: drop-newest wrap, Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` & `OVERWRITTEN` flag, `TRANSIENT_GAP`, single-consumer exclusion, fork/destroy safety | 5 | 6 | 15 |
 
-### 4.2 Eleven Opt-In Module BFS Model Checkers (`modules/*/formal/`)
+### 4.2 Fifteen Opt-In Module BFS Model Checkers (`modules/*/formal/`)
 
 | Script | Verified Module / Protocol |
 | :--- | :--- |
 | `modules/control/formal/check_control_fsm.py` | `CircuitBreaker` packed 64-bit atomic 3-state FSM (`CLOSED` / `OPEN` / `HALF_OPEN`), `open_until_gen_` publication, slow-call duration threshold & HalfOpen warmup ramp |
+| `modules/control/formal/check_control_tenant_quota.py` | `TenantConcurrencyQuota` 4-step CAS acquisition, multi-step rollback, and release conservation (`current_inflight`, `current_bytes`, `total_inflight`, `total_bytes`, `6/6` mutations) |
+| `modules/control/formal/check_control_codel.py` | `CodelShedder` RFC 8289 state machine (`first_above_time`, `dropping`, `drop_next`, `count`, `last_count`, Newton-step `control_law` monotonicity & reset) |
+| `modules/control/formal/check_control_fair_quota.py` | `WeightedFairQuota` weighted share, work-conserving borrow/debt conservation, starvation freedom under mixed heavy/light tenants, and tick refill debt paydown (`6/6` mutations) |
 | `modules/coro_ext/formal/check_coro_broadcast.py` | `BroadcastChannel<T, Cap>` lossless 1-to-N multi-subscriber broadcast, bounded lag detection, and zero-leak close/retire |
 | `modules/coro_ext/formal/check_coro_combinators.py` | `buffered_ordered`, `batch_with_timeout`, `retry` / `hedged` cancellation & zero-leak retirement (`8/8` mutations) |
 | `modules/coro_ext/formal/check_coro_scope_lifecycle.py` | `AsyncScope` / `AsyncErrScope` / `BoundedAsyncScope` structured concurrency join/cancel/early-error & zero-leak retirement |
 | `modules/coro_ext/formal/check_coro_select_lifecycle.py` | `SelectAwaiter` Two-Phase Claim-Before-Pop, `seq_cst` Dekker arm-vs-cancel, timer/ambient cancel guards |
 | `modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py` | `BatchRecvAwaiter` partial-batch preservation & `Watch<T>` final-update-before-close drain |
-| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), Linux futex Dekker wake, Line 3 liveness / `reset_epoch()`, fail-closed untrusted header validation, `IORING_OP_FUTEX_WAIT` (Model E) & `ShmSlabPool` + `ShmCreditLedger` multi-ref/orphan-reclaim conservation (Model F) |
+| `modules/ipc/formal/check_ipc_ring.py` | `ShmRing` SPSC wrap-around (`kFrameFlagSkipWrap`), Linux/macOS futex & Win32 named `CreateEventW` Dekker wake, bidirectional `arm_writable_wait`, Line 3 liveness / `reset_epoch()`, fail-closed untrusted header validation, `IORING_OP_FUTEX_WAIT` (Model E) & `ShmSlabPool` + `ShmCreditLedger` multi-ref/orphan-reclaim conservation (Model F, `29/29` mutations) |
 | `modules/micro/formal/check_micro_deque.py` | `BoundedChaseLevDeque` + owner LIFO slot + 64-bit index wraparound |
-| `modules/micro/formal/check_micro_pool_park.py` | `MicroPool` Dekker park/wake, distributed `in_flight` two-pass quiesce, 16-shard `api_state` close guard, rotating `find_parked_worker` (`10/10` mutations) |
+| `modules/micro/formal/check_micro_pool_park.py` | `MicroPool` Dekker park/wake, distributed `in_flight` two-pass quiesce, 16-shard `api_state` close guard, rotating `find_parked_worker`, NUMA-local-preferred wake & fallback (`14/14` mutations) |
 | `modules/micro/formal/check_sharded_byte_cache.py` | `ShardedByteCache` `close()` vs `try_acquire()` CAS race & byte conservation |
-| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, Multishot `RECV` (`PBUF_RING`), `SEND_ZC` (`IORING_CQE_F_NOTIF` dual-CQE rendezvous), fixed-file slot recycle, persistent `EPOLLET` (Model C) & `IORING_OP_FUTEX_WAIT` (Model D, `42/42` mutations), Lifetime C teardown |
+| `modules/net/formal/check_net_op_lifecycle.py` | `IoOpNode` 5-state lifecycle, `EVFILT_USER` / `io_uring` `DEFER_TASKRUN` + `msg_ring` Dekker wakeup, Multishot `RECV` (`PBUF_RING`), `SEND_ZC` (`IORING_CQE_F_NOTIF` dual-CQE rendezvous), fixed-file slot recycle, persistent `EPOLLET` (Model C), `IORING_OP_FUTEX_WAIT` (Model D), persistent `kqueue EV_CLEAR` & IOCP dense `wait_writable` table (Model E, `50/50` mutations), Lifetime C teardown |
+| `modules/net/formal/check_net_tcp_pool.py` | `TcpConnectionPool<MaxConns>` slot conservation, generational ABA rejection, `DrainCoordinator` guard balance, and `ByteGate` lease conservation (`8/8` mutations) |
 
 ### 4.3 Deterministic Model-Driven Fuzz / Soak Suite (11 Harnesses)
 
@@ -190,7 +194,7 @@ bash tests/scripts/test_abi_1_0_compat.sh build/libsluice.so.1
 bash tests/scripts/check_abidiff.sh build/libsluice.so.1
 bash tests/scripts/test_install_package.sh
 
-# Formal checkers — 9 core + 11 module (run changed subsystem(s) + --self-test)
+# Formal checkers — 9 core + 15 module (run changed subsystem(s) + --self-test / --run-self-test)
 python3 formal/check_op_lifecycle.py --self-test
 python3 formal/check_byte_gate.py --self-test
 python3 formal/check_task_group.py --self-test
@@ -201,16 +205,20 @@ python3 formal/check_completion_queue.py --self-test
 python3 formal/check_timer_heap.py --self-test
 python3 formal/check_trace_ring.py --self-test
 python3 modules/control/formal/check_control_fsm.py --self-test
+python3 modules/control/formal/check_control_tenant_quota.py --self-test
+python3 modules/control/formal/check_control_codel.py --self-test
+python3 modules/control/formal/check_control_fair_quota.py --self-test
 python3 modules/coro_ext/formal/check_coro_broadcast.py --self-test
 python3 modules/coro_ext/formal/check_coro_combinators.py --self-test
 python3 modules/coro_ext/formal/check_coro_scope_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_select_lifecycle.py --self-test
 python3 modules/coro_ext/formal/check_coro_watch_batch_lifecycle.py --self-test
-python3 modules/ipc/formal/check_ipc_ring.py --self-test
+python3 modules/ipc/formal/check_ipc_ring.py --run-self-test
 python3 modules/micro/formal/check_micro_deque.py --self-test
-python3 modules/micro/formal/check_micro_pool_park.py --self-test
+python3 modules/micro/formal/check_micro_pool_park.py --run-self-test
 python3 modules/micro/formal/check_sharded_byte_cache.py --self-test
 python3 modules/net/formal/check_net_op_lifecycle.py --self-test
+python3 modules/net/formal/check_net_tcp_pool.py --self-test
 ```
 
 ### 4.5 Detailed Test Suite Catalog

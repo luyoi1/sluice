@@ -1,6 +1,6 @@
 # Sluice
 
-> **`v1.5.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
+> **`v1.6.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` `SOVERSION 1` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
 
 **Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`) and a modular header-only C++17/20/23 API (`Sluice::cxx`, `Sluice::cxx_coro`, `Sluice::execution`, optional C++20 Named Modules), plus an optional Standalone Asio adapter (`Sluice::asio`), six opt-in system modules (`telemetry`, `micro`, `net`, `coro_ext`, `control`, `ipc`), opt-in Python & Rust bindings (`bindings/python/`, `bindings/rust/`), and the 100%-compatible legacy wrapper (`Sluice::sluice`).
 
@@ -12,7 +12,7 @@ Pick your language to build from source, run an offline `< 3 s` Before/After bac
 
 | Language | 5-Minute Quickstart | Offline Before/After Demo (`<= 120` lines) | Local / Source Entry |
 | :--- | :--- | :--- | :--- |
-| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.5.0`) / `find_package(Sluice 1.5 CONFIG REQUIRED)` |
+| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.6.0`) / `find_package(Sluice 1.6 CONFIG REQUIRED)` |
 | **Python (3.10–3.14 / 3.13t–3.14t)** | [Python Quickstart](docs/guides/quickstart_python.md) | [`examples/demo_before_after_python.py`](examples/demo_before_after_python.py) | `pip install ./bindings/python` (4 bundled extensions, 0 runtime deps) |
 | **Rust (`sluice` / `sluice-tower`)** | [Rust Quickstart](docs/guides/quickstart_rust.md) | [`bindings/rust/sluice-tower/examples/demo_before_after_axum.rs`](bindings/rust/sluice-tower/examples/demo_before_after_axum.rs) | Cargo `path` / `git` (`--features vendored` or `SLUICE_LIB_DIR`; `--no-default-features` for 0-`tokio` `CqDriver`) |
 
@@ -24,7 +24,7 @@ Pick your language to build from source, run an offline `< 3 s` Before/After bac
 
 - **Deterministic memory & concurrency admission**: `ByteGate` (unified Fast/Slow byte budget, dedicated `fast_reserve_bytes`, slow-saturation bypass, two-stage `shrink_lease`, non-blocking `try_acquire`, online `set_budget` / `try_resize_lease`, single-lock `release_batch`) and `ResourceLane(0..K-1)` (bounded leaf-only concurrency, `fast_reserve_k`, zero-hijack `run_sync` handoff, intrusive RB-Tree numeric priority queue, Token Mode permits, online `set_limit`, `release_permit_batch`).
 - **Priority execution & ordered egress**: Cgroup/Job-Object-aware fixed-stack worker pool (`P0_Egress > P1_Compute > P2_Ingress`, Fast/Slow weighted deficit + epoch aging, zero-alloc intrusive `slc_task_node_t` & `post_batch`), `OrderedCommitter` (bounded + 64-bit streaming/`MANUAL_PULL` + multi-slot generational window watch + `complete_batch`), `TaskGroup` (`Open -> Sealed -> Drained` with suffix pruning), `CompletionQueue` (lock-free Vyukov MPSC with coalesced `wake_fn` & exact `close_and_quiesce`), nanosecond `Timer`, and `TraceRing` (drop-newest or Seqlock overwrite-oldest).
-- **Zero-allocation, `-fno-exceptions -fno-rtti`, & formal verification**: Strict `SLUICE_1.0..1.10` forward ABI compatibility (`SOVERSION 1`, `MACHO_CURRENT_VERSION 1.10.0`), cross-DSO zero-malloc verified hot paths (`-DSLUICE_CXX_FORBID_HEAP_ALLOC=1`), **28/28** headers: 26 core + 2 opt-in exception (`<sluice/cxx/exceptions.hpp>` & `<sluice/cxx/coro_exceptions.hpp>`), **20** exhaustive BFS model checkers (**9** core + **11** module), **11** dual-mode libFuzzer targets, and deterministic OOM fault injection across all 28 `std::nothrow` sites.
+- **Zero-allocation, `-fno-exceptions -fno-rtti`, & formal verification**: Strict `SLUICE_1.0..1.10` forward ABI compatibility (`SOVERSION 1`, `MACHO_CURRENT_VERSION 1.10.0`), cross-DSO zero-malloc verified hot paths (`-DSLUICE_CXX_FORBID_HEAP_ALLOC=1`), **28/28** headers: 26 core + 2 opt-in exception (`<sluice/cxx/exceptions.hpp>` & `<sluice/cxx/coro_exceptions.hpp>`), **24** exhaustive BFS model checkers (**9** core + **15** module), **11** dual-mode libFuzzer targets, and deterministic OOM fault injection across all 28 `std::nothrow` sites.
 
 ---
 
@@ -60,13 +60,13 @@ Consume via CMake `FetchContent` (zero external dependencies):
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.5.0)
+FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.6.0)
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
 target_link_libraries(my_target PRIVATE Sluice::cxx) # or Sluice::c / Sluice::cxx_coro / Sluice::execution
 ```
 
-Or consume an installed prefix with `find_package(Sluice 1.5 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
+Or consume an installed prefix with `find_package(Sluice 1.6 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
 - **Python**: `pip install ./bindings/python` (see [`bindings/python/README.md`](bindings/python/README.md) & [Python Quickstart](docs/guides/quickstart_python.md)).
 - **Rust**: Cargo `path` / `git` workspace crates in [`bindings/rust/`](bindings/rust/) (see [Rust Quickstart](docs/guides/quickstart_rust.md)).
 - **Bazel / Nix / vcpkg / Conan 2 / Homebrew**: [`MODULE.bazel`](MODULE.bazel), root [`flake.nix`](flake.nix) (`nix build github:luyoi1/sluice`), [`packaging/vcpkg/`](packaging/vcpkg/), [`packaging/conan/`](packaging/conan/), and [`packaging/homebrew/sluice.rb`](packaging/homebrew/sluice.rb).
@@ -94,7 +94,7 @@ Real-world 48-task / 610-page document-conversion results (`-93.6%` Short E2E P9
 
 - **Drop-in `SOVERSION 1` forward compatibility**: Binaries linked against `SLUICE_1.0..1.9` run unmodified (`LD_BIND_NOW=1`) against `SLUICE_1.10` (`libsluice.so.1` / `MACHO_CURRENT_VERSION 1.10.0`). On Windows, MSVC `sluice.dll` / MinGW `libsluice.dll` use the exact 102-symbol `cmake/sluice.def`, exporting strictly the 102 C99 `slc_*` symbols defined in `cmake/sluice.def` (zero C++ or test-hook exports).
 - **ELF & ABI verification**: `tests/scripts/audit_symbols.sh` verifies `SLUICE_1.0` (38) + `SLUICE_1.1` (5) + `SLUICE_1.2` (3) + `SLUICE_1.3` (18) + `SLUICE_1.4` (7) + `SLUICE_1.5` (9) + `SLUICE_1.6` (3) + `SLUICE_1.7` (10) + `SLUICE_1.8` (2) + `SLUICE_1.9` (5) + `SLUICE_1.10` (2) = **102** ELF symbol exports, zero third-party `DT_NEEDED`, `-Wl,-z,nodelete`, and Debian Bullseye symbol ceilings (`--release-profile bullseye`), paired with `tests/scripts/check_abidiff.sh`, `tests/scripts/test_abi_1_0_compat.sh` (including the offline 102-symbol ELF bucket verifier), and `tests/scripts/check_cxx_includes.py` (**28/28** headers: 26 core + 2 opt-in exception).
-- **Formal verification**: **20** exhaustive BFS model checkers (**9** core + **11** module across `formal/` and `modules/*/formal/`, each with `--self-test`) plus **11** dual-mode libFuzzer targets. Full verification commands and suite catalog are documented in [Architecture & ABI Stability Guide §4](docs/architecture_and_abi_stability.md#4-formal-verification--deterministic-fuzz-stack).
+- **Formal verification**: **24** exhaustive BFS model checkers (**9** core + **15** module across `formal/` and `modules/*/formal/`, each with `--self-test` / `--run-self-test`) plus **11** dual-mode libFuzzer targets. Full verification commands and suite catalog are documented in [Architecture & ABI Stability Guide §4](docs/architecture_and_abi_stability.md#4-formal-verification--deterministic-fuzz-stack).
 
 ---
 

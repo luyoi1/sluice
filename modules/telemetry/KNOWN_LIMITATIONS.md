@@ -45,9 +45,11 @@
 
 5. **OTLP Trace Timestamp Domain**:
    - `slc_trace_event_t::ts_ns` uses `slc_monotonic_now_ns()` (monotonic clock, not wall-clock
-     Unix epoch). `format_otlp_traces_json()` / `encode_otlp_traces_protobuf()` preserve exact
-     relative nanosecond deltas using monotonic timestamps; hosts correlating traces across
-     processes should add a wall-clock offset before exporting to a collector.
+     Unix epoch). `format_otlp_traces_json()` / `encode_otlp_traces_protobuf()` accept an
+     optional `wall_clock_offset_ns` parameter to shift monotonic spans into Unix epoch
+     nanoseconds; hosts correlating traces across processes can compute this offset with
+     `sluice::telemetry::otlp_wall_clock_offset_ns()` (zero global state, zero heap allocation,
+     midpoint-bracketed calibration against `std::chrono::system_clock`).
 
 6. **OTLP `asInt` Signed 64-bit Representation**:
    - `NumberDataPoint.as_int` (`sfixed64`) covers `[INT64_MIN, INT64_MAX]`. Monotonic counters

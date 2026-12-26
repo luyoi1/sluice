@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,19 @@
 
 namespace sluice {
 namespace telemetry {
+
+/// Calibrate (unix_epoch_ns - slc_monotonic_now_ns()) via midpoint bracketing.
+/// Zero global state, zero heap allocation, noexcept.
+[[nodiscard]] inline int64_t otlp_wall_clock_offset_ns() noexcept {
+    const uint64_t mono_before = slc_monotonic_now_ns();
+    const auto sys_dur = std::chrono::system_clock::now().time_since_epoch();
+    const uint64_t mono_after = slc_monotonic_now_ns();
+    const int64_t sys_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(sys_dur).count();
+    const uint64_t mono_mid =
+        mono_before + ((mono_after >= mono_before) ? ((mono_after - mono_before) >> 1u) : 0u);
+    return sys_ns - static_cast<int64_t>(mono_mid);
+}
 
 namespace otlp_detail {
 
@@ -648,6 +662,107 @@ inline std::vector<OtlpMetric> build_metrics(const TelemetrySnapshot& snap) {
         push_sum("sluice.ipc.ring.bytes_committed", "Total payload bytes committed to ShmRing.", "By", std::move(bcom));
         push_sum("sluice.ipc.ring.frames_consumed", "Total frames consumed from ShmRing.", "1", std::move(fcon));
         push_sum("sluice.ipc.ring.bytes_consumed", "Total payload bytes consumed from ShmRing.", "By", std::move(bcon));
+    }
+
+    // --- WeightedFairQuota (zero-coupling POD snapshot) ---
+    if (!snap.fair_quotas.empty()) {
+        std::vector<OtlpDataPoint> rate, burst, tenants, wc, acq, borrow, rej;
+        for (const auto& q : snap.fair_quotas) {
+            rate.push_back({{sa("quota", q.name)}, detail::clamp_u64_to_i64(q.stats.total_units_per_sec)});
+            burst.push_back({{sa("quota", q.name)}, detail::clamp_u64_to_i64(q.stats.shared_burst_units)});
+            tenants.push_back({{sa("quota", q.name)}, static_cast<int64_t>(q.stats.registered_tenants)});
+            wc.push_back({{sa("quota", q.name)}, q.stats.work_conserving ? 1 : 0});
+            acq.push_back({{sa("quota", q.name)}, detail::clamp_u64_to_i64(q.stats.total_acquired_units)});
+            borrow.push_back({{sa("quota", q.name)}, detail::clamp_u64_to_i64(q.stats.total_borrowed_units)});
+            rej.push_back({{sa("quota", q.name)}, detail::clamp_u64_to_i64(q.stats.total_rejected_requests)});
+        }
+        push_gauge("sluice.fair_quota.total_units_per_sec", "Configured WeightedFairQuota total units per second.", "1", std::move(rate));
+        push_gauge("sluice.fair_quota.shared_burst_units", "Configured WeightedFairQuota shared burst units.", "1", std::move(burst));
+        push_gauge("sluice.fair_quota.registered_tenants", "Registered tenants in WeightedFairQuota.", "1", std::move(tenants));
+        push_gauge("sluice.fair_quota.work_conserving", "1 if WeightedFairQuota is work-conserving.", "1", std::move(wc));
+        push_sum("sluice.fair_quota.acquired_units", "Total units acquired from WeightedFairQuota.", "1", std::move(acq));
+        push_sum("sluice.fair_quota.borrowed_units", "Total idle units borrowed in WeightedFairQuota.", "1", std::move(borrow));
+        push_sum("sluice.fair_quota.rejected_requests", "Total requests rejected by WeightedFairQuota.", "1", std::move(rej));
+    }
+
+    // --- TenantConcurrencyQuota (zero-coupling POD snapshot) ---
+    if (!snap.tenant_quotas.empty()) {
+        std::vector<OtlpDataPoint> reg, max_inf, max_by, cur_inf, cur_by, rej;
+        for (const auto& t : snap.tenant_quotas) {
+            reg.push_back({{sa("tenant", t.name)}, t.stats.registered ? 1 : 0});
+            max_inf.push_back({{sa("tenant", t.name)}, detail::clamp_u64_to_i64(t.stats.max_inflight)});
+            max_by.push_back({{sa("tenant", t.name)}, detail::clamp_u64_to_i64(t.stats.max_bytes)});
+            cur_inf.push_back({{sa("tenant", t.name)}, detail::clamp_u64_to_i64(t.stats.current_inflight)});
+            cur_by.push_back({{sa("tenant", t.name)}, detail::clamp_u64_to_i64(t.stats.current_bytes)});
+            rej.push_back({{sa("tenant", t.name)}, detail::clamp_u64_to_i64(t.stats.rejected_requests)});
+        }
+        push_gauge("sluice.tenant_quota.registered", "1 if tenant is registered in TenantConcurrencyQuota.", "1", std::move(reg));
+        push_gauge("sluice.tenant_quota.max_inflight", "Configured max in-flight concurrency for tenant.", "1", std::move(max_inf));
+        push_gauge("sluice.tenant_quota.max_bytes", "Configured max in-flight bytes for tenant.", "By", std::move(max_by));
+        push_gauge("sluice.tenant_quota.current_inflight", "Current in-flight requests for tenant.", "1", std::move(cur_inf));
+        push_gauge("sluice.tenant_quota.current_bytes", "Current in-flight bytes for tenant.", "By", std::move(cur_by));
+        push_sum("sluice.tenant_quota.rejected_requests", "Total requests rejected for tenant.", "1", std::move(rej));
+    }
+
+    // --- PriorityLoadShedder (zero-coupling POD snapshot) ---
+    if (!snap.priority_shedders.empty()) {
+        std::vector<OtlpDataPoint> deq, acc, shed, lifo, by_lvl;
+        static constexpr const char* kLevelNames[8] = {"0", "1", "2", "3", "4", "5", "6", "7"};
+        for (const auto& p : snap.priority_shedders) {
+            deq.push_back({{sa("shedder", p.name)}, detail::clamp_u64_to_i64(p.stats.total_dequeued)});
+            acc.push_back({{sa("shedder", p.name)}, detail::clamp_u64_to_i64(p.stats.total_accepted)});
+            shed.push_back({{sa("shedder", p.name)}, detail::clamp_u64_to_i64(p.stats.total_shed)});
+            lifo.push_back({{sa("shedder", p.name)}, detail::clamp_u64_to_i64(p.stats.total_prefer_lifo)});
+            for (std::size_t lvl = 0u; lvl < 8u; ++lvl) {
+                by_lvl.push_back({{sa("shedder", p.name), sa("level", kLevelNames[lvl])},
+                                  detail::clamp_u64_to_i64(p.stats.shed_by_level[lvl])});
+            }
+        }
+        push_sum("sluice.priority_shedder.dequeued", "Total requests dequeued by PriorityLoadShedder.", "1", std::move(deq));
+        push_sum("sluice.priority_shedder.accepted", "Total requests accepted by PriorityLoadShedder.", "1", std::move(acc));
+        push_sum("sluice.priority_shedder.shed", "Total requests shed by PriorityLoadShedder.", "1", std::move(shed));
+        push_sum("sluice.priority_shedder.prefer_lifo", "Total adaptive LIFO recommendations by PriorityLoadShedder.", "1", std::move(lifo));
+        push_sum("sluice.priority_shedder.shed_by_level", "Total requests shed per priority level.", "1", std::move(by_lvl));
+    }
+
+    // --- CommitterIngressController (zero-coupling POD snapshot) ---
+    if (!snap.committer_ingresses.empty()) {
+        std::vector<OtlpDataPoint> scale, reserve, stalled, stall_ns, occ;
+        for (const auto& c : snap.committer_ingresses) {
+            scale.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.slow_budget_scale_permille)});
+            reserve.push_back({{sa("committer", c.name)}, detail::clamp_u64_to_i64(c.stats.recommended_fast_reserve_bytes)});
+            stalled.push_back({{sa("committer", c.name)}, c.stats.hol_stalled ? 1 : 0});
+            stall_ns.push_back({{sa("committer", c.name)}, detail::clamp_u64_to_i64(c.stats.stall_ns)});
+            occ.push_back({{sa("committer", c.name)}, static_cast<int64_t>(c.stats.window_occupancy_permille)});
+        }
+        push_gauge("sluice.committer_ingress.slow_budget_scale_permille", "Recommended slow-path budget scale in permille.", "1", std::move(scale));
+        push_gauge("sluice.committer_ingress.recommended_fast_reserve_bytes", "Recommended dynamic fast_reserve_bytes.", "By", std::move(reserve));
+        push_gauge("sluice.committer_ingress.hol_stalled", "1 if OrderedCommitter next_commit_ord is HOL-stalled.", "1", std::move(stalled));
+        push_gauge("sluice.committer_ingress.stall_ns", "Elapsed HOL stall duration in nanoseconds.", "ns", std::move(stall_ns));
+        push_gauge("sluice.committer_ingress.window_occupancy_permille", "Current reorder window occupancy in permille.", "1", std::move(occ));
+    }
+
+    // --- ShmSlabPool (zero-coupling POD snapshot) ---
+    if (!snap.shm_slab_pools.empty()) {
+        std::vector<OtlpDataPoint> pid, sbytes, scount, active, ep, allocs, rels, reclaims;
+        for (const auto& s : snap.shm_slab_pools) {
+            pid.push_back({{sa("slab", s.name)}, static_cast<int64_t>(s.stats.pool_id)});
+            sbytes.push_back({{sa("slab", s.name)}, static_cast<int64_t>(s.stats.slot_bytes)});
+            scount.push_back({{sa("slab", s.name)}, static_cast<int64_t>(s.stats.slot_count)});
+            active.push_back({{sa("slab", s.name)}, static_cast<int64_t>(s.stats.active_slots)});
+            ep.push_back({{sa("slab", s.name)}, detail::clamp_u64_to_i64(s.stats.epoch)});
+            allocs.push_back({{sa("slab", s.name)}, detail::clamp_u64_to_i64(s.stats.alloc_count)});
+            rels.push_back({{sa("slab", s.name)}, detail::clamp_u64_to_i64(s.stats.release_count)});
+            reclaims.push_back({{sa("slab", s.name)}, detail::clamp_u64_to_i64(s.stats.reclaim_count)});
+        }
+        push_gauge("sluice.shm_slab.pool_id", "Configured ShmSlabPool identifier.", "1", std::move(pid));
+        push_gauge("sluice.shm_slab.slot_bytes", "Configured bytes per slab slot.", "By", std::move(sbytes));
+        push_gauge("sluice.shm_slab.slot_count", "Configured total slab slots.", "1", std::move(scount));
+        push_gauge("sluice.shm_slab.active_slots", "Currently allocated/in-flight slab slots.", "1", std::move(active));
+        push_gauge("sluice.shm_slab.epoch", "ShmSlabPool header epoch.", "1", std::move(ep));
+        push_sum("sluice.shm_slab.allocs", "Total slab slot allocations.", "1", std::move(allocs));
+        push_sum("sluice.shm_slab.releases", "Total slab slot releases.", "1", std::move(rels));
+        push_sum("sluice.shm_slab.reclaims", "Total orphaned slab slots reclaimed.", "1", std::move(reclaims));
     }
 
     return metrics;

@@ -1,3 +1,25 @@
+#if defined(SLUICE_ENABLE_USDT) && (SLUICE_ENABLE_USDT) && defined(__linux__) && defined(__has_include)
+#  if __has_include(<sluice/telemetry/module_usdt.hpp>)
+#    include <sluice/telemetry/module_usdt.hpp>
+#  endif
+#endif
+#ifndef SLUICE_MICRO_USDT_POST_OVERLOADED
+#  define SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, batch_size) \
+       do {                                                                      \
+           (void)(worker_count);                                                 \
+           (void)(inbox_cap);                                                    \
+           (void)(batch_size);                                                   \
+       } while (0)
+#endif
+#ifndef SLUICE_MICRO_USDT_EXTERNAL_HELP
+#  define SLUICE_MICRO_USDT_EXTERNAL_HELP(worker_count, active_searchers, parked_workers) \
+       do {                                                                               \
+           (void)(worker_count);                                                          \
+           (void)(active_searchers);                                                      \
+           (void)(parked_workers);                                                        \
+       } while (0)
+#endif
+
 #include <sluice/micro/deque.hpp>
 #include <sluice/micro/micro_pool.hpp>
 #include <sluice/micro/mpsc_inbox.hpp>
@@ -725,6 +747,9 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         assert(task.fn != nullptr);
         task.fn(task.ctx);
         stat_external_help_executed.fetch_add(1u, std::memory_order_relaxed);
+        const uint64_t s = ec_state.load(std::memory_order_relaxed);
+        SLUICE_MICRO_USDT_EXTERNAL_HELP(
+            worker_count, extract_searchers(s), extract_waiters(s));
         on_external_task_finished(1u);
     }
 
@@ -1037,6 +1062,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
         on_external_task_finished(over_counted);
         stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
+        SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, 1u);
         return cxx::Error::overloaded;
     }
 
@@ -1151,6 +1177,8 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
 
         if (accepted == 0u) {
             stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
+            SLUICE_MICRO_USDT_POST_OVERLOADED(
+                worker_count, inbox_cap, static_cast<uint32_t>(tasks.size()));
             return cxx::Error::overloaded;
         }
         workers[start].stat_batch_posts.fetch_add(1u, std::memory_order_relaxed);
@@ -1323,6 +1351,7 @@ struct alignas(kMicroCacheLineBytes) MicroPoolImpl {
         }
         owner_inc_release(me.local_completed, 1u);
         stat_post_overloaded.fetch_add(1u, std::memory_order_relaxed);
+        SLUICE_MICRO_USDT_POST_OVERLOADED(worker_count, inbox_cap, 1u);
         return cxx::Error::overloaded;
     }
 

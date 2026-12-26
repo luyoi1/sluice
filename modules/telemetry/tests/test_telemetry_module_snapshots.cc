@@ -516,6 +516,110 @@ int main() {
     }
 #endif
 
+    // v1.5.0: 5 additional v1.3/v1.4 primitives (WeightedFairQuota, TenantConcurrencyQuota,
+    // PriorityLoadShedder, CommitterIngress, ShmSlabPool) Prometheus + OTLP export parity.
+    {
+        struct DuckFairQuotaStats {
+            uint64_t total_units_per_sec = 10000u;
+            uint64_t shared_burst_units = 2000u;
+            uint32_t registered_tenants = 4u;
+            bool work_conserving = true;
+            uint64_t total_acquired_units = 50000u;
+            uint64_t total_borrowed_units = 1200u;
+            uint64_t total_rejected_requests = 9u;
+        };
+        struct DuckTenantQuotaStats {
+            bool registered = true;
+            uint64_t max_inflight = 64u;
+            uint64_t max_bytes = 1048576u;
+            uint64_t current_inflight = 12u;
+            uint64_t current_bytes = 65536u;
+            uint64_t rejected_requests = 3u;
+        };
+        struct DuckPriorityShedderStats {
+            uint64_t total_dequeued = 500u;
+            uint64_t total_accepted = 470u;
+            uint64_t total_shed = 30u;
+            uint64_t total_prefer_lifo = 15u;
+            std::array<uint64_t, 8> shed_by_level{0u, 1u, 2u, 3u, 4u, 5u, 6u, 9u};
+        };
+        struct DuckCommitterIngressDecision {
+            uint32_t slow_budget_scale_permille = 400u;
+            uint64_t recommended_fast_reserve_bytes = 262144u;
+            bool hol_stalled = true;
+            uint64_t stall_ns = 75000000u;
+            uint32_t window_occupancy_permille = 850u;
+        };
+        struct DuckShmSlabStats {
+            uint32_t pool_id = 7u;
+            uint32_t slot_bytes = 65536u;
+            uint32_t slot_count = 32u;
+            uint32_t active_slots = 5u;
+            uint64_t epoch = 3u;
+            uint64_t alloc_count = 100u;
+            uint64_t release_count = 93u;
+            uint64_t reclaim_count = 2u;
+        };
+
+        TelemetrySnapshot v15_snap;
+        v15_snap.add_weighted_fair_quota("wfq_a", DuckFairQuotaStats{});
+        v15_snap.add_weighted_fair_quota("wfq_b", WeightedFairQuotaSnapshot::from_stats(DuckFairQuotaStats{}));
+        v15_snap.add_tenant_concurrency_quota("tenant_a", DuckTenantQuotaStats{});
+        v15_snap.add_tenant_concurrency_quota("tenant_b", TenantConcurrencyQuotaSnapshot::from_stats(DuckTenantQuotaStats{}));
+        v15_snap.add_priority_load_shedder("pshed_a", DuckPriorityShedderStats{});
+        v15_snap.add_priority_load_shedder("pshed_b", PriorityLoadShedderSnapshot::from_stats(DuckPriorityShedderStats{}));
+        v15_snap.add_committer_ingress("comm_a", DuckCommitterIngressDecision{});
+        v15_snap.add_committer_ingress("comm_b", CommitterIngressSnapshot::from_stats(DuckCommitterIngressDecision{}));
+        v15_snap.add_shm_slab_pool("slab_a", DuckShmSlabStats{});
+        v15_snap.add_shm_slab_pool("slab_b", ShmSlabPoolSnapshot::from_stats(DuckShmSlabStats{}));
+
+        const std::string v15_prom = format_prometheus(v15_snap);
+        check(count_occurrences(v15_prom, "# HELP sluice_fair_quota_acquired_units_total ") == 1u,
+              "single # HELP for fair_quota acquired_units_total");
+        check(count_occurrences(v15_prom, "# HELP sluice_tenant_quota_current_inflight ") == 1u,
+              "single # HELP for tenant_quota current_inflight");
+        check(count_occurrences(v15_prom, "# HELP sluice_priority_shedder_shed_by_level_total ") == 1u,
+              "single # HELP for priority_shedder shed_by_level_total");
+        check(count_occurrences(v15_prom, "# HELP sluice_committer_ingress_hol_stalled ") == 1u,
+              "single # HELP for committer_ingress hol_stalled");
+        check(count_occurrences(v15_prom, "# HELP sluice_shm_slab_reclaim_total ") == 1u,
+              "single # HELP for shm_slab reclaim_total");
+        check(v15_prom.find("sluice_fair_quota_borrowed_units_total{quota=\"wfq_a\"} 1200") != std::string::npos,
+              "fair_quota borrowed sample present");
+        check(v15_prom.find("sluice_tenant_quota_current_bytes{tenant=\"tenant_a\"} 65536") != std::string::npos,
+              "tenant_quota current_bytes sample present");
+        check(v15_prom.find("sluice_priority_shedder_shed_by_level_total{shedder=\"pshed_a\",level=\"7\"} 9") != std::string::npos,
+              "priority_shedder shed_by_level level=7 sample present");
+        check(v15_prom.find("sluice_committer_ingress_slow_budget_scale_permille{committer=\"comm_a\"} 400") != std::string::npos,
+              "committer_ingress slow_budget_scale_permille sample present");
+        check(v15_prom.find("sluice_shm_slab_active_slots{slab=\"slab_a\"} 5") != std::string::npos,
+              "shm_slab active_slots sample present");
+
+        const std::string v15_json = format_otlp_metrics_json(v15_snap);
+        check(v15_json.find("sluice.fair_quota.acquired_units") != std::string::npos,
+              "OTLP JSON fair_quota.acquired_units");
+        check(v15_json.find("sluice.tenant_quota.current_inflight") != std::string::npos,
+              "OTLP JSON tenant_quota.current_inflight");
+        check(v15_json.find("sluice.priority_shedder.shed_by_level") != std::string::npos,
+              "OTLP JSON priority_shedder.shed_by_level");
+        check(v15_json.find("sluice.committer_ingress.hol_stalled") != std::string::npos,
+              "OTLP JSON committer_ingress.hol_stalled");
+        check(v15_json.find("sluice.shm_slab.reclaims") != std::string::npos,
+              "OTLP JSON shm_slab.reclaims");
+
+        const std::string v15_pb = encode_otlp_metrics_protobuf(v15_snap);
+        check(v15_pb.find("sluice.fair_quota.total_units_per_sec") != std::string::npos,
+              "OTLP protobuf fair_quota.total_units_per_sec");
+        check(v15_pb.find("sluice.tenant_quota.rejected_requests") != std::string::npos,
+              "OTLP protobuf tenant_quota.rejected_requests");
+        check(v15_pb.find("sluice.priority_shedder.prefer_lifo") != std::string::npos,
+              "OTLP protobuf priority_shedder.prefer_lifo");
+        check(v15_pb.find("sluice.committer_ingress.stall_ns") != std::string::npos,
+              "OTLP protobuf committer_ingress.stall_ns");
+        check(v15_pb.find("sluice.shm_slab.allocs") != std::string::npos,
+              "OTLP protobuf shm_slab.allocs");
+    }
+
     std::printf("PASS: test_telemetry_module_snapshots (prom=%zuB, otlp_json=%zuB, otlp_pb=%zuB, pf=%zuB)\n",
                 prom.size(), otlp_json.size(), otlp_pb.size(), batch_pf.size());
     return 0;

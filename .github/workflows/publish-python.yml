@@ -110,7 +110,8 @@ jobs:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp313t-* cp314-* cp314t-*"
           CIBW_SKIP: "*-musllinux_* *-win32"
-          CIBW_ENABLE: "cpython-freethreading"
+          # cibuildwheel v4.4+ enables free-threaded CPython (3.13t/3.14t) by default;
+          # passing CIBW_ENABLE=cpython-freethreading raises ConfigurationError.
           CIBW_BUILD_VERBOSITY: "1"
           CIBW_TEST_COMMAND: >
             python -c "import sys, sysconfig, sluice;

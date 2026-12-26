@@ -59,7 +59,7 @@ try:
 except ImportError:
     _ipc_ext = None  # type: ignore[assignment]
 
-__version__: str = "1.6.0"
+__version__: str = "1.7.0"
 HAS_CONTROL_EXT: bool = _control_ext is not None
 HAS_TELEMETRY_EXT: bool = _telemetry_ext is not None
 HAS_IPC_EXT: bool = _ipc_ext is not None

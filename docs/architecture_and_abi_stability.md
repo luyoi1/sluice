@@ -58,7 +58,7 @@ Binaries linked against any `SLUICE_1.x` baseline on `SOVERSION 1` run unmodifie
 | `SLUICE_1.10` | +2 | **102** | Single-lock batched release (`slc_gate_release_batch`, `slc_lane_release_permit_batch`) + Seqlock `SLC_FLAG_TRACE_OVERWRITE_OLDEST` / `SLC_TRACE_DRAIN_FLAG_OVERWRITTEN` |
 | *`SLUICE_1.11+` (future)* | *additive* | *102 + N* | *Reserved next version node chained after `SLUICE_1.10`; must leave `SLUICE_1.0..1.10` untouched.* |
 
-*(At `v1.6.0`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_2`, **41** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols + 2 `1.2` per-worker `owner_id` symbols `slc_ipc_slab_try_alloc_owned` / `slc_ipc_slab_reclaim_owner`) is physically isolated from `libsluice` with zero Core ABI pollution and ships with **`SOVERSION 1`** (`libsluice_ipc.so.1` / `@rpath/libsluice_ipc.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.2.0`). All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
+*(At `v1.7.0`, Core `libsluice` `SLUICE_1.0..1.10` strictly remains 0-Core-ABI with **102** exported symbols across `cmake/exports_whitelist.txt`, `cmake/sluice.lds`, and `cmake/sluice.def`; `SOVERSION 1`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.10.0`. The opt-in IPC C99 facade `libsluice_ipc` (`SLC_IPC_ABI_VERSION_1_2`, **41** `slc_ipc_*` symbols in `modules/ipc/include/sluice/ipc/ipc_c.h`: 29 `1.0` ring symbols + 10 `1.1` `slc_ipc_slab_*` symbols + 2 `1.2` per-worker `owner_id` symbols `slc_ipc_slab_try_alloc_owned` / `slc_ipc_slab_reclaim_owner`) is physically isolated from `libsluice` with zero Core ABI pollution and ships with **`SOVERSION 1`** (`libsluice_ipc.so.1` / `@rpath/libsluice_ipc.1.dylib`, `MACHO_COMPATIBILITY_VERSION 1.0.0`, `MACHO_CURRENT_VERSION 1.2.0`). All future `SLUICE_1.11+` Core additions remain on `SOVERSION 1` and chain directly after `SLUICE_1.10` in `cmake/sluice.lds`.)*
 
 ### 2.2 Mandatory Rules for Adding `SLUICE_1.11+` or Any New Version Node
 
@@ -75,7 +75,7 @@ All extensible options, attributes, and stats structs begin with `{ uint32_t str
 - **Boundary-floored copies**: `floor_struct_size()` clamps `min(caller_size, local_size)` down to the largest known field-boundary entry in `k*Boundaries[]` (`src/capi/sluice_c_api.cc`), preventing partial-field reads/writes if a caller supplies an intermediate size. All copies use alignment-safe `memcpy`.
 - **Frozen layout sizes (verified via `static_assert` in `src/capi/sluice_c_api.cc` and `tests/test_abi_layout_golden.c`)**:
 
-| Struct | Frozen Historical Prefix | Current Size (`v1.6.0` / `SLUICE_1.10`) |
+| Struct | Frozen Historical Prefix | Current Size (`v1.7.0` / `SLUICE_1.10`) |
 | :--- | :--- | :--- |
 | `slc_op_storage_t` | — | `256 B` |
 | `slc_task_node_t` | — | `128 B` |

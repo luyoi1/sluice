@@ -37,5 +37,5 @@ required-features = ["tokio"]
 name = "custom_reactor_poll"
 
 [dependencies]
-sluice-sys = { version = "1.6.0", path = "../sluice-sys" }
+sluice-sys = { version = "1.7.0", path = "../sluice-sys" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"], optional = true }

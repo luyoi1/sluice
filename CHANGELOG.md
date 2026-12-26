@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-26
+
+Zero-ABI P2300 execution header split, Core `TimerHeap` lock contention elimination, Linux `io_uring` deepening + cross-platform UDP GSO/GRO, fail-closed bounded HTTP `POST`, 16/16 Perfetto + 13-probe zero-semaphore USDT, and Python/Rust parity release on **`SOVERSION 1`** (**strict 0-Core-ABI**: `SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; **strict 0-IPC-ABI**: isolated `libsluice_ipc 1.2`, **41** C99 exports unchanged, `MACHO_CURRENT_VERSION 1.2.0`).
+
+### Added & Hardened
+- **P2300 Execution 6-Subheader DAG Split & `MicroScheduler` Extensions (`include/sluice/execution/`, `modules/micro`, `cxx_modules/`, `.github/workflows/ci.yml`)**:
+  - Split monolithic `<sluice/execution.hpp>` into 6 strictly acyclic, zero-`<optional>`, zero-`<coroutine>`, `-fno-exceptions -fno-rtti` subheaders (`core.hpp`, `cq_dispatcher.hpp`, `senders.hpp`, `combinators.hpp`, `scope.hpp`, `algorithms.hpp`; total checked headers **28 → 34**: 32 core + 2 opt-in exception) with a 25-line backward-compatible umbrella `<sluice/execution.hpp>` and narrowed `<sluice/execution_coro.hpp>` / `<sluice/micro/execution_scheduler.hpp>` to depend only on `<sluice/execution/core.hpp>`.
+  - Added `read_env(query)` and lightweight `sender_adaptor_closure` (`operator|`) in `execution/core.hpp`, pipelined `operator| micro_bulk<MaxShards>(shape, fn)` with per-iteration cooperative `stop_requested()` cancellation, and zero-extra-thread `MicroScheduler::schedule_after` / `schedule_at` reusing Core `slc_timer_arm_op`.
+  - Wired 40-hex SHA-pinned `linux-stdexec-interop` CI job testing `NVIDIA/stdexec` interop under both `-fno-exceptions -fno-rtti` and exceptions-enabled builds.
+- **Core `TimerHeap` / `timer_op_mu_` 0-ABI Lock Optimization (`src/core/timer_heap.{h,cc}`, `src/core/priority_pool.cc`, `formal/check_timer_heap.py`)**:
+  - Guarded `timer_arm_op()` and `cancel_timer_op_from_api()` to invoke `TimerHeap::upsert_target_ns_nonblocking` only on strict min-deadline transitions (skipping `timer_heap_.mu_` on non-min inserts and equal-deadline ties while keeping `on_timer_op_deadline()` unconditionally re-armed).
+  - Added `TimerHeap::cancel_waiters_` under `TimerHeap::mu_` to skip idle `cancel_cv_.notify_all()` broadcasts when no thread is waiting on `firing_id_`/`firing_target_`.
+  - Expanded `formal/check_timer_heap.py` with `S8_timer_op_min_guard_and_equal_dl` and **23/23** caught mutations plus `benchmarks/v170_timer_10k_bench.cc`.
+- **Linux `io_uring` Deepening, Zero-Coupling `ShmShardedNetBridge<N>`, & Cross-Platform UDP GSO/GRO (`modules/net`, `modules/ipc`, `cxx_modules/`)**:
+  - Implemented strict 3-tier Linux `io_uring` probe fallback (`DEFER_TASKRUN` → mutually-exclusive `COOP_TASKRUN | TASKRUN_FLAG` → legacy `CLAMP`) with `SLUICE_NET_URING_DISABLE_DEFER` / `SLUICE_NET_URING_FORCE_LEGACY` overrides.
+  - Added read-side zero-copy `IORING_OP_READ_FIXED` (`ReadFixedAwaiter` / `async_read_fixed()` with overflow-safe registered-buffer bounds validation and transparent fallback) and UDP `IORING_OP_RECVMSG | IORING_RECV_MULTISHOT` + `PBUF_RING` (`UdpPbufRecvAwaiter` / `async_recv_udp_pbuf()` with `MSG_TRUNC` detection, `-ENOBUFS` lazy rearm, `-EOPNOTSUPP` fallback, and 0 pbuf leak verified by `check_net_op_lifecycle.py` **56/56** mutations).
+  - Added header-only, zero-link-coupling `ShmShardedNetBridge<NumShards>` in `<sluice/ipc/ring_net_bridge.hpp>` (0 `#include <sluice/net/...>`, 0 `Sluice::ipc → Sluice::net` link edge) supporting dead-shard skipping and batch `IORING_OP_FUTEX_WAIT` / `IpcWakeChannel` fallback.
+  - Added cross-platform runtime-probed UDP GSO/GRO (`UdpGsoGroCapabilities`, `send_udp_gso_nonblock`, `recv_udp_gro_nonblock`) with Win32 `InitOnceExecuteOnce` + `WSASendMsg`/`WSARecvMsg` + MinGW `#ifndef` macro guards, Linux `UDP_SEGMENT`/`UDP_GRO`, and macOS/BSD graceful single-datagram fallback.
+- **Fail-Closed Bounded HTTP `POST` & Anti-Smuggling Hardening (`modules/net/include/sluice/net/http.hpp`, `modules/net/fuzz/fuzz_http_framed_parser.cc`)**:
+  - Extended `HttpMethod::post`, `HttpParseStatus::payload_too_large` (`413`), `HttpRequestView::{has_content_length,content_length,body}`, and `HttpServerConfig::{max_body_bytes = 0u, body_timeout_ms = 5000u}` (fail-closed by default; `MetricsHealthRouter` preserves `405` on non-`GET`/`HEAD`).
+  - Hard-rejected `Transfer-Encoding`, duplicate `Content-Length` (including `0+0`), any `Expect` (`100-continue`), non-decimal/overflow `Content-Length`, and `GET`/`HEAD` bodies (with 400 smuggling precedence over 413); added zero-heap caller-provided `body_slot`, monotonic total-budget `body_timeout_ms` Slowloris defense, and keep-alive pipeline `header_bytes + content_length` split.
+- **Telemetry 16/16 Perfetto Alignment & 13 Zero-Semaphore Module USDT Probes (`modules/telemetry`, `modules/coro_ext`, `modules/ipc`, `modules/net`, `tools/ebpf/`)**:
+  - Aligned both `PftraceStreamWriter` (zero-heap bounded) and `PftraceBuilder` to cover all **16/16** `module_snapshots.hpp` primitives (`logical_tid()` compact `1..22`).
+  - Added 4 self-contained, include-order-independent, `Semaphore: 0x0` module USDT probes (`sluice_coro_ext:{channel_full_reject,scope_cancel_cascade}`, `sluice_ipc:ring_peer_dead`, `sluice_net:tcp_pool_exhausted`; total module probes **9 → 13**) and synchronized `tools/ebpf/{module_diag.bt,uring_enobufs.bt,check_ebpf_probes.py}` and `check_module_usdt_binary.py`.
+- **Python & Rust Parity + Release/Nix Operations (`bindings/python/`, `bindings/rust/`, `.github/workflows/release.yml`, `flake.nix`)**:
+  - Python: added `CircuitBreaker` slow-call tracking, `HedgeController`, `AdaptiveLaneController`, `AdaptiveGateController` (`_control_ext`), pure-C `ShmBroadcastHub` (`_ipc_ext`, 0-IPC-ABI), full 16/16 snapshot export in `_telemetry_ext` (Prometheus/OTLP/Perfetto), and `bindings/python/sluice/asyncio.pyi` (`mypy --strict` Linux & Win32 clean).
+  - Rust: removed all 8 `S: Service + Clone` bounds in `sluice-tower`, added `TrackedBody::shrink()` / `shrink_pinned()`, added pure-Rust 0-dep `ShmBroadcastHub<N>` in `sluice-ipc`, and refreshed `bindings/rust/Cargo.lock` (upgrading dev-dep `axum` to `0.8` while preserving 0 runtime deps and 0 `tokio` under `--no-default-features`).
+  - Release & Benchmarks: expanded `.github/workflows/release.yml` to 4 platforms (`linux-aarch64` + full 6 opt-in modules, 100% 40-hex SHA-pinned), refreshed `flake.nix` / `packaging/nix/flake.nix` to `nixos-25.05`, and added `benchmarks/scripts/run_v170_benchmarks.py` plus `docs/benchmarks/v170_{linux,macos_arm64,windows}_benchmark.md`.
+
 ## [1.6.0] - 2026-12-26
 
 Cross-platform parity, `libsluice_ipc` `SOVERSION 1` closure, zero-allocation TCP connection pooling, and formal verification expansion release on **`SOVERSION 1`** (**strict 0-Core-ABI**: `SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; **strict 0-IPC-ABI**: isolated `libsluice_ipc 1.2`, **41** C99 exports unchanged, now with `SOVERSION 1`).

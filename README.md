@@ -1,6 +1,6 @@
 # Sluice
 
-> **`v1.6.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` `SOVERSION 1` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
+> **`v1.7.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.2` `SOVERSION 1` 41-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
 
 **Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`) and a modular header-only C++17/20/23 API (`Sluice::cxx`, `Sluice::cxx_coro`, `Sluice::execution`, optional C++20 Named Modules), plus an optional Standalone Asio adapter (`Sluice::asio`), six opt-in system modules (`telemetry`, `micro`, `net`, `coro_ext`, `control`, `ipc`), opt-in Python & Rust bindings (`bindings/python/`, `bindings/rust/`), and the 100%-compatible legacy wrapper (`Sluice::sluice`).
 
@@ -12,7 +12,7 @@ Pick your language to build from source, run an offline `< 3 s` Before/After bac
 
 | Language | 5-Minute Quickstart | Offline Before/After Demo (`<= 120` lines) | Local / Source Entry |
 | :--- | :--- | :--- | :--- |
-| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.6.0`) / `find_package(Sluice 1.6 CONFIG REQUIRED)` |
+| **C / C++17/20/23** | [C++ Quickstart](docs/guides/quickstart_cpp.md) | [`examples/demo_before_after_cpp.cc`](examples/demo_before_after_cpp.cc) | CMake `FetchContent` (`GIT_TAG v1.7.0`) / `find_package(Sluice 1.7 CONFIG REQUIRED)` |
 | **Python (3.10–3.14 / 3.13t–3.14t)** | [Python Quickstart](docs/guides/quickstart_python.md) | [`examples/demo_before_after_python.py`](examples/demo_before_after_python.py) | `pip install ./bindings/python` (4 bundled extensions, 0 runtime deps) |
 | **Rust (`sluice` / `sluice-tower`)** | [Rust Quickstart](docs/guides/quickstart_rust.md) | [`bindings/rust/sluice-tower/examples/demo_before_after_axum.rs`](bindings/rust/sluice-tower/examples/demo_before_after_axum.rs) | Cargo `path` / `git` (`--features vendored` or `SLUICE_LIB_DIR`; `--no-default-features` for 0-`tokio` `CqDriver`) |
 
@@ -35,15 +35,15 @@ Pick your language to build from source, run an offline `< 3 s` Before/After bac
 | **Pure C99 ABI** | `<sluice/sluice_c.h>` | `Sluice::c` | ON | `-std=c99 -Werror` clean; `SLUICE_1.0..1.10` (102 symbols) |
 | **C++17/20/23 Core** | `<sluice/cxx.hpp>` | `Sluice::cxx` | ON | 32 no-exception/no-RTTI headers + 2 opt-in exception headers; optional C++20 Named Modules |
 | **C++20 Coroutines** | `<sluice/cxx/coro.hpp>` | `Sluice::cxx_coro` | ON | Zero-alloc inline awaiters, `CoroFrameArena`, `CoroScope`, `when_all`, `CancelScope`, 8 split subheaders |
-| **P2300 Execution** | `<sluice/execution.hpp>` | `Sluice::execution` | ON | Zero-alloc senders/receivers (`bulk`, `with_timeout`, `when_any`), `stdexec` interop, coro bridge |
-| **Telemetry** | `<sluice/telemetry.hpp>` | `Sluice::telemetry` | OFF | `LiveTraceAnalyzer<1024>`, Prometheus, OTLP (`ExponentialHistogram`, `otlp_wall_clock_offset_ns`), `HdrHistogram`, `.pftrace`, module USDT + `tools/ebpf/*.bt` |
-| **Micro Pool** | `<sluice/micro.hpp>` | `Sluice::micro` | OFF | 128 B Chase-Lev `MicroPool` (NUMA-local stealing, P2300 `MicroScheduler`), `ShardedByteCache`, `BoundedSpscQueue<T>` |
-| **Async Net** | `<sluice/net.hpp>` | `Sluice::net` | OFF | Persistent `EPOLLET`, Linux `io_uring` (`IORING_OP_FUTEX_WAIT`, `FIXED_BUF + SEND_ZC`, multishot), `BioTransportAdapter`, UDP batching, `kqueue`, `IOCP`/`WSAPoll` |
+| **P2300 Execution** | `<sluice/execution.hpp>` | `Sluice::execution` | ON | 6-subheader DAG (`execution/core.hpp` .. `algorithms.hpp`), `read_env`, `bulk`, `with_timeout`, `when_any`, `stdexec` interop |
+| **Telemetry** | `<sluice/telemetry.hpp>` | `Sluice::telemetry` | OFF | `LiveTraceAnalyzer<1024>`, Prometheus, OTLP (`ExponentialHistogram`), `HdrHistogram`, 16/16 `.pftrace`, 13 zero-semaphore USDT + `tools/ebpf/*.bt` |
+| **Micro Pool** | `<sluice/micro.hpp>` | `Sluice::micro` | OFF | 128 B Chase-Lev `MicroPool` (NUMA-local stealing, P2300 `MicroScheduler` pipe `micro_bulk` & zero-thread timers), `ShardedByteCache`, `BoundedSpscQueue<T>` |
+| **Async Net** | `<sluice/net.hpp>` | `Sluice::net` | OFF | Persistent `EPOLLET`, Linux `io_uring` (3-tier cascade, `READ_FIXED`, UDP `RECVMSG_MULTISHOT`, `IORING_OP_FUTEX_WAIT`), UDP GSO/GRO, bounded HTTP `POST`, `kqueue`, `IOCP` |
 | **Coro Ext** | `<sluice/coro_ext.hpp>` | `Sluice::coro_ext` | OFF | `AsyncChannel`, `AsyncScope`/`AsyncErrScope`/`BoundedAsyncScope`, `BroadcastChannel`, `Oneshot`, `select`, `Watch`, `buffered_ordered`, `hedged` |
 | **Control** | `<sluice/control.hpp>` | `Sluice::control` | OFF | `PidPolicy`, `CommitterIngressController`, `PriorityLoadShedder`, `TenantConcurrencyQuota`, `GcraRateLimiter`, `CodelShedder`, `WeightedFairQuota`, `CircuitBreaker`, `RetryBudget` |
-| **Shared-Mem IPC** | `<sluice/ipc.hpp>` / `ipc_c.h` | `Sluice::ipc` | OFF | `ShmRing`, `ShmSlabPool` (`owner_id` isolation + `SIGKILL` reclaim), `ShmBroadcastHub<N>`, `ShmShardedChannel<N>`, `ShmRingNetBridge`, isolated 41-symbol `libsluice_ipc 1.2` |
-| **Python Binding** | `bindings/python/sluice` | `_sluice_ext` + 3 module exts | OFF | Pure C11 CPython C-API (3.10–3.14 & 3.13t/3.14t), multi-D DLPack `SlabBuffer.tensor_view`, `ShmShardedChannel`, `HdrHistogram`, `sluice.anyio`, PEP 561 stubs |
-| **Rust Binding** | `bindings/rust/` | `sluice`, `sluice-ipc`, `sluice-tower`, `sluice-sys` | — | Runtime-agnostic `CqDriver` & `!Send` `LocalCqReactor` (0 `tokio` under `--no-default-features`), pure-Rust `sluice-ipc`, `sluice-tower` `TrackedBody` + `.on_reject()` |
+| **Shared-Mem IPC** | `<sluice/ipc.hpp>` / `ipc_c.h` | `Sluice::ipc` | OFF | `ShmRing`, `ShmSlabPool` (`owner_id` isolation + `SIGKILL` reclaim), `ShmBroadcastHub<N>`, `ShmShardedChannel<N>`, `ShmShardedNetBridge<N>`, isolated 41-symbol `libsluice_ipc 1.2` |
+| **Python Binding** | `bindings/python/sluice` | `_sluice_ext` + 3 module exts | OFF | Pure C11 CPython C-API (3.10–3.14 & 3.13t/3.14t), multi-D DLPack, `ShmBroadcastHub`, `Hedge`/`Adaptive`, 16/16 telemetry, `sluice.anyio`, `asyncio.pyi` |
+| **Rust Binding** | `bindings/rust/` | `sluice`, `sluice-ipc`, `sluice-tower`, `sluice-sys` | — | Runtime-agnostic `CqDriver` & `!Send` `LocalCqReactor` (0 `tokio` under `--no-default-features`), pure-Rust `ShmBroadcastHub`, non-`Clone` `sluice-tower` + `TrackedBody::shrink()` |
 | **Standalone Asio** | `<sluice/asio.hpp>` | `Sluice::asio` | Opt-in | Header-only (`COMPONENTS Asio`), 0 hidden threads, 0 `SLUICE_1.0` symbol creep |
 
 ---
@@ -60,13 +60,13 @@ Consume via CMake `FetchContent` (zero external dependencies):
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.6.0)
+FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.7.0)
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
 target_link_libraries(my_target PRIVATE Sluice::cxx) # or Sluice::c / Sluice::cxx_coro / Sluice::execution
 ```
 
-Or consume an installed prefix with `find_package(Sluice 1.6 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
+Or consume an installed prefix with `find_package(Sluice 1.7 CONFIG REQUIRED)` / `pkg-config --cflags --libs sluice`. Additional local/source packaging recipes (external registries are not yet published):
 - **Python**: `pip install ./bindings/python` (see [`bindings/python/README.md`](bindings/python/README.md) & [Python Quickstart](docs/guides/quickstart_python.md)).
 - **Rust**: Cargo `path` / `git` workspace crates in [`bindings/rust/`](bindings/rust/) (see [Rust Quickstart](docs/guides/quickstart_rust.md)).
 - **Bazel / Nix / vcpkg / Conan 2 / Homebrew**: [`MODULE.bazel`](MODULE.bazel), root [`flake.nix`](flake.nix) (`nix build github:luyoi1/sluice`), [`packaging/vcpkg/`](packaging/vcpkg/), [`packaging/conan/`](packaging/conan/), and [`packaging/homebrew/sluice.rb`](packaging/homebrew/sluice.rb).
@@ -79,12 +79,13 @@ For Windows MSVC/MinGW-w64, Standalone Asio, and Linux `-DSLUICE_ENABLE_USDT=ON`
 
 | Report | Version & Platform | Key Measured Results |
 | :--- | :--- | :--- |
-| [**`v140_linux_soak_and_perf.md`**](docs/benchmarks/v140_linux_soak_and_perf.md) *(latest)* | **`v1.4.0`** · Linux `6.18.65 x86_64`, GCC 13.3 | **600 s** soak (`0.0000%` RSS drift, `246.4M+` ops); persistent `EPOLLET` **`-100%`** steady `epoll_ctl`; 16 MiB `ShmSlabPool` P50 **`0.532 µs`** (**`14,867 GiB/s`**); 64-Ring `IORING_OP_FUTEX_WAIT` P50 **`24.2 µs`**; `FIXED_BUF + SEND_ZC` **`2.04 GiB/s`** |
+| [**`v170_linux_benchmark.md`**](docs/benchmarks/v170_linux_benchmark.md) *(latest)* | **`v1.7.0`** · Linux `6.18.65 x86_64`, GCC 13.3 & Clang 18.1 | `execution/core.hpp` **`-42.9%`** (GCC) / **`-44.8%`** (Clang) single-TU compile time; 10K `TimerHeap` up to **`1.581 Mops/s`** (`P50 = 304–357 ns`); `FIXED_BUF + SEND_ZC` **`-10.29%`** CPU/GiB (`1.995 GiB/s`); 64-Ring `IORING_OP_FUTEX_WAIT` **2.72×** lower P999 (`0 eventfd`) |
+| [`v140_linux_soak_and_perf.md`](docs/benchmarks/v140_linux_soak_and_perf.md) | **`v1.4.0`** · Linux `6.18.65 x86_64`, GCC 13.3 | **600 s** soak (`0.0000%` RSS drift, `246.4M+` ops); persistent `EPOLLET` **`-100%`** steady `epoll_ctl`; 16 MiB `ShmSlabPool` P50 **`0.532 µs`** (**`14,867 GiB/s`**); 64-Ring `IORING_OP_FUTEX_WAIT` P50 **`24.2 µs`**; `FIXED_BUF + SEND_ZC` **`2.04 GiB/s`** |
 | [`v130_linux_benchmark.md`](docs/benchmarks/v130_linux_benchmark.md) | **`v1.3.0`** · Linux `x86_64`, GCC 13.3 & Rust | `slc_gate_release_batch(32)` **`4.68×`** tput / **`14.0×`** lower P99 (`88.76 Mops/s`); `LiveTraceAnalyzer<1024>` **`31.65M ev/s`**; split headers **`-35.2%`** compile time; `sluice-tower` **`2.37×`** lower Fast P99 |
 | [`v120_linux_benchmark.md`](docs/benchmarks/v120_linux_benchmark.md) | **`v1.2.0`** · Linux `x86_64`, C++/Rust/Python | `ShardedByteCache` **`2.21×–2.39×`**; 2-process 64K `ShmRing` C++ **`190.4 GiB/s`** / Rust **`82.95 GiB/s`** / Python **`26.64 GiB/s`** |
 | [`v111_perf_diagnosis.md`](docs/benchmarks/v111_perf_diagnosis.md) | **`v1.1.1`** · Linux `x86_64` | `post_batch` **`14.66×`**, `complete_batch` **`1.62×`**, `7.32×` lower Short P99 at `25%` fast reserve |
 | [`v100_linux_benchmark.md`](docs/benchmarks/v100_linux_benchmark.md) | **`v1.0.0` GA** · Linux `x86_64` | `ByteGate` fast path **`13.12 Mops/s`** (`P50 = 102 ns`), `post_node` **`63 ns`** (`0/0` malloc), `synthetic_doc_bench` Short Ready P99 **`-73.8%`** |
-| [`v012_windows_benchmark.md`](docs/benchmarks/v012_windows_benchmark.md) | `v0.12.0` · Windows 11 `x64`, MSVC & MinGW | `micro_vs_core_bench`, `core_net_bench`, `IOCP`, Win32 Job Object stress |
+| [`v170_macos_arm64_benchmark.md`](docs/benchmarks/v170_macos_arm64_benchmark.md) / [`v170_windows_benchmark.md`](docs/benchmarks/v170_windows_benchmark.md) | `v1.7.0` · macOS `arm64` & Win11 `x64` *(RC templates)* | Reproducible command sheets & pending real-machine RC backfill (Windows `v0.12.0` baseline retained in [`v012_windows_benchmark.md`](docs/benchmarks/v012_windows_benchmark.md) until backfill) |
 
 Real-world 48-task / 610-page document-conversion results (`-93.6%` Short E2E P99, `+8.0%` throughput, `-29.1%` Peak RSS) and self-contained benchmark reproduction commands live in [Architecture & ABI Stability Guide §6](docs/architecture_and_abi_stability.md#6-benchmarks--real-world-end-to-end-evaluation).
 

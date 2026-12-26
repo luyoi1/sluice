@@ -1,4 +1,4 @@
-# Immutable GitHub release archive SHA-512 for tag v1.6.0.
+# Pending v1.7.0 tag: replace SHA512 with the immutable v1.7.0 GitHub release archive hash when cutting tag v1.7.0 (currently holds the v1.6.0 archive hash).
 # Update whenever vcpkg.json version is bumped for a new tagged release.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH

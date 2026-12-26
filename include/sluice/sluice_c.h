@@ -26,9 +26,9 @@ extern "C" {
 #endif
 
 #define SLC_VERSION_MAJOR               1u
-#define SLC_VERSION_MINOR               6u
+#define SLC_VERSION_MINOR               7u
 #define SLC_VERSION_PATCH               0u
-#define SLC_VERSION_STRING              "1.6.0"
+#define SLC_VERSION_STRING              "1.7.0"
 
 #define SLC_ABI_VERSION_1               0x00010000u
 #define SLC_ABI_VERSION_1_1             0x00010100u

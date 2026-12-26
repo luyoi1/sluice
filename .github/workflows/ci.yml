@@ -520,15 +520,11 @@ jobs:
           bash tests/scripts/audit_symbols.sh build-abi/libsluice.so.1 cmake/exports_whitelist.txt
           bash tests/scripts/test_abi_1_0_compat.sh build-abi/libsluice.so.1
 
-      - name: Structural libabigail ABI Diff Gate (v1.0.0 GA baseline, additive SLUICE_1.10)
+      - name: Structural libabigail ABI Dual-Gate (v1.0.0 GA backward-compat + SLUICE_1.10 exact lock)
         run: |
-          # Backward-compatible additive comparison against frozen v1.0.0 GA baseline (SOVERSION 1, SLUICE_1.8 -> SLUICE_1.10);
-          # --no-added-syms allows strictly additive SLUICE_1.10 exports while failing on any broken/changed v1.0.0 ABI.
-          SLUICE_ABIDIFF_EXTRA_ARGS="--no-added-syms" \
-            bash tests/scripts/check_abidiff.sh \
-              tests/abi/baseline/libsluice_1_0_ga_x86_64.xml \
-              build-abi-dbg/libsluice.so.1
-          echo "PASS: v1.0.0 GA structural ABI backward-compat check (rc=0, --no-added-syms)"
+          # Dual-gate: (1) backward-compatible additive comparison vs frozen v1.0.0 GA baseline (--no-added-syms);
+          # (2) exact lock comparison vs frozen SLUICE_1.10 102-symbol baseline (no added/removed/changed symbols).
+          bash tests/scripts/check_abidiff.sh --dual-gate build-abi-dbg/libsluice.so.1
 
   formal-and-hygiene:
     name: Formal BFS Model Checkers (20) & Repo Hygiene

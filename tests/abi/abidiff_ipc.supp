@@ -1,0 +1,11 @@
+# libabigail abidiff suppression file for libsluice_ipc.so (SLUICE_IPC_1.0..1.2).
+# Suppresses only opaque forward-declared handle internals, hidden C++ runtime
+# implementation details, and non-ABI compiler debuginfo churn while still
+# failing on any public struct size/offset/enum/function-signature change.
+
+[suppress_type]
+  name_regexp = ^slc_ipc_(region|ring|slab)_s$
+  type_kind = struct
+
+[suppress_function]
+  symbol_name_not_regexp = ^slc_ipc_

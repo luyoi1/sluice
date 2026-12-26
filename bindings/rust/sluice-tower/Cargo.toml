@@ -41,3 +41,8 @@ axum = { version = "0.7", default-features = false, features = ["http1", "tokio"
 [[example]]
 name = "axum_mixed_workload"
 path = "examples/axum_mixed_workload.rs"
+
+[[example]]
+name = "demo_before_after_axum"
+path = "examples/demo_before_after_axum.rs"
+required-features = ["http-body"]

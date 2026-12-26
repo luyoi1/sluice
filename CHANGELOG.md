@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-26
+
+Zero-ABI hardening release on **`SOVERSION 1`** (`SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; `libsluice_ipc` **1.1**, **39** C99 exports unchanged).
+
+### Fixed & Hardened
+- **`coro_ext × control` Interop & Include-Order-Independent USDT (`modules/coro_ext`, `modules/control`, `modules/ipc`, `modules/telemetry`)**:
+  - Adapted both `with_circuit_breaker` overloads in `<sluice/coro_ext/resilience.hpp>` via zero-coupling C++20 `requires` detection to support native `sluice::control::CircuitBreaker` (`try_enter` + `record_success_with_duration` / `record_failure_with_duration`, activating `v1.4.0` slow-call tripping and RAII `BreakerPermit` abort on coroutine cancellation) while preserving backward compatibility with duck-typed breakers; added optional `record_latency` feedback to `hedged()` and cross-module `test_v141_coro_control_interop` (noexcept + `_exc`).
+  - Eliminated the USDT header include-order trap across `circuit_breaker.hpp`, `priority_shedder.hpp`, and `shm_slab.hpp` with `#ifndef`-guarded self-contained `<sys/sdt.h>` macros in `control/detail.hpp` and `shm_slab.hpp` plus `#ifndef` guards in `telemetry/module_usdt.hpp`, `INTERFACE`/`PUBLIC` `SLUICE_ENABLE_USDT=1` propagation, and reverse-order / `TELEMETRY=OFF + USDT=ON` regression verification (`test_telemetry_usdt_order`).
+- **Async Net `BioTransportAdapter` (`modules/net`)**:
+  - Moved the 4 KiB `rx_stage` buffer from coroutine frames to member `rx_stage_[StageBytes]` (verified with `StageBytes = 4096` running inside a `1024 B`-slot `CoroFramePool` with zero heap fallback).
+  - Implemented zero-extra-memory TLS record coalescing in `async_writev` / `async_writev_all` (zero-copy pass-through for single or `>= StageBytes` segments; coalescing small segments into `tx_stage_` with safe `want_write` refill).
+  - Added optional OpenSSL `BIO_pair` HTTPS reference example (`modules/net/examples/net_openssl_bio_example.cc`, `PRIVATE` link only; zero `libssl`/`libcrypto` dependency in `libsluice` or `libsluice_net`).
+- **Rust `sluice-tower` & Docs (`bindings/rust/`)**:
+  - Added `.on_reject(f)` to `ByteGateLayer` and `TokenLaneLayer` (enabling `Service::Error = S::Error` / `Infallible` with `axum::Router::layer()`), opt-in `--features http-body` streaming `TrackedBody<B, G>` (`LeaseTrackedBody` / `PermitTrackedBody`) with `.track_response_body()` to hold leases/permits until stream end, error, or mid-stream drop, Rust 1.92+ `doc_cfg` compatibility across workspace crates, and synced `sluice`/`sluice-sys`/`sluice-tower` READMEs to `SLUICE_1.0..1.10` (102 symbols).
+- **CI, Packaging, SBOM, Coverage & Docs (`.github/workflows/`, `bindings/python/`, `tools/`, `tests/scripts/`, `flake.nix`, `README.md`)**:
+  - Pinned all 56 external GitHub Actions `uses:` across all workflows to verified commit SHAs, added `sluice-tower` to `publish-rust.yml` and `generate_sbom.py` (alongside `sluice-ipc`), upgraded `cibuildwheel` to `v4.4.0` and Python CI matrices to `3.12`–`3.14t` with all 4 extensions (`_sluice_ext`, `_ipc_ext`, `_control_ext`, `_telemetry_ext`) enabled and bundled (`libsluice` + `libsluice_ipc`).
+  - Added `ipc` (with `Sluice::ipc` and `pkg-config sluice-ipc` compile/link/run consumer probes) to `test_install_package.sh` and enabled `run_install_check: true` in `mod-ipc.yml`; added 6 v1.2+ Core tests to `tools/run_coverage.sh`; promoted `flake.nix` to the repository root with `check_doc_metrics.py` version verification; replaced unpublished registry install commands in `README.md` with verified source/local recipes and updated `bindings/python/README.md`.
+
 ## [1.4.0] - 2026-12-25
 
 Strictly additive `v1.4.0` release on **`SOVERSION 1`** (`SLUICE_1.10`, **102** Core C99 exports unchanged, `MACHO_CURRENT_VERSION 1.10.0`; `libsluice_ipc` **1.1** with **39** C99 exports, +10 additive symbols).

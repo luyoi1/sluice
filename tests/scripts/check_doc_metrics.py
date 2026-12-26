@@ -717,6 +717,10 @@ def _build_synthetic_repo(root: pathlib.Path) -> None:
         'module(\n    name = "sluice",\n    version = "1.4.0",\n)\n',
     )
     _write(
+        root / "flake.nix",
+        'version = "1.4.0";\n',
+    )
+    _write(
         root / "packaging" / "nix" / "flake.nix",
         'version = "1.4.0";\n',
     )

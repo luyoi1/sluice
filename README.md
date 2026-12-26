@@ -1,6 +1,6 @@
 # Sluice
 
-> **`v1.4.0`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.1` 39-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
+> **`v1.4.1`** (`SOVERSION 1`, strict 0-Core-ABI `SLUICE_1.0..1.10` 102-symbol C99 ABI + isolated `libsluice_ipc 1.1` 39-symbol C99 facade) · Zero third-party runtime dependencies · Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`/`x86` MSVC & MinGW-w64)
 
 **Sluice** is a zero-dependency, deterministic concurrency and admission-control runtime providing **dual first-class entries**: a pure C99 ABI (`Sluice::c` / `<sluice/sluice_c.h>`, 102 versioned `SLUICE_1.0`..`1.10` exports) and a modular header-only C++17/20/23 API (`Sluice::cxx` / `<sluice/cxx.hpp>`, `Sluice::cxx_coro` / `<sluice/cxx/coro.hpp>` + 8 split `cxx/coro/*.hpp` headers, and `Sluice::execution` / `<sluice/execution.hpp>` + `<sluice/execution_coro.hpp>`, 26 exception-free/RTTI-free core headers + 2 independent opt-in exception headers `<sluice/cxx/exceptions.hpp>` and `<sluice/cxx/coro_exceptions.hpp>`, plus optional `-DSLUICE_BUILD_CXX_MODULES=ON` C++20 Named Modules), alongside an optional Standalone Asio adapter (`Sluice::asio` / `<sluice/asio.hpp>` + 5 split `asio/*.hpp` headers, `SLUICE_1.0`–`1.10` with zero `1.0` symbol creep), six opt-in system modules (`telemetry`, `micro`, `net`, `coro_ext`, `control`, `ipc`), opt-in Python & Rust bindings (`bindings/python/`, `bindings/rust/` incl. `sluice-tower`), and the 100%-compatible legacy wrapper (`Sluice::sluice` / `<sluice/sluice.hpp>`).
 
@@ -144,7 +144,7 @@ Or pull directly via CMake `FetchContent` (or `CPMAddPackage`) with zero externa
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.4.0)
+FetchContent_Declare(sluice GIT_REPOSITORY https://github.com/luyoi1/sluice.git GIT_TAG v1.4.1)
 set(SLUICE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sluice)
 target_link_libraries(my_target PRIVATE Sluice::cxx) # add Sluice::micro / Sluice::net / Sluice::ipc as needed

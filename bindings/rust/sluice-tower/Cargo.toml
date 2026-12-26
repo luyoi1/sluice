@@ -28,7 +28,7 @@ default = []
 http-body = ["dep:http", "dep:http-body"]
 
 [dependencies]
-sluice = { version = "1.4.0", path = "../sluice", features = ["tokio"] }
+sluice = { version = "1.4.1", path = "../sluice", features = ["tokio"] }
 tower-layer = "0.3"
 tower-service = "0.3"
 http = { version = "1", optional = true }

@@ -50,8 +50,8 @@ impl Service<Req> for StreamSvc {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> { Poll::Ready(Ok(())) }
     fn call(&mut self, r: Req) -> Self::Future {
-        let body = StreamBody::new(if r.fast { 1 } else { 2 }, r.bytes, Arc::clone(&self.cur), &self.peak);
-        Box::pin(async move { Ok(Response::new(body)) })
+        let (cur, peak) = (Arc::clone(&self.cur), Arc::clone(&self.peak));
+        Box::pin(async move { Ok(Response::new(StreamBody::new(if r.fast { 1 } else { 2 }, r.bytes, cur, &peak))) })
     }
 }
 

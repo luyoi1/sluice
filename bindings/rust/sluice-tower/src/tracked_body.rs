@@ -5,6 +5,7 @@
 
 use core::fmt;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
@@ -75,6 +76,36 @@ impl<B, G> TrackedBody<B, G> {
     #[inline]
     pub fn into_inner(self) -> B {
         self.inner
+    }
+}
+
+impl<B> TrackedBody<B, OwnedLease> {
+    /// Shrinks the held [`OwnedLease`] byte reservation to `actual_bytes`,
+    /// immediately returning excess over-estimated byte credit to the backing
+    /// [`ByteGate`].
+    ///
+    /// If the guard has already been released (e.g. stream finished/errored) or
+    /// the body is untracked ([`TrackedBody::untracked`]), this is a no-op
+    /// returning `Ok(())`.
+    #[inline]
+    pub fn shrink(&mut self, actual_bytes: i64) -> Result<(), SluiceError> {
+        match self.guard.as_mut() {
+            Some(lease) => lease.shrink(actual_bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// Pinned variant of [`TrackedBody::shrink`] for callers holding
+    /// `Pin<&mut Self>` (such as custom [`http_body::Body`] wrappers).
+    ///
+    /// If the guard has already been released or the body is untracked, this is
+    /// a no-op returning `Ok(())`.
+    #[inline]
+    pub fn shrink_pinned(self: Pin<&mut Self>, actual_bytes: i64) -> Result<(), SluiceError> {
+        // SAFETY: `guard` is `Option<OwnedLease>` (`Unpin`) and is never
+        // structurally pinned; `self.inner` is not moved.
+        let this = unsafe { self.get_unchecked_mut() };
+        this.shrink(actual_bytes)
     }
 }
 
@@ -220,6 +251,12 @@ impl<S, C: Clone, R: Clone> Layer<S> for ByteGateBodyLayer<C, R> {
 
 /// Tower [`Service`] wrapping `S` with Sluice [`ByteGate`] admission control
 /// and response-body lease tracking via [`LeaseTrackedBody`].
+///
+/// Does **not** require `S: Clone`: in [`Service::call`], a synchronous
+/// [`ByteGate::try_acquire_owned_with`] fast path is attempted first. When
+/// queued asynchronously, a cold `S::Future` is constructed immediately
+/// (consuming `poll_ready` readiness) and is **never polled** until Sluice
+/// grants the [`OwnedLease`].
 #[derive(Clone)]
 pub struct ByteGateBodyService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
@@ -252,17 +289,23 @@ impl<S, C, R> ByteGateBodyService<S, C, R> {
     }
 }
 
-enum GateBodyFutureState<S: Service<Req>, Req, R> {
+enum GateBodyFutureState<Fut, R> {
+    Rejected {
+        err: SluiceError,
+        reject: R,
+    },
     Acquiring {
         acquire: CqOwnedGateFuture,
-        service: S,
-        req: Option<Req>,
+        // Cold `S::Future` constructed in `Service::call`, never pinned or
+        // polled until `acquire` returns `Ok(lease)`. Dropped unpolled on
+        // rejection or cancellation.
+        inner_fut: Option<Fut>,
         reject: R,
     },
     Running {
         // Field order is load-bearing: Rust drops fields in declaration order,
         // so `inner` MUST drop before `lease` releases the ByteGate budget.
-        inner: S::Future,
+        inner: Fut,
         lease: Option<OwnedLease>,
     },
     Done,
@@ -272,9 +315,21 @@ enum GateBodyFutureState<S: Service<Req>, Req, R> {
 ///
 /// Holds the [`OwnedLease`] while awaiting response headers and transfers it
 /// into [`LeaseTrackedBody`] when `Ok(resp)` is produced, or releases it
-/// immediately on error or early drop.
+/// immediately on error or early drop. When queued asynchronously, the inner
+/// `S::Future` is held cold and is never polled until Sluice grants the lease.
 pub struct ByteGateBodyFuture<S: Service<Req>, Req, R = PropagateError> {
-    state: GateBodyFutureState<S, Req, R>,
+    state: GateBodyFutureState<S::Future, R>,
+    _marker: PhantomData<fn(S, Req)>,
+}
+
+impl<S: Service<Req>, Req, R> ByteGateBodyFuture<S, Req, R> {
+    #[inline]
+    fn new(state: GateBodyFutureState<S::Future, R>) -> Self {
+        Self {
+            state,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<S, Req, B> Future for ByteGateBodyFuture<S, Req, PropagateError>
@@ -286,34 +341,35 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
-        //   are never structurally pinned.
-        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never moved;
-        //   `lease` is `Option<OwnedLease>` (`Unpin`) and may be taken on `Ok(resp)` before
-        //   `this.state = Done` drops `inner` in place.
+        // - In `Rejected`, `err`/`reject` are not structurally pinned.
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `inner_fut` has
+        //   never been pinned or polled, so moving it into `Running` is sound.
+        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and
+        //   never moved; `lease` is `Option<OwnedLease>` (`Unpin`) and may be
+        //   taken on `Ok(resp)` before `this.state = Done` drops `inner` in place.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                GateBodyFutureState::Rejected { err, .. } => {
+                    let err = *err;
+                    this.state = GateBodyFutureState::Done;
+                    return Poll::Ready(Err(ByteGateError::Sluice(err)));
+                }
                 GateBodyFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
+                            // Drops the cold `inner_fut` without ever polling it.
                             this.state = GateBodyFutureState::Done;
                             return Poll::Ready(Err(ByteGateError::Sluice(err)));
                         }
                         Poll::Ready(Ok(lease)) => {
                             let prev =
                                 core::mem::replace(&mut this.state, GateBodyFutureState::Done);
-                            if let GateBodyFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let GateBodyFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = GateBodyFutureState::Running {
-                                    inner: inner_fut,
+                                    inner,
                                     lease: Some(lease),
                                 };
                             }
@@ -358,6 +414,14 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                GateBodyFutureState::Rejected { .. } => {
+                    let prev = core::mem::replace(&mut this.state, GateBodyFutureState::Done);
+                    if let GateBodyFutureState::Rejected { err, reject } = prev {
+                        let resp = (reject.0)(err);
+                        return Poll::Ready(Ok(resp.map(TrackedBody::untracked)));
+                    }
+                    unreachable!("checked Rejected state");
+                }
                 GateBodyFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
@@ -365,6 +429,7 @@ where
                             let prev =
                                 core::mem::replace(&mut this.state, GateBodyFutureState::Done);
                             if let GateBodyFutureState::Acquiring { reject, .. } = prev {
+                                // Drops the cold `inner_fut` without ever polling it.
                                 let resp = (reject.0)(err);
                                 return Poll::Ready(Ok(resp.map(TrackedBody::untracked)));
                             }
@@ -373,16 +438,10 @@ where
                         Poll::Ready(Ok(lease)) => {
                             let prev =
                                 core::mem::replace(&mut this.state, GateBodyFutureState::Done);
-                            if let GateBodyFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let GateBodyFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = GateBodyFutureState::Running {
-                                    inner: inner_fut,
+                                    inner,
                                     lease: Some(lease),
                                 };
                             }
@@ -416,7 +475,7 @@ where
 
 impl<S, C, Req, B> Service<Req> for ByteGateBodyService<S, C, PropagateError>
 where
-    S: Service<Req, Response = Response<B>> + Clone,
+    S: Service<Req, Response = Response<B>>,
     B: Body,
     C: RequestClassifier<Req>,
 {
@@ -434,29 +493,45 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_lease_owned_with(
-            &self.gate,
+        match self.gate.try_acquire_owned_with(
             decision.est_bytes,
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        ByteGateBodyFuture {
-            state: GateBodyFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(lease)) => {
+                let inner = self.inner.call(req);
+                ByteGateBodyFuture::new(GateBodyFutureState::Running {
+                    inner,
+                    lease: Some(lease),
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_lease_owned_with(
+                    &self.gate,
+                    decision.est_bytes,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                ByteGateBodyFuture::new(GateBodyFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: PropagateError,
+                })
+            }
+            Err(err) => ByteGateBodyFuture::new(GateBodyFutureState::Rejected {
+                err,
                 reject: PropagateError,
-            },
+            }),
         }
     }
 }
 
 impl<S, C, Req, B, F> Service<Req> for ByteGateBodyService<S, C, MapReject<F>>
 where
-    S: Service<Req, Response = Response<B>> + Clone,
+    S: Service<Req, Response = Response<B>>,
     B: Body,
     C: RequestClassifier<Req>,
     F: Fn(SluiceError) -> Response<B> + Clone,
@@ -475,22 +550,38 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_lease_owned_with(
-            &self.gate,
+        match self.gate.try_acquire_owned_with(
             decision.est_bytes,
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        ByteGateBodyFuture {
-            state: GateBodyFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(lease)) => {
+                let inner = self.inner.call(req);
+                ByteGateBodyFuture::new(GateBodyFutureState::Running {
+                    inner,
+                    lease: Some(lease),
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_lease_owned_with(
+                    &self.gate,
+                    decision.est_bytes,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                ByteGateBodyFuture::new(GateBodyFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: self.reject.clone(),
+                })
+            }
+            Err(err) => ByteGateBodyFuture::new(GateBodyFutureState::Rejected {
+                err,
                 reject: self.reject.clone(),
-            },
+            }),
         }
     }
 }
@@ -593,6 +684,12 @@ impl<S, C: Clone, R: Clone> Layer<S> for TokenLaneBodyLayer<C, R> {
 
 /// Tower [`Service`] wrapping `S` with Sluice [`TokenLane`] concurrency control
 /// and response-body permit tracking via [`PermitTrackedBody`].
+///
+/// Does **not** require `S: Clone`: in [`Service::call`], a synchronous
+/// [`TokenLane::try_acquire_permit_owned_with`] fast path is attempted first.
+/// When queued asynchronously, a cold `S::Future` is constructed immediately
+/// (consuming `poll_ready` readiness) and is **never polled** until Sluice
+/// grants the [`OwnedPermit`].
 #[derive(Clone)]
 pub struct TokenLaneBodyService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
@@ -625,17 +722,23 @@ impl<S, C, R> TokenLaneBodyService<S, C, R> {
     }
 }
 
-enum LaneBodyFutureState<S: Service<Req>, Req, R> {
+enum LaneBodyFutureState<Fut, R> {
+    Rejected {
+        err: SluiceError,
+        reject: R,
+    },
     Acquiring {
         acquire: CqOwnedLaneFuture,
-        service: S,
-        req: Option<Req>,
+        // Cold `S::Future` constructed in `Service::call`, never pinned or
+        // polled until `acquire` returns `Ok(permit)`. Dropped unpolled on
+        // rejection or cancellation.
+        inner_fut: Option<Fut>,
         reject: R,
     },
     Running {
         // Field order is load-bearing: Rust drops fields in declaration order,
         // so `inner` MUST drop before `permit` releases the TokenLane permit.
-        inner: S::Future,
+        inner: Fut,
         permit: Option<OwnedPermit>,
     },
     Done,
@@ -645,9 +748,21 @@ enum LaneBodyFutureState<S: Service<Req>, Req, R> {
 ///
 /// Holds the [`OwnedPermit`] while awaiting response headers and transfers it
 /// into [`PermitTrackedBody`] when `Ok(resp)` is produced, or releases it
-/// immediately on error or early drop.
+/// immediately on error or early drop. When queued asynchronously, the inner
+/// `S::Future` is held cold and is never polled until Sluice grants the permit.
 pub struct TokenLaneBodyFuture<S: Service<Req>, Req, R = PropagateError> {
-    state: LaneBodyFutureState<S, Req, R>,
+    state: LaneBodyFutureState<S::Future, R>,
+    _marker: PhantomData<fn(S, Req)>,
+}
+
+impl<S: Service<Req>, Req, R> TokenLaneBodyFuture<S, Req, R> {
+    #[inline]
+    fn new(state: LaneBodyFutureState<S::Future, R>) -> Self {
+        Self {
+            state,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<S, Req, B> Future for TokenLaneBodyFuture<S, Req, PropagateError>
@@ -662,26 +777,26 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                LaneBodyFutureState::Rejected { err, .. } => {
+                    let err = *err;
+                    this.state = LaneBodyFutureState::Done;
+                    return Poll::Ready(Err(TokenLaneError::Sluice(err)));
+                }
                 LaneBodyFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
+                            // Drops the cold `inner_fut` without ever polling it.
                             this.state = LaneBodyFutureState::Done;
                             return Poll::Ready(Err(TokenLaneError::Sluice(err)));
                         }
                         Poll::Ready(Ok(permit)) => {
                             let prev =
                                 core::mem::replace(&mut this.state, LaneBodyFutureState::Done);
-                            if let LaneBodyFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let LaneBodyFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = LaneBodyFutureState::Running {
-                                    inner: inner_fut,
+                                    inner,
                                     permit: Some(permit),
                                 };
                             }
@@ -726,6 +841,14 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                LaneBodyFutureState::Rejected { .. } => {
+                    let prev = core::mem::replace(&mut this.state, LaneBodyFutureState::Done);
+                    if let LaneBodyFutureState::Rejected { err, reject } = prev {
+                        let resp = (reject.0)(err);
+                        return Poll::Ready(Ok(resp.map(TrackedBody::untracked)));
+                    }
+                    unreachable!("checked Rejected state");
+                }
                 LaneBodyFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
@@ -733,6 +856,7 @@ where
                             let prev =
                                 core::mem::replace(&mut this.state, LaneBodyFutureState::Done);
                             if let LaneBodyFutureState::Acquiring { reject, .. } = prev {
+                                // Drops the cold `inner_fut` without ever polling it.
                                 let resp = (reject.0)(err);
                                 return Poll::Ready(Ok(resp.map(TrackedBody::untracked)));
                             }
@@ -741,16 +865,10 @@ where
                         Poll::Ready(Ok(permit)) => {
                             let prev =
                                 core::mem::replace(&mut this.state, LaneBodyFutureState::Done);
-                            if let LaneBodyFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let LaneBodyFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = LaneBodyFutureState::Running {
-                                    inner: inner_fut,
+                                    inner,
                                     permit: Some(permit),
                                 };
                             }
@@ -784,7 +902,7 @@ where
 
 impl<S, C, Req, B> Service<Req> for TokenLaneBodyService<S, C, PropagateError>
 where
-    S: Service<Req, Response = Response<B>> + Clone,
+    S: Service<Req, Response = Response<B>>,
     B: Body,
     C: RequestClassifier<Req>,
 {
@@ -802,28 +920,43 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_permit_owned_with(
-            &self.lane,
+        match self.lane.try_acquire_permit_owned_with(
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        TokenLaneBodyFuture {
-            state: LaneBodyFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(permit)) => {
+                let inner = self.inner.call(req);
+                TokenLaneBodyFuture::new(LaneBodyFutureState::Running {
+                    inner,
+                    permit: Some(permit),
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_permit_owned_with(
+                    &self.lane,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                TokenLaneBodyFuture::new(LaneBodyFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: PropagateError,
+                })
+            }
+            Err(err) => TokenLaneBodyFuture::new(LaneBodyFutureState::Rejected {
+                err,
                 reject: PropagateError,
-            },
+            }),
         }
     }
 }
 
 impl<S, C, Req, B, F> Service<Req> for TokenLaneBodyService<S, C, MapReject<F>>
 where
-    S: Service<Req, Response = Response<B>> + Clone,
+    S: Service<Req, Response = Response<B>>,
     B: Body,
     C: RequestClassifier<Req>,
     F: Fn(SluiceError) -> Response<B> + Clone,
@@ -842,21 +975,36 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_permit_owned_with(
-            &self.lane,
+        match self.lane.try_acquire_permit_owned_with(
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        TokenLaneBodyFuture {
-            state: LaneBodyFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(permit)) => {
+                let inner = self.inner.call(req);
+                TokenLaneBodyFuture::new(LaneBodyFutureState::Running {
+                    inner,
+                    permit: Some(permit),
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_permit_owned_with(
+                    &self.lane,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                TokenLaneBodyFuture::new(LaneBodyFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: self.reject.clone(),
+                })
+            }
+            Err(err) => TokenLaneBodyFuture::new(LaneBodyFutureState::Rejected {
+                err,
                 reject: self.reject.clone(),
-            },
+            }),
         }
     }
 }

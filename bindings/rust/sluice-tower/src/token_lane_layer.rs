@@ -3,6 +3,7 @@
 
 use core::fmt;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
@@ -143,6 +144,15 @@ impl<S, C: Clone, R: Clone> Layer<S> for TokenLaneLayer<C, R> {
 }
 
 /// Tower [`Service`] wrapping `S` with Sluice [`TokenLane`] concurrency control.
+///
+/// Does **not** require `S: Clone`: in [`Service::call`], a synchronous
+/// [`TokenLane::try_acquire_permit_owned_with`] fast path is attempted first.
+/// If a permit is immediately granted, the inner future is constructed and runs
+/// directly; if immediately rejected (e.g. engine closing), the inner service
+/// is not called; if the request must wait asynchronously, a cold `S::Future`
+/// is constructed immediately (consuming `poll_ready` readiness) and is
+/// **never polled** until Sluice grants the [`OwnedPermit`] (and is dropped
+/// unpolled if rejected or cancelled).
 #[derive(Clone)]
 pub struct TokenLaneService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
@@ -175,17 +185,23 @@ impl<S, C, R> TokenLaneService<S, C, R> {
     }
 }
 
-enum LaneFutureState<S: Service<Req>, Req, R> {
+enum LaneFutureState<Fut, R> {
+    Rejected {
+        err: SluiceError,
+        reject: R,
+    },
     Acquiring {
         acquire: CqOwnedLaneFuture,
-        service: S,
-        req: Option<Req>,
+        // Cold `S::Future` constructed in `Service::call`, never pinned or
+        // polled until `acquire` returns `Ok(permit)`. Dropped without ever
+        // being polled on rejection or cancellation.
+        inner_fut: Option<Fut>,
         reject: R,
     },
     Running {
         // Field order is load-bearing: Rust drops fields in declaration order,
         // so `inner` MUST drop before `_permit` releases the TokenLane permit.
-        inner: S::Future,
+        inner: Fut,
         _permit: OwnedPermit,
     },
     Done,
@@ -194,9 +210,22 @@ enum LaneFutureState<S: Service<Req>, Req, R> {
 /// Response future returned by [`TokenLaneService`].
 ///
 /// Holds the [`OwnedPermit`] for the exact lifetime of the inner service future
-/// and automatically releases it on completion or drop (cancellation).
+/// and automatically releases it on completion or drop (cancellation). When
+/// queued asynchronously, the inner `S::Future` is held cold and is never
+/// polled until Sluice grants the permit.
 pub struct TokenLaneFuture<S: Service<Req>, Req, R = PropagateError> {
-    state: LaneFutureState<S, Req, R>,
+    state: LaneFutureState<S::Future, R>,
+    _marker: PhantomData<fn(S, Req)>,
+}
+
+impl<S: Service<Req>, Req, R> TokenLaneFuture<S, Req, R> {
+    #[inline]
+    fn new(state: LaneFutureState<S::Future, R>) -> Self {
+        Self {
+            state,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<S: Service<Req>, Req> Future for TokenLaneFuture<S, Req, PropagateError> {
@@ -204,32 +233,34 @@ impl<S: Service<Req>, Req> Future for TokenLaneFuture<S, Req, PropagateError> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: Same structural-pinning discipline as `ByteGateFuture`:
-        // `CqOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
-        // structurally pinned; `inner` is only accessed via `Pin::new_unchecked`
-        // and dropped in place on completion or drop.
+        // - In `Rejected`, `err`/`reject` are not structurally pinned.
+        // - In `Acquiring`, `CqOwnedLaneFuture` is `Unpin` and `inner_fut` has
+        //   never been pinned or polled, so moving it into `Running` is sound.
+        // - In `Running`, `inner` is only accessed via `Pin::new_unchecked` and
+        //   dropped in place on completion or drop.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                LaneFutureState::Rejected { err, .. } => {
+                    let err = *err;
+                    this.state = LaneFutureState::Done;
+                    return Poll::Ready(Err(TokenLaneError::Sluice(err)));
+                }
                 LaneFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
+                            // Drops the cold `inner_fut` without ever polling it.
                             this.state = LaneFutureState::Done;
                             return Poll::Ready(Err(TokenLaneError::Sluice(err)));
                         }
                         Poll::Ready(Ok(permit)) => {
                             let prev = core::mem::replace(&mut this.state, LaneFutureState::Done);
-                            if let LaneFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let LaneFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = LaneFutureState::Running {
+                                    inner,
                                     _permit: permit,
-                                    inner: inner_fut,
                                 };
                             }
                         }
@@ -262,35 +293,39 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: Same structural-pinning discipline as `ByteGateFuture`:
-        // `CqOwnedLaneFuture` is `Unpin` and `service`/`req`/`reject` are never
-        // structurally pinned; `inner` is only accessed via `Pin::new_unchecked`
-        // and dropped in place on completion or drop.
+        // - In `Rejected`, `err`/`reject` are not structurally pinned.
+        // - In `Acquiring`, `CqOwnedLaneFuture` is `Unpin` and `inner_fut` has
+        //   never been pinned or polled, so moving it into `Running` is sound.
+        // - In `Running`, `inner` is only accessed via `Pin::new_unchecked` and
+        //   dropped in place on completion or drop.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                LaneFutureState::Rejected { .. } => {
+                    let prev = core::mem::replace(&mut this.state, LaneFutureState::Done);
+                    if let LaneFutureState::Rejected { err, reject } = prev {
+                        return Poll::Ready(Ok((reject.0)(err)));
+                    }
+                    unreachable!("checked Rejected state");
+                }
                 LaneFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
                             let prev = core::mem::replace(&mut this.state, LaneFutureState::Done);
                             if let LaneFutureState::Acquiring { reject, .. } = prev {
+                                // Drops the cold `inner_fut` without ever polling it.
                                 return Poll::Ready(Ok((reject.0)(err)));
                             }
                             unreachable!("checked Acquiring state");
                         }
                         Poll::Ready(Ok(permit)) => {
                             let prev = core::mem::replace(&mut this.state, LaneFutureState::Done);
-                            if let LaneFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let LaneFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = LaneFutureState::Running {
+                                    inner,
                                     _permit: permit,
-                                    inner: inner_fut,
                                 };
                             }
                         }
@@ -316,7 +351,7 @@ where
 
 impl<S, C, Req> Service<Req> for TokenLaneService<S, C, PropagateError>
 where
-    S: Service<Req> + Clone,
+    S: Service<Req>,
     C: RequestClassifier<Req>,
 {
     type Response = S::Response;
@@ -333,28 +368,43 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_permit_owned_with(
-            &self.lane,
+        match self.lane.try_acquire_permit_owned_with(
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        TokenLaneFuture {
-            state: LaneFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(permit)) => {
+                let inner = self.inner.call(req);
+                TokenLaneFuture::new(LaneFutureState::Running {
+                    inner,
+                    _permit: permit,
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_permit_owned_with(
+                    &self.lane,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                TokenLaneFuture::new(LaneFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: PropagateError,
+                })
+            }
+            Err(err) => TokenLaneFuture::new(LaneFutureState::Rejected {
+                err,
                 reject: PropagateError,
-            },
+            }),
         }
     }
 }
 
 impl<S, C, Req, F> Service<Req> for TokenLaneService<S, C, MapReject<F>>
 where
-    S: Service<Req> + Clone,
+    S: Service<Req>,
     C: RequestClassifier<Req>,
     F: Fn(SluiceError) -> S::Response + Clone,
 {
@@ -372,21 +422,36 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_permit_owned_with(
-            &self.lane,
+        match self.lane.try_acquire_permit_owned_with(
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        TokenLaneFuture {
-            state: LaneFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(permit)) => {
+                let inner = self.inner.call(req);
+                TokenLaneFuture::new(LaneFutureState::Running {
+                    inner,
+                    _permit: permit,
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_permit_owned_with(
+                    &self.lane,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                TokenLaneFuture::new(LaneFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: self.reject.clone(),
+                })
+            }
+            Err(err) => TokenLaneFuture::new(LaneFutureState::Rejected {
+                err,
                 reject: self.reject.clone(),
-            },
+            }),
         }
     }
 }

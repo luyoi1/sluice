@@ -4,6 +4,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod broadcast_hub;
 pub mod futex;
 pub mod handshake;
 pub mod header;
@@ -11,6 +12,7 @@ pub mod sharded_channel;
 pub mod shm_ring;
 pub mod shm_slab;
 
+pub use broadcast_hub::{BroadcastPolicy, BroadcastResult, ShmBroadcastHub};
 pub use futex::{monotonic_now_ns, PeerLivenessProbe};
 #[cfg(unix)]
 pub use handshake::{recv_handshake, send_handshake, HandshakePayload, HandshakeSendRequest};

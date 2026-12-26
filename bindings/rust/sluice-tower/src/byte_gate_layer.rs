@@ -3,6 +3,7 @@
 
 use core::fmt;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
@@ -134,6 +135,15 @@ impl<S, C: Clone, R: Clone> Layer<S> for ByteGateLayer<C, R> {
 }
 
 /// Tower [`Service`] wrapping `S` with Sluice [`ByteGate`] admission control.
+///
+/// Does **not** require `S: Clone`: in [`Service::call`], a synchronous
+/// [`ByteGate::try_acquire_owned_with`] fast path is attempted first. If
+/// admission is immediately granted, the inner future is constructed and runs
+/// directly; if immediately rejected (e.g. engine closing or over budget), the
+/// inner service is not called; if the request must wait asynchronously, a cold
+/// `S::Future` is constructed immediately (consuming `poll_ready` readiness)
+/// and is **never polled** until Sluice grants the [`OwnedLease`] (and is
+/// dropped unpolled if rejected or cancelled).
 #[derive(Clone)]
 pub struct ByteGateService<S, C = FixedClassifier, R = PropagateError> {
     inner: S,
@@ -166,17 +176,23 @@ impl<S, C, R> ByteGateService<S, C, R> {
     }
 }
 
-enum GateFutureState<S: Service<Req>, Req, R> {
+enum GateFutureState<Fut, R> {
+    Rejected {
+        err: SluiceError,
+        reject: R,
+    },
     Acquiring {
         acquire: CqOwnedGateFuture,
-        service: S,
-        req: Option<Req>,
+        // Cold `S::Future` constructed in `Service::call`, never pinned or
+        // polled until `acquire` returns `Ok(lease)`. Dropped without ever
+        // being polled on rejection or cancellation.
+        inner_fut: Option<Fut>,
         reject: R,
     },
     Running {
         // Field order is load-bearing: Rust drops fields in declaration order,
         // so `inner` MUST drop before `_lease` releases the ByteGate budget.
-        inner: S::Future,
+        inner: Fut,
         _lease: OwnedLease,
     },
     Done,
@@ -185,9 +201,22 @@ enum GateFutureState<S: Service<Req>, Req, R> {
 /// Response future returned by [`ByteGateService`].
 ///
 /// Holds the [`OwnedLease`] for the exact lifetime of the inner service future
-/// and automatically releases it on completion or drop (cancellation).
+/// and automatically releases it on completion or drop (cancellation). When
+/// queued asynchronously, the inner `S::Future` is held cold and is never
+/// polled until Sluice grants the lease.
 pub struct ByteGateFuture<S: Service<Req>, Req, R = PropagateError> {
-    state: GateFutureState<S, Req, R>,
+    state: GateFutureState<S::Future, R>,
+    _marker: PhantomData<fn(S, Req)>,
+}
+
+impl<S: Service<Req>, Req, R> ByteGateFuture<S, Req, R> {
+    #[inline]
+    fn new(state: GateFutureState<S::Future, R>) -> Self {
+        Self {
+            state,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req, PropagateError> {
@@ -195,33 +224,34 @@ impl<S: Service<Req>, Req> Future for ByteGateFuture<S, Req, PropagateError> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
-        //   are never structurally pinned, so transitioning to `Running` is sound.
-        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
-        //   moved; setting `*state = Done` drops `inner` in place first.
+        // - In `Rejected`, `err`/`reject` are not structurally pinned.
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin`, and `inner_fut` has
+        //   never been pinned or polled, so moving it into `Running` is sound.
+        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and
+        //   never moved; setting `this.state = Done` drops `inner` in place first.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                GateFutureState::Rejected { err, .. } => {
+                    let err = *err;
+                    this.state = GateFutureState::Done;
+                    return Poll::Ready(Err(ByteGateError::Sluice(err)));
+                }
                 GateFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
+                            // Drops the cold `inner_fut` without ever polling it.
                             this.state = GateFutureState::Done;
                             return Poll::Ready(Err(ByteGateError::Sluice(err)));
                         }
                         Poll::Ready(Ok(lease)) => {
                             let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
-                            if let GateFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let GateFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = GateFutureState::Running {
+                                    inner,
                                     _lease: lease,
-                                    inner: inner_fut,
                                 };
                             }
                         }
@@ -255,36 +285,39 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY:
-        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin` and `service`/`req`/`reject`
-        //   are never structurally pinned, so transitioning to `Running` or `Done` is sound.
-        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and never
-        //   moved; setting `*state = Done` drops `inner` in place first.
+        // - In `Rejected`, `err`/`reject` are not structurally pinned.
+        // - In `Acquiring`, `CqOwnedGateFuture` is `Unpin`, and `inner_fut` has
+        //   never been pinned or polled, so moving it into `Running` is sound.
+        // - In `Running`, `inner` is only polled via `Pin::new_unchecked` and
+        //   never moved; setting `this.state = Done` drops `inner` in place first.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.state {
+                GateFutureState::Rejected { .. } => {
+                    let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
+                    if let GateFutureState::Rejected { err, reject } = prev {
+                        return Poll::Ready(Ok((reject.0)(err)));
+                    }
+                    unreachable!("checked Rejected state");
+                }
                 GateFutureState::Acquiring { acquire, .. } => {
                     match Pin::new(acquire).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
                             let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
                             if let GateFutureState::Acquiring { reject, .. } = prev {
+                                // Drops the cold `inner_fut` without ever polling it.
                                 return Poll::Ready(Ok((reject.0)(err)));
                             }
                             unreachable!("checked Acquiring state");
                         }
                         Poll::Ready(Ok(lease)) => {
                             let prev = core::mem::replace(&mut this.state, GateFutureState::Done);
-                            if let GateFutureState::Acquiring {
-                                mut service,
-                                mut req,
-                                ..
-                            } = prev
-                            {
-                                let req = req.take().expect("request already taken");
-                                let inner_fut = service.call(req);
+                            if let GateFutureState::Acquiring { mut inner_fut, .. } = prev {
+                                let inner = inner_fut.take().expect("inner future already taken");
                                 this.state = GateFutureState::Running {
+                                    inner,
                                     _lease: lease,
-                                    inner: inner_fut,
                                 };
                             }
                         }
@@ -311,7 +344,7 @@ where
 
 impl<S, C, Req> Service<Req> for ByteGateService<S, C, PropagateError>
 where
-    S: Service<Req> + Clone,
+    S: Service<Req>,
     C: RequestClassifier<Req>,
 {
     type Response = S::Response;
@@ -328,30 +361,45 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_lease_owned_with(
-            &self.gate,
+        match self.gate.try_acquire_owned_with(
             decision.est_bytes,
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        // Preserve Tower's ready-service invariant via clone-and-replace.
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        ByteGateFuture {
-            state: GateFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(lease)) => {
+                let inner = self.inner.call(req);
+                ByteGateFuture::new(GateFutureState::Running {
+                    inner,
+                    _lease: lease,
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_lease_owned_with(
+                    &self.gate,
+                    decision.est_bytes,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                ByteGateFuture::new(GateFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: PropagateError,
+                })
+            }
+            Err(err) => ByteGateFuture::new(GateFutureState::Rejected {
+                err,
                 reject: PropagateError,
-            },
+            }),
         }
     }
 }
 
 impl<S, C, Req, F> Service<Req> for ByteGateService<S, C, MapReject<F>>
 where
-    S: Service<Req> + Clone,
+    S: Service<Req>,
     C: RequestClassifier<Req>,
     F: Fn(SluiceError) -> S::Response + Clone,
 {
@@ -369,23 +417,38 @@ where
         if let Some(ref group) = self.cancel_group {
             attrs = attrs.cancel_group(group);
         }
-        let acquire = self.driver.acquire_lease_owned_with(
-            &self.gate,
+        match self.gate.try_acquire_owned_with(
             decision.est_bytes,
             decision.lane_class,
             decision.ordinal,
-            attrs,
-        );
-        // Preserve Tower's ready-service invariant via clone-and-replace.
-        let clone = self.inner.clone();
-        let ready_service = core::mem::replace(&mut self.inner, clone);
-        ByteGateFuture {
-            state: GateFutureState::Acquiring {
-                acquire,
-                service: ready_service,
-                req: Some(req),
+            &attrs,
+        ) {
+            Ok(Some(lease)) => {
+                let inner = self.inner.call(req);
+                ByteGateFuture::new(GateFutureState::Running {
+                    inner,
+                    _lease: lease,
+                })
+            }
+            Ok(None) => {
+                let acquire = self.driver.acquire_lease_owned_with(
+                    &self.gate,
+                    decision.est_bytes,
+                    decision.lane_class,
+                    decision.ordinal,
+                    attrs,
+                );
+                let inner_fut = self.inner.call(req);
+                ByteGateFuture::new(GateFutureState::Acquiring {
+                    acquire,
+                    inner_fut: Some(inner_fut),
+                    reject: self.reject.clone(),
+                })
+            }
+            Err(err) => ByteGateFuture::new(GateFutureState::Rejected {
+                err,
                 reject: self.reject.clone(),
-            },
+            }),
         }
     }
 }

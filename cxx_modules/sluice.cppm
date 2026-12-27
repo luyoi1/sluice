@@ -212,6 +212,7 @@ using ::sluice::execution::scheduler;
 using ::sluice::execution::check_sender_contract;
 using ::sluice::execution::StopCallbackSlot;
 using ::sluice::execution::sender_adaptor_closure;
+using ::sluice::execution::operator|;
 using ::sluice::execution::ReadEnvSender;
 using ::sluice::execution::read_env;
 

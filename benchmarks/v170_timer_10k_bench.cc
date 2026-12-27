@@ -245,7 +245,7 @@ ScenarioResult run_short_timeout_fire_bench(
             slots[i].done_counter = &done_count;
         }
         const uint64_t base_ns = slc_monotonic_now_ns();
-        constexpr uint64_t kMsNs = UINT64_C(1000000);
+        static constexpr uint64_t kMsNs = UINT64_C(1000000);
 
         const uint64_t t0 = slc_monotonic_now_ns();
         {

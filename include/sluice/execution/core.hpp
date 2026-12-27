@@ -1409,22 +1409,31 @@ using detail::StopCallbackSlot;
 
 // Lightweight P2300 sender_adaptor_closure CRTP base enabling `sender | adaptor`
 // piping without pulling in combinators.hpp.
+// `operator|` is defined at namespace scope (found via ADL on the CRTP base)
+// rather than as dual hidden friends, avoiding MSVC C2676 on chained pipes
+// whose LHS sender captures a closure-scoped lambda.
 template <typename Derived>
-struct sender_adaptor_closure {
-    template <sender S>
-        requires requires(S&& s, Derived&& d) { std::move(d)(std::forward<S>(s)); }
-    [[nodiscard]] friend constexpr auto operator|(S&& sndr, Derived&& self) noexcept(
-        noexcept(std::move(self)(std::forward<S>(sndr)))) {
-        return std::move(self)(std::forward<S>(sndr));
-    }
+struct sender_adaptor_closure {};
 
-    template <sender S>
-        requires requires(S&& s, const Derived& d) { d(std::forward<S>(s)); }
-    [[nodiscard]] friend constexpr auto operator|(S&& sndr, const Derived& self) noexcept(
-        noexcept(self(std::forward<S>(sndr)))) {
-        return self(std::forward<S>(sndr));
-    }
-};
+template <sender S, typename Closure>
+    requires std::is_base_of_v<
+                 sender_adaptor_closure<std::remove_cvref_t<Closure>>,
+                 std::remove_cvref_t<Closure>> &&
+             std::is_convertible_v<
+                 const volatile std::remove_cvref_t<Closure>*,
+                 const volatile sender_adaptor_closure<std::remove_cvref_t<Closure>>*> &&
+             requires(S&& s, Closure&& c) { std::forward<Closure>(c)(std::forward<S>(s)); }
+[[nodiscard]] constexpr auto operator|(S&& sndr, Closure&& self) noexcept(
+    noexcept(std::forward<Closure>(self)(std::forward<S>(sndr)))) {
+    return std::forward<Closure>(self)(std::forward<S>(sndr));
+}
+
+namespace detail {
+// Also expose `operator|` in `detail` so ADL on `detail::*Sender` templates
+// still finds it on MSVC when a sender's template argument contains a
+// closure-member lambda (which otherwise trips an MSVC ADL lookup bug).
+using ::sluice::execution::operator|;
+} // namespace detail
 
 // --- read_env(query) (P2300 / C++26 zero-alloc environment query sender) ---
 

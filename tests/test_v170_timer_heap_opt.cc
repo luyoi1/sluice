@@ -100,9 +100,9 @@ enum class DeadlinePattern : uint8_t {
 };
 
 void run_10k_pattern(slc_engine_t eng, DeadlinePattern pattern) {
-    constexpr uint32_t kThreads = 4u;
-    constexpr uint32_t kOpsPerThread = 2500u;
-    constexpr uint32_t kTotalOps = kThreads * kOpsPerThread;
+    static constexpr uint32_t kThreads = 4u;
+    static constexpr uint32_t kOpsPerThread = 2500u;
+    static constexpr uint32_t kTotalOps = kThreads * kOpsPerThread;
 
     auto slots = std::make_unique<OpSlot[]>(kTotalOps);
     std::atomic<uint32_t> done_count{0u};
@@ -116,7 +116,7 @@ void run_10k_pattern(slc_engine_t eng, DeadlinePattern pattern) {
     }
 
     const uint64_t base_ns = slc_monotonic_now_ns();
-    constexpr uint64_t kMsNs = UINT64_C(1000000);
+    static constexpr uint64_t kMsNs = UINT64_C(1000000);
     std::atomic<uint32_t> start_gate{0u};
     std::vector<std::thread> workers;
     workers.reserve(kThreads);
@@ -184,10 +184,10 @@ void test_10k_concurrent_timer_ops_patterns() {
 
 void test_high_concurrency_cancel_min_and_non_min() {
     slc_engine_t eng = create_test_engine(2u);
-    constexpr uint32_t kTotalOps = 10000u;
-    constexpr uint32_t kThreads = 4u;
-    constexpr uint32_t kPerThread = kTotalOps / kThreads;
-    constexpr uint64_t kMsNs = UINT64_C(1000000);
+    static constexpr uint32_t kTotalOps = 10000u;
+    static constexpr uint32_t kThreads = 4u;
+    static constexpr uint32_t kPerThread = kTotalOps / kThreads;
+    static constexpr uint64_t kMsNs = UINT64_C(1000000);
 
     auto slots = std::make_unique<OpSlot[]>(kTotalOps);
     std::atomic<uint32_t> done_count{0u};
@@ -277,10 +277,10 @@ void test_high_concurrency_cancel_min_and_non_min() {
 
 void test_on_timer_op_deadline_unconditional_rearm() {
     slc_engine_t eng = create_test_engine(2u);
-    constexpr uint32_t kStages = 20u;
-    constexpr uint32_t kPerStage = 100u;
-    constexpr uint32_t kTotalOps = kStages * kPerStage;
-    constexpr uint64_t kMsNs = UINT64_C(1000000);
+    static constexpr uint32_t kStages = 20u;
+    static constexpr uint32_t kPerStage = 100u;
+    static constexpr uint32_t kTotalOps = kStages * kPerStage;
+    static constexpr uint64_t kMsNs = UINT64_C(1000000);
 
     auto slots = std::make_unique<OpSlot[]>(kTotalOps);
     std::atomic<uint32_t> done_count{0u};
@@ -339,8 +339,8 @@ void test_multithread_cancel_and_cancel_target_sync_vs_firing() {
 
     // Part A: Multi-threaded collision with firing_target_ (TimerCore -> cancel_target_sync)
     // and firing_id_ (GroupCore -> TimerHeap::cancel).
-    constexpr uint32_t kThreads = 4u;
-    constexpr uint32_t kItersPerThread = 150u;
+    static constexpr uint32_t kThreads = 4u;
+    static constexpr uint32_t kItersPerThread = 150u;
     std::atomic<uint32_t> total_timer_fires{0u};
 
     std::vector<std::thread> workers;

@@ -1,5 +1,7 @@
 # Sluice v0.12.0 — Windows x86_64 Benchmark & Job Object Stress Report
 
+> **Status**: **SUPERSEDED** by [`docs/benchmarks/v170_windows_benchmark.md`](v170_windows_benchmark.md) (real-machine Windows 11 x64 `v1.7.0` backfill on the same host). Retained below as the historical `v0.12.0` (`SLUICE_1.7`) baseline.
+
 ## 1. Environment & Methodology
 
 | Field | Value |
